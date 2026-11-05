@@ -426,46 +426,55 @@ describe("mobile secure transport client", () => {
     ["mcpAuth", "MCP Authentication", "cowork/mcp/server/auth/authorize"],
     ["workspaceSettings", "Workspace Settings", "cowork/mcp/server/auth/setApiKey"],
     ["workspaceSettings", "Workspace Settings", "cowork/mcp/server/auth/callback"],
+    ["backups", "Backups", "cowork/backups/workspace/read"],
   ])(
-    "surfaces denied %s permission for %s with actionable Remote Access guidance",
+    "surfaces denied %s permission without interrupting permitted chat requests",
     async (permission, label, method) => {
-      const stateChanges: Array<{ status: string; lastError: string | null }> = [];
-      __internal.setPinnedHttpsFetchForTesting(
-        mock(async (request: { url: string }) => {
-          if (request.url.endsWith("/pair")) {
-            return Response.json({ sessionToken: "session-token" }) as unknown as Response;
-          }
-          if (request.url.endsWith("/rpc")) {
-            return Response.json(
-              {
-                error: `Mobile device permission required: ${permission}.`,
-                permission,
-              },
-              { status: 403 },
-            ) as unknown as Response;
-          }
-          return new Response("", { status: 404 });
-        }) as never,
-      );
+      const statuses: string[] = [];
+      const responses: string[] = [];
+      __internal.setPinnedHttpsFetchForTesting(async (request) => {
+        if (request.url.endsWith("/pair")) return Response.json({ sessionToken: "session-token" });
+        const rpc = JSON.parse(request.body!);
+        if (rpc.method === method) {
+          return Response.json(
+            { error: `Mobile device permission required: ${permission}.`, permission },
+            { status: 403 },
+          );
+        }
+        if (rpc.method === "turn/start") {
+          return Response.json({ id: rpc.id, result: { turn: { id: "turn-1" } } });
+        }
+        throw new Error(`Unexpected method: ${rpc.method}`);
+      });
       __internal.setPinnedHttpsStreamForTesting(mock(async () => () => {}));
       const client = new SecureTransportClient();
       client.subscribe({
-        onStateChanged(snapshot) {
-          stateChanges.push({ status: snapshot.status, lastError: snapshot.lastError });
-        },
+        onStateChanged: (snapshot) => statuses.push(snapshot.status),
+        onPlaintextMessage: (text) => responses.push(text),
       });
-
       await client.connectFromQrPayload(buildPayload({ hosts: ["192.168.1.10"] }));
-      await waitFor(() => stateChanges.some((state) => state.status === "connected"));
+      await waitFor(() => statuses.includes("connected"));
 
       await expect(client.sendPlaintext(JSON.stringify({ id: 1, method }))).rejects.toThrow(
         `Enable ${label} for this phone in Cowork Desktop > Settings > Remote Access.`,
       );
       expect(await client.getSnapshot()).toMatchObject({
-        status: "error",
+        status: "connected",
         connectedMacDeviceId: "desktop-identity",
-        lastError: expect.stringContaining("Settings > Remote Access"),
+        lastError: null,
       });
+      await client.sendPlaintext(
+        JSON.stringify({
+          id: 2,
+          method: "turn/start",
+          params: { threadId: "thread-1", input: [{ type: "text", text: "Hello" }] },
+        }),
+      );
+      expect(JSON.parse(responses[0]!)).toMatchObject({
+        id: 2,
+        result: { turn: { id: "turn-1" } },
+      });
+      await client.disconnect();
     },
   );
 

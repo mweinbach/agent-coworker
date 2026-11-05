@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import https from "node:https";
 
+import {
+  coworkThreadListResultSchema,
+  coworkThreadStartResultSchema,
+} from "../apps/mobile/src/features/cowork/protocolTypes";
 import { startRustTestServer } from "./helpers/rustServerHarness";
 
 function httpsJsonRequest(
@@ -120,7 +124,7 @@ describe("Rust cowork-server --mobile-h3 TLS pairing, permissions, and revocatio
       expect(initialDenied.status).toBe(403);
       expect(initialDenied.body.permission).toBe("conversations");
 
-      // Desktop admin route grants conversations permission -> thread/list succeeds with 200
+      // Grant ordinary chat access, leaving administration disabled.
       const grantRes = await fetch(
         `${srv.httpBaseUrl}/mobile-h3/trusted/${encodeURIComponent(deviceId)}/permissions`,
         {
@@ -129,10 +133,29 @@ describe("Rust cowork-server --mobile-h3 TLS pairing, permissions, and revocatio
             "Content-Type": "application/json",
             Authorization: `Bearer ${mobileInfo!.adminToken}`,
           },
-          body: JSON.stringify({ permissions: { conversations: true } }),
+          body: JSON.stringify({ permissions: { conversations: true, turns: true } }),
         },
       );
       expect(grantRes.status).toBe(200);
+
+      const started = await httpsJsonRequest(`${baseTlsUrl}/rpc`, {
+        method: "POST",
+        headers: mobileHeaders,
+        body: { id: "start", method: "thread/start", params: { cwd: srv.workspaceDir } },
+      });
+      expect(started.status).toBe(200);
+      const { thread } = coworkThreadStartResultSchema.parse(started.body.result);
+      // Untouched draft threads do not appear in thread/list.
+      const titled = await httpsJsonRequest(`${baseTlsUrl}/rpc`, {
+        method: "POST",
+        headers: mobileHeaders,
+        body: {
+          id: "title",
+          method: "cowork/session/title/set",
+          params: { threadId: thread.id, title: "Mobile chat" },
+        },
+      });
+      expect(titled.body.error).toBeUndefined();
 
       const listRes = await httpsJsonRequest(`${baseTlsUrl}/rpc`, {
         method: "POST",
@@ -140,7 +163,8 @@ describe("Rust cowork-server --mobile-h3 TLS pairing, permissions, and revocatio
         body: { id: 3, method: "thread/list", params: { cwd: srv.workspaceDir } },
       });
       expect(listRes.status).toBe(200);
-      expect(Array.isArray(listRes.body.result.threads)).toBe(true);
+      const { threads } = coworkThreadListResultSchema.parse(listRes.body.result);
+      expect(threads.some((listed) => listed.id === thread.id)).toBe(true);
 
       // Provider auth mutation still requires providerAuth permission -> 403
       const forbiddenRes = await httpsJsonRequest(`${baseTlsUrl}/rpc`, {

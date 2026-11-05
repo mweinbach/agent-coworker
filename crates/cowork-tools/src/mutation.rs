@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,8 @@ use crate::context::{
     canonicalize_with_missing_tail,
 };
 
+mod metadata;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileVersion {
     pub exists: bool,
@@ -19,6 +21,8 @@ pub struct FileVersion {
     pub modified_ns: u128,
     #[cfg(unix)]
     pub ino: u64,
+    #[cfg(unix)]
+    pub changed: (i64, i64),
     #[cfg(unix)]
     pub dev: u64,
 }
@@ -42,6 +46,7 @@ pub fn stat_file_version(path: &Path) -> ToolResult<FileVersion> {
                     len: meta.len(),
                     modified_ns,
                     ino: meta.ino(),
+                    changed: (meta.ctime(), meta.ctime_nsec()),
                     dev: meta.dev(),
                 })
             }
@@ -60,6 +65,8 @@ pub fn stat_file_version(path: &Path) -> ToolResult<FileVersion> {
             modified_ns: 0,
             #[cfg(unix)]
             ino: 0,
+            #[cfg(unix)]
+            changed: (0, 0),
             #[cfg(unix)]
             dev: 0,
         }),
@@ -278,22 +285,24 @@ pub enum StagedContent {
 
 /// Reads at most `limit` bytes of the regular file `path` (verified by the caller), reporting
 /// whether the file was longer.
-fn read_existing(path: &Path, read: ExistingRead) -> ToolResult<(Vec<u8>, bool)> {
+fn read_existing(
+    mut file: &fs::File,
+    path: &Path,
+    read: ExistingRead,
+) -> ToolResult<(Vec<u8>, bool)> {
     use std::io::Read;
     let read_err = |e: std::io::Error| {
         ToolError::Execution(format!("Failed to read '{}': {e}", path.display()))
     };
-    let file = open_existing_no_follow(path).map_err(read_err)?;
     match read {
         ExistingRead::Full => {
             let mut bytes = Vec::new();
-            (&file).read_to_end(&mut bytes).map_err(read_err)?;
+            file.read_to_end(&mut bytes).map_err(read_err)?;
             Ok((bytes, false))
         }
         ExistingRead::Prefix(limit) => {
             let mut bytes = Vec::with_capacity(limit.min(1 << 20));
-            (&file)
-                .take(limit as u64 + 1)
+            file.take(limit as u64 + 1)
                 .read_to_end(&mut bytes)
                 .map_err(read_err)?;
             let truncated = bytes.len() > limit;
@@ -412,13 +421,20 @@ where
             let parent = assert_parent_unchanged(parent)?;
 
             let v_before_read = stat_file_version(&resolved)?;
-            let (existing_bytes, bytes_truncated, permissions) = if v_before_read.exists {
-                // Never open a FIFO/device/socket: reading one can block forever.
-                let meta = assert_regular_file(&resolved)?;
-                let (bytes, truncated) = read_existing(&resolved, read)?;
-                (Some(bytes), truncated, Some(meta.permissions()))
+            let (mut source, existing_bytes, bytes_truncated, permissions) = if v_before_read.exists
+            {
+                assert_regular_file(&resolved)?;
+                let file = open_existing_no_follow(&resolved).map_err(|e| {
+                    ToolError::Execution(format!("Failed to open '{}': {e}", resolved.display()))
+                })?;
+                let perms = file
+                    .metadata()
+                    .map_err(|e| ToolError::Execution(e.to_string()))?
+                    .permissions();
+                let (bytes, truncated) = read_existing(&file, &resolved, read)?;
+                (Some(file), Some(bytes), truncated, Some(perms))
             } else {
-                (None, false, None)
+                (None, None, false, None)
             };
 
             let v_after_read = stat_file_version(&resolved)?;
@@ -433,7 +449,7 @@ where
                 exists: v_before_read.exists,
                 bytes: existing_bytes,
                 bytes_truncated,
-                permissions: permissions.clone(),
+                permissions,
             })?;
 
             let tmp_name = format!(
@@ -447,34 +463,44 @@ where
             let tmp_path = parent.join(tmp_name);
 
             let write_res = (|| -> ToolResult<()> {
-                let mut tmp_file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp_path)
-                    .map_err(|e| {
-                        ToolError::Execution(format!("Failed to create staging file: {e}"))
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                if source.is_some() {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                #[cfg(windows)]
+                if source.is_some() {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    use windows_sys::Win32::{
+                        Foundation::GENERIC_WRITE, Storage::FileSystem::WRITE_DAC,
+                    };
+                    opts.access_mode(GENERIC_WRITE | WRITE_DAC).share_mode(0);
+                }
+                let mut tmp_file = opts.open(&tmp_path).map_err(|e| {
+                    ToolError::Execution(format!("Failed to create staging file: {e}"))
+                })?;
+                if let Some(src) = source.as_ref() {
+                    metadata::preserve(src, &tmp_file).map_err(|e| {
+                        ToolError::Execution(format!(
+                            "Failed to preserve metadata for '{}': {e}",
+                            resolved.display()
+                        ))
                     })?;
-                if let Some(perms) = permissions {
-                    let _ = tmp_file.set_permissions(perms);
                 }
                 let new_bytes = match staged {
                     StagedContent::Replace(bytes) => bytes,
                     StagedContent::AppendToExisting(bytes) => {
-                        if v_before_read.exists {
-                            // Streamed copy (`copy_file_range` on Linux); the version check
-                            // below rejects a target that changed since it was stat'ed.
-                            let mut src = open_existing_no_follow(&resolved).map_err(|e| {
-                                ToolError::Execution(format!(
-                                    "Failed to read '{}': {e}",
-                                    resolved.display()
-                                ))
-                            })?;
-                            std::io::copy(&mut src, &mut tmp_file).map_err(|e| {
-                                ToolError::Execution(format!(
-                                    "Failed to copy '{}' into the staging file: {e}",
-                                    resolved.display()
-                                ))
-                            })?;
+                        if let Some(src) = source.as_mut() {
+                            src.rewind()
+                                .and_then(|_| std::io::copy(src, &mut tmp_file))
+                                .map_err(|e| {
+                                    ToolError::Execution(format!(
+                                        "Failed to copy '{}' into the staging file: {e}",
+                                        resolved.display()
+                                    ))
+                                })?;
                         }
                         bytes
                     }
@@ -482,6 +508,7 @@ where
                 tmp_file.write_all(&new_bytes).map_err(|e| {
                     ToolError::Execution(format!("Failed to write staging file: {e}"))
                 })?;
+                drop(source);
                 tmp_file.sync_all().map_err(|e| {
                     ToolError::Execution(format!("Failed to sync staging file: {e}"))
                 })?;
@@ -501,7 +528,7 @@ where
                 // arrived while the mutation was staged must leave the target
                 // untouched.
                 assert_can_mutate(&ctx, tool_name, &resolved)?;
-                fs::rename(&tmp_path, &resolved).map_err(|e| {
+                metadata::publish(&tmp_path, &resolved, v_before_read.exists).map_err(|e| {
                     ToolError::Execution(format!(
                         "Failed to atomically replace '{}': {e}",
                         resolved.display()

@@ -211,6 +211,45 @@ impl ServerHarnessEventSink {
         }
     }
 
+    /// Do not advertise a successful turn, including on replay, until its transcript commits.
+    async fn journal_turn_completed(&self, persist_error: Option<&str>) {
+        if let Some(error) = persist_error {
+            self.send_notification(
+                "error",
+                json!({
+                    "type": "error", "sessionId": self.thread_id, "message": error,
+                    "code": "internal_error", "source": "session",
+                }),
+            );
+        }
+        let params = {
+            let mut deferred = self.deferred_turn_completed.lock();
+            let Some(params) = deferred.as_mut() else {
+                return;
+            };
+            if persist_error.is_some() {
+                params["turn"]["status"] = json!("failed");
+            }
+            params.clone()
+        };
+        let _ = self
+            .runtime
+            .journal
+            .enqueue(ThreadJournalEventInput {
+                thread_id: self.thread_id.clone(),
+                ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                event_type: "turn/completed".to_owned(),
+                turn_id: params
+                    .pointer("/turn/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                item_id: None,
+                request_id: None,
+                payload: params,
+            })
+            .await;
+    }
+
     fn flush_deferred_turn_completed(&self) {
         if let Some(params) = self.deferred_turn_completed.lock().take() {
             let fallback = self.fallback_conn_id.lock().clone();
@@ -350,6 +389,11 @@ impl HarnessEventSink for ServerHarnessEventSink {
             .map(str::to_owned)
             .or_else(|| self.turn_id.lock().clone());
 
+        if method == "turn/completed" {
+            *self.deferred_turn_completed.lock() = Some(params);
+            return;
+        }
+
         let mut gate = self.emit_gate.lock();
         if method == "serverRequest/resolved"
             && let Some(request_id) = req_id.as_deref()
@@ -365,11 +409,6 @@ impl HarnessEventSink for ServerHarnessEventSink {
             request_id: req_id,
             payload: params.clone(),
         });
-
-        if method == "turn/completed" {
-            *self.deferred_turn_completed.lock() = Some(params);
-            return;
-        }
 
         let fallback = self.fallback_conn_id.lock().clone();
         let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
@@ -1559,6 +1598,13 @@ impl ServerRuntimeState {
             None => Vec::new(),
         };
 
+        self.refresh_idle_root(&live_arc).await.map_err(|e| {
+            JsonRpcLiteError::new(
+                error_codes::INTERNAL_ERROR,
+                format!("Cannot refresh session: {e}"),
+            )
+        })?;
+
         // A child agent's row may be newer than this cache (see `refresh_child_run_state`);
         // read it before taking the session lock.
         let stored_child_row = (live_arc.lock().session_kind != cowork_storage::SessionKind::Root)
@@ -2598,7 +2644,7 @@ impl ServerRuntimeState {
                         live.active_cost_tracker = Some(shared.clone());
                         shared
                     };
-                    let outcome = runner
+                    let mut outcome = runner
                         .run_turn_with_shared_cost(
                             Arc::clone(&transport),
                             history,
@@ -2672,12 +2718,17 @@ impl ServerRuntimeState {
                     }
                     sink_impl.clear_turn_journal_tx();
                     let _ = journal_writer.await;
-                    let _ = runtime
+                    let persist_error = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
+                        .await
+                        .err()
+                        .map(|e| format!("Failed to save this turn: {e}"));
+                    if persist_error.is_some() {
+                        outcome.status = "failed".to_owned();
+                    }
+                    sink_impl
+                        .journal_turn_completed(persist_error.as_deref())
                         .await;
-                    // Release the turn only once its history is persisted: a parent-driven
-                    // child run (`reserve_child_thread`) and settle waiters key off
-                    // `active_turns`, so none of them can read the stored row before it lands.
                     runtime.active_turns.remove(&thread_id);
                     runtime.turn_settled_notify.notify_waiters();
                     sink_impl.flush_deferred_turn_completed();
@@ -3020,8 +3071,13 @@ impl ServerRuntimeState {
                     }
                     sink_impl.clear_turn_journal_tx();
                     let _ = journal_writer.await;
-                    let _ = runtime
+                    let persist_error = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
+                        .await
+                        .err()
+                        .map(|e| format!("Failed to save this turn: {e}"));
+                    sink_impl
+                        .journal_turn_completed(persist_error.as_deref())
                         .await;
                     // Release the turn only once its history is persisted: a parent-driven
                     // child run (`reserve_child_thread`) and settle waiters key off

@@ -232,13 +232,30 @@ impl SessionDb {
         &self,
         mutation: PersistedSessionMutation,
     ) -> Result<u64> {
+        self.persist_session_mutation_at_revision(mutation, None)
+            .await
+    }
+
+    /// Compare-and-swap for writers holding a cached full session. Revision zero denotes
+    /// creation. Do not let a serialized but stale writer replace a newer canonical transcript.
+    pub async fn persist_session_mutation_at_revision(
+        &self,
+        mutation: PersistedSessionMutation,
+        expected_revision: Option<u64>,
+    ) -> Result<u64> {
         self.write_coordinator
             .run_exclusive("persist_session_mutation", || async {
                 // Checked under the write lock so it is ordered against `delete_session`.
                 if self.is_deleted_session_or_child(&mutation) {
                     return Ok(0);
                 }
-                self.with_rw_conn_mut(|conn| persist_session_mutation_sync(conn, &mutation))
+                self.with_rw_conn_mut(|conn| {
+                    let tx = conn.transaction()?;
+                    let seq =
+                        persist_session_mutation_in_tx(&tx, &mutation, None, expected_revision)?;
+                    tx.commit()?;
+                    Ok(seq)
+                })
             })
             .await
     }
@@ -269,7 +286,7 @@ impl SessionDb {
                     let tx = conn.transaction()?;
                     let stored = read_session_record_from_conn(&tx, &mutation.session_id)?;
                     reconcile(stored.as_ref(), &mut mutation.snapshot);
-                    let next_seq = persist_session_mutation_in_tx(&tx, &mutation, None)?;
+                    let next_seq = persist_session_mutation_in_tx(&tx, &mutation, None, None)?;
                     tx.commit()?;
                     Ok((next_seq, mutation.snapshot))
                 })
@@ -288,6 +305,18 @@ impl SessionDb {
     }
 
     pub async fn persist_session_snapshot(&self, session_id: &str, snapshot: &Value) -> Result<()> {
+        self.persist_session_snapshot_at_revision(session_id, snapshot, None)
+            .await
+    }
+
+    /// A concurrent session commit owns the newer projection; never replace it with a
+    /// snapshot built for an earlier revision.
+    pub async fn persist_session_snapshot_at_revision(
+        &self,
+        session_id: &str,
+        snapshot: &Value,
+        revision: Option<u64>,
+    ) -> Result<()> {
         let updated_at = snapshot
             .get("updatedAt")
             .and_then(|v| v.as_str())
@@ -301,11 +330,13 @@ impl SessionDb {
                 self.with_rw_conn_mut(|conn| {
                     conn.execute(
                         "INSERT INTO session_snapshots (session_id, updated_at, snapshot_json)
-                         VALUES (?1, ?2, ?3)
+                         SELECT ?1, ?2, ?3 WHERE ?4 IS NULL OR EXISTS (
+                             SELECT 1 FROM sessions WHERE session_id = ?1 AND last_event_seq = ?4
+                         )
                          ON CONFLICT(session_id) DO UPDATE SET
                            updated_at = excluded.updated_at,
                            snapshot_json = excluded.snapshot_json",
-                        params![sid, updated_at, serialized],
+                        params![sid, updated_at, serialized, revision],
                     )?;
                     Ok(())
                 })
@@ -485,6 +516,33 @@ impl SessionDb {
 
     pub fn get_session_record(&self, session_id: &str) -> Result<Option<PersistedSessionRecord>> {
         self.with_read_conn(|conn| read_session_record_from_conn(conn, session_id))
+    }
+
+    /// Avoid decoding the canonical messages on every cache hit. The caller's subsequent
+    /// write still has to check the revision in its transaction.
+    pub fn get_newer_session_record(
+        &self,
+        session_id: &str,
+        known_revision: u64,
+    ) -> Result<Option<PersistedSessionRecord>> {
+        self.with_read_conn(|conn| {
+            let revision = conn
+                .query_row(
+                    "SELECT last_event_seq FROM sessions WHERE session_id = ?1",
+                    params![session_id],
+                    |row| row.get::<_, u64>(0),
+                )
+                .optional()?;
+            match revision {
+                Some(current) if current != known_revision => {
+                    read_session_record_from_conn(conn, session_id)?
+                        .map(Some)
+                        .ok_or_else(|| StorageError::NotFound(session_id.to_owned()))
+                }
+                None if known_revision > 0 => Err(StorageError::NotFound(session_id.to_owned())),
+                _ => Ok(None),
+            }
+        })
     }
 
     pub fn get_session_working_directory(&self, session_id: &str) -> Result<Option<String>> {
@@ -1165,7 +1223,7 @@ impl SessionDb {
                             params![key, initial.session_id, now],
                         )?;
                     }
-                    let seq = persist_session_mutation_in_tx(&tx, &initial, None)?;
+                    let seq = persist_session_mutation_in_tx(&tx, &initial, None, None)?;
                     tx.commit()?;
                     Ok((initial.session_id.clone(), Some(seq)))
                 })
@@ -1320,6 +1378,7 @@ impl SessionDb {
                         &tx,
                         &input.mutation,
                         override_msg_count,
+                        None,
                     )?;
 
                     let mut full_snapshot = input.snapshot.clone();
@@ -1664,20 +1723,11 @@ fn read_external_conversation_import_from_conn(
     }))
 }
 
-fn persist_session_mutation_sync(
-    conn: &mut Connection,
-    input: &PersistedSessionMutation,
-) -> Result<u64> {
-    let tx = conn.transaction()?;
-    let next_seq = persist_session_mutation_in_tx(&tx, input, None)?;
-    tx.commit()?;
-    Ok(next_seq)
-}
-
 fn persist_session_mutation_in_tx(
     tx: &Connection,
     input: &PersistedSessionMutation,
     override_message_count: Option<usize>,
+    expected_revision: Option<u64>,
 ) -> Result<u64> {
     let existing_seq: Option<i64> = tx
         .query_row(
@@ -1686,7 +1736,14 @@ fn persist_session_mutation_in_tx(
             |r| r.get(0),
         )
         .optional()?;
-    let next_seq = (existing_seq.unwrap_or(0).max(0) as u64) + 1;
+    let current_revision = existing_seq.unwrap_or(0).max(0) as u64;
+    if expected_revision.is_some_and(|expected| expected != current_revision) {
+        return Err(StorageError::Conflict(format!(
+            "Session {} changed in another writer. Reload the thread and retry.",
+            input.session_id
+        )));
+    }
+    let next_seq = current_revision + 1;
 
     let snap = &input.snapshot;
     let target_paths_json = snap

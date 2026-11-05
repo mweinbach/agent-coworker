@@ -466,6 +466,26 @@ impl LiveSession {
         self.stored_seq = stored.last_event_seq;
     }
 
+    /// Adopt another process's committed root session without replacing this runtime's
+    /// subscription and session-only settings. Called when idle or to discard a rejected turn.
+    fn refresh_root(&mut self, mut fresh: Self) {
+        fresh.subscribers = std::mem::take(&mut self.subscribers);
+        fresh.idle_since = self.idle_since;
+        for (key, value) in std::mem::take(&mut self.config_overrides) {
+            if !matches!(
+                key.as_str(),
+                "providerOptions"
+                    | "backupsEnabled"
+                    | "toolCalling"
+                    | "codeMode"
+                    | "deferredToolSearch"
+            ) {
+                fresh.config_overrides.insert(key, value);
+            }
+        }
+        *self = fresh;
+    }
+
     pub(crate) fn from_persisted(record: PersistedSessionRecord) -> Self {
         let warn_at_usd = record
             .cost_tracker
@@ -1695,6 +1715,38 @@ impl ServerRuntimeState {
         })
     }
 
+    /// At admission, refresh idle root chats shared with another CLI/server. Keep the
+    /// canonical history paired with its revision; a subsequent commit still needs the CAS.
+    pub(crate) async fn refresh_idle_root(
+        &self,
+        live_arc: &Arc<Mutex<LiveSession>>,
+    ) -> anyhow::Result<()> {
+        let thread_id = {
+            let live = live_arc.lock();
+            if live.session_kind != SessionKind::Root {
+                return Ok(());
+            }
+            live.id.clone()
+        };
+        let persist_lock = Arc::clone(
+            self.session_persist_locks
+                .entry(thread_id.clone())
+                .or_default()
+                .value(),
+        );
+        let _persisting = persist_lock.lock().await;
+        let mut live = live_arc.lock();
+        if !live.busy
+            && !self.active_turns.contains_key(&thread_id)
+            && let Some(record) = self
+                .session_db
+                .get_newer_session_record(&thread_id, live.stored_seq)?
+        {
+            live.refresh_root(self.hydrate_session(record));
+        }
+        Ok(())
+    }
+
     /// Writes the session's full snapshot from its live state.
     ///
     /// For a child agent session that this server is not running a turn on, the transcript and
@@ -1740,13 +1792,14 @@ impl ServerRuntimeState {
                 .value(),
         );
         let _persisting = persist_lock.lock().await;
-        let (session_id, snapshot_data, child_budget) = {
+        let (session_id, snapshot_data, root_revision, child_budget) = {
             let live = live_arc.lock();
             let reconcile_child =
                 !live_is_authoritative && live.session_kind != SessionKind::Root && !live.busy;
             (
                 live.id.clone(),
                 live.to_snapshot_data(),
+                (live.session_kind == SessionKind::Root).then_some(live.stored_seq),
                 reconcile_child.then_some((live.stored_seq, live.warn_at_usd, live.stop_at_usd)),
             )
         };
@@ -1763,7 +1816,25 @@ impl ServerRuntimeState {
             snapshot: snapshot_data,
         };
         let seq = match child_budget {
-            None => self.session_db.persist_session_mutation(mutation).await?,
+            None => match self
+                .session_db
+                .persist_session_mutation_at_revision(mutation, root_revision)
+                .await
+            {
+                Ok(seq) => seq,
+                Err(err @ cowork_storage::StorageError::Conflict(_)) => {
+                    if let Some(record) = self.session_db.get_session_record(&session_id)? {
+                        let mut live = live_arc.lock();
+                        if live_is_authoritative
+                            || (!live.busy && !self.active_turns.contains_key(&session_id))
+                        {
+                            live.refresh_root(self.hydrate_session(record));
+                        }
+                    }
+                    return Err(err.into());
+                }
+                Err(err) => return Err(err.into()),
+            },
             Some((known_seq, warn_at_usd, stop_at_usd)) => {
                 let mut stored_usage = None;
                 let (seq, written) = self
@@ -1795,7 +1866,7 @@ impl ServerRuntimeState {
             self.build_session_snapshot_for_live(&live)
         };
         self.session_db
-            .persist_session_snapshot(&session_id, &snapshot_json)
+            .persist_session_snapshot_at_revision(&session_id, &snapshot_json, Some(seq))
             .await?;
         // A delete may have committed between the check above and these writes; undo them so
         // the deleted session cannot reappear.
@@ -2047,7 +2118,7 @@ impl ServerRuntimeState {
             self.build_session_snapshot_for_live(&live)
         };
         self.session_db
-            .persist_session_snapshot(&session_id, &snapshot_json)
+            .persist_session_snapshot_at_revision(&session_id, &snapshot_json, Some(seq))
             .await?;
         // A delete may have committed meanwhile; undo the write so it cannot reappear.
         if self.is_session_deleted(&session_id) {
@@ -2106,16 +2177,7 @@ impl ServerRuntimeState {
         else {
             return Ok(None);
         };
-        let mut live = LiveSession::from_persisted(record);
-        if let Some(snap) = self
-            .session_db
-            .get_session_snapshot(thread_id)
-            .ok()
-            .flatten()
-            && let Some(runs) = snap.get("workflowRuns").and_then(Value::as_array)
-        {
-            live.workflow_runs = runs.clone();
-        }
+        let live = self.hydrate_session(record);
         let hydrated = Arc::new(Mutex::new(live));
         // Requests run concurrently, so another caller may have hydrated (or created) this
         // thread since the miss above. Keep whichever instance was installed first so every
@@ -2137,6 +2199,20 @@ impl ServerRuntimeState {
             return Ok(None);
         }
         Ok(Some(installed))
+    }
+
+    fn hydrate_session(&self, record: PersistedSessionRecord) -> LiveSession {
+        let mut live = LiveSession::from_persisted(record);
+        if let Some(snap) = self
+            .session_db
+            .get_session_snapshot(&live.id)
+            .ok()
+            .flatten()
+            && let Some(runs) = snap.get("workflowRuns").and_then(Value::as_array)
+        {
+            live.workflow_runs = runs.clone();
+        }
+        live
     }
 
     pub fn subscribe(
@@ -2661,6 +2737,9 @@ impl ServerRuntimeState {
         let Some(live_arc) = self.try_load_thread(thread_id)? else {
             return Err("cowork/session/title/set requires threadId and title".to_owned());
         };
+        self.refresh_idle_root(&live_arc)
+            .await
+            .map_err(|e| e.to_string())?;
         let trimmed = title.trim();
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let (event, changed) = {

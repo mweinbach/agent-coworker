@@ -4,7 +4,7 @@
 //! below the current spend stops the turn at the next step boundary, and the turn-end usage
 //! event and stored snapshot carry the updated thresholds without losing or double-counting the
 //! turn's cost. The mock model pauses each turn on an `AskUserQuestion` call until the test
-//! answers it.
+//! answers it. The same barrier exercises competing root turns in two server runtimes.
 
 #![recursion_limit = "256"]
 
@@ -571,4 +571,94 @@ async fn lowering_hard_cap_mid_turn_stops_at_next_step_boundary() {
     }
 
     server.shutdown().await;
+}
+
+/// Two CLI servers share one home but do not share a live-session cache. The ask prompt
+/// is a deterministic barrier: the winner commits while the losing turn is still running.
+#[tokio::test]
+async fn stale_root_metadata_and_overlapping_turns_keep_the_committed_history() {
+    let mut iso = Iso::new("cowork-shared-root-history-");
+    let _mock = start_mock(
+        &mut iso,
+        vec![
+            text_sse("resp_first", "First answer"),
+            ask_sse("resp_paused"),
+            text_sse("resp_winner", "Winner's answer"),
+            text_sse("resp_loser", "Losing answer"),
+        ],
+    )
+    .await;
+    let a = start_server(iso.options()).await.unwrap();
+    let b = start_server(iso.options()).await.unwrap();
+    let mut ws_a = connect(a.ws_url()).await;
+    let mut ws_b = connect(b.ws_url()).await;
+    let tid = start_thread(&mut ws_a, &iso.workspace.to_string_lossy()).await;
+    let rt_a = a.runtime();
+    let rt_b = b.runtime();
+    rt_a.set_session_title(&tid, "Manual title").await.unwrap();
+    // Deliberately hydrate B before A's first turn, as a second CLI does on resume.
+    rt_b.load_thread(&tid).unwrap();
+    let start_text =
+        |text: &str| json!({"threadId": tid, "input": [{"type": "text", "text": text}]});
+    let mut notifs = Vec::new();
+    let res = call(
+        &mut ws_a,
+        "first",
+        "turn/start",
+        start_text("first"),
+        &mut notifs,
+    )
+    .await;
+    assert!(res.get("error").is_none(), "{res}");
+    assert_eq!(
+        wait_for_method(&mut ws_a, &mut notifs, "turn/completed").await["params"]["turn"]["status"],
+        "completed"
+    );
+    let read = || rt_b.session_db.get_session_record(&tid).unwrap().unwrap();
+    let first = read();
+    assert!(first.messages.len() >= 2);
+    assert_eq!(
+        first.provider_state.as_ref().unwrap()["responseId"],
+        "resp_first"
+    );
+    rt_b.set_session_title(&tid, "Renamed in B").await.unwrap();
+    let renamed = read();
+    assert_eq!(renamed.title, "Renamed in B");
+    assert_eq!(renamed.messages, first.messages);
+    assert_eq!(renamed.provider_state, first.provider_state);
+
+    let mut paused = Vec::new();
+    let ask = start_turn_until_ask(&mut ws_a, &tid, &mut paused).await;
+    let mut winner_events = Vec::new();
+    let res = call(
+        &mut ws_b,
+        "winner",
+        "turn/start",
+        start_text("winner"),
+        &mut winner_events,
+    )
+    .await;
+    assert!(res.get("error").is_none(), "{res}");
+    assert_eq!(
+        wait_for_method(&mut ws_b, &mut winner_events, "turn/completed").await["params"]["turn"]["status"],
+        "completed"
+    );
+    let winner = read();
+    assert!(winner.messages.len() > first.messages.len());
+    assert_eq!(
+        winner.provider_state.as_ref().unwrap()["responseId"],
+        "resp_winner"
+    );
+
+    answer_ask(&mut ws_a, &ask).await;
+    let ended = wait_for_method(&mut ws_a, &mut paused, "turn/completed").await;
+    assert_eq!(ended["params"]["turn"]["status"], "failed");
+    assert_eq!(read().messages, winner.messages);
+    let live = rt_a.get_live_thread(&tid).unwrap();
+    assert_eq!(live.lock().messages, winner.messages);
+    assert_eq!(live.lock().provider_state, winner.provider_state);
+    let terminal = rt_a.journal.list_by_type(&tid, "turn/completed").unwrap();
+    assert_eq!(terminal.last().unwrap().payload, ended["params"]);
+    a.shutdown().await;
+    b.shutdown().await;
 }

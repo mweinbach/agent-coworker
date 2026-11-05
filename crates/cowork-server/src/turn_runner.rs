@@ -1144,40 +1144,35 @@ pub(crate) fn apply_session_config_overrides(
             cfg.user_profile.details = v;
         }
     }
+    apply_session_tool_calling_overrides(&mut cfg.tool_calling, overrides);
+}
+
+pub(crate) fn apply_session_tool_calling_overrides(
+    tool_calling: &mut ToolCallingConfig,
+    overrides: &Map<String, Value>,
+) {
     if let Some(po) = overrides.get("providerOptions").and_then(Value::as_object) {
-        if let Some(b) = po.get("codeMode").and_then(Value::as_bool) {
-            cfg.tool_calling.code_mode = b;
-        }
-        if let Some(b) = po.get("deferredToolSearch").and_then(Value::as_bool) {
-            cfg.tool_calling.deferred_tool_search = b;
-        }
-        if let Some(s) = po
-            .get("toolCallingStrategy")
-            .and_then(Value::as_str)
-            .and_then(ToolCallingStrategy::parse)
-        {
-            cfg.tool_calling.strategy = s;
-        }
+        tool_calling.apply_session_provider_options(po);
     }
     if let Some(b) = overrides.get("codeMode").and_then(Value::as_bool) {
-        cfg.tool_calling.code_mode = b;
+        tool_calling.code_mode = b;
     }
     if let Some(b) = overrides.get("deferredToolSearch").and_then(Value::as_bool) {
-        cfg.tool_calling.deferred_tool_search = b;
+        tool_calling.deferred_tool_search = b;
     }
     if let Some(tc) = overrides.get("toolCalling").and_then(Value::as_object) {
         if let Some(b) = tc.get("codeMode").and_then(Value::as_bool) {
-            cfg.tool_calling.code_mode = b;
+            tool_calling.code_mode = b;
         }
         if let Some(b) = tc.get("deferredToolSearch").and_then(Value::as_bool) {
-            cfg.tool_calling.deferred_tool_search = b;
+            tool_calling.deferred_tool_search = b;
         }
         if let Some(s) = tc
             .get("strategy")
             .and_then(Value::as_str)
             .and_then(ToolCallingStrategy::parse)
         {
-            cfg.tool_calling.strategy = s;
+            tool_calling.strategy = s;
         }
     }
 }
@@ -1929,36 +1924,14 @@ impl ServerRuntimeState {
             Value::String(canonical_cwd.to_string_lossy().into_owned()),
         );
 
-        let deferred_tool_search = merged_provider_opts
-            .get("deferredToolSearch")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| {
-                workspace_cfg
-                    .as_ref()
-                    .is_some_and(|c| c.tool_calling.deferred_tool_search)
-            });
-        let code_mode_enabled = merged_provider_opts
-            .get("codeMode")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| {
-                workspace_cfg
-                    .as_ref()
-                    .is_some_and(|c| c.tool_calling.code_mode)
-            });
-        let tool_calling_strategy = merged_provider_opts
-            .get("toolCallingStrategy")
-            .and_then(Value::as_str)
-            .and_then(ToolCallingStrategy::parse)
-            .unwrap_or_else(|| {
-                workspace_cfg
-                    .as_ref()
-                    .map_or(ToolCallingStrategy::Auto, |c| c.tool_calling.strategy)
-            });
-        let effective_tool_calling = ToolCallingConfig {
-            code_mode: code_mode_enabled && !tools_disabled,
-            deferred_tool_search: deferred_tool_search && !tools_disabled,
-            strategy: tool_calling_strategy,
-        };
+        let mut effective_tool_calling = workspace_cfg
+            .as_ref()
+            .map(|cfg| cfg.tool_calling.clone())
+            .unwrap_or_default();
+        if tools_disabled {
+            effective_tool_calling.code_mode = false;
+            effective_tool_calling.deferred_tool_search = false;
+        }
         // A loaded config already resolved absent -> default and null -> None (spilling off);
         // when the workspace config could not be loaded, keep the default threshold rather than
         // silently disabling spilling.
@@ -2154,9 +2127,8 @@ impl ServerRuntimeState {
                 })
         });
 
-        if !tools_disabled
-            && tool_calling_strategy == ToolCallingStrategy::Auto
-            && (deferred_tool_search || code_mode_enabled)
+        if effective_tool_calling.strategy == ToolCallingStrategy::Auto
+            && (effective_tool_calling.deferred_tool_search || effective_tool_calling.code_mode)
             && matches!(provider, ProviderName::Openai | ProviderName::Anthropic)
             && !cowork_providers::has_cached_endpoint_check(
                 provider,
@@ -2178,7 +2150,7 @@ impl ServerRuntimeState {
             provider,
             base_url.as_deref(),
             &model_id,
-            tool_calling_strategy,
+            effective_tool_calling.strategy,
         );
 
         let available_skills_for_usage = available_skills.clone();
@@ -2205,8 +2177,8 @@ impl ServerRuntimeState {
             harness_context: harness_context_val,
             task_context_section,
             referenced_plugins: mentions.referenced_plugins,
-            deferred_tool_search_enabled: deferred_tool_search && !tools_disabled,
-            code_mode_enabled: code_mode_enabled && !tools_disabled,
+            deferred_tool_search_enabled: effective_tool_calling.deferred_tool_search,
+            code_mode_enabled: effective_tool_calling.code_mode,
             template_context: PromptTemplateContext {
                 model_display_name: session_model.map(|m| m.display_name.clone()),
                 knowledge_cutoff: session_model.map(|m| m.knowledge_cutoff.clone()),
@@ -2225,11 +2197,9 @@ impl ServerRuntimeState {
                         .await,
                     ),
                 ),
-                native_tool_search_enabled: !tools_disabled
-                    && deferred_tool_search
+                native_tool_search_enabled: effective_tool_calling.deferred_tool_search
                     && endpoint_caps.native_tool_search.is_some(),
-                native_code_execution_enabled: !tools_disabled
-                    && code_mode_enabled
+                native_code_execution_enabled: effective_tool_calling.code_mode
                     && endpoint_caps.native_programmatic_tool_calling.is_some(),
                 ..effective_agent_cfg
                     .as_ref()
@@ -2259,7 +2229,7 @@ impl ServerRuntimeState {
             extra_headers: HashMap::new(),
             system_prompt,
             provider_options: merged_provider_opts.clone(),
-            deferred_tool_search: deferred_tool_search && !tools_disabled,
+            deferred_tool_search: effective_tool_calling.deferred_tool_search,
             max_steps,
             step_timeout_ms: STEP_TIMEOUT_MS,
             overflow_threshold_chars: overflow_threshold,

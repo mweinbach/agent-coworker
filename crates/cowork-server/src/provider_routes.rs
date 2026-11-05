@@ -344,12 +344,6 @@ impl ServerRuntimeState {
                     format!("Invalid toolCalling strategy: {raw}"),
                 )
             })?
-        } else if let Some(raw) = merged_provider_opts
-            .get("toolCallingStrategy")
-            .and_then(Value::as_str)
-            .and_then(ToolCallingStrategy::parse)
-        {
-            raw
         } else {
             workspace_cfg
                 .as_ref()

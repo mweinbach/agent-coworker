@@ -479,6 +479,18 @@ async fn server_e2e_capabilities_check_security_config_persistence_native_ptc_tu
     let (untrusted_override_url, untrusted_state) = spawn_mock_endpoint(Vec::new()).await;
 
     let iso = IsolatedEnv::new(&configured_base_url, "sk-secret-configured-key");
+    // A migrated workspace can still contain the old aliases. The toolCalling patch below
+    // must take precedence for the capability probe and the tools actually sent to the model.
+    let config_dir = iso.workspace_dir.join(".cowork");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.json"),
+        json!({"providerOptions": {
+            "codeMode": false, "deferredToolSearch": false, "toolCallingStrategy": "harness"
+        }})
+        .to_string(),
+    )
+    .unwrap();
     let server = start_server(iso.server_options()).await.unwrap();
     let ws_url = format!("ws://127.0.0.1:{}/ws", server.port());
     let mut ws = connect_initialized_ws(&ws_url).await;

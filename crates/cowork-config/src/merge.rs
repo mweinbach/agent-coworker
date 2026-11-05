@@ -73,6 +73,26 @@ pub struct ToolCallingConfig {
     pub strategy: ToolCallingStrategy,
 }
 
+impl ToolCallingConfig {
+    /// Overlays the legacy aliases from a session's own stored provider options. Never apply
+    /// a merged workspace provider-options map: those tiers were resolved at config load.
+    pub fn apply_session_provider_options(&mut self, options: &Map<String, Value>) {
+        if let Some(b) = options.get("codeMode").and_then(Value::as_bool) {
+            self.code_mode = b;
+        }
+        if let Some(b) = options.get("deferredToolSearch").and_then(Value::as_bool) {
+            self.deferred_tool_search = b;
+        }
+        if let Some(s) = options
+            .get("toolCallingStrategy")
+            .and_then(Value::as_str)
+            .and_then(ToolCallingStrategy::parse)
+        {
+            self.strategy = s;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserProfile {

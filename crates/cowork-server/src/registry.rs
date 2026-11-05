@@ -3050,49 +3050,10 @@ impl ServerRuntimeState {
             config_obj["providerOptions"] = Value::Object(po);
         }
         let mut effective_tc = cfg.tool_calling.clone();
-        if let Some(po) = session_po {
-            if let Some(b) = po.get("codeMode").and_then(Value::as_bool) {
-                effective_tc.code_mode = b;
-            }
-            if let Some(b) = po.get("deferredToolSearch").and_then(Value::as_bool) {
-                effective_tc.deferred_tool_search = b;
-            }
-            if let Some(s) = po
-                .get("toolCallingStrategy")
-                .and_then(Value::as_str)
-                .and_then(ToolCallingStrategy::parse)
-            {
-                effective_tc.strategy = s;
-            }
+        if let Some(overrides) = overrides {
+            crate::turn_runner::apply_session_tool_calling_overrides(&mut effective_tc, overrides);
         }
-        if let Some(ovr) = overrides {
-            if let Some(b) = ovr.get("codeMode").and_then(Value::as_bool) {
-                effective_tc.code_mode = b;
-            }
-            if let Some(b) = ovr.get("deferredToolSearch").and_then(Value::as_bool) {
-                effective_tc.deferred_tool_search = b;
-            }
-            if let Some(tc_obj) = ovr.get("toolCalling").and_then(Value::as_object) {
-                if let Some(b) = tc_obj.get("codeMode").and_then(Value::as_bool) {
-                    effective_tc.code_mode = b;
-                }
-                if let Some(b) = tc_obj.get("deferredToolSearch").and_then(Value::as_bool) {
-                    effective_tc.deferred_tool_search = b;
-                }
-                if let Some(s) = tc_obj
-                    .get("strategy")
-                    .and_then(Value::as_str)
-                    .and_then(ToolCallingStrategy::parse)
-                {
-                    effective_tc.strategy = s;
-                }
-            }
-        }
-        config_obj["toolCalling"] = json!({
-            "codeMode": effective_tc.code_mode,
-            "deferredToolSearch": effective_tc.deferred_tool_search,
-            "strategy": effective_tc.strategy,
-        });
+        config_obj["toolCalling"] = json!(effective_tc);
         // The effective profile: the session's stored `userProfile` fields layered over the
         // workspace profile one field at a time (TS `buildNextConfig` spread the patch over
         // `effectiveUserProfile`, and `getSessionConfigEvent` emitted all three fields). The

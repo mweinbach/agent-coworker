@@ -1633,6 +1633,7 @@ impl ServerRuntimeState {
             session_yolo_override,
             prev_idle_since,
         ) = {
+            let _admission = self.turn_admission_guard(&params.thread_id)?;
             let mut live = live_arc.lock();
             if live.busy || self.active_turns.contains_key(&params.thread_id) {
                 return Err(JsonRpcLiteError::new(
@@ -1854,6 +1855,14 @@ impl ServerRuntimeState {
             }
         }
 
+        // A preflight can outlive the deletion wait. Stop before creating attachments or
+        // committing idempotency; activation also rechecks after the remaining async setup.
+        if self.is_session_deleted(&params.thread_id) {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                format!("Unknown thread: {}", params.thread_id),
+            ));
+        }
         // Re-check task locks after async preflight before committing idempotency (`routes/turn.ts` parity).
         if let Some(lock) = self.get_session_task_lock(&params.thread_id) {
             return Err(JsonRpcLiteError::with_data(
@@ -2023,13 +2032,6 @@ impl ServerRuntimeState {
                 .with_yolo(effective_yolo)
                 .with_file_change_approval(require_file_approval),
         );
-        if let Some(previous) = self
-            .interaction_managers
-            .insert(params.thread_id.clone(), Arc::clone(&interactions))
-        {
-            self.retire_interaction_manager(&params.thread_id, previous);
-        }
-
         let steer = Arc::new(SteerCoordinator::new(
             &params.thread_id,
             &turn_id,
@@ -2291,16 +2293,27 @@ impl ServerRuntimeState {
         .with_tool_calling(effective_tool_calling);
         let cancel_handle = runner.cancellation_handle();
 
-        self.active_turns.insert(
-            params.thread_id.clone(),
-            ActiveTurnControl {
-                turn_id: turn_id.clone(),
-                cancel: cancel_handle,
-                steer: Arc::clone(&steer),
-                interactions: Arc::clone(&interactions),
-                mention_context,
-            },
-        );
+        {
+            let _activation = self
+                .turn_admission_guard(&params.thread_id)
+                .inspect_err(|_| materialized.rollback())?;
+            if let Some(previous) = self
+                .interaction_managers
+                .insert(params.thread_id.clone(), Arc::clone(&interactions))
+            {
+                self.retire_interaction_manager(&params.thread_id, previous);
+            }
+            self.active_turns.insert(
+                params.thread_id.clone(),
+                ActiveTurnControl {
+                    turn_id: turn_id.clone(),
+                    cancel: cancel_handle,
+                    steer: Arc::clone(&steer),
+                    interactions: Arc::clone(&interactions),
+                    mention_context,
+                },
+            );
+        }
         if reservation.commit() {
             // Interrupted during setup: the runner sees the cancellation before its first step,
             // so the turn ends `interrupted` without dispatching to the provider.
@@ -3003,9 +3016,13 @@ impl ServerRuntimeState {
                                         "model": l.model,
                                     })
                                 };
-                                let _ = rt_title
+                                if let Err(error) = rt_title
                                     .persist_live_session(&live_title, "session_info")
-                                    .await;
+                                    .await
+                                {
+                                    tracing::warn!(%error, "Could not save the generated session title");
+                                    return;
+                                }
                                 rt_title.broadcast_to_thread(
                                     &tid_title,
                                     Some(&cid_title),
@@ -3312,6 +3329,15 @@ impl ServerRuntimeState {
         result
     }
 
+    /// Flag setup before checking `active_turns`: activation installs the runner before
+    /// removing and reading this flag, so one phase always receives the interrupt.
+    pub(crate) fn interrupt_turn_setup(&self, thread_id: &str) -> bool {
+        self.turn_setup_interrupts
+            .get(thread_id)
+            .map(|flag| flag.store(true, std::sync::atomic::Ordering::SeqCst))
+            .is_some()
+    }
+
     pub fn handle_turn_interrupt(
         &self,
         params: &TurnInterruptParams,
@@ -3324,14 +3350,7 @@ impl ServerRuntimeState {
         {
             interrupted_children = agent_ctrl.interrupt_running_children();
         }
-        // A reserved turn still in setup has no `active_turns` entry yet: flag it so it ends
-        // before its first step. Flag first, then check `active_turns`: `turn/start` installs
-        // `active_turns` before it reads the flag, so one of the two always sees this interrupt.
-        let interrupted_in_setup = self
-            .turn_setup_interrupts
-            .get(&params.thread_id)
-            .map(|flag| flag.store(true, std::sync::atomic::Ordering::SeqCst))
-            .is_some();
+        let interrupted_in_setup = self.interrupt_turn_setup(&params.thread_id);
         if let Some(ctrl) = self.active_turns.get(&params.thread_id) {
             ctrl.cancel.interrupt("Turn interrupted by user");
             ctrl.steer.interrupt_codex_if_bound();

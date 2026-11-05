@@ -736,6 +736,7 @@ impl ServerRuntimeState {
     }
 
     pub(crate) fn interrupt_session_for_quiesce(&self, session_id: &str, reason: &str) {
+        self.interrupt_turn_setup(session_id);
         if let Some(ctrl) = self.active_turns.get(session_id) {
             ctrl.cancel.interrupt(reason);
             ctrl.steer.interrupt_codex_if_bound();

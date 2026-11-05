@@ -362,6 +362,25 @@ pub struct SessionFileUploadParams {
 pub struct SessionDeleteParams {
     pub cwd: Option<String>,
     pub target_session_id: String,
+    // Only omission permits an unconditional delete. In particular, null must fail closed.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_archive_condition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String", length(min = 1))]
+    pub if_archived_at: Option<String>,
+}
+
+fn deserialize_archive_condition<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if value.is_empty() {
+        return Err(serde::de::Error::custom("ifArchivedAt cannot be empty"));
+    }
+    Ok(Some(value))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

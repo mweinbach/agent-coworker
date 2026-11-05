@@ -721,7 +721,7 @@ pub struct ServerRuntimeState {
     /// Sessions deleted (or being deleted) by `cowork/session/delete`. Session ids are never
     /// reused, so a tombstone makes late writers (a cancelled turn's final persist, title or
     /// memory jobs) no-ops instead of resurrecting the deleted rows.
-    pub(crate) deleted_sessions: DashMap<String, ()>,
+    deleted_sessions: RwLock<HashSet<String>>,
     /// Per-thread advanced-memory generation queue (TS `AgentSession.memoryGenerationQueue`).
     /// An entry exists only while a generation holds or waits on it; the last guard to release
     /// removes it (see `MemoryGenerationGuard`).
@@ -918,7 +918,7 @@ impl ServerRuntimeState {
             codex_pool: Arc::new(cowork_providers::codex_app_server::CodexAppServerPool::new()),
             pending_codex_logins: DashMap::new(),
             active_turns: DashMap::new(),
-            deleted_sessions: DashMap::new(),
+            deleted_sessions: RwLock::new(HashSet::new()),
             memory_generation_locks: DashMap::new(),
             interaction_managers: DashMap::new(),
             retired_interaction_managers: DashMap::new(),
@@ -1908,7 +1908,23 @@ impl ServerRuntimeState {
     }
 
     pub(crate) fn is_session_deleted(&self, session_id: &str) -> bool {
-        self.deleted_sessions.contains_key(session_id)
+        self.deleted_sessions.read().contains(session_id)
+    }
+
+    /// Hold across publication of a setup reservation or active runner. A delete that wins
+    /// first excludes both; one that follows publication can see and cancel the turn.
+    pub(crate) fn turn_admission_guard(
+        &self,
+        thread_id: &str,
+    ) -> Result<parking_lot::RwLockReadGuard<'_, HashSet<String>>, JsonRpcLiteError> {
+        let deleted = self.deleted_sessions.read();
+        if deleted.contains(thread_id) {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                format!("Unknown thread: {thread_id}"),
+            ));
+        }
+        Ok(deleted)
     }
 
     /// Starts a new thread or returns the existing thread bound to `(cwd, clientThreadId)`.
@@ -3660,6 +3676,16 @@ impl ServerRuntimeState {
         cwd: &Path,
         target_session_id: &str,
     ) -> Result<Value, String> {
+        self.delete_session_with_condition(cwd, target_session_id, None)
+            .await
+    }
+
+    pub(crate) async fn delete_session_with_condition(
+        &self,
+        cwd: &Path,
+        target_session_id: &str,
+        if_archived_at: Option<&str>,
+    ) -> Result<Value, String> {
         if self.task_coordinator.is_task_thread(target_session_id) {
             return Err("Task threads must be managed through the task lifecycle".to_owned());
         }
@@ -3684,9 +3710,18 @@ impl ServerRuntimeState {
         {
             return Err("Target session is outside the active workspace".to_owned());
         }
-        // Tombstone first: no new turn can load the thread and no late persist can recreate it.
-        self.deleted_sessions
-            .insert(target_session_id.to_owned(), ());
+        // On a conditional delete, atomically check the archive token and delete the tree
+        // before touching any live turns. Keep the IDs: their parent links are now gone.
+        let mut tree = vec![target_session_id.to_owned()];
+        if let Some(expected) = if_archived_at {
+            let removed = self
+                .session_db
+                .delete_session_tree(target_session_id, Some(expected))
+                .await
+                .map_err(|e| e.to_string())?;
+            tree.extend(removed.into_iter().filter(|id| id != target_session_id));
+        }
+        self.deleted_sessions.write().extend(tree.iter().cloned());
         // Signal the children now; they are awaited below once the root turn has settled.
         if let Some(ctrl) = self
             .agent_controls
@@ -3705,7 +3740,7 @@ impl ServerRuntimeState {
         // cancel and await every descendant so their final persists land before the tree's rows
         // are removed. `SessionDb` also drops late writes for deleted ids if a wait times out.
         let tree_ids = self
-            .quiesce_session_tree_for_delete(target_session_id)
+            .quiesce_session_tree_for_delete(target_session_id, tree)
             .await;
         for id in &tree_ids {
             self.journal.wait_for_idle(id).await;
@@ -3714,13 +3749,19 @@ impl ServerRuntimeState {
             self.thread_emit_gates.remove(id);
             self.session_persist_locks.remove(id);
             self.retired_interaction_managers.remove(id);
-            self.turn_setup_interrupts.remove(id);
         }
         self.creation_keys
             .retain(|_, bound_id| !tree_ids.contains(bound_id));
-        if let Err(e) = self.session_db.delete_session(target_session_id).await {
+        // Normally this is the first durable delete. For retention, sweep any final writes
+        // against the captured IDs after the turns and journal have drained.
+        if if_archived_at.is_some() {
+            self.session_db
+                .sweep_deleted_session_rows(&tree_ids)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else if let Err(e) = self.session_db.delete_session(target_session_id).await {
             for id in &tree_ids {
-                self.deleted_sessions.remove(id);
+                self.deleted_sessions.write().remove(id);
             }
             return Err(e.to_string());
         }
@@ -3736,10 +3777,12 @@ impl ServerRuntimeState {
     async fn wait_for_turns_to_settle(&self, session_ids: &[String], deadline: Instant) {
         loop {
             let notified = self.turn_settled_notify.notified();
-            let Some(busy) = session_ids
-                .iter()
-                .find(|id| self.active_turns.contains_key(id.as_str()))
-            else {
+            // In the handoff the runner is installed before its setup flag is removed.
+            // Look at setup first so we cannot miss a turn that activates between the reads.
+            let Some(busy) = session_ids.iter().find(|id| {
+                self.turn_setup_interrupts.contains_key(id.as_str())
+                    || self.active_turns.contains_key(id.as_str())
+            }) else {
                 return;
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3757,15 +3800,18 @@ impl ServerRuntimeState {
     /// Tombstones `root` and all its live and persisted descendants, cancels their child agents
     /// and turns, and waits (bounded) until each child's loop has stored its final state.
     /// Returns the whole tree, `root` first.
-    async fn quiesce_session_tree_for_delete(&self, root: &str) -> Vec<String> {
+    async fn quiesce_session_tree_for_delete(
+        &self,
+        root: &str,
+        mut tree: Vec<String>,
+    ) -> Vec<String> {
         let deadline = Instant::now() + DELETE_SESSION_SETTLE_TIMEOUT;
-        let mut tree = vec![root.to_owned()];
         let mut seen: HashSet<String> = tree.iter().cloned().collect();
         let mut next = 0;
         while next < tree.len() {
             let session_id = tree[next].clone();
             next += 1;
-            self.deleted_sessions.insert(session_id.clone(), ());
+            self.deleted_sessions.write().insert(session_id.clone());
             if session_id != root {
                 self.interrupt_session_for_quiesce(&session_id, "Chat deleted");
             }

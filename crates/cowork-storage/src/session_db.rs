@@ -687,11 +687,34 @@ impl SessionDb {
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<()> {
-        let sid = session_id.to_string();
+        self.delete_session_tree(session_id, None).await.map(drop)
+    }
+
+    /// Checks the archive token (when supplied) and removes the tree in one transaction.
+    /// Returns its IDs so callers can still retire cached descendants after the links are gone.
+    pub async fn delete_session_tree(
+        &self,
+        session_id: &str,
+        if_archived_at: Option<&str>,
+    ) -> Result<Vec<String>> {
         self.write_coordinator
-            .run_exclusive("delete_session", || async move {
+            .run_exclusive("delete_session", || async {
                 self.with_rw_conn_mut(|conn| {
                     let tx = conn.transaction()?;
+                    if let Some(expected) = if_archived_at {
+                        let matches: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sessions s
+                             JOIN thread_metadata m ON m.thread_id = s.session_id
+                             WHERE s.session_id = ?1 AND m.archived = 1 AND m.archived_at = ?2)",
+                            params![session_id, expected],
+                            |row| row.get(0),
+                        )?;
+                        if !matches {
+                            return Err(StorageError::Conflict(
+                                "Session is no longer archived at ifArchivedAt".to_owned(),
+                            ));
+                        }
+                    }
                     let tree_ids: Vec<String> = {
                         let mut stmt = tx.prepare(
                             "WITH RECURSIVE session_tree(session_id) AS (
@@ -702,38 +725,56 @@ impl SessionDb {
                              )
                              SELECT session_id FROM session_tree",
                         )?;
-                        let mapped = stmt.query_map(params![sid], |r| r.get::<_, String>(0))?;
-                        let mut v = Vec::new();
-                        for item in mapped {
-                            v.push(item?);
-                        }
-                        v
+                        let mapped = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+                        mapped.collect::<rusqlite::Result<_>>()?
                     };
-                    for id in &tree_ids {
-                        tx.execute(
-                            "DELETE FROM thread_journal_events WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM thread_journal_failures WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM thread_metadata WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM thread_creation_keys WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute("DELETE FROM sessions WHERE session_id = ?1", params![id])?;
-                    }
-                    tx.commit()?;
-                    self.deleted_session_ids.lock().extend(tree_ids);
-                    Ok(())
+                    self.delete_session_rows(tx, &tree_ids)?;
+                    Ok(tree_ids)
                 })
             })
             .await
+    }
+
+    /// Drains any late writes for a retired tree; never discovers extra targets on this pass.
+    pub async fn sweep_deleted_session_rows(&self, tree_ids: &[String]) -> Result<()> {
+        self.write_coordinator
+            .run_exclusive("sweep_deleted_session_rows", || async {
+                self.with_rw_conn_mut(|conn| {
+                    self.delete_session_rows(conn.transaction()?, tree_ids)
+                })
+            })
+            .await
+    }
+
+    fn delete_session_rows(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        tree_ids: &[String],
+    ) -> Result<()> {
+        for id in tree_ids {
+            tx.execute(
+                "DELETE FROM thread_journal_events WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM thread_journal_failures WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM thread_metadata WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM thread_creation_keys WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute("DELETE FROM sessions WHERE session_id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        self.deleted_session_ids
+            .lock()
+            .extend(tree_ids.iter().cloned());
+        Ok(())
     }
 
     pub fn get_messages(
@@ -1086,10 +1127,11 @@ impl SessionDb {
                     };
                     let updated_at = patch.updated_at.unwrap_or_else(now_iso_millis);
 
-                    conn.execute(
+                    let changed = conn.execute(
                         "INSERT INTO thread_metadata (
                            thread_id, pinned, pinned_at, archived, archived_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ) SELECT ?1, ?2, ?3, ?4, ?5, ?6
+                           WHERE EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1)
                          ON CONFLICT(thread_id) DO UPDATE SET
                            pinned = excluded.pinned,
                            pinned_at = excluded.pinned_at,
@@ -1106,6 +1148,11 @@ impl SessionDb {
                         ],
                     )?;
 
+                    // A restore queued behind a successful delete cannot recreate metadata or
+                    // report success against a stale live session in another server process.
+                    if changed == 0 {
+                        return Err(StorageError::NotFound(patch.thread_id));
+                    }
                     Ok(PersistedThreadMetadata {
                         thread_id: patch.thread_id,
                         pinned: next_pinned,

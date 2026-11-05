@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -526,9 +526,10 @@ async fn resolved_request_receipt_survives_the_next_turn() {
 
 #[derive(Clone, Default)]
 struct LmStudioMock {
-    /// Delay for the OpenAI-compatible `/v1/models` probe (the turn's reachability gate).
-    probe_delay_ms: Arc<AtomicU64>,
+    /// Hold the next OpenAI-compatible `/v1/models` probe (the turn's reachability gate).
+    hold_probe: Arc<AtomicBool>,
     probe_started: Arc<Notify>,
+    release_probe: Arc<Notify>,
     /// Ordered `load`/`unload`/`chat` calls.
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     chat_requests: Arc<AtomicUsize>,
@@ -548,10 +549,9 @@ async fn start_lmstudio_mock(iso: &mut Iso, loaded_context_length: u64) -> LmStu
             get(move || {
                 let probe = probe.clone();
                 async move {
-                    probe.probe_started.notify_one();
-                    let delay = probe.probe_delay_ms.load(Ordering::SeqCst);
-                    if delay > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    if probe.hold_probe.swap(false, Ordering::SeqCst) {
+                        probe.probe_started.notify_one();
+                        probe.release_probe.notified().await;
                     }
                     json_response(json!({
                         "object": "list",
@@ -644,7 +644,7 @@ async fn interrupt_during_turn_setup_stops_the_turn_before_the_provider() {
     let mut ws = connect(server.ws_url()).await;
     let thread_id = start_thread(&mut ws, &iso.cwd(), "lmstudio", LMS_MODEL).await;
 
-    lms.probe_delay_ms.store(1_500, Ordering::SeqCst);
+    lms.hold_probe.store(true, Ordering::SeqCst);
     let probe_started = lms.probe_started.notified();
     send(
         &mut ws,
@@ -673,6 +673,7 @@ async fn interrupt_during_turn_setup_stops_the_turn_before_the_provider() {
         json!(true),
         "an interrupt during setup must be acknowledged: {interrupted}"
     );
+    lms.release_probe.notify_one();
 
     let started = wait_for(&mut ws, &mut frames, Duration::from_secs(15), |f| {
         f.get("method").is_none() && f["id"] == "turn-slow"
@@ -695,6 +696,57 @@ async fn interrupt_during_turn_setup_stops_the_turn_before_the_provider() {
         "a turn interrupted during setup must not reach the provider"
     );
 
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_during_turn_setup_rejects_start_before_inference() {
+    let mut iso = Iso::new("cowork-setup-delete-");
+    let lms = start_lmstudio_mock(&mut iso, 4096).await;
+    let server = start_server(iso.options(true)).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread(&mut ws, &iso.cwd(), "lmstudio", LMS_MODEL).await;
+
+    lms.hold_probe.store(true, Ordering::SeqCst);
+    send(
+        &mut ws,
+        json!({
+            "id": "start-held", "method": "turn/start",
+            "params": { "threadId": thread_id, "input": "Say hi" }
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), lms.probe_started.notified())
+        .await
+        .expect("turn setup never reached the probe");
+
+    // Drive delete to its settlement wait while the reserved turn has no active runner.
+    let runtime = server.runtime();
+    let mut deletion = Box::pin(runtime.delete_session(&iso.workspace, &thread_id));
+    assert!(futures_util::poll!(&mut deletion).is_pending());
+    assert!(runtime.load_thread(&thread_id).is_none(), "not tombstoned");
+    assert!(
+        runtime.get_live_thread(&thread_id).is_some(),
+        "delete removed the reserved session before setup settled"
+    );
+    lms.release_probe.notify_one();
+    let deleted = deletion.await.unwrap();
+    assert_eq!(deleted["type"], "session_deleted");
+
+    let response = wait_for(&mut ws, &mut Vec::new(), Duration::from_secs(15), |f| {
+        f.get("method").is_none() && f["id"] == "start-held"
+    })
+    .await
+    .expect("turn/start never answered");
+    assert_eq!(
+        response["error"]["message"],
+        format!("Unknown thread: {thread_id}")
+    );
+    assert!(
+        lms.calls.lock().unwrap().is_empty(),
+        "no model load, unload, or inference after delete"
+    );
+    assert!(runtime.get_live_thread(&thread_id).is_none());
     server.shutdown().await;
 }
 

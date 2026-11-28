@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::{El, GrowthSpec, ImageCache, ScrollSpec, Tx, col, memo, row};
+use rune::{El, ImageCache, ScrollSpec, Tx, col, memo, row};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, scroll_bar};
 
 use crate::state::{AppState, ChatInteraction, FeedItem, FeedMessageRole, ThreadAgentSummary};
@@ -425,13 +425,14 @@ fn compute_shared_row_version(s: &AppState, t: &ThemeTokens, props: &ChatFeedPro
     let ds = &s.desktop_settings;
     (
         t.dark,
-        ds.reduced_transparency,
-        ds.high_contrast,
+        s.effective_reduced_transparency(),
+        s.effective_high_contrast(),
         ds.accent_palette,
+        ds.motion_style,
     )
         .hash(&mut h);
     (
-        ds.reduce_motion,
+        s.effective_reduce_motion(),
         s.ui_scale.to_bits(),
         s.services.waker.is_some(),
     )
@@ -782,7 +783,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         .pt(20.0)
         .pb(20.0)
         .gap(14.0)
-        .growth(GrowthSpec::default())
+        .growth(s.motion_tokens().growth_spec())
         .virtual_rows(
             row_count,
             est_row_height,
@@ -827,6 +828,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         .child(scrolled);
 
     if s.chat_ui.show_jump_to_latest(props.thread_key, total_items) {
+        let motion = s.motion_tokens();
         let unseen = s.chat_ui.unseen_update_count(props.thread_key, total_items);
         let tk_jump = props.thread_key.to_string();
         let vp_jump = props.viewport_key.to_string();
@@ -839,6 +841,8 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
                 .key("jump-to-latest-wrap")
                 .pin(Some(0.0), None, Some(0.0), Some(14.0))
                 .justify_center()
+                .transition(motion.floating_pill_transition())
+                .motion_intent(motion.overshoot_intent())
                 .child(pill),
         );
     }

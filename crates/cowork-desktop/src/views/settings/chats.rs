@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, ScrollSpec, col, el, row};
+use rune::{El, ScrollSpec, col, el, row};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance};
 
 use crate::actions::{Action, ChatAction, SettingsAction};
@@ -255,7 +255,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         let rows_stack = col()
             .key("chats-archived-rows")
             .w_full()
-            .growth(GrowthSpec::default())
+            .growth(s.motion_tokens().growth_spec())
             .virtual_rows(
                 count,
                 68.0,

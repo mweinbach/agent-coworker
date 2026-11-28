@@ -1,11 +1,16 @@
 //! Full-bleed desktop split shell replacing inset card chrome so panes meet window edges cleanly.
 
-use rune::{Anim, Color, Cursor, Curve, Easing, El, Phase, Spring, Transition, Tx, col, el, row};
+use rune::{Anim, Color, Cursor, El, Phase, Spring, Transition, Tx, col, el, row};
 use rune_kit::shell::{PaneState, SIDEBAR};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 
+use crate::motion::{
+    DEFAULT_FLICK_VELOCITY, MotionTokens, VelocityTracker, release_anim, rubber_band_clamp,
+    snap_binary,
+};
 use crate::state::AppState;
 use crate::theme::layout::SHELL_TOOLBAR_HEIGHT as TOOLBAR_HEIGHT;
+use crate::views::shell::state::PaneAnimDeadline;
 
 const GRIP_WIDTH: f32 = 6.0;
 const GRIP_STEP: f32 = 8.0;
@@ -16,7 +21,7 @@ const CLUSTER_GAP: f32 = 2.0;
 const TOOLBAR_EDGE_PAD: f32 = 12.0;
 const POST_LIGHTS_GAP: f32 = 14.0;
 const TOGGLE_CONTENT_GAP: f32 = 8.0;
-const DOT_FADE_SECS: f32 = 0.15;
+const RUBBER_BAND_DIMENSION: f32 = 48.0;
 
 /// Horizontal toolbar mounted seamlessly at the top of the main column (`48`pt row).
 pub struct ShellToolbar {
@@ -89,8 +94,13 @@ struct SplitPaneSpec {
     padding: [f32; 2],
     dragging: bool,
     settled_closed: bool,
+    rubber_band_width: Option<f32>,
+    allow_flick_collapse: bool,
     access: fn(&mut AppState) -> &mut PaneState,
     drag_start: fn(&mut AppState) -> &mut Option<f32>,
+    velocity_access: Option<fn(&mut AppState) -> &mut VelocityTracker>,
+    rubber_band_access: Option<fn(&mut AppState) -> &mut Option<f32>>,
+    anim_deadline_access: Option<fn(&mut AppState) -> &mut Option<PaneAnimDeadline>>,
 }
 
 /// Full-bleed split window shell without inset frame padding or nested corner radii.
@@ -105,6 +115,8 @@ pub struct FullBleedSplit {
     toggle_shortcut: Option<String>,
     reduced_motion: bool,
     spring: Spring,
+    effects_fast: Spring,
+    interactive_spring: Spring,
     sidebar_vibrancy: Option<f32>,
     sidebar_nav: Vec<El>,
 }
@@ -123,6 +135,8 @@ impl FullBleedSplit {
             toggle_shortcut: None,
             reduced_motion: false,
             spring: crate::motion::PANE,
+            effects_fast: crate::motion::EXPRESSIVE.effects.fast,
+            interactive_spring: crate::motion::EXPRESSIVE.spatial.interactive,
             sidebar_vibrancy: None,
             sidebar_nav: Vec::new(),
         }
@@ -165,9 +179,34 @@ impl FullBleedSplit {
             padding: [0.0; 2],
             dragging,
             settled_closed: false,
+            rubber_band_width: None,
+            allow_flick_collapse: false,
             access,
             drag_start,
+            velocity_access: None,
+            rubber_band_access: None,
+            anim_deadline_access: None,
         });
+        self
+    }
+
+    /// Attaches velocity tracking, rubber-band overshoot preview, and flick-to-collapse handoff
+    /// to the leading sidebar resize grip.
+    pub(crate) fn sidebar_physics(
+        mut self,
+        rubber_band_width: Option<f32>,
+        allow_flick_collapse: bool,
+        velocity_access: fn(&mut AppState) -> &mut VelocityTracker,
+        rubber_band_access: fn(&mut AppState) -> &mut Option<f32>,
+        anim_deadline_access: fn(&mut AppState) -> &mut Option<PaneAnimDeadline>,
+    ) -> Self {
+        if let Some(sb) = &mut self.sidebar {
+            sb.rubber_band_width = rubber_band_width;
+            sb.allow_flick_collapse = allow_flick_collapse;
+            sb.velocity_access = Some(velocity_access);
+            sb.rubber_band_access = Some(rubber_band_access);
+            sb.anim_deadline_access = Some(anim_deadline_access);
+        }
         self
     }
 
@@ -203,9 +242,34 @@ impl FullBleedSplit {
             padding: [0.0; 2],
             dragging,
             settled_closed: false,
+            rubber_band_width: None,
+            allow_flick_collapse: false,
             access,
             drag_start,
+            velocity_access: None,
+            rubber_band_access: None,
+            anim_deadline_access: None,
         });
+        self
+    }
+
+    /// Attaches velocity tracking, rubber-band overshoot preview, and flick-to-collapse handoff
+    /// to the trailing inspector resize grip.
+    pub(crate) fn inspector_physics(
+        mut self,
+        rubber_band_width: Option<f32>,
+        allow_flick_collapse: bool,
+        velocity_access: fn(&mut AppState) -> &mut VelocityTracker,
+        rubber_band_access: fn(&mut AppState) -> &mut Option<f32>,
+        anim_deadline_access: fn(&mut AppState) -> &mut Option<PaneAnimDeadline>,
+    ) -> Self {
+        if let Some(insp) = &mut self.inspector {
+            insp.rubber_band_width = rubber_band_width;
+            insp.allow_flick_collapse = allow_flick_collapse;
+            insp.velocity_access = Some(velocity_access);
+            insp.rubber_band_access = Some(rubber_band_access);
+            insp.anim_deadline_access = Some(anim_deadline_access);
+        }
         self
     }
 
@@ -245,6 +309,15 @@ impl FullBleedSplit {
         self
     }
 
+    /// Configures active physics tokens (Effects S-curve dot fade, interactive rebound, and
+    /// Reduce Motion state) for the split frame.
+    pub fn motion_tokens(mut self, tokens: MotionTokens) -> Self {
+        self.reduced_motion = tokens.reduced;
+        self.effects_fast = tokens.effects.fast;
+        self.interactive_spring = tokens.spatial.interactive;
+        self
+    }
+
     /// Disables pane open/collapse spring motion when Reduce Motion is active.
     pub fn reduced_motion(mut self, reduced: bool) -> Self {
         self.reduced_motion = reduced;
@@ -269,6 +342,16 @@ impl FullBleedSplit {
         } else {
             width_spring.into()
         };
+        let dot_fade: Anim = if self.reduced_motion {
+            Anim::INSTANT
+        } else {
+            self.effects_fast.into()
+        };
+        let interactive_spring = if self.reduced_motion {
+            Spring::NONE
+        } else {
+            self.interactive_spring
+        };
 
         let collapsed_toggle_x = if self.titlebar_inset > 0.0 {
             self.titlebar_inset + POST_LIGHTS_GAP
@@ -289,6 +372,7 @@ impl FullBleedSplit {
                 collapsed_toggle_x,
                 self.unread,
                 self.toggle_shortcut.as_deref(),
+                dot_fade,
                 nav,
             )
         });
@@ -316,6 +400,7 @@ impl FullBleedSplit {
                 sb,
                 true,
                 width_spring,
+                interactive_spring,
                 fade_anim,
                 vibrancy,
                 k,
@@ -327,6 +412,7 @@ impl FullBleedSplit {
                 insp,
                 false,
                 width_spring,
+                interactive_spring,
                 fade_anim,
                 None,
                 k,
@@ -341,6 +427,8 @@ impl FullBleedSplit {
             .min_w(0.0)
             .min_h(0.0)
             .h_full()
+            .motion(width_spring)
+            .hold_landing_width()
             .child(self.main.grow(1.0).min_h(0.0));
 
         let mut below = row()
@@ -400,6 +488,7 @@ fn build_floating_toggle(
     x: f32,
     unread: bool,
     shortcut: Option<&str>,
+    dot_fade: Anim,
     nav: Vec<El>,
 ) -> El {
     let open = sb.state.is_open();
@@ -427,11 +516,10 @@ fn build_floating_toggle(
             .size(7.0, 7.0)
             .radius(3.5)
             .fill(k.c.bg_accent);
-        let fade = Curve::tween(DOT_FADE_SECS, Easing::EASE_IN_OUT);
         toggle_el = toggle_el.child(
             dot.absolute(TOGGLE_SIDE - 5.0, -2.0)
                 .opacity(if open { 0.0 } else { 1.0 })
-                .opacity_motion(fade),
+                .opacity_motion(dot_fade),
         );
     }
 
@@ -448,18 +536,31 @@ fn build_floating_toggle(
         .children(nav)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pane_slot(
     key: &'static str,
     pane: SplitPaneSpec,
     leading: bool,
     width_spring: Spring,
+    interactive_spring: Spring,
     fade_anim: Anim,
     vibrancy: Option<f32>,
     k: &Kit,
 ) -> El {
     let s = pane.state;
     let open = s.is_open();
-    let w = s.width();
+    let shown_w = if pane.dragging {
+        pane.rubber_band_width.unwrap_or_else(|| s.shown_width())
+    } else {
+        s.shown_width()
+    };
+    let content_w = if pane.dragging {
+        pane.rubber_band_width
+            .map(|rb| rb.max(s.min_width()))
+            .unwrap_or_else(|| s.width())
+    } else {
+        s.width()
+    };
     let sign = if leading { 1.0 } else { -1.0 };
 
     if !open && !pane.dragging && pane.settled_closed {
@@ -492,7 +593,7 @@ fn build_pane_slot(
 
     let mut content_col = col()
         .key("pane-content")
-        .w(w)
+        .w(content_w)
         .h_full()
         .pl(pane.padding[0])
         .pr(pane.padding[1]);
@@ -552,7 +653,7 @@ fn build_pane_slot(
         .key(key)
         .role("region")
         .label(if leading { "Sidebar" } else { "Inspector" })
-        .w(s.shown_width())
+        .w(shown_w)
         .h_full()
         .motion(width_spring)
         .clip_soft(0.0);
@@ -622,6 +723,10 @@ fn build_pane_slot(
     if open || pane.dragging {
         let access = pane.access;
         let drag_start = pane.drag_start;
+        let velocity_access = pane.velocity_access;
+        let rubber_band_access = pane.rubber_band_access;
+        let anim_deadline_access = pane.anim_deadline_access;
+        let allow_flick_collapse = pane.allow_flick_collapse;
         let mut grip = el()
             .key(if leading {
                 "sidebar-grip"
@@ -650,22 +755,102 @@ fn build_pane_slot(
                 Phase::Down => {
                     let w = (access)(app).width();
                     *(drag_start)(app) = Some(w);
+                    if let Some(rb) = rubber_band_access {
+                        *(rb)(app) = None;
+                    }
+                    if let Some(vel) = velocity_access {
+                        let tracker = (vel)(app);
+                        tracker.reset();
+                        tracker.push(d.x, d.y, tx.clock());
+                    }
                 }
                 Phase::Move => {
                     tx.instant();
+                    if let Some(vel) = velocity_access {
+                        (vel)(app).push(d.x, d.y, tx.clock());
+                    }
                     if let Some(start) = *(drag_start)(app) {
-                        (access)(app).drag_to(start + sign * d.dx);
+                        let raw = start + sign * d.dx;
+                        let (min, max) = {
+                            let p = (access)(app);
+                            (p.min_width(), p.max_width())
+                        };
+                        if let Some(rb) = rubber_band_access {
+                            if raw < min || raw > max {
+                                let clamped_visual =
+                                    rubber_band_clamp(raw, min, max, RUBBER_BAND_DIMENSION)
+                                        .max(0.0);
+                                let p = (access)(app);
+                                p.set_open(true);
+                                p.set_width(raw.clamp(min, max));
+                                *(rb)(app) = Some(clamped_visual);
+                            } else {
+                                *(rb)(app) = None;
+                                (access)(app).drag_to(raw);
+                            }
+                        } else {
+                            (access)(app).drag_to(raw);
+                        }
                     }
                 }
                 Phase::Up => {
-                    if d.cancelled()
-                        && let Some(start) = *(drag_start)(app)
-                    {
-                        let p = (access)(app);
-                        p.set_open(true);
-                        p.set_width(start);
+                    let start = (drag_start)(app).take();
+                    let prev_rb = rubber_band_access.and_then(|rb| (rb)(app).take());
+                    let signed_vel = velocity_access
+                        .map(|vel| {
+                            let tracker = (vel)(app);
+                            let (vx, _) = tracker.velocity_at(Some(tx.clock()));
+                            tracker.reset();
+                            vx * sign
+                        })
+                        .unwrap_or(0.0);
+
+                    if d.cancelled() {
+                        if let Some(start) = start {
+                            let p = (access)(app);
+                            p.set_open(true);
+                            p.set_width(start);
+                        }
+                        return;
                     }
-                    *(drag_start)(app) = None;
+
+                    let motion = app.motion_tokens();
+                    let (min, rest_width, is_open_now) = {
+                        let p = (access)(app);
+                        (p.min_width(), p.width(), p.is_open())
+                    };
+                    let shown = prev_rb.unwrap_or(rest_width);
+
+                    let should_collapse = allow_flick_collapse
+                        && is_open_now
+                        && ((prev_rb.is_some_and(|rb| rb < min)
+                            && !snap_binary(shown, signed_vel, 0.0, min, DEFAULT_FLICK_VELOCITY))
+                            || (shown <= min + 48.0 && signed_vel <= -DEFAULT_FLICK_VELOCITY));
+
+                    if should_collapse {
+                        (access)(app).set_open(false);
+                        let pane_spring = motion.pane_spring_for_width(shown.max(min));
+                        let settle = motion.pane_settle_secs(shown.max(min));
+                        if let Some(dl) = anim_deadline_access
+                            && settle > 0.0
+                        {
+                            *(dl)(app) =
+                                Some(PaneAnimDeadline::after(app.app_elapsed_secs, settle));
+                            if app.app_elapsed_secs > 0.0 {
+                                tx.wake_at(app.app_elapsed_secs + settle);
+                            }
+                        }
+                        tx.motion_curve(release_anim(pane_spring, signed_vel, shown, 0.0));
+                    } else if let Some(rb) = prev_rb
+                        && (rb - rest_width).abs() > 0.5
+                    {
+                        let rebound = if motion.reduced {
+                            Spring::NONE
+                        } else {
+                            interactive_spring
+                        };
+                        tx.motion_curve(release_anim(rebound, signed_vel, rb, rest_width));
+                    }
                 }
             })
             .on_double_press(move |app: &mut AppState| {

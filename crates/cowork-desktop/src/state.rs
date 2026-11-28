@@ -1708,6 +1708,8 @@ pub struct DesktopSettings {
     pub theme: ThemePreference,
     #[serde(default)]
     pub accent_palette: AccentPalette,
+    #[serde(default)]
+    pub motion_style: crate::motion::MotionStyle,
     pub reduced_transparency: bool,
     pub high_contrast: bool,
     pub reduce_motion: bool,
@@ -1730,6 +1732,7 @@ impl Default for DesktopSettings {
         Self {
             theme: ThemePreference::System,
             accent_palette: AccentPalette::default(),
+            motion_style: crate::motion::MotionStyle::default(),
             reduced_transparency: false,
             high_contrast: false,
             reduce_motion: false,
@@ -2020,6 +2023,11 @@ pub struct AppState {
     /// Set when navigation swaps the main pane (another thread or view); `poll_app` answers with
     /// `Tx::settle` so the new pane lands on one frame instead of animating its rows in.
     pub(crate) settle_after_navigation: bool,
+    /// Armed on live Light/Dark, Accent, or contrast changes so the triggering commit crossfades
+    /// surfaces smoothly in premultiplied OKLab via `Tx::color_motion`.
+    pub(crate) pending_color_motion: Option<rune::Spring>,
+    /// True once the initial frame has presented; prevents theme color-blending on startup.
+    pub(crate) visual_bootstrapped: bool,
     /// True when started under a static Rune `--scene`; prevents `NativeReady` from overwriting scene state.
     pub scene_mode: bool,
     /// Wall-clock Unix epoch seconds for timestamps, relative age labels, and timers.
@@ -2193,6 +2201,8 @@ impl Default for AppState {
             menu_platform_override: None,
             pending_menu_command: None,
             settle_after_navigation: false,
+            pending_color_motion: None,
+            visual_bootstrapped: false,
             scene_mode: false,
             now_secs: 0.0,
             app_elapsed_secs: 0.0,
@@ -2257,6 +2267,43 @@ impl AppState {
     pub fn effective_dark(&self, system_dark: bool) -> bool {
         let os_dark = self.system_dark_override.unwrap_or(system_dark);
         self.desktop_settings.theme.is_dark(os_dark)
+    }
+
+    /// True when either Desktop Settings or the live OS accessibility setting enables Reduce Motion.
+    pub fn effective_reduce_motion(&self) -> bool {
+        self.desktop_settings.reduce_motion || self.shell_ui.os_accessibility.reduced_motion.get()
+    }
+
+    /// True when either Desktop Settings or the live OS accessibility setting enables Reduced Transparency.
+    pub fn effective_reduced_transparency(&self) -> bool {
+        self.desktop_settings.reduced_transparency
+            || self.shell_ui.os_accessibility.reduced_transparency.get()
+    }
+
+    /// True when either Desktop Settings or the live OS accessibility setting enables Increased Contrast.
+    pub fn effective_high_contrast(&self) -> bool {
+        self.desktop_settings.high_contrast || self.shell_ui.os_accessibility.high_contrast.get()
+    }
+
+    /// Active physics-based motion token set resolved from user style and effective Reduce Motion.
+    pub fn motion_tokens(&self) -> crate::motion::MotionTokens {
+        crate::motion::MotionTokens::resolve(
+            self.desktop_settings.motion_style,
+            self.effective_reduce_motion(),
+        )
+    }
+
+    /// Arms a critically damped premultiplied-OKLab color crossfade for the next visual commit
+    /// when changing themes/palettes at runtime (skipped on boot and under Reduce Motion).
+    pub(crate) fn arm_theme_color_motion(&mut self) {
+        if (self.visual_bootstrapped || self.shell_ui.os_accessibility.has_presented())
+            && !self.effective_reduce_motion()
+        {
+            let spring = self.motion_tokens().effects.theme_blend;
+            if spring != rune::Spring::NONE {
+                self.pending_color_motion = Some(spring);
+            }
+        }
     }
 
     pub fn active_workspace(&self) -> Option<&WorkspaceRecord> {
@@ -6111,11 +6158,16 @@ impl AppState {
         true
     }
 
-    /// Applies any pending navigation settle to `tx` so view, thread, task, and settings page
-    /// swaps land on the triggering frame instead of animating for one frame until `poll_app`.
+    /// Applies any pending navigation settle or OKLab theme color-motion to `tx` so view, thread,
+    /// task, and settings page swaps land on the triggering frame and live theme changes glide
+    /// smoothly along the critically damped Effects S-curve.
     pub fn take_navigation_settle(&mut self, tx: &mut rune::Tx) -> bool {
         if std::mem::take(&mut self.settle_after_navigation) {
+            self.pending_color_motion = None;
             tx.settle();
+            true
+        } else if let Some(spring) = self.pending_color_motion.take() {
+            tx.color_motion(spring);
             true
         } else {
             false
@@ -6687,9 +6739,12 @@ impl AppState {
                 self.quick_chat_open = open;
             }
             ShellAction::SetTheme(theme) => {
-                self.desktop_settings.theme = theme;
-                self.bump_settings_rev();
-                self.persist_state();
+                if self.desktop_settings.theme != theme {
+                    self.desktop_settings.theme = theme;
+                    self.arm_theme_color_motion();
+                    self.bump_settings_rev();
+                    self.persist_state();
+                }
             }
             ShellAction::PushToast {
                 key,
@@ -6971,6 +7026,14 @@ impl AppState {
         std::mem::swap(
             &mut self.settle_after_navigation,
             &mut other.settle_after_navigation,
+        );
+        std::mem::swap(
+            &mut self.pending_color_motion,
+            &mut other.pending_color_motion,
+        );
+        std::mem::swap(
+            &mut self.visual_bootstrapped,
+            &mut other.visual_bootstrapped,
         );
         std::mem::swap(&mut self.now_secs, &mut other.now_secs);
         std::mem::swap(&mut self.app_elapsed_secs, &mut other.app_elapsed_secs);
@@ -9040,7 +9103,14 @@ impl AppState {
         match action {
             SettingsAction::UpdateDesktopSettings(settings) => {
                 let prev_days = self.desktop_settings.archived_chats_auto_delete_days;
+                let visual_changed = settings.theme != self.desktop_settings.theme
+                    || settings.accent_palette != self.desktop_settings.accent_palette
+                    || settings.high_contrast != self.desktop_settings.high_contrast
+                    || settings.reduced_transparency != self.desktop_settings.reduced_transparency;
                 self.desktop_settings = settings;
+                if visual_changed {
+                    self.arm_theme_color_motion();
+                }
                 self.bump_settings_rev();
                 if self.desktop_settings.archived_chats_auto_delete_days > 0
                     && self.desktop_settings.archived_chats_auto_delete_days != prev_days
@@ -9052,6 +9122,14 @@ impl AppState {
             SettingsAction::SetAccentPalette(palette) => {
                 if self.desktop_settings.accent_palette != palette {
                     self.desktop_settings.accent_palette = palette;
+                    self.arm_theme_color_motion();
+                    self.bump_settings_rev();
+                    self.persist_state();
+                }
+            }
+            SettingsAction::SetMotionStyle(style) => {
+                if self.desktop_settings.motion_style != style {
+                    self.desktop_settings.motion_style = style;
                     self.bump_settings_rev();
                     self.persist_state();
                 }

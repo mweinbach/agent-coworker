@@ -204,15 +204,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
             let cur_right_overlay =
                 cur_adaptive.tier == helpers::AdaptiveTier::Narrow || cur_adaptive.right_overlay;
             s.shell_ui.last_route_view = Some(cur_route_view);
+            if was_initial_frame {
+                s.visual_bootstrapped = true;
+            }
 
             if cur_route_view == ViewId::Settings {
                 s.shell_ui.sidebar_anim_until = None;
                 s.shell_ui.inspector_anim_until = None;
             } else {
-                let suppress_pane_anim = was_initial_frame
-                    || was_route_swapped
-                    || resized
-                    || s.desktop_settings.reduce_motion;
+                let motion = s.motion_tokens();
+                let suppress_pane_anim =
+                    was_initial_frame || was_route_swapped || resized || motion.reduced;
                 let cur_sidebar_inline_open = !cur_adaptive.left_overlay && s.sidebar.is_open();
                 let cur_inspector_inline_open = !cur_canvas_max
                     && !cur_right_overlay
@@ -231,12 +233,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                     {
                         s.shell_ui.sidebar_anim_until = None;
                     } else if cur_sidebar_inline_open != s.shell_ui.sidebar_last_rendered_open {
+                        let settle_secs = motion.pane_settle_secs(s.sidebar.width());
                         s.shell_ui.sidebar_anim_until = Some(state::PaneAnimDeadline::after(
                             s.app_elapsed_secs,
-                            state::PANE_ANIM_DURATION_SECS,
+                            settle_secs,
                         ));
-                        if !cur_sidebar_inline_open && s.app_elapsed_secs > 0.0 {
-                            tx.wake_at(s.app_elapsed_secs + state::PANE_ANIM_DURATION_SECS + 0.02);
+                        if !cur_sidebar_inline_open && s.app_elapsed_secs > 0.0 && settle_secs > 0.0
+                        {
+                            tx.wake_at(s.app_elapsed_secs + settle_secs);
                         }
                     } else if s
                         .shell_ui
@@ -254,15 +258,22 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                     } else if canvas_auto_opened
                         || cur_inspector_inline_open != s.shell_ui.inspector_last_rendered_open
                     {
+                        let insp_width = if canvas_active {
+                            s.shell_ui.canvas_pane.width()
+                        } else {
+                            s.context_sidebar.width()
+                        };
+                        let settle_secs = motion.pane_settle_secs(insp_width);
                         s.shell_ui.inspector_anim_until = Some(state::PaneAnimDeadline::after(
                             s.app_elapsed_secs,
-                            state::PANE_ANIM_DURATION_SECS,
+                            settle_secs,
                         ));
                         if !canvas_auto_opened
                             && !cur_inspector_inline_open
                             && s.app_elapsed_secs > 0.0
+                            && settle_secs > 0.0
                         {
-                            tx.wake_at(s.app_elapsed_secs + state::PANE_ANIM_DURATION_SECS + 0.02);
+                            tx.wake_at(s.app_elapsed_secs + settle_secs);
                         }
                     } else if s
                         .shell_ui
@@ -291,8 +302,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
 /// Transparency, high contrast and the `COWORK_MACOS_NATIVE_GLASS=0` opt-out keep it opaque.
 pub(crate) fn sidebar_vibrancy_alpha(s: &AppState, t: &ThemeTokens) -> Option<f32> {
     if !crate::native::main_window_uses_vibrancy()
-        || s.desktop_settings.reduced_transparency
-        || s.desktop_settings.high_contrast
+        || s.effective_reduced_transparency()
+        || s.effective_high_contrast()
         || s.scene_mode
     {
         return None;
@@ -305,6 +316,7 @@ pub(crate) fn sidebar_vibrancy_alpha(s: &AppState, t: &ThemeTokens) -> Option<f3
 }
 
 fn push_left_drawer_overlay(
+    s: &AppState,
     layer: &mut Vec<El>,
     chrome: rune::ChromeInsets,
     leading_lights: f32,
@@ -312,6 +324,7 @@ fn push_left_drawer_overlay(
     sidebar_el: El,
     on_close: fn(&mut AppState),
 ) {
+    let motion = s.motion_tokens();
     let left_drawer_top = if leading_lights > 0.0 {
         chrome
             .height
@@ -325,6 +338,7 @@ fn push_left_drawer_overlay(
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(t.scrim)
             .items_start()
+            .transition(motion.scrim_transition())
             .modal(true, on_close)
             .child(
                 el().key("adaptive-left-drawer-panel")
@@ -333,6 +347,8 @@ fn push_left_drawer_overlay(
                     .min_h(0.0)
                     .pt(left_drawer_top)
                     .fill(t.popover_bg)
+                    .transition(motion.drawer_transition(rune::Edge::Leading))
+                    .motion_intent(motion.overshoot_intent())
                     .child(sidebar_el)
                     .child(
                         el().key("adaptive-left-drawer-divider")
@@ -420,7 +436,7 @@ fn build_settings_frame(
     let mut split = FullBleedSplit::new(layout.main).toolbar(toolbar);
     if narrow {
         if s.settings_ui.mobile_nav_open {
-            push_left_drawer_overlay(layer, chrome, leading_lights, t, layout.sidebar, |s| {
+            push_left_drawer_overlay(s, layer, chrome, leading_lights, t, layout.sidebar, |s| {
                 s.settings_ui.mobile_nav_open = false;
             });
         }
@@ -432,6 +448,13 @@ fn build_settings_frame(
                 |s: &mut AppState| &mut s.settings_ui.nav_pane,
                 |s: &mut AppState| &mut s.shell_ui.sidebar_resize_start_width,
                 layout.sidebar,
+            )
+            .sidebar_physics(
+                s.shell_ui.sidebar_rubber_band_width,
+                false,
+                |s: &mut AppState| &mut s.shell_ui.sidebar_velocity,
+                |s: &mut AppState| &mut s.shell_ui.sidebar_rubber_band_width,
+                |s: &mut AppState| &mut s.shell_ui.sidebar_anim_until,
             )
             .sidebar_padding(4.0, 4.0);
     }
@@ -454,8 +477,8 @@ fn build_settings_frame(
         .hide_sidebar_toggle()
         .titlebar_inset(leading_lights)
         .sidebar_vibrancy(sidebar_vibrancy_alpha(s, t))
+        .motion_tokens(s.motion_tokens())
         .spring(Spring::NONE)
-        .reduced_motion(s.desktop_settings.reduce_motion)
         .build(k)
 }
 
@@ -481,6 +504,7 @@ fn build_workspace_split_frame(
         .last_route_view
         .is_some_and(|prev| prev != route_view);
 
+    let motion = s.motion_tokens();
     let sidebar_open = s.sidebar.is_open();
     let sidebar_dragging = s.shell_ui.sidebar_resize_start_width.is_some();
     let sidebar_inline_open = !adaptive.left_overlay && sidebar_open;
@@ -492,7 +516,7 @@ fn build_workspace_split_frame(
         && !route_swapped
         && !adaptive.left_overlay
         && !sidebar_dragging
-        && !s.desktop_settings.reduce_motion
+        && !motion.reduced
         && (sidebar_toggled_now
             || s.shell_ui
                 .sidebar_anim_until
@@ -529,7 +553,7 @@ fn build_workspace_split_frame(
         && !canvas_maximized
         && !right_is_overlay
         && !inspector_dragging
-        && !s.desktop_settings.reduce_motion
+        && !motion.reduced
         && (inspector_toggled_now
             || s.shell_ui
                 .inspector_anim_until
@@ -618,7 +642,7 @@ fn build_workspace_split_frame(
 
     if adaptive.left_overlay {
         if let Some(sb_el) = sidebar_el {
-            push_left_drawer_overlay(layer, chrome, leading_lights, t, sb_el, |s| {
+            push_left_drawer_overlay(s, layer, chrome, leading_lights, t, sb_el, |s| {
                 s.shell_ui.left_overlay_open = false;
             });
         }
@@ -630,6 +654,13 @@ fn build_workspace_split_frame(
                 |s: &mut AppState| &mut s.sidebar,
                 |s: &mut AppState| &mut s.shell_ui.sidebar_resize_start_width,
                 sb_el,
+            )
+            .sidebar_physics(
+                s.shell_ui.sidebar_rubber_band_width,
+                true,
+                |s: &mut AppState| &mut s.shell_ui.sidebar_velocity,
+                |s: &mut AppState| &mut s.shell_ui.sidebar_rubber_band_width,
+                |s: &mut AppState| &mut s.shell_ui.sidebar_anim_until,
             )
             .sidebar_settled_closed(sidebar_settled_closed)
             .sidebar_padding(4.0, 4.0)
@@ -656,6 +687,7 @@ fn build_workspace_split_frame(
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                         .fill(t.scrim)
                         .items_end()
+                        .transition(motion.scrim_transition())
                         .modal(true, move |s: &mut AppState| {
                             s.shell_ui.right_overlay_open = false;
                             if dismiss_canvas_key.is_some() {
@@ -670,6 +702,8 @@ fn build_workspace_split_frame(
                                 .min_h(0.0)
                                 .pt(right_drawer_top)
                                 .fill(t.popover_bg)
+                                .transition(motion.drawer_transition(rune::Edge::Trailing))
+                                .motion_intent(motion.overshoot_intent())
                                 .child(right_panel_el)
                                 .child(
                                     el().key("adaptive-right-drawer-divider")
@@ -690,6 +724,13 @@ fn build_workspace_split_frame(
                     |s: &mut AppState| &mut s.shell_ui.inspector_resize_start_width,
                     right_panel_el,
                 )
+                .inspector_physics(
+                    s.shell_ui.inspector_rubber_band_width,
+                    true,
+                    |s: &mut AppState| &mut s.shell_ui.inspector_velocity,
+                    |s: &mut AppState| &mut s.shell_ui.inspector_rubber_band_width,
+                    |s: &mut AppState| &mut s.shell_ui.inspector_anim_until,
+                )
                 .inspector_settled_closed(inspector_settled_closed);
         } else {
             split = split
@@ -699,6 +740,13 @@ fn build_workspace_split_frame(
                     |s: &mut AppState| &mut s.context_sidebar,
                     |s: &mut AppState| &mut s.shell_ui.inspector_resize_start_width,
                     right_panel_el,
+                )
+                .inspector_physics(
+                    s.shell_ui.inspector_rubber_band_width,
+                    true,
+                    |s: &mut AppState| &mut s.shell_ui.inspector_velocity,
+                    |s: &mut AppState| &mut s.shell_ui.inspector_rubber_band_width,
+                    |s: &mut AppState| &mut s.shell_ui.inspector_anim_until,
                 )
                 .inspector_settled_closed(inspector_settled_closed);
         }
@@ -716,8 +764,22 @@ fn build_workspace_split_frame(
     // Only animate pane widths while a sidebar or inspector open/collapse spring is active on
     // this route; keep OS window resizes and Chat <-> Settings swaps instant so main content
     // never spring-lags or jumps.
-    let split_spring = if sidebar_anim_active || inspector_anim_active {
-        crate::motion::PANE
+    let split_spring = if sidebar_anim_active && inspector_anim_active {
+        let insp_width = if canvas_active {
+            s.shell_ui.canvas_pane.width()
+        } else {
+            s.context_sidebar.width()
+        };
+        motion.pane_spring_for_width(s.sidebar.width().max(insp_width))
+    } else if sidebar_anim_active {
+        motion.pane_spring_for_width(s.sidebar.width())
+    } else if inspector_anim_active {
+        let insp_width = if canvas_active {
+            s.shell_ui.canvas_pane.width()
+        } else {
+            s.context_sidebar.width()
+        };
+        motion.pane_spring_for_width(insp_width)
     } else {
         Spring::NONE
     };
@@ -725,8 +787,8 @@ fn build_workspace_split_frame(
     split
         .titlebar_inset(leading_lights)
         .sidebar_vibrancy(sidebar_vibrancy_alpha(s, t))
+        .motion_tokens(motion)
         .spring(split_spring)
-        .reduced_motion(s.desktop_settings.reduce_motion)
         .build(k)
 }
 

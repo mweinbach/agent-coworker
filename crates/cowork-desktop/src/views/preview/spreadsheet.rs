@@ -7,7 +7,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use rune::{Align, El, GrowthSpec, ScrollSpec, col, el, icon, memo, row, text};
+use rune::{Align, El, ScrollSpec, col, el, icon, memo, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Cell, ControlSize, Kit, SegmentedControl, Table,
     TableColumn, TableStyle,
@@ -387,7 +387,7 @@ fn render_spreadsheet_preview_inner(
             .w_full()
             .padding(12.0)
             .gap(2.0)
-            .growth(GrowthSpec::default())
+            .growth(s.motion_tokens().growth_spec())
             .virtual_rows(
                 line_count,
                 18.0,

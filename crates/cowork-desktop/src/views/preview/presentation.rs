@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use rune::{
-    Align, Color, Cursor, El, GrowthSpec, Icon, ImageCache, Pixels, ScrollSpec, SurfaceFit,
-    TextStyle, Tx, col, el, icon, memo, row, text,
+    Align, Color, Cursor, El, Icon, ImageCache, Pixels, ScrollSpec, SurfaceFit, TextStyle, Tx, col,
+    el, icon, memo, row, text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
@@ -986,7 +986,9 @@ fn render_presentation_preview_inner(
                 k,
                 t,
             ),
-            PresentationLayoutMode::Grid => build_grid_view(&data.slides, est_w, theme_sig, k, t),
+            PresentationLayoutMode::Grid => {
+                build_grid_view(s, &data.slides, est_w, theme_sig, k, t)
+            }
         }
     };
 
@@ -1553,7 +1555,7 @@ fn build_deck_view(
             .w_full()
             .padding(8.0)
             .gap(6.0)
-            .growth(GrowthSpec::default())
+            .growth(s.motion_tokens().growth_spec())
             .virtual_rows(
                 total,
                 108.0,
@@ -1802,6 +1804,7 @@ fn build_memoized_grid_card(
 }
 
 fn build_grid_view(
+    s: &AppState,
     slides: &[PresentationSlideData],
     est_width: f32,
     theme_sig: u64,
@@ -1820,7 +1823,7 @@ fn build_grid_view(
         .w_full()
         .padding(12.0)
         .gap(12.0)
-        .growth(GrowthSpec::default())
+        .growth(s.motion_tokens().growth_spec())
         .virtual_rows(
             row_count,
             174.0,

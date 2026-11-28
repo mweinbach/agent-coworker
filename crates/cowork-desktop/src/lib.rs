@@ -868,12 +868,18 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    // Fallback for navigations triggered inside `poll_app` (menu commands, deep links, focus
-    // handoffs) or handlers without `Tx`. Input handlers settle on their own frame via
-    // `AppState::dispatch_tx` / `take_navigation_settle` so no mid-fade frame presents.
+    if state.shell_ui.os_accessibility.take_system_dark_changed()
+        && state.desktop_settings.theme == theme::ThemePreference::System
+    {
+        state.arm_theme_color_motion();
+    }
+    // Fallback for navigations and theme blends triggered inside `poll_app` (menu commands,
+    // OS dark-mode flips, deep links) or handlers without `Tx`. Input handlers apply these on
+    // their own frame via `AppState::dispatch_tx` / `take_navigation_settle`.
     if state.take_navigation_settle(tx) {
         changed = true;
     }
+    state.visual_bootstrapped = true;
     changed
 }
 
@@ -930,12 +936,25 @@ pub fn handle_global_menu_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut
 
 fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.zoom(state.ui_scale);
-    let dark = state.effective_dark(cx.system_dark());
-    theme::with_cached_kit_with_accent(
+    let os_dark = cx.system_dark();
+    state.shell_ui.os_accessibility.sync(
+        cx.system_reduced_motion(),
+        cx.system_reduced_transparency(),
+        cx.system_increased_contrast(),
+        os_dark,
+    );
+    let effective_rm = state.effective_reduce_motion();
+    let effective_rt = state.effective_reduced_transparency();
+    let effective_hc = state.effective_high_contrast();
+    cx.reduced_motion(effective_rm);
+    let dark = state.effective_dark(os_dark);
+    theme::with_cached_kit_with_options(
         dark,
-        state.desktop_settings.reduced_transparency,
-        state.desktop_settings.high_contrast,
+        effective_rt,
+        effective_hc,
         state.desktop_settings.accent_palette,
+        state.desktop_settings.motion_style,
+        effective_rm,
         |kit, tokens| {
             cx.foreground(tokens.text_base);
             cx.focus_ring(2.0, 2.5, tokens.focus_ring);
@@ -1126,5 +1145,284 @@ mod menu_shortcut_tests {
             &mut tx
         ));
         assert!(!handle_global_menu_shortcut(&mut s, &f11, &mut tx));
+    }
+}
+
+#[cfg(test)]
+mod motion_and_theme_runtime_tests {
+    use super::*;
+    use crate::actions::SettingsAction;
+    use crate::motion::MotionStyle;
+    use crate::theme::{AccentPalette, ThemePreference};
+    use rune::motion_gate::Run;
+    use rune::{Env, Runtime};
+
+    fn boot_desktop_runtime(theme_pref: ThemePreference) -> Runtime<AppState> {
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        s.onboarding.completed = true;
+        s.shell_ui.viewport_width = 1280.0;
+        s.desktop_settings.theme = theme_pref;
+        s.desktop_settings.reduce_motion = false;
+        s.sidebar.set_open(true);
+        s.sidebar.set_width(240.0);
+
+        let mut rt = Runtime::new(s, root_view, (1280.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    /// Finds the painted RGB fill of the largest full-height main-column surface rect.
+    fn main_column_fill(rt: &Runtime<AppState>) -> [f32; 4] {
+        let (main_rect, _) = rt
+            .presented("main-column")
+            .expect("main-column should be presented");
+        rt.instances
+            .iter()
+            .find(|inst| {
+                (inst.rect[0] - main_rect[0]).abs() < 1.0
+                    && (inst.rect[1] - main_rect[1]).abs() < 1.0
+                    && (inst.rect[2] - main_rect[2]).abs() < 1.0
+                    && (inst.rect[3] - main_rect[3]).abs() < 1.0
+                    && inst.fill[3] > 0.9
+            })
+            .expect("main-column fill instance should exist")
+            .fill
+    }
+
+    #[test]
+    fn kit_motion_and_live_os_accessibility_sync_into_runtime() {
+        let (exp_kit, _) = theme::build_kit_with_options(
+            true,
+            false,
+            false,
+            AccentPalette::default(),
+            MotionStyle::Expressive,
+            false,
+        );
+        let (std_kit, _) = theme::build_kit_with_options(
+            true,
+            false,
+            false,
+            AccentPalette::default(),
+            MotionStyle::Standard,
+            false,
+        );
+        let (red_kit, _) = theme::build_kit_with_options(
+            true,
+            false,
+            false,
+            AccentPalette::default(),
+            MotionStyle::Expressive,
+            true,
+        );
+
+        assert!(exp_kit.motion.control.bounce > 0.2);
+        assert!(exp_kit.motion.overlay.bounce > 0.1);
+        assert!(exp_kit.motion.disclosure.bounce > 0.2);
+        assert_eq!(std_kit.motion.overlay.bounce, 0.0);
+        assert!(std_kit.motion.control.bounce < exp_kit.motion.control.bounce);
+        assert_eq!(red_kit.motion.control, rune::Spring::NONE);
+        assert_eq!(red_kit.motion.disclosure, rune::Spring::NONE);
+
+        // Live OS Reduce Motion propagates through `root_view` into `effective_reduce_motion`
+        // and collapses sidebar width immediately in a single frame.
+        let mut rt = boot_desktop_runtime(ThemePreference::Dark);
+        assert!(!rt.state.effective_reduce_motion());
+
+        rt.set_system_reduced_motion(true);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.effective_reduce_motion());
+
+        rt.update(|s, _| s.sidebar.set_open(false));
+        rt.frame(1.0 / 60.0);
+        let (slot_rect, _) = rt.presented("sidebar-pane").expect("sidebar-pane");
+        assert!(
+            slot_rect[2] < 0.5,
+            "OS Reduce Motion must land sidebar collapse on the first frame: {slot_rect:?}"
+        );
+    }
+
+    #[test]
+    fn live_theme_switch_blends_in_oklab_while_boot_and_reduced_motion_cut_instantly() {
+        let dark_r = rune::color::srgb_encode(theme::resolve_tokens(true, false, false).panel_bg.r);
+        let light_r =
+            rune::color::srgb_encode(theme::resolve_tokens(false, false, false).panel_bg.r);
+
+        let mut rt = boot_desktop_runtime(ThemePreference::Dark);
+        // Frame 0 boot lands settled directly on dark panel_bg without crossfading.
+        let boot_fill = main_column_fill(&rt);
+        assert!(
+            (boot_fill[0] - dark_r).abs() < 0.02,
+            "boot fill should match dark panel_bg immediately: got {boot_fill:?}, want r={dark_r}"
+        );
+        assert!(
+            rt.state.shell_ui.os_accessibility.has_presented(),
+            "frame 0 root_view must record presentation before live theme changes"
+        );
+
+        // Live Dark -> Light switch via `dispatch_tx` arms OKLab `tx.color_motion`.
+        rt.update(|s, tx| {
+            s.dispatch_tx(
+                Action::Shell(ShellAction::SetTheme(ThemePreference::Light)),
+                tx,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let mid_fill = main_column_fill(&rt);
+        assert!(
+            mid_fill[0] > dark_r + 0.02 && mid_fill[0] < light_r - 0.02,
+            "at ~50ms after Dark->Light switch, main-column fill should be mid-OKLab blend: dark={dark_r} mid={} light={light_r}",
+            mid_fill[0]
+        );
+
+        // Settles cleanly to exact Light panel_bg within ~400ms.
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let settled_light = main_column_fill(&rt);
+        assert!(
+            (settled_light[0] - light_r).abs() < 0.02,
+            "after settling, fill should match light panel_bg: got {settled_light:?}, want r={light_r}"
+        );
+
+        // Under Reduce Motion, switching back to Dark lands immediately on frame 1.
+        rt.update(|s, _| s.desktop_settings.reduce_motion = true);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            s.dispatch_tx(
+                Action::Shell(ShellAction::SetTheme(ThemePreference::Dark)),
+                tx,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        let reduced_dark = main_column_fill(&rt);
+        assert!(
+            (reduced_dark[0] - dark_r).abs() < 0.02,
+            "under Reduce Motion, Dark switch should cut instantly on frame 1: got {reduced_dark:?}, want r={dark_r}"
+        );
+    }
+
+    #[test]
+    fn sidebar_grip_drag_rubber_bands_past_bounds_and_flick_collapses() {
+        let mut rt = boot_desktop_runtime(ThemePreference::Dark);
+        let max_w = rt.state.sidebar.max_width();
+        let (grip_rect, _) = rt.presented("sidebar-grip").expect("sidebar-grip mounted");
+        let gx = grip_rect[0] + grip_rect[2] * 0.5;
+        let gy = grip_rect[1] + grip_rect[3] * 0.5;
+
+        // Drag well past max width: visual slot should rubber-band smoothly beyond max_w without
+        // snapping to the raw overshoot.
+        rt.pointer_move(gx, gy);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        let raw_far_x = gx + (max_w - 240.0) + 160.0;
+        rt.pointer_move(raw_far_x, gy);
+        rt.frame(1.0 / 60.0);
+
+        let (rb_slot, _) = rt.presented("sidebar-pane").expect("sidebar-pane");
+        assert!(
+            rb_slot[2] > max_w + 1.0 && rb_slot[2] < max_w + 48.0,
+            "over-dragging past max_w ({max_w}) must rubber-band into (max, max+48): got {}",
+            rb_slot[2]
+        );
+
+        // Releasing springs back to max_w and clears rubber-band state.
+        rt.pointer_up(raw_far_x, gy);
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.shell_ui.sidebar_rubber_band_width.is_none());
+        let (rebound_slot, _) = rt.presented("sidebar-pane").expect("sidebar-pane");
+        assert!(
+            (rebound_slot[2] - max_w).abs() < 1.0,
+            "released sidebar must settle back onto max_w ({max_w}): got {}",
+            rebound_slot[2]
+        );
+
+        // Reset near min_width and flick hard leftward to verify momentum collapse.
+        let min_w = rt.state.sidebar.min_width();
+        rt.update(|s, _| s.sidebar.set_width(min_w + 12.0));
+        rt.frame(1.0 / 60.0);
+        let (grip2, _) = rt.presented("sidebar-grip").expect("sidebar-grip");
+        let g2x = grip2[0] + grip2[2] * 0.5;
+        let g2y = grip2[1] + grip2[3] * 0.5;
+        rt.pointer_move(g2x, g2y);
+        rt.pointer_down(g2x, g2y);
+        rt.frame(1.0 / 60.0);
+        for step in 1..=3 {
+            rt.pointer_move(g2x - step as f32 * 30.0, g2y);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(g2x - 90.0, g2y);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state.sidebar.is_open(),
+            "fast leftward flick near min_width must collapse the sidebar"
+        );
+    }
+
+    #[test]
+    fn motion_gate_sidebar_palette_and_theme_transitions_settle_cleanly() {
+        // 1. Sidebar collapse + expand settles completely with zero wakes after end.
+        let rt = boot_desktop_runtime(ThemePreference::Dark);
+        let mut run = Run::new(rt, 60.0);
+        run.idle(0.1);
+        run.step();
+        run.act("collapse sidebar", |rt| {
+            rt.update(|s, _| s.sidebar.set_open(false));
+        });
+        run.play(0.9);
+        run.quiet();
+        run.play(0.25);
+        let sidebar_findings = run.finish();
+        let bad_sidebar: Vec<_> = sidebar_findings
+            .iter()
+            .filter(|f| matches!(f.kind, "never-settles" | "wakes-after-end"))
+            .collect();
+        assert!(
+            bad_sidebar.is_empty(),
+            "sidebar collapse should settle cleanly without lingering wakes: {bad_sidebar:?}"
+        );
+
+        // 2. Command palette open/close and live theme + motion-style switches settle cleanly.
+        let rt2 = boot_desktop_runtime(ThemePreference::Dark);
+        let mut run2 = Run::new(rt2, 60.0);
+        run2.idle(0.1);
+        run2.step();
+        run2.act("open command palette", |rt| {
+            rt.update(|s, tx| {
+                s.dispatch_tx(Action::Shell(ShellAction::SetCommandPaletteOpen(true)), tx);
+            });
+        });
+        run2.play(0.6);
+        run2.act("close palette and switch theme", |rt| {
+            rt.update(|s, tx| {
+                s.dispatch(Action::Shell(ShellAction::SetCommandPaletteOpen(false)));
+                s.dispatch(Action::Settings(SettingsAction::SetMotionStyle(
+                    MotionStyle::Standard,
+                )));
+                s.dispatch_tx(
+                    Action::Shell(ShellAction::SetTheme(ThemePreference::Light)),
+                    tx,
+                );
+            });
+        });
+        run2.play(0.8);
+        run2.quiet();
+        run2.play(0.25);
+        let overlay_findings = run2.finish();
+        let bad_overlay: Vec<_> = overlay_findings
+            .iter()
+            .filter(|f| matches!(f.kind, "never-settles" | "wakes-after-end"))
+            .collect();
+        assert!(
+            bad_overlay.is_empty(),
+            "palette and theme switch should settle cleanly without lingering wakes: {bad_overlay:?}"
+        );
     }
 }

@@ -292,12 +292,6 @@ fn build_completed_group_header(
         group.summary_label.clone()
     };
 
-    let chevron = if expanded {
-        &icons::CHEVRON_DOWN
-    } else {
-        &icons::CHEVRON_RIGHT
-    };
-
     let mut trigger = row()
         .key(format!("group-hdr:{}", group.id))
         .items_center()
@@ -324,7 +318,15 @@ fn build_completed_group_header(
                     t.text_muted
                 }),
         )
-        .child(icon(chevron, 12.0).color(t.text_faint));
+        .child(
+            crate::views::disclosure_chevron(
+                &icons::CHEVRON_RIGHT,
+                expanded,
+                12.0,
+                k.motion.disclosure,
+            )
+            .color(t.text_faint),
+        );
     let trigger = k.interactive_with(trigger, t.hover, t.pressed);
 
     let mut bar = row().w_full().items_center().gap(8.0).child(trigger);
@@ -483,7 +485,7 @@ fn build_reasoning_node(
                 &format!("reason:{id}"),
                 true,
                 *streaming,
-                s.desktop_settings.reduce_motion,
+                s.effective_reduce_motion(),
                 ctx.workspace_id,
                 ctx.workspace_path,
                 &[],
@@ -501,11 +503,6 @@ fn build_reasoning_node(
         let is_open = (*streaming && idx + 1 == total)
             || s.chat_ui.expanded_reasoning_sections.contains(&sec_key);
         let toggle_key = sec_key.clone();
-        let chevron = if is_open {
-            &icons::CHEVRON_DOWN
-        } else {
-            &icons::CHEVRON_RIGHT
-        };
 
         let trigger = row()
             .w_full()
@@ -526,7 +523,15 @@ fn build_reasoning_node(
                         .insert(toggle_key.clone());
                 }
             })
-            .child(icon(chevron, 12.0).color(t.text_faint))
+            .child(
+                crate::views::disclosure_chevron(
+                    &icons::CHEVRON_RIGHT,
+                    is_open,
+                    12.0,
+                    k.motion.disclosure,
+                )
+                .color(t.text_faint),
+            )
             .child(
                 text(sec.title.clone())
                     .font(k.ty.small_medium)
@@ -553,7 +558,7 @@ fn build_reasoning_node(
                     &sec_key,
                     true,
                     *streaming && idx + 1 == total,
-                    s.desktop_settings.reduce_motion,
+                    s.effective_reduce_motion(),
                     ctx.workspace_id,
                     ctx.workspace_path,
                     &[],
@@ -600,7 +605,7 @@ fn build_progress_note_node(
             &format!("prog:{id}"),
             true,
             *streaming,
-            s.desktop_settings.reduce_motion,
+            s.effective_reduce_motion(),
             ctx.workspace_id,
             ctx.workspace_path,
             &chat_citations,
@@ -679,11 +684,6 @@ fn build_tool_cluster_card(
             .collect()
     };
 
-    let chevron = if expanded {
-        &icons::CHEVRON_DOWN
-    } else {
-        &icons::CHEVRON_RIGHT
-    };
     let toggle_key = cluster_key.clone();
 
     let mut hdr = row()
@@ -705,7 +705,15 @@ fn build_tool_cluster_card(
     if let Some(pill) = status_pill_el {
         hdr = hdr.child(pill);
     }
-    hdr = hdr.child(icon(chevron, 12.0).color(t.text_faint));
+    hdr = hdr.child(
+        crate::views::disclosure_chevron(
+            &icons::CHEVRON_RIGHT,
+            expanded,
+            12.0,
+            k.motion.disclosure,
+        )
+        .color(t.text_faint),
+    );
 
     let trigger = col()
         .w_full()
@@ -894,11 +902,6 @@ fn build_tool_card(
 
     let toggle_id = id.clone();
     let toggle_thread_id = ctx.thread_id.to_string();
-    let chevron = if expanded {
-        &icons::CHEVRON_DOWN
-    } else {
-        &icons::CHEVRON_RIGHT
-    };
 
     let attention = awaiting_approval || matches!(status, ToolRunStatus::Failed);
     let mut hdr = row()
@@ -993,7 +996,15 @@ fn build_tool_card(
         }
     }
 
-    hdr = hdr.child(icon(chevron, 12.0).color(t.text_faint));
+    hdr = hdr.child(
+        crate::views::disclosure_chevron(
+            &icons::CHEVRON_RIGHT,
+            expanded,
+            12.0,
+            k.motion.disclosure,
+        )
+        .color(t.text_faint),
+    );
 
     let mut card = col()
         .key(format!("tool:{id}"))

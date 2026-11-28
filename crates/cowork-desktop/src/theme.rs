@@ -10,6 +10,8 @@ use rune::{Color, TextStyle};
 use rune_kit::{DialogMetrics, Kit, PaletteSeed, PopupBackdrop, SwitchLook};
 use serde::{Deserialize, Serialize};
 
+use crate::motion::{MotionStyle, MotionTokens};
+
 /// User theme preference persisted with desktop settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -136,10 +138,6 @@ pub mod layout {
     pub const RADIUS_BASE: f32 = 8.0;
     pub const RADIUS_LG: f32 = 12.0;
     pub const RADIUS_PILL: f32 = 9999.0;
-
-    pub const MOTION_FAST_MS: u64 = 120;
-    pub const MOTION_BASE_MS: u64 = 200;
-    pub const MOTION_SLOW_MS: u64 = 280;
 }
 
 /// Complete semantic color and typography tokens for Cowork desktop views.
@@ -349,6 +347,19 @@ const fn resolved_cache_index(
         + (high_contrast as usize)
 }
 
+const fn kit_cache_index(
+    dark: bool,
+    reduced_transparency: bool,
+    high_contrast: bool,
+    palette: AccentPalette,
+    motion_style: MotionStyle,
+    reduce_motion: bool,
+) -> usize {
+    resolved_cache_index(dark, reduced_transparency, high_contrast, palette) * 4
+        + motion_style.cache_index() * 2
+        + (reduce_motion as usize)
+}
+
 thread_local! {
     static ACCENT_TOKENS_CACHE: RefCell<[Option<AccentTokenSet>; 12]> =
         const { RefCell::new([None; 12]) };
@@ -356,8 +367,8 @@ thread_local! {
         const { RefCell::new([None; 6]) };
     static RESOLVED_TOKENS_CACHE: RefCell<[Option<ThemeTokens>; 24]> =
         const { RefCell::new([None; 24]) };
-    static KIT_CACHE: RefCell<[Option<(Kit, ThemeTokens)>; 24]> =
-        const { RefCell::new([const { None }; 24]) };
+    static KIT_CACHE: RefCell<[Option<(Kit, ThemeTokens)>; 96]> =
+        const { RefCell::new([const { None }; 96]) };
 }
 
 /// Resolves the named [`AccentTokenSet`] for a palette, appearance mode, and high-contrast setting.
@@ -848,16 +859,25 @@ pub fn build_kit(
     )
 }
 
-/// Borrows a cached `(Kit, ThemeTokens)` pair for the active theme combination, avoiding
-/// per-commit `Kit::from_palette` and shadow `Vec` allocations on the UI thread.
-pub(crate) fn with_cached_kit_with_accent<R>(
+/// Borrows a cached `(Kit, ThemeTokens)` pair keyed by appearance, accessibility, accent palette,
+/// and motion profile so `kit.motion` stays synchronized with both user and OS motion settings.
+pub(crate) fn with_cached_kit_with_options<R>(
     dark: bool,
     reduced_transparency: bool,
     high_contrast: bool,
     accent_palette: AccentPalette,
+    motion_style: MotionStyle,
+    reduce_motion: bool,
     f: impl FnOnce(&Kit, &ThemeTokens) -> R,
 ) -> R {
-    let idx = resolved_cache_index(dark, reduced_transparency, high_contrast, accent_palette);
+    let idx = kit_cache_index(
+        dark,
+        reduced_transparency,
+        high_contrast,
+        accent_palette,
+        motion_style,
+        reduce_motion,
+    );
     KIT_CACHE.with(|cell| {
         let needs_init = cell
             .try_borrow()
@@ -866,19 +886,23 @@ pub(crate) fn with_cached_kit_with_accent<R>(
         if needs_init {
             if let Ok(mut cache) = cell.try_borrow_mut() {
                 if cache[idx].is_none() {
-                    cache[idx] = Some(build_kit_with_accent(
+                    cache[idx] = Some(build_kit_with_options(
                         dark,
                         reduced_transparency,
                         high_contrast,
                         accent_palette,
+                        motion_style,
+                        reduce_motion,
                     ));
                 }
             } else {
-                let (kit, tok) = build_kit_with_accent(
+                let (kit, tok) = build_kit_with_options(
                     dark,
                     reduced_transparency,
                     high_contrast,
                     accent_palette,
+                    motion_style,
+                    reduce_motion,
                 );
                 return f(&kit, &tok);
             }
@@ -897,6 +921,26 @@ pub fn build_kit_with_accent(
     high_contrast: bool,
     accent_palette: AccentPalette,
 ) -> (Kit, ThemeTokens) {
+    build_kit_with_options(
+        dark,
+        reduced_transparency,
+        high_contrast,
+        accent_palette,
+        MotionStyle::default(),
+        false,
+    )
+}
+
+/// Builds a `rune_kit::Kit` configured with Cowork's semantic palette, typography, radii,
+/// [`AccentPalette`], and physics-based [`MotionTokens`] wired into `kit.motion`.
+pub fn build_kit_with_options(
+    dark: bool,
+    reduced_transparency: bool,
+    high_contrast: bool,
+    accent_palette: AccentPalette,
+    motion_style: MotionStyle,
+    reduce_motion: bool,
+) -> (Kit, ThemeTokens) {
     let tok = resolve_tokens_with_accent(dark, reduced_transparency, high_contrast, accent_palette);
 
     let mut kit = Kit::from_palette(PaletteSeed {
@@ -904,6 +948,17 @@ pub fn build_kit_with_accent(
         fg: tok.text_base,
         accent: tok.accent,
     });
+
+    let motion = MotionTokens::resolve(motion_style, reduce_motion);
+    let (hover_enter, hover_exit) = motion.hover_motion();
+    let (press_down, press_up) = motion.press_motion();
+    kit.motion.control = motion.spatial.fast;
+    kit.motion.overlay = motion.overlay_pair().enter;
+    kit.motion.disclosure = motion.spatial.fast;
+    kit.motion = kit
+        .motion
+        .hover_motion(hover_enter, hover_exit)
+        .press_motion(press_down, press_up);
 
     kit.c.page = tok.app_bg;
     kit.c.bg_base = tok.panel_bg;

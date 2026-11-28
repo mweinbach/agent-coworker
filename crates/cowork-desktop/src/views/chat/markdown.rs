@@ -1226,8 +1226,12 @@ fn desktop_markdown_chunk(
     let md = Markdown::new(normalized)
         .style(style)
         .streaming(streaming)
-        .reveal(if streaming && !reduce_motion {
-            0.16
+        .reveal(if streaming {
+            crate::motion::MotionTokens::resolve(
+                crate::motion::MotionStyle::default(),
+                reduce_motion,
+            )
+            .streaming_reveal_secs()
         } else {
             0.0
         })

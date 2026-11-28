@@ -11,6 +11,7 @@ use rune_kit::{
 };
 
 use crate::actions::{Action, SettingsAction, ShellAction};
+use crate::motion::MotionStyle;
 use crate::state::AppState;
 use crate::theme::{self, AccentPalette, ThemePreference, ThemeTokens};
 use crate::views::settings::experiments::is_flag_enabled;
@@ -292,6 +293,13 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .iter()
         .position(|p| *p == ds.accent_palette)
         .unwrap_or(2);
+    let motion_idx = MotionStyle::ALL
+        .iter()
+        .position(|style| *style == ds.motion_style)
+        .unwrap_or(0);
+    let os_rt = s.shell_ui.os_accessibility.reduced_transparency.get();
+    let os_hc = s.shell_ui.os_accessibility.high_contrast.get();
+    let os_rm = s.shell_ui.os_accessibility.reduced_motion.get();
     let platform = s.effective_desktop_platform();
     let show_menu_bar_row = platform.is_linux() || platform.is_windows();
 
@@ -300,11 +308,15 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         theme_memo_sig(s, t),
         theme_idx,
         accent_idx,
+        motion_idx,
         show_menu_bar_row,
         ds.show_menu_bar,
         ds.reduced_transparency,
         ds.high_contrast,
         ds.reduce_motion,
+        os_rt,
+        os_hc,
+        os_rm,
     )
         .hash(&mut app_h);
 
@@ -312,13 +324,13 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         let theme_picker = SegmentedControl::new(&["System", "Light", "Dark"], Some(theme_idx))
             .label("Theme")
             .fit()
-            .on_pick(|s: &mut AppState, idx, _tx| {
+            .on_pick(|s: &mut AppState, idx, tx| {
                 let next = match idx {
                     1 => ThemePreference::Light,
                     2 => ThemePreference::Dark,
                     _ => ThemePreference::System,
                 };
-                s.dispatch(Action::Shell(ShellAction::SetTheme(next)));
+                s.dispatch_tx(Action::Shell(ShellAction::SetTheme(next)), tx);
             })
             .build(k);
 
@@ -330,7 +342,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .gap(5.0)
                 .a11y_hidden()
                 .children(AccentPalette::ALL.iter().map(|&palette| {
-                    let swatch = theme::accent_tokens(palette, t.dark, ds.high_contrast).accent;
+                    let swatch =
+                        theme::accent_tokens(palette, t.dark, s.effective_high_contrast()).accent;
                     let active = palette == ds.accent_palette;
                     let dot_size = if active { 12.0 } else { 10.0 };
                     el().size(dot_size, dot_size)
@@ -342,13 +355,27 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             SegmentedControl::new(&accent_labels, Some(accent_idx))
                 .label("Accent color")
                 .fit()
-                .on_pick(|s: &mut AppState, idx, _tx| {
+                .on_pick(|s: &mut AppState, idx, tx| {
                     if let Some(&palette) = AccentPalette::ALL.get(idx) {
-                        s.dispatch(Action::Settings(SettingsAction::SetAccentPalette(palette)));
+                        s.dispatch_tx(
+                            Action::Settings(SettingsAction::SetAccentPalette(palette)),
+                            tx,
+                        );
                     }
                 })
                 .build(k),
         );
+
+        let motion_labels: Vec<&'static str> = MotionStyle::ALL.iter().map(|m| m.label()).collect();
+        let motion_picker = SegmentedControl::new(&motion_labels, Some(motion_idx))
+            .label("Motion style")
+            .fit()
+            .on_pick(|s: &mut AppState, idx, tx| {
+                if let Some(&style) = MotionStyle::ALL.get(idx) {
+                    s.dispatch_tx(Action::Settings(SettingsAction::SetMotionStyle(style)), tx);
+                }
+            })
+            .build(k);
 
         let mut appearance_section = Section::new()
             .title("Appearance & motion")
@@ -363,6 +390,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 SettingsRow::new("Accent color")
                     .description(ds.accent_palette.description())
                     .control(accent_picker)
+                    .build(k, t),
+            )
+            .child(
+                SettingsRow::new("Motion style")
+                    .description(ds.motion_style.description())
+                    .control(motion_picker)
                     .build(k, t),
             );
 
@@ -384,61 +417,63 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             );
         }
 
+        let mut rt_row = SettingsRow::new("Reduce transparency")
+            .description(
+                "Use solid opaque sidebar and overlay fills in place of translucent glass.",
+            )
+            .control(mini_switch(
+                ds.reduced_transparency,
+                "Reduce transparency",
+                false,
+                |s: &mut AppState| {
+                    update_desktop_settings(s, |next| {
+                        next.reduced_transparency = !next.reduced_transparency;
+                    });
+                },
+                k,
+            ));
+        if os_rt && !ds.reduced_transparency {
+            rt_row = rt_row.meta("Active via system accessibility settings.");
+        }
+
+        let mut hc_row = SettingsRow::new("High contrast")
+            .description("Increase borders and surface separation for stronger visual contrast.")
+            .control(mini_switch(
+                ds.high_contrast,
+                "High contrast",
+                false,
+                |s: &mut AppState| {
+                    update_desktop_settings(s, |next| {
+                        next.high_contrast = !next.high_contrast;
+                    });
+                },
+                k,
+            ));
+        if os_hc && !ds.high_contrast {
+            hc_row = hc_row.meta("Active via system accessibility settings.");
+        }
+
+        let mut rm_row = SettingsRow::new("Reduce motion")
+            .description("Minimize spring and layout transitions throughout the desktop interface.")
+            .control(mini_switch(
+                ds.reduce_motion,
+                "Reduce motion",
+                false,
+                |s: &mut AppState| {
+                    update_desktop_settings(s, |next| {
+                        next.reduce_motion = !next.reduce_motion;
+                    });
+                },
+                k,
+            ));
+        if os_rm && !ds.reduce_motion {
+            rm_row = rm_row.meta("Active via system accessibility settings.");
+        }
+
         appearance_section
-            .child(
-                SettingsRow::new("Reduce transparency")
-                    .description(
-                        "Use solid opaque sidebar and overlay fills in place of translucent glass.",
-                    )
-                    .control(mini_switch(
-                        ds.reduced_transparency,
-                        "Reduce transparency",
-                        false,
-                        |s: &mut AppState| {
-                            update_desktop_settings(s, |next| {
-                                next.reduced_transparency = !next.reduced_transparency;
-                            });
-                        },
-                        k,
-                    ))
-                    .build(k, t),
-            )
-            .child(
-                SettingsRow::new("High contrast")
-                    .description(
-                        "Increase borders and surface separation for stronger visual contrast.",
-                    )
-                    .control(mini_switch(
-                        ds.high_contrast,
-                        "High contrast",
-                        false,
-                        |s: &mut AppState| {
-                            update_desktop_settings(s, |next| {
-                                next.high_contrast = !next.high_contrast;
-                            });
-                        },
-                        k,
-                    ))
-                    .build(k, t),
-            )
-            .child(
-                SettingsRow::new("Reduce motion")
-                    .description(
-                        "Minimize spring and layout transitions throughout the desktop interface.",
-                    )
-                    .control(mini_switch(
-                        ds.reduce_motion,
-                        "Reduce motion",
-                        false,
-                        |s: &mut AppState| {
-                            update_desktop_settings(s, |next| {
-                                next.reduce_motion = !next.reduce_motion;
-                            });
-                        },
-                        k,
-                    ))
-                    .build(k, t),
-            )
+            .child(rt_row.build(k, t))
+            .child(hc_row.build(k, t))
+            .child(rm_row.build(k, t))
             .build(k, t)
     });
 

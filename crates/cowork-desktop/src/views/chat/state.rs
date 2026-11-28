@@ -245,6 +245,12 @@ pub struct ChatUiState {
     pub landing_target_open: bool,
     /// Developer-mode vertical composer resize override (points).
     pub composer_height_override: Option<f32>,
+    /// Starting height captured on drag start of the developer composer resizer bar.
+    pub composer_resize_start_height: Option<f32>,
+    /// Rubber-band overshoot preview height while dragging past composer height bounds.
+    pub composer_rubber_band_height: Option<f32>,
+    /// Pointer velocity tracker for vertical composer resize releases.
+    pub composer_resize_velocity: crate::motion::VelocityTracker,
     /// Confirmation modal when stopping a turn that has running subagents.
     pub cancel_subagents_open: bool,
     /// Originating thread ID captured when opening the cancel-subagents modal.
@@ -302,6 +308,9 @@ impl Default for ChatUiState {
             reasoning_open: false,
             landing_target_open: false,
             composer_height_override: None,
+            composer_resize_start_height: None,
+            composer_rubber_band_height: None,
+            composer_resize_velocity: crate::motion::VelocityTracker::new(),
             cancel_subagents_open: false,
             cancel_subagents_thread_id: None,
             feed_visible_count_by_thread: HashMap::new(),

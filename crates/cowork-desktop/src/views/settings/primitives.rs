@@ -1133,8 +1133,10 @@ pub(crate) fn theme_memo_sig(s: &AppState, t: &ThemeTokens) -> u64 {
         t.panel_bg.r.to_bits(),
         t.card_bg.r.to_bits(),
         t.border_muted.a.to_bits(),
-        s.desktop_settings.reduced_transparency,
-        s.desktop_settings.high_contrast,
+        s.effective_reduced_transparency(),
+        s.effective_high_contrast(),
+        s.effective_reduce_motion(),
+        s.desktop_settings.motion_style,
         s.ui_scale.to_bits(),
     )
         .hash(&mut h);

@@ -165,6 +165,7 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
         .child(spacer())
         .child(Badge::new("Esc close").build(k));
 
+    let motion = s.motion_tokens();
     let inner = col()
         .w_full()
         .max_h(518.0)
@@ -198,6 +199,7 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
+                    .scroll_edge_fade(12.0)
                     .padding(8.0)
                     .gap(2.0)
                     .children(list_children),
@@ -216,6 +218,8 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
             .continuous_corners()
             .fill(t.popover_bg)
             .border(1.0, t.border_strong)
+            .transition(motion.overlay_card_transition())
+            .motion_intent(motion.overshoot_intent())
             .child(inner),
         &k.elevation.overlay,
     );
@@ -228,6 +232,7 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
             .pt(76.0)
             .px(16.0)
             .items_center()
+            .transition(motion.scrim_transition())
             .modal(true, |s: &mut AppState| {
                 close_command_palette(s);
             })

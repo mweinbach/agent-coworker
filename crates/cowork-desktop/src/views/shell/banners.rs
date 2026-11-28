@@ -40,7 +40,7 @@ pub fn build_primary_content(
                     &ws.id,
                     stage.as_str(),
                     message.as_str(),
-                    s.desktop_settings.reduce_motion,
+                    s.effective_reduce_motion(),
                     k,
                     t,
                 );
@@ -560,7 +560,7 @@ fn build_updater_banner(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
                     .border(1.0, t.accent)
                     .gap(10.0)
                     .center_y()
-                    .child(if s.desktop_settings.reduce_motion {
+                    .child(if s.effective_reduce_motion() {
                         icon(&icons::CLOCK, 14.0).color(t.accent)
                     } else {
                         Spinner::new().size(14.0).color(t.accent).build(k)
@@ -769,7 +769,7 @@ fn build_inline_file_preview(
         el().w_full()
             .h_full()
             .center()
-            .child(if s.desktop_settings.reduce_motion {
+            .child(if s.effective_reduce_motion() {
                 text("Loading preview…").font(t.body).color(t.text_muted)
             } else {
                 Spinner::new().size(18.0).color(t.accent).build(k)

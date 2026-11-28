@@ -79,11 +79,12 @@ fn sidebar_version(s: &AppState, t: &ThemeTokens, allow_spinners: bool) -> u64 {
     let mut h = DefaultHasher::new();
     (
         t.dark,
-        s.desktop_settings.reduced_transparency,
-        s.desktop_settings.high_contrast,
+        s.effective_reduced_transparency(),
+        s.effective_high_contrast(),
         std::mem::discriminant(&s.desktop_settings.accent_palette),
+        s.desktop_settings.motion_style,
         s.ui_scale.to_bits(),
-        s.desktop_settings.reduce_motion,
+        s.effective_reduce_motion(),
         allow_spinners,
     )
         .hash(&mut h);
@@ -515,7 +516,7 @@ fn build_tasks_section(
     let collapsed = s
         .collapsed_sidebar_sections
         .contains(&SidebarSectionKey::Tasks);
-    let reduce_motion = s.desktop_settings.reduce_motion;
+    let reduce_motion = s.effective_reduce_motion();
     let mut sec = SidebarSection::new("Tasks")
         .key("section-tasks")
         .collapsed(collapsed)
@@ -1014,7 +1015,7 @@ fn build_thread_row(
             if !allow_spinners {
                 // Collapsed/closing pane: omit animated busy spinners so invisible rows never
                 // keep the animation loop running.
-            } else if s.desktop_settings.reduce_motion {
+            } else if s.effective_reduce_motion() {
                 r = r.trailing(el().size(6.0, 6.0).radius(3.0).fill(t.accent).a11y_hidden());
             } else {
                 r = r.status(RowStatus::Busy);

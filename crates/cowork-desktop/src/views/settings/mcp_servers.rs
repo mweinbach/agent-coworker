@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use rune::{El, ScrollSpec, TextEdit, col, el, icon, row, text};
+use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, TextArea, TextInput};
 use serde_json::Value;
 
@@ -21,13 +21,7 @@ use crate::views::settings::primitives::{
 };
 
 fn disclosure_chevron(open: bool, size: f32, motion: rune::Spring) -> El {
-    icon(&icons::CHEVRON_RIGHT, size)
-        .rotate(if open {
-            std::f32::consts::FRAC_PI_2
-        } else {
-            0.0
-        })
-        .rotate_motion(motion)
+    crate::views::disclosure_chevron(&icons::CHEVRON_RIGHT, open, size, motion)
 }
 
 fn disclosure_button(

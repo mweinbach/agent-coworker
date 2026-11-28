@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use rune::{El, col, icon, row, text};
+use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, Select, SelectAppearance};
 use serde_json::{Value, json};
 
@@ -25,13 +25,7 @@ use crate::views::settings::providers_utils::sort_and_filter_provider_refs;
 use crate::views::settings::shell::PageContent;
 
 fn disclosure_chevron(open: bool, size: f32, motion: rune::Spring) -> El {
-    icon(&icons::CHEVRON_RIGHT, size)
-        .rotate(if open {
-            std::f32::consts::FRAC_PI_2
-        } else {
-            0.0
-        })
-        .rotate_motion(motion)
+    crate::views::disclosure_chevron(&icons::CHEVRON_RIGHT, open, size, motion)
 }
 
 fn disclosure_button(

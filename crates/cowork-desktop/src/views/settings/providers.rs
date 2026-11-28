@@ -5,7 +5,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
-use rune::{El, ScrollSpec, col, el, icon, memo, row, text};
+use rune::{El, ScrollSpec, col, el, memo, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, TextInput,
 };
@@ -30,13 +30,7 @@ use crate::views::settings::providers_utils::{
 use crate::views::settings::shell::PageContent;
 
 fn disclosure_chevron(open: bool, size: f32, motion: rune::Spring) -> El {
-    icon(&icons::CHEVRON_RIGHT, size)
-        .rotate(if open {
-            std::f32::consts::FRAC_PI_2
-        } else {
-            0.0
-        })
-        .rotate_motion(motion)
+    crate::views::disclosure_chevron(&icons::CHEVRON_RIGHT, open, size, motion)
 }
 
 fn fallback_providers_slice() -> &'static [ProviderSummary] {

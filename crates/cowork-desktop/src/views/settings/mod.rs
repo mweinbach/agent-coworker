@@ -80,12 +80,23 @@ pub fn build_layout(s: &AppState, _cx: &Cx<AppState>, k: &Kit, t: &ThemeTokens) 
 
 /// Renders the full-window Settings shell in a standalone `SplitView` (used by settings tests).
 pub fn view(s: &AppState, cx: &mut Cx<AppState>, _k: &Kit) -> SubviewOutput {
-    let dark = s.effective_dark(cx.system_dark());
-    let (resolved_k, t) = theme::build_kit_with_accent(
+    let os_dark = cx.system_dark();
+    s.shell_ui.os_accessibility.sync(
+        cx.system_reduced_motion(),
+        cx.system_reduced_transparency(),
+        cx.system_increased_contrast(),
+        os_dark,
+    );
+    let effective_rm = s.effective_reduce_motion();
+    cx.reduced_motion(effective_rm);
+    let dark = s.effective_dark(os_dark);
+    let (resolved_k, t) = theme::build_kit_with_options(
         dark,
-        s.desktop_settings.reduced_transparency,
-        s.desktop_settings.high_contrast,
+        s.effective_reduced_transparency(),
+        s.effective_high_contrast(),
         s.desktop_settings.accent_palette,
+        s.desktop_settings.motion_style,
+        effective_rm,
     );
 
     cx.foreground(t.text_base);
@@ -134,8 +145,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, _k: &Kit) -> SubviewOutput {
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
         .toolbar_in_panel()
-        .pane_motion(PaneMotion::new().spring(crate::motion::PANE))
-        .reduced_motion(s.desktop_settings.reduce_motion)
+        .pane_motion(PaneMotion::new().spring(s.motion_tokens().spatial.pane))
+        .reduced_motion(effective_rm)
         .build(&resolved_k)
         .key("settings-shell");
 

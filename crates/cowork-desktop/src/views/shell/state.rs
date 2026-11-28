@@ -1,13 +1,57 @@
 //! Transient shell UI state and global shell keyboard shortcut handling.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use rune::{Key, KeyEvent, PointerPress, TextEdit, Tx};
-use rune_kit::shell::{PaneState, Reorder};
+use rune_kit::shell::{PaneState, Reorder, ReorderLanding};
 
 use crate::actions::{Action, ChatAction, NavAction, ShellAction};
+use crate::motion::VelocityTracker;
 use crate::router::ViewId;
 use crate::state::{AppState, WindowMode};
+
+/// Live OS accessibility & appearance signals sampled from `rune::Cx` during `root_view`
+/// so views, reducers, and transaction helpers observe the exact same effective preferences.
+#[derive(Clone, Debug, Default)]
+pub struct OsAccessibilityMirror {
+    pub reduced_motion: Cell<bool>,
+    pub reduced_transparency: Cell<bool>,
+    pub high_contrast: Cell<bool>,
+    pub system_dark: Cell<Option<bool>>,
+    system_dark_changed: Cell<bool>,
+}
+
+impl OsAccessibilityMirror {
+    /// Synchronizes live OS accessibility flags and appearance from `rune::Cx`.
+    pub fn sync(
+        &self,
+        reduced_motion: bool,
+        reduced_transparency: bool,
+        high_contrast: bool,
+        system_dark: bool,
+    ) {
+        self.reduced_motion.set(reduced_motion);
+        self.reduced_transparency.set(reduced_transparency);
+        self.high_contrast.set(high_contrast);
+        if let Some(prev) = self.system_dark.get()
+            && prev != system_dark
+        {
+            self.system_dark_changed.set(true);
+        }
+        self.system_dark.set(Some(system_dark));
+    }
+
+    /// Consumes a recorded OS light/dark flip observed since the previous poll.
+    pub fn take_system_dark_changed(&self) -> bool {
+        self.system_dark_changed.replace(false)
+    }
+
+    /// True once `root_view` has rendered at least one frame against a live `rune::Cx`.
+    pub fn has_presented(&self) -> bool {
+        self.system_dark.get().is_some()
+    }
+}
 
 /// Active context menu target for a workspace file explorer row.
 #[derive(Clone, Debug)]
@@ -28,9 +72,6 @@ pub struct PendingTrashEntry {
     pub name: String,
     pub is_dir: bool,
 }
-
-/// Duration window keeping split pane spring motion and closing pane content mounted.
-pub(crate) const PANE_ANIM_DURATION_SECS: f64 = 0.35;
 
 /// Deadline tracking an active split pane open/collapse spring using simulated `app_elapsed_secs`
 /// when available (live app & benchmarks) or wall-clock `Instant` in headless `Runtime` tests.
@@ -116,6 +157,11 @@ pub struct ShellUiState {
     pub last_canvas_key: Option<String>,
     pub sidebar_resize_start_width: Option<f32>,
     pub inspector_resize_start_width: Option<f32>,
+    pub sidebar_velocity: VelocityTracker,
+    pub inspector_velocity: VelocityTracker,
+    pub sidebar_rubber_band_width: Option<f32>,
+    pub inspector_rubber_band_width: Option<f32>,
+    pub os_accessibility: OsAccessibilityMirror,
     pub sidebar_last_rendered_open: bool,
     pub inspector_last_rendered_open: bool,
     pub sidebar_anim_until: Option<PaneAnimDeadline>,
@@ -255,7 +301,10 @@ impl Default for ShellUiState {
             search_selected: 0,
             search_workspace_filter: None,
             command_palette_selected: 0,
-            sidebar_reorder: Reorder::new().gap(2.0),
+            sidebar_reorder: Reorder::new()
+                .gap(2.0)
+                .landing(ReorderLanding::HalfRow)
+                .cancel_outside_x(72.0),
             onboarding_step: 0,
             onboarding_confirm_discard: false,
             onboarding_expanded_provider: None,
@@ -293,6 +342,11 @@ impl Default for ShellUiState {
             last_canvas_key: None,
             sidebar_resize_start_width: None,
             inspector_resize_start_width: None,
+            sidebar_velocity: VelocityTracker::new(),
+            inspector_velocity: VelocityTracker::new(),
+            sidebar_rubber_band_width: None,
+            inspector_rubber_band_width: None,
+            os_accessibility: OsAccessibilityMirror::default(),
             sidebar_last_rendered_open: true,
             inspector_last_rendered_open: false,
             sidebar_anim_until: None,

@@ -426,6 +426,7 @@ fn build_context_sidebar_inner(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(12.0)
                 .padding(12.0)
                 .gap(12.0)
                 .children(sections),

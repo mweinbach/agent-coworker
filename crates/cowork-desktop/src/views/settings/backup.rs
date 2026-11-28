@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, ScrollSpec, TextEdit, col, el, icon, row, text};
+use rune::{El, ScrollSpec, TextEdit, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use serde_json::json;
 
@@ -446,7 +446,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .key("backup-snapshots-rows")
             .w_full()
             .gap(8.0)
-            .growth(GrowthSpec::default())
+            .growth(s.motion_tokens().growth_spec())
             .virtual_rows(
                 count,
                 68.0,

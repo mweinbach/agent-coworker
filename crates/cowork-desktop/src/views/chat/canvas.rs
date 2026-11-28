@@ -13,8 +13,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rune::{
-    Color, Cx, El, GrowthSpec, ImageCache, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx,
-    auto_grow, col, el, icon, memo, row, spacer, text, text_input,
+    Color, Cx, El, ImageCache, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, auto_grow, col,
+    el, icon, memo, row, spacer, text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
@@ -1124,10 +1124,11 @@ pub fn canvas_pane(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> Option<Subvi
         disconnected.hash(&mut h);
         reconnecting.hash(&mut h);
         dark.hash(&mut h);
-        s.desktop_settings.reduced_transparency.hash(&mut h);
-        s.desktop_settings.high_contrast.hash(&mut h);
+        s.effective_reduced_transparency().hash(&mut h);
+        s.effective_high_contrast().hash(&mut h);
         s.desktop_settings.accent_palette.hash(&mut h);
-        s.desktop_settings.reduce_motion.hash(&mut h);
+        s.desktop_settings.motion_style.hash(&mut h);
+        s.effective_reduce_motion().hash(&mut h);
         s.ui_scale.to_bits().hash(&mut h);
         s.services.waker.is_some().hash(&mut h);
         active_copied_key.hash(&mut h);
@@ -1933,10 +1934,11 @@ fn build_document_tab(
                 doc.workspace_id.as_str(),
                 inputs.ws_path,
                 inputs.dark,
-                s.desktop_settings.reduced_transparency,
-                s.desktop_settings.high_contrast,
+                s.effective_reduced_transparency(),
+                s.effective_high_contrast(),
                 s.desktop_settings.accent_palette,
-                s.desktop_settings.reduce_motion,
+                s.desktop_settings.motion_style,
+                s.effective_reduce_motion(),
                 s.ui_scale.to_bits(),
                 s.services.waker.is_some(),
                 external_cache.as_ref().map(|c| Arc::as_ptr(c) as usize),
@@ -1954,7 +1956,7 @@ fn build_document_tab(
                 session_key: doc.session_key.clone(),
                 workspace_id: doc.workspace_id.clone(),
                 ws_path: inputs.ws_path.map(str::to_string),
-                reduce_motion: s.desktop_settings.reduce_motion,
+                reduce_motion: s.effective_reduce_motion(),
                 ui_scale: s.ui_scale,
                 active_copied_key: inputs.active_copied_key.map(str::to_string),
                 doc_math_gen: inputs.doc_math_gen,
@@ -1974,7 +1976,7 @@ fn build_document_tab(
                 .px(20.0)
                 .py(18.0)
                 .gap(10.0)
-                .growth(GrowthSpec::default())
+                .growth(s.motion_tokens().growth_spec())
                 .virtual_rows(
                     block_count,
                     est_h,
@@ -2033,7 +2035,7 @@ fn build_document_tab(
                 &format!("canvas:{}", doc.session_key),
                 false,
                 false,
-                s.desktop_settings.reduce_motion,
+                s.effective_reduce_motion(),
                 Some(&doc.workspace_id),
                 inputs.ws_path,
                 &[],

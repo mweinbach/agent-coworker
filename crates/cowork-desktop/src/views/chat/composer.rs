@@ -247,6 +247,7 @@ pub fn build_composer(
             build_suggestion_popup(s, k, &catalog, slash_commands, is_landing, overlays);
         }
 
+        let motion = s.motion_tokens();
         let radius = if is_landing { 16.0 } else { 14.0 };
         let border_color = if s.chat_ui.composer_drop_hover && !file_drop_disabled {
             t.accent
@@ -261,7 +262,9 @@ pub fn build_composer(
             .w_full()
             .radius(radius)
             .fill(t.input_bg)
-            .border(1.0, border_color);
+            .border(1.0, border_color)
+            .motion(motion.effects.fast)
+            .frame_motion(rune::Anim::INSTANT);
         if !file_drop_disabled {
             card = card
                 .on_drop_hover(|s: &mut AppState, over, _| {
@@ -338,6 +341,9 @@ pub fn build_composer(
         s.composer_edit.focused,
         s.chat_ui.composer_drop_hover,
         s.chat_ui.composer_height_override.map(f32::to_bits),
+        s.chat_ui.composer_rubber_band_height.map(f32::to_bits),
+        s.desktop_settings.motion_style,
+        s.effective_reduce_motion(),
     )
         .hash(&mut h);
     if s.composer_edit.text.contains('@') {
@@ -488,10 +494,21 @@ fn build_composer_input_area(
             });
     }
 
-    let box_wrapper = if let Some(h) = s.chat_ui.composer_height_override.filter(|_| !is_landing) {
+    let box_wrapper = if let Some(h) = s
+        .chat_ui
+        .composer_rubber_band_height
+        .or(s.chat_ui.composer_height_override)
+        .filter(|_| !is_landing)
+    {
+        let display_h = if s.chat_ui.composer_rubber_band_height.is_some() {
+            h.max(40.0)
+        } else {
+            h.clamp(COMPOSER_HEIGHT_MIN, COMPOSER_HEIGHT_MAX)
+        };
         col()
+            .key("composer-height-box")
             .w_full()
-            .h(h.clamp(COMPOSER_HEIGHT_MIN, COMPOSER_HEIGHT_MAX))
+            .h(display_h)
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             })
@@ -2137,17 +2154,86 @@ fn build_right_submit_controls(k: &Kit, t: &ThemeTokens, ctx: &FooterCtx<'_>) ->
 }
 
 fn build_dev_resizer_bar(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
-    let custom = s.chat_ui.composer_height_override;
+    let custom = s
+        .chat_ui
+        .composer_rubber_band_height
+        .or(s.chat_ui.composer_height_override);
     row()
+        .key("composer-dev-resizer")
         .w_full()
         .items_center()
         .justify_between()
         .px(12.0)
         .py(3.0)
+        .cursor(rune::Cursor::ResizeRow)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border_muted)
+        .on_drag(|s: &mut AppState, d, tx: &mut rune::Tx| match d.phase {
+            rune::Phase::Down => {
+                let start = s
+                    .chat_ui
+                    .composer_height_override
+                    .unwrap_or(COMPOSER_HEIGHT_DEFAULT);
+                s.chat_ui.composer_resize_start_height = Some(start);
+                s.chat_ui.composer_rubber_band_height = None;
+                s.chat_ui.composer_resize_velocity.reset();
+                s.chat_ui
+                    .composer_resize_velocity
+                    .push(d.x, d.y, tx.clock());
+            }
+            rune::Phase::Move => {
+                tx.instant();
+                s.chat_ui
+                    .composer_resize_velocity
+                    .push(d.x, d.y, tx.clock());
+                if let Some(start) = s.chat_ui.composer_resize_start_height {
+                    // Dragging upward (negative dy) expands the bottom-anchored composer.
+                    let raw = start - d.dy;
+                    if !(COMPOSER_HEIGHT_MIN..=COMPOSER_HEIGHT_MAX).contains(&raw) {
+                        let rb = crate::motion::rubber_band_clamp(
+                            raw,
+                            COMPOSER_HEIGHT_MIN,
+                            COMPOSER_HEIGHT_MAX,
+                            36.0,
+                        );
+                        s.chat_ui.composer_height_override =
+                            Some(raw.clamp(COMPOSER_HEIGHT_MIN, COMPOSER_HEIGHT_MAX));
+                        s.chat_ui.composer_rubber_band_height = Some(rb);
+                    } else {
+                        s.chat_ui.composer_rubber_band_height = None;
+                        s.chat_ui.composer_height_override = Some(raw);
+                    }
+                }
+            }
+            rune::Phase::Up => {
+                let start = s.chat_ui.composer_resize_start_height.take();
+                let prev_rb = s.chat_ui.composer_rubber_band_height.take();
+                let (_, vy) = s
+                    .chat_ui
+                    .composer_resize_velocity
+                    .velocity_at(Some(tx.clock()));
+                s.chat_ui.composer_resize_velocity.reset();
+                if d.cancelled() {
+                    s.chat_ui.composer_height_override = start;
+                    return;
+                }
+                if let Some(rb) = prev_rb
+                    && let Some(target) = s.chat_ui.composer_height_override
+                    && (rb - target).abs() > 0.5
+                {
+                    let motion = s.motion_tokens();
+                    // Upward velocity (negative vy) increases height.
+                    tx.motion_curve(crate::motion::release_anim(
+                        motion.spatial.interactive,
+                        -vy,
+                        rb,
+                        target,
+                    ));
+                }
+            }
+        })
         .child(
             text(match custom {
-                Some(h) => format!("Composer height: {}pt", h as i32),
+                Some(h) => format!("Composer height: {}pt", h.round() as i32),
                 None => "Composer: auto".to_string(),
             })
             .font(k.ty.small)

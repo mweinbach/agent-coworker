@@ -13,6 +13,7 @@ use cowork_protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::motion::MotionStyle;
 use crate::router::{NavigationSnapshot, SettingsPageId, ViewId};
 use crate::state::{
     AgentProfileUpsertInputWire, ConfirmDialogRequest, DesktopSettings, DiagnosticsBundleState,
@@ -267,6 +268,7 @@ pub enum ChatAction {
 pub enum SettingsAction {
     UpdateDesktopSettings(DesktopSettings),
     SetAccentPalette(AccentPalette),
+    SetMotionStyle(MotionStyle),
     RefreshProviderCatalog {
         workspace_id: String,
     },

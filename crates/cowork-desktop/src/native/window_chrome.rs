@@ -137,9 +137,9 @@ pub fn platform_chrome_contract(platform: &str) -> PlatformChromeContract {
 
 pub fn desktop_shell_background_hex(use_dark_colors: bool) -> &'static str {
     if use_dark_colors {
-        "#121212"
+        "#141415"
     } else {
-        "#fafafa"
+        "#e8e8e5"
     }
 }
 
@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(mac_paint.background_hex, "#00000000");
 
         let linux_paint = resolve_window_chrome_paint("linux", false, false);
-        assert_eq!(linux_paint.background_hex, "#fafafa");
+        assert_eq!(linux_paint.background_hex, "#e8e8e5");
         assert_eq!(linux_paint.caption_symbol_tone, CaptionSymbolTone::Dark);
     }
 }

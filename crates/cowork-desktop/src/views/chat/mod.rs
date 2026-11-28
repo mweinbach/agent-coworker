@@ -12,6 +12,7 @@ pub mod composer;
 pub mod dialogs;
 pub mod feed;
 pub mod feed_row;
+pub mod genui;
 pub mod icons;
 pub mod interaction;
 pub mod landing;

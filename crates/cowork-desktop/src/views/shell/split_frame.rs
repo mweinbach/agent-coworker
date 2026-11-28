@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn vibrant_sidebar_stays_visible_and_aligned_throughout_collapse_and_expand() {
-        use rune::{El, Spring, col, el};
+        use rune::{El, col, el};
 
         fn vibrant_root(state: &AppState, cx: &mut Cx<AppState>) -> El {
             let (kit, _) = theme::build_kit_with_accent(

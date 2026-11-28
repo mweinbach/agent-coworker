@@ -20,6 +20,7 @@ use super::attachments::{
     decode_image_from_uri, image_decode_generation, resolve_lexical_local_path,
     resolve_safe_local_path,
 };
+use super::genui::{self, UiSegment};
 use super::icons;
 use super::math::{
     MathBlockSegment, MathChunk, MathParagraphKind, markdown_ends_with_list_item,
@@ -784,6 +785,86 @@ pub fn desktop_markdown(
     external_cache: Option<Arc<ImageCache>>,
     hooks: MarkdownHooks,
 ) -> El {
+    if src.contains("```ui") || src.contains("~~~ui") {
+        let segments = genui::split_ui_blocks(src, streaming);
+        if segments
+            .iter()
+            .any(|seg| matches!(seg, UiSegment::Block { .. }))
+        {
+            let mut stack = col()
+                .key(format!("{key_prefix}:ui-root"))
+                .w_full()
+                .gap(if compact { 6.0 } else { 10.0 });
+            for (idx, seg) in segments.into_iter().enumerate() {
+                let seg_key = format!("{key_prefix}:ui:{idx}");
+                match seg {
+                    UiSegment::Markdown(md) => {
+                        stack = stack.child(desktop_markdown(
+                            k,
+                            t,
+                            &md,
+                            &seg_key,
+                            compact,
+                            streaming,
+                            reduce_motion,
+                            workspace_id,
+                            workspace_path,
+                            citations,
+                            external_cache.clone(),
+                            hooks.clone(),
+                        ));
+                    }
+                    UiSegment::Block { body, complete } => {
+                        let el = if !complete {
+                            genui::render_ui_pending(k, t, &seg_key)
+                        } else {
+                            match serde_json::from_str::<serde_json::Value>(body.trim()) {
+                                Ok(spec) => {
+                                    let hooks_inner = hooks.clone();
+                                    let cache_inner = external_cache.clone();
+                                    let render_md = |body_md: &str, inner_key: &str| {
+                                        desktop_markdown(
+                                            k,
+                                            t,
+                                            body_md,
+                                            inner_key,
+                                            compact,
+                                            streaming,
+                                            reduce_motion,
+                                            workspace_id,
+                                            workspace_path,
+                                            citations,
+                                            cache_inner.clone(),
+                                            hooks_inner.clone(),
+                                        )
+                                    };
+                                    genui::render_ui_spec(
+                                        k,
+                                        t,
+                                        &spec,
+                                        &seg_key,
+                                        streaming,
+                                        reduce_motion,
+                                        workspace_id,
+                                        workspace_path,
+                                        external_cache.clone(),
+                                        &render_md,
+                                    )
+                                }
+                                Err(err) => genui::render_ui_invalid(
+                                    t,
+                                    &seg_key,
+                                    &format!("invalid ui spec: {err}"),
+                                ),
+                            }
+                        };
+                        stack = stack.child(el);
+                    }
+                }
+            }
+            return stack;
+        }
+    }
     let normalized = normalize_citation_links_cow(src, citations);
     if normalized.contains("$$") {
         let block_segments = split_math_blocks(&normalized, streaming);

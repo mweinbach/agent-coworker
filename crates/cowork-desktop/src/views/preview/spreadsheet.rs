@@ -507,8 +507,10 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
     .zebra(true)
     .style(style)
     // Keep every column at its own width and scroll the header with the rows when they are wider
-    // than the pane, so the columns past the right edge stay reachable; pin the row index.
+    // than the pane, so the columns past the right edge stay reachable; pin the row index. Window
+    // the unpinned columns so wide sheets only pay layout and text shaping near the viewport.
     .scroll_wide(true)
+    .virtual_columns(true)
     .frozen_columns(1)
     .column(
         TableColumn::new(ROW_INDEX_COL_ID, "#")

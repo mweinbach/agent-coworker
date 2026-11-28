@@ -342,8 +342,7 @@ fn scene_chat_demo(state: &mut AppState) {
         },
         state::FeedItem::Reasoning {
             id: "reason-1".to_string(),
-            content: "**Checking theme tokens** Aligning `ButtonVariant::Submit` to warm accent tokens."
-                .to_string(),
+            content: "**Evaluating the patch** The submit button still uses the older cool accent, while the surrounding composer tokens are warm.\n\n**Inspecting contrast** I'm checking the light and dark token pairs before deciding whether the CTA change is purely semantic.".to_string(),
             mode: "summary".to_string(),
             streaming: false,
             timestamp_ms: 1_700_000_010_000,

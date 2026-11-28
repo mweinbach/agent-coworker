@@ -5,7 +5,9 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::{Cursor, Direction, El, ImageCache, Tx, col, icon, memo, row, spacer, text};
+use rune::{
+    Cursor, Direction, El, ImageCache, SurfaceFit, Tx, col, el, icon, memo, row, spacer, text,
+};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff, LineKind};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use serde::Serialize;
@@ -17,6 +19,7 @@ use crate::state::{
 };
 use crate::theme::ThemeTokens;
 
+use super::attachments::decode_image_from_uri;
 use super::components::{StatusPillTone, status_pill, timeline_node, tool_state_indicator};
 use super::feed_row::to_chat_citations;
 use super::icons;
@@ -461,16 +464,16 @@ fn build_reasoning_node(
         let mut card = col()
             .key(format!("reason:{id}"))
             .w_full()
-            .gap(4.0)
-            .px(10.0)
-            .py(8.0)
-            .radius(8.0)
-            .fill(k.alpha(t.elevated_bg, 0.35))
-            .border(1.0, k.alpha(t.border_muted, 0.7))
+            .gap(8.0)
+            .px(12.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(t.card_bg)
+            .border(1.0, t.border_muted)
             .child(
                 text(heading.to_string())
                     .font(k.ty.small_medium)
-                    .color(t.text_muted),
+                    .color(t.text_base),
             );
         if !body_src.trim().is_empty() {
             card = card.child(desktop_markdown(
@@ -507,11 +510,10 @@ fn build_reasoning_node(
         let trigger = row()
             .w_full()
             .items_center()
-            .gap(6.0)
-            .px(10.0)
-            .py(6.0)
-            .radius(8.0)
-            .fill(k.alpha(t.elevated_bg, 0.35))
+            .gap(7.0)
+            .px(12.0)
+            .py(9.0)
+            .radius(10.0)
             .focusable(true)
             .cursor(Cursor::Pointer)
             .role("button")
@@ -528,28 +530,37 @@ fn build_reasoning_node(
             .child(
                 text(sec.title.clone())
                     .font(k.ty.small_medium)
-                    .color(t.text_muted)
+                    .color(t.text_base)
                     .truncate()
                     .grow(1.0),
             );
-        let trigger = k.interactive_with(trigger, t.elevated_bg, t.pressed);
+        let trigger = k.interactive_with(trigger, t.hover, t.pressed);
 
-        let mut sec_col = col().key(sec_key.clone()).w_full().gap(4.0).child(trigger);
+        let mut sec_col = col()
+            .key(sec_key.clone())
+            .w_full()
+            .radius(10.0)
+            .fill(t.card_bg)
+            .border(1.0, t.border_muted)
+            .clip_rounded(10.0)
+            .child(trigger);
         if is_open && !sec.body.trim().is_empty() {
-            sec_col = sec_col.child(col().w_full().pl(10.0).child(desktop_markdown(
-                k,
-                t,
-                &sec.body,
-                &sec_key,
-                true,
-                *streaming && idx + 1 == total,
-                s.desktop_settings.reduce_motion,
-                ctx.workspace_id,
-                ctx.workspace_path,
-                &[],
-                ctx.external_cache.clone(),
-                md_hooks.clone(),
-            )));
+            sec_col = sec_col.child(col().w_full().px(12.0).pb(10.0).pl(31.0).child(
+                desktop_markdown(
+                    k,
+                    t,
+                    &sec.body,
+                    &sec_key,
+                    true,
+                    *streaming && idx + 1 == total,
+                    s.desktop_settings.reduce_motion,
+                    ctx.workspace_id,
+                    ctx.workspace_path,
+                    &[],
+                    ctx.external_cache.clone(),
+                    md_hooks.clone(),
+                ),
+            ));
         }
         stack = stack.child(sec_col);
     }
@@ -751,6 +762,93 @@ fn build_tool_cluster_card(
         container = container.child(nested);
     }
     container
+}
+
+fn build_native_tool_images(
+    output: Option<&Value>,
+    workspace_path: Option<&str>,
+    external_cache: Option<&ImageCache>,
+    t: &ThemeTokens,
+    key_prefix: &str,
+) -> Option<El> {
+    let images = output?.get("images")?.as_array()?;
+    if images.is_empty() {
+        return None;
+    }
+    let mut wrap = col().w_full().gap(6.0);
+    let mut rendered = 0usize;
+    for (idx, image) in images.iter().take(6).enumerate() {
+        let src = image
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty())
+            .map(|data| {
+                let mime = image
+                    .get("mimeType")
+                    .or_else(|| image.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                format!("data:{mime};base64,{data}")
+            })
+            .or_else(|| {
+                image
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .filter(|uri| !uri.is_empty())
+                    .map(str::to_string)
+            });
+        let Some(src) = src else { continue };
+        let label = image
+            .get("title")
+            .or_else(|| image.get("sourceUrl"))
+            .or_else(|| image.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or("Search image");
+        let frame = if let Some(img) = decode_image_from_uri(&src, workspace_path, external_cache) {
+            let natural_w = img.size().map(|[w, _]| w as f32).unwrap_or(320.0);
+            el().role("image")
+                .label(label)
+                .w_full()
+                .max_w(natural_w.min(420.0))
+                .max_h(220.0)
+                .pixels_fit(img.pixels(), SurfaceFit::Fit)
+                .radius(8.0)
+                .clip_rounded(8.0)
+                .border(1.0, t.border_muted)
+        } else {
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .px(8.0)
+                .py(7.0)
+                .radius(8.0)
+                .fill(t.elevated_bg)
+                .child(icon(&icons::IMAGE, 13.0).color(t.text_faint))
+                .child(
+                    text(format!("Image unavailable: {label}"))
+                        .font(t.caption)
+                        .color(t.text_muted)
+                        .truncate(),
+                )
+        };
+        let mut cell = col()
+            .key(format!("{key_prefix}:img:{idx}"))
+            .w_full()
+            .gap(3.0)
+            .child(frame);
+        if label != "Search image" {
+            cell = cell.child(
+                text(label.to_string())
+                    .font(t.caption)
+                    .color(t.text_muted)
+                    .truncate(),
+            );
+        }
+        wrap = wrap.child(cell);
+        rendered += 1;
+    }
+    (rendered > 0).then_some(wrap)
 }
 
 fn build_tool_card(
@@ -965,6 +1063,16 @@ fn build_tool_card(
                             .min_w(0.0),
                     ),
             );
+        }
+
+        if let Some(images_node) = build_native_tool_images(
+            output.as_ref(),
+            ctx.workspace_path,
+            ctx.external_cache.as_deref(),
+            t,
+            &format!("tool:{id}"),
+        ) {
+            details_col = details_col.child(images_node);
         }
 
         if *output_truncated {

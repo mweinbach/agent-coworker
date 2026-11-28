@@ -558,29 +558,29 @@ pub struct ReasoningSection {
 pub fn parse_reasoning_sections(text: &str) -> Vec<ReasoningSection> {
     let mut sections: Vec<ReasoningSection> = Vec::new();
     let mut current_title: Option<String> = None;
-    let mut current_lines: Vec<&str> = Vec::new();
+    let mut current_lines: Vec<String> = Vec::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
         let heading = if let Some(rest) = trimmed.strip_prefix('#') {
             let clean = rest.trim_start_matches('#').trim();
-            (!clean.is_empty()).then(|| clean.to_string())
-        } else if (trimmed.starts_with("**")
-            && trimmed.ends_with("**")
-            && trimmed.len() > 4
-            && !trimmed[2..trimmed.len() - 2].contains("**"))
-            || (trimmed.starts_with("__")
-                && trimmed.ends_with("__")
-                && trimmed.len() > 4
-                && !trimmed[2..trimmed.len() - 2].contains("__"))
-        {
-            let inner = trimmed[2..trimmed.len() - 2].trim();
-            (!inner.is_empty()).then(|| inner.to_string())
+            (!clean.is_empty()).then(|| (clean.to_string(), String::new()))
+        } else if trimmed.starts_with("**") || trimmed.starts_with("__") {
+            let marker = &trimmed[..2];
+            let rest = &trimmed[2..];
+            rest.find(marker).and_then(|end| {
+                let inner = rest[..end].trim();
+                if inner.is_empty() {
+                    return None;
+                }
+                let trailing = rest[end + 2..].trim();
+                Some((inner.to_string(), trailing.to_string()))
+            })
         } else {
             None
         };
 
-        if let Some(title) = heading {
+        if let Some((title, trailing)) = heading {
             if current_title.is_some() || !current_lines.is_empty() {
                 let body = current_lines.join("\n").trim().to_string();
                 sections.push(ReasoningSection {
@@ -592,8 +592,11 @@ pub fn parse_reasoning_sections(text: &str) -> Vec<ReasoningSection> {
                 current_lines.clear();
             }
             current_title = Some(title);
+            if !trailing.is_empty() {
+                current_lines.push(trailing);
+            }
         } else if !trimmed.is_empty() || !current_lines.is_empty() {
-            current_lines.push(line);
+            current_lines.push(line.to_string());
         }
     }
 
@@ -754,6 +757,33 @@ fn json_val<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     None
 }
 
+fn native_search_queries(input: &Value) -> Vec<String> {
+    input
+        .get("queries")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn compact_query_list(values: &[String], max_items: usize) -> String {
+    let mut shown: Vec<String> = values
+        .iter()
+        .take(max_items)
+        .map(|q| truncate_text(q, 80))
+        .collect();
+    if values.len() > max_items {
+        shown.push(format!("+{} more", values.len() - max_items));
+    }
+    shown.join("; ")
+}
+
 fn value_as_string(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
@@ -785,11 +815,16 @@ pub(super) fn format_tool_summary(
             path.to_string()
         }
         "websearch" | "web_search" | "nativewebsearch" => {
-            let query = json_str(input, &["query", "q"]).unwrap_or("");
-            if !query.is_empty() {
-                format!("Searching for: {query}")
+            let queries = native_search_queries(input);
+            if !queries.is_empty() {
+                format!("Searching for: {}", compact_query_list(&queries, 2))
             } else {
-                "Searching the web".to_string()
+                let query = json_str(input, &["query", "q"]).unwrap_or("");
+                if !query.is_empty() {
+                    format!("Searching for: {query}")
+                } else {
+                    "Searching the web".to_string()
+                }
             }
         }
         "webfetch" | "web_fetch" => {
@@ -893,6 +928,26 @@ pub fn format_tool_card(
                 "Searching the web".to_string()
             }
         }
+        "nativeurlcontext" => {
+            let urls = input
+                .get("urls")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if !urls.is_empty() {
+                details.push(("URLs".to_string(), urls.join("\n")));
+            }
+            format!(
+                "Opening {} page{}",
+                urls.len(),
+                if urls.len() == 1 { "" } else { "s" }
+            )
+        }
         "webfetch" | "web_fetch" => {
             let url = json_str(input, &["url"]).unwrap_or("");
             if !url.is_empty() {
@@ -946,6 +1001,40 @@ pub fn format_tool_card(
     } else if let Some(out) = output {
         if let Some(exit_code) = json_val(out, &["exitCode", "exit_code"]) {
             details.push(("Exit code".to_string(), value_as_string(exit_code)));
+        }
+        if matches!(
+            lower.as_str(),
+            "websearch" | "web_search" | "nativewebsearch"
+        ) {
+            if let Some(count) = out
+                .get("imageCount")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+            {
+                details.push(("Images".to_string(), count.to_string()));
+            }
+            if let Some(results) = out
+                .get("results")
+                .and_then(Value::as_array)
+                .filter(|r| !r.is_empty())
+            {
+                let lines: Vec<String> = results
+                    .iter()
+                    .take(5)
+                    .map(|item| {
+                        let title = json_str(item, &["title"]).unwrap_or("Untitled");
+                        let url = json_str(item, &["url"]).unwrap_or("");
+                        if url.is_empty() {
+                            title.to_string()
+                        } else {
+                            format!("{title} — {url}")
+                        }
+                    })
+                    .collect();
+                if !lines.is_empty() {
+                    details.push(("Sources".to_string(), lines.join("\n")));
+                }
+            }
         }
         if matches!(status, ToolRunStatus::Completed)
             && let Some(summary) = summarize_ask_or_generic_output(&lower, out)
@@ -2264,5 +2353,18 @@ mod tests {
         assert_eq!(sections[0].body, "Check files");
         assert_eq!(sections[1].title, "Plan");
         assert_eq!(sections[1].body, "Edit mod.rs");
+    }
+
+    #[test]
+    fn reasoning_sections_split_inline_bold_heading_from_body() {
+        let sections = parse_reasoning_sections(
+            "**Evaluating the clues** I'm comparing the constraints.\nNext step is search.",
+        );
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].title, "Evaluating the clues");
+        assert_eq!(
+            sections[0].body,
+            "I'm comparing the constraints.\nNext step is search."
+        );
     }
 }

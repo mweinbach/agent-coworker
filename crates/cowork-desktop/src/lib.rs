@@ -5,6 +5,7 @@
 //! owned exclusively by their respective swarm authors.
 
 pub mod actions;
+pub mod motion;
 pub mod native;
 pub mod router;
 pub mod shortcuts;

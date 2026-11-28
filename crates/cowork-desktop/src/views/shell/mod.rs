@@ -717,7 +717,7 @@ fn build_workspace_split_frame(
     // this route; keep OS window resizes and Chat <-> Settings swaps instant so main content
     // never spring-lags or jumps.
     let split_spring = if sidebar_anim_active || inspector_anim_active {
-        Spring::new(0.22, 0.0)
+        crate::motion::PANE
     } else {
         Spring::NONE
     };

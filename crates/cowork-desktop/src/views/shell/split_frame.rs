@@ -122,7 +122,7 @@ impl FullBleedSplit {
             unread: false,
             toggle_shortcut: None,
             reduced_motion: false,
-            spring: Spring::new(0.3, 0.0),
+            spring: crate::motion::PANE,
             sidebar_vibrancy: None,
             sidebar_nav: Vec::new(),
         }
@@ -823,7 +823,7 @@ mod tests {
                     ),
                 )
                 .sidebar_vibrancy(Some(crate::theme::layout::SIDEBAR_TINT_ALPHA_DARK))
-                .spring(Spring::new(0.3, 0.0))
+                .spring(crate::motion::PANE)
                 .build(&kit)
         }
 

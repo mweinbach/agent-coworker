@@ -32,7 +32,7 @@ mod tests;
 
 pub use state::SettingsUiState;
 
-use rune::{Cx, Spring, row, text};
+use rune::{Cx, row, text};
 use rune_kit::shell::{PaneMotion, SplitView, Toolbar};
 use rune_kit::{Badge, BadgeVariant, Kit};
 
@@ -134,7 +134,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, _k: &Kit) -> SubviewOutput {
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
         .toolbar_in_panel()
-        .pane_motion(PaneMotion::new().spring(Spring::new(0.3, 0.0)))
+        .pane_motion(PaneMotion::new().spring(crate::motion::PANE))
         .reduced_motion(s.desktop_settings.reduce_motion)
         .build(&resolved_k)
         .key("settings-shell");

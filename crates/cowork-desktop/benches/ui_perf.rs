@@ -1938,7 +1938,7 @@ fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
     });
     h.settle();
 
-    // 2. 500×20 Spreadsheet Preview: open & scroll 16 wheel steps.
+    // 2. 500×20 Spreadsheet Preview: open, scroll vertically, then cross horizontal column windows.
     let csv = build_500x20_csv();
     let csv_path = temp_root
         .join("metrics_500x20.csv")
@@ -1968,6 +1968,13 @@ fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
             let dy = if i < 8 { -180.0 } else { 180.0 };
             samples.time(&mut h, |h| {
                 h.rt.wheel(sx, sy, dy);
+                h.frame();
+            });
+        }
+        for i in 0..8usize {
+            let dx = if i < 4 { -240.0 } else { 240.0 };
+            samples.time(&mut h, |h| {
+                h.rt.wheel_xy(sx, sy, dx, 0.0);
                 h.frame();
             });
         }

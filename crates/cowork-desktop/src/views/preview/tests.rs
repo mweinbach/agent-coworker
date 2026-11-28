@@ -575,6 +575,7 @@ fn wide_spreadsheet_scrolls_sideways_to_reach_every_column() {
         Env::new(true, 2.0),
     );
     rt.frame(0.0);
+    rt.frame(0.05);
 
     macro_rules! header {
         ($title:expr) => {
@@ -586,11 +587,9 @@ fn wide_spreadsheet_scrolls_sideways_to_reach_every_column() {
     }
 
     let index_before = header!("#").expect("row index header");
-    let first = header!("C1").expect("first column header");
-    let last = header!("C12").expect("last column header is laid out");
     assert!(
-        last[0] > first[0] && last[0] >= PREVIEW_VIEWPORT.0,
-        "columns keep their own width past the pane edge: first {first:?}, last {last:?}"
+        header!("C12").is_none(),
+        "horizontal windowing leaves the offscreen last column unmounted before scrolling"
     );
 
     // A horizontal wheel gesture over the middle of the table scrolls it toward its last columns.

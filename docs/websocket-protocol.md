@@ -1196,6 +1196,7 @@ Changes in `7.25`:
 - New server event: `session_snapshot`.
 - `list_sessions` now accepts optional `scope: "all" | "workspace"`; `"workspace"` filters persisted root sessions to the requester session's current `workingDirectory`.
 - Harness-owned session snapshots are now the authoritative desktop/thread hydration source. Renderer-local caches are warm-start only; `.cowork` plus websocket APIs remain canonical.
+- Gemini `providerOptions.google` now exposes the provider-executed Interactions API tool surface: `nativeWebSearchTypes`/`nativeImageSearch`, `nativeUrlContext`, `nativeFileSearch`, `nativeGoogleMaps`, and `nativeMcpServer`/`nativeMcpServers`. File Search, Maps, and MCP servers are explicit opt-ins; Gemini `code_execution` remains disabled in favor of the harness shell, and `computer_use` is not auto-enabled because it requires a client-side action execution/confirmation loop.
 
 Changes in `7.24`:
 
@@ -1204,7 +1205,7 @@ Changes in `7.24`:
 Changes in `7.23`:
 
 - `set_config.config.providerOptions.google` and `session_config.config.providerOptions.google` now support `nativeWebSearch`.
-- Enabling `providerOptions.google.nativeWebSearch` switches Google/Gemini sessions to the Interactions API built-in `google_search` + `url_context` tools in place of the local `webSearch` and `webFetch` tools.
+- Enabling `providerOptions.google.nativeWebSearch` switches Google/Gemini sessions to the Interactions API built-in `google_search` tool (with `url_context` by default) in place of the local `webSearch` and `webFetch` tools.
 
 Changes in `7.22`:
 
@@ -3858,6 +3859,24 @@ Current runtime config. Sent on connection and after `set_config`.
       },
       "google": {
         "nativeWebSearch": true,
+        "nativeWebSearchTypes": ["web_search", "image_search"],
+        "nativeUrlContext": true,
+        "nativeFileSearch": {
+          "storeNames": ["fileSearchStores/example-store"],
+          "topK": 8
+        },
+        "nativeGoogleMaps": {
+          "enableWidget": true,
+          "latitude": 37.7749,
+          "longitude": -122.4194
+        },
+        "nativeMcpServers": [
+          {
+            "name": "weather_service",
+            "url": "https://example.com/mcp",
+            "allowedTools": ["get_weather"]
+          }
+        ],
         "thinkingConfig": {
           "thinkingLevel": "low"
         }
@@ -3908,8 +3927,15 @@ Current runtime config. Sent on connection and after `set_config`.
 | `config.providerOptions.codex-cli.webSearch.contextSize` | `"low" \| "medium" \| "high"` | Codex native web-search context size forwarded to Codex app-server as `tools.web_search.context_size` |
 | `config.providerOptions.codex-cli.webSearch.allowedDomains` | `string[]` | Codex native web-search allowed domains forwarded to Codex app-server as `tools.web_search.allowed_domains` |
 | `config.providerOptions.codex-cli.webSearch.location` | `{ country?, region?, city?, timezone? }` | Codex native web-search approximate location forwarded to Codex app-server as `tools.web_search.location` |
-| `config.providerOptions.google.nativeWebSearch` | `boolean` | Current Gemini built-in Search + URL Context toggle |
-| `config.providerOptions.google.thinkingConfig.thinkingLevel` | `"minimal" \| "low" \| "medium" \| "high"` | Current explicit Gemini `thinking_level` override when set. Omitted means the workspace is using Gemini's dynamic default |
+| `config.providerOptions.google.nativeWebSearch` | `boolean` | Current Gemini built-in Google Search toggle |
+| `config.providerOptions.google.nativeWebSearchTypes` | `Array<"web_search" \| "image_search">` | Optional explicit Gemini search grounding types; default enables web and image search when native search is active |
+| `config.providerOptions.google.nativeImageSearch` | `boolean` | Convenience image-search opt-out when `nativeWebSearchTypes` is not explicit |
+| `config.providerOptions.google.nativeUrlContext` | `boolean` | Gemini built-in URL Context toggle; defaults to the native-search setting when web access is authorized |
+| `config.providerOptions.google.nativeFileSearch` | `string[] \| { enabled?, storeNames?, fileSearchStoreNames?, topK?, metadataFilter? }` | Explicit Gemini File Search store configuration. At least one store name is required before the tool is sent |
+| `config.providerOptions.google.nativeGoogleMaps` | `boolean \| { enabled?, enableWidget?, latitude?, longitude? }` | Explicit Gemini Maps tool configuration. Coordinates are optional user-location context and are only sent when configured |
+| `config.providerOptions.google.nativeMcpServer` | `{ name?, url, headers?, allowedTools?, deferLoading?, credential? }` | One explicit provider-executed remote MCP server |
+| `config.providerOptions.google.nativeMcpServers` | `Array<{ name?, url, headers?, allowedTools?, deferLoading?, credential? }>` | Explicit provider-executed remote MCP servers. These are server-side Gemini tools, distinct from cowork's local MCP client |
+| `config.providerOptions.google.thinkingConfig.thinkingLevel` | `"minimal" \| "low" \| "medium" \| "high" \| "xhigh"` | Current explicit Gemini `thinking_level` override when set. Omitted means the workspace is using Gemini's dynamic default; unsupported levels are dropped or downgraded per model |
 | `config.providerOptions.google.responseFormat` | `unknown` | Optional Gemini Interactions `response_format` payload for structured responses |
 | `config.providerOptions.google.responseMimeType` | `string` | Optional Gemini Interactions `response_mime_type` such as application/json |
 | `config.providerOptions.lmstudio.baseUrl` | `string` | Current LM Studio base URL override |

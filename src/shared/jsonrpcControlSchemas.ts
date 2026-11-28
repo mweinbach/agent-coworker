@@ -116,6 +116,54 @@ const providerOptionsCodexSchema = providerOptionsOpenAiSchema
   })
   .strict();
 
+const googleNativeFileSearchSchema = z.union([
+  z.array(z.string().trim().min(1)).min(1),
+  z
+    .object({
+      enabled: z.boolean().optional(),
+      storeNames: z.array(z.string().trim().min(1)).optional(),
+      fileSearchStoreNames: z.array(z.string().trim().min(1)).optional(),
+      topK: z.number().int().positive().optional(),
+      metadataFilter: z.string().trim().min(1).optional(),
+    })
+    .strict(),
+]);
+
+const googleNativeMapsSchema = z.union([
+  z.boolean(),
+  z
+    .object({
+      enabled: z.boolean().optional(),
+      enableWidget: z.boolean().optional(),
+      latitude: z.number().finite().optional(),
+      longitude: z.number().finite().optional(),
+    })
+    .strict(),
+]);
+
+const googleNativeMcpServerSchema = z
+  .object({
+    name: z.string().trim().min(1).optional(),
+    url: z.string().trim().min(1),
+    headers: z.record(z.string(), z.string()).optional(),
+    allowedTools: z
+      .union([
+        z.array(z.string().trim().min(1)).min(1),
+        z.array(
+          z
+            .object({
+              mode: z.enum(["auto", "any", "none", "validated"]).optional(),
+              tools: z.array(z.string().trim().min(1)).optional(),
+            })
+            .strict(),
+        ),
+      ])
+      .optional(),
+    deferLoading: z.boolean().optional(),
+    credential: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
 const providerOptionsGoogleSchema = z
   .object({
     nativeWebSearch: z.boolean().optional(),
@@ -124,6 +172,11 @@ const providerOptionsGoogleSchema = z
       .array(z.enum(["web_search", "image_search"]))
       .min(1)
       .optional(),
+    nativeUrlContext: z.boolean().optional(),
+    nativeFileSearch: googleNativeFileSearchSchema.optional(),
+    nativeGoogleMaps: googleNativeMapsSchema.optional(),
+    nativeMcpServer: googleNativeMcpServerSchema.optional(),
+    nativeMcpServers: z.array(googleNativeMcpServerSchema).optional(),
     thinkingConfig: z
       .object({
         thinkingLevel: z.enum([...GOOGLE_THINKING_LEVEL_VALUES, "dynamic"]).optional(),

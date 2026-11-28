@@ -142,10 +142,46 @@ type GoogleThinkingConfig = {
   thinkingLevel?: GoogleThinkingLevel;
 };
 
+type GoogleNativeFileSearchOptions = {
+  enabled?: boolean;
+  storeNames?: string[];
+  fileSearchStoreNames?: string[];
+  topK?: number;
+  metadataFilter?: string;
+};
+
+type GoogleNativeMapsOptions = {
+  enabled?: boolean;
+  enableWidget?: boolean;
+  latitude?: number;
+  longitude?: number;
+};
+
+type GoogleNativeMcpAllowedTools =
+  | string[]
+  | Array<{
+      mode?: "auto" | "any" | "none" | "validated";
+      tools?: string[];
+    }>;
+
+type GoogleNativeMcpServerOptions = {
+  name?: string;
+  url: string;
+  headers?: Record<string, string>;
+  allowedTools?: GoogleNativeMcpAllowedTools;
+  deferLoading?: boolean;
+  credential?: string;
+};
+
 type GoogleProviderOptions = {
   nativeWebSearch?: boolean;
   nativeImageSearch?: boolean;
   nativeWebSearchTypes?: Array<"web_search" | "image_search">;
+  nativeUrlContext?: boolean;
+  nativeFileSearch?: GoogleNativeFileSearchOptions | string[];
+  nativeGoogleMaps?: boolean | GoogleNativeMapsOptions;
+  nativeMcpServer?: GoogleNativeMcpServerOptions;
+  nativeMcpServers?: GoogleNativeMcpServerOptions[];
   thinkingConfig?: GoogleThinkingConfig;
   responseFormat?: unknown;
   responseMimeType?: string;
@@ -435,6 +471,91 @@ function pickGoogleThinkingConfig(value: unknown): GoogleThinkingConfig | undefi
   return Object.keys(value).length === 0 ? {} : undefined;
 }
 
+function pickNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function pickGoogleNativeFileSearch(
+  value: unknown,
+): GoogleNativeFileSearchOptions | string[] | undefined {
+  if (Array.isArray(value)) {
+    const stores = pickStringArray(value);
+    return stores && stores.length > 0 ? stores : undefined;
+  }
+  if (!isPlainObject(value)) return undefined;
+  const next: GoogleNativeFileSearchOptions = {};
+  const enabled = pickBoolean(value.enabled);
+  if (enabled !== undefined) next.enabled = enabled;
+  const storeNames = pickStringArray(value.storeNames);
+  if (storeNames && storeNames.length > 0) next.storeNames = storeNames;
+  const wireStoreNames = pickStringArray(value.fileSearchStoreNames);
+  if (wireStoreNames && wireStoreNames.length > 0) next.fileSearchStoreNames = wireStoreNames;
+  const topK = pickPositiveInteger(value.topK);
+  if (topK !== undefined) next.topK = topK;
+  const metadataFilter = pickTrimmedString(value.metadataFilter);
+  if (metadataFilter) next.metadataFilter = metadataFilter;
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function pickGoogleNativeMaps(value: unknown): boolean | GoogleNativeMapsOptions | undefined {
+  const enabled = pickBoolean(value);
+  if (enabled !== undefined) return enabled;
+  if (!isPlainObject(value)) return undefined;
+  const next: GoogleNativeMapsOptions = {};
+  const objectEnabled = pickBoolean(value.enabled);
+  if (objectEnabled !== undefined) next.enabled = objectEnabled;
+  const enableWidget = pickBoolean(value.enableWidget);
+  if (enableWidget !== undefined) next.enableWidget = enableWidget;
+  const latitude = pickNumber(value.latitude);
+  if (latitude !== undefined) next.latitude = latitude;
+  const longitude = pickNumber(value.longitude);
+  if (longitude !== undefined) next.longitude = longitude;
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function pickGoogleMcpAllowedTools(value: unknown): GoogleNativeMcpAllowedTools | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const asStrings = pickStringArray(value);
+  if (asStrings && asStrings.length === value.length) return asStrings;
+  const entries = value.flatMap((entry) => {
+    if (!isPlainObject(entry)) return [];
+    const next: { mode?: "auto" | "any" | "none" | "validated"; tools?: string[] } = {};
+    const mode = pickTrimmedString(entry.mode);
+    if (mode === "auto" || mode === "any" || mode === "none" || mode === "validated") {
+      next.mode = mode;
+    }
+    const tools = pickStringArray(entry.tools);
+    if (tools && tools.length > 0) next.tools = tools;
+    return Object.keys(next).length > 0 ? [next] : [];
+  });
+  return entries.length > 0 ? entries : undefined;
+}
+
+function pickGoogleNativeMcpServer(value: unknown): GoogleNativeMcpServerOptions | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const url = pickTrimmedString(value.url);
+  if (!url) return undefined;
+  const next: GoogleNativeMcpServerOptions = { url };
+  const name = pickTrimmedString(value.name);
+  if (name) next.name = name;
+  if (isPlainObject(value.headers)) {
+    const headers = Object.fromEntries(
+      Object.entries(value.headers).flatMap(([key, entry]) => {
+        const header = pickTrimmedString(entry);
+        return header ? [[key, header]] : [];
+      }),
+    );
+    if (Object.keys(headers).length > 0) next.headers = headers;
+  }
+  const allowedTools = pickGoogleMcpAllowedTools(value.allowedTools);
+  if (allowedTools) next.allowedTools = allowedTools;
+  const deferLoading = pickBoolean(value.deferLoading);
+  if (deferLoading !== undefined) next.deferLoading = deferLoading;
+  const credential = pickTrimmedString(value.credential);
+  if (credential) next.credential = credential;
+  return next;
+}
+
 function pickGoogleProviderOptionsSection(value: unknown): GoogleProviderOptions | undefined {
   if (!isPlainObject(value)) return undefined;
 
@@ -454,6 +575,31 @@ function pickGoogleProviderOptionsSection(value: unknown): GoogleProviderOptions
     );
     if (types.length > 0) {
       next.nativeWebSearchTypes = types;
+    }
+  }
+  const nativeUrlContext = pickBoolean(value.nativeUrlContext);
+  if (nativeUrlContext !== undefined) {
+    next.nativeUrlContext = nativeUrlContext;
+  }
+  const nativeFileSearch = pickGoogleNativeFileSearch(value.nativeFileSearch);
+  if (nativeFileSearch !== undefined) {
+    next.nativeFileSearch = nativeFileSearch;
+  }
+  const nativeGoogleMaps = pickGoogleNativeMaps(value.nativeGoogleMaps);
+  if (nativeGoogleMaps !== undefined) {
+    next.nativeGoogleMaps = nativeGoogleMaps;
+  }
+  const nativeMcpServer = pickGoogleNativeMcpServer(value.nativeMcpServer);
+  if (nativeMcpServer) {
+    next.nativeMcpServer = nativeMcpServer;
+  }
+  if (Array.isArray(value.nativeMcpServers)) {
+    const servers = value.nativeMcpServers.flatMap((server) => {
+      const picked = pickGoogleNativeMcpServer(server);
+      return picked ? [picked] : [];
+    });
+    if (servers.length > 0) {
+      next.nativeMcpServers = servers;
     }
   }
   const thinkingConfig = pickGoogleThinkingConfig(value.thinkingConfig);

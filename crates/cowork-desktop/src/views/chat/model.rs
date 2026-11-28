@@ -693,6 +693,9 @@ pub fn humanize_tool_name(name: &str) -> String {
     match lower.as_str() {
         "nativewebsearch" | "websearch" | "web_search" => return "Web Search".to_string(),
         "nativeurlcontext" => return "URL Context".to_string(),
+        "nativefilesearch" => return "File Search".to_string(),
+        "nativegooglemaps" => return "Google Maps".to_string(),
+        "nativemcpservertool" => return "MCP Tool".to_string(),
         "webfetch" | "web_fetch" => return "Web Fetch".to_string(),
         "bash" | "commandexecution" | "command_execution" => return "Run command".to_string(),
         "read" | "read_file" | "readfile" => return "Read file".to_string(),
@@ -814,6 +817,20 @@ pub(super) fn format_tool_summary(
             let path = json_str(input, &["file_path", "path", "filePath"]).unwrap_or("");
             path.to_string()
         }
+        "nativefilesearch" => "Searching files".to_string(),
+        "nativegooglemaps" => {
+            let queries = native_search_queries(input);
+            if queries.is_empty() {
+                "Searching Google Maps".to_string()
+            } else {
+                format!("Searching Maps: {}", compact_query_list(&queries, 2))
+            }
+        }
+        "nativemcpservertool" => {
+            let tool = json_str(input, &["name", "toolName"]).unwrap_or("tool");
+            let server = json_str(input, &["server_name", "serverName"]).unwrap_or("MCP server");
+            format!("{tool} on {server}")
+        }
         "websearch" | "web_search" | "nativewebsearch" => {
             let queries = native_search_queries(input);
             if !queries.is_empty() {
@@ -919,13 +936,36 @@ pub fn format_tool_card(
             }
             path.to_string()
         }
-        "websearch" | "web_search" | "nativewebsearch" => {
-            let query = json_str(input, &["query", "q"]).unwrap_or("");
-            if !query.is_empty() {
-                details.push(("Query".to_string(), query.to_string()));
-                format!("Searching for: {query}")
+        "nativefilesearch" => "Searching files".to_string(),
+        "nativegooglemaps" => {
+            let queries = native_search_queries(input);
+            if !queries.is_empty() {
+                details.push(("Queries".to_string(), queries.join("\n")));
+                format!("Searching Maps: {}", compact_query_list(&queries, 2))
             } else {
-                "Searching the web".to_string()
+                "Searching Google Maps".to_string()
+            }
+        }
+        "nativemcpservertool" => {
+            let tool = json_str(input, &["name", "toolName"]).unwrap_or("tool");
+            let server = json_str(input, &["server_name", "serverName"]).unwrap_or("MCP server");
+            details.push(("Server".to_string(), server.to_string()));
+            details.push(("Tool".to_string(), tool.to_string()));
+            format!("{tool} on {server}")
+        }
+        "websearch" | "web_search" | "nativewebsearch" => {
+            let queries = native_search_queries(input);
+            if !queries.is_empty() {
+                details.push(("Queries".to_string(), queries.join("\n")));
+                format!("Searching for: {}", compact_query_list(&queries, 2))
+            } else {
+                let query = json_str(input, &["query", "q"]).unwrap_or("");
+                if !query.is_empty() {
+                    details.push(("Query".to_string(), query.to_string()));
+                    format!("Searching for: {query}")
+                } else {
+                    "Searching the web".to_string()
+                }
             }
         }
         "nativeurlcontext" => {
@@ -1002,6 +1042,90 @@ pub fn format_tool_card(
         if let Some(exit_code) = json_val(out, &["exitCode", "exit_code"]) {
             details.push(("Exit code".to_string(), value_as_string(exit_code)));
         }
+        if lower == "nativegooglemaps" {
+            if let Some(count) = out
+                .get("placeCount")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+            {
+                details.push(("Places".to_string(), count.to_string()));
+            }
+            if let Some(places) = out
+                .get("places")
+                .and_then(Value::as_array)
+                .filter(|places| !places.is_empty())
+            {
+                let lines: Vec<String> = places
+                    .iter()
+                    .take(5)
+                    .map(|place| {
+                        let name = json_str(place, &["name"]).unwrap_or("Unnamed place");
+                        let rating = place.get("rating").map(value_as_string).unwrap_or_default();
+                        if rating.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{name} — {rating}")
+                        }
+                    })
+                    .collect();
+                details.push(("Top places".to_string(), lines.join("\n")));
+            }
+        }
+        if lower == "nativeurlcontext" {
+            if let Some(count) = out.get("resultCount").and_then(Value::as_u64) {
+                details.push(("Results".to_string(), count.to_string()));
+            }
+            if let Some(failed) = out
+                .get("failedUrls")
+                .and_then(Value::as_array)
+                .filter(|failed| !failed.is_empty())
+            {
+                let lines: Vec<String> = failed
+                    .iter()
+                    .take(4)
+                    .map(|entry| {
+                        let url = json_str(entry, &["url"]).unwrap_or("URL");
+                        let status = json_str(entry, &["status"]).unwrap_or("error");
+                        format!("{url} — {status}")
+                    })
+                    .collect();
+                details.push(("Retrieval issues".to_string(), lines.join("\n")));
+            }
+        }
+        if lower == "nativefilesearch" {
+            if let Some(count) = out
+                .get("retrievalCount")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+            {
+                details.push(("Retrieved chunks".to_string(), count.to_string()));
+            }
+            if let Some(results) = out
+                .get("results")
+                .and_then(Value::as_array)
+                .filter(|results| !results.is_empty())
+            {
+                let lines: Vec<String> = results
+                    .iter()
+                    .take(4)
+                    .map(|entry| {
+                        let title = json_str(entry, &["title"]).unwrap_or("Untitled chunk");
+                        let text = json_str(entry, &["text"]).unwrap_or("");
+                        if text.is_empty() {
+                            title.to_string()
+                        } else {
+                            format!("{title} — {}", truncate_text(text, 90))
+                        }
+                    })
+                    .collect();
+                details.push(("Retrieved context".to_string(), lines.join("\n")));
+            }
+        }
+        if lower == "nativemcpservertool"
+            && let Some(text) = json_str(out, &["text"])
+        {
+            details.push(("Text result".to_string(), truncate_text(text, 400)));
+        }
         if matches!(
             lower.as_str(),
             "websearch" | "web_search" | "nativewebsearch"
@@ -1063,6 +1187,9 @@ pub fn format_tool_card(
 }
 
 fn summarize_ask_or_generic_output(lower_name: &str, out: &Value) -> Option<String> {
+    if lower_name.starts_with("native") {
+        return None;
+    }
     if lower_name == "ask"
         && let Some(answer) = json_str(out, &["answer"])
     {
@@ -2211,6 +2338,73 @@ mod tests {
             _ => panic!("expected ActivityGroup"),
         }
         assert!(matches!(rendered[2], ChatRenderItem::Row(_)));
+    }
+
+    #[test]
+    fn native_google_tools_use_specific_titles_and_details() {
+        let maps_input = json!({ "queries": ["coffee near Golden Gate Park", "bakery nearby"] });
+        let maps_output = json!({
+            "placeCount": 2,
+            "places": [
+                { "name": "Andytown", "rating": 4.7 },
+                { "name": "Trouble Coffee" }
+            ]
+        });
+        let maps = format_tool_card(
+            "nativeGoogleMaps",
+            &maps_input,
+            Some(&maps_output),
+            None,
+            ToolRunStatus::Completed,
+        );
+        assert_eq!(maps.title, "Google Maps");
+        assert!(maps.subtitle.contains("coffee near Golden Gate Park"));
+        assert!(
+            maps.details
+                .iter()
+                .any(|(label, value)| label == "Top places" && value.contains("Andytown — 4.7"))
+        );
+
+        let mcp_input = json!({ "server_name": "weather", "name": "get_weather" });
+        let mcp_output = json!({ "text": "Sunny, 21°C", "status": "completed" });
+        let mcp = format_tool_card(
+            "nativeMcpServerTool",
+            &mcp_input,
+            Some(&mcp_output),
+            None,
+            ToolRunStatus::Completed,
+        );
+        assert_eq!(mcp.title, "MCP Tool");
+        assert_eq!(mcp.subtitle, "get_weather on weather");
+        assert!(
+            mcp.details
+                .iter()
+                .any(|(label, value)| label == "Text result" && value == "Sunny, 21°C")
+        );
+        assert!(
+            !mcp.details
+                .iter()
+                .any(|(label, value)| label == "Result" && value == "completed")
+        );
+
+        let files = format_tool_card(
+            "nativeFileSearch",
+            &json!({}),
+            Some(&json!({
+                "retrievalCount": 1,
+                "results": [{ "title": "Project Overview", "text": "A concise project summary." }]
+            })),
+            None,
+            ToolRunStatus::Completed,
+        );
+        assert_eq!(files.title, "File Search");
+        assert!(
+            files
+                .details
+                .iter()
+                .any(|(label, value)| label == "Retrieved context"
+                    && value.contains("Project Overview — A concise project summary."))
+        );
     }
 
     #[test]

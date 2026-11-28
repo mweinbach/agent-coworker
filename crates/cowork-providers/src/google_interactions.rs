@@ -883,6 +883,231 @@ fn google_native_search_types(opts: &Map<String, Value>) -> Vec<&'static str> {
     types
 }
 
+fn google_string_array(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn google_opt<'a>(opts: &'a Map<String, Value>, camel: &str, snake: &str) -> Option<&'a Value> {
+    read_google_opt(opts, camel).or_else(|| read_google_opt(opts, snake))
+}
+
+/// Optional Gemini File Search tool declaration. File search is explicit because it needs at
+/// least one user-managed File Search store; no store names means no tool.
+fn google_file_search_tool(opts: &Map<String, Value>) -> Option<Value> {
+    let value = google_opt(opts, "nativeFileSearch", "native_file_search")?;
+    if value.as_bool() == Some(false) {
+        return None;
+    }
+    let (obj, store_names) = match value {
+        Value::Array(_) => (None, google_string_array(Some(value))),
+        Value::Object(obj) => {
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            let names = google_string_array(
+                obj.get("storeNames")
+                    .or_else(|| obj.get("fileSearchStoreNames"))
+                    .or_else(|| obj.get("file_search_store_names")),
+            );
+            (Some(obj), names)
+        }
+        _ => (None, Vec::new()),
+    };
+    if store_names.is_empty() {
+        return None;
+    }
+    let mut tool = Map::new();
+    tool.insert("type".into(), json!("file_search"));
+    tool.insert(
+        "file_search_store_names".into(),
+        Value::Array(store_names.into_iter().map(Value::String).collect()),
+    );
+    if let Some(obj) = obj {
+        if let Some(top_k) = obj
+            .get("topK")
+            .or_else(|| obj.get("top_k"))
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+        {
+            tool.insert("top_k".into(), json!(top_k));
+        }
+        if let Some(filter) = obj
+            .get("metadataFilter")
+            .or_else(|| obj.get("metadata_filter"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            tool.insert("metadata_filter".into(), json!(filter));
+        }
+    }
+    Some(Value::Object(tool))
+}
+
+/// Optional Gemini Maps tool declaration. Unlike search this is explicit opt-in because the
+/// optional latitude/longitude pair is user location data.
+fn google_maps_tool(opts: &Map<String, Value>) -> Option<Value> {
+    let value = google_opt(opts, "nativeGoogleMaps", "native_google_maps")?;
+    let obj = match value {
+        Value::Bool(true) => None,
+        Value::Bool(false) => return None,
+        Value::Object(obj) => {
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            Some(obj)
+        }
+        _ => return None,
+    };
+    let mut tool = Map::new();
+    tool.insert("type".into(), json!("google_maps"));
+    if let Some(obj) = obj {
+        if let Some(enable_widget) = obj
+            .get("enableWidget")
+            .or_else(|| obj.get("enable_widget"))
+            .and_then(Value::as_bool)
+        {
+            tool.insert("enable_widget".into(), json!(enable_widget));
+        }
+        for key in ["latitude", "longitude"] {
+            if let Some(number) = obj
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+            {
+                tool.insert(key.into(), json!(number));
+            }
+        }
+    }
+    Some(Value::Object(tool))
+}
+
+fn google_mcp_allowed_tools(value: Option<&Value>) -> Option<Value> {
+    let items = value?.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    if items.iter().all(|item| item.as_str().is_some()) {
+        let tools: Vec<Value> = items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| Value::String(name.to_string()))
+            .collect();
+        return (!tools.is_empty()).then(|| json!([{ "tools": tools }]));
+    }
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let mut allowed = Map::new();
+        if let Some(mode) = obj
+            .get("mode")
+            .and_then(Value::as_str)
+            .filter(|mode| matches!(*mode, "auto" | "any" | "none" | "validated"))
+        {
+            allowed.insert("mode".into(), json!(mode));
+        }
+        let tools = google_string_array(obj.get("tools"));
+        if !tools.is_empty() {
+            allowed.insert(
+                "tools".into(),
+                Value::Array(tools.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !allowed.is_empty() {
+            out.push(Value::Object(allowed));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Array(out))
+}
+
+/// Explicit provider-executed MCP servers. These are distinct from cowork's local MCP client:
+/// Gemini calls the configured remote MCP endpoint server-side, so they are never enabled
+/// implicitly and auth headers remain request configuration rather than transcript content.
+fn google_mcp_server_tools(opts: &Map<String, Value>) -> Vec<Value> {
+    let mut servers = Vec::new();
+    if let Some(array) =
+        google_opt(opts, "nativeMcpServers", "native_mcp_servers").and_then(Value::as_array)
+    {
+        servers.extend(array.iter().cloned());
+    }
+    if let Some(single) = google_opt(opts, "nativeMcpServer", "native_mcp_server") {
+        servers.push(single.clone());
+    }
+    let mut out = Vec::new();
+    for server in servers {
+        let Some(obj) = server.as_object() else {
+            continue;
+        };
+        let Some(url) = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
+            continue;
+        };
+        let mut tool = Map::new();
+        tool.insert("type".into(), json!("mcp_server"));
+        tool.insert("url".into(), json!(url));
+        if let Some(name) = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            tool.insert("name".into(), json!(name));
+        }
+        if let Some(headers) = obj.get("headers").and_then(Value::as_object) {
+            let mut clean = Map::new();
+            for (key, value) in headers {
+                if let Some(header) = value.as_str().filter(|v| !v.is_empty()) {
+                    clean.insert(key.clone(), json!(header));
+                }
+            }
+            if !clean.is_empty() {
+                tool.insert("headers".into(), Value::Object(clean));
+            }
+        }
+        if let Some(allowed) =
+            google_mcp_allowed_tools(obj.get("allowedTools").or_else(|| obj.get("allowed_tools")))
+        {
+            tool.insert("allowed_tools".into(), allowed);
+        }
+        if let Some(defer) = obj
+            .get("deferLoading")
+            .or_else(|| obj.get("defer_loading"))
+            .and_then(Value::as_bool)
+        {
+            tool.insert("defer_loading".into(), json!(defer));
+        }
+        if let Some(credential) = obj
+            .get("credential")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            tool.insert("credential".into(), json!(credential));
+        }
+        out.push(Value::Object(tool));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_google_interactions_payload(
     model_id: &str,
@@ -986,7 +1211,20 @@ fn build_google_interactions_payload(
             "type": "google_search",
             "search_types": google_native_search_types(provider_options),
         }));
+    }
+    let url_context_requested = web_authorized
+        && google_option_bool(provider_options, "nativeUrlContext").unwrap_or(native_web_requested);
+    if url_context_requested {
         wire_tools.push(json!({ "type": "url_context" }));
+    }
+    if !tools_disabled {
+        if let Some(file_search) = google_file_search_tool(provider_options) {
+            wire_tools.push(file_search);
+        }
+        if let Some(maps) = google_maps_tool(provider_options) {
+            wire_tools.push(maps);
+        }
+        wire_tools.extend(google_mcp_server_tools(provider_options));
     }
 
     if !wire_tools.is_empty()
@@ -1479,6 +1717,121 @@ fn collect_google_images(value: &Value, out: &mut Vec<Value>, depth: usize) {
     }
 }
 
+fn collect_values_for_key(value: &Value, key: &str, out: &mut Vec<Value>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_values_for_key(item, key, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(found) = map.get(key) {
+                out.push(found.clone());
+            }
+            for nested in map.values() {
+                collect_values_for_key(nested, key, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_map_place(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let looks_like_place = obj.contains_key("place_id")
+        || obj.contains_key("placeId")
+        || (obj.contains_key("name") && (obj.contains_key("rating") || obj.contains_key("url")));
+    if !looks_like_place {
+        return None;
+    }
+    let mut out = obj.clone();
+    if let Some(id) = obj.get("place_id").and_then(Value::as_str) {
+        out.insert("placeId".into(), json!(id));
+    }
+    if let Some(reviews) = obj.get("review_snippets").and_then(Value::as_array) {
+        out.insert("reviewSnippets".into(), Value::Array(reviews.clone()));
+    }
+    Some(Value::Object(out))
+}
+
+fn google_maps_output_parts(result: Option<&Value>) -> (Vec<Value>, Vec<Value>, Option<String>) {
+    let mut places = Vec::new();
+    let mut reviews = Vec::new();
+    let mut widget_tokens = Vec::new();
+    if let Some(result) = result {
+        collect_values_for_key(result, "widget_context_token", &mut widget_tokens, 0);
+        let entries = native_record_array(Some(result));
+        for entry in entries {
+            if let Some(place) = normalize_map_place(&entry)
+                && !places.contains(&place)
+            {
+                places.push(place);
+            }
+            if let Some(nested) = entry.get("places").and_then(Value::as_array) {
+                for value in nested {
+                    if let Some(place) = normalize_map_place(value)
+                        && !places.contains(&place)
+                    {
+                        places.push(place);
+                    }
+                }
+            }
+            if let Some(nested) = entry.get("review_snippets").and_then(Value::as_array) {
+                reviews.extend(nested.iter().cloned());
+            }
+        }
+    }
+    let widget_token = widget_tokens
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .next();
+    (places, reviews, widget_token)
+}
+
+fn mcp_result_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => (!text.trim().is_empty()).then(|| text.trim().to_string()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| {
+                    if let Some(text) = item.as_str() {
+                        return (!text.trim().is_empty()).then(|| text.trim().to_string());
+                    }
+                    let obj = item.as_object()?;
+                    if obj.get("type").and_then(Value::as_str) == Some("text") {
+                        return obj
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_string);
+                    }
+                    mcp_result_text(item)
+                })
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        Value::Object(obj) => {
+            if obj.get("type").and_then(Value::as_str) == Some("text") {
+                return obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string);
+            }
+            obj.get("content")
+                .or_else(|| obj.get("items"))
+                .and_then(mcp_result_text)
+        }
+        _ => None,
+    }
+}
+
 fn strip_inline_google_image_bytes(value: &Value) -> Value {
     match value {
         Value::Array(items) => {
@@ -1514,10 +1867,14 @@ fn native_google_tool_result_output(
     call_id: &str,
     call_arguments: &Map<String, Value>,
     result: Option<&Value>,
+    is_error: bool,
 ) -> Value {
     let mut out = Map::new();
     out.insert("provider".into(), json!("google"));
-    out.insert("status".into(), json!("completed"));
+    out.insert(
+        "status".into(),
+        json!(if is_error { "error" } else { "completed" }),
+    );
     out.insert("callId".into(), json!(call_id));
     let nested_results = || native_record_array(result.and_then(|r| r.get("results")));
     let result_entries = || {
@@ -1581,6 +1938,38 @@ fn native_google_tool_result_output(
             {
                 entries.push(record.clone());
             }
+            let mut status_counts = Map::new();
+            let mut failed_urls = Vec::new();
+            for entry in &entries {
+                let Some(obj) = entry.as_object() else {
+                    continue;
+                };
+                let status = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("success");
+                let count = status_counts
+                    .get(status)
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    + 1;
+                status_counts.insert(status.to_string(), json!(count));
+                if status != "success" {
+                    let mut failed = Map::new();
+                    if let Some(url) = obj.get("url").and_then(Value::as_str) {
+                        failed.insert("url".into(), json!(url));
+                    }
+                    failed.insert("status".into(), json!(status));
+                    failed_urls.push(Value::Object(failed));
+                }
+            }
+            if !status_counts.is_empty() {
+                out.insert("statusCounts".into(), Value::Object(status_counts));
+            }
+            if !failed_urls.is_empty() {
+                out.insert("failedUrls".into(), Value::Array(failed_urls));
+            }
+            out.insert("resultCount".into(), json!(entries.len()));
             out.insert("results".into(), Value::Array(entries));
         }
         "nativeMcpServerTool" => {
@@ -1599,10 +1988,44 @@ fn native_google_tool_result_output(
                 out.insert("name".into(), tool_name);
             }
             if let Some(res) = result {
-                out.insert("result".into(), res.clone());
+                if let Some(text) = mcp_result_text(res) {
+                    out.insert("text".into(), json!(text));
+                }
+                let mut images = Vec::new();
+                collect_google_images(res, &mut images, 0);
+                if !images.is_empty() {
+                    out.insert("imageCount".into(), json!(images.len()));
+                    out.insert("images".into(), Value::Array(images));
+                }
+                out.insert("result".into(), strip_inline_google_image_bytes(res));
             }
         }
-        // `nativeFileSearch` / `nativeGoogleMaps`.
+        "nativeGoogleMaps" => {
+            out.insert(
+                "queries".into(),
+                Value::Array(native_string_array(call_arguments, "queries")),
+            );
+            let entries = result_entries();
+            let (places, reviews, widget_token) = google_maps_output_parts(result);
+            if !places.is_empty() {
+                out.insert("placeCount".into(), json!(places.len()));
+                out.insert("places".into(), Value::Array(places));
+            }
+            if !reviews.is_empty() {
+                out.insert("reviewSnippets".into(), Value::Array(reviews));
+            }
+            if let Some(token) = widget_token {
+                out.insert("widgetContextToken".into(), json!(token));
+            }
+            out.insert("results".into(), Value::Array(entries));
+        }
+        "nativeFileSearch" => {
+            let entries = result_entries();
+            if !entries.is_empty() {
+                out.insert("retrievalCount".into(), json!(entries.len()));
+            }
+            out.insert("results".into(), Value::Array(entries));
+        }
         _ => {
             out.insert("results".into(), Value::Array(result_entries()));
         }
@@ -2554,6 +2977,7 @@ impl GoogleStreamState {
                             &id,
                             &call_arguments,
                             result.as_ref(),
+                            is_error,
                         ),
                         is_error,
                         denied: false,
@@ -2933,6 +3357,178 @@ mod native_web_search_tests {
     }
 
     #[test]
+    fn native_file_search_maps_and_mcp_tools_are_explicitly_configurable() {
+        let tools = [tool("webSearch")];
+        let mut options = Map::new();
+        options.insert(
+            "google".to_owned(),
+            json!({
+                "nativeFileSearch": {
+                    "storeNames": ["fileSearchStores/test-store"],
+                    "topK": 8,
+                    "metadataFilter": "author=example"
+                },
+                "nativeGoogleMaps": {
+                    "enableWidget": true,
+                    "latitude": 37.7749,
+                    "longitude": -122.4194
+                },
+                "nativeMcpServers": [{
+                    "name": "weather_service",
+                    "url": "https://example.com/mcp",
+                    "headers": { "authorization": "Bearer test" },
+                    "allowedTools": ["get_weather"],
+                    "deferLoading": true,
+                    "credential": "credential-id"
+                }]
+            }),
+        );
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &tools,
+            None,
+            &options,
+            None,
+            false,
+        );
+        let wire_tools = payload.get("tools").and_then(Value::as_array).unwrap();
+        let file_search = wire_tools
+            .iter()
+            .find(|tool| tool.get("type") == Some(&json!("file_search")))
+            .expect("file_search tool");
+        assert_eq!(
+            file_search.get("file_search_store_names"),
+            Some(&json!(["fileSearchStores/test-store"]))
+        );
+        assert_eq!(file_search.get("top_k"), Some(&json!(8)));
+        assert_eq!(
+            file_search.get("metadata_filter"),
+            Some(&json!("author=example"))
+        );
+
+        let maps = wire_tools
+            .iter()
+            .find(|tool| tool.get("type") == Some(&json!("google_maps")))
+            .expect("google_maps tool");
+        assert_eq!(maps.get("enable_widget"), Some(&json!(true)));
+        assert_eq!(maps.get("latitude"), Some(&json!(37.7749)));
+
+        let mcp = wire_tools
+            .iter()
+            .find(|tool| tool.get("type") == Some(&json!("mcp_server")))
+            .expect("mcp_server tool");
+        assert_eq!(mcp.get("name"), Some(&json!("weather_service")));
+        assert_eq!(mcp.get("url"), Some(&json!("https://example.com/mcp")));
+        assert_eq!(mcp.get("defer_loading"), Some(&json!(true)));
+        assert_eq!(mcp.get("credential"), Some(&json!("credential-id")));
+        assert_eq!(
+            mcp.pointer("/allowed_tools/0/tools"),
+            Some(&json!(["get_weather"]))
+        );
+    }
+
+    #[test]
+    fn native_file_search_requires_stores_and_url_context_can_be_disabled() {
+        let tools = [tool("webSearch")];
+        let mut options = Map::new();
+        options.insert(
+            "google".to_owned(),
+            json!({
+                "nativeFileSearch": { "topK": 8 },
+                "nativeGoogleMaps": false,
+                "nativeUrlContext": false
+            }),
+        );
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &tools,
+            None,
+            &options,
+            None,
+            false,
+        );
+        let types: Vec<&str> = payload["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["type"].as_str())
+            .collect();
+        assert!(types.contains(&"google_search"));
+        assert!(!types.contains(&"url_context"));
+        assert!(!types.contains(&"file_search"));
+        assert!(!types.contains(&"google_maps"));
+    }
+
+    #[test]
+    fn native_maps_url_and_mcp_outputs_expose_structured_details() {
+        let maps_result = json!([{
+            "places": [{
+                "name": "Golden Gate Park",
+                "place_id": "place-1",
+                "rating": 4.8,
+                "review_snippets": [{"title": "Beautiful"}]
+            }],
+            "widget_context_token": "widget-token"
+        }]);
+        let maps_args = json!({"queries": ["parks"]}).as_object().unwrap().clone();
+        let maps = native_google_tool_result_output(
+            "nativeGoogleMaps",
+            "maps-1",
+            &maps_args,
+            Some(&maps_result),
+            false,
+        );
+        assert_eq!(maps.get("placeCount"), Some(&json!(1)));
+        assert_eq!(maps.pointer("/places/0/placeId"), Some(&json!("place-1")));
+        assert_eq!(maps.get("widgetContextToken"), Some(&json!("widget-token")));
+
+        let url_result = json!([
+            {"url": "https://example.com/ok", "status": "success"},
+            {"url": "https://example.com/paywall", "status": "paywall"}
+        ]);
+        let url_args = json!({"urls": ["https://example.com/ok"]})
+            .as_object()
+            .unwrap()
+            .clone();
+        let url = native_google_tool_result_output(
+            "nativeUrlContext",
+            "url-1",
+            &url_args,
+            Some(&url_result),
+            false,
+        );
+        assert_eq!(url.get("resultCount"), Some(&json!(2)));
+        assert_eq!(url.pointer("/statusCounts/paywall"), Some(&json!(1)));
+        assert_eq!(url.pointer("/failedUrls/0/status"), Some(&json!("paywall")));
+
+        let mcp_result = json!({
+            "items": [
+                {"type": "text", "text": "sunny"},
+                {"type": "image", "data": "aGVsbG8=", "mime_type": "image/png"}
+            ]
+        });
+        let mcp_args = json!({"name": "get_weather", "server_name": "weather"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let mcp = native_google_tool_result_output(
+            "nativeMcpServerTool",
+            "mcp-1",
+            &mcp_args,
+            Some(&mcp_result),
+            false,
+        );
+        assert_eq!(mcp.get("text"), Some(&json!("sunny")));
+        assert_eq!(mcp.get("imageCount"), Some(&json!(1)));
+        assert_eq!(mcp.get("serverName"), Some(&json!("weather")));
+        assert_eq!(mcp.get("status"), Some(&json!("completed")));
+    }
+
+    #[test]
     fn google_interactions_thinking_levels_match_model_ladders() {
         assert_eq!(
             normalize_google_thinking_level("gemini-4-neon", Some("xhigh")).as_deref(),
@@ -2973,6 +3569,7 @@ mod native_web_search_tests {
                 .as_object()
                 .unwrap(),
             Some(&result),
+            false,
         );
         assert_eq!(out.get("searchType"), Some(&json!("image_search")));
         assert_eq!(out.get("imageCount"), Some(&json!(1)));

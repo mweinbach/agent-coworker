@@ -144,6 +144,8 @@ type GoogleThinkingConfig = {
 
 type GoogleProviderOptions = {
   nativeWebSearch?: boolean;
+  nativeImageSearch?: boolean;
+  nativeWebSearchTypes?: Array<"web_search" | "image_search">;
   thinkingConfig?: GoogleThinkingConfig;
   responseFormat?: unknown;
   responseMimeType?: string;
@@ -440,6 +442,19 @@ function pickGoogleProviderOptionsSection(value: unknown): GoogleProviderOptions
   const nativeWebSearch = pickBoolean(value.nativeWebSearch);
   if (nativeWebSearch !== undefined) {
     next.nativeWebSearch = nativeWebSearch;
+  }
+  const nativeImageSearch = pickBoolean(value.nativeImageSearch);
+  if (nativeImageSearch !== undefined) {
+    next.nativeImageSearch = nativeImageSearch;
+  }
+  if (Array.isArray(value.nativeWebSearchTypes)) {
+    const types = value.nativeWebSearchTypes.filter(
+      (entry): entry is "web_search" | "image_search" =>
+        entry === "web_search" || entry === "image_search",
+    );
+    if (types.length > 0) {
+      next.nativeWebSearchTypes = types;
+    }
   }
   const thinkingConfig = pickGoogleThinkingConfig(value.thinkingConfig);
   if (thinkingConfig) {

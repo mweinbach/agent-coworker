@@ -1,6 +1,6 @@
 export const GOOGLE_DYNAMIC_REASONING_EFFORT = "dynamic" as const;
 
-export const GOOGLE_THINKING_LEVEL_VALUES = ["minimal", "low", "medium", "high"] as const;
+export const GOOGLE_THINKING_LEVEL_VALUES = ["minimal", "low", "medium", "high", "xhigh"] as const;
 export type GoogleThinkingLevel = (typeof GOOGLE_THINKING_LEVEL_VALUES)[number];
 
 const GOOGLE_REASONING_EFFORT_VALUES = [
@@ -11,6 +11,9 @@ export type GoogleReasoningEffort = (typeof GOOGLE_REASONING_EFFORT_VALUES)[numb
 
 const GOOGLE_FLASH_THINKING_LEVELS = ["minimal", "low", "medium", "high"] as const;
 const GOOGLE_PRO_THINKING_LEVELS = ["low", "medium", "high"] as const;
+const GOOGLE_HIGH_END_THINKING_LEVELS = ["low", "medium", "high", "xhigh"] as const;
+const GOOGLE_GEMINI_3_PRO_THINKING_LEVELS = ["low", "high"] as const;
+const GOOGLE_FLASH_LITE_IMAGE_THINKING_LEVELS = ["minimal", "high"] as const;
 
 const GOOGLE_FLASH_MODEL_IDS = new Set([
   "gemini-3-flash-preview",
@@ -32,6 +35,18 @@ export function isGoogleThinkingLevel(value: unknown): value is GoogleThinkingLe
 
 function listGoogleThinkingLevelsForModel(modelId: string): readonly GoogleThinkingLevel[] {
   const lower = modelId.trim().toLowerCase();
+  if (lower === "gemini-4-neon" || lower === "gemini-4-hydrogen") {
+    return GOOGLE_HIGH_END_THINKING_LEVELS;
+  }
+  if (lower === "gemini-4-carbon" || lower === "gemini-4-argon" || lower === "gemini-3.8-flash") {
+    return GOOGLE_PRO_THINKING_LEVELS;
+  }
+  if (lower.includes("flash-lite-image")) {
+    return GOOGLE_FLASH_LITE_IMAGE_THINKING_LEVELS;
+  }
+  if (lower === "gemini-3-pro-preview") {
+    return GOOGLE_GEMINI_3_PRO_THINKING_LEVELS;
+  }
   if (GOOGLE_FLASH_MODEL_IDS.has(lower) || lower.includes("flash")) {
     return GOOGLE_FLASH_THINKING_LEVELS;
   }

@@ -119,6 +119,11 @@ const providerOptionsCodexSchema = providerOptionsOpenAiSchema
 const providerOptionsGoogleSchema = z
   .object({
     nativeWebSearch: z.boolean().optional(),
+    nativeImageSearch: z.boolean().optional(),
+    nativeWebSearchTypes: z
+      .array(z.enum(["web_search", "image_search"]))
+      .min(1)
+      .optional(),
     thinkingConfig: z
       .object({
         thinkingLevel: z.enum([...GOOGLE_THINKING_LEVEL_VALUES, "dynamic"]).optional(),

@@ -355,22 +355,31 @@ fn claude_reasoning_for_model(model_id: &str) -> Option<ProviderCatalogReasoning
 
 fn google_reasoning_for_model(model_id: &str) -> ProviderCatalogReasoning {
     let lower = model_id.to_ascii_lowercase();
-    let efforts = if lower.contains("flash-lite") || lower.contains("flash") {
-        vec![
-            "dynamic".to_string(),
-            "minimal".to_string(),
-            "low".to_string(),
-            "medium".to_string(),
-            "high".to_string(),
-        ]
+    let mut efforts = vec!["dynamic".to_string()];
+    if matches!(lower.as_str(), "gemini-4-neon" | "gemini-4-hydrogen") {
+        efforts.extend(
+            ["low", "medium", "high", "xhigh"]
+                .into_iter()
+                .map(str::to_string),
+        );
+    } else if matches!(
+        lower.as_str(),
+        "gemini-4-carbon" | "gemini-4-argon" | "gemini-3.8-flash"
+    ) {
+        efforts.extend(["low", "medium", "high"].into_iter().map(str::to_string));
+    } else if lower.contains("flash-lite-image") {
+        efforts.extend(["minimal", "high"].into_iter().map(str::to_string));
+    } else if lower == "gemini-3-pro-preview" {
+        efforts.extend(["low", "high"].into_iter().map(str::to_string));
+    } else if lower.contains("flash-lite") || lower.contains("flash") {
+        efforts.extend(
+            ["minimal", "low", "medium", "high"]
+                .into_iter()
+                .map(str::to_string),
+        );
     } else {
-        vec![
-            "dynamic".to_string(),
-            "low".to_string(),
-            "medium".to_string(),
-            "high".to_string(),
-        ]
-    };
+        efforts.extend(["low", "medium", "high"].into_iter().map(str::to_string));
+    }
     ProviderCatalogReasoning {
         default_effort: "dynamic".into(),
         available_efforts: efforts,

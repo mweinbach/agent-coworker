@@ -771,6 +771,33 @@ fn history_has_disabled_code_execution(messages: &[CanonicalMessage]) -> bool {
     })
 }
 
+fn google_thinking_levels_for_model(model_id: &str) -> &'static [&'static str] {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "gemini-4-neon" | "gemini-4-hydrogen") {
+        return &["low", "medium", "high", "xhigh"];
+    }
+    if matches!(
+        lower.as_str(),
+        "gemini-4-carbon" | "gemini-4-argon" | "gemini-3.8-flash"
+    ) {
+        return &["low", "medium", "high"];
+    }
+    if lower.contains("flash-lite-image") {
+        return &["minimal", "high"];
+    }
+    if lower == "gemini-3-pro-preview" {
+        return &["low", "high"];
+    }
+    if lower.contains("flash")
+        || GOOGLE_FLASH_MODELS
+            .iter()
+            .any(|id| lower.eq_ignore_ascii_case(id))
+    {
+        return &["minimal", "low", "medium", "high"];
+    }
+    &["low", "medium", "high"]
+}
+
 fn normalize_google_thinking_level(model_id: &str, raw: Option<&str>) -> Option<String> {
     let level = raw
         .map(str::trim)
@@ -784,19 +811,12 @@ fn normalize_google_thinking_level(model_id: &str, raw: Option<&str>) -> Option<
     if lower_model.starts_with("gemini-2.") || lower_model.starts_with("gemini-1.") {
         return None;
     }
-    let is_flash = lower_model.contains("flash")
-        || GOOGLE_FLASH_MODELS
-            .iter()
-            .any(|id| lower_model.eq_ignore_ascii_case(id));
+    let allowed = google_thinking_levels_for_model(model_id);
     let mapped = match level.as_str() {
         "light" => "low",
+        "xhigh" | "max" if allowed.contains(&"xhigh") => "xhigh",
         "xhigh" | "max" => "high",
         other => other,
-    };
-    let allowed: &[&str] = if is_flash {
-        &["minimal", "low", "medium", "high"]
-    } else {
-        &["low", "medium", "high"]
     };
     allowed.contains(&mapped).then(|| mapped.to_string())
 }
@@ -819,6 +839,48 @@ fn google_options_section(opts: &Map<String, Value>) -> Option<&Map<String, Valu
     opts.get("google")
         .and_then(Value::as_object)
         .or_else(|| opts.get("vertex").and_then(Value::as_object))
+}
+
+fn google_option_bool(opts: &Map<String, Value>, key: &str) -> Option<bool> {
+    let value = read_google_opt(opts, key)?;
+    value.as_bool().or_else(|| {
+        value
+            .as_str()
+            .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" | "1" => Some(true),
+                "false" | "no" | "off" | "0" => Some(false),
+                _ => None,
+            })
+    })
+}
+
+/// Search types requested for Gemini's provider-executed `google_search` tool. Web search stays
+/// the baseline; image search is enabled by default so multimodal Gemini models can inspect and
+/// return visual results, with `google.nativeImageSearch: false` or an explicit
+/// `google.nativeWebSearchTypes` array as opt-outs/customization.
+fn google_native_search_types(opts: &Map<String, Value>) -> Vec<&'static str> {
+    for key in ["nativeWebSearchTypes", "nativeSearchTypes", "searchTypes"] {
+        if let Some(values) = read_google_opt(opts, key).and_then(Value::as_array) {
+            let mut types: Vec<&'static str> = values
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|raw| match raw.trim() {
+                    "web_search" | "webSearch" | "web" => Some("web_search"),
+                    "image_search" | "imageSearch" | "image" => Some("image_search"),
+                    _ => None,
+                })
+                .collect();
+            types.dedup();
+            if !types.is_empty() {
+                return types;
+            }
+        }
+    }
+    let mut types = vec!["web_search"];
+    if google_option_bool(opts, "nativeImageSearch").unwrap_or(true) {
+        types.push("image_search");
+    }
+    types
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -922,7 +984,7 @@ fn build_google_interactions_payload(
     if native_web_requested && web_authorized {
         wire_tools.push(json!({
             "type": "google_search",
-            "search_types": ["web_search"],
+            "search_types": google_native_search_types(provider_options),
         }));
         wire_tools.push(json!({ "type": "url_context" }));
     }
@@ -1301,7 +1363,7 @@ fn native_call_payload_arguments(payload: &Map<String, Value>) -> Map<String, Va
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    for key in ["name", "server_name"] {
+    for key in ["name", "server_name", "search_type"] {
         if let Some(value) = payload
             .get(key)
             .and_then(Value::as_str)
@@ -1336,6 +1398,115 @@ fn native_string_array(args: &Map<String, Value>, key: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn normalized_google_image(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let mime = obj
+        .get("mime_type")
+        .or_else(|| obj.get("mimeType"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let looks_image = obj.get("type").and_then(Value::as_str) == Some("image")
+        || mime.to_ascii_lowercase().starts_with("image/");
+    if !looks_image {
+        return None;
+    }
+    let data = obj.get("data").and_then(Value::as_str);
+    let uri = obj
+        .get("uri")
+        .or_else(|| obj.get("image_uri"))
+        .or_else(|| obj.get("imageUri"))
+        .and_then(Value::as_str);
+    if data.is_none() && uri.is_none() {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("type".into(), json!("image"));
+    if let Some(data) = data.filter(|d| !d.is_empty()) {
+        out.insert("data".into(), json!(data));
+    }
+    if !mime.is_empty() {
+        out.insert("mimeType".into(), json!(mime));
+    }
+    if let Some(uri) = uri.filter(|u| !u.is_empty()) {
+        out.insert("uri".into(), json!(uri));
+    }
+    for (wire, out_key) in [
+        ("title", "title"),
+        ("source_uri", "sourceUrl"),
+        ("sourceUri", "sourceUrl"),
+        ("source_url", "sourceUrl"),
+        ("url", "url"),
+    ] {
+        if let Some(v) = obj
+            .get(wire)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            out.insert(out_key.into(), json!(v));
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn collect_google_images(value: &Value, out: &mut Vec<Value>, depth: usize) {
+    if out.len() >= 12 || depth > 8 {
+        return;
+    }
+    if let Some(image) = normalized_google_image(value) {
+        let duplicate = out.iter().any(|existing| {
+            existing.get("data").and_then(Value::as_str)
+                == image.get("data").and_then(Value::as_str)
+                && existing.get("uri").and_then(Value::as_str)
+                    == image.get("uri").and_then(Value::as_str)
+        });
+        if !duplicate {
+            out.push(image);
+        }
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_google_images(item, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for nested in map.values() {
+                collect_google_images(nested, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_inline_google_image_bytes(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => {
+            Value::Array(items.iter().map(strip_inline_google_image_bytes).collect())
+        }
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (key, nested) in map {
+                let stripped = if key == "data"
+                    && nested.as_str().is_some_and(|data| data.len() > 256)
+                    && map
+                        .get("mime_type")
+                        .or_else(|| map.get("mimeType"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"))
+                {
+                    json!("[inline image bytes projected in images]")
+                } else {
+                    strip_inline_google_image_bytes(nested)
+                };
+                out.insert(key.clone(), stripped);
+            }
+            Value::Object(out)
+        }
+        _ => value.clone(),
+    }
+}
+
 /// Projected output for a provider-executed Google tool result
 /// (`buildNativeGoogleToolResultOutput` in `googleNative/nativeTools.ts`).
 fn native_google_tool_result_output(
@@ -1363,7 +1534,30 @@ fn native_google_tool_result_output(
                 "queries".into(),
                 Value::Array(native_string_array(call_arguments, "queries")),
             );
-            out.insert("results".into(), Value::Array(result_entries()));
+            if let Some(search_type) = call_arguments
+                .get("search_type")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+            {
+                out.insert("searchType".into(), json!(search_type));
+            }
+            out.insert(
+                "results".into(),
+                Value::Array(
+                    result_entries()
+                        .iter()
+                        .map(strip_inline_google_image_bytes)
+                        .collect(),
+                ),
+            );
+            if let Some(result) = result {
+                let mut images = Vec::new();
+                collect_google_images(result, &mut images, 0);
+                if !images.is_empty() {
+                    out.insert("imageCount".into(), json!(images.len()));
+                    out.insert("images".into(), Value::Array(images));
+                }
+            }
             let sources = result.filter(|r| r.is_object()).and_then(|r| {
                 let direct = native_record_array(r.get("sources"));
                 if !direct.is_empty() {
@@ -1414,7 +1608,7 @@ fn native_google_tool_result_output(
         }
     }
     if let Some(res) = result {
-        out.insert("raw".into(), res.clone());
+        out.insert("raw".into(), strip_inline_google_image_bytes(res));
     }
     Value::Object(out)
 }
@@ -2388,6 +2582,37 @@ impl GoogleStreamState {
                 );
             }
             GoogleSlotState::Media { kind, source } => {
+                if kind == MediaKind::Image {
+                    let src = match &source {
+                        MediaSource::Base64 { mime_type, data } => {
+                            format!("data:{mime_type};base64,{data}")
+                        }
+                        MediaSource::Url { url, .. } => url.clone(),
+                        MediaSource::FileRef { path, .. } => path.clone(),
+                    };
+                    if !src.trim().is_empty() {
+                        let markdown = format!("\n\n![Generated image]({src})\n\n");
+                        emit(StreamEvent::TextStart {
+                            turn_id: self.turn_id.clone(),
+                            block_index: idx,
+                            phase: None,
+                        });
+                        emit(StreamEvent::TextDelta {
+                            turn_id: self.turn_id.clone(),
+                            block_index: idx,
+                            delta: markdown.clone(),
+                            phase: None,
+                        });
+                        emit(StreamEvent::TextEnd {
+                            turn_id: self.turn_id.clone(),
+                            block_index: idx,
+                            text: markdown,
+                            phase: None,
+                            citations: Vec::new(),
+                            annotations: Vec::new(),
+                        });
+                    }
+                }
                 self.finished_blocks.insert(
                     idx,
                     ContentBlock::Media {
@@ -2644,6 +2869,118 @@ mod native_web_search_tests {
         );
         // Without an authorized web tool nothing native is attached.
         assert!(built_in_tool_types(json!({}), &[tool("read")]).is_empty());
+    }
+
+    #[test]
+    fn native_web_search_enables_image_search_by_default_and_honors_overrides() {
+        let tools = [tool("webSearch")];
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &tools,
+            None,
+            &Map::new(),
+            None,
+            false,
+        );
+        let google_search = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .and_then(|tools| {
+                tools
+                    .iter()
+                    .find(|tool| tool.get("type") == Some(&json!("google_search")))
+            })
+            .expect("native google_search tool");
+        assert_eq!(
+            google_search.get("search_types"),
+            Some(&json!(["web_search", "image_search"]))
+        );
+
+        let mut options = Map::new();
+        options.insert("google".to_owned(), json!({ "nativeImageSearch": false }));
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &tools,
+            None,
+            &options,
+            None,
+            false,
+        );
+        let google_search = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .and_then(|tools| {
+                tools
+                    .iter()
+                    .find(|tool| tool.get("type") == Some(&json!("google_search")))
+            })
+            .expect("native google_search tool");
+        assert_eq!(
+            google_search.get("search_types"),
+            Some(&json!(["web_search"]))
+        );
+
+        let mut options = Map::new();
+        options.insert(
+            "google".to_owned(),
+            json!({ "nativeWebSearchTypes": ["image_search"] }),
+        );
+        assert_eq!(google_native_search_types(&options), vec!["image_search"]);
+    }
+
+    #[test]
+    fn google_interactions_thinking_levels_match_model_ladders() {
+        assert_eq!(
+            normalize_google_thinking_level("gemini-4-neon", Some("xhigh")).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-4-carbon", Some("xhigh")).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-3-pro-preview", Some("medium")),
+            None
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-3.5-flash", Some("minimal")).as_deref(),
+            Some("minimal")
+        );
+    }
+
+    #[test]
+    fn native_web_search_output_extracts_projectable_images() {
+        let result = json!({
+            "results": [
+                {"title": "Butterfly", "url": "https://example.com/butterfly"},
+                {
+                    "type": "image",
+                    "data": "aGVsbG8=",
+                    "mime_type": "image/png",
+                    "title": "Timareta butterfly",
+                    "source_uri": "https://example.com/timareta"
+                }
+            ]
+        });
+        let out = native_google_tool_result_output(
+            "nativeWebSearch",
+            "search_call_1",
+            json!({"queries": ["butterfly"], "search_type": "image_search"})
+                .as_object()
+                .unwrap(),
+            Some(&result),
+        );
+        assert_eq!(out.get("searchType"), Some(&json!("image_search")));
+        assert_eq!(out.get("imageCount"), Some(&json!(1)));
+        assert_eq!(
+            out.pointer("/images/0/sourceUrl"),
+            Some(&json!("https://example.com/timareta"))
+        );
+        assert_eq!(out.pointer("/images/0/data"), Some(&json!("aGVsbG8=")));
     }
 
     #[test]

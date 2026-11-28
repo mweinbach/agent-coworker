@@ -1196,7 +1196,7 @@ Changes in `7.25`:
 - New server event: `session_snapshot`.
 - `list_sessions` now accepts optional `scope: "all" | "workspace"`; `"workspace"` filters persisted root sessions to the requester session's current `workingDirectory`.
 - Harness-owned session snapshots are now the authoritative desktop/thread hydration source. Renderer-local caches are warm-start only; `.cowork` plus websocket APIs remain canonical.
-- Gemini `providerOptions.google` now exposes the provider-executed Interactions API tool surface: `nativeWebSearchTypes`/`nativeImageSearch`, `nativeUrlContext`, `nativeFileSearch`, `nativeGoogleMaps`, and `nativeMcpServer`/`nativeMcpServers`. File Search, Maps, and MCP servers are explicit opt-ins; Gemini `code_execution` remains disabled in favor of the harness shell, and `computer_use` is not auto-enabled because it requires a client-side action execution/confirmation loop.
+- Gemini `providerOptions.google` now exposes the provider-executed Interactions API tool surface: `nativeWebSearchTypes`/`nativeImageSearch`, `nativeUrlContext`, `nativeFileSearch`, `nativeGoogleMaps`, and `nativeMcpServer`/`nativeMcpServers`. File Search, Maps, and MCP servers are explicit opt-ins; Gemini `code_execution` remains disabled in favor of the harness shell, and `computer_use` is not auto-enabled because it requires a client-side action execution/confirmation loop. Image-search grounding is model-gated: text-oriented models such as `gemini-4-neon` use web search rather than receiving an unsupported `image_search` tool type.
 
 Changes in `7.24`:
 
@@ -3928,8 +3928,8 @@ Current runtime config. Sent on connection and after `set_config`.
 | `config.providerOptions.codex-cli.webSearch.allowedDomains` | `string[]` | Codex native web-search allowed domains forwarded to Codex app-server as `tools.web_search.allowed_domains` |
 | `config.providerOptions.codex-cli.webSearch.location` | `{ country?, region?, city?, timezone? }` | Codex native web-search approximate location forwarded to Codex app-server as `tools.web_search.location` |
 | `config.providerOptions.google.nativeWebSearch` | `boolean` | Current Gemini built-in Google Search toggle |
-| `config.providerOptions.google.nativeWebSearchTypes` | `Array<"web_search" \| "image_search">` | Optional explicit Gemini search grounding types; default enables web and image search when native search is active |
-| `config.providerOptions.google.nativeImageSearch` | `boolean` | Convenience image-search opt-out when `nativeWebSearchTypes` is not explicit |
+| `config.providerOptions.google.nativeWebSearchTypes` | `Array<"web_search" \| "image_search">` | Optional explicit Gemini search grounding types; web search is the default, with image search added by default only for image models that support Google image-search grounding |
+| `config.providerOptions.google.nativeImageSearch` | `boolean` | Convenience image-search opt-out when `nativeWebSearchTypes` is not explicit; ignored on models that do not support image-search grounding |
 | `config.providerOptions.google.nativeUrlContext` | `boolean` | Gemini built-in URL Context toggle; defaults to the native-search setting when web access is authorized |
 | `config.providerOptions.google.nativeFileSearch` | `string[] \| { enabled?, storeNames?, fileSearchStoreNames?, topK?, metadataFilter? }` | Explicit Gemini File Search store configuration. At least one store name is required before the tool is sent |
 | `config.providerOptions.google.nativeGoogleMaps` | `boolean \| { enabled?, enableWidget?, latitude?, longitude? }` | Explicit Gemini Maps tool configuration. Coordinates are optional user-location context and are only sent when configured |

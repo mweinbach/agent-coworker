@@ -854,11 +854,25 @@ fn google_option_bool(opts: &Map<String, Value>, key: &str) -> Option<bool> {
     })
 }
 
+/// Whether this model exposes Google's image-search grounding type. As of the current
+/// Interactions API, image search is a visual-grounding feature of Nano Banana image models,
+/// not a generally supported search type on text-oriented Gemini models such as Gemini 4 Neon.
+fn google_model_supports_image_search(model_id: &str) -> bool {
+    let lower = model_id
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "gemini-nano-banana-2.1" | "gemini-3.1-flash-image" | "gemini-3.1-flash-image-preview"
+    )
+}
+
 /// Search types requested for Gemini's provider-executed `google_search` tool. Web search stays
-/// the baseline; image search is enabled by default so multimodal Gemini models can inspect and
-/// return visual results, with `google.nativeImageSearch: false` or an explicit
-/// `google.nativeWebSearchTypes` array as opt-outs/customization.
-fn google_native_search_types(opts: &Map<String, Value>) -> Vec<&'static str> {
+/// the baseline. Image search is enabled by default only on models that support it; unsupported
+/// requests are downgraded to web search rather than rejected by Gemini with HTTP 400.
+fn google_native_search_types(opts: &Map<String, Value>, model_id: &str) -> Vec<&'static str> {
+    let image_supported = google_model_supports_image_search(model_id);
     for key in ["nativeWebSearchTypes", "nativeSearchTypes", "searchTypes"] {
         if let Some(values) = read_google_opt(opts, key).and_then(Value::as_array) {
             let mut types: Vec<&'static str> = values
@@ -866,7 +880,9 @@ fn google_native_search_types(opts: &Map<String, Value>) -> Vec<&'static str> {
                 .filter_map(Value::as_str)
                 .filter_map(|raw| match raw.trim() {
                     "web_search" | "webSearch" | "web" => Some("web_search"),
-                    "image_search" | "imageSearch" | "image" => Some("image_search"),
+                    "image_search" | "imageSearch" | "image" if image_supported => {
+                        Some("image_search")
+                    }
                     _ => None,
                 })
                 .collect();
@@ -877,7 +893,7 @@ fn google_native_search_types(opts: &Map<String, Value>) -> Vec<&'static str> {
         }
     }
     let mut types = vec!["web_search"];
-    if google_option_bool(opts, "nativeImageSearch").unwrap_or(true) {
+    if image_supported && google_option_bool(opts, "nativeImageSearch").unwrap_or(true) {
         types.push("image_search");
     }
     types
@@ -1209,7 +1225,7 @@ fn build_google_interactions_payload(
     if native_web_requested && web_authorized {
         wire_tools.push(json!({
             "type": "google_search",
-            "search_types": google_native_search_types(provider_options),
+            "search_types": google_native_search_types(provider_options, model_id),
         }));
     }
     let url_context_requested = web_authorized
@@ -3296,56 +3312,45 @@ mod native_web_search_tests {
     }
 
     #[test]
-    fn native_web_search_enables_image_search_by_default_and_honors_overrides() {
+    fn native_web_search_gates_image_search_by_model_capability() {
         let tools = [tool("webSearch")];
-        let payload = build_google_interactions_payload(
-            "gemini-3.1-pro-preview",
-            "system",
-            &[],
-            &tools,
-            None,
-            &Map::new(),
-            None,
-            false,
-        );
-        let google_search = payload
-            .get("tools")
-            .and_then(Value::as_array)
-            .and_then(|tools| {
-                tools
-                    .iter()
-                    .find(|tool| tool.get("type") == Some(&json!("google_search")))
-            })
-            .expect("native google_search tool");
+        let search_types_for = |model: &str, options: &Map<String, Value>| {
+            let payload = build_google_interactions_payload(
+                model,
+                "system",
+                &[],
+                &tools,
+                None,
+                options,
+                None,
+                false,
+            );
+            payload
+                .pointer("/tools")
+                .and_then(Value::as_array)
+                .and_then(|tools| {
+                    tools
+                        .iter()
+                        .find(|tool| tool.get("type") == Some(&json!("google_search")))
+                })
+                .and_then(|tool| tool.get("search_types"))
+                .cloned()
+        };
+
         assert_eq!(
-            google_search.get("search_types"),
-            Some(&json!(["web_search", "image_search"]))
+            search_types_for("gemini-3.1-pro-preview", &Map::new()),
+            Some(json!(["web_search"]))
+        );
+        assert_eq!(
+            search_types_for("gemini-nano-banana-2.1", &Map::new()),
+            Some(json!(["web_search", "image_search"]))
         );
 
         let mut options = Map::new();
         options.insert("google".to_owned(), json!({ "nativeImageSearch": false }));
-        let payload = build_google_interactions_payload(
-            "gemini-3.1-pro-preview",
-            "system",
-            &[],
-            &tools,
-            None,
-            &options,
-            None,
-            false,
-        );
-        let google_search = payload
-            .get("tools")
-            .and_then(Value::as_array)
-            .and_then(|tools| {
-                tools
-                    .iter()
-                    .find(|tool| tool.get("type") == Some(&json!("google_search")))
-            })
-            .expect("native google_search tool");
         assert_eq!(
-            google_search.get("search_types"),
-            Some(&json!(["web_search"]))
+            search_types_for("gemini-3.1-flash-image", &options),
+            Some(json!(["web_search"]))
         );
 
         let mut options = Map::new();
@@ -3353,7 +3358,14 @@ mod native_web_search_tests {
             "google".to_owned(),
             json!({ "nativeWebSearchTypes": ["image_search"] }),
         );
-        assert_eq!(google_native_search_types(&options), vec!["image_search"]);
+        assert_eq!(
+            google_native_search_types(&options, "gemini-3.1-flash-image"),
+            vec!["image_search"]
+        );
+        assert_eq!(
+            google_native_search_types(&options, "gemini-4-neon"),
+            vec!["web_search"]
+        );
     }
 
     #[test]

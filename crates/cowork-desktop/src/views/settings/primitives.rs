@@ -16,7 +16,7 @@ use rune_kit::{
 
 use crate::actions::{Action, SettingsAction};
 use crate::state::{AppState, DesktopSettings};
-use crate::theme::{self, ThemeTokens};
+use crate::theme::ThemeTokens;
 use crate::views::settings::icons;
 
 /// Maximum inner width matching Settings content column layout.
@@ -94,8 +94,7 @@ impl Section {
         if self.title.is_some() || self.description.is_some() || self.action.is_some() {
             let mut title_col = col().grow(1.0).min_w(0.0).gap(2.0);
             if let Some(title) = self.title {
-                title_col =
-                    title_col.child(text(title).font(k.ty.ui_medium).color(t.text_base).wrap());
+                title_col = title_col.child(text(title).font(t.title_sm).color(t.text_base).wrap());
             }
             if let Some(desc) = self.description {
                 title_col = title_col.child(
@@ -128,17 +127,16 @@ impl Section {
             card_children.push(styled);
         }
 
-        let card = col()
+        // Rows sit flat on the page, divided by hairlines, with a hairline above the first row
+        // closing off the section header (Claude's settings layout). No card, no outline.
+        let list = col()
             .w_full()
             .min_w(0.0)
-            .radius(k.radius.lg)
-            .clip_rounded(k.radius.lg)
-            .fill(t.card_bg)
-            .border(1.0, t.border_muted)
+            .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
             .children(card_children);
 
-        children.push(card);
-        col().w_full().gap(10.0).children(children)
+        children.push(list);
+        col().w_full().gap(8.0).children(children)
     }
 }
 
@@ -205,10 +203,10 @@ impl SettingsRow {
 
     /// Builds the `SettingsRow` element.
     pub fn build(self, k: &Kit, t: &ThemeTokens) -> El {
-        let mut text_col = col().grow(1.0).min_w(0.0).gap(3.0);
+        let mut text_col = col().grow(1.0).min_w(0.0).gap(4.0);
         text_col = text_col.child(
             text(self.title)
-                .font(k.ty.ui_medium)
+                .font(k.ty.ui)
                 .color(if self.danger { t.danger } else { t.text_base })
                 .wrap(),
         );
@@ -243,19 +241,7 @@ impl SettingsRow {
             line = line.child(row().shrink().items_center().gap(8.0).child(control));
         }
 
-        let mut wrapper = el()
-            .w_full()
-            .min_w(0.0)
-            .px(16.0)
-            .py(13.0)
-            .hover(t.hover)
-            .child(line);
-
-        if self.danger {
-            wrapper = wrapper.fill(k.alpha(t.danger, 0.08));
-        }
-
-        wrapper
+        el().w_full().min_w(0.0).py(16.0).child(line)
     }
 }
 
@@ -383,33 +369,15 @@ pub enum StatusTone {
     Danger,
 }
 
-/// Compact outlined status pill matching `views::chat::components::status_pill`.
+/// Compact borderless status badge matching `views::chat::components::status_pill`.
 pub fn status_pill(label: impl Into<String>, tone: StatusTone, k: &Kit, t: &ThemeTokens) -> El {
-    let (bg, border, fg) = match tone {
-        StatusTone::Success => (
-            k.alpha(t.success, 0.14),
-            k.alpha(t.success, 0.35),
-            t.success,
-        ),
-        StatusTone::Warning => (
-            k.alpha(t.warning, 0.14),
-            k.alpha(t.warning, 0.35),
-            t.warning,
-        ),
-        StatusTone::Danger => (k.alpha(t.danger, 0.14), k.alpha(t.danger, 0.35), t.danger),
-        // A wash and a real hairline rather than an elevated fill, so the neutral pill keeps its
-        // outline on white cards as well as on the page.
-        StatusTone::Neutral => (t.hover, t.border, t.text_muted),
-    };
-    row()
-        .px(8.0)
-        .py(2.0)
-        .radius(theme::layout::RADIUS_PILL)
-        .fill(bg)
-        .border(1.0, border)
-        .center_y()
-        .shrink()
-        .child(text(label.into()).font(k.ty.small_medium).color(fg))
+    use crate::views::base;
+    match tone {
+        StatusTone::Success => base::tinted_badge(k, label, k.alpha(t.success, 0.12), t.success),
+        StatusTone::Warning => base::tinted_badge(k, label, k.alpha(t.warning, 0.12), t.warning),
+        StatusTone::Danger => base::tinted_badge(k, label, k.alpha(t.danger, 0.12), t.danger),
+        StatusTone::Neutral => base::soft_badge(k, t, label),
+    }
 }
 
 /// Informational or warning callout banner matching `Settings` inline alerts.
@@ -1057,13 +1025,14 @@ pub fn compact_tabs(
     k: &Kit,
 ) -> El {
     let cb = Rc::new(on_pick);
-    row().w_full().child(
-        SegmentedControl::new(labels, Some(active))
-            .label(a11y_label)
-            .fit()
-            .on_pick(move |s: &mut AppState, idx, tx| cb(s, idx, tx))
-            .build(k),
-    )
+    let seg = SegmentedControl::new(labels, Some(active))
+        .label(a11y_label)
+        .fit()
+        .on_pick(move |s: &mut AppState, idx, tx| cb(s, idx, tx))
+        .build(k);
+    row()
+        .w_full()
+        .child(crate::views::base::segmented_groove(k, seg))
 }
 
 /// Formats a byte count into human-friendly units (`B`, `KB`, `MB`, `GB`).

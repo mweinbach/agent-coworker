@@ -312,8 +312,8 @@ pub fn tasks_feature_enabled(s: &AppState) -> bool {
 }
 
 /// Gives a selectable `SidebarRow` Cowork's selected state before it is built: a medium-weight
-/// label and, where the row has an icon, the accent in place of the kit's muted glyph. Pass the
-/// row's icon here rather than with `SidebarRow::icon`, and finish the built row with
+/// label and, where the row has an icon, full-strength ink in place of the kit's muted glyph.
+/// Pass the row's icon here rather than with `SidebarRow::icon`, and finish the built row with
 /// [`warm_selected`].
 pub fn warm_row(
     item: SidebarRow,
@@ -327,7 +327,7 @@ pub fn warm_row(
             row()
                 .size(16.0, 16.0)
                 .center()
-                .child(icon(g, 16.0).color(t.accent)),
+                .child(icon(g, 16.0).color(t.text_base)),
         ),
         (Some(g), false) => item.icon(g),
         (None, _) => item,
@@ -342,8 +342,8 @@ pub fn warm_row(
     }
 }
 
-/// Finishes a row from [`warm_row`]: the selected row takes Cowork's warm accent wash in place
-/// of the kit's neutral fill, and keeps it under the pointer.
+/// Finishes a row from [`warm_row`]: the selected row takes the theme's quiet neutral fill and
+/// keeps it, a shade stronger, under the pointer.
 pub fn warm_selected(item: El, selected: bool, t: &ThemeTokens) -> El {
     if selected {
         item.fill(t.nav_selected).hover(t.nav_selected_hover)

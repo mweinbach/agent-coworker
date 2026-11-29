@@ -8,6 +8,7 @@ Load this file when working in `crates/cowork-desktop/`.
 |---|---|
 | Entrypoint & scene registry | `crates/cowork-desktop/src/lib.rs`, `crates/cowork-desktop/src/main.rs` |
 | Theme tokens & platform chrome | `crates/cowork-desktop/src/theme.rs`, `crates/cowork-desktop/src/native/window_chrome.rs` |
+| Shared base primitives (popover surface, menu labels/separators, soft badges, segmented groove, ghost triggers, composer shadow) | `crates/cowork-desktop/src/views/base.rs` |
 | App state & action dispatch | `crates/cowork-desktop/src/state.rs`, `crates/cowork-desktop/src/actions.rs` |
 | Navigation & settings router | `crates/cowork-desktop/src/router.rs` |
 | Reconnecting WS JSON-RPC client | `crates/cowork-desktop/src/ws.rs` |
@@ -47,6 +48,8 @@ Load this file when working in `crates/cowork-desktop/`.
 - Run UI frame-time microbenchmarks (`crates/cowork-desktop/benches/ui_perf.rs`) on a quiet machine when changing view/layout hot paths.
 
 ## Desktop UI patterns
+
+- The visual language follows the Claude desktop apps: warm neutrals (white canvas, warm-gray sidebar; warm charcoal in dark), 14 pt UI text with medium-weight headings and a serif display greeting, neutral gray (not accent) selection fills, borderless soft badges, filled-gray secondary buttons, and opaque floating cards with soft wide shadows. Most of it lives in `theme.rs` (tokens plus `rune_kit` metrics/elevations), so kit controls pick it up automatically. For hand-built surfaces, use `views/base.rs` and the `theme::layout` radii (`RADIUS_POPOVER`, `RADIUS_XL`, `RADIUS_COMPOSER`) instead of literal radii, fills, and borders.
 
 - Treat Settings as a full-window shell: its navigation replaces the chat sidebar and its page chrome replaces the thread top bar.
 - When both a menu-bar/tray utility window and a quick chat window exist (`WindowMode::Utility` vs `WindowMode::QuickChat`), treat them as separate surfaces.

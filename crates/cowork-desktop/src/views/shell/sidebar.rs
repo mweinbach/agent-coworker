@@ -319,6 +319,9 @@ fn build_header_items(s: &AppState, k: &Kit, t: &ThemeTokens, pending: usize) ->
             );
         })
         .build(k)
+        // The primary action keeps a resting fill, like the Claude apps' "New" row.
+        .fill(t.nav_selected)
+        .hover(t.nav_selected_hover)
         .key("sidebar-new-chat");
 
     let search = SidebarRow::new("Search")

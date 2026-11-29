@@ -7,6 +7,7 @@
 
 use rune::{El, Icon, MotionIntent, Spring, icon};
 
+pub mod base;
 pub mod chat;
 pub mod preview;
 pub mod settings;

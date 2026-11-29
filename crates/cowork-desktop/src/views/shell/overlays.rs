@@ -760,10 +760,9 @@ fn build_sidebar_search_overlay(s: &AppState, k: &Kit, t: &ThemeTokens) -> Optio
             .max_w(600.0)
             .max_h(520.0)
             .padding(1.0)
-            .radius(12.0)
+            .radius(crate::theme::layout::RADIUS_XL)
             .continuous_corners()
             .fill(t.popover_bg)
-            .border(1.0, t.border_strong)
             .transition(motion.overlay_card_transition())
             .motion_intent(motion.overshoot_intent())
             .child(inner),

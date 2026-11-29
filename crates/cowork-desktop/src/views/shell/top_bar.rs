@@ -5,7 +5,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rune::{Cx, El, TextStyle, col, el, memo, row, spacer, text};
+use rune::{Cx, El, col, el, memo, row, spacer, text};
 use rune_kit::shell;
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
@@ -217,10 +217,7 @@ pub fn build_toolbar(
         heading = heading.child(
             text(title.to_owned())
                 .key("topbar-title")
-                .font(TextStyle {
-                    weight: 600.0,
-                    ..k.ty.ui_medium
-                })
+                .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .truncate(),
         );

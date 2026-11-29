@@ -300,29 +300,21 @@ fn status_pill_inner(
     tone: StatusPillTone,
     glyph: Option<&'static rune::Icon>,
 ) -> El {
-    let (bg, fg, border) = match tone {
-        StatusPillTone::Neutral => (t.hover, t.text_muted, t.border),
-        StatusPillTone::Danger => (k.alpha(t.danger, 0.14), t.danger, k.alpha(t.danger, 0.35)),
-        StatusPillTone::Warning => (
-            k.alpha(t.warning, 0.14),
-            t.warning,
-            k.alpha(t.warning, 0.35),
-        ),
-        StatusPillTone::Success => (
-            k.alpha(t.success, 0.14),
-            t.success,
-            k.alpha(t.success, 0.35),
-        ),
-        StatusPillTone::Accent => (t.accent_soft, t.accent, k.alpha(t.accent, 0.35)),
+    // Borderless soft badges: the tone shows as ink on a light wash of itself.
+    let (bg, fg) = match tone {
+        StatusPillTone::Neutral => (crate::views::base::soft_fill(k, t), t.text_muted),
+        StatusPillTone::Danger => (k.alpha(t.danger, 0.12), t.danger),
+        StatusPillTone::Warning => (k.alpha(t.warning, 0.12), t.warning),
+        StatusPillTone::Success => (k.alpha(t.success, 0.12), t.success),
+        StatusPillTone::Accent => (t.accent_soft, t.accent),
     };
 
     let mut pill = row()
         .items_center()
+        .h(20.0)
         .px(7.0)
-        .py(2.0)
-        .radius(9999.0)
-        .fill(bg)
-        .border(1.0, border);
+        .radius(crate::theme::layout::RADIUS_SM)
+        .fill(bg);
     if let Some(glyph) = glyph {
         pill = pill.gap(4.0).child(icon(glyph, 11.0).color(fg));
     }

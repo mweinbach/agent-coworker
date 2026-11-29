@@ -112,9 +112,13 @@ fn build_greeting_header(
         .child(
             text(heading)
                 .font(if compact {
-                    rune::TextStyle::new(20.0, 600.0).lh(26.0).tracking(-0.35)
+                    rune::TextStyle {
+                        size: 24.0,
+                        line_height: 30.0,
+                        ..t.display
+                    }
                 } else {
-                    rune::TextStyle::new(26.0, 600.0).lh(32.0).tracking(-0.55)
+                    t.display
                 })
                 .color(t.text_base),
         )

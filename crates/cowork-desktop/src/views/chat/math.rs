@@ -2421,7 +2421,7 @@ Result is **$$E = mc^2$$** in `foo_bar` ([spec](cit://1)), price \\$5.
         let dark_ink = color_to_katex_srgb(dark_tokens.text_base);
         assert_eq!(
             (dark_ink.r, dark_ink.g, dark_ink.b, dark_ink.a),
-            (233, 233, 231, 255)
+            (245, 244, 239, 255)
         );
 
         let sync_display = resolve_math_formula(

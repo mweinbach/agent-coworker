@@ -248,11 +248,11 @@ pub fn build_composer(
         }
 
         let motion = s.motion_tokens();
-        let radius = if is_landing { 16.0 } else { 14.0 };
+        let radius = crate::theme::layout::RADIUS_COMPOSER;
         let border_color = if s.chat_ui.composer_drop_hover && !file_drop_disabled {
             t.accent
         } else if s.composer_edit.focused && !input_disabled {
-            k.alpha(t.accent, if t.dark { 0.36 } else { 0.34 })
+            t.border_strong
         } else {
             t.border
         };
@@ -266,6 +266,9 @@ pub fn build_composer(
             .radius(radius)
             .fill(t.input_bg)
             .border(1.0, border_color);
+        for shadow in crate::views::base::composer_shadows(t) {
+            card = card.box_shadow(shadow);
+        }
         if !file_drop_disabled {
             card = card
                 .on_drop_hover(|s: &mut AppState, over, _| {
@@ -824,7 +827,7 @@ fn build_composer_footer(
     ctx: FooterCtx<'_>,
 ) -> El {
     let key_attach = ctx.key.to_string();
-    let attach_btn = IconButton::new(&icons::PAPERCLIP)
+    let attach_btn = IconButton::new(&crate::views::shell::icons::PLUS)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .label("Attach files")
@@ -842,19 +845,11 @@ fn build_composer_footer(
 
     let mut left_controls = row()
         .items_center()
-        .gap(4.0)
+        .gap(2.0)
         .child(attach_btn)
         .child(model_picker);
     if let Some(rp) = reasoning_picker {
-        left_controls = left_controls
-            .child(
-                el().w(1.0)
-                    .h(13.0)
-                    .mx(2.0)
-                    .fill(t.border_muted)
-                    .a11y_hidden(),
-            )
-            .child(rp);
+        left_controls = left_controls.child(rp);
     }
 
     let right_controls = build_right_submit_controls(s, k, t, &ctx);
@@ -1449,9 +1444,10 @@ fn build_model_selector(
         .items_center()
         .gap(5.0)
         .px(8.0)
-        .py(4.0)
-        .radius(7.0)
-        .fill(if is_open { t.pressed } else { t.hover })
+        .py(5.0)
+        .radius(crate::theme::layout::RADIUS_MD)
+        .fill(crate::views::base::ghost_trigger_fill(t, is_open))
+        .hover(t.hover)
         .motion(motion.effects.fast)
         .frame_motion(rune::Anim::INSTANT)
         .help("Choose provider and model");
@@ -1844,9 +1840,9 @@ fn build_model_selector(
                         .pt(if group_idx == 0 { 3.0 } else { 9.0 })
                         .pb(3.0)
                         .child(
-                            text(provider_display_name(provider).to_ascii_uppercase())
-                                .font(k.ty.text_xsmall)
-                                .color(t.text_faint),
+                            text(provider_display_name(provider).to_string())
+                                .font(k.ty.small)
+                                .color(t.text_muted),
                         ),
                 );
             }
@@ -2047,8 +2043,8 @@ fn build_model_selector(
 
     let inner = col()
         .w_full()
-        .radius(10.0)
-        .clip_rounded(10.0)
+        .radius(crate::views::base::popover_inner_radius())
+        .clip_rounded(crate::views::base::popover_inner_radius())
         .child(search_bar)
         .child(el().w_full().h(1.0).fill(t.border_muted).a11y_hidden())
         .child(split_body)
@@ -2060,20 +2056,13 @@ fn build_model_selector(
         .label("Model and reasoning selector")
         .w(MODEL_POPOVER_WIDTH)
         .padding(1.0)
-        .radius(11.0)
-        .fill(t.popover_bg)
-        .border(1.0, t.border)
         .child(inner);
+    let surface = crate::views::base::popover_surface(k, t, surface);
 
     overlays.push(scrim("composer-model-picker-scrim", |s: &mut AppState| {
         close_model_picker(s);
     }));
-    overlays.push(motion.anchored_popover(
-        k.elevate(surface, &k.elevation.floating),
-        "composer-model-picker-button",
-        placement,
-        6.0,
-    ));
+    overlays.push(motion.anchored_popover(surface, "composer-model-picker-button", placement, 6.0));
 
     trigger
 }
@@ -2104,10 +2093,11 @@ fn build_reasoning_selector(
         .focusable(!reasoning_disabled)
         .items_center()
         .gap(5.0)
-        .px(7.0)
-        .py(4.0)
-        .radius(7.0)
-        .fill(if is_open { t.pressed } else { t.hover })
+        .px(8.0)
+        .py(5.0)
+        .radius(crate::theme::layout::RADIUS_MD)
+        .fill(crate::views::base::ghost_trigger_fill(t, is_open))
+        .hover(t.hover)
         .motion(motion.effects.fast)
         .frame_motion(rune::Anim::INSTANT)
         .help("Adjust reasoning effort")
@@ -2164,11 +2154,8 @@ fn build_reasoning_selector(
             .label("Reasoning effort")
             .w(EFFORT_POPOVER_WIDTH)
             .gap(8.0)
-            .px(12.0)
-            .py(11.0)
-            .radius(10.0)
-            .fill(t.popover_bg)
-            .border(1.0, t.border)
+            .px(14.0)
+            .py(12.0)
             .child(
                 row()
                     .w_full()
@@ -2204,7 +2191,7 @@ fn build_reasoning_selector(
             s.chat_ui.reasoning_open = false;
         }));
         overlays.push(motion.anchored_popover(
-            k.elevate(surface, &k.elevation.floating),
+            crate::views::base::popover_surface(k, t, surface),
             "composer-reasoning-select-trigger",
             placement,
             6.0,

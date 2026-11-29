@@ -7,7 +7,10 @@
 use std::cell::RefCell;
 
 use rune::{Color, TextStyle};
-use rune_kit::{DialogMetrics, Kit, PaletteSeed, PopupBackdrop, SwitchLook};
+use rune_kit::{
+    ButtonMetrics, BySize, DialogMetrics, FieldMetrics, IconButtonMetrics, Kit, MenuMetrics,
+    PaletteSeed, PopoverMetrics, PopupRowMetrics, SegmentedMetrics, SwitchLook, TextAreaMetrics,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::motion::{MotionStyle, MotionTokens};
@@ -110,6 +113,10 @@ pub struct AccentTokenSet {
     pub pressed_overlay: Color,
 }
 
+/// Serif families tried, in order, for the landing greeting before falling back to the sans slot:
+/// macOS ships Charter and New York-adjacent Iowan; Windows and most Linux installs have Georgia.
+pub const DISPLAY_SERIF_FAMILIES: &str = "Charter, Iowan Old Style, Georgia, Times New Roman";
+
 /// Standard spacing and layout constants used across views.
 pub mod layout {
     pub const TITLEBAR_HEIGHT: f32 = 38.0;
@@ -132,12 +139,23 @@ pub mod layout {
     pub const SPACE_LG: f32 = 16.0;
     pub const SPACE_XL: f32 = 24.0;
 
-    pub const RADIUS_XS: f32 = 2.0;
-    pub const RADIUS_SM: f32 = 4.0;
-    pub const RADIUS_MD: f32 = 6.0;
-    pub const RADIUS_BASE: f32 = 8.0;
+    pub const RADIUS_XS: f32 = 4.0;
+    pub const RADIUS_SM: f32 = 6.0;
+    pub const RADIUS_MD: f32 = 8.0;
+    pub const RADIUS_BASE: f32 = 10.0;
     pub const RADIUS_LG: f32 = 12.0;
+    /// Menus, popovers and the settings shell's floating panels.
+    pub const RADIUS_POPOVER: f32 = 14.0;
+    /// Dialogs and other large floating sheets.
+    pub const RADIUS_XL: f32 = 16.0;
+    /// The message composer's rounded card.
+    pub const RADIUS_COMPOSER: f32 = 20.0;
     pub const RADIUS_PILL: f32 = 9999.0;
+
+    /// Height of a navigation or menu row (sidebar items, popover rows, settings nav).
+    pub const NAV_ROW_HEIGHT: f32 = 32.0;
+    /// Padding around the rows inside a menu or popover.
+    pub const MENU_PADDING: f32 = 6.0;
 }
 
 /// Complete semantic color and typography tokens for Cowork desktop views.
@@ -201,6 +219,8 @@ pub struct ThemeTokens {
     pub title: TextStyle,
     /// Toolbar-weight page title: smaller than `title`, but clearly a heading next to `body`.
     pub title_sm: TextStyle,
+    /// Large serif greeting used on the new-chat landing.
+    pub display: TextStyle,
     pub code: TextStyle,
 }
 
@@ -614,51 +634,56 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
         srgb(0x58, 0x56, 0xd6), // indigo
     ];
 
+    // A calmer, slightly larger scale: 14 point UI text, medium (not bold) headings, and a serif
+    // display face for the landing greeting.
     let caption = TextStyle::new(12.0, 400.0).lh(16.0);
     let label = TextStyle::new(12.0, 500.0).lh(16.0);
-    let body = TextStyle::new(13.0, 400.0).lh(20.0);
+    let body = TextStyle::new(14.0, 400.0).lh(20.0);
     let body_lg = TextStyle::new(15.0, 400.0).lh(24.0);
-    let title = TextStyle::new(16.0, 600.0).lh(22.0);
-    let title_sm = TextStyle::new(15.0, 600.0).lh(20.0);
-    let code = TextStyle::new(12.0, 400.0).mono().lh(18.0);
+    let title = TextStyle::new(17.0, 500.0).lh(24.0);
+    let title_sm = TextStyle::new(15.0, 500.0).lh(20.0);
+    let display = TextStyle::new(32.0, 400.0)
+        .family(rune::Family::Named(DISPLAY_SERIF_FAMILIES))
+        .lh(40.0);
+    let code = TextStyle::new(12.5, 400.0).mono().lh(18.0);
     let set = accent_tokens(accent_palette, dark, false);
     let sidebar_bg = if dark {
-        srgb(0x1a, 0x1a, 0x1c)
+        srgb(0x1f, 0x1e, 0x1d)
     } else {
-        srgb(0xee, 0xee, 0xec)
+        srgb(0xef, 0xee, 0xeb)
     };
-    // The hover wash is composited over the sidebar up front, so a selected row keeps its hue
-    // under the pointer instead of flashing to the kit's neutral hover.
+    // Selected rows take a quiet neutral fill (not an accent wash), composited over the sidebar
+    // up front so the row keeps the same fill, a shade stronger, under the pointer.
     let (nav_selected, nav_selected_hover) = if dark {
         (
-            set.accent.alpha(0.17),
-            composite_srgb_over(set.accent.alpha(0.26), sidebar_bg),
+            srgba(0xff, 0xff, 0xff, 0.08),
+            composite_srgb_over(srgba(0xff, 0xff, 0xff, 0.11), sidebar_bg),
         )
     } else {
         (
-            set.accent.alpha(0.19),
-            composite_srgb_over(set.accent.alpha(0.28), sidebar_bg),
+            srgba(0x1f, 0x1e, 0x1d, 0.08),
+            composite_srgb_over(srgba(0x1f, 0x1e, 0x1d, 0.11), sidebar_bg),
         )
     };
 
     if dark {
-        let text_base = srgb(0xe9, 0xe9, 0xe7);
+        let text_base = srgb(0xf5, 0xf4, 0xef);
         ThemeTokens {
             dark: true,
-            app_bg: srgb(0x14, 0x14, 0x15),
+            app_bg: srgb(0x1f, 0x1e, 0x1d),
             sidebar_bg,
-            panel_bg: srgb(0x20, 0x20, 0x23),
-            elevated_bg: srgb(0x27, 0x27, 0x2b),
-            card_bg: srgb(0x24, 0x24, 0x28),
-            popover_bg: srgb(0x2a, 0x2a, 0x2e),
-            input_bg: srgb(0x28, 0x28, 0x2c),
-            glass_bg: srgba(0x1b, 0x1b, 0x1d, 0.88),
+            panel_bg: srgb(0x26, 0x26, 0x24),
+            elevated_bg: srgb(0x2b, 0x2a, 0x28),
+            card_bg: srgb(0x2a, 0x29, 0x27),
+            popover_bg: srgb(0x30, 0x30, 0x2e),
+            input_bg: srgb(0x30, 0x30, 0x2e),
+            glass_bg: srgba(0x1f, 0x1e, 0x1d, 0.88),
             glass_hover: srgba(0xff, 0xff, 0xff, 0.08),
             glass_active: srgba(0xff, 0xff, 0xff, 0.14),
             glass_border: srgba(0xff, 0xff, 0xff, 0.12),
             text_base,
-            text_muted: srgb(0xa3, 0xa3, 0x9c),
-            text_faint: srgba(0xa3, 0xa3, 0x9c, 0.85),
+            text_muted: srgb(0xb5, 0xb3, 0xab),
+            text_faint: srgb(0x9c, 0x9a, 0x92),
             primary_fg: set.accent_on,
             accent: set.accent,
             accent_hover: set.accent_hover,
@@ -679,13 +704,13 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             danger_fg: srgb(0x14, 0x14, 0x15),
             success: srgb(0x5e, 0xcc, 0x7e),
             warning: srgb(0xf3, 0xb0, 0x1d),
-            info: srgb(0x4f, 0x9c, 0xf9),
-            border: srgba(0xff, 0xff, 0xff, 0.10),
-            border_muted: srgba(0xff, 0xff, 0xff, 0.06),
+            info: srgb(0x6a, 0xac, 0xfa),
+            border: srgba(0xff, 0xff, 0xff, 0.11),
+            border_muted: srgba(0xff, 0xff, 0xff, 0.07),
             border_strong: srgba(0xff, 0xff, 0xff, 0.18),
             focus_ring: set.focus_ring,
             hover: srgba(0xff, 0xff, 0xff, 0.06),
-            pressed: srgba(0xff, 0xff, 0xff, 0.11),
+            pressed: srgba(0xff, 0xff, 0xff, 0.10),
             scrim: srgba(0x00, 0x00, 0x00, 0.56),
             code_bg: srgba(0x00, 0x00, 0x00, 0.30),
             selection_bg: set.accent.alpha(0.28),
@@ -698,27 +723,28 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             body_lg,
             title,
             title_sm,
+            display,
             code,
         }
     } else {
-        let text_base = srgb(0x1f, 0x1f, 0x1c);
+        let text_base = srgb(0x1f, 0x1e, 0x1d);
         ThemeTokens {
             dark: false,
-            app_bg: srgb(0xe8, 0xe8, 0xe5),
+            app_bg: srgb(0xf5, 0xf4, 0xf1),
             sidebar_bg,
-            panel_bg: srgb(0xfa, 0xfa, 0xf8),
+            panel_bg: srgb(0xff, 0xff, 0xff),
             elevated_bg: srgb(0xff, 0xff, 0xff),
-            card_bg: srgb(0xfa, 0xfa, 0xf8),
+            card_bg: srgb(0xfa, 0xf9, 0xf7),
             popover_bg: srgb(0xff, 0xff, 0xff),
             input_bg: srgb(0xff, 0xff, 0xff),
-            glass_bg: srgba(0xfa, 0xfa, 0xf8, 0.88),
+            glass_bg: srgba(0xff, 0xff, 0xff, 0.88),
             glass_hover: srgba(0x1f, 0x1f, 0x1c, 0.06),
             glass_active: srgba(0x1f, 0x1f, 0x1c, 0.11),
             glass_border: srgba(0x1f, 0x1f, 0x1c, 0.14),
             text_base,
-            text_muted: srgb(0x61, 0x61, 0x5b),
+            text_muted: srgb(0x66, 0x65, 0x5f),
             // Secondary ink stays below muted, but still readable as body text (>= 4.5:1).
-            text_faint: srgba(0x61, 0x61, 0x5b, 0.92),
+            text_faint: srgb(0x6b, 0x6a, 0x65),
             primary_fg: set.accent_on,
             accent: set.accent,
             accent_hover: set.accent_hover,
@@ -742,14 +768,14 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             success: srgb(0x17, 0x70, 0x3a),
             warning: srgb(0x8a, 0x5a, 0x00),
             info: srgb(0x00, 0x5c, 0xc0),
-            border: srgba(0x1f, 0x1f, 0x1c, 0.12),
-            border_muted: srgba(0x1f, 0x1f, 0x1c, 0.07),
-            border_strong: srgba(0x1f, 0x1f, 0x1c, 0.22),
+            border: srgba(0x1f, 0x1e, 0x1d, 0.12),
+            border_muted: srgba(0x1f, 0x1e, 0x1d, 0.08),
+            border_strong: srgba(0x1f, 0x1e, 0x1d, 0.22),
             focus_ring: set.focus_ring,
-            hover: srgba(0x1f, 0x1f, 0x1c, 0.05),
-            pressed: srgba(0x1f, 0x1f, 0x1c, 0.10),
-            scrim: srgba(0x1f, 0x1f, 0x1c, 0.36),
-            code_bg: srgba(0x1f, 0x1f, 0x1c, 0.05),
+            hover: srgba(0x1f, 0x1e, 0x1d, 0.05),
+            pressed: srgba(0x1f, 0x1e, 0x1d, 0.09),
+            scrim: srgba(0x1f, 0x1e, 0x1d, 0.32),
+            code_bg: srgba(0x1f, 0x1e, 0x1d, 0.04),
             selection_bg: set.accent.alpha(0.24),
             nav_selected,
             nav_selected_hover,
@@ -760,6 +786,7 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             body_lg,
             title,
             title_sm,
+            display,
             code,
         }
     }
@@ -830,10 +857,10 @@ fn resolve_tokens_with_accent_uncached(
         } else {
             srgba(0x1f, 0x1f, 0x1c, 0.50)
         };
-        // A stronger wash keeps the selected row unmistakable on the deeper high-contrast surfaces.
-        tok.nav_selected = tok.accent.alpha(if dark { 0.28 } else { 0.30 });
+        // A stronger fill keeps the selected row unmistakable on the deeper high-contrast surfaces.
+        tok.nav_selected = tok.text_base.alpha(if dark { 0.16 } else { 0.14 });
         tok.nav_selected_hover = composite_srgb_over(
-            tok.accent.alpha(if dark { 0.38 } else { 0.40 }),
+            tok.text_base.alpha(if dark { 0.22 } else { 0.20 }),
             tok.sidebar_bg,
         );
         tok.text_muted = tok.text_base.alpha(0.88);
@@ -976,9 +1003,25 @@ pub fn build_kit_with_options(
     kit.c.submit_hover = tok.accent_hover_overlay;
     kit.c.submit_fg = tok.send_on;
     kit.c.submit_icon = tok.send_on;
+    // Secondary buttons are a soft filled pill with no outline, as in the Claude apps.
+    kit.c.bg_button_neutral = if dark {
+        srgba(0xff, 0xff, 0xff, 0.07)
+    } else {
+        srgba(0x1f, 0x1e, 0x1d, 0.05)
+    };
     kit.c.depth_top = Color::TRANSPARENT;
     kit.c.depth_bottom = Color::TRANSPARENT;
     kit.c.knob_on = tok.cta_on;
+    // Off switches: a white knob on a soft neutral track (not a dark knob).
+    kit.c.knob = Color::WHITE;
+    kit.c.layer_04 = composite_srgb_over(
+        if dark {
+            srgba(0xff, 0xff, 0xff, 0.20)
+        } else {
+            srgba(0x1f, 0x1e, 0x1d, 0.24)
+        },
+        tok.panel_bg,
+    );
     kit.c.text_base = tok.text_base;
     kit.c.text_muted = tok.text_muted;
     kit.c.text_faint = tok.text_faint;
@@ -1021,7 +1064,7 @@ pub fn build_kit_with_options(
         weight: 500.0,
         ..tok.body
     };
-    kit.ty.ui_compact = tok.body.lh(16.0);
+    kit.ty.ui_compact = tok.body.lh(18.0);
     kit.ty.small = tok.caption;
     kit.ty.small_medium = tok.label;
     kit.ty.body = tok.body_lg;
@@ -1038,58 +1081,133 @@ pub fn build_kit_with_options(
     kit.ty.text_xsmall_medium = tok.label;
     kit.ty.mono = tok.code;
 
+    // `md` rounds sidebar rows, cards, select triggers and the kit's menus and listboxes, so it
+    // sits between control corners and popover corners. Controls set their own radii below.
     kit.radius.xs = layout::RADIUS_XS;
     kit.radius.sm = layout::RADIUS_SM;
-    kit.radius.md = layout::RADIUS_MD;
-    kit.radius.lg = layout::RADIUS_BASE;
-    kit.radius.xl = layout::RADIUS_LG;
-    // Kit dialogs share the same corner radius as our own cards and overlays, and switches keep
-    // the flat look with a hairline track border instead of the built-in sheen.
-    kit.metrics.dialog = Some(DialogMetrics {
-        radius: layout::RADIUS_LG,
-        ..DialogMetrics::kit(&kit)
-    });
-    kit.metrics.switch_look = Some(SwitchLook {
-        track_border: 1.0,
-        ..SwitchLook::flat(&kit)
-    });
-    if !reduced_transparency {
-        kit.metrics.popup_backdrop = Some(PopupBackdrop::tinted(20.0, tok.popover_bg.alpha(0.80)));
-    }
+    kit.radius.md = layout::RADIUS_BASE;
+    kit.radius.lg = layout::RADIUS_LG;
+    kit.radius.xl = layout::RADIUS_XL;
 
-    // Keep surfaces and buttons crisp and flat: reserve soft drop shadows for floating overlays.
+    let btn = |height, padding_x, radius, icon| ButtonMetrics {
+        height,
+        padding_x,
+        radius,
+        icon,
+    };
+    kit.metrics.button = Some(BySize {
+        mini: btn(20.0, 8.0, 6.0, 12.0),
+        small: btn(26.0, 10.0, 7.0, 14.0),
+        regular: btn(30.0, 12.0, 8.0, 16.0),
+        large: btn(34.0, 14.0, 10.0, 16.0),
+        extra_large: btn(40.0, 18.0, 12.0, 18.0),
+    });
+    let ib = |size, radius, icon| IconButtonMetrics { size, radius, icon };
+    // Icon buttons keep the kit's square sizes (toolbars are laid out around them) with
+    // softer corners.
+    kit.metrics.icon_button = Some(BySize {
+        mini: ib(16.0, 5.0, 12.0),
+        small: ib(20.0, 6.0, 15.0),
+        regular: ib(24.0, 7.0, 16.0),
+        large: ib(28.0, 8.0, 16.0),
+        extra_large: ib(36.0, 10.0, 18.0),
+    });
+    kit.metrics.field = Some(FieldMetrics {
+        height: 32.0,
+        large_height: 36.0,
+        padding_x: 10.0,
+        radius: layout::RADIUS_MD,
+        focus_width: 1.5,
+        focus_offset: -1.5,
+    });
+    kit.metrics.text_area = Some(TextAreaMetrics {
+        style: tok.body,
+        padding: 10.0,
+    });
+    kit.metrics.segmented = Some(SegmentedMetrics {
+        height: 32.0,
+        padding_x: 14.0,
+        radius: layout::RADIUS_BASE,
+        inset: 3.0,
+        gap: 0.0,
+    });
+    kit.metrics.popup_row = Some(PopupRowMetrics {
+        height: layout::NAV_ROW_HEIGHT,
+        radius: layout::RADIUS_MD,
+    });
+    kit.metrics.menu = Some(MenuMetrics {
+        padding: layout::MENU_PADDING,
+        standard_padding: layout::MENU_PADDING,
+        separator_above: 6.0,
+        separator_below: 6.0,
+        standard_separator_above: 6.0,
+        standard_separator_below: 6.0,
+        standard_inner_border: 0.0,
+    });
+    kit.metrics.popover = Some(PopoverMetrics {
+        min_width: 220.0,
+        max_width: 360.0,
+    });
+    // Dialogs are large soft sheets with a medium-weight title, and switches are plain filled
+    // capsules (no sheen, no outline).
+    kit.metrics.dialog = Some(DialogMetrics {
+        radius: layout::RADIUS_XL,
+        padding: 20.0,
+        title: Some(tok.title),
+    });
+    kit.metrics.switch_look = Some(SwitchLook::flat(&kit));
+    // Menus and popovers paint an opaque surface: crisp white (or charcoal) cards read closer to
+    // the native Claude apps than a frosted tint does.
+
+    // Surfaces stay flat with hairlines; floating layers get a soft, wide shadow so menus,
+    // popovers and dialogs lift off the page without a heavy outline.
     let hairline_ring = rune::Shadow {
         spread: 0.5,
         color: tok.border,
         ..rune::Shadow::default()
     };
-    let overlay_shadow = Color::BLACK.alpha(if dark { 0.22 } else { 0.08 });
+    let ambient = Color::BLACK.alpha(if dark { 0.28 } else { 0.04 });
+    let drop = Color::BLACK.alpha(if dark { 0.36 } else { 0.10 });
     kit.elevation.raised = vec![hairline_ring];
-    kit.elevation.button_neutral = vec![hairline_ring];
+    kit.elevation.button_neutral = Vec::new();
+    kit.elevation = std::mem::take(&mut kit.elevation).with_input(vec![rune::Shadow {
+        spread: 0.5,
+        color: tok.border_strong,
+        ..rune::Shadow::default()
+    }]);
     kit.elevation.button_contrast = Vec::new();
     kit.elevation.elements = Vec::new();
     kit.elevation.floating = vec![
         rune::Shadow {
-            y: 4.0,
-            blur: 12.0,
-            color: overlay_shadow,
+            y: 1.0,
+            blur: 3.0,
+            color: ambient,
+            ..rune::Shadow::default()
+        },
+        rune::Shadow {
+            y: 8.0,
+            blur: 24.0,
+            color: drop,
             ..rune::Shadow::default()
         },
         hairline_ring,
     ];
-    // Kit menus and popovers float over the page like our own overlays, so give them the same
-    // soft shadow instead of leaving them flush with the content underneath.
     kit.elevation.md = kit.elevation.floating.clone();
     kit.elevation.overlay = vec![
         rune::Shadow {
-            y: 8.0,
-            blur: 20.0,
-            color: overlay_shadow,
+            y: 2.0,
+            blur: 6.0,
+            color: ambient,
+            ..rune::Shadow::default()
+        },
+        rune::Shadow {
+            y: 16.0,
+            blur: 48.0,
+            color: drop.alpha(drop.a * 1.4),
             ..rune::Shadow::default()
         },
         hairline_ring,
     ];
-
     (kit, tok)
 }
 

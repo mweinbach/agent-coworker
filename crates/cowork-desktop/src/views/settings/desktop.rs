@@ -333,6 +333,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 s.dispatch_tx(Action::Shell(ShellAction::SetTheme(next)), tx);
             })
             .build(k);
+        let theme_picker = crate::views::base::segmented_groove(k, theme_picker);
 
         let accent_labels: Vec<&'static str> =
             AccentPalette::ALL.iter().map(|p| p.label()).collect();
@@ -352,18 +353,21 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                         .border(1.0, if active { t.text_base } else { t.border_muted })
                 }));
         let accent_picker = row().items_center().gap(10.0).child(accent_swatches).child(
-            SegmentedControl::new(&accent_labels, Some(accent_idx))
-                .label("Accent color")
-                .fit()
-                .on_pick(|s: &mut AppState, idx, tx| {
-                    if let Some(&palette) = AccentPalette::ALL.get(idx) {
-                        s.dispatch_tx(
-                            Action::Settings(SettingsAction::SetAccentPalette(palette)),
-                            tx,
-                        );
-                    }
-                })
-                .build(k),
+            crate::views::base::segmented_groove(
+                k,
+                SegmentedControl::new(&accent_labels, Some(accent_idx))
+                    .label("Accent color")
+                    .fit()
+                    .on_pick(|s: &mut AppState, idx, tx| {
+                        if let Some(&palette) = AccentPalette::ALL.get(idx) {
+                            s.dispatch_tx(
+                                Action::Settings(SettingsAction::SetAccentPalette(palette)),
+                                tx,
+                            );
+                        }
+                    })
+                    .build(k),
+            ),
         );
 
         let motion_labels: Vec<&'static str> = MotionStyle::ALL.iter().map(|m| m.label()).collect();
@@ -376,6 +380,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 }
             })
             .build(k);
+        let motion_picker = crate::views::base::segmented_groove(k, motion_picker);
 
         let mut appearance_section = Section::new()
             .title("Appearance & motion")

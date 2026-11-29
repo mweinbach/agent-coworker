@@ -591,6 +591,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             };
         })
         .build(k);
+        let tabs_control = crate::views::base::segmented_groove(k, tabs_control);
 
         let breakdown_el: El = match s.settings_ui.usage_tab {
             UsageViewTab::Models => build_models_section(s, &agg, k, t),

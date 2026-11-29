@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -17,8 +17,16 @@ use tokio_util::sync::CancellationToken;
 use crate::codex_app_server::installer::CodexRuntimeInstallOptions;
 use crate::codex_app_server::isolation::{build_codex_spawn_env, resolve_codex_home};
 use crate::codex_app_server::policy::from_codex_mcp_tool_name;
+use crate::managed_runtime::kill_managed_process_tree;
 
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 30_000;
+/// How long `close` waits for the app-server to exit on stdin EOF before signalling its tree.
+const CLOSE_EOF_GRACE: Duration = Duration::from_millis(1_000);
+/// How long an unexpected stdout close waits for the stderr drain to catch the last lines.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(250);
+/// Bounds of the retained stderr tail.
+const STDERR_TAIL_LINES: usize = 20;
+const STDERR_TAIL_LINE_CHARS: usize = 400;
 
 #[derive(Debug, Clone)]
 pub struct DynamicToolCallOutput {
@@ -102,6 +110,27 @@ pub struct CodexAppServerClient {
     /// therefore before the `turn/completed` that ends the steered turn is dispatched.
     pending_steers: Arc<Mutex<HashMap<String, AcceptedNativeSteer>>>,
     accepted_steers: Arc<Mutex<Vec<AcceptedNativeSteer>>>,
+    /// The last few stderr lines, for diagnosing an unexpected exit.
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+fn push_stderr_tail(tail: &mut VecDeque<String>, line: String) {
+    let line = line.trim_end();
+    if line.is_empty() {
+        return;
+    }
+    let line = match line.char_indices().nth(STDERR_TAIL_LINE_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_owned(),
+    };
+    if tail.len() == STDERR_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(line);
+}
+
+fn format_stderr_tail(tail: &VecDeque<String>) -> Option<String> {
+    (!tail.is_empty()).then(|| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
 }
 
 impl CodexAppServerClient {
@@ -148,17 +177,35 @@ impl CodexAppServerClient {
         })?;
         let child_stderr = child.stderr.take();
 
-        // Drain stderr asynchronously so child never blocks on pipe backpressure
-        if let Some(stderr) = child_stderr {
+        // Drain stderr asynchronously so child never blocks on pipe backpressure, keeping a
+        // bounded tail for diagnosing an unexpected exit.
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+        let stderr_task = child_stderr.map(|stderr| {
+            let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(_)) = reader.next_line().await {}
-            });
-        }
+                while let Ok(Some(line)) = reader.next_line().await {
+                    push_stderr_tail(&mut tail.lock(), line);
+                }
+            })
+        });
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let shutdown = CancellationToken::new();
 
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let shutdown_writer = shutdown.clone();
         tokio::spawn(async move {
-            while let Some(mut line) = stdin_rx.recv().await {
+            // Exiting on shutdown drops stdin, so the app-server sees EOF and can exit cleanly.
+            loop {
+                let mut line = tokio::select! {
+                    biased;
+                    () = shutdown_writer.cancelled() => break,
+                    next = stdin_rx.recv() => match next {
+                        Some(line) => line,
+                        None => break,
+                    },
+                };
                 if !line.ends_with('\n') {
                     line.push('\n');
                 }
@@ -172,8 +219,6 @@ impl CodexAppServerClient {
         let pending: Arc<Mutex<PendingRpcMap>> = Arc::new(Mutex::new(HashMap::new()));
         let subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<CodexNotification>>>> =
             Arc::new(Mutex::new(Vec::new()));
-        let closed = Arc::new(AtomicBool::new(false));
-        let shutdown = CancellationToken::new();
 
         let client = Arc::new(Self {
             stdin_tx: stdin_tx.clone(),
@@ -185,6 +230,7 @@ impl CodexAppServerClient {
             shutdown: shutdown.clone(),
             pending_steers: Arc::new(Mutex::new(HashMap::new())),
             accepted_steers: Arc::new(Mutex::new(Vec::new())),
+            stderr_tail: Arc::clone(&stderr_tail),
         });
 
         // Reader loop for newline-delimited JSON-RPC-lite messages from codex app-server
@@ -284,16 +330,26 @@ impl CodexAppServerClient {
                 }
             }
 
+            let unexpected = !shutdown_reader.is_cancelled();
             closed_reader.store(true, Ordering::SeqCst);
             pending_steers_reader.lock().clear();
             // Drop every notification sender so subscribers observe the closed stream instead of
             // waiting for a `turn/completed` that a dead app-server can never send.
             subs_reader.lock().clear();
+            let mut message = "Codex app-server closed stdio stream unexpectedly.".to_owned();
+            if unexpected && !pending_reader.lock().is_empty() {
+                // Let the stderr drain catch the dying process's last lines.
+                if let Some(task) = stderr_task {
+                    let _ = tokio::time::timeout(STDERR_DRAIN_GRACE, task).await;
+                }
+                if let Some(tail) = format_stderr_tail(&stderr_tail.lock()) {
+                    message.push_str(" stderr: ");
+                    message.push_str(&tail);
+                }
+            }
             let mut remaining = pending_reader.lock();
             for (_, tx) in remaining.drain() {
-                let _ = tx.send(Err(ProviderTransportError::protocol(
-                    "Codex app-server closed stdio stream unexpectedly.",
-                )));
+                let _ = tx.send(Err(ProviderTransportError::protocol(message.clone())));
             }
         });
 
@@ -480,18 +536,33 @@ impl CodexAppServerClient {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Hard-closes the app-server: aborts in-flight server-initiated request handlers and kills
-    /// the whole process tree (its process group on Unix, `taskkill /T /F` on Windows).
+    /// The last few app-server stderr lines, if any were written.
+    pub fn stderr_tail(&self) -> Option<String> {
+        format_stderr_tail(&self.stderr_tail.lock())
+    }
+
+    /// Closes the app-server: aborts in-flight server-initiated request handlers and drops its
+    /// stdin so it can exit (and persist thread state) on EOF, then, after a short grace,
+    /// terminates the whole process tree (`TERM` then `KILL` to its process group on Unix,
+    /// `taskkill /T /F` on Windows).
     pub async fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        // Also stops the stdin writer task, which drops the child's stdin.
         self.shutdown.cancel();
         if let Some(mut child) = self.child.lock().await.take() {
-            // Kill the tree while the root is still unreaped, so its pid/pgid cannot be reused.
-            if let Some(pid) = child.id() {
-                kill_process_tree(pid).await;
+            let pid = child.id();
+            if tokio::time::timeout(CLOSE_EOF_GRACE, child.wait())
+                .await
+                .is_ok()
+            {
+                // The root exited on EOF; still take down anything left in its process group
+                // (sandboxed shells, MCP servers) so no grandchild is orphaned.
+                if let Some(pid) = pid {
+                    kill_process_tree(pid).await;
+                }
+            } else {
+                kill_managed_process_tree(child).await;
             }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
         }
     }
 }
@@ -643,9 +714,8 @@ impl CodexAppServerPool {
                 .collect();
             keys.into_iter().filter_map(|k| map.remove(&k)).collect()
         };
-        for client in to_close {
-            client.close().await;
-        }
+        // Each close may wait out a short EOF grace; close them concurrently.
+        futures_util::future::join_all(to_close.iter().map(|client| client.close())).await;
     }
 
     pub async fn close_all(&self) {
@@ -653,9 +723,8 @@ impl CodexAppServerPool {
             let mut map = self.entries.lock().await;
             map.drain().map(|(_, c)| c).collect()
         };
-        for client in to_close {
-            client.close().await;
-        }
+        // Each close may wait out a short EOF grace; close them concurrently.
+        futures_util::future::join_all(to_close.iter().map(|client| client.close())).await;
     }
 }
 

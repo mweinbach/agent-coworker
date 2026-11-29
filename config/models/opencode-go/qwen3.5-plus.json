@@ -4,7 +4,5 @@
   "displayName": "Qwen3.5 Plus",
   "knowledgeCutoff": "Unknown",
   "supportsImageInput": true,
-  "promptTemplate": "system.md",
-  "providerOptionsDefaults": {},
-  "isDefault": false
+  "promptTemplate": "system.md"
 }

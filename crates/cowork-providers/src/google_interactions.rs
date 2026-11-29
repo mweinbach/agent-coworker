@@ -116,6 +116,9 @@ fn google_block_signature(
 /// Only Gemini thought signatures are propagated: signatures on messages from other providers
 /// (Anthropic thinking signatures, OpenAI reasoning JSON) are never copied onto tool calls, so
 /// their unsigned tool calls stay unresolved.
+///
+/// The Interactions transport does not apply this: `FunctionCallStep` has no `signature` field
+/// (signatures ride only on `thought` and built-in tool steps).
 pub fn repair_google_tool_call_signatures(
     messages: &[CanonicalMessage],
 ) -> GoogleSignatureRepairOutcome {
@@ -495,7 +498,6 @@ impl ProviderTransport for GoogleInteractionsTransport {
                 request.authorized_tool_names.as_deref(),
                 &request.provider_options,
                 Some(prev_id),
-                false,
             );
             let emitted_visible = Arc::new(AtomicBool::new(false));
             let vis_clone = Arc::clone(&emitted_visible);
@@ -523,7 +525,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
                     let can_fallback = !emitted_visible.load(Ordering::SeqCst)
                         && !err.is_abort
                         && !budget.cancellation_token().is_cancelled()
-                        && (is_invalid_google_continuation_error(&err.message)
+                        && (is_invalid_google_continuation_error(&err)
                             || is_google_replay_compatibility_error(&err));
                     if !can_fallback {
                         return Err(err);
@@ -533,18 +535,17 @@ impl ProviderTransport for GoogleInteractionsTransport {
             }
         }
 
-        // Tier 2: Full canonical history replay with `repair_google_tool_call_signatures`.
-        let repaired = repair_google_tool_call_signatures(&request.messages);
-        let force_disable_thoughts = repaired.unresolved_tool_calls > 0;
+        // Tier 2: Full canonical history replay. Interactions carries thought signatures only on
+        // `thought` and built-in tool steps, never on `function_call` / `function_result` steps,
+        // so unsigned function calls need no signature repair and thoughts stay enabled.
         let tier2_body = build_google_interactions_payload(
             &request.model_id,
             &request.system_prompt,
-            &repaired.messages,
+            &request.messages,
             &request.tools,
             request.authorized_tool_names.as_deref(),
             &request.provider_options,
             None,
-            force_disable_thoughts,
         );
 
         let emitted_tier2 = Arc::new(AtomicBool::new(false));
@@ -591,7 +592,6 @@ impl ProviderTransport for GoogleInteractionsTransport {
                     request.authorized_tool_names.as_deref(),
                     &request.provider_options,
                     None,
-                    false,
                 );
                 self.run_single_tier(
                     &endpoint,
@@ -756,8 +756,16 @@ fn resolve_google_api_key(
     ))
 }
 
-fn is_invalid_google_continuation_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
+fn is_invalid_google_continuation_error(err: &ProviderTransportError) -> bool {
+    // A stored interaction that expired or was deleted surfaces as `not_found` / 404; a missing
+    // model (`model_not_found`, also 404) would fail the full replay the same way.
+    match err.code.as_deref() {
+        Some("model_not_found") => return false,
+        Some("not_found") => return true,
+        None if err.status == Some(404) => return true,
+        _ => {}
+    }
+    let lower = err.message.to_ascii_lowercase();
     let mentions_id = lower.contains("interaction_id")
         || lower.contains("interaction id")
         || lower.contains("previous_interaction_id")
@@ -776,7 +784,7 @@ fn is_invalid_google_continuation_error(message: &str) -> bool {
 }
 
 fn is_google_replay_compatibility_error(err: &ProviderTransportError) -> bool {
-    if err.status == Some(501) {
+    if err.status == Some(501) || err.code.as_deref() == Some("unimplemented") {
         return true;
     }
     let lower = err.message.to_ascii_lowercase();
@@ -801,7 +809,30 @@ fn history_has_disabled_code_execution(messages: &[CanonicalMessage]) -> bool {
     })
 }
 
-fn google_thinking_levels_for_model(model_id: &str) -> &'static [&'static str] {
+/// Gemini `thinking_level` values the model accepts: the models.dev effort ladder
+/// (`cowork_config::models_dev`), else the per-family table below.
+fn google_thinking_levels_for_model(model_id: &str) -> Vec<String> {
+    const GEMINI_LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+    if let Some(levels) =
+        cowork_config::models_dev::model_capabilities(cowork_config::ProviderName::Google, model_id)
+            .map(|caps| caps.effort_values)
+            .map(|levels| {
+                levels
+                    .into_iter()
+                    .filter(|l| GEMINI_LEVELS.contains(&l.as_str()))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|levels| !levels.is_empty())
+    {
+        return levels;
+    }
+    google_table_thinking_levels(model_id)
+        .iter()
+        .map(|l| (*l).to_string())
+        .collect()
+}
+
+fn google_table_thinking_levels(model_id: &str) -> &'static [&'static str] {
     let lower = model_id.trim().to_ascii_lowercase();
     if matches!(lower.as_str(), "gemini-4-neon" | "gemini-4-hydrogen") {
         return &["low", "medium", "high", "xhigh"];
@@ -812,7 +843,10 @@ fn google_thinking_levels_for_model(model_id: &str) -> &'static [&'static str] {
     ) {
         return &["low", "medium", "high"];
     }
-    if lower.contains("flash-lite-image") {
+    if lower == "gemini-nano-banana-2.1" {
+        return &["minimal", "medium", "high"];
+    }
+    if lower.contains("flash-lite-image") || lower.contains("flash-image") {
         return &["minimal", "high"];
     }
     if lower == "gemini-3-pro-preview" {
@@ -844,11 +878,14 @@ fn normalize_google_thinking_level(model_id: &str, raw: Option<&str>) -> Option<
     let allowed = google_thinking_levels_for_model(model_id);
     let mapped = match level.as_str() {
         "light" => "low",
-        "xhigh" | "max" if allowed.contains(&"xhigh") => "xhigh",
+        "xhigh" | "max" if allowed.iter().any(|l| l == "xhigh") => "xhigh",
         "xhigh" | "max" => "high",
         other => other,
     };
-    allowed.contains(&mapped).then(|| mapped.to_string())
+    allowed
+        .iter()
+        .any(|l| l == mapped)
+        .then(|| mapped.to_string())
 }
 
 fn read_google_opt<'a>(opts: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
@@ -1163,7 +1200,6 @@ fn build_google_interactions_payload(
     authorized_tool_names: Option<&[String]>,
     provider_options: &Map<String, Value>,
     previous_interaction_id: Option<&str>,
-    force_disable_thoughts: bool,
 ) -> Value {
     let input_steps = convert_messages_to_interactions_steps(messages);
 
@@ -1176,30 +1212,20 @@ fn build_google_interactions_payload(
     if let Some(tcfg) =
         read_google_opt(provider_options, "thinkingConfig").and_then(Value::as_object)
     {
-        let include_thoughts = if force_disable_thoughts {
-            false
-        } else {
-            tcfg.get("includeThoughts")
-                .and_then(Value::as_bool)
-                .unwrap_or(true)
-        };
+        let include_thoughts = tcfg
+            .get("includeThoughts")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let raw_level = tcfg
             .get("thinkingLevel")
             .and_then(Value::as_str)
             .or(effort_fallback);
-        if !force_disable_thoughts
-            && let Some(level) = normalize_google_thinking_level(model_id, raw_level)
-        {
+        if let Some(level) = normalize_google_thinking_level(model_id, raw_level) {
             gen_cfg.insert("thinking_level".to_string(), Value::String(level));
         }
         gen_cfg.insert(
             "thinking_summaries".to_string(),
             Value::String(if include_thoughts { "auto" } else { "none" }.to_string()),
-        );
-    } else if force_disable_thoughts {
-        gen_cfg.insert(
-            "thinking_summaries".to_string(),
-            Value::String("none".to_string()),
         );
     } else if let Some(level) = normalize_google_thinking_level(model_id, effort_fallback) {
         gen_cfg.insert("thinking_level".to_string(), Value::String(level));
@@ -1289,24 +1315,12 @@ fn build_google_interactions_payload(
         "system_instruction".to_string(),
         Value::String(system_prompt.to_string()),
     );
-    // TS `buildGoogleStreamOptions` + `googleNative/buildRequest.ts`: structured-response options
-    // come from the `google` section (else `vertex`) and go top-level on the request, not inside
-    // `generation_config`. `responseFormat` passes through verbatim; `responseMimeType` is trimmed
-    // and dropped when blank.
-    let google_section = google_options_section(provider_options);
-    if let Some(response_format) = google_section.and_then(|sec| sec.get("responseFormat")) {
-        body.insert("response_format".to_string(), response_format.clone());
-    }
-    if let Some(mime) = google_section
-        .and_then(|sec| sec.get("responseMimeType"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|mime| !mime.is_empty())
+    // Structured-response options come from the `google` section (else `vertex`) and go
+    // top-level on the request as `response_format`, not inside `generation_config`.
+    if let Some(response_format) =
+        google_options_section(provider_options).and_then(google_response_format)
     {
-        body.insert(
-            "response_mime_type".to_string(),
-            Value::String(mime.to_string()),
-        );
+        body.insert("response_format".to_string(), response_format);
     }
     if !gen_cfg.is_empty() {
         body.insert("generation_config".to_string(), Value::Object(gen_cfg));
@@ -1325,6 +1339,66 @@ fn build_google_interactions_payload(
     }
 
     Value::Object(body)
+}
+
+/// Builds the Interactions `response_format` from `responseFormat` / `responseMimeType`.
+///
+/// The top-level `response_mime_type` was removed from the Interactions schema: the MIME type
+/// now lives inside a `{"type": "text", "mime_type": ..., "schema": ...}` entry. A
+/// `responseFormat` that is already a typed entry (or an array of entries) passes through with
+/// the MIME type folded into its `text` entry; a bare JSON schema is wrapped in a `text` entry.
+fn google_response_format(section: &Map<String, Value>) -> Option<Value> {
+    let mime = section
+        .get("responseMimeType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty());
+    let entry_type = |value: &Value| {
+        value
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|t| matches!(*t, "text" | "audio" | "image" | "video"))
+            .map(ToOwned::to_owned)
+    };
+    let text_entry = |mime: &str| json!({ "type": "text", "mime_type": mime });
+    let fold_mime = |entries: &mut Vec<Value>, mime: &str| match entries
+        .iter_mut()
+        .find(|e| e.get("type").and_then(Value::as_str) == Some("text"))
+        .and_then(Value::as_object_mut)
+    {
+        Some(text) => {
+            text.entry("mime_type").or_insert_with(|| json!(mime));
+        }
+        None => entries.push(text_entry(mime)),
+    };
+    match section.get("responseFormat").filter(|v| !v.is_null()) {
+        Some(Value::Array(entries)) => {
+            let mut entries = entries.clone();
+            if let Some(mime) = mime {
+                fold_mime(&mut entries, mime);
+            }
+            Some(Value::Array(entries))
+        }
+        Some(entry) if entry_type(entry).is_some() => match mime {
+            Some(mime) => {
+                let mut entries = vec![entry.clone()];
+                fold_mime(&mut entries, mime);
+                Some(if entries.len() == 1 {
+                    entries.remove(0)
+                } else {
+                    Value::Array(entries)
+                })
+            }
+            None => Some(entry.clone()),
+        },
+        Some(schema @ Value::Object(_)) => Some(json!({
+            "type": "text",
+            "mime_type": mime.unwrap_or("application/json"),
+            "schema": schema,
+        })),
+        Some(other) => Some(other.clone()),
+        None => mime.map(text_entry),
+    }
 }
 
 fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<Value> {
@@ -1413,7 +1487,6 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                             id,
                             name,
                             arguments,
-                            provider_meta,
                             ..
                         } => {
                             flush_model(&mut steps, &mut model_content);
@@ -1426,14 +1499,8 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                             step.insert("id".to_string(), Value::String(clean_id.to_string()));
                             step.insert("name".to_string(), Value::String(name.clone()));
                             step.insert("arguments".to_string(), Value::Object(arguments.clone()));
-                            if let Some(sig) = google_block_signature(origin, provider_meta)
-                                .filter(|s| !s.is_empty())
-                            {
-                                step.insert(
-                                    "signature".to_string(),
-                                    Value::String(sig.to_string()),
-                                );
-                            }
+                            // `FunctionCallStep` has no `signature`: Gemini signs the preceding
+                            // `thought` step instead, which is replayed on its own above.
                             steps.push(Value::Object(step));
                         }
                         ContentBlock::ProviderNativeTool {
@@ -1455,10 +1522,18 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                             step.insert("type".to_string(), Value::String(wire_type.to_string()));
                             if *role == ProviderNativeToolRole::Call {
                                 step.insert("id".to_string(), Value::String(clean_id.to_string()));
-                                step.insert(
-                                    "arguments".to_string(),
-                                    Value::Object(arguments.clone()),
-                                );
+                                // Decoding folds top-level step fields (`mcp_server_tool_call`
+                                // `name` / `server_name`, `google_search_call` `search_type`)
+                                // into the arguments; lift them back where the step schema has them.
+                                let mut call_arguments = arguments.clone();
+                                for key in native_call_top_level_keys(wire_type) {
+                                    if call_arguments.get(*key).is_some_and(Value::is_string)
+                                        && let Some(value) = call_arguments.remove(*key)
+                                    {
+                                        step.insert((*key).to_string(), value);
+                                    }
+                                }
+                                step.insert("arguments".to_string(), Value::Object(call_arguments));
                             } else {
                                 step.insert(
                                     "call_id".to_string(),
@@ -1493,7 +1568,6 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                         tool_name,
                         content,
                         is_error,
-                        provider_meta,
                         ..
                     } = block
                     {
@@ -1515,7 +1589,12 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                                     }
                                 }
                                 ToolResultPart::Media { kind, source } => {
-                                    // Gemini Interactions `function_result` supports text & image only!
+                                    // `FunctionResultStep.result` also accepts audio, video and
+                                    // document content; only local file references cannot be sent.
+                                    if let Some(part) = media_source_to_google_part(*kind, source) {
+                                        result_parts.push(part);
+                                        continue;
+                                    }
                                     let kind_str = kind.as_wire_str();
                                     let label = match source.mime_type() {
                                         Some(mime) if !mime.is_empty() => {
@@ -1525,7 +1604,7 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                                     };
                                     result_parts.push(json!({
                                         "type": "text",
-                                        "text": format!("[{label} tool result omitted: Gemini Interactions function_result supports text and image content only.]"),
+                                        "text": format!("[{label} tool result omitted: local file references cannot be sent to Gemini Interactions.]"),
                                     }));
                                 }
                                 _ => {}
@@ -1553,13 +1632,6 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                         step.insert("is_error".to_string(), Value::Bool(*is_error));
                         if let Some(name) = tool_name.as_deref().filter(|s| !s.is_empty()) {
                             step.insert("name".to_string(), Value::String(name.to_string()));
-                        }
-                        if let Some(sig) = provider_meta
-                            .google_thought_signature
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                        {
-                            step.insert("signature".to_string(), Value::String(sig.to_string()));
                         }
                         steps.push(Value::Object(step));
                     }
@@ -1611,6 +1683,41 @@ fn media_source_to_google_part(kind: MediaKind, source: &MediaSource) -> Option<
     }
 }
 
+/// Inline image / audio / video / document content (`data` or `uri`) of a step or delta.
+fn google_media_part(value: &Map<String, Value>) -> Option<(MediaKind, MediaSource)> {
+    let kind = match value.get("type").and_then(Value::as_str)? {
+        "image" => MediaKind::Image,
+        "audio" => MediaKind::Audio,
+        "video" => MediaKind::Video,
+        "document" => MediaKind::Document,
+        _ => return None,
+    };
+    let mime = value
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    if let Some(data) = value.get("data").and_then(Value::as_str) {
+        Some((
+            kind,
+            MediaSource::Base64 {
+                mime_type: mime,
+                data: data.to_string(),
+            },
+        ))
+    } else {
+        value.get("uri").and_then(Value::as_str).map(|uri| {
+            (
+                kind,
+                MediaSource::Url {
+                    url: uri.to_string(),
+                    mime_type: Some(mime),
+                },
+            )
+        })
+    }
+}
+
 fn canonical_native_google_name(wire_type: &str) -> Option<&'static str> {
     match wire_type {
         "google_search_call" | "google_search_result" => Some("nativeWebSearch"),
@@ -1635,6 +1742,16 @@ fn native_google_wire_type(name: &str, role: ProviderNativeToolRole) -> Option<&
         ("nativeMcpServerTool", ProviderNativeToolRole::Call) => Some("mcp_server_tool_call"),
         ("nativeMcpServerTool", ProviderNativeToolRole::Result) => Some("mcp_server_tool_result"),
         _ => None,
+    }
+}
+
+/// Top-level fields of a native `*_call` step that [`native_call_payload_arguments`] folds into
+/// the canonical arguments and replay must restore at the step's top level.
+fn native_call_top_level_keys(wire_type: &str) -> &'static [&'static str] {
+    match wire_type {
+        "mcp_server_tool_call" => &["name", "server_name"],
+        "google_search_call" => &["search_type"],
+        _ => &[],
     }
 }
 
@@ -2086,6 +2203,8 @@ enum GoogleSlotState {
     Text {
         text: String,
         annotations: Vec<Value>,
+        /// Image / audio / video / document content of the same `model_output` step.
+        media: Vec<(MediaKind, MediaSource)>,
     },
     Thinking {
         summary: String,
@@ -2120,6 +2239,9 @@ struct GoogleStreamState {
     interaction_id: Option<String>,
     slots: BTreeMap<usize, GoogleSlotState>,
     finished_blocks: BTreeMap<usize, ContentBlock>,
+    /// Further blocks of a step that finished as several blocks (media in a `model_output`
+    /// step), placed after `finished_blocks[idx]`.
+    extra_blocks: BTreeMap<usize, Vec<ContentBlock>>,
     /// Native (provider-executed) call ids, including later wire-id aliases, mapped to the
     /// slot index holding the call so results resolve to the first emitted id and its arguments
     /// (`providerToolCallsById` in `processEvent.ts`).
@@ -2139,6 +2261,7 @@ impl GoogleStreamState {
             interaction_id: None,
             slots: BTreeMap::new(),
             finished_blocks: BTreeMap::new(),
+            extra_blocks: BTreeMap::new(),
             native_call_slots: HashMap::new(),
             usage: TurnUsage::default(),
             failed_status: None,
@@ -2223,13 +2346,18 @@ impl GoogleStreamState {
                 }
             }
             "error" => {
-                let msg = ev
-                    .error
-                    .as_ref()
-                    .and_then(|e| e.get("message").or_else(|| e.get("code")))
+                let error = ev.error.as_ref();
+                let code = error.and_then(|e| e.get("code")).and_then(|c| {
+                    c.as_str()
+                        .map(ToOwned::to_owned)
+                        .or_else(|| c.as_i64().map(|n| n.to_string()))
+                });
+                let msg = error
+                    .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
+                    .or(code.as_deref())
                     .unwrap_or("Google Interactions API error");
-                return Err(ProviderTransportError::protocol(msg));
+                return Err(ProviderTransportError::stream_error(code.as_deref(), msg));
             }
             "content.start" | "step.start" => {
                 let idx = ev.index.unwrap_or(0);
@@ -2279,6 +2407,7 @@ impl GoogleStreamState {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                let mut media = Vec::new();
                 if c_type == "model_output"
                     && let Some(parts) = c.get("content").and_then(Value::as_array)
                 {
@@ -2288,6 +2417,9 @@ impl GoogleStreamState {
                         }
                         if let Some(anns) = p.get("annotations").and_then(Value::as_array) {
                             annotations.extend(anns.iter().cloned());
+                        }
+                        if let Some(item) = p.as_object().and_then(google_media_part) {
+                            media.push(item);
                         }
                     }
                 }
@@ -2304,8 +2436,14 @@ impl GoogleStreamState {
                         phase: None,
                     });
                 }
-                self.slots
-                    .insert(idx, GoogleSlotState::Text { text, annotations });
+                self.slots.insert(
+                    idx,
+                    GoogleSlotState::Text {
+                        text,
+                        annotations,
+                        media,
+                    },
+                );
             }
             "thought" => {
                 let signature = c
@@ -2377,39 +2515,9 @@ impl GoogleStreamState {
                 );
             }
             "image" | "audio" | "video" | "document" => {
-                let kind = match c_type {
-                    "image" => MediaKind::Image,
-                    "audio" => MediaKind::Audio,
-                    "video" => MediaKind::Video,
-                    _ => MediaKind::Document,
-                };
-                let mime = c
-                    .get("mime_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("application/octet-stream")
-                    .to_string();
-                if let Some(data) = c.get("data").and_then(Value::as_str) {
-                    self.slots.insert(
-                        idx,
-                        GoogleSlotState::Media {
-                            kind,
-                            source: MediaSource::Base64 {
-                                mime_type: mime,
-                                data: data.to_string(),
-                            },
-                        },
-                    );
-                } else if let Some(uri) = c.get("uri").and_then(Value::as_str) {
-                    self.slots.insert(
-                        idx,
-                        GoogleSlotState::Media {
-                            kind,
-                            source: MediaSource::Url {
-                                url: uri.to_string(),
-                                mime_type: Some(mime),
-                            },
-                        },
-                    );
+                if let Some((kind, source)) = google_media_part(c) {
+                    self.slots
+                        .insert(idx, GoogleSlotState::Media { kind, source });
                 }
             }
             other => {
@@ -2684,9 +2792,13 @@ impl GoogleStreamState {
                     GoogleSlotState::Text {
                         text: String::new(),
                         annotations: Vec::new(),
+                        media: Vec::new(),
                     }
                 });
-                if let GoogleSlotState::Text { text, annotations } = entry {
+                if let GoogleSlotState::Text {
+                    text, annotations, ..
+                } = entry
+                {
                     if !chunk.is_empty() {
                         text.push_str(chunk);
                         emit(StreamEvent::TextDelta {
@@ -2711,9 +2823,32 @@ impl GoogleStreamState {
                     .or_insert_with(|| GoogleSlotState::Text {
                         text: String::new(),
                         annotations: Vec::new(),
+                        media: Vec::new(),
                     });
                 if let GoogleSlotState::Text { annotations, .. } = entry {
                     annotations.extend(incoming);
+                }
+            }
+            "image" | "audio" | "video" | "document" => {
+                // Generated media streams as `step.delta` items of a `model_output` step,
+                // interleaved with its text deltas; each delta carries one whole item.
+                let Some(item) = google_media_part(d) else {
+                    return;
+                };
+                let entry = self.slots.entry(idx).or_insert_with(|| {
+                    emit(StreamEvent::TextStart {
+                        turn_id: self.turn_id.clone(),
+                        block_index: idx,
+                        phase: None,
+                    });
+                    GoogleSlotState::Text {
+                        text: String::new(),
+                        annotations: Vec::new(),
+                        media: Vec::new(),
+                    }
+                });
+                if let GoogleSlotState::Text { media, .. } = entry {
+                    media.push(item);
                 }
             }
             "thought_summary" => {
@@ -2891,7 +3026,11 @@ impl GoogleStreamState {
             return Ok(());
         };
         match slot {
-            GoogleSlotState::Text { text, annotations } => {
+            GoogleSlotState::Text {
+                text,
+                annotations,
+                media,
+            } => {
                 let citations: Vec<Citation> =
                     extract_nested_citations(&Value::Array(annotations.clone()));
                 emit(StreamEvent::TextEnd {
@@ -2906,9 +3045,9 @@ impl GoogleStreamState {
                 if !annotations.is_empty() {
                     extra.insert("annotations".to_string(), Value::Array(annotations));
                 }
-                self.finished_blocks.insert(
-                    idx,
-                    ContentBlock::Text {
+                let mut blocks = Vec::with_capacity(1 + media.len());
+                if !text.is_empty() || media.is_empty() {
+                    blocks.push(ContentBlock::Text {
                         text,
                         phase: None,
                         citations,
@@ -2917,8 +3056,19 @@ impl GoogleStreamState {
                             extra,
                             ..Default::default()
                         },
-                    },
-                );
+                    });
+                }
+                for (kind, source) in media {
+                    blocks.push(self.finish_media(idx, kind, source, emit));
+                }
+                let mut blocks = blocks.into_iter();
+                if let Some(first) = blocks.next() {
+                    self.finished_blocks.insert(idx, first);
+                }
+                let rest: Vec<ContentBlock> = blocks.collect();
+                if !rest.is_empty() {
+                    self.extra_blocks.insert(idx, rest);
+                }
             }
             GoogleSlotState::Thinking { summary, signature } => {
                 emit(StreamEvent::ThinkingEnd {
@@ -3052,51 +3202,61 @@ impl GoogleStreamState {
                 );
             }
             GoogleSlotState::Media { kind, source } => {
-                if kind == MediaKind::Image {
-                    let src = match &source {
-                        MediaSource::Base64 { mime_type, data } => {
-                            format!("data:{mime_type};base64,{data}")
-                        }
-                        MediaSource::Url { url, .. } => url.clone(),
-                        MediaSource::FileRef { path, .. } => path.clone(),
-                    };
-                    if !src.trim().is_empty() {
-                        let markdown = format!("\n\n![Generated image]({src})\n\n");
-                        emit(StreamEvent::TextStart {
-                            turn_id: self.turn_id.clone(),
-                            block_index: idx,
-                            phase: None,
-                        });
-                        emit(StreamEvent::TextDelta {
-                            turn_id: self.turn_id.clone(),
-                            block_index: idx,
-                            delta: markdown.clone(),
-                            phase: None,
-                        });
-                        emit(StreamEvent::TextEnd {
-                            turn_id: self.turn_id.clone(),
-                            block_index: idx,
-                            text: markdown,
-                            phase: None,
-                            citations: Vec::new(),
-                            annotations: Vec::new(),
-                        });
-                    }
-                }
-                self.finished_blocks.insert(
-                    idx,
-                    ContentBlock::Media {
-                        kind,
-                        source,
-                        provider_meta: ProviderOpaqueMeta {
-                            google_interaction_id: self.interaction_id.clone(),
-                            ..Default::default()
-                        },
-                    },
-                );
+                let block = self.finish_media(idx, kind, source, emit);
+                self.finished_blocks.insert(idx, block);
             }
         }
         Ok(())
+    }
+
+    /// Surfaces a finished media item (generated images render as markdown text) and returns
+    /// its persisted `Media` block.
+    fn finish_media(
+        &self,
+        idx: usize,
+        kind: MediaKind,
+        source: MediaSource,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> ContentBlock {
+        if kind == MediaKind::Image {
+            let src = match &source {
+                MediaSource::Base64 { mime_type, data } => {
+                    format!("data:{mime_type};base64,{data}")
+                }
+                MediaSource::Url { url, .. } => url.clone(),
+                MediaSource::FileRef { path, .. } => path.clone(),
+            };
+            if !src.trim().is_empty() {
+                let markdown = format!("\n\n![Generated image]({src})\n\n");
+                emit(StreamEvent::TextStart {
+                    turn_id: self.turn_id.clone(),
+                    block_index: idx,
+                    phase: None,
+                });
+                emit(StreamEvent::TextDelta {
+                    turn_id: self.turn_id.clone(),
+                    block_index: idx,
+                    delta: markdown.clone(),
+                    phase: None,
+                });
+                emit(StreamEvent::TextEnd {
+                    turn_id: self.turn_id.clone(),
+                    block_index: idx,
+                    text: markdown,
+                    phase: None,
+                    citations: Vec::new(),
+                    annotations: Vec::new(),
+                });
+            }
+        }
+        ContentBlock::Media {
+            kind,
+            source,
+            provider_meta: ProviderOpaqueMeta {
+                google_interaction_id: self.interaction_id.clone(),
+                ..Default::default()
+            },
+        }
     }
 
     fn parse_usage(&mut self, u: &Map<String, Value>) {
@@ -3135,27 +3295,39 @@ impl GoogleStreamState {
             "cache_write_tokens",
             "cacheWriteTokens",
         ]);
-        let reasoning = pick_u64(&[
+        // Gemini counts thought tokens separately from `total_output_tokens`, and tool-use
+        // prompt tokens separately from `total_input_tokens`; fold both in so prompt / completion
+        // tokens mean the same as on other transports (completion includes reasoning).
+        let thoughts = pick_u64(&[
             "total_thought_tokens",
             "totalThoughtTokens",
             "thought_tokens",
             "thoughtTokens",
             "thoughts_token_count",
             "thoughtsTokenCount",
-            "reasoning_output_tokens",
-            "reasoningOutputTokens",
         ]);
+        let reasoning =
+            thoughts.or_else(|| pick_u64(&["reasoning_output_tokens", "reasoningOutputTokens"]));
+        let tool_use = pick_u64(&[
+            "total_tool_use_tokens",
+            "totalToolUseTokens",
+            "tool_use_prompt_token_count",
+            "toolUsePromptTokenCount",
+        ])
+        .unwrap_or(0);
+        let prompt = input + tool_use;
+        let completion = output + thoughts.unwrap_or(0);
         let total = pick_u64(&[
             "total_tokens",
             "totalTokens",
             "total_token_count",
             "totalTokenCount",
         ])
-        .unwrap_or(input + output);
+        .unwrap_or(prompt + completion);
 
         self.usage = TurnUsage {
-            prompt_tokens: input,
-            completion_tokens: output,
+            prompt_tokens: prompt,
+            completion_tokens: completion,
             total_tokens: total,
             cached_prompt_tokens: cached.filter(|&n| n > 0),
             cache_write_prompt_tokens: cache_write.filter(|&n| n > 0),
@@ -3209,7 +3381,14 @@ impl GoogleStreamState {
         }
         let requires_action = completion_status == "requires_action";
 
-        let content: Vec<ContentBlock> = self.finished_blocks.into_values().collect();
+        let mut extra_blocks = self.extra_blocks;
+        let content: Vec<ContentBlock> = self
+            .finished_blocks
+            .into_iter()
+            .flat_map(|(idx, block)| {
+                std::iter::once(block).chain(extra_blocks.remove(&idx).unwrap_or_default())
+            })
+            .collect();
         let has_tool_calls = content
             .iter()
             .any(|b| matches!(b, ContentBlock::ToolCall { .. }));
@@ -3292,6 +3471,10 @@ fn is_google_native_tool_rejection(err: &ProviderTransportError) -> bool {
     .iter()
     .any(|needle| lower.contains(needle));
     let looks_like_rejection = err.status == Some(400)
+        || matches!(
+            err.code.as_deref(),
+            Some("invalid_request" | "unimplemented")
+        )
         || lower.contains("400")
         || lower.contains("not supported")
         || lower.contains("unsupported");
@@ -3342,7 +3525,6 @@ mod native_web_search_tests {
             None,
             &options,
             None,
-            false,
         );
         payload["tools"]
             .as_array()
@@ -3405,7 +3587,6 @@ mod native_web_search_tests {
                 None,
                 options,
                 None,
-                false,
             );
             payload
                 .pointer("/tools")
@@ -3485,7 +3666,6 @@ mod native_web_search_tests {
             None,
             &options,
             None,
-            false,
         );
         let wire_tools = payload.get("tools").and_then(Value::as_array).unwrap();
         let file_search = wire_tools
@@ -3543,7 +3723,6 @@ mod native_web_search_tests {
             None,
             &options,
             None,
-            false,
         );
         let types: Vec<&str> = payload["tools"]
             .as_array()
@@ -3697,7 +3876,6 @@ mod native_web_search_tests {
             None,
             &options,
             None,
-            false,
         );
         assert!(
             payload.get("tools").is_none(),
@@ -3709,6 +3887,111 @@ mod native_web_search_tests {
                 .and_then(|g| g.get("tool_choice"))
                 .is_none(),
             "tool_choice must not be emitted when tools are disabled: {payload}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod interactions_wire_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn http_error(status: u16, code: Option<&str>, message: &str) -> ProviderTransportError {
+        let mut err = ProviderTransportError::http(status, message, HashMap::new());
+        err.code = code.map(ToOwned::to_owned);
+        err
+    }
+
+    #[test]
+    fn continuation_and_replay_fallbacks_match_interactions_error_codes() {
+        // Expired / deleted stored interactions surface as `not_found` (SSE or HTTP 404).
+        assert!(is_invalid_google_continuation_error(
+            &ProviderTransportError::stream_error(
+                Some("not_found"),
+                "Failed to get completed interaction: Result not found."
+            )
+        ));
+        assert!(is_invalid_google_continuation_error(&http_error(
+            404,
+            None,
+            "Not Found"
+        )));
+        assert!(!is_invalid_google_continuation_error(&http_error(
+            404,
+            Some("model_not_found"),
+            "previous interaction model not found"
+        )));
+        assert!(!is_invalid_google_continuation_error(&http_error(
+            400,
+            Some("invalid_request"),
+            "bad tool schema"
+        )));
+
+        // Interactions reports unsupported replay as `unimplemented`, not `not_implemented`.
+        assert!(is_google_replay_compatibility_error(
+            &ProviderTransportError::stream_error(Some("unimplemented"), "Operation unsupported")
+        ));
+        assert!(!is_google_replay_compatibility_error(
+            &ProviderTransportError::stream_error(Some("invalid_request"), "bad request")
+        ));
+    }
+
+    #[test]
+    fn sse_error_events_keep_their_code() {
+        let mut state = GoogleStreamState::new("turn".into(), "gemini-3.1-pro-preview".into());
+        let ev: GoogleSseEvent = serde_json::from_value(json!({
+            "event_type": "error",
+            "error": { "code": "service_unavailable", "message": "The service is overloaded." }
+        }))
+        .unwrap();
+        let err = state.handle_event(ev, &mut |_| {}).unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("service_unavailable"));
+        assert_eq!(err.message, "The service is overloaded.");
+        assert!(err.is_retryable());
+    }
+
+    #[test]
+    fn usage_counts_thought_and_tool_use_tokens() {
+        let mut state = GoogleStreamState::new("turn".into(), "gemini-3.1-pro-preview".into());
+        let usage = json!({
+            "total_input_tokens": 100,
+            "total_cached_tokens": 40,
+            "total_tool_use_tokens": 15,
+            "total_output_tokens": 30,
+            "total_thought_tokens": 20,
+            "total_tokens": 165
+        });
+        state.parse_usage(usage.as_object().unwrap());
+        assert_eq!(state.usage.prompt_tokens, 115);
+        assert_eq!(state.usage.completion_tokens, 50);
+        assert_eq!(state.usage.reasoning_output_tokens, Some(20));
+        assert_eq!(state.usage.cached_prompt_tokens, Some(40));
+        assert_eq!(state.usage.total_tokens, 165);
+
+        let usage = json!({ "total_input_tokens": 10, "total_output_tokens": 3, "total_thought_tokens": 2 });
+        state.parse_usage(usage.as_object().unwrap());
+        assert_eq!(state.usage.completion_tokens, 5);
+        assert_eq!(state.usage.total_tokens, 15);
+    }
+
+    #[test]
+    fn nano_banana_and_flash_image_thinking_ladders() {
+        assert_eq!(
+            normalize_google_thinking_level("gemini-nano-banana-2.1", Some("medium")).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-nano-banana-2.1", Some("low")),
+            None
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-3.1-flash-image", Some("medium")),
+            None
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-3.1-flash-image", Some("high")).as_deref(),
+            Some("high")
         );
     }
 }

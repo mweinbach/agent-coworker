@@ -90,14 +90,14 @@ impl CodexToolActivity {
                 }
                 self.streamed_output.remove(&id);
                 self.open.retain(|(open_id, _)| *open_id != id);
-                let (result, is_error) = completed_tool_result(item);
+                let (result, is_error, denied) = completed_tool_result(item);
                 emit(StreamEvent::ToolResult {
                     turn_id: turn_id.to_owned(),
                     key: id,
                     name,
                     result,
                     is_error,
-                    denied: false,
+                    denied,
                 });
             }
             _ if is_codex_tool_output_delta(method) => {
@@ -333,19 +333,29 @@ fn error_result(error: Value) -> Value {
     json!({ "error": error })
 }
 
-/// `completedToolPart` parity: `(result, is_error)` for a completed native tool item.
-fn completed_tool_result(item: &Value) -> (Value, bool) {
-    let failed = str_field(item, "status") == Some("failed");
+/// `completedToolPart` parity: `(result, is_error, denied)` for a completed native tool item.
+/// A `declined` command or file change (the user or approval policy rejected it) is a denied
+/// error result.
+fn completed_tool_result(item: &Value) -> (Value, bool, bool) {
+    let status = str_field(item, "status");
+    let declined = status == Some("declined");
+    let failed = declined || status == Some("failed");
     match str_field(item, "type") {
         Some("commandExecution") => {
             let output = present(item, "aggregatedOutput").cloned();
             if failed {
+                let fallback = if declined {
+                    "command declined"
+                } else {
+                    "command failed"
+                };
                 (
-                    error_result(output.unwrap_or_else(|| json!("command failed"))),
+                    error_result(output.unwrap_or_else(|| json!(fallback))),
                     true,
+                    declined,
                 )
             } else {
-                (output.unwrap_or_else(|| json!("")), false)
+                (output.unwrap_or_else(|| json!("")), false, false)
             }
         }
         Some("mcpToolCall") => {
@@ -353,10 +363,11 @@ fn completed_tool_result(item: &Value) -> (Value, bool) {
                 let error = present(item, "error")
                     .cloned()
                     .unwrap_or_else(|| json!("unknown_error"));
-                (error_result(error), true)
+                (error_result(error), true, false)
             } else {
                 (
                     present(item, "result").cloned().unwrap_or(Value::Null),
+                    false,
                     false,
                 )
             }
@@ -364,26 +375,35 @@ fn completed_tool_result(item: &Value) -> (Value, bool) {
         Some("dynamicToolCall") => {
             let failed = failed || item.get("success").and_then(Value::as_bool) == Some(false);
             if failed {
-                (error_result(json!(dynamic_tool_error_text(item))), true)
+                (
+                    error_result(json!(dynamic_tool_error_text(item))),
+                    true,
+                    false,
+                )
             } else {
                 let output = present(item, "result")
                     .or_else(|| present(item, "contentItems"))
                     .cloned()
                     .unwrap_or(Value::Null);
-                (projected_tool_output(output, &[]), false)
+                (projected_tool_output(output, &[]), false, false)
             }
         }
         Some("fileChange") => {
             if failed {
+                let fallback = if declined {
+                    "file change declined"
+                } else {
+                    "file change failed"
+                };
                 let error = present(item, "error")
                     .cloned()
-                    .unwrap_or_else(|| json!("file change failed"));
-                (error_result(error), true)
+                    .unwrap_or_else(|| json!(fallback));
+                (error_result(error), true, declined)
             } else {
-                (file_change_output(item), false)
+                (file_change_output(item), false, false)
             }
         }
-        _ => (Value::Null, false),
+        _ => (Value::Null, false, false),
     }
 }
 
@@ -447,6 +467,42 @@ mod tests {
             StreamEvent::ToolCallEnd { key, arguments: Some(args), .. }
                 if key == "m1" && args.get("q") == Some(&json!("x"))
         ));
+    }
+
+    #[test]
+    fn declined_commands_and_file_changes_are_denied_errors() {
+        let events = run(&[
+            (
+                "item/completed",
+                json!({ "item": { "type": "commandExecution", "id": "c1", "command": "rm -rf x",
+                    "cwd": "/w", "status": "declined" } }),
+            ),
+            (
+                "item/completed",
+                json!({ "item": { "type": "fileChange", "id": "f1", "changes": [],
+                    "status": "declined" } }),
+            ),
+        ]);
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ToolResult {
+                    key,
+                    result,
+                    is_error,
+                    denied,
+                    ..
+                } => Some((key.as_str(), result.clone(), *is_error, *denied)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                ("c1", json!({ "error": "command declined" }), true, true),
+                ("f1", json!({ "error": "file change declined" }), true, true),
+            ]
+        );
     }
 
     #[test]

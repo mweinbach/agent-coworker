@@ -165,7 +165,9 @@ pub fn claude_sdk_uses_oauth_token(api_key: Option<&str>) -> bool {
 /// - Pins `CLAUDE_CONFIG_DIR` to `<cowork_home>/auth/claude-sdk` and disables telemetry/auto-updater.
 /// - When [`ClaudeSdkProxyAuth`] is provided, injects ONLY the ephemeral loopback proxy URL
 ///   (`ANTHROPIC_BASE_URL`) and per-turn placeholder token (`CLAUDE_CODE_OAUTH_TOKEN` or
-///   `ANTHROPIC_API_KEY`) plus loopback `NO_PROXY` entries — never the saved account credential.
+///   `ANTHROPIC_API_KEY`) plus loopback `NO_PROXY` entries — never the saved account credential —
+///   and sets `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1` so provider, endpoint, and auth variables
+///   in any settings file cannot override Cowork's routing.
 pub fn build_claude_sdk_spawn_env(
     cowork_home: &Path,
     parent_env: &HashMap<String, String>,
@@ -185,6 +187,10 @@ pub fn build_claude_sdk_spawn_env(
         ),
     ];
     if let Some(proxy) = proxy_auth {
+        set_vars.push((
+            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".to_owned(),
+            "1".to_owned(),
+        ));
         set_vars.push(("ANTHROPIC_BASE_URL".to_owned(), proxy.base_url.clone()));
         if proxy.uses_oauth {
             set_vars.push((

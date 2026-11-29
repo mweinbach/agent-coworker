@@ -791,39 +791,27 @@ fn select_permission_option(params: &Value, approved: bool) -> Value {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if approved {
-        let chosen = options
+    let option_of_kind = |kind: &str| {
+        options
             .iter()
-            .find(|o| {
-                matches!(
-                    o.get("kind").and_then(Value::as_str),
-                    Some("allow_once" | "allow_always")
-                )
-            })
-            .or_else(|| options.first())
-            .and_then(|o| o.get("optionId").and_then(Value::as_str));
-        if let Some(opt_id) = chosen {
-            return json!({
-                "outcome": {
-                    "outcome": "selected",
-                    "optionId": opt_id,
-                }
-            });
-        }
-    } else if let Some(reject_id) = options
-        .iter()
-        .find(|o| {
-            matches!(
-                o.get("kind").and_then(Value::as_str),
-                Some("reject_once" | "reject_always")
-            )
-        })
-        .and_then(|o| o.get("optionId").and_then(Value::as_str))
-    {
+            .find(|o| o.get("kind").and_then(Value::as_str) == Some(kind))
+            .and_then(|o| o.get("optionId").and_then(Value::as_str))
+    };
+    // Cowork approves each call individually, so only ever grant `allow_once`: `allow_always`
+    // would let the agent skip Cowork's approval for later calls. Without an `allow_once` option
+    // the approval degrades to a rejection.
+    let chosen = if approved {
+        option_of_kind("allow_once")
+    } else {
+        None
+    }
+    .or_else(|| option_of_kind("reject_once"))
+    .or_else(|| option_of_kind("reject_always"));
+    if let Some(opt_id) = chosen {
         return json!({
             "outcome": {
                 "outcome": "selected",
-                "optionId": reject_id,
+                "optionId": opt_id,
             }
         });
     }
@@ -866,6 +854,68 @@ fn acp_available_models(session: &Value) -> Vec<String> {
     models
 }
 
+/// Session Config Options (`configOptions`) advertised by `session/new`, `session/resume`, or
+/// `session/set_config_option` responses.
+fn acp_config_options(response: &Value) -> Option<Vec<Value>> {
+    response
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .cloned()
+}
+
+/// First config option in the agent's priority order whose `category` (or, for agents that
+/// omit categories, `id`) matches `category`.
+fn acp_config_option<'a>(options: &'a [Value], category: &str) -> Option<&'a Value> {
+    let has_id = |o: &&Value| {
+        o.get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+    };
+    options
+        .iter()
+        .filter(has_id)
+        .find(|o| o.get("category").and_then(Value::as_str) == Some(category))
+        .or_else(|| {
+            options
+                .iter()
+                .filter(has_id)
+                .find(|o| o.get("id").and_then(Value::as_str) == Some(category))
+        })
+}
+
+/// Selectable values of a `select` config option (flat or grouped).
+fn acp_config_option_values(option: &Value) -> Vec<String> {
+    let mut values = Vec::new();
+    for entry in option
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(group) = entry.get("options").and_then(Value::as_array) {
+            values.extend(
+                group
+                    .iter()
+                    .filter_map(|o| o.get("value").and_then(Value::as_str))
+                    .map(ToOwned::to_owned),
+            );
+        } else if let Some(value) = entry.get("value").and_then(Value::as_str) {
+            values.push(value.to_owned());
+        }
+    }
+    values
+}
+
+/// Maps an ACP `PromptResponse.stopReason` to the canonical stop reason.
+fn acp_stop_reason(prompt_result: &Value) -> StopReason {
+    match prompt_result.get("stopReason").and_then(Value::as_str) {
+        Some("max_tokens" | "max_turn_requests") => StopReason::Length,
+        Some("refusal") => StopReason::Error,
+        Some("cancelled") => StopReason::Aborted,
+        _ => StopReason::Stop,
+    }
+}
+
 fn map_acp_auth_error(err: ProviderTransportError) -> ProviderTransportError {
     let lower = err.message.to_ascii_lowercase();
     if lower.contains("authentication required") || lower.contains("not authenticated") {
@@ -889,9 +939,15 @@ fn parse_acp_usage(value: &Value) -> Option<TurnUsage> {
         .or_else(|| usage.get("completionTokens"))
         .and_then(Value::as_u64);
     let cached = usage
-        .get("cachedInputTokens")
+        .get("cachedReadTokens")
+        .or_else(|| usage.get("cachedInputTokens"))
         .or_else(|| usage.get("cached_read_tokens"))
         .or_else(|| usage.get("cachedTokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = usage
+        .get("cachedWriteTokens")
+        .or_else(|| usage.get("cached_write_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let reasoning = usage
@@ -912,7 +968,7 @@ fn parse_acp_usage(value: &Value) -> Option<TurnUsage> {
         completion_tokens,
         total_tokens: prompt_tokens.saturating_add(completion_tokens),
         cached_prompt_tokens: (cached > 0).then_some(cached),
-        cache_write_prompt_tokens: None,
+        cache_write_prompt_tokens: (cache_write > 0).then_some(cache_write),
         reasoning_output_tokens: (reasoning > 0).then_some(reasoning),
         estimated_cost_usd: None,
     })
@@ -1251,7 +1307,12 @@ impl ProviderTransport for AntigravityAcpTransport {
                                     .get("message")
                                     .and_then(Value::as_str)
                                     .unwrap_or("Antigravity ACP RPC error");
-                                let _ = tx.send(Err(ProviderTransportError::protocol(msg)));
+                                let mut rpc_err = ProviderTransportError::protocol(msg);
+                                rpc_err.code = err.get("code").map(|c| match c.as_str() {
+                                    Some(s) => s.to_owned(),
+                                    None => c.to_string(),
+                                });
+                                let _ = tx.send(Err(rpc_err));
                             } else {
                                 let _ =
                                     tx.send(Ok(obj.get("result").cloned().unwrap_or(Value::Null)));
@@ -1375,7 +1436,14 @@ impl ProviderTransport for AntigravityAcpTransport {
                 (acp_session_id(created.clone())?, created)
             };
 
-            let available_models = acp_available_models(&session_info);
+            let mut config_options = acp_config_options(&session_info).unwrap_or_default();
+            let model_option = acp_config_option(&config_options, "model").cloned();
+            let mut available_models = acp_available_models(&session_info);
+            if let Some(option) = &model_option {
+                available_models.extend(acp_config_option_values(option));
+                available_models.sort();
+                available_models.dedup();
+            }
             let mut selected_model = request.model_id.trim().to_owned();
             if !selected_model.is_empty()
                 && !available_models.is_empty()
@@ -1394,40 +1462,102 @@ impl ProviderTransport for AntigravityAcpTransport {
                 );
                 selected_model = fallback;
             }
+            let model_error = |err: ProviderTransportError| {
+                ProviderTransportError::protocol(format!(
+                    "Antigravity ACP failed to select model '{}': {}. Available models: {}",
+                    selected_model,
+                    err.message,
+                    if available_models.is_empty() {
+                        "none advertised".to_owned()
+                    } else {
+                        available_models.join(", ")
+                    }
+                ))
+            };
             if !selected_model.is_empty() {
-                client
-                    .request(
-                        "session/set_model",
-                        json!({ "sessionId": session_id, "modelId": selected_model }),
-                        Some(ACP_RPC_TIMEOUT),
-                    )
-                    .await
-                    .map_err(|err| {
-                        ProviderTransportError::protocol(format!(
-                            "Antigravity ACP failed to select model '{}': {}. Available models: {}",
-                            selected_model,
-                            err.message,
-                            if available_models.is_empty() {
-                                "none advertised".to_owned()
-                            } else {
-                                available_models.join(", ")
-                            }
-                        ))
-                    })?;
+                if let Some(option) = &model_option
+                    && let Some(config_id) = option.get("id").and_then(Value::as_str)
+                {
+                    // Session Config Options are the ACP-spec model selector.
+                    if option.get("currentValue").and_then(Value::as_str)
+                        != Some(selected_model.as_str())
+                    {
+                        let updated = client
+                            .request(
+                                "session/set_config_option",
+                                json!({
+                                    "sessionId": session_id,
+                                    "configId": config_id,
+                                    "value": selected_model,
+                                }),
+                                Some(ACP_RPC_TIMEOUT),
+                            )
+                            .await
+                            .map_err(model_error)?;
+                        // The response carries the complete (possibly model-dependent) options.
+                        if let Some(next) = acp_config_options(&updated) {
+                            config_options = next;
+                        }
+                    }
+                } else {
+                    // Legacy pre-config-options runtimes. `session/set_model` is no longer part of
+                    // the ACP spec, so a runtime that dropped it keeps its default model.
+                    match client
+                        .request(
+                            "session/set_model",
+                            json!({ "sessionId": session_id, "modelId": selected_model }),
+                            Some(ACP_RPC_TIMEOUT),
+                        )
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(err) if err.code.as_deref() == Some("-32601") => tracing::warn!(
+                            "[antigravity-acp] runtime has no session/set_model or model config option; using its default model"
+                        ),
+                        Err(err) => return Err(model_error(err)),
+                    }
+                }
             }
 
             if let Some(effort) = antigravity_effort(&request.provider_options) {
-                let _ = client
-                    .request(
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": session_id,
-                            "configId": "thought_level",
-                            "value": effort,
-                        }),
-                        Some(ACP_RPC_TIMEOUT),
-                    )
-                    .await;
+                match acp_config_option(&config_options, "thought_level") {
+                    Some(option) => {
+                        let config_id = option.get("id").and_then(Value::as_str);
+                        let value = acp_config_option_values(option)
+                            .into_iter()
+                            .find(|v| v.eq_ignore_ascii_case(effort));
+                        if let (Some(config_id), Some(value)) = (config_id, value) {
+                            let _ = client
+                                .request(
+                                    "session/set_config_option",
+                                    json!({
+                                        "sessionId": session_id,
+                                        "configId": config_id,
+                                        "value": value,
+                                    }),
+                                    Some(ACP_RPC_TIMEOUT),
+                                )
+                                .await;
+                        } else {
+                            tracing::warn!(
+                                "[antigravity-acp] runtime does not offer thought level '{effort}'; keeping its current level"
+                            );
+                        }
+                    }
+                    None => {
+                        let _ = client
+                            .request(
+                                "session/set_config_option",
+                                json!({
+                                    "sessionId": session_id,
+                                    "configId": "thought_level",
+                                    "value": effort,
+                                }),
+                                Some(ACP_RPC_TIMEOUT),
+                            )
+                            .await;
+                    }
+                }
             }
             if tools_disabled {
                 let _ = client
@@ -1436,6 +1566,7 @@ impl ProviderTransport for AntigravityAcpTransport {
                         json!({
                             "sessionId": session_id,
                             "configId": "tools_enabled",
+                            "type": "boolean",
                             "value": false,
                         }),
                         Some(ACP_RPC_TIMEOUT),
@@ -1622,6 +1753,10 @@ impl ProviderTransport for AntigravityAcpTransport {
                                     if !*text_started {
                                         *text_started = true;
                                         text_segment_text.clear();
+                                        // Separate distinct agent steps in the persisted message.
+                                        if !final_text.is_empty() {
+                                            final_text.push_str("\n\n");
+                                        }
                                         on_event(StreamEvent::TextStart {
                                             turn_id: turn_id.clone(),
                                             block_index: *text_block_index,
@@ -1822,6 +1957,7 @@ impl ProviderTransport for AntigravityAcpTransport {
         if let Some(u) = parse_acp_usage(&prompt_result) {
             usage = u;
         }
+        let stop_reason = acp_stop_reason(&prompt_result);
         if thinking_started && !thinking_closed {
             on_event(StreamEvent::ThinkingEnd {
                 turn_id: turn_id.clone(),
@@ -1870,7 +2006,7 @@ impl ProviderTransport for AntigravityAcpTransport {
             provider: Some("antigravity-acp".to_owned()),
             api: Some("antigravity-acp".to_owned()),
             model: Some(request.model_id.clone()),
-            stop_reason: Some(StopReason::Stop),
+            stop_reason: Some(stop_reason),
             provider_meta: ProviderOpaqueMeta::default(),
             created_at: Utc::now().to_rfc3339(),
         };
@@ -1879,12 +2015,15 @@ impl ProviderTransport for AntigravityAcpTransport {
         let mut next_prefix = request.messages.clone();
         next_prefix.push(persisted_assistant.as_ref().unwrap_or(&assistant).clone());
         let fp = antigravity_fingerprint(&request, &wire_bridged_tools, &next_prefix);
-        let continuation = Some(ProviderContinuationState::AntigravityAcp {
-            model: request.model_id,
-            session_id,
-            updated_at: Utc::now().to_rfc3339(),
-            request_fingerprint: Some(fp),
-        });
+        // On `refusal` the agent drops the prompt (and everything after it) from session history,
+        // so the session no longer matches this transcript: force a full replay next turn.
+        let continuation =
+            (stop_reason != StopReason::Error).then(|| ProviderContinuationState::AntigravityAcp {
+                model: request.model_id,
+                session_id,
+                updated_at: Utc::now().to_rfc3339(),
+                request_fingerprint: Some(fp),
+            });
 
         Ok(ProviderStepResult {
             assistant,

@@ -29,6 +29,7 @@ pub mod endpoint_capabilities;
 pub mod google_interactions;
 pub(crate) mod harness_mcp_bridge;
 pub mod managed_runtime;
+pub mod models_dev_refresh;
 pub mod oauth;
 pub mod openai_responses;
 pub mod sse;
@@ -72,6 +73,7 @@ pub use google_interactions::{
     sanitize_google_replay_messages,
 };
 pub use managed_runtime::{ManagedRuntimeInstallStatus, ManagedRuntimeTarget};
+pub use models_dev_refresh::{ModelsDevRefreshOutcome, refresh_models_dev_catalog};
 pub use oauth::PkceOAuthManager;
 pub use openai_responses::OpenAiResponsesTransport;
 pub use sse::{BoxedSseStream, SseFrame, build_http_client, post_json_sse};

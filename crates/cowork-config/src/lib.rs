@@ -22,6 +22,7 @@ pub mod lmstudio;
 pub mod merge;
 pub mod migration;
 pub mod models;
+pub mod models_dev;
 pub mod patch_store;
 pub mod paths;
 pub mod provider_specs;
@@ -57,9 +58,11 @@ pub use migration::{
     format_agent_config_migration_report, migrate_agent_config,
 };
 pub use models::{
-    ModelRegistry, NormalizedChildRouting, SupportedModel, fallback_default_model_id,
-    legacy_model_alias, normalize_child_routing_config, parse_child_model_ref,
-    reconcile_reasoning_provider_options,
+    ModelOrigin, ModelOverlay, ModelRegistry, NormalizedChildRouting, SupportedModel,
+    default_enabled_model_ids, fallback_default_model_id, layer_catalog_models, legacy_model_alias,
+    load_bundled_models, load_bundled_models_for, normalize_child_routing_config,
+    parse_child_model_ref, read_model_overlays_strict, reconcile_reasoning_provider_options,
+    resolve_model_overlay,
 };
 pub use patch_store::{
     ProjectConfigPatch, ToolCallingPatch, UserProfilePatch, merge_config_patch,
@@ -76,8 +79,8 @@ pub use paths::{
     windows_path_compare_key, write_text_file_atomic,
 };
 pub use provider_specs::{
-    ProviderAuthMethod, ProviderAuthMethodField, ProviderDiscoveryMode, ProviderSpec,
-    ProviderWireProtocol, provider_spec, provider_specs,
+    ModelsDevMapping, ProviderAuthMethod, ProviderAuthMethodField, ProviderDiscoveryMode,
+    ProviderSpec, ProviderWireProtocol, provider_spec, provider_specs,
 };
 pub use providers::{
     ChildModelRoutingMode, ProviderName, RuntimeName, SandboxConfig, SandboxMode,

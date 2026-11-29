@@ -17,6 +17,7 @@
       "!!**/.expo",
       "!!apps/mobile/dist-export",
       "!!config/models",
+      "!!config/models-dev.json",
       "!!.agents",
       "!!.claude",
       "!!skills",

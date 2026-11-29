@@ -410,6 +410,7 @@ async fn start_server_inner(
     ));
     runtime.init_task_coordinator().await;
     runtime.start_background_runtime_bootstrap(trusted_keys_override, on_runtime_progress);
+
     let workspace_file_monitor =
         workspace_file_monitor::start_for_runtime(&runtime, &reported_working_directory);
 
@@ -500,6 +501,7 @@ pub async fn run_from_cli_with_parent_flag(
     let mut env = env_map_from_process();
     env.remove(cowork_sandbox::PARENT_MANAGED_ENV_VAR);
 
+    let models_dev_env = env.clone();
     let shutdown = ShutdownCoordinator::new();
     shutdown.install_process_watchers(parent_managed);
 
@@ -549,6 +551,21 @@ pub async fn run_from_cli_with_parent_flag(
     if shutdown.is_triggered() {
         let _ = tokio::time::timeout(Duration::from_secs(9), handle.shutdown()).await;
         return Ok(());
+    }
+
+    // models.dev catalog (`cowork_config::models_dev`): once the server is listening, apply the
+    // cached refresh and download a newer one in the background. Only the server binary does
+    // this, so in-process servers (tests, embedders) keep the deterministic bundled snapshot; the
+    // short delay keeps snapshot parsing off the cold-start path.
+    {
+        let homedir = resolve_home_dir(&models_dev_env, cowork_config::host_platform());
+        let paths = get_ai_coworker_paths(Some(&homedir), &models_dev_env);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let outcome =
+                cowork_providers::refresh_models_dev_catalog(&paths, &models_dev_env).await;
+            tracing::debug!(?outcome, "models.dev catalog refresh");
+        });
     }
 
     if cli.json {

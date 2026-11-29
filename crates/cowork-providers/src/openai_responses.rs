@@ -461,6 +461,65 @@ fn supports_xhigh_reasoning(model_id: &str) -> bool {
     false
 }
 
+const OPENAI_REASONING_EFFORT_LADDER: [&str; 6] =
+    ["none", "minimal", "low", "medium", "high", "xhigh"];
+
+/// `reasoning.effort` values the model accepts: the models.dev ladder
+/// (`cowork_config::models_dev`), else the documented GPT-5 family table. `None` for unknown ids,
+/// whose effort passes through unclamped.
+fn openai_supported_reasoning_efforts(model_id: &str) -> Option<Vec<String>> {
+    cowork_config::models_dev::model_capabilities(cowork_config::ProviderName::Openai, model_id)
+        .and_then(|caps| caps.supported_reasoning_efforts)
+        .filter(|ladder| !ladder.is_empty())
+        .or_else(|| {
+            openai_documented_reasoning_efforts(model_id)
+                .map(|efforts| efforts.iter().map(|e| (*e).to_string()).collect())
+        })
+}
+
+/// Documented `reasoning.effort` values per GPT-5 model page (developers.openai.com/api/docs/models).
+fn openai_documented_reasoning_efforts(model_id: &str) -> Option<&'static [&'static str]> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("gpt-5")?;
+    let (minor, variant) = match rest.strip_prefix('.') {
+        Some(after_dot) => {
+            let digits: String = after_dot.chars().take_while(char::is_ascii_digit).collect();
+            (
+                Some(digits.parse::<u32>().ok()?),
+                &after_dot[digits.len()..],
+            )
+        }
+        None => (None, rest),
+    };
+    match (minor, variant) {
+        (None, "" | "-mini" | "-nano") => Some(&["minimal", "low", "medium", "high"]),
+        (None, "-pro") => Some(&["high"]),
+        (Some(1), "" | "-mini" | "-nano") => Some(&["none", "low", "medium", "high"]),
+        (Some(n), "" | "-mini" | "-nano") if n >= 2 => {
+            Some(&["none", "low", "medium", "high", "xhigh"])
+        }
+        (Some(n), "-pro") if n >= 2 => Some(&["medium", "high", "xhigh"]),
+        _ => None,
+    }
+}
+
+/// Maps an effort the model does not document to the nearest supported one (ties go to the
+/// higher effort) so a stale or foreign value never turns into a 400.
+fn clamp_openai_reasoning_effort(effort: String, supported: &[String]) -> String {
+    if supported.contains(&effort) {
+        return effort;
+    }
+    let rank = |e: &str| OPENAI_REASONING_EFFORT_LADDER.iter().position(|l| *l == e);
+    let Some(target) = rank(&effort) else {
+        return effort;
+    };
+    supported
+        .iter()
+        .filter_map(|s| rank(s).map(|r| (r, s)))
+        .min_by_key(|(r, _)| (r.abs_diff(target), std::cmp::Reverse(*r)))
+        .map_or(effort, |(_, s)| s.clone())
+}
+
 fn normalize_openai_reasoning_effort(raw: Option<&str>, model_id: &str) -> Option<String> {
     let is_astra = is_astra_model(model_id);
     let normalized = raw
@@ -472,23 +531,35 @@ fn normalize_openai_reasoning_effort(raw: Option<&str>, model_id: &str) -> Optio
     if is_astra && (normalized == "none" || normalized == "minimal") {
         return Some("low".to_string());
     }
+    let supported = openai_supported_reasoning_efforts(model_id);
     if normalized == "none" {
-        return None;
+        // `none` is a real wire value on models that document it (GPT-5.1+ non-pro). Elsewhere
+        // `reasoning` is omitted and the `# Juice: 0` hint is appended instead.
+        return supported
+            .filter(|efforts| efforts.iter().any(|e| e == "none"))
+            .map(|_| "none".to_string());
     }
-    if normalized == "xhigh" || normalized == "max" {
-        return Some(if supports_xhigh_reasoning(model_id) {
+    let effort = if normalized == "xhigh" || normalized == "max" {
+        if supports_xhigh_reasoning(model_id)
+            || supported
+                .as_ref()
+                .is_some_and(|efforts| efforts.iter().any(|e| e == "xhigh"))
+        {
             "xhigh".to_string()
         } else {
             "high".to_string()
-        });
-    }
-    if normalized == "light" {
-        return Some("low".to_string());
-    }
-    if matches!(normalized.as_str(), "minimal" | "low" | "medium" | "high") {
-        return Some(normalized);
-    }
-    None
+        }
+    } else if normalized == "light" {
+        "low".to_string()
+    } else if matches!(normalized.as_str(), "minimal" | "low" | "medium" | "high") {
+        normalized
+    } else {
+        return None;
+    };
+    Some(match supported {
+        Some(efforts) => clamp_openai_reasoning_effort(effort, &efforts),
+        None => effort,
+    })
 }
 
 fn classify_rejected_openai_native_tool_error(
@@ -557,15 +628,19 @@ fn build_openai_responses_payload(
     let summary_raw =
         read_provider_opt(provider_options, "reasoningSummary").and_then(Value::as_str);
 
-    let explicit_disabled = !is_astra
+    let effort = normalize_openai_reasoning_effort(effort_raw, model_id)
+        .or_else(|| is_astra.then(|| "low".to_string()));
+    // `none` / `dynamic` the model cannot take on the wire: omit `reasoning` entirely.
+    let explicit_disabled = effort.is_none()
         && effort_raw.map(str::trim).is_some_and(|raw| {
             raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("dynamic")
         });
-    let effort = normalize_openai_reasoning_effort(effort_raw, model_id)
-        .or_else(|| is_astra.then(|| "low".to_string()));
 
     let reasoning_obj = if explicit_disabled {
         None
+    } else if effort.as_deref() == Some("none") {
+        // Nothing to summarize when reasoning is off.
+        Some(json!({ "effort": "none" }))
     } else if effort.is_some() || summary_raw.is_some() {
         Some(json!({
             "effort": effort.unwrap_or_else(|| "medium".to_string()),
@@ -800,20 +875,31 @@ fn convert_messages_to_responses_input(
     let mut tool_call_id_map: HashMap<String, String> = HashMap::new();
 
     // Index `openaiCaller` across the full transcript so delta `previous_response_id` slices
-    // (`[MessageRole::Tool]`) can still echo `caller` on `function_call_output`.
+    // (`[MessageRole::Tool]`) can still echo `caller` on `function_call_output`. Calls from a
+    // non-same-model assistant are replayed without their `program` item or `caller`, so their
+    // outputs must not carry `caller` either.
     let mut caller_by_call_id: HashMap<String, Value> = HashMap::new();
+    let mut callerless_call_ids: HashSet<String> = HashSet::new();
     for msg in full_messages {
         if msg.role != MessageRole::Assistant {
             continue;
         }
+        let is_same_model = msg.provider.as_deref() == Some(OPENAI_PROVIDER)
+            && msg.api.as_deref() == Some(OPENAI_RESPONSES_API)
+            && msg.model.as_deref() == Some(target_model_id);
         for block in &msg.content {
-            if let ContentBlock::ToolCall {
+            let ContentBlock::ToolCall {
                 id, provider_meta, ..
             } = block
-                && let Some(caller) = provider_meta.extra.get("openaiCaller")
-            {
+            else {
+                continue;
+            };
+            let (raw_call_id, _) = split_openai_tool_call_id(id);
+            if !is_same_model {
+                callerless_call_ids.insert(id.clone());
+                callerless_call_ids.insert(raw_call_id.to_string());
+            } else if let Some(caller) = provider_meta.extra.get("openaiCaller") {
                 caller_by_call_id.insert(id.clone(), caller.clone());
-                let (raw_call_id, _) = split_openai_tool_call_id(id);
                 caller_by_call_id.insert(raw_call_id.to_string(), caller.clone());
             }
         }
@@ -1078,11 +1164,17 @@ fn convert_messages_to_responses_input(
                             String::new()
                         };
 
-                        let caller = provider_meta
-                            .extra
-                            .get("openaiCaller")
-                            .or_else(|| caller_by_call_id.get(tool_call_id.as_str()))
-                            .or_else(|| caller_by_call_id.get(call_id));
+                        let caller = if callerless_call_ids.contains(tool_call_id.as_str())
+                            || callerless_call_ids.contains(call_id)
+                        {
+                            None
+                        } else {
+                            provider_meta
+                                .extra
+                                .get("openaiCaller")
+                                .or_else(|| caller_by_call_id.get(tool_call_id.as_str()))
+                                .or_else(|| caller_by_call_id.get(call_id))
+                        };
 
                         let mut fco_obj = Map::new();
                         fco_obj.insert(
@@ -1181,9 +1273,9 @@ fn openai_response_failed_error(env: &OpenAiResponsesSseEnvelope) -> ProviderTra
     } else {
         format!("{message} ({detail_suffix})")
     };
-    let mut err = ProviderTransportError::protocol(full_message);
-    err.code = code.map(ToOwned::to_owned);
-    err
+    // Reported inside the 2xx stream: transient codes (`server_error`, `rate_limit_exceeded`, ...)
+    // stay retryable before first visible output.
+    ProviderTransportError::stream_error(code, full_message)
 }
 
 fn collect_plain_text(blocks: &[ContentBlock]) -> String {
@@ -1430,7 +1522,13 @@ impl OpenAiStreamState {
                         self.last_slot = Some(slot);
                     }
                     "program" => {
-                        let key = item_id.clone();
+                        // `program` and `program_output` pair by `call_id` (item ids differ).
+                        let key = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&item_id)
+                            .to_string();
                         let initial_code = item
                             .get("code")
                             .or_else(|| item.get("program"))
@@ -1931,10 +2029,17 @@ impl OpenAiStreamState {
                         if !code.is_empty() {
                             args_map.insert("code".to_string(), Value::String(code));
                         }
-                        self.pending_program_keys.push_back(item_id.clone());
+                        let explicit_call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let key = explicit_call_id.unwrap_or(&item_id).to_string();
+                        if explicit_call_id.is_none() {
+                            self.pending_program_keys.push_back(key.clone());
+                        }
                         emit(StreamEvent::ToolCallEnd {
                             turn_id: self.turn_id.clone(),
-                            key: item_id.clone(),
+                            key,
                             name: "programmatic_tool_calling".to_string(),
                             arguments: Some(args_map.clone()),
                             retry_of: None,
@@ -1968,9 +2073,9 @@ impl OpenAiStreamState {
                         };
                         let item_id = done_item_id.unwrap_or(fallback_id).to_string();
                         let key = item
-                            .get("program_id")
+                            .get("call_id")
+                            .or_else(|| item.get("program_id"))
                             .or_else(|| item.get("caller_id"))
-                            .or_else(|| item.get("call_id"))
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             .map(ToOwned::to_owned)
@@ -1980,11 +2085,12 @@ impl OpenAiStreamState {
                             .get("status")
                             .and_then(Value::as_str)
                             .unwrap_or("completed");
-                        let is_error = status == "failed"
-                            || status == "error"
+                        let is_error = matches!(status, "failed" | "error" | "incomplete")
                             || item.get("error").is_some_and(|e| !e.is_null());
                         let output_payload = item
-                            .get("output")
+                            .get("result")
+                            .or_else(|| item.get("output"))
+                            .filter(|v| !v.is_null())
                             .cloned()
                             .unwrap_or_else(|| json!({ "status": status }));
                         emit(StreamEvent::ToolResult {
@@ -2036,6 +2142,11 @@ impl OpenAiStreamState {
                             .and_then(|d| d.get("cached_tokens"))
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
+                        let cache_write_tokens = usage
+                            .get("input_tokens_details")
+                            .and_then(|d| d.get("cache_write_tokens"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
                         let output_tokens = usage
                             .get("output_tokens")
                             .and_then(Value::as_u64)
@@ -2054,7 +2165,8 @@ impl OpenAiStreamState {
                             completion_tokens: output_tokens,
                             total_tokens,
                             cached_prompt_tokens: (cached_tokens > 0).then_some(cached_tokens),
-                            cache_write_prompt_tokens: None,
+                            cache_write_prompt_tokens: (cache_write_tokens > 0)
+                                .then_some(cache_write_tokens),
                             reasoning_output_tokens: reasoning_tokens,
                             estimated_cost_usd: None,
                         };

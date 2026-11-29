@@ -480,9 +480,28 @@ const ADAPTIVE_THINKING_128K: AnthropicModelSpec = AnthropicModelSpec {
 };
 
 /// Exact-id lookup mirroring TS `getAnthropicPiModel` (pi exact match, plus the
-/// `claude-opus-4-8` override built from the 4.7 entry with `maxTokens: 128_000`). Unknown ids use
-/// TS `buildAnthropicCustomPiModel`: 8192 output tokens, reasoning only for `claude` ids.
+/// `claude-opus-4-8` override built from the 4.7 entry with `maxTokens: 128_000`). Other Claude
+/// 4.6+ / 5.x ids (new snapshots the table does not list yet) use the adaptive-thinking spec, since
+/// those models reject manual `budget_tokens` thinking. Remaining unknown ids use TS
+/// `buildAnthropicCustomPiModel`: 8192 output tokens, reasoning only for `claude` ids.
+///
+/// The models.dev catalog (`cowork_config::models_dev`) supplies `max_tokens` and `reasoning` when
+/// it lists the model; adaptive thinking stays version-based (models.dev has no flag for it).
 fn anthropic_model_spec(model_id: &str) -> AnthropicModelSpec {
+    let mut spec = anthropic_table_model_spec(model_id);
+    if let Some(caps) = cowork_config::models_dev::model_capabilities(
+        cowork_config::ProviderName::Anthropic,
+        model_id,
+    ) {
+        if let Some(max) = caps.max_output_tokens {
+            spec.max_tokens = max;
+        }
+        spec.reasoning = caps.supports_reasoning;
+    }
+    spec
+}
+
+fn anthropic_table_model_spec(model_id: &str) -> AnthropicModelSpec {
     match model_id.trim() {
         "claude-haiku-4-5"
         | "claude-haiku-4-5-20251001"
@@ -490,15 +509,65 @@ fn anthropic_model_spec(model_id: &str) -> AnthropicModelSpec {
         | "claude-opus-4-5-20251101"
         | "claude-sonnet-4-5"
         | "claude-sonnet-4-5-20250929" => BUDGET_THINKING_64K,
-        "claude-opus-4-6" | "claude-sonnet-4-6" | "claude-opus-4-7" | "claude-opus-4-8"
-        | "claude-sonnet-5" | "claude-fable-5" | "claude-fable-5-1" | "claude-opus-5"
-        | "claude-opus-5-5" | "claude-sonnet-5-5" => ADAPTIVE_THINKING_128K,
+        "claude-opus-4-6"
+        | "claude-sonnet-4-6"
+        | "claude-opus-4-7"
+        | "claude-opus-4-8"
+        | "claude-sonnet-5"
+        | "claude-fable-5"
+        | "claude-fable-5-1"
+        | "claude-opus-5"
+        | "claude-opus-5-5"
+        | "claude-sonnet-5-5"
+        | "claude-haiku-5-5"
+        | "claude-fable-5-2"
+        | "claude-mythos-5"
+        | "claude-mythos-5-1"
+        | "claude-mythos-5-2"
+        | "claude-mythos-preview" => ADAPTIVE_THINKING_128K,
+        other if claude_version(other).is_some_and(|v| v >= (4, 6)) => ADAPTIVE_THINKING_128K,
         other => AnthropicModelSpec {
             max_tokens: 8_192,
             reasoning: other.to_ascii_lowercase().contains("claude"),
             force_adaptive_thinking: false,
         },
     }
+}
+
+/// `(major, minor)` of a Claude model id: `claude-opus-4-7`, `claude-haiku-5-5-20261001`,
+/// `claude-3-5-sonnet-20241022`, or a routed form such as `anthropic/claude-opus-4.7`. Date
+/// suffixes are ignored; ids without a numeric version (e.g. `claude-mythos-preview`) yield `None`.
+fn claude_version(model_id: &str) -> Option<(u32, u32)> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let rest = &lower[lower.find("claude-")? + "claude-".len()..];
+    let mut numbers = rest
+        .split(['-', '.', '@', '[', ':'])
+        .filter(|t| !t.is_empty() && t.len() <= 2 && t.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|t| t.parse::<u32>().ok());
+    let major = numbers.next()?;
+    Some((major, numbers.next().unwrap_or(0)))
+}
+
+/// Effort `xhigh` is accepted on Claude Opus 4.7+ and every Claude 5.x model; other effort-capable
+/// models (Opus/Sonnet 4.6, Mythos Preview) only go up to `max`.
+fn anthropic_model_supports_xhigh_effort(model_id: &str) -> bool {
+    claude_version(model_id).is_some_and(|v| v >= (4, 7))
+        || cowork_config::models_dev::model_capabilities(
+            cowork_config::ProviderName::Anthropic,
+            model_id,
+        )
+        .is_some_and(|caps| caps.supports_effort("xhigh"))
+}
+
+/// Claude 4.7+ / 5.x models accept only the default sampling parameters: a non-default
+/// `temperature` is rejected, so it is never sent to them.
+fn anthropic_model_accepts_only_default_sampling(model_id: &str) -> bool {
+    claude_version(model_id).is_some_and(|v| v >= (4, 7))
+        || cowork_config::models_dev::model_capabilities(
+            cowork_config::ProviderName::Anthropic,
+            model_id,
+        )
+        .is_some_and(|caps| caps.supports_temperature == Some(false))
 }
 
 /// Anthropic requires `budget_tokens >= 1024`.
@@ -595,6 +664,7 @@ fn build_anthropic_messages_payload(
         "minimal" | "light" | "low" => Some("low".to_string()),
         "medium" => Some("medium".to_string()),
         "high" => Some("high".to_string()),
+        "xhigh" if anthropic_model_supports_xhigh_effort(model_id) => Some("xhigh".to_string()),
         "xhigh" | "max" => Some("max".to_string()),
         _ => None,
     });
@@ -712,8 +782,10 @@ fn build_anthropic_messages_payload(
         body.insert("system".to_string(), Value::Array(system_blocks));
     }
 
-    // Temperature is incompatible with Anthropic thinking modes (`anthropic-messages.js`).
+    // Temperature is incompatible with Anthropic thinking modes (`anthropic-messages.js`), and
+    // Claude 4.7+ models reject any non-default sampling parameter.
     if thinking_payload.is_none()
+        && !anthropic_model_accepts_only_default_sampling(model_id)
         && let Some(temp) =
             read_anthropic_opt(provider_options, "temperature").and_then(Value::as_f64)
     {
@@ -991,6 +1063,17 @@ fn convert_messages_to_anthropic(
                                 }
                             }));
                         }
+                        ContentBlock::Media {
+                            kind,
+                            source: MediaSource::Url { url, mime_type },
+                            ..
+                        } => {
+                            if let Some(block) =
+                                anthropic_url_media_block(kind, url, mime_type.as_deref())
+                            {
+                                blocks.push(block);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1132,8 +1215,30 @@ fn convert_messages_to_anthropic(
                             let mut inner_parts = Vec::new();
                             for part in content {
                                 match part {
-                                    ToolResultPart::Text { text } => {
+                                    // The API rejects empty / whitespace-only text blocks.
+                                    ToolResultPart::Text { text } if !text.trim().is_empty() => {
                                         inner_parts.push(json!({ "type": "text", "text": text }));
+                                    }
+                                    ToolResultPart::Media {
+                                        kind,
+                                        source: MediaSource::Url { url, mime_type },
+                                    } => {
+                                        if let Some(block) = anthropic_url_media_block(
+                                            kind,
+                                            url,
+                                            mime_type.as_deref(),
+                                        ) {
+                                            if is_programmatic_result {
+                                                let label =
+                                                    block["type"].as_str().unwrap_or("media");
+                                                inner_parts.push(json!({
+                                                    "type": "text",
+                                                    "text": format!("[{label} attachment ({url}) omitted from programmatic tool result]"),
+                                                }));
+                                            } else {
+                                                inner_parts.push(block);
+                                            }
+                                        }
                                     }
                                     ToolResultPart::Media {
                                         kind: MediaKind::Image,
@@ -1178,12 +1283,17 @@ fn convert_messages_to_anthropic(
                                     _ => {}
                                 }
                             }
-                            tool_results.push(json!({
+                            let mut result = json!({
                                 "type": "tool_result",
                                 "tool_use_id": clean_id,
-                                "content": inner_parts,
                                 "is_error": is_error,
-                            }));
+                            });
+                            // `content` is optional; an empty output sends none rather than an
+                            // empty text block.
+                            if !inner_parts.is_empty() {
+                                result["content"] = Value::Array(inner_parts);
+                            }
+                            tool_results.push(result);
                         }
                     }
                     idx += 1;
@@ -1205,6 +1315,28 @@ fn convert_messages_to_anthropic(
     }
 
     out
+}
+
+/// A URL-sourced image or PDF block (`source: {type: "url", url}`); other URL media has no
+/// Anthropic URL source and is dropped.
+fn anthropic_url_media_block(
+    kind: &MediaKind,
+    url: &str,
+    mime_type: Option<&str>,
+) -> Option<Value> {
+    let block_type = match kind {
+        MediaKind::Image => "image",
+        MediaKind::Document
+            if mime_type.is_none_or(|m| m.eq_ignore_ascii_case("application/pdf")) =>
+        {
+            "document"
+        }
+        _ => return None,
+    };
+    Some(json!({
+        "type": block_type,
+        "source": { "type": "url", "url": url },
+    }))
 }
 
 /// Appends `blocks` as a `role` turn, merging into the previous entry when it has the same role.
@@ -1305,6 +1437,8 @@ struct AnthropicStreamState {
     cache_read_tokens: u64,
     cache_write_tokens: u64,
     output_tokens: u64,
+    /// `usage.output_tokens_details.thinking_tokens` (already included in `output_tokens`).
+    thinking_tokens: Option<u64>,
     stop_reason: StopReason,
     /// Set once `message_delta` carried a `stop_reason` (or `message_stop` arrived).
     stop_reason_seen: bool,
@@ -1345,6 +1479,7 @@ impl AnthropicStreamState {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             output_tokens: 0,
+            thinking_tokens: None,
             stop_reason: StopReason::Stop,
             stop_reason_seen: false,
             stop_error: None,
@@ -1832,8 +1967,11 @@ impl AnthropicStreamState {
                     // pi-ai `mapStopReason`: `refusal` / `sensitive` are error stops whose message
                     // the TS runtime raised as the turn failure.
                     self.stop_reason = match sr {
+                        "end_turn" | "stop_sequence" => StopReason::Stop,
                         "tool_use" => StopReason::ToolUse,
-                        "max_tokens" => StopReason::Length,
+                        // Both mean the response was truncated (the output cap, or the model's
+                        // context window filled up mid-response).
+                        "max_tokens" | "model_context_window_exceeded" => StopReason::Length,
                         "pause_turn" => {
                             self.pause_turn = true;
                             StopReason::Stop
@@ -1853,6 +1991,7 @@ impl AnthropicStreamState {
                             self.stop_error = Some("Provider stopped with: sensitive".to_string());
                             StopReason::Error
                         }
+                        // Unknown future stop reasons keep the TS default.
                         _ => StopReason::Stop,
                     };
                     self.stop_reason_seen = true;
@@ -1865,13 +2004,15 @@ impl AnthropicStreamState {
                 self.completed = true;
             }
             "error" => {
-                let msg = ev
-                    .error
-                    .as_ref()
+                // Mid-stream `error` events carry the same `error.type` as HTTP errors (e.g.
+                // `overloaded_error`); keep it so transient ones are retried.
+                let error = ev.error.as_ref();
+                let code = error.and_then(|e| e.get("type")).and_then(Value::as_str);
+                let msg = error
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("Anthropic stream error");
-                return Err(ProviderTransportError::protocol(msg));
+                return Err(ProviderTransportError::stream_error(code, msg));
             }
             _ => {}
         }
@@ -1951,6 +2092,13 @@ impl AnthropicStreamState {
         if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
             self.output_tokens = v;
         }
+        if let Some(v) = u
+            .get("output_tokens_details")
+            .and_then(|d| d.get("thinking_tokens"))
+            .and_then(Value::as_u64)
+        {
+            self.thinking_tokens = Some(v);
+        }
     }
 
     fn finish(
@@ -1989,7 +2137,7 @@ impl AnthropicStreamState {
             cached_prompt_tokens: (self.cache_read_tokens > 0).then_some(self.cache_read_tokens),
             cache_write_prompt_tokens: (self.cache_write_tokens > 0)
                 .then_some(self.cache_write_tokens),
-            reasoning_output_tokens: None,
+            reasoning_output_tokens: self.thinking_tokens,
             estimated_cost_usd: None,
         };
 

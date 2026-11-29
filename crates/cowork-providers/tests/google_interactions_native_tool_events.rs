@@ -15,8 +15,9 @@ use axum::{
     routing::post,
 };
 use cowork_inference::{
-    CanonicalMessage, ClientCapabilities, ContentBlock, MessageRole, ProviderNativeToolRole,
-    ProviderOpaqueMeta, RequestPolicy, StepBudget, StreamEvent, StreamEventProjector,
+    CanonicalMessage, ClientCapabilities, ContentBlock, MediaKind, MediaSource, MessageRole,
+    ProviderNativeToolRole, ProviderOpaqueMeta, RequestPolicy, StepBudget, StreamEvent,
+    StreamEventProjector,
 };
 use cowork_providers::{
     GoogleInteractionsTransport, ProviderStepRequest, ProviderStepResult, ProviderTransport,
@@ -725,4 +726,184 @@ async fn google_mcp_server_tool_call_keeps_name_and_server_name() {
     assert_eq!(native_args[0]["name"], "search_docs");
     assert_eq!(native_args[1]["server_name"], "web");
     assert_eq!(native_args[1]["name"], "fetch_page");
+}
+
+/// Built-in call steps replay with their top-level schema fields: `mcp_server_tool_call`
+/// `name` / `server_name` and `google_search_call` `search_type` are folded into the canonical
+/// arguments while decoding and must be lifted back out on stateless replay.
+#[tokio::test]
+async fn google_native_call_replay_restores_top_level_step_fields() {
+    let first = sse(&[
+        json!({ "event_type": "interaction.created", "interaction": { "id": "inter_fields" } }),
+        json!({
+            "event_type": "step.start",
+            "index": 0,
+            "step": {
+                "type": "mcp_server_tool_call",
+                "id": "mcp_1",
+                "name": "search_docs",
+                "server_name": "docs",
+                "arguments": { "q": "rust" }
+            }
+        }),
+        json!({ "event_type": "step.stop", "index": 0 }),
+        json!({
+            "event_type": "step.start",
+            "index": 1,
+            "step": {
+                "type": "google_search_call",
+                "id": "gs_1",
+                "search_type": "image_search",
+                "signature": "sig_gs",
+                "arguments": { "queries": ["ferris"] }
+            }
+        }),
+        json!({ "event_type": "step.stop", "index": 1 }),
+        json!({
+            "event_type": "step.start",
+            "index": 2,
+            "step": { "type": "model_output", "content": [{ "type": "text", "text": "Done." }] }
+        }),
+        json!({ "event_type": "step.stop", "index": 2 }),
+        json!({
+            "event_type": "interaction.completed",
+            "interaction": { "id": "inter_fields", "status": "completed" }
+        }),
+    ]);
+    let second = sse(&[
+        json!({ "event_type": "interaction.created", "interaction": { "id": "inter_fields_2" } }),
+        json!({
+            "event_type": "interaction.completed",
+            "interaction": { "id": "inter_fields_2", "status": "completed" }
+        }),
+    ]);
+    let (base_url, mock) = spawn_mock(vec![first, second]).await;
+    let user = text_message("u1", MessageRole::User, "search");
+    let mut events = Vec::new();
+    let result = run_step(&base_url, vec![user.clone()], &mut events).await;
+
+    let mut events = Vec::new();
+    run_step(
+        &base_url,
+        vec![
+            user,
+            result.assistant,
+            text_message("u2", MessageRole::User, "again"),
+        ],
+        &mut events,
+    )
+    .await;
+
+    let requests = mock.requests.lock().unwrap();
+    let input = requests[1]["input"].as_array().unwrap();
+    let mcp = input
+        .iter()
+        .find(|s| s["type"] == "mcp_server_tool_call")
+        .expect("mcp call replayed");
+    assert_eq!(
+        *mcp,
+        json!({
+            "type": "mcp_server_tool_call",
+            "id": "mcp_1",
+            "name": "search_docs",
+            "server_name": "docs",
+            "arguments": { "q": "rust" }
+        })
+    );
+    let search = input
+        .iter()
+        .find(|s| s["type"] == "google_search_call")
+        .expect("search call replayed");
+    assert_eq!(
+        *search,
+        json!({
+            "type": "google_search_call",
+            "id": "gs_1",
+            "search_type": "image_search",
+            "signature": "sig_gs",
+            "arguments": { "queries": ["ferris"] }
+        })
+    );
+}
+
+/// Generated media streams as `image` / `audio` deltas inside a `model_output` step,
+/// interleaved with text deltas; none of it may be dropped.
+#[tokio::test]
+async fn google_model_output_media_deltas_are_kept() {
+    let stream = sse(&[
+        json!({ "event_type": "interaction.created", "interaction": { "id": "inter_media" } }),
+        json!({ "event_type": "step.start", "index": 0, "step": { "type": "model_output" } }),
+        json!({
+            "event_type": "step.delta",
+            "index": 0,
+            "delta": { "type": "image", "mime_type": "image/jpeg", "data": "aW1n" }
+        }),
+        json!({
+            "event_type": "step.delta",
+            "index": 0,
+            "delta": { "type": "text", "text": "Part 2" }
+        }),
+        json!({ "event_type": "step.stop", "index": 0 }),
+        json!({ "event_type": "step.start", "index": 1, "step": { "type": "model_output" } }),
+        json!({
+            "event_type": "step.delta",
+            "index": 1,
+            "delta": { "type": "audio", "mime_type": "audio/wav", "data": "YXVkaW8=" }
+        }),
+        json!({ "event_type": "step.stop", "index": 1 }),
+        json!({
+            "event_type": "interaction.completed",
+            "interaction": { "id": "inter_media", "status": "completed" }
+        }),
+    ]);
+    let (base_url, _mock) = spawn_mock(vec![stream]).await;
+    let mut events = Vec::new();
+    let result = run_step(
+        &base_url,
+        vec![text_message("u1", MessageRole::User, "illustrate")],
+        &mut events,
+    )
+    .await;
+
+    assert_eq!(
+        result.assistant.content,
+        vec![
+            ContentBlock::Text {
+                text: "Part 2".into(),
+                phase: None,
+                citations: Vec::new(),
+                provider_meta: ProviderOpaqueMeta {
+                    google_interaction_id: Some("inter_media".into()),
+                    ..Default::default()
+                },
+            },
+            ContentBlock::Media {
+                kind: MediaKind::Image,
+                source: MediaSource::Base64 {
+                    mime_type: "image/jpeg".into(),
+                    data: "aW1n".into(),
+                },
+                provider_meta: ProviderOpaqueMeta {
+                    google_interaction_id: Some("inter_media".into()),
+                    ..Default::default()
+                },
+            },
+            ContentBlock::Media {
+                kind: MediaKind::Audio,
+                source: MediaSource::Base64 {
+                    mime_type: "audio/wav".into(),
+                    data: "YXVkaW8=".into(),
+                },
+                provider_meta: ProviderOpaqueMeta {
+                    google_interaction_id: Some("inter_media".into()),
+                    ..Default::default()
+                },
+            },
+        ]
+    );
+    // The generated image is surfaced as markdown text for the UI.
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        StreamEvent::TextDelta { delta, .. } if delta.contains("![Generated image](data:image/jpeg;base64,aW1n)")
+    )));
 }

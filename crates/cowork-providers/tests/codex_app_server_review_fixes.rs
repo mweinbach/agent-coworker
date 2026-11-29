@@ -693,3 +693,74 @@ async fn connector_ids_cannot_inject_config_key_segments_and_light_effort_is_kep
     assert_eq!(reasoning.default_effort.as_deref(), Some("light"));
     client.close().await;
 }
+
+/// Inline app-server that answers `initialize` and records whether it saw stdin EOF.
+const EOF_AWARE_MOCK: &str = r#"
+const fs = require("node:fs");
+const marker = process.argv[1];
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  for (const line of buf.split("\n").slice(0, -1)) {
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\n");
+  }
+  buf = buf.slice(buf.lastIndexOf("\n") + 1);
+});
+process.stdin.on("end", () => { fs.writeFileSync(marker, "eof"); process.exit(0); });
+"#;
+
+#[tokio::test]
+async fn close_drops_stdin_so_the_app_server_can_exit_before_being_killed() {
+    let fx = Fixture::new();
+    let marker = fx.base.join("eof.marker");
+    let args = vec![
+        "-e".to_owned(),
+        EOF_AWARE_MOCK.to_owned(),
+        marker.to_string_lossy().into_owned(),
+    ];
+    let client = CodexAppServerClient::spawn_stdio(
+        "node",
+        &args,
+        &fx.workspace(),
+        &fx.cowork_home(),
+        &fx.env(),
+        None,
+    )
+    .await
+    .expect("mock app-server starts");
+    client.close().await;
+    assert_eq!(
+        std::fs::read_to_string(&marker).ok().as_deref(),
+        Some("eof"),
+        "app-server must see stdin EOF before the tree is signalled"
+    );
+}
+
+#[tokio::test]
+async fn unexpected_exit_reports_the_app_server_stderr_tail() {
+    let fx = Fixture::new();
+    let args = vec![
+        "-e".to_owned(),
+        r#"process.stdin.once("data", () => { process.stderr.write("fatal: auth store unreadable\n", () => process.exit(3)); });"#
+            .to_owned(),
+    ];
+    let err = match CodexAppServerClient::spawn_stdio(
+        "node",
+        &args,
+        &fx.workspace(),
+        &fx.cowork_home(),
+        &fx.env(),
+        None,
+    )
+    .await
+    {
+        Ok(_) => panic!("initialize must fail when the app-server exits"),
+        Err(err) => err,
+    };
+    assert!(
+        err.message.contains("closed stdio stream unexpectedly")
+            && err.message.contains("fatal: auth store unreadable"),
+        "{err:?}"
+    );
+}

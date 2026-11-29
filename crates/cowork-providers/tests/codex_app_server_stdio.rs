@@ -854,7 +854,8 @@ async fn codex_native_sandbox_honors_read_only_role_target_paths_and_forwards_re
     }
     assert_eq!(turn["sandboxPolicy"]["excludeSlashTmp"], true);
     assert_eq!(turn["sandboxPolicy"]["excludeTmpdirEnvVar"], true);
-    assert!(turn.get("effort").is_none(), "effort none must be omitted");
+    // `none` is a real app-server effort; omitting it would keep the thread's previous effort.
+    assert_eq!(turn["effort"], "none");
 
     // Provider options can narrow a trusted workspace-write turn to read-only.
     let mut opts = Map::new();

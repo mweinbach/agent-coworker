@@ -66,6 +66,8 @@ impl IsolatedServerEnv {
             base.join("desktop").to_string_lossy().into_owned(),
         );
         env.insert("COWORK_DISABLE_RUNTIME".into(), "1".into());
+        // Spawned server binaries must not download the models.dev catalog in tests.
+        env.insert("COWORK_MODELS_DEV_REFRESH".into(), "0".into());
         env.insert("COWORK_RUNTIME_ALLOW_NETWORK".into(), "0".into());
         env.insert("COWORK_ENABLE_WORKFLOWS".into(), "1".into());
         env.insert(

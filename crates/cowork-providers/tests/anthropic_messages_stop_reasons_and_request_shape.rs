@@ -17,8 +17,8 @@ use axum::{
     routing::post,
 };
 use cowork_inference::{
-    CanonicalMessage, ContentBlock, MessageRole, ProviderOpaqueMeta, ProviderTransportError,
-    RequestPolicy, StepBudget, StopReason, StreamEvent,
+    CanonicalMessage, ContentBlock, MediaKind, MediaSource, MessageRole, ProviderOpaqueMeta,
+    ProviderTransportError, RequestPolicy, StepBudget, StopReason, StreamEvent, ToolResultPart,
 };
 use cowork_providers::{
     AnthropicMessagesTransport, ProviderStepRequest, ProviderStepResult, ProviderTransport,
@@ -108,6 +108,25 @@ async fn run_step(
     tools: Vec<ToolDefinition>,
     events: &mut Vec<StreamEvent>,
 ) -> Result<ProviderStepResult, ProviderTransportError> {
+    run_step_with_messages(
+        base_url,
+        model_id,
+        provider_options,
+        tools,
+        vec![user_message("clean the build cache")],
+        events,
+    )
+    .await
+}
+
+async fn run_step_with_messages(
+    base_url: &str,
+    model_id: &str,
+    provider_options: Map<String, Value>,
+    tools: Vec<ToolDefinition>,
+    messages: Vec<CanonicalMessage>,
+    events: &mut Vec<StreamEvent>,
+) -> Result<ProviderStepResult, ProviderTransportError> {
     // Single attempt so a retryable failure surfaces directly instead of being retried.
     let policy = RequestPolicy {
         max_attempts: 1,
@@ -121,7 +140,7 @@ async fn run_step(
                 api_key: Some("sk-ant-api03-key".into()),
                 extra_headers: HashMap::new(),
                 system_prompt: "System".into(),
-                messages: vec![user_message("clean the build cache")],
+                messages,
                 tools,
                 authorized_tool_names: None,
                 provider_options,
@@ -363,23 +382,37 @@ async fn refusal_and_sensitive_stops_are_non_retryable_errors() {
     }
 }
 
-/// `(max_tokens, thinking, output_config, anthropic-beta)` as sent on the wire.
-async fn request_shape(model_id: &str, provider_options: Value) -> Value {
+/// The first request (headers, body) sent for one successful `end_turn` step.
+async fn capture_request(
+    model_id: &str,
+    provider_options: Value,
+    messages: Vec<CanonicalMessage>,
+) -> (HeaderMap, Value) {
     let mut frames = vec![message_start()];
     frames.extend(message_end("end_turn", None));
     let (base_url, mock) = spawn_mock(sse(&frames)).await;
     let mut events = Vec::new();
-    run_step(
+    run_step_with_messages(
         &base_url,
         model_id,
         provider_options.as_object().cloned().unwrap_or_default(),
         Vec::new(),
+        messages,
         &mut events,
     )
     .await
     .unwrap_or_else(|err| panic!("{model_id} step failed: {err:?}"));
-    let requests = mock.requests.lock().unwrap();
-    let (headers, body) = &requests[0];
+    mock.requests.lock().unwrap()[0].clone()
+}
+
+/// `(max_tokens, thinking, output_config, anthropic-beta)` as sent on the wire.
+async fn request_shape(model_id: &str, provider_options: Value) -> Value {
+    let (headers, body) = capture_request(
+        model_id,
+        provider_options,
+        vec![user_message("clean the build cache")],
+    )
+    .await;
     json!({
         "max_tokens": body["max_tokens"],
         "thinking": body.get("thinking").cloned().unwrap_or(Value::Null),
@@ -520,5 +553,275 @@ async fn request_bodies_follow_ts_option_handling() {
         )
         .await,
         json!({ "max_tokens": 8192, "thinking": null, "output_config": null, "betas": null })
+    );
+}
+
+#[tokio::test]
+async fn model_context_window_exceeded_is_a_truncation_stop() {
+    // A tool_use cut off by the context window is truncated input: never repaired or executed.
+    let mut frames = vec![message_start()];
+    frames.extend(tool_use_events(
+        0,
+        "toolu_ctx",
+        &["{\"command\":", "\"rm -rf build/ca"],
+    ));
+    frames.extend(message_end("model_context_window_exceeded", None));
+    let (base_url, _) = spawn_mock(sse(&frames)).await;
+    let mut events = Vec::new();
+    let err = run_step(
+        &base_url,
+        "claude-opus-4-8",
+        Map::new(),
+        vec![bash_tool()],
+        &mut events,
+    )
+    .await
+    .expect_err("a tool_use truncated by the context window must not succeed");
+    assert_eq!(
+        err.message,
+        "Anthropic stream ended with incomplete tool call arguments."
+    );
+    assert!(tool_call_ends(&events).is_empty(), "{events:?}");
+
+    for (stop_reason, expected) in [
+        ("model_context_window_exceeded", StopReason::Length),
+        ("end_turn", StopReason::Stop),
+        ("stop_sequence", StopReason::Stop),
+    ] {
+        let mut frames = vec![message_start()];
+        frames.extend(message_end(stop_reason, None));
+        let (base_url, _) = spawn_mock(sse(&frames)).await;
+        let result = run_step(
+            &base_url,
+            "claude-opus-4-8",
+            Map::new(),
+            Vec::new(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{stop_reason}: {err:?}"));
+        assert_eq!(
+            result.assistant.stop_reason,
+            Some(expected),
+            "{stop_reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sse_error_events_keep_the_provider_error_type() {
+    for (error_type, retryable) in [
+        ("overloaded_error", true),
+        ("api_error", true),
+        ("invalid_request_error", false),
+    ] {
+        let frames = vec![
+            message_start(),
+            json!({ "type": "error", "error": { "type": error_type, "message": "Boom" } }),
+        ];
+        let (base_url, _) = spawn_mock(sse(&frames)).await;
+        let err = run_step(
+            &base_url,
+            "claude-opus-4-8",
+            Map::new(),
+            Vec::new(),
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("an SSE error event fails the step");
+        assert_eq!(err.message, "Boom");
+        assert_eq!(err.code.as_deref(), Some(error_type));
+        assert_eq!(err.is_retryable(), retryable, "{error_type}");
+    }
+}
+
+#[tokio::test]
+async fn thinking_tokens_fill_reasoning_output_tokens() {
+    let frames = vec![
+        message_start(),
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn" },
+            "usage": { "output_tokens": 40, "output_tokens_details": { "thinking_tokens": 25 } }
+        }),
+        json!({ "type": "message_stop" }),
+    ];
+    let (base_url, _) = spawn_mock(sse(&frames)).await;
+    let result = run_step(
+        &base_url,
+        "claude-opus-4-8",
+        Map::new(),
+        Vec::new(),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.usage.completion_tokens, 40);
+    assert_eq!(result.usage.reasoning_output_tokens, Some(25));
+}
+
+#[tokio::test]
+async fn newer_claude_ids_use_adaptive_thinking_and_native_effort_levels() {
+    // Ids the table does not list yet: Claude 4.6+ / 5.x reject manual budget thinking, so the
+    // budget config becomes adaptive with the 128k output cap.
+    let budget = json!({ "thinking": { "type": "enabled", "budgetTokens": 32000 } });
+    for model in [
+        "claude-opus-6",
+        "claude-haiku-5-6-20270101",
+        "claude-fable-5-2",
+    ] {
+        assert_eq!(
+            request_shape(model, budget.clone()).await,
+            json!({
+                "max_tokens": 128000,
+                "thinking": { "type": "adaptive", "display": "summarized" },
+                "output_config": null,
+                "betas": null,
+            }),
+            "{model}"
+        );
+    }
+    // Older dated ids keep the custom-model fallback.
+    assert_eq!(
+        request_shape("claude-sonnet-4-20250514", budget).await["max_tokens"],
+        8192
+    );
+
+    // `xhigh` passes through on Opus 4.7+ / Claude 5; 4.6 models top out at `max`.
+    for (model, expected) in [
+        ("claude-opus-4-7", "xhigh"),
+        ("claude-haiku-5-5", "xhigh"),
+        ("claude-opus-4-6", "max"),
+        ("claude-sonnet-4-6", "max"),
+    ] {
+        assert_eq!(
+            request_shape(model, json!({ "effort": "xhigh" })).await["output_config"],
+            json!({ "effort": expected }),
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn temperature_is_omitted_for_models_that_accept_only_default_sampling() {
+    let opts = json!({ "thinking": { "type": "disabled" }, "temperature": 0.2 });
+    let msgs = || vec![user_message("hi")];
+    let (_, body) = capture_request("claude-opus-4-7", opts.clone(), msgs()).await;
+    assert!(body.get("temperature").is_none(), "{body}");
+    let (_, body) = capture_request("claude-sonnet-5-5", opts.clone(), msgs()).await;
+    assert!(body.get("temperature").is_none(), "{body}");
+    let (_, body) = capture_request("claude-sonnet-4-6", opts, msgs()).await;
+    assert_eq!(body["temperature"], json!(0.2));
+}
+
+#[tokio::test]
+async fn url_media_and_empty_tool_output_are_sent_in_valid_shapes() {
+    let msg = |id: &str, role: MessageRole, content: Vec<ContentBlock>| CanonicalMessage {
+        id: id.into(),
+        role,
+        content,
+        ..user_message("")
+    };
+    let url_media = |kind: MediaKind, url: &str, mime: Option<&str>| ContentBlock::Media {
+        kind,
+        source: MediaSource::Url {
+            url: url.into(),
+            mime_type: mime.map(str::to_string),
+        },
+        provider_meta: ProviderOpaqueMeta::default(),
+    };
+    let tool_call = |id: &str| ContentBlock::ToolCall {
+        id: id.into(),
+        name: "bash".into(),
+        arguments: Map::new(),
+        partial_json: None,
+        provider_meta: ProviderOpaqueMeta::default(),
+    };
+    let tool_result = |id: &str, content: Vec<ToolResultPart>| ContentBlock::ToolResult {
+        tool_call_id: id.into(),
+        tool_name: Some("bash".into()),
+        content,
+        structured_meta: None,
+        is_error: false,
+        provider_meta: ProviderOpaqueMeta::default(),
+    };
+    let messages = vec![
+        msg(
+            "u1",
+            MessageRole::User,
+            vec![
+                url_media(MediaKind::Image, "https://example.com/a.png", None),
+                url_media(
+                    MediaKind::Document,
+                    "https://example.com/b.pdf",
+                    Some("application/pdf"),
+                ),
+                url_media(
+                    MediaKind::Document,
+                    "https://example.com/c.docx",
+                    Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+                ),
+            ],
+        ),
+        msg(
+            "a1",
+            MessageRole::Assistant,
+            vec![tool_call("toolu_a"), tool_call("toolu_b")],
+        ),
+        msg(
+            "t1",
+            MessageRole::Tool,
+            vec![tool_result(
+                "toolu_a",
+                vec![ToolResultPart::Text {
+                    text: String::new(),
+                }],
+            )],
+        ),
+        msg(
+            "t2",
+            MessageRole::Tool,
+            vec![tool_result(
+                "toolu_b",
+                vec![
+                    ToolResultPart::Text { text: "  ".into() },
+                    ToolResultPart::Media {
+                        kind: MediaKind::Image,
+                        source: MediaSource::Url {
+                            url: "https://example.com/shot.png".into(),
+                            mime_type: Some("image/png".into()),
+                        },
+                    },
+                ],
+            )],
+        ),
+    ];
+    let (_, body) = capture_request(
+        "claude-opus-4-8",
+        json!({ "cacheRetention": "none" }),
+        messages,
+    )
+    .await;
+    let wire = &body["messages"];
+    assert_eq!(
+        wire[0]["content"],
+        json!([
+            { "type": "image", "source": { "type": "url", "url": "https://example.com/a.png" } },
+            { "type": "document", "source": { "type": "url", "url": "https://example.com/b.pdf" } },
+        ])
+    );
+    assert_eq!(
+        wire[2]["content"],
+        json!([
+            { "type": "tool_result", "tool_use_id": "toolu_a", "is_error": false },
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_b",
+                "is_error": false,
+                "content": [
+                    { "type": "image", "source": { "type": "url", "url": "https://example.com/shot.png" } }
+                ]
+            },
+        ])
     );
 }

@@ -387,3 +387,32 @@ fn configured_profile_precedence_matches_ts_client_config_merge() {
     .expect_err("missing profile must not fall back");
     assert!(err.contains("AWS profile 'missing'"), "{err}");
 }
+
+#[test]
+fn saved_default_chain_honours_aws_profile_before_default_profile() {
+    let (_tmp, home) = home_with_aws(CREDENTIALS, CONFIG);
+    let store = saved_store("aws_default", json!({}));
+
+    let mut env = env_for(&home);
+    env.insert("AWS_PROFILE".into(), "sandbox".into());
+    let cfg = try_resolve_bedrock_auth_config_with_profile(&home, &env, Some(&store), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(access_key_id(&cfg.auth), "AKIASANDBOXACCOUNT");
+    assert_eq!(cfg.region, "eu-west-1");
+    assert_eq!(cfg.source, "saved");
+
+    // Without AWS_PROFILE the default chain still uses `[default]`.
+    let cfg =
+        try_resolve_bedrock_auth_config_with_profile(&home, &env_for(&home), Some(&store), None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(access_key_id(&cfg.auth), "AKIADEFAULTACCOUNT");
+
+    // An AWS_PROFILE that does not exist is an error, never a fallback to `[default]`.
+    let mut env = env_for(&home);
+    env.insert("AWS_PROFILE".into(), "missing".into());
+    let err = try_resolve_bedrock_auth_config_with_profile(&home, &env, Some(&store), None)
+        .expect_err("missing AWS_PROFILE must not fall back");
+    assert!(err.contains("AWS_PROFILE is set to 'missing'"), "{err}");
+}

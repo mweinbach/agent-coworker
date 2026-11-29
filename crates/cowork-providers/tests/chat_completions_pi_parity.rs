@@ -217,10 +217,43 @@ fn unknown_finish_reasons_fail_even_with_tool_calls() {
 }
 
 #[test]
+fn mid_stream_error_chunk_records_provider_code_for_retry() {
+    let mut acc = ChatCompletionsStreamAccumulator::new(
+        ProviderName::Together,
+        "m".to_string(),
+        TURN.to_string(),
+        false,
+        &[],
+    );
+    let mut emit = |_: StreamEvent| {};
+    let err = acc
+        .push_data_frame(
+            &json!({ "error": { "message": "upstream overloaded", "type": "server_error" } })
+                .to_string(),
+            &mut emit,
+        )
+        .expect_err("error chunk must fail the step");
+    assert_eq!(err.message, "Provider stream error: upstream overloaded");
+    assert_eq!(err.code.as_deref(), Some("server_error"));
+    assert!(err.is_retryable());
+
+    let err = acc
+        .push_data_frame(
+            &json!({ "error": { "message": "bad", "type": "server_error", "code": "invalid_request_error" } })
+                .to_string(),
+            &mut emit,
+        )
+        .expect_err("error chunk must fail the step");
+    assert_eq!(err.code.as_deref(), Some("invalid_request_error"));
+    assert!(!err.is_retryable());
+}
+
+#[test]
 fn success_finish_reasons_map_like_pi() {
     let cases = [
         ("stop", StopReason::Stop),
         ("end", StopReason::Stop),
+        ("eos", StopReason::Stop),
         ("length", StopReason::Length),
         ("tool_calls", StopReason::ToolUse),
         ("function_call", StopReason::ToolUse),

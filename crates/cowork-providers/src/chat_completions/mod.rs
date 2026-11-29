@@ -580,17 +580,44 @@ pub fn build_chat_completions_payload_with_options(
     if quirks.supports_reasoning_effort
         && let Some(effort) = requested_effort.as_deref()
     {
-        // NVIDIA strips `reasoning_effort` but needs the explicit "none" to turn thinking off.
-        if !reasoning_disabled || quirks.nvidia_payload_normalization {
+        if quirks.provider == ProviderName::Together {
+            // Together: `reasoning_effort` is low/medium/high; reasoning is turned off with
+            // `reasoning: { enabled: false }`.
+            if reasoning_disabled {
+                body.insert("reasoning".to_string(), json!({ "enabled": false }));
+            } else {
+                body.insert(
+                    "reasoning_effort".to_string(),
+                    Value::String(together_reasoning_effort(effort).to_string()),
+                );
+            }
+        } else if !reasoning_disabled {
             body.insert(
                 "reasoning_effort".to_string(),
                 Value::String(effort.to_string()),
             );
+        } else if quirks.nvidia_payload_normalization
+            || forwards_fireworks_reasoning_off(quirks.provider, model_id)
+        {
+            // NVIDIA strips `reasoning_effort` but needs the explicit "none" to turn thinking
+            // off; Fireworks documents `reasoning_effort: "none"` as its off switch.
+            body.insert(
+                "reasoning_effort".to_string(),
+                Value::String("none".to_string()),
+            );
         }
     }
 
-    if quirks.provider == ProviderName::Minimax && !reasoning_disabled {
-        body.insert("thinking".to_string(), json!({ "type": "adaptive" }));
+    if quirks.provider == ProviderName::Minimax {
+        // Thinking streams in `reasoning_content` (replayable) instead of inline `<think>`.
+        body.insert("reasoning_split".to_string(), Value::Bool(true));
+        // Omitting `thinking` leaves it on, so "none" must send `disabled` explicitly, except
+        // for MiniMax-M3.1-Flash, which always thinks and returns 400 for `disabled`.
+        if !reasoning_disabled {
+            body.insert("thinking".to_string(), json!({ "type": "adaptive" }));
+        } else if !minimax_model_always_thinks(model_id) {
+            body.insert("thinking".to_string(), json!({ "type": "disabled" }));
+        }
     }
 
     let raw = Value::Object(body);
@@ -599,6 +626,28 @@ pub fn build_chat_completions_payload_with_options(
     } else {
         raw
     }
+}
+
+/// Maps a requested effort onto Together's documented `low` / `medium` / `high`.
+fn together_reasoning_effort(effort: &str) -> &str {
+    match effort {
+        "minimal" | "light" | "low" => "low",
+        "high" | "xhigh" | "max" => "high",
+        other => other,
+    }
+}
+
+/// Fireworks / Fire Pass accept `reasoning_effort: "none"` except on Harmony (gpt-oss) models.
+fn forwards_fireworks_reasoning_off(provider: ProviderName, model_id: &str) -> bool {
+    matches!(provider, ProviderName::Fireworks | ProviderName::Firepass)
+        && !model_id.to_ascii_lowercase().contains("gpt-oss")
+}
+
+fn minimax_model_always_thinks(model_id: &str) -> bool {
+    model_id
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("minimax-m3.1-flash")
 }
 
 #[async_trait]

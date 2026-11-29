@@ -29,7 +29,7 @@ When adding a JSON-RPC method or notification:
 - `apps/mobile/` — Expo mobile app (React Native)
 - `packages/harness/` — dev harness, docs generation and checks
 - `test/` — Bun tests (`*.test.ts`, `*.test.tsx`)
-- `config/` — built-in defaults; model registry lives in `config/models/<provider>/`
+- `config/` — built-in defaults; model registry is `config/models/<provider>/` overlays on the models.dev snapshot `config/models-dev.json` (see `agent_docs/adding-models.md`)
 - `prompts/`, `skills/` — system + sub-agent prompts, bundled skills
 - `docs/` — architecture and protocol docs; `docs/harness/index.md` is the harness docs map
 

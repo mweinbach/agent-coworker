@@ -230,9 +230,36 @@ impl ProviderTransportError {
         }
     }
 
+    /// Error reported inside an already-accepted (2xx) stream: an SSE `error` event,
+    /// `response.failed`, an event-stream exception frame, or a stdio agent's error notification.
+    /// `code` is the provider's machine-readable error type (`overloaded_error`, `server_error`,
+    /// `rate_limit_exceeded`, `modelStreamErrorException`, ...). Transient codes are retryable
+    /// before first visible output, exactly like their HTTP equivalents, instead of depending on
+    /// the human-readable message matching the transient-message regex.
+    pub fn stream_error(code: Option<&str>, message: impl Into<String>) -> Self {
+        let code = code.map(str::trim).filter(|c| !c.is_empty());
+        Self {
+            status: None,
+            message: message.into(),
+            code: code.map(str::to_owned),
+            headers: HashMap::new(),
+            is_network_transient: code.is_some_and(is_transient_stream_error_code),
+            is_timeout: code.is_some_and(is_timeout_stream_error_code),
+            is_abort: false,
+        }
+    }
+
     /// Classifies whether this failure is eligible for pre-first-visible-token retry.
     pub fn is_retryable(&self) -> bool {
         if self.is_abort {
+            return false;
+        }
+        // Quota / spend-cap rejections arrive as 429s but never succeed on retry.
+        if self
+            .code
+            .as_deref()
+            .is_some_and(is_non_retryable_error_code)
+        {
             return false;
         }
         if let Some(flag) = self.header_ci("x-should-retry") {
@@ -267,6 +294,63 @@ impl ProviderTransportError {
             })
             .map(String::as_str)
     }
+}
+
+/// Lowercases and strips `_`/`-` so `rate_limit_exceeded`, `RATE-LIMIT-EXCEEDED` and
+/// `rateLimitExceeded` compare equal.
+fn normalize_error_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_timeout_stream_error_code(code: &str) -> bool {
+    matches!(
+        normalize_error_code(code).as_str(),
+        "gatewaytimeout" | "deadlineexceeded" | "timeout" | "requesttimeout"
+    )
+}
+
+/// Provider stream-error codes documented as transient (retry the request).
+fn is_transient_stream_error_code(code: &str) -> bool {
+    is_timeout_stream_error_code(code)
+        || matches!(
+            normalize_error_code(code).as_str(),
+            // Anthropic SSE `error.type`
+            "overloadederror"
+                | "overloaded"
+                | "apierror"
+                | "ratelimiterror"
+                // OpenAI Responses `response.failed` / `error` codes
+                | "servererror"
+                | "ratelimitexceeded"
+                // Gemini Interactions SSE `error.code`
+                | "toomanyrequests"
+                | "serviceunavailable"
+                | "unavailable"
+                | "aborted"
+                | "internal"
+                | "internalerror"
+                | "internalservererror"
+                // Bedrock ConverseStream exception frames
+                | "throttlingexception"
+                | "serviceunavailableexception"
+                | "internalserverexception"
+                | "modelstreamerrorexception"
+        )
+}
+
+/// Error codes that mean "this account cannot make the request until a human acts" (spend
+/// caps, exhausted prepaid quota). They usually arrive as 429 without `retry-after`.
+fn is_non_retryable_error_code(code: &str) -> bool {
+    matches!(
+        normalize_error_code(code).as_str(),
+        "insufficientquota"
+            | "enforcedspendlimitreached"
+            | "billinghardlimitreached"
+            | "billingnotactive"
+    )
 }
 
 fn is_rate_limit_or_transient_message(text: &str) -> bool {

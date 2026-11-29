@@ -394,6 +394,24 @@ fn validate_release(
     Ok(())
 }
 
+/// Google-operated hosts the official Antigravity updater manifest serves archives from.
+fn antigravity_download_url_is_allowlisted(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    matches!(
+        host.as_str(),
+        "storage.googleapis.com" | "dl.google.com" | "antigravity.google"
+    ) || host.ends_with(".antigravity.google")
+        || host.ends_with(".gvt1.com")
+}
+
 /// Latest release Cowork already knows about (env override, else the cached manifest).
 pub fn cached_antigravity_latest_version(
     cowork_home: &Path,
@@ -454,6 +472,16 @@ async fn fetch_antigravity_release(
     // Plain HTTP is only acceptable for a custom loopback/test manifest base; never for the
     // production updater, where an unverified download URL would defeat the checksum pin.
     validate_release(&release, opts.manifest_base_url.starts_with("http://"))?;
+    // The official updater only publishes Google-hosted archives; refuse anything else so a
+    // compromised or spoofed manifest cannot point the installer at an arbitrary host.
+    if opts.manifest_base_url.trim_end_matches('/') == DEFAULT_ANTIGRAVITY_MANIFEST_BASE_URL
+        && !antigravity_download_url_is_allowlisted(release.url.trim())
+    {
+        return Err(
+            "Antigravity ACP manifest returned a download URL outside Google's release hosts."
+                .to_owned(),
+        );
+    }
     release.version = release.version.trim().to_owned();
     release.url = release.url.trim().to_owned();
     release.sha512 = release.sha512.trim().to_owned();
@@ -681,26 +709,70 @@ fn cached_agy_version(path: &Path) -> Option<String> {
     version
 }
 
+/// Runs `agy --version` with a minimal environment (no inherited API keys or tokens) and kills
+/// the probe if it outlives ANTIGRAVITY_VERSION_PROBE_TIMEOUT.
 fn probe_agy_version(path: &Path) -> Option<String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let probe_path = path.to_owned();
-    std::thread::spawn(move || {
-        let output = std::process::Command::new(&probe_path)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output();
-        let parsed = output.ok().and_then(|out| {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            parse_version(&format!("{stdout}\n{stderr}"))
-        });
-        let _ = tx.send(parsed);
+    use std::io::Read as _;
+
+    let mut command = std::process::Command::new(path);
+    command
+        .arg("--version")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for key in [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SystemRoot",
+        "SYSTEMROOT",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "PATHEXT",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.by_ref().take(64 * 1024).read_to_end(&mut buf);
+        buf
     });
-    rx.recv_timeout(ANTIGRAVITY_VERSION_PROBE_TIMEOUT)
-        .ok()
-        .flatten()
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.by_ref().take(64 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + ANTIGRAVITY_VERSION_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    parse_version(&format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    ))
 }
 
 /// Finds a compatible agy (>= ANTIGRAVITY_MIN_ACP_VERSION) without ever executing an
@@ -923,6 +995,29 @@ mod tests {
             parse_version("v1.5.19-4821414830800896").as_deref(),
             Some("1.5.19")
         );
+    }
+
+    #[test]
+    fn download_url_allowlist_only_accepts_google_release_hosts() {
+        assert!(antigravity_download_url_is_allowlisted(
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19/darwin-arm/cli_mac_arm64.tar.gz"
+        ));
+        assert!(antigravity_download_url_is_allowlisted(
+            "https://dl.google.com/antigravity/cli.tar.gz"
+        ));
+        for rejected in [
+            "http://storage.googleapis.com/antigravity-public/cli.tar.gz",
+            "https://storage.googleapis.com.evil.example/cli.tar.gz",
+            "https://user@storage.googleapis.com/cli.tar.gz",
+            "https://evil.example/cli.tar.gz",
+            "https://127.0.0.1/cli.tar.gz",
+            "not a url",
+        ] {
+            assert!(
+                !antigravity_download_url_is_allowlisted(rejected),
+                "{rejected} must be rejected"
+            );
+        }
     }
 
     #[test]

@@ -641,7 +641,7 @@ async fn serves_all_17_provider_rpc_routes_and_3_openai_native_connector_routes(
     assert_eq!(openai_st["authorized"], true);
     assert_eq!(openai_st["savedApiKeyMasks"]["api_key"], "sk-p...9876");
     let google_st = statuses.iter().find(|s| s["provider"] == "google").unwrap();
-    assert_eq!(google_st["savedApiKeyMasks"]["exa_api_key"], "exa-...1234");
+    assert_eq!(google_st["savedApiKeyMasks"]["exa_api_key"], "****...34");
 
     // 7. auth/logout
     let logout_res = ws_rpc(

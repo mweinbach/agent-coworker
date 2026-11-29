@@ -277,3 +277,115 @@ async fn well_formed_function_call_still_completes() {
     });
     assert_eq!(args, Some(json!({"command": "ls"})));
 }
+
+#[tokio::test]
+async fn transient_in_stream_failures_are_retryable() {
+    let (result, _) = run(&[
+        created(),
+        json!({
+            "type": "response.failed",
+            "response": {
+                "id": "resp_1",
+                "status": "failed",
+                "error": {"code": "server_error", "message": "The server had an error."}
+            }
+        }),
+    ])
+    .await;
+    let err = result.expect_err("failed response fails the step");
+    assert_eq!(err.code.as_deref(), Some("server_error"));
+    assert!(err.is_retryable(), "{}", err.message);
+
+    let (result, _) = run(&[
+        created(),
+        json!({
+            "type": "error",
+            "error": {"type": "invalid_request_error", "code": "invalid_prompt", "message": "Bad prompt."}
+        }),
+    ])
+    .await;
+    let err = result.expect_err("error event fails the step");
+    assert!(!err.is_retryable(), "{}", err.message);
+}
+
+#[tokio::test]
+async fn program_and_program_output_pair_by_call_id() {
+    let (result, events) = run(&[
+        created(),
+        json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"id": "prog_1", "call_id": "call_prog_1", "type": "program", "code": ""}
+        }),
+        json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {"id": "prog_1", "call_id": "call_prog_1", "type": "program", "code": "return 1;", "fingerprint": "fp"}
+        }),
+        json!({
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": {"id": "prog_out_1", "call_id": "call_prog_1", "type": "program_output"}
+        }),
+        json!({
+            "type": "response.output_item.done",
+            "output_index": 1,
+            "item": {"id": "prog_out_1", "call_id": "call_prog_1", "type": "program_output", "result": "{\"n\":1}", "status": "incomplete"}
+        }),
+        completed("completed"),
+    ])
+    .await;
+    result.expect("program step completes");
+    let keys: Vec<(&str, &str)> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            StreamEvent::ToolCallStart { key, .. } => Some(("start", key.as_str())),
+            StreamEvent::ToolCallEnd { key, .. } => Some(("end", key.as_str())),
+            StreamEvent::ToolResult { key, .. } => Some(("result", key.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            ("start", "call_prog_1"),
+            ("end", "call_prog_1"),
+            ("result", "call_prog_1")
+        ]
+    );
+    let (payload, is_error) = events
+        .iter()
+        .find_map(|ev| match ev {
+            StreamEvent::ToolResult {
+                result, is_error, ..
+            } => Some((result.clone(), *is_error)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(payload, json!("{\"n\":1}"));
+    assert!(is_error, "an incomplete program run is an error");
+}
+
+#[tokio::test]
+async fn usage_cache_write_tokens_are_recorded() {
+    let (result, _) = run(&[
+        created(),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "status": "completed",
+                "usage": {
+                    "input_tokens": 100,
+                    "input_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 50},
+                    "output_tokens": 3,
+                    "total_tokens": 103
+                }
+            }
+        }),
+    ])
+    .await;
+    let usage = result.expect("step completes").usage;
+    assert_eq!(usage.cached_prompt_tokens, Some(40));
+    assert_eq!(usage.cache_write_prompt_tokens, Some(50));
+}

@@ -80,6 +80,7 @@ import opencodeZenClaudeSonnet45 from "../../config/models/opencode-zen/claude-s
 import opencodeZenClaudeSonnet46 from "../../config/models/opencode-zen/claude-sonnet-4-6.json";
 import opencodeZenDeepseekV4Flash from "../../config/models/opencode-zen/deepseek-v4-flash.json";
 import opencodeZenDeepseekV4FlashFree from "../../config/models/opencode-zen/deepseek-v4-flash-free.json";
+import opencodeZenDeepseekV4Pro from "../../config/models/opencode-zen/deepseek-v4-pro.json";
 import opencodeZenGemini31Pro from "../../config/models/opencode-zen/gemini-3.1-pro.json";
 import opencodeZenGemini35Flash from "../../config/models/opencode-zen/gemini-3.5-flash.json";
 import opencodeZenGemini3Flash from "../../config/models/opencode-zen/gemini-3-flash.json";
@@ -120,6 +121,7 @@ import togetherZaiOrgGlm5 from "../../config/models/together/zai-org-glm-5.json"
 import { MODEL_REGISTRY_PROVIDER_NAMES } from "../generated/providerSpecs";
 import { OPENAI_REASONING_EFFORT_VALUES } from "../shared/openaiCompatibleOptions";
 import type { ProviderName } from "../types";
+import { type ModelOverlay, resolveModelOverlay } from "./modelsDev";
 
 // Providers with a static model registry under config/models/<provider>/ (every provider in
 // config/providers.json except local-discovery ones such as LM Studio).
@@ -250,6 +252,7 @@ const RAW_MODEL_REGISTRY_ENTRIES = [
   opencodeZenGpt5Codex,
   opencodeZenGpt5Nano,
   opencodeZenGrokBuild01,
+  opencodeZenDeepseekV4Pro,
   opencodeZenDeepseekV4Flash,
   opencodeZenGlm51,
   opencodeZenGlm5,
@@ -308,9 +311,9 @@ function buildRegistry(entries: SupportedModel[]) {
   return { byProvider, byKey, defaults };
 }
 
-const MODEL_REGISTRY_ENTRIES = RAW_MODEL_REGISTRY_ENTRIES.map((entry) =>
-  supportedModelSchema.parse(entry),
-).sort((a, b) => a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id));
+const MODEL_REGISTRY_ENTRIES = (RAW_MODEL_REGISTRY_ENTRIES as readonly ModelOverlay[])
+  .map((entry) => supportedModelSchema.parse(resolveModelOverlay(entry)))
+  .sort((a, b) => a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id));
 const MODEL_REGISTRY = buildRegistry(MODEL_REGISTRY_ENTRIES);
 
 /**

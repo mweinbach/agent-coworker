@@ -21,7 +21,7 @@ use cowork_inference::{
 };
 use cowork_providers::bedrock::{
     BedrockAuthConfig, BedrockAuthMethod, BedrockConverseTransport, build_converse_request_body,
-    encode_eventstream_json_frame,
+    encode_eventstream_exception_frame, encode_eventstream_json_frame,
 };
 use cowork_providers::{ProviderStepRequest, ProviderStepResult, ProviderTransport};
 use serde_json::{Map, Value, json};
@@ -98,6 +98,19 @@ async fn run_step(
     base_url: &str,
     events: &mut Vec<StreamEvent>,
 ) -> Result<ProviderStepResult, ProviderTransportError> {
+    // Single attempt so a retryable failure surfaces directly instead of consuming later replies.
+    let policy = RequestPolicy {
+        max_attempts: 1,
+        ..RequestPolicy::default()
+    };
+    run_step_with_policy(base_url, events, policy).await
+}
+
+async fn run_step_with_policy(
+    base_url: &str,
+    events: &mut Vec<StreamEvent>,
+    policy: RequestPolicy,
+) -> Result<ProviderStepResult, ProviderTransportError> {
     let transport = BedrockConverseTransport::with_auth(BedrockAuthConfig {
         method_id: "api_key".into(),
         source: "test".into(),
@@ -112,11 +125,6 @@ async fn run_step(
             session_token: None,
         },
     });
-    // Single attempt so a retryable failure surfaces directly instead of consuming later replies.
-    let policy = RequestPolicy {
-        max_attempts: 1,
-        ..RequestPolicy::default()
-    };
     transport
         .stream_step(
             ProviderStepRequest {
@@ -173,6 +181,48 @@ fn message_start() -> (&'static str, Value) {
 
 fn message_stop(reason: &str) -> (&'static str, Value) {
     ("messageStop", json!({ "stopReason": reason }))
+}
+
+#[tokio::test]
+async fn mid_stream_model_stream_error_exception_is_retried() {
+    let exception =
+        encode_eventstream_exception_frame("modelStreamErrorException", "model stream failed")
+            .unwrap();
+    let ok = frames(&[
+        message_start(),
+        text_delta(0, "Recovered."),
+        block_stop(0),
+        message_stop("end_turn"),
+    ]);
+    let (base, state) = spawn_mock(vec![exception.clone(), ok]).await;
+    let mut events = Vec::new();
+    let policy = RequestPolicy {
+        max_attempts: 2,
+        base_delay_ms: 1,
+        max_retry_delay_ms: 1,
+        ..RequestPolicy::default()
+    };
+    let res = run_step_with_policy(&base, &mut events, policy)
+        .await
+        .expect("retried after modelStreamErrorException");
+    assert_eq!(state.lock().unwrap().bodies.len(), 2);
+    assert!(matches!(
+        res.assistant.content.as_slice(),
+        [ContentBlock::Text { text, .. }] if text == "Recovered."
+    ));
+
+    // The exception type is kept as the error code and classified as retryable.
+    let (base, _state) = spawn_mock(vec![exception]).await;
+    let err = run_step(&base, &mut Vec::new()).await.unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("modelStreamErrorException"));
+    assert!(err.is_retryable(), "{err:?}");
+
+    // A validation exception mid-stream stays terminal.
+    let invalid = encode_eventstream_exception_frame("validationException", "bad request").unwrap();
+    let (base, _state) = spawn_mock(vec![invalid]).await;
+    let err = run_step(&base, &mut Vec::new()).await.unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("validationException"));
+    assert!(!err.is_retryable(), "{err:?}");
 }
 
 #[tokio::test]
@@ -403,13 +453,20 @@ fn cache_points_follow_ts_model_predicate_and_retention() {
         "anthropic.claude-opus-4-1-20250805-v1:0",
         "anthropic.claude-3-7-sonnet-20250219-v1:0",
         "anthropic.claude-3-5-haiku-20241022-v1:0",
+        // Claude 5.x families and Nova support explicit cache checkpoints too.
+        "global.anthropic.claude-opus-5-5",
+        "us.anthropic.claude-haiku-5-5",
+        "anthropic.claude-mythos-5-2",
+        "anthropic.claude-fable-5",
+        "amazon.nova-pro-v1:0",
+        "us.amazon.nova-2-lite-v1:0",
     ] {
         let body = build_converse_request_body(model, "Sys", &user, &[], &empty);
         assert_eq!(cache_points(&body), 2, "{model}: {body}");
     }
     for model in [
         "anthropic.claude-3-5-sonnet-20240620-v1:0",
-        "amazon.nova-pro-v1:0",
+        "amazon.nova-premier-v1:0",
         "meta.llama3-70b-instruct-v1:0",
     ] {
         let body = build_converse_request_body(model, "Sys", &user, &[], &empty);
@@ -426,6 +483,17 @@ fn cache_points_follow_ts_model_predicate_and_retention() {
     assert_eq!(
         body["messages"][0]["content"][1],
         json!({ "cachePoint": { "type": "default", "ttl": "1h" } })
+    );
+
+    // Nova only supports the 5-minute TTL: `ttl` is omitted even for long retention.
+    let body = build_converse_request_body("amazon.nova-lite-v1:0", "Sys", &user, &[], &long);
+    assert_eq!(
+        body["system"][1],
+        json!({ "cachePoint": { "type": "default" } })
+    );
+    assert_eq!(
+        body["messages"][0]["content"][1],
+        json!({ "cachePoint": { "type": "default" } })
     );
 
     let mut none = Map::new();
@@ -526,6 +594,37 @@ fn thinking_signatures_only_replay_to_the_same_claude_model() {
             { "reasoningContent": { "redactedContent": "cmVkYWN0ZWQ=" } }
         ])
     );
+
+    // Claude 5 `display: "omitted"` blocks have empty text and only a signature: replayed
+    // unchanged to the same model, dropped for any other model.
+    let opus5 = "global.anthropic.claude-opus-5-5";
+    let omitted = assistant_content(
+        opus5,
+        thinking_message(
+            Some("bedrock"),
+            Some(opus5),
+            vec![signed_thinking("", "sig-omitted")],
+        ),
+    );
+    assert_eq!(
+        omitted,
+        json!([{ "reasoningContent": { "reasoningText": { "text": "", "signature": "sig-omitted" } } }])
+    );
+    let omitted_foreign = build_converse_request_body(
+        MODEL,
+        "",
+        &[
+            text_message(MessageRole::User, "hi"),
+            thinking_message(
+                Some("bedrock"),
+                Some(opus5),
+                vec![signed_thinking("", "sig-omitted")],
+            ),
+        ],
+        &[],
+        &Map::new(),
+    );
+    assert_eq!(omitted_foreign["messages"].as_array().unwrap().len(), 1);
 
     // Same Claude model but unsigned reasoning: visible text, never an unsigned reasoning block.
     let unsigned = assistant_content(

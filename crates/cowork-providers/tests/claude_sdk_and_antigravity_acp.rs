@@ -13,7 +13,7 @@ use axum::http::{Response, StatusCode};
 use axum::routing::get;
 use cowork_inference::{
     CanonicalMessage, ContentBlock, MediaKind, MediaSource, MessageRole, ProviderContinuationState,
-    ProviderOpaqueMeta, RequestPolicy, StepBudget, StreamEvent,
+    ProviderOpaqueMeta, RequestPolicy, StepBudget, StopReason, StreamEvent,
 };
 use cowork_providers::antigravity_acp::{
     AntigravityAcpInstallOptions, AntigravityAcpTransport, AntigravityProxyAuth,
@@ -195,6 +195,12 @@ async fn claude_sdk_installer_verifies_sha256_and_fails_closed_on_tampering() {
     assert_eq!(
         spawn_env.get("ANTHROPIC_BASE_URL").map(String::as_str),
         Some("http://127.0.0.1:43210")
+    );
+    assert_eq!(
+        spawn_env
+            .get("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST")
+            .map(String::as_str),
+        Some("1")
     );
     assert_eq!(
         spawn_env.get("CLAUDE_CODE_OAUTH_TOKEN").map(String::as_str),
@@ -1372,7 +1378,7 @@ for line in sys.stdin:
             _ => None,
         })
         .unwrap();
-    assert_eq!(full_text, "Checking files...Final answer.");
+    assert_eq!(full_text, "Checking files...\n\nFinal answer.");
 }
 
 #[cfg(unix)]
@@ -1555,7 +1561,18 @@ for line in sys.stdin:
     assert_eq!(api_json["has_oauth"], json!(false));
     assert!(api_args.contains(&"--print"));
     assert!(api_args.contains(&"--bare"));
-    assert!(!api_args.contains(&"--setting-sources"));
+    // `--bare` still reads repository settings files, so API-key runs restrict setting sources
+    // and pin the permission mode too.
+    let api_src_idx = api_args
+        .iter()
+        .position(|&a| a == "--setting-sources")
+        .expect("--setting-sources flag must be passed for API keys");
+    assert_eq!(api_args[api_src_idx + 1], "user");
+    let api_mode_idx = api_args
+        .iter()
+        .position(|&a| a == "--permission-mode")
+        .expect("--permission-mode flag must be passed for API keys");
+    assert_eq!(api_args[api_mode_idx + 1], "default");
     assert!(api_args.contains(&"--strict-mcp-config"));
     assert!(api_args.contains(&"--disable-slash-commands"));
     let settings_idx = api_args
@@ -1612,6 +1629,11 @@ for line in sys.stdin:
         .position(|&a| a == "--setting-sources")
         .expect("--setting-sources flag must be passed for OAuth tokens");
     assert_eq!(oauth_args[src_idx + 1], "user");
+    let oauth_mode_idx = oauth_args
+        .iter()
+        .position(|&a| a == "--permission-mode")
+        .expect("--permission-mode flag must be passed for OAuth tokens");
+    assert_eq!(oauth_args[oauth_mode_idx + 1], "default");
     assert!(oauth_args.contains(&"--strict-mcp-config"));
     assert!(oauth_args.contains(&"--disable-slash-commands"));
     let oauth_settings_idx = oauth_args
@@ -2340,7 +2362,7 @@ for line in sys.stdin:
                 "call_text": call_body["result"]["content"][0]["text"],
                 "unauth_call_code": unauth_call_code,
                 "unauth_call_err": unauth_call_body["error"]["code"],
-                "system_prompt_has_note": "--append-system-prompt" in args and "mcp__cowork__taskUpdate" in args[args.index("--append-system-prompt") + 1],
+                "system_prompt_has_note": "--append-system-prompt" not in args and "--append-system-prompt-file" in args and "mcp__cowork__taskUpdate" in open(args[args.index("--append-system-prompt-file") + 1]).read(),
             })
 
         emit({"type": "system", "subtype": "init", "session_id": "claude-mcp-1"})
@@ -3063,4 +3085,307 @@ for line in sys.stdin:
         0,
         "native WebFetch must be denied before reaching the approval handler, and bridged webFetch executes via MCP"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_sdk_retries_stale_resume_with_replay_and_maps_result_metadata() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let runs_log = tmp.path().join("runs.log");
+    let script_path = tmp.path().join("mock-claude-stale.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+runs_log = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs.log")
+with open(runs_log, "a") as fh:
+    fh.write(("resume" if "--resume" in args else "fresh") + "\n")
+if "--resume" in args:
+    sys.stderr.write("No conversation found with session ID: " + args[args.index("--resume") + 1] + "\n")
+    sys.exit(1)
+
+prompt_file = args[args.index("--append-system-prompt-file") + 1] if "--append-system-prompt-file" in args else None
+prompt_text = open(prompt_file).read() if prompt_file else None
+prompt_mode = oct(os.stat(prompt_file).st_mode & 0o777) if prompt_file else None
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "control_request" and msg.get("request", {}).get("subtype") == "initialize":
+        emit({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": {}}})
+    elif msg.get("type") == "user":
+        texts = [b.get("text", "") for b in msg["message"]["content"]]
+        payload = json.dumps({
+            "effort": args[args.index("--effort") + 1] if "--effort" in args else None,
+            "prompt_text": prompt_text,
+            "prompt_mode": prompt_mode,
+            "inline_prompt": "--append-system-prompt" in args,
+            "replayed": any("Prior conversation context" in t for t in texts),
+            "max_thinking": os.environ.get("MAX_THINKING_TOKENS"),
+        })
+        emit({"type": "system", "subtype": "init", "session_id": "claude-stale-1"})
+        for idx, text in enumerate(["Step one.", payload]):
+            emit({"type": "stream_event", "event": {"type": "content_block_start", "index": idx, "content_block": {"type": "text"}}})
+            emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": text}}})
+            emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": idx}})
+        emit({
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "session_id": "claude-stale-1",
+            "stop_reason": "max_tokens",
+            "result": payload,
+            "usage": {"input_tokens": 5, "output_tokens": 5},
+            "modelUsage": {
+                "claude-opus-4-8": {"inputTokens": 100, "outputTokens": 20, "cacheReadInputTokens": 30, "cacheCreationInputTokens": 4},
+                "claude-haiku-4-5": {"inputTokens": 7, "outputTokens": 3, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
+            },
+        })
+        break
+"#;
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("HOME".into(), tmp.path().to_string_lossy().into_owned());
+    env.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+    let mut transport = ClaudeSdkTransport::with_env(env);
+    transport.command_override = Some((script_path.to_string_lossy().into_owned(), Vec::new()));
+
+    let options_with = |effort: &str| {
+        let mut provider_options = Map::new();
+        provider_options.insert("claude-sdk".into(), json!({ "reasoningEffort": effort }));
+        provider_options.insert("cwd".into(), json!(tmp.path().to_string_lossy()));
+        provider_options
+    };
+    let request = |messages: Vec<CanonicalMessage>,
+                   continuation: Option<ProviderContinuationState>,
+                   effort: &str| ProviderStepRequest {
+        model_id: "claude-opus-4-8".to_owned(),
+        base_url: None,
+        api_key: Some("sk-ant-api03-test".to_owned()),
+        extra_headers: HashMap::new(),
+        system_prompt: "Be concise.".to_owned(),
+        messages,
+        tools: Vec::new(),
+        authorized_tool_names: None,
+        provider_options: options_with(effort),
+        continuation,
+        policy: RequestPolicy::default(),
+        turn_id: "turn-stale".to_owned(),
+    };
+    let payload_of = |res: &cowork_providers::ProviderStepResult| -> Value {
+        let text = res
+            .assistant
+            .content
+            .iter()
+            .find_map(|b| match b {
+                ContentBlock::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let (first, payload) = text
+            .split_once("\n\n")
+            .expect("text from separate content blocks is paragraph-separated");
+        assert_eq!(first, "Step one.");
+        serde_json::from_str(payload).unwrap()
+    };
+    let budget = StepBudget::unbounded(Some(CancellationToken::new()));
+
+    let res1 = transport
+        .stream_step(
+            request(vec![user_msg("Hello")], None, "xhigh"),
+            &budget,
+            &mut |_| {},
+        )
+        .await
+        .expect("fresh turn succeeds");
+    let p1 = payload_of(&res1);
+    assert_eq!(p1["effort"], json!("xhigh"));
+    assert_eq!(p1["prompt_text"], json!("Be concise."));
+    assert_eq!(p1["prompt_mode"], json!("0o600"));
+    assert_eq!(p1["inline_prompt"], json!(false));
+    assert_eq!(p1["max_thinking"], Value::Null);
+    assert_eq!(res1.assistant.stop_reason, Some(StopReason::Length));
+    // modelUsage totals (main loop + subagents) win over main-loop-only usage on fresh runs.
+    assert_eq!(res1.usage.prompt_tokens, 107 + 30 + 4);
+    assert_eq!(res1.usage.completion_tokens, 23);
+    assert_eq!(res1.usage.cached_prompt_tokens, Some(30));
+    assert_eq!(res1.usage.cache_write_prompt_tokens, Some(4));
+
+    // The stored session is gone: the resumed run fails before any output and is retried once
+    // without --resume, replaying the full history.
+    let res2 = transport
+        .stream_step(
+            request(
+                vec![
+                    user_msg("Hello"),
+                    res1.assistant.clone(),
+                    user_msg("Follow up"),
+                ],
+                res1.continuation.clone(),
+                "xhigh",
+            ),
+            &budget,
+            &mut |_| {},
+        )
+        .await
+        .expect("stale resume falls back to full replay");
+    assert_eq!(payload_of(&res2)["replayed"], json!(true));
+    assert_eq!(
+        std::fs::read_to_string(&runs_log).unwrap(),
+        "fresh\nresume\nfresh\n"
+    );
+    assert!(res2.continuation.is_some());
+
+    let res3 = transport
+        .stream_step(
+            request(vec![user_msg("Hi")], None, "none"),
+            &budget,
+            &mut |_| {},
+        )
+        .await
+        .expect("thinking-disabled turn succeeds");
+    let p3 = payload_of(&res3);
+    assert_eq!(p3["effort"], Value::Null);
+    assert_eq!(p3["max_thinking"], json!("0"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_acp_uses_config_options_grants_allow_once_only_and_maps_refusal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let script_path = tmp.path().join("mock-acp-config.py");
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+set_model_calls = 0
+config_sets = []
+config_options = [
+    {"id": "mdl", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-3.1-pro",
+     "options": [{"value": "gemini-3.1-pro", "name": "Pro"},
+                 {"group": "next", "name": "Next", "options": [{"value": "gemini-4-neon", "name": "Neon"}]}]},
+    {"id": "effort_sel", "name": "Thinking", "category": "thought_level", "type": "select", "currentValue": "low",
+     "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params", {})
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "acp-cfg-1", "configOptions": config_options}})
+    elif method == "session/set_model":
+        set_model_calls += 1
+        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "Method not found"}})
+    elif method == "session/set_config_option":
+        config_sets.append(params.get("configId") + ":" + str(params.get("value")))
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": config_options}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        chosen = []
+        for rid, options in [
+            (9101, [{"optionId": "opt-always", "name": "Always allow", "kind": "allow_always"},
+                    {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"}]),
+            (9102, [{"optionId": "opt-always", "name": "Always allow", "kind": "allow_always"},
+                    {"optionId": "opt-reject-always", "name": "Never", "kind": "reject_always"}]),
+        ]:
+            send({"jsonrpc": "2.0", "id": rid, "method": "session/request_permission",
+                  "params": {"sessionId": sid, "toolCall": {"toolCallId": "tc-%d" % rid, "title": "custom_tool"}, "options": options}})
+            resp = json.loads(sys.stdin.readline().strip())
+            outcome = resp["result"]["outcome"]
+            chosen.append(outcome.get("optionId", outcome.get("outcome")))
+        reply = "cfg=%s;set_model=%d;perms=%s" % (",".join(config_sets), set_model_calls, ",".join(chosen))
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {
+            "stopReason": "refusal",
+            "usage": {"inputTokens": 50, "outputTokens": 5, "totalTokens": 55, "cachedReadTokens": 20, "cachedWriteTokens": 3},
+        }})
+        break
+"#;
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("HOME".into(), tmp.path().to_string_lossy().into_owned());
+    env.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+    let handler = Arc::new(TestApprovalHandler {
+        allow: true,
+        calls: AtomicUsize::new(0),
+    });
+    let mut transport = AntigravityAcpTransport::with_env_and_handler(env, Some(handler.clone()));
+    transport.command_override = Some((script_path.to_string_lossy().into_owned(), Vec::new()));
+
+    let mut provider_options = Map::new();
+    provider_options.insert(
+        "antigravity-acp".into(),
+        json!({ "reasoningEffort": "high" }),
+    );
+    provider_options.insert("cwd".into(), json!(tmp.path().to_string_lossy()));
+    let req = ProviderStepRequest {
+        model_id: "gemini-4-neon".to_owned(),
+        base_url: None,
+        api_key: Some("gem-key".to_owned()),
+        extra_headers: HashMap::new(),
+        system_prompt: String::new(),
+        messages: vec![user_msg("Hello")],
+        tools: Vec::new(),
+        authorized_tool_names: None,
+        provider_options,
+        continuation: None,
+        policy: RequestPolicy::default(),
+        turn_id: "turn-acp-config".to_owned(),
+    };
+    let budget = StepBudget::unbounded(Some(CancellationToken::new()));
+    let res = transport
+        .stream_step(req, &budget, &mut |_| {})
+        .await
+        .expect("ACP turn succeeds");
+
+    assert_eq!(handler.calls.load(Ordering::Relaxed), 2);
+    let text = res
+        .assistant
+        .content
+        .iter()
+        .find_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    // Model and thought level go through the advertised config option IDs (no legacy
+    // session/set_model); approvals only ever select allow_once, else a reject option.
+    assert_eq!(
+        text,
+        "cfg=mdl:gemini-4-neon,effort_sel:high;set_model=0;perms=opt-once,opt-reject-always"
+    );
+    assert_eq!(res.assistant.stop_reason, Some(StopReason::Error));
+    assert!(
+        res.continuation.is_none(),
+        "a refused prompt is dropped from the agent session, so it must not be resumed"
+    );
+    assert_eq!(res.usage.prompt_tokens, 50);
+    assert_eq!(res.usage.completion_tokens, 5);
+    assert_eq!(res.usage.cached_prompt_tokens, Some(20));
+    assert_eq!(res.usage.cache_write_prompt_tokens, Some(3));
 }

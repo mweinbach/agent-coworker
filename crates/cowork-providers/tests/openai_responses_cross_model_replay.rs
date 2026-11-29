@@ -177,9 +177,18 @@ async fn run_step(
     model_id: &str,
     messages: Vec<CanonicalMessage>,
 ) -> (Result<(), ProviderTransportError>, Vec<Value>) {
+    run_step_with_effort(reply, model_id, messages, "high").await
+}
+
+async fn run_step_with_effort(
+    reply: String,
+    model_id: &str,
+    messages: Vec<CanonicalMessage>,
+    effort: &str,
+) -> (Result<(), ProviderTransportError>, Vec<Value>) {
     let (base_url, mock) = spawn_mock(reply).await;
     let mut opts = Map::new();
-    opts.insert("reasoningEffort".to_string(), json!("high"));
+    opts.insert("reasoningEffort".to_string(), json!(effort));
     let result = OpenAiResponsesTransport::new()
         .stream_step(
             ProviderStepRequest {
@@ -493,4 +502,107 @@ async fn same_model_tool_call_id_is_replayed_verbatim_for_call_and_result() {
     assert_eq!(call["call_id"], "call_abc_");
     assert_eq!(call["id"], "fc_abc");
     assert_eq!(output["call_id"], "call_abc_");
+}
+
+async fn request_body_for_effort(model_id: &str, effort: &str) -> Value {
+    let (result, requests) =
+        run_step_with_effort(completed_reply(), model_id, vec![user("u1", "hi")], effort).await;
+    result.expect("mock Responses request succeeds");
+    requests.into_iter().next().unwrap()
+}
+
+fn has_juice_hint(body: &Value) -> bool {
+    body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["role"] == "developer" && item.to_string().contains("# Juice: 0"))
+}
+
+#[tokio::test]
+async fn reasoning_effort_none_is_sent_on_models_that_support_it() {
+    // GPT-5.5 defaults to `medium`: omitting `reasoning` would still reason.
+    for model in ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.2"] {
+        let body = request_body_for_effort(model, "none").await;
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort": "none"}),
+            "{model}: {body}"
+        );
+        assert!(!has_juice_hint(&body), "{model}: {body}");
+    }
+    // GPT-5 Mini has no `none` effort: `reasoning` stays omitted with the `# Juice: 0` hint.
+    let body = request_body_for_effort("gpt-5-mini", "none").await;
+    assert!(body.get("reasoning").is_none(), "{body}");
+    assert!(has_juice_hint(&body), "{body}");
+}
+
+#[tokio::test]
+async fn unsupported_reasoning_efforts_clamp_to_nearest_supported() {
+    for (model, requested, expected) in [
+        ("gpt-5.4-pro", "low", "medium"),
+        ("gpt-5.4-pro", "minimal", "medium"),
+        ("gpt-5.2-pro", "max", "xhigh"),
+        ("gpt-5.4", "minimal", "low"),
+        ("gpt-5.5", "minimal", "low"),
+        ("gpt-5.4-nano", "xhigh", "xhigh"),
+        ("gpt-5-mini", "xhigh", "high"),
+        ("gpt-5-mini", "minimal", "minimal"),
+    ] {
+        let body = request_body_for_effort(model, requested).await;
+        assert_eq!(
+            body["reasoning"]["effort"], expected,
+            "{model} {requested}: {body}"
+        );
+    }
+}
+
+/// Assistant turn whose tool call was made by a `program` item (`caller` recorded), plus the
+/// matching tool result carrying the copied `openaiCaller` (`turn_runner` parity).
+fn programmatic_tool_pair(model: &str) -> (CanonicalMessage, CanonicalMessage) {
+    let caller = json!({"type": "program", "caller_id": "call_prog_1"});
+    let mut extra = Map::new();
+    extra.insert("openaiCaller".to_string(), caller);
+    let mut assistant = assistant_tool_call("openai", model, "call_1|fc_item_1");
+    if let Some(ContentBlock::ToolCall { provider_meta, .. }) = assistant.content.first_mut() {
+        provider_meta.extra = extra.clone();
+    }
+    let mut result = tool_result();
+    if let Some(ContentBlock::ToolResult { provider_meta, .. }) = result.content.first_mut() {
+        provider_meta.extra = extra;
+    }
+    (assistant, result)
+}
+
+async fn replay_programmatic_pair(history_model: &str) -> (Value, Value) {
+    let (assistant, result) = programmatic_tool_pair(history_model);
+    let (step, requests) = run_step(
+        completed_reply(),
+        "gpt-5.5",
+        vec![user("u1", "pwd?"), assistant, result, user("u2", "again")],
+    )
+    .await;
+    step.expect("mock Responses request succeeds");
+    let input = requests[0]["input"].as_array().unwrap().clone();
+    let find = |kind: &str| {
+        input
+            .iter()
+            .find(|item| item["type"] == kind)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {kind}: {input:#?}"))
+    };
+    (find("function_call"), find("function_call_output"))
+}
+
+#[tokio::test]
+async fn program_caller_is_replayed_only_for_same_model_history() {
+    let (call, output) = replay_programmatic_pair("gpt-5.5").await;
+    assert_eq!(call["caller"]["caller_id"], "call_prog_1", "{call}");
+    assert_eq!(output["caller"]["caller_id"], "call_prog_1", "{output}");
+
+    // Cross-model: the `program` item and `function_call.caller` are dropped, so the output must
+    // not reference a program the request no longer contains.
+    let (call, output) = replay_programmatic_pair("gpt-5.4").await;
+    assert!(call.get("caller").is_none(), "{call}");
+    assert!(output.get("caller").is_none(), "{output}");
 }

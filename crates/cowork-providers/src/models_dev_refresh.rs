@@ -1,0 +1,209 @@
+//! Runtime refresh of the models.dev catalog (`cowork_config::models_dev`).
+//!
+//! Once a day the server downloads `https://models.dev/api.json` (a plain anonymous GET; no user
+//! or account data is sent), trims it to the mapped providers, validates it against the bundled
+//! snapshot and installs it for this process and the next start
+//! (`~/.cowork/cache/models-dev.json`). `COWORK_MODELS_DEV_REFRESH=0` disables the download; the
+//! bundled snapshot and any earlier cache still apply.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use cowork_config::AiCoworkerPaths;
+use cowork_config::models_dev::{
+    MODELS_DEV_API_URL, install_models_dev_catalog, is_models_dev_cache_fresh,
+    is_models_dev_refresh_disabled, load_models_dev_cache, parse_models_dev_api,
+    read_models_dev_cache_sync, write_models_dev_cache_sync,
+};
+use reqwest::StatusCode;
+use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH, USER_AGENT};
+
+use crate::sse::build_http_client;
+
+/// Overrides the catalog URL (tests and mirrors): must be `https://…` or a loopback `http://`.
+pub const MODELS_DEV_URL_ENV: &str = "COWORK_MODELS_DEV_URL";
+const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a refresh did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelsDevRefreshOutcome {
+    /// `COWORK_MODELS_DEV_REFRESH` turned the download off.
+    Disabled,
+    /// The cached catalog is younger than the TTL.
+    Fresh,
+    /// models.dev answered 304; the cached catalog was re-stamped.
+    NotModified,
+    /// A new catalog was downloaded and installed.
+    Updated { models: usize },
+    /// The download or validation failed; the previous catalog stays in effect.
+    Failed(String),
+}
+
+fn catalog_url(env: &HashMap<String, String>) -> String {
+    env.get(MODELS_DEV_URL_ENV)
+        .map(|u| u.trim().to_owned())
+        .filter(|u| {
+            u.starts_with("https://")
+                || u.starts_with("http://127.0.0.1")
+                || u.starts_with("http://localhost")
+                || u.starts_with("http://[::1]")
+        })
+        .unwrap_or_else(|| MODELS_DEV_API_URL.to_owned())
+}
+
+/// Loads the cached catalog, then downloads a newer one when the cache is stale.
+pub async fn refresh_models_dev_catalog(
+    paths: &AiCoworkerPaths,
+    env: &HashMap<String, String>,
+) -> ModelsDevRefreshOutcome {
+    let paths_c = paths.clone();
+    let cached = tokio::task::spawn_blocking(move || {
+        load_models_dev_cache(&paths_c);
+        read_models_dev_cache_sync(&paths_c)
+    })
+    .await
+    .ok()
+    .flatten();
+    if is_models_dev_refresh_disabled(env) {
+        return ModelsDevRefreshOutcome::Disabled;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if cached
+        .as_ref()
+        .is_some_and(|c| is_models_dev_cache_fresh(c, now_ms))
+    {
+        return ModelsDevRefreshOutcome::Fresh;
+    }
+    match fetch(paths, env, cached).await {
+        Ok(outcome) => outcome,
+        Err(err) => ModelsDevRefreshOutcome::Failed(err),
+    }
+}
+
+async fn fetch(
+    paths: &AiCoworkerPaths,
+    env: &HashMap<String, String>,
+    cached: Option<cowork_config::models_dev::ModelsDevSnapshot>,
+) -> Result<ModelsDevRefreshOutcome, String> {
+    let client = build_http_client().map_err(|e| e.to_string())?;
+    let mut req = client
+        .get(catalog_url(env))
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, "cowork-models-catalog")
+        .timeout(FETCH_TIMEOUT);
+    if let Some(etag) = cached.as_ref().and_then(|c| c.etag.as_deref()) {
+        req = req.header(IF_NONE_MATCH, etag);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let now = cowork_config::now_iso();
+    if resp.status() == StatusCode::NOT_MODIFIED {
+        let Some(mut snapshot) = cached else {
+            return Err("models.dev answered 304 without a cached catalog".into());
+        };
+        snapshot.fetched_at = Some(now);
+        persist_and_install(paths, snapshot).await?;
+        return Ok(ModelsDevRefreshOutcome::NotModified);
+    }
+    if !resp.status().is_success() {
+        return Err(format!(
+            "models.dev catalog request failed: {}",
+            resp.status()
+        ));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_PAYLOAD_BYTES as u64)
+    {
+        return Err("models.dev catalog is too large".into());
+    }
+    let etag = resp
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let body = resp.bytes().await.map_err(|e| e.to_string())?;
+    if body.len() > MAX_PAYLOAD_BYTES {
+        return Err("models.dev catalog is too large".into());
+    }
+    let raw = String::from_utf8_lossy(&body).into_owned();
+    let snapshot = tokio::task::spawn_blocking(move || parse_models_dev_api(&raw, now, etag))
+        .await
+        .map_err(|e| e.to_string())??;
+    let models = snapshot.model_count();
+    persist_and_install(paths, snapshot).await?;
+    Ok(ModelsDevRefreshOutcome::Updated { models })
+}
+
+async fn persist_and_install(
+    paths: &AiCoworkerPaths,
+    snapshot: cowork_config::models_dev::ModelsDevSnapshot,
+) -> Result<(), String> {
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || {
+        cowork_config::models_dev::validate_models_dev_catalog(&snapshot)
+            .map_err(|e| e.to_string())?;
+        write_models_dev_cache_sync(&paths, &snapshot).map_err(|e| e.to_string())?;
+        install_models_dev_catalog(snapshot).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_url_override_requires_https_or_loopback() {
+        let mut env = HashMap::new();
+        assert_eq!(catalog_url(&env), MODELS_DEV_API_URL);
+        env.insert(
+            MODELS_DEV_URL_ENV.into(),
+            "http://evil.example/api.json".into(),
+        );
+        assert_eq!(catalog_url(&env), MODELS_DEV_API_URL);
+        env.insert(
+            MODELS_DEV_URL_ENV.into(),
+            "http://127.0.0.1:9/api.json".into(),
+        );
+        assert_eq!(catalog_url(&env), "http://127.0.0.1:9/api.json");
+    }
+
+    #[tokio::test]
+    async fn disabled_refresh_does_not_touch_the_network() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = HashMap::new();
+        env.insert(
+            cowork_config::models_dev::MODELS_DEV_REFRESH_ENV.into(),
+            "0".into(),
+        );
+        // An unroutable override would fail if it were fetched.
+        env.insert(
+            MODELS_DEV_URL_ENV.into(),
+            "http://127.0.0.1:9/api.json".into(),
+        );
+        let paths = cowork_config::get_ai_coworker_paths(Some(home.path()), &env);
+        assert_eq!(
+            refresh_models_dev_catalog(&paths, &env).await,
+            ModelsDevRefreshOutcome::Disabled
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_catalog_reports_failure_and_keeps_bundle() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = HashMap::new();
+        env.insert(
+            MODELS_DEV_URL_ENV.into(),
+            "http://127.0.0.1:9/api.json".into(),
+        );
+        let paths = cowork_config::get_ai_coworker_paths(Some(home.path()), &env);
+        let outcome = refresh_models_dev_catalog(&paths, &env).await;
+        assert!(
+            matches!(outcome, ModelsDevRefreshOutcome::Failed(_)),
+            "{outcome:?}"
+        );
+        assert!(read_models_dev_cache_sync(&paths).is_none());
+    }
+}

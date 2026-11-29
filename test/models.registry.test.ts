@@ -93,9 +93,10 @@ describe("model registry invariants", () => {
       defaultEffort: "high",
       availableEfforts: ["none", "low", "medium", "high", "xhigh"],
     });
+    // GPT-5 mini predates `none` (added with GPT-5.1); models.dev lists minimal..high.
     expect(reasoningConfigForProviderModel("openai", "gpt-5-mini")).toEqual({
       defaultEffort: "high",
-      availableEfforts: ["none", "minimal", "low", "medium", "high"],
+      availableEfforts: ["minimal", "low", "medium", "high"],
     });
     expect(reasoningConfigForProviderModel("codex-cli", "gpt-5.4")).toEqual({
       defaultEffort: "high",

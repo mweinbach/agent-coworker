@@ -28,8 +28,8 @@ use crate::transport::{
 };
 
 pub use auth::{
-    BedrockAuthConfig, BedrockAuthMethod, is_aws_owned_endpoint_host, mask_bedrock_field_values,
-    percent_encode_bedrock_model_id, resolve_bedrock_auth_config,
+    BedrockAuthConfig, BedrockAuthMethod, bedrock_region_from_endpoint, is_aws_owned_endpoint_host,
+    mask_bedrock_field_values, percent_encode_bedrock_model_id, resolve_bedrock_auth_config,
     should_use_explicit_bedrock_endpoint, sign_bedrock_request, try_resolve_bedrock_auth_config,
     try_resolve_bedrock_auth_config_with_profile,
 };
@@ -321,26 +321,127 @@ impl BedrockConverseTransport {
     }
 }
 
-fn is_claude_adaptive_model(model_id: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeFamily {
+    Opus,
+    Sonnet,
+    Haiku,
+    Fable,
+    Mythos,
+}
+
+/// Family and version of a Bedrock Claude model id, inference profile id or foundation-model
+/// ARN: `anthropic.claude-opus-5-5`, `us.anthropic.claude-haiku-4-5-20251001-v1:0` (new-style
+/// `claude-<family>-<major>[-<minor>]`) or `anthropic.claude-3-7-sonnet-20250219-v1:0` (old-style
+/// `claude-<major>[-<minor>]-<family>`). Date stamps and `v1` suffixes are not versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClaudeModelVersion {
+    pub family: ClaudeFamily,
+    pub major: u32,
+    pub minor: u32,
+}
+
+pub(crate) fn parse_claude_model(model_id: &str) -> Option<ClaudeModelVersion> {
     let lower = model_id.to_ascii_lowercase();
-    lower.contains("claude-opus-4-6")
-        || lower.contains("claude-sonnet-4-6")
-        || lower.contains("claude-opus-4-7")
-        || lower.contains("claude-sonnet-4-7")
-        || lower.contains("claude-opus-4-8")
-        || lower.contains("claude-sonnet-4-8")
-        || lower.contains("claude-opus-5")
-        || lower.contains("claude-sonnet-5")
-        || lower.contains("claude-fable-5")
+    let rest = &lower[lower.find("claude-")? + "claude-".len()..];
+    let tokens: Vec<&str> = rest.split(['-', ':', '/', '@']).collect();
+    let family = |t: &str| match t {
+        "opus" => Some(ClaudeFamily::Opus),
+        "sonnet" => Some(ClaudeFamily::Sonnet),
+        "haiku" => Some(ClaudeFamily::Haiku),
+        "fable" => Some(ClaudeFamily::Fable),
+        "mythos" => Some(ClaudeFamily::Mythos),
+        _ => None,
+    };
+    let small_num = |t: Option<&&str>| {
+        t.filter(|t| (1..=2).contains(&t.len()) && t.chars().all(|c| c.is_ascii_digit()))
+            .and_then(|t| t.parse::<u32>().ok())
+    };
+    if let Some(family) = family(tokens.first()?) {
+        let major = small_num(tokens.get(1))?;
+        let minor = small_num(tokens.get(2)).unwrap_or(0);
+        return Some(ClaudeModelVersion {
+            family,
+            major,
+            minor,
+        });
+    }
+    let major = small_num(tokens.first())?;
+    let (minor, family_token) = match small_num(tokens.get(1)) {
+        Some(minor) => (minor, tokens.get(2)?),
+        None => (0, tokens.get(1)?),
+    };
+    Some(ClaudeModelVersion {
+        family: family(family_token)?,
+        major,
+        minor,
+    })
+}
+
+/// Adaptive thinking (`thinking.type: "adaptive"` + `output_config.effort`): every Claude 5+
+/// model, plus Opus / Sonnet 4.6 and later 4.x releases
+/// (https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-adaptive-thinking.html).
+fn is_claude_adaptive_model(model_id: &str) -> bool {
+    parse_claude_model(model_id).is_some_and(|m| {
+        m.major >= 5
+            || (m.major == 4
+                && m.minor >= 6
+                && matches!(m.family, ClaudeFamily::Opus | ClaudeFamily::Sonnet))
+    })
+}
+
+/// `output_config.effort: "xhigh"`: Claude 5+ and Opus 4.7 / 4.8 (not Opus / Sonnet 4.6).
+fn claude_supports_xhigh_effort(model_id: &str) -> bool {
+    parse_claude_model(model_id).is_some_and(|m| {
+        m.major >= 5 || (m.major == 4 && m.minor >= 7 && m.family == ClaudeFamily::Opus)
+    })
+}
+
+/// Claude 5+ models think adaptively when the request omits `thinking`; earlier models do not.
+fn claude_thinks_by_default(model_id: &str) -> bool {
+    parse_claude_model(model_id).is_some_and(|m| m.major >= 5)
+}
+
+/// Whether reasoning effort `none` can turn thinking off. Claude 4.x (and older) models do not
+/// think unless asked. On Claude 5+ `thinking.type: "disabled"` is accepted only by Opus 5,
+/// Sonnet 5 and Haiku 5.x; Opus / Sonnet 5.5, Fable and Mythos reject it with a 400
+/// ("Thinking configuration by model" in the adaptive-thinking doc).
+fn claude_can_disable_thinking(model_id: &str) -> bool {
+    parse_claude_model(model_id).is_some_and(|m| {
+        m.major < 5
+            || match m.family {
+                ClaudeFamily::Haiku => m.major == 5,
+                ClaudeFamily::Opus | ClaudeFamily::Sonnet => m.major == 5 && m.minor == 0,
+                ClaudeFamily::Fable | ClaudeFamily::Mythos => false,
+            }
+    })
+}
+
+/// Reasoning efforts a Bedrock Claude model accepts (`None` for non-Claude or non-thinking
+/// models); shared by discovery and request building.
+pub(crate) fn bedrock_claude_reasoning_efforts(model_id: &str) -> Option<Vec<&'static str>> {
+    let mut efforts = Vec::new();
+    if is_claude_adaptive_model(model_id) {
+        if claude_can_disable_thinking(model_id) {
+            efforts.push("none");
+        }
+        efforts.extend(["low", "medium", "high"]);
+        if claude_supports_xhigh_effort(model_id) {
+            efforts.push("xhigh");
+        }
+        efforts.push("max");
+    } else if is_claude_budgeted_thinking_model(model_id) {
+        efforts.extend(["none", "low", "medium", "high"]);
+    } else {
+        return None;
+    }
+    Some(efforts)
 }
 
 fn is_claude_budgeted_thinking_model(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    (lower.contains("claude-3-7-sonnet")
-        || lower.contains("claude-opus-4")
-        || lower.contains("claude-sonnet-4")
-        || lower.contains("claude-haiku-4-5"))
-        && !is_claude_adaptive_model(&lower)
+    parse_claude_model(model_id).is_some_and(|m| {
+        (m.major == 3 && m.minor == 7 && m.family == ClaudeFamily::Sonnet) || m.major == 4
+    }) && !is_claude_adaptive_model(model_id)
 }
 
 /// pi-ai `simple-options` `MIN_ANSWER_TOKENS`: tokens always left for the answer when a thinking
@@ -367,9 +468,17 @@ fn bedrock_thinking_budget_for_level(level: &str, custom: Option<&Map<String, Va
     }
 }
 
-/// `model.maxTokens` for a budgeted Claude model on Bedrock: the pi-ai 1.0.1 `amazon-bedrock`
-/// catalog values, falling back to TS `getBedrockPiModel`'s 8 192 for ids it does not list.
+/// `model.maxTokens` for a budgeted Claude model on Bedrock: the models.dev output limit, else the
+/// pi-ai 1.0.1 `amazon-bedrock` catalog values, falling back to TS `getBedrockPiModel`'s 8 192.
 fn bedrock_claude_model_max_tokens(model_id: &str) -> u64 {
+    if let Some(max) = cowork_config::models_dev::model_capabilities(
+        cowork_config::ProviderName::Bedrock,
+        model_id,
+    )
+    .and_then(|caps| caps.max_output_tokens)
+    {
+        return max;
+    }
     let lower = model_id.to_ascii_lowercase();
     if lower.contains("claude-opus-4-1") {
         32_000
@@ -445,6 +554,56 @@ fn bedrock_image_block(mime_type: &str, data: &str) -> Value {
     })
 }
 
+/// Converse `DocumentBlock.format` for a MIME type
+/// (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_DocumentBlock.html).
+fn bedrock_document_format(mime_type: &str) -> Option<&'static str> {
+    let mime = mime_type.split(';').next().unwrap_or("").trim();
+    Some(match mime.to_ascii_lowercase().as_str() {
+        "application/pdf" => "pdf",
+        "text/csv" => "csv",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "text/html" => "html",
+        "text/plain" => "txt",
+        "text/markdown" | "text/x-markdown" => "md",
+        _ => return None,
+    })
+}
+
+/// Converse content block for a media attachment in a user message or tool result: native
+/// `image` / `document` blocks for base64 images and supported document formats, otherwise a
+/// visible text placeholder so the model knows an attachment was not delivered. Document names
+/// are neutral (`Document N`, unique per request) because the name is model-visible.
+fn bedrock_media_block(kind: MediaKind, source: &MediaSource, document_count: &mut usize) -> Value {
+    if let MediaSource::Base64 { mime_type, data } = source {
+        match kind {
+            MediaKind::Image => return bedrock_image_block(mime_type, data),
+            MediaKind::Document => {
+                if let Some(format) = bedrock_document_format(mime_type) {
+                    *document_count += 1;
+                    return json!({
+                        "document": {
+                            "format": format,
+                            "name": format!("Document {document_count}"),
+                            "source": { "bytes": data }
+                        }
+                    });
+                }
+            }
+            MediaKind::Audio | MediaKind::Video => {}
+        }
+    }
+    let mime = source.mime_type().unwrap_or("unknown type");
+    json!({
+        "text": format!(
+            "[{} attachment ({mime}) omitted: not supported by Amazon Bedrock Converse]",
+            kind.as_wire_str()
+        )
+    })
+}
+
 /// Prompt-cache retention for Bedrock `cachePoint` blocks (TS `resolveCacheRetention`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BedrockCacheRetention {
@@ -474,17 +633,42 @@ fn resolve_bedrock_cache_retention(provider_options: &Map<String, Value>) -> Bed
     })
 }
 
-/// TS `supportsPromptCaching`: Claude 4.x, Claude 3.7 Sonnet and Claude 3.5 Haiku; non-Claude
-/// models only when `AWS_BEDROCK_FORCE_CACHE=1`.
-fn bedrock_supports_prompt_caching(model_id: &str) -> bool {
+/// Which explicit `cachePoint` checkpoints a model accepts in Converse
+/// (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BedrockPromptCaching {
+    Unsupported,
+    /// Claude: `system`, `messages` and `tools`; 5-minute and 1-hour TTLs.
+    WithTtl,
+    /// Amazon Nova: `system` and `messages`; 5-minute TTL only, so `ttl` must be omitted
+    /// (sending it can fail with a `ValidationException`).
+    DefaultTtlOnly,
+}
+
+/// Claude 4+ (every Claude 4.x / 5.x family), Claude 3.7 Sonnet and Claude 3.5 Haiku, and the
+/// Nova models with explicit caching (Pro, Lite, Micro, Nova 2 Lite); other models only when
+/// `AWS_BEDROCK_FORCE_CACHE=1`.
+fn bedrock_prompt_caching(model_id: &str) -> BedrockPromptCaching {
     let id = model_id.to_ascii_lowercase();
-    if !id.contains("claude") {
-        return std::env::var("AWS_BEDROCK_FORCE_CACHE").as_deref() == Ok("1");
+    if let Some(m) = parse_claude_model(&id) {
+        let supported = m.major >= 4
+            || (m.major == 3 && m.minor == 7 && m.family == ClaudeFamily::Sonnet)
+            || (m.major == 3 && m.minor == 5 && m.family == ClaudeFamily::Haiku);
+        if supported {
+            return BedrockPromptCaching::WithTtl;
+        }
     }
-    id.contains("-4-")
-        || id.contains("-4.")
-        || id.contains("claude-3-7-sonnet")
-        || id.contains("claude-3-5-haiku")
+    if ["nova-pro-", "nova-lite-", "nova-micro-", "nova-2-lite-"]
+        .iter()
+        .any(|family| id.contains(&format!("amazon.{family}")))
+    {
+        return BedrockPromptCaching::DefaultTtlOnly;
+    }
+    if std::env::var("AWS_BEDROCK_FORCE_CACHE").as_deref() == Ok("1") {
+        BedrockPromptCaching::WithTtl
+    } else {
+        BedrockPromptCaching::Unsupported
+    }
 }
 
 /// TS `supportsThinkingSignature`: only Anthropic Claude models accept `reasoningText.signature`.
@@ -508,8 +692,8 @@ fn is_same_bedrock_model(msg: &CanonicalMessage, model_id: &str) -> bool {
     provider_matches && api_matches && msg.model.as_deref() == Some(model_id)
 }
 
-fn bedrock_cache_point(retention: BedrockCacheRetention) -> Value {
-    if retention == BedrockCacheRetention::Long {
+fn bedrock_cache_point(retention: BedrockCacheRetention, caching: BedrockPromptCaching) -> Value {
+    if retention == BedrockCacheRetention::Long && caching == BedrockPromptCaching::WithTtl {
         json!({ "cachePoint": { "type": "default", "ttl": "1h" } })
     } else {
         json!({ "cachePoint": { "type": "default" } })
@@ -563,19 +747,21 @@ pub fn build_converse_request_body(
 ) -> Value {
     let mut body = Map::new();
     let cache_retention = resolve_bedrock_cache_retention(provider_options);
-    let use_cache_points =
-        cache_retention != BedrockCacheRetention::None && bedrock_supports_prompt_caching(model_id);
+    let prompt_caching = bedrock_prompt_caching(model_id);
+    let use_cache_points = cache_retention != BedrockCacheRetention::None
+        && prompt_caching != BedrockPromptCaching::Unsupported;
     let supports_signature = bedrock_supports_thinking_signature(model_id);
 
     if !system_prompt.trim().is_empty() {
         let mut system = vec![json!({ "text": system_prompt.trim() })];
         if use_cache_points {
-            system.push(bedrock_cache_point(cache_retention));
+            system.push(bedrock_cache_point(cache_retention, prompt_caching));
         }
         body.insert("system".to_string(), Value::Array(system));
     }
 
     let mut wire_messages: Vec<Value> = Vec::new();
+    let mut document_count = 0usize;
     let push_user_blocks = |wire_messages: &mut Vec<Value>, blocks: Vec<Value>| {
         if blocks.is_empty() {
             return;
@@ -599,12 +785,8 @@ pub fn build_converse_request_body(
                         ContentBlock::Text { text, .. } if !text.is_empty() => {
                             content.push(json!({ "text": text }));
                         }
-                        ContentBlock::Media {
-                            kind: MediaKind::Image,
-                            source: MediaSource::Base64 { mime_type, data },
-                            ..
-                        } => {
-                            content.push(bedrock_image_block(mime_type, data));
+                        ContentBlock::Media { kind, source, .. } => {
+                            content.push(bedrock_media_block(*kind, source, &mut document_count));
                         }
                         _ => {}
                     }
@@ -636,6 +818,21 @@ pub fn build_converse_request_body(
                                 continue;
                             }
                             if text.trim().is_empty() {
+                                // Claude 5 defaults to `display: "omitted"`: the block carries only
+                                // a signature and must be passed back unchanged to the same model.
+                                if same_model
+                                    && supports_signature
+                                    && let Some(sig) = signature
+                                        .as_deref()
+                                        .or(provider_meta.anthropic_thinking_signature.as_deref())
+                                        .filter(|s| !s.trim().is_empty())
+                                {
+                                    content.push(json!({
+                                        "reasoningContent": {
+                                            "reasoningText": { "text": text, "signature": sig }
+                                        }
+                                    }));
+                                }
                                 continue;
                             }
                             if !same_model {
@@ -705,23 +902,22 @@ pub fn build_converse_request_body(
                             })
                             .collect::<Vec<_>>()
                             .join("\n");
-                        // Keep image parts as native image blocks so vision
-                        // models see the pixels, not just the text label.
-                        let images: Vec<Value> = parts
+                        // Keep image / document parts as native blocks so the model sees
+                        // the content, not just the text label.
+                        let media: Vec<Value> = parts
                             .iter()
                             .filter_map(|p| match p {
-                                ToolResultPart::Media {
-                                    kind: MediaKind::Image,
-                                    source: MediaSource::Base64 { mime_type, data },
-                                } => Some(bedrock_image_block(mime_type, data)),
-                                _ => None,
+                                ToolResultPart::Media { kind, source } => {
+                                    Some(bedrock_media_block(*kind, source, &mut document_count))
+                                }
+                                ToolResultPart::Text { .. } => None,
                             })
                             .collect();
-                        let mut result_content = Vec::with_capacity(images.len() + 1);
-                        if !text.is_empty() || images.is_empty() {
+                        let mut result_content = Vec::with_capacity(media.len() + 1);
+                        if !text.is_empty() || media.is_empty() {
                             result_content.push(json!({ "text": text }));
                         }
-                        result_content.extend(images);
+                        result_content.extend(media);
                         content.push(json!({
                             "toolResult": {
                                 "toolUseId": normalize_bedrock_tool_id(tool_call_id),
@@ -741,7 +937,7 @@ pub fn build_converse_request_body(
         && last.get("role").and_then(Value::as_str) == Some("user")
         && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
     {
-        content.push(bedrock_cache_point(cache_retention));
+        content.push(bedrock_cache_point(cache_retention, prompt_caching));
     }
     body.insert("messages".to_string(), Value::Array(wire_messages));
 
@@ -780,13 +976,15 @@ pub fn build_converse_request_body(
     // a nested `bedrock` alias wins over any top-level alias.
     const EFFORT_KEYS: [&str; 4] = ["reasoningEffort", "reasoning_effort", "effort", "reasoning"];
     let nested = provider_options.get("bedrock").and_then(Value::as_object);
-    let effort = EFFORT_KEYS
+    let raw_effort = EFFORT_KEYS
         .iter()
         .find_map(|k| nested.and_then(|sub| sub.get(*k)))
         .or_else(|| EFFORT_KEYS.iter().find_map(|k| provider_options.get(*k)))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "none" && *s != "off");
+        .filter(|s| !s.is_empty());
+    let thinking_off = raw_effort.is_some_and(|s| s == "none" || s == "off");
+    let effort = raw_effort.filter(|_| !thinking_off);
 
     let mut max_tokens = read_bedrock_opt(provider_options, "maxTokens")
         .or_else(|| read_bedrock_opt(provider_options, "max_tokens"))
@@ -794,37 +992,69 @@ pub fn build_converse_request_body(
         .and_then(Value::as_u64);
 
     let mut additional = Map::new();
-    if let Some(eff) = effort {
-        let lower_eff = eff.to_ascii_lowercase();
-        if is_claude_adaptive_model(model_id) {
-            // TS `streamSimpleBedrock` returns before `adjustMaxTokensForThinking` for adaptive
-            // models: `maxTokens` passes through untouched. Clamp standardized efforts to
-            // Anthropic adaptive levels (`low`/`medium`/`high`/`max`).
-            let mapped = match lower_eff.as_str() {
+    if is_claude_adaptive_model(model_id) {
+        // TS `streamSimpleBedrock` returns before `adjustMaxTokensForThinking` for adaptive
+        // models: `maxTokens` passes through untouched. Claude 5+ defaults to
+        // `display: "omitted"` (empty thinking text), so request summarized reasoning.
+        let adaptive = json!({ "type": "adaptive", "display": "summarized" });
+        if thinking_off {
+            // Claude 4.6-4.8 run without thinking when `thinking` is omitted. Claude 5+ think by
+            // default: disable it where the model allows, else keep the reasoning visible.
+            if claude_thinks_by_default(model_id) {
+                let thinking = if claude_can_disable_thinking(model_id) {
+                    json!({ "type": "disabled" })
+                } else {
+                    adaptive
+                };
+                additional.insert("thinking".to_string(), thinking);
+            }
+        } else if effort.is_some() || claude_thinks_by_default(model_id) {
+            // Clamp standardized efforts to Anthropic adaptive levels
+            // (`low`/`medium`/`high`/`xhigh`/`max`); `xhigh` falls back to `max` where the
+            // model does not accept it.
+            let mapped = effort.and_then(|eff| match eff.to_ascii_lowercase().as_str() {
                 "minimal" | "light" | "low" => Some("low"),
                 "medium" => Some("medium"),
                 "high" => Some("high"),
+                "xhigh" if claude_supports_xhigh_effort(model_id) => Some("xhigh"),
                 "xhigh" | "max" => Some("max"),
                 _ => None,
-            };
-            additional.insert("thinking".to_string(), json!({ "type": "adaptive" }));
+            });
+            additional.insert("thinking".to_string(), adaptive);
             if let Some(mapped) = mapped {
                 additional.insert("output_config".to_string(), json!({ "effort": mapped }));
             }
-        } else if is_claude_budgeted_thinking_model(model_id) {
-            let custom_budgets =
-                read_bedrock_opt(provider_options, "thinkingBudgets").and_then(Value::as_object);
-            let adjusted = adjust_bedrock_max_tokens_for_thinking(
-                max_tokens.unwrap_or_else(|| bedrock_claude_model_max_tokens(model_id)),
-                bedrock_claude_model_max_tokens(model_id),
-                bedrock_thinking_budget_for_level(&lower_eff, custom_budgets),
-            );
-            max_tokens = Some(adjusted.max_tokens);
-            additional.insert(
-                "thinking".to_string(),
-                json!({ "type": "enabled", "budget_tokens": adjusted.thinking_budget }),
-            );
         }
+    } else if let Some(eff) = effort
+        && is_claude_budgeted_thinking_model(model_id)
+    {
+        let lower_eff = eff.to_ascii_lowercase();
+        let custom_budgets =
+            read_bedrock_opt(provider_options, "thinkingBudgets").and_then(Value::as_object);
+        let adjusted = adjust_bedrock_max_tokens_for_thinking(
+            max_tokens.unwrap_or_else(|| bedrock_claude_model_max_tokens(model_id)),
+            bedrock_claude_model_max_tokens(model_id),
+            bedrock_thinking_budget_for_level(&lower_eff, custom_budgets),
+        );
+        max_tokens = Some(adjusted.max_tokens);
+        additional.insert(
+            "thinking".to_string(),
+            json!({ "type": "enabled", "budget_tokens": adjusted.thinking_budget }),
+        );
+    }
+    let thinking_enabled = additional
+        .get("thinking")
+        .is_some_and(|t| t.get("type").and_then(Value::as_str) != Some("disabled"));
+
+    // Claude rejects forced tool use (`any` / a named tool) while thinking is on; only `auto`
+    // (or omitting tools) is accepted.
+    if thinking_enabled
+        && let Some(choice) = body
+            .get_mut("toolConfig")
+            .and_then(|config| config.get_mut("toolChoice"))
+        && choice.get("auto").is_none()
+    {
+        *choice = json!({ "auto": {} });
     }
 
     let mut inference_cfg = Map::new();
@@ -832,7 +1062,7 @@ pub fn build_converse_request_body(
         inference_cfg.insert("maxTokens".to_string(), json!(max_tokens));
     }
     // Bedrock rejects custom `temperature` when Claude thinking is enabled.
-    if !additional.contains_key("thinking")
+    if !thinking_enabled
         && let Some(temp) =
             read_bedrock_opt(provider_options, "temperature").and_then(Value::as_f64)
         && temp.is_finite()
@@ -930,7 +1160,7 @@ impl ProviderTransport for BedrockConverseTransport {
         budget: &StepBudget,
         on_event: &mut StreamEventCallback<'_>,
     ) -> Result<ProviderStepResult, ProviderTransportError> {
-        let auth_cfg = self.resolve_auth(&request)?;
+        let mut auth_cfg = self.resolve_auth(&request)?;
         let explicit_endpoint = request.base_url.as_deref().filter(|u| {
             should_use_explicit_bedrock_endpoint(
                 u,
@@ -953,6 +1183,13 @@ impl ProviderTransport for BedrockConverseTransport {
             return Err(ProviderTransportError::protocol(
                 "Bedrock API-key authentication is only sent to amazonaws.com endpoints; configure AWS SigV4 credentials to use a custom Bedrock endpoint.",
             ));
+        }
+        // With no configured region, SigV4 must use the region of an explicit regional runtime
+        // endpoint (incl. VPC endpoints) rather than the `us-east-1` fallback.
+        if !auth_cfg.has_configured_region
+            && let Some(region) = explicit_endpoint.and_then(bedrock_region_from_endpoint)
+        {
+            auth_cfg.region = region;
         }
         let base_url = explicit_endpoint.map(|u| u.trim_end_matches('/').to_string());
         let base_url = match base_url {
@@ -1098,11 +1335,14 @@ impl ProviderTransport for BedrockConverseTransport {
                                     } else {
                                         None
                                     };
-                                    let mut err = ProviderTransportError::protocol(format!(
-                                        "Bedrock {exception_type}: {message}"
-                                    ));
+                                    // `stream_error` records the exception type and marks the
+                                    // documented transient ones (incl. modelStreamErrorException)
+                                    // retryable before first visible output.
+                                    let mut err = ProviderTransportError::stream_error(
+                                        Some(&exception_type),
+                                        format!("Bedrock {exception_type}: {message}"),
+                                    );
                                     err.status = status;
-                                    err.code = Some(exception_type);
                                     return Err(err);
                                 }
                                 BedrockDecodedEvent::Event {

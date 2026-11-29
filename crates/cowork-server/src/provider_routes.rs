@@ -811,8 +811,13 @@ impl ServerRuntimeState {
                 .start_challenge(oauth_cfg)
                 .await
                 .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.message))?;
-            self.oauth_challenges_by_provider
-                .insert((provider, method_id.to_owned()), ch.challenge_id.clone());
+            // A new authorize supersedes the previous one: drop it so its listeners close.
+            if let Some(previous) = self
+                .oauth_challenges_by_provider
+                .insert((provider, method_id.to_owned()), ch.challenge_id.clone())
+            {
+                self.oauth_manager.cancel_challenge(&previous);
+            }
             return Ok(json!({
                 "event": {
                     "type": "provider_auth_challenge",

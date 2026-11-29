@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::sse::build_http_client;
+use crate::sse::{MAX_ERROR_BODY_BYTES, build_http_client, read_body_capped};
 
 const CALLBACK_WAIT_TIMEOUT_SECS: u64 = 180;
 const TOKEN_HTTP_TIMEOUT_SECS: u64 = 30;
@@ -366,9 +366,27 @@ impl PkceOAuthManager {
         Self::default()
     }
 
+    /// Starts a PKCE challenge. A challenge that is never completed (or cancelled) expires after
+    /// the callback wait timeout, which aborts its loopback listeners.
     pub async fn start_challenge(
         &self,
         config: PkceOAuthConfig,
+    ) -> Result<OAuthPkceChallenge, ProviderTransportError> {
+        self.start_challenge_with_ttl(config, Duration::from_secs(CALLBACK_WAIT_TIMEOUT_SECS))
+            .await
+    }
+
+    /// Drops a pending challenge (aborting its loopback listeners). Returns whether it existed;
+    /// a challenge already being completed is no longer pending.
+    pub fn cancel_challenge(&self, challenge_id: &str) -> bool {
+        let removed = self.challenges.lock().remove(challenge_id);
+        removed.is_some()
+    }
+
+    async fn start_challenge_with_ttl(
+        &self,
+        config: PkceOAuthConfig,
+        ttl: Duration,
     ) -> Result<OAuthPkceChallenge, ProviderTransportError> {
         let (code_verifier, code_challenge) = generate_pkce_s256_pair();
         let state = generate_oauth_state();
@@ -462,6 +480,17 @@ impl PkceOAuthManager {
                 server_tasks,
             },
         );
+
+        // `complete_challenge` removes the entry before waiting, so this only reaps abandoned ones.
+        let challenges = Arc::downgrade(&self.challenges);
+        let expiring_id = challenge_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            if let Some(challenges) = challenges.upgrade() {
+                let expired = challenges.lock().remove(&expiring_id);
+                drop(expired);
+            }
+        });
 
         Ok(OAuthPkceChallenge {
             challenge_id,
@@ -581,7 +610,7 @@ async fn exchange_oauth_token(
 
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_body_capped(resp, MAX_ERROR_BODY_BYTES).await;
         return Err(ProviderTransportError::http(
             status.as_u16(),
             format!(
@@ -638,6 +667,55 @@ mod tests {
         .await
         .map(|(port, _v4, v6)| (port, v6.is_some()));
         (result, ports.into_inner())
+    }
+
+    #[tokio::test]
+    async fn abandoned_challenges_expire_and_release_their_listeners() {
+        let mgr = PkceOAuthManager::new();
+        let config = PkceOAuthConfig {
+            client_id: "client".into(),
+            authorize_url: "https://auth.example.com/authorize".into(),
+            token_url: "http://127.0.0.1:9/oauth/token".into(),
+            scopes: Vec::new(),
+            advertised_redirect_host: "127.0.0.1".into(),
+            callback_path: "/oauth/callback".into(),
+            mode: OAuthMode::Auto,
+            resource: None,
+        };
+        let ch = mgr
+            .start_challenge_with_ttl(config, Duration::from_millis(100))
+            .await
+            .unwrap();
+        let port = ch.bound_port.unwrap();
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+        );
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(mgr.challenges.lock().len(), 0, "challenge must expire");
+        let mut closed = false;
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+            {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(closed, "expired challenge must abort its loopback listener");
+        let err = mgr
+            .complete_challenge(&ch.challenge_id, None, None)
+            .await
+            .expect_err("expired challenge is unknown");
+        assert!(
+            err.message.contains("Unknown or expired"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

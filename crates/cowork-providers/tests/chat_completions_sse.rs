@@ -174,6 +174,22 @@ async fn splits_minimax_inline_think_tags_across_arbitrary_chunk_boundaries() {
     assert_eq!(acc_think, "secret plan");
     assert_eq!(acc_vis, "Hello  world with <thinker> tag and trailing <thi");
 
+    // Prose that merely starts with `<think ` is not a tag and stays visible.
+    let prose = "Let me <think about it, a > b, then answer.";
+    let batch = split_think_tagged_text(prose);
+    assert_eq!(batch.visible_text, prose);
+    assert!(batch.thinking_text.is_empty());
+    let mut state = ThinkTagSplitState::default();
+    let mut vis = String::new();
+    for ch in prose.chars() {
+        vis.push_str(&split_think_tagged_text_chunk(&mut state, &ch.to_string()).visible_text);
+    }
+    vis.push_str(&flush_think_tag_split_state(&mut state).visible_text);
+    assert_eq!(vis, prose);
+    let batch = split_think_tagged_text("<think >inner</think>out");
+    assert_eq!(batch.thinking_text, "inner");
+    assert_eq!(batch.visible_text, "out");
+
     let batch = split_think_tagged_text("<THINK>\nstep 1\n</THINK>Final answer.");
     assert_eq!(batch.thinking_text, "\nstep 1\n");
     assert_eq!(batch.visible_text, "Final answer.");
@@ -394,10 +410,17 @@ fn minimax_and_nvidia_reasoning_effort_respect_disable() {
     let mut opts = Map::new();
     opts.insert("minimax".into(), json!({ "reasoningEffort": "none" }));
     let body = build_chat_completions_payload(&minimax, "MiniMax-M3", "sys", &[], &[], &opts);
+    // Omitted `thinking` means on for MiniMax, so "none" must send `disabled`.
+    assert_eq!(body["thinking"]["type"], json!("disabled"));
+    assert_eq!(body["reasoning_split"], json!(true));
+    // MiniMax-M3.1-Flash always thinks and rejects `disabled`.
+    let body =
+        build_chat_completions_payload(&minimax, "MiniMax-M3.1-Flash", "sys", &[], &[], &opts);
     assert!(body.get("thinking").is_none());
     opts.insert("minimax".into(), json!({ "reasoningEffort": "high" }));
     let body = build_chat_completions_payload(&minimax, "MiniMax-M3", "sys", &[], &[], &opts);
     assert_eq!(body["thinking"]["type"], json!("adaptive"));
+    assert_eq!(body["reasoning_split"], json!(true));
 
     let nvidia = ProviderQuirks::for_provider(ProviderName::Nvidia).unwrap();
     let mut opts = Map::new();
@@ -427,6 +450,48 @@ fn minimax_and_nvidia_reasoning_effort_respect_disable() {
 }
 
 #[test]
+fn together_and_fireworks_reasoning_effort_controls() {
+    let together = ProviderQuirks::for_provider(ProviderName::Together).unwrap();
+    let mut opts = Map::new();
+    opts.insert("together".into(), json!({ "reasoningEffort": "xhigh" }));
+    let body = build_chat_completions_payload(&together, "m", "sys", &[], &[], &opts);
+    assert_eq!(body["reasoning_effort"], json!("high"));
+    assert!(body.get("reasoning").is_none());
+    opts.insert("together".into(), json!({ "reasoningEffort": "none" }));
+    let body = build_chat_completions_payload(&together, "m", "sys", &[], &[], &opts);
+    assert_eq!(body["reasoning"], json!({ "enabled": false }));
+    assert!(body.get("reasoning_effort").is_none());
+
+    for provider in [ProviderName::Fireworks, ProviderName::Firepass] {
+        let quirks = ProviderQuirks::for_provider(provider).unwrap();
+        let mut opts = Map::new();
+        opts.insert(
+            provider.as_str().into(),
+            json!({ "reasoningEffort": "off" }),
+        );
+        let body = build_chat_completions_payload(
+            &quirks,
+            "accounts/fireworks/models/kimi-k2p6",
+            "sys",
+            &[],
+            &[],
+            &opts,
+        );
+        assert_eq!(body["reasoning_effort"], json!("none"));
+        // Harmony (gpt-oss) models reject "none".
+        let body = build_chat_completions_payload(
+            &quirks,
+            "accounts/fireworks/models/gpt-oss-120b",
+            "sys",
+            &[],
+            &[],
+            &opts,
+        );
+        assert!(body.get("reasoning_effort").is_none());
+    }
+}
+
+#[test]
 fn normalizes_nvidia_payload_and_together_opencode_baseten_quirks() {
     // 1. NVIDIA payload normalization
     let raw_nvidia = json!({
@@ -439,9 +504,9 @@ fn normalizes_nvidia_payload_and_together_opencode_baseten_quirks() {
         "chat_template_kwargs": { "custom_flag": 1 }
     });
     let norm = normalize_nvidia_chat_completions_body(raw_nvidia);
+    assert_eq!(norm["max_tokens"], json!(4096));
     for forbidden in [
         "store",
-        "max_tokens",
         "max_completion_tokens",
         "reasoning_budget",
         "reasoning_effort",
@@ -454,6 +519,13 @@ fn normalizes_nvidia_payload_and_together_opencode_baseten_quirks() {
     }
     assert_eq!(norm["chat_template_kwargs"]["custom_flag"], json!(1));
     assert_eq!(norm["chat_template_kwargs"]["enable_thinking"], json!(true));
+    // `max_tokens` is clamped to the model's documented ceiling (32768 for Nemotron 3 Super).
+    let clamped = normalize_nvidia_chat_completions_body(json!({
+        "model": "nvidia/nemotron-3-super-120b-a12b",
+        "max_completion_tokens": 100_000,
+    }));
+    assert_eq!(clamped["max_tokens"], json!(32_768));
+    assert!(clamped.get("max_completion_tokens").is_none());
 
     // An explicit effort of none/off must disable NVIDIA thinking instead of forcing it on.
     let off = normalize_nvidia_chat_completions_body(json!({ "reasoning_effort": "none" }));
@@ -500,7 +572,7 @@ fn normalizes_nvidia_payload_and_together_opencode_baseten_quirks() {
     let together_quirks = ProviderQuirks::for_provider(ProviderName::Together).unwrap();
     assert!(!together_quirks.supports_store);
     assert!(!together_quirks.supports_developer_role);
-    assert!(!together_quirks.supports_reasoning_effort);
+    assert!(together_quirks.supports_reasoning_effort);
 
     let schema = json!({
         "type": "object",

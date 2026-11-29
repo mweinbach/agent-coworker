@@ -1,0 +1,6 @@
+{
+  "id": "deepseek-v4-pro",
+  "provider": "opencode-zen",
+  "promptTemplate": "system.md",
+  "isDefault": true
+}

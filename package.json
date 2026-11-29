@@ -26,6 +26,8 @@
     "docs:check": "bun packages/harness/src/check_docs.ts",
     "providers:generate": "bun packages/harness/src/generate_provider_specs.ts",
     "providers:check": "bun packages/harness/src/generate_provider_specs.ts --check",
+    "models:sync": "bun packages/harness/src/sync_models_dev.ts",
+    "models:check": "bun packages/harness/src/sync_models_dev.ts --check",
     "harness:run": "bun packages/harness/src/run_raw_agent_loops.ts",
     "test": "bun scripts/run_tests.ts",
     "clean": "bun scripts/clean.ts",

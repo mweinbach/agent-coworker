@@ -155,3 +155,24 @@ fn tool_choice_without_tools_sends_no_tool_config() {
     let body = build_converse_request_body(MODEL, "System", &[], &[], &opts);
     assert!(body.get("toolConfig").is_none(), "body: {body}");
 }
+
+#[test]
+fn forced_tool_choice_falls_back_to_auto_while_claude_thinks() {
+    for choice in [json!("any"), json!({ "type": "tool", "name": "read_file" })] {
+        let body = body_for(json!({ "bedrock": { "toolChoice": choice, "reasoning": "high" } }));
+        assert_eq!(
+            body["toolConfig"]["toolChoice"],
+            json!({ "auto": {} }),
+            "{choice}"
+        );
+    }
+    // Thinking disabled: the forced choice is forwarded.
+    let opts: Map<String, Value> =
+        json!({ "bedrock": { "toolChoice": "any", "reasoning": "none" } })
+            .as_object()
+            .unwrap()
+            .clone();
+    let body =
+        build_converse_request_body("anthropic.claude-opus-5", "System", &[], &tools(), &opts);
+    assert_eq!(body["toolConfig"]["toolChoice"], json!({ "any": {} }));
+}

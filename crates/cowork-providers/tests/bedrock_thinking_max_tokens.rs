@@ -98,7 +98,7 @@ fn adaptive_model_leaves_max_tokens_untouched() {
     assert_eq!(body["inferenceConfig"]["maxTokens"], json!(4096));
     assert_eq!(
         body["additionalModelRequestFields"]["thinking"],
-        json!({ "type": "adaptive" })
+        json!({ "type": "adaptive", "display": "summarized" })
     );
     assert!(
         body["additionalModelRequestFields"]["thinking"]

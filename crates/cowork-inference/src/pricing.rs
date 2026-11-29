@@ -146,6 +146,10 @@ impl PricingEngine {
         if let Some(exact) = self.table.get(&exact_key) {
             return Some(exact.clone());
         }
+        // An exact models.dev price beats a family prefix from the built-in table.
+        if let Some(pricing) = models_dev_pricing(provider, model) {
+            return Some(pricing);
+        }
 
         let prefix = format!("{}:", provider.as_str());
         let mut best_match: Option<&ModelPricing> = None;
@@ -178,6 +182,44 @@ impl PricingEngine {
             cache_write_prompt_tokens,
         )
     }
+}
+
+/// Per-token pricing from the models.dev catalog for API-billed providers (`modelsDev.listModels`);
+/// subscription runtimes (Codex, Claude SDK, Antigravity, FirePass) are not priced from it.
+fn models_dev_pricing(provider: ProviderName, model: &str) -> Option<ModelPricing> {
+    if !provider
+        .spec()
+        .models_dev
+        .as_ref()
+        .is_some_and(|m| m.list_models)
+    {
+        return None;
+    }
+    let cost = cowork_config::models_dev::model_capabilities(provider, model)?.cost?;
+    Some(match cost.context_over_200k {
+        Some(long) if long.input.is_some() || long.output.is_some() => {
+            ModelPricing::with_long_context(
+                cost.input,
+                cost.output,
+                cost.cache_read,
+                cost.cache_write,
+                200_000,
+                long.input,
+                long.output,
+                long.cache_read,
+            )
+        }
+        _ => ModelPricing {
+            input_per_million: cost.input,
+            output_per_million: cost.output,
+            cached_input_per_million: cost.cache_read,
+            cache_write_input_per_million: cost.cache_write,
+            long_context_threshold_tokens: None,
+            long_context_input_per_million: None,
+            long_context_output_per_million: None,
+            long_context_cached_input_per_million: None,
+        },
+    })
 }
 
 /// Computes USD token cost split across uncached input, cached read, cache write, and output
@@ -682,4 +724,22 @@ fn build_base_pricing_table() -> HashMap<String, ModelPricing> {
     );
 
     t
+}
+
+#[cfg(test)]
+mod models_dev_pricing_tests {
+    use super::*;
+
+    #[test]
+    fn unlisted_api_models_are_priced_from_models_dev_but_subscriptions_are_not() {
+        let engine = PricingEngine::new();
+        let fable = engine
+            .resolve(ProviderName::Anthropic, "claude-fable-5-2")
+            .expect("models.dev prices claude-fable-5-2");
+        assert!(fable.input_per_million > 0.0);
+        assert!(fable.output_per_million >= fable.input_per_million);
+        // Codex CLI is subscription-billed: models.dev metadata only, never prices.
+        assert!(models_dev_pricing(ProviderName::CodexCli, "gpt-5.5").is_none());
+        assert!(models_dev_pricing(ProviderName::Openai, "gpt-5.5").is_some());
+    }
 }

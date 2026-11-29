@@ -14,9 +14,9 @@ use cowork_inference::{
 };
 use cowork_providers::bedrock::{
     BedrockAuthConfig, BedrockAuthMethod, BedrockConverseTransport, BedrockDecodedEvent,
-    BedrockStreamFrameDecoder, compute_bedrock_auth_fingerprint, discover_bedrock_models,
-    encode_eventstream_exception_frame, encode_eventstream_json_frame, mask_bedrock_field_values,
-    percent_encode_bedrock_model_id, resolve_bedrock_auth_config,
+    BedrockStreamFrameDecoder, bedrock_region_from_endpoint, compute_bedrock_auth_fingerprint,
+    discover_bedrock_models, encode_eventstream_exception_frame, encode_eventstream_json_frame,
+    mask_bedrock_field_values, percent_encode_bedrock_model_id, resolve_bedrock_auth_config,
     should_use_explicit_bedrock_endpoint, sign_bedrock_request,
 };
 use cowork_providers::{ProviderStepRequest, ProviderTransport, ToolDefinition};
@@ -600,7 +600,7 @@ async fn resolves_cowork_home_fallback_and_nested_provider_options_across_transp
     );
     assert_eq!(
         body["additionalModelRequestFields"]["thinking"],
-        json!({ "type": "adaptive" })
+        json!({ "type": "adaptive", "display": "summarized" })
     );
     assert_eq!(
         body["additionalModelRequestFields"]["output_config"]["effort"],
@@ -1028,4 +1028,167 @@ async fn resolves_cowork_home_fallback_and_nested_provider_options_across_transp
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn derives_signing_region_from_regional_runtime_and_vpc_endpoints() {
+    for (url, region) in [
+        (
+            "https://bedrock-runtime.us-west-2.amazonaws.com",
+            Some("us-west-2"),
+        ),
+        (
+            "https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com/",
+            Some("us-gov-west-1"),
+        ),
+        (
+            "https://vpce-0abc123-xyz.bedrock-runtime.eu-central-1.vpce.amazonaws.com",
+            Some("eu-central-1"),
+        ),
+        (
+            "https://bedrock-runtime.cn-north-1.amazonaws.com.cn",
+            Some("cn-north-1"),
+        ),
+        ("https://bedrock-runtime.amazonaws.com", None),
+        ("https://bedrock-runtime.us-west-2.example.com", None),
+        ("http://127.0.0.1:8080", None),
+    ] {
+        assert_eq!(
+            bedrock_region_from_endpoint(url).as_deref(),
+            region,
+            "{url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn discovery_lists_on_demand_text_models_and_application_profiles() {
+    let auth = BedrockAuthConfig {
+        method_id: "aws_keys".into(),
+        source: "test".into(),
+        region: "us-west-2".into(),
+        has_configured_region: true,
+        has_configured_profile: false,
+        auth: BedrockAuthMethod::SigV4 {
+            access_key_id: "AKIATESTDISCOVERY".into(),
+            secret_access_key: "test-secret".into(),
+            session_token: None,
+        },
+    };
+    let json_response = |value: Value| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Body::from(value.to_string()))
+            .unwrap()
+    };
+    let fm_arn = |id: &str| format!("arn:aws:bedrock:us-west-2::foundation-model/{id}");
+    let foundation = json!({
+        "modelSummaries": [
+            {
+                "modelId": "amazon.nova-lite-v1:0",
+                "modelArn": fm_arn("amazon.nova-lite-v1:0"),
+                "modelName": "Nova Lite",
+                "responseStreamingSupported": true,
+                "inputModalities": ["TEXT", "IMAGE"],
+                "outputModalities": ["TEXT"],
+                "inferenceTypesSupported": ["ON_DEMAND"]
+            },
+            {
+                // Only invocable through an inference profile.
+                "modelId": "anthropic.claude-haiku-5-5",
+                "modelArn": fm_arn("anthropic.claude-haiku-5-5"),
+                "modelName": "Claude Haiku 5.5",
+                "responseStreamingSupported": true,
+                "inputModalities": ["TEXT", "IMAGE"],
+                "outputModalities": ["TEXT"],
+                "inferenceTypesSupported": ["INFERENCE_PROFILE"]
+            },
+            {
+                "modelId": "amazon.nova-canvas-v1:0",
+                "modelArn": fm_arn("amazon.nova-canvas-v1:0"),
+                "modelName": "Nova Canvas",
+                "responseStreamingSupported": true,
+                "inputModalities": ["TEXT", "IMAGE"],
+                "outputModalities": ["IMAGE"],
+                "inferenceTypesSupported": ["ON_DEMAND"]
+            }
+        ]
+    });
+    let haiku_arn = fm_arn("anthropic.claude-haiku-5-5");
+    let app_arn =
+        "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abcd1234efgh";
+    let system_profiles = json!({
+        "inferenceProfileSummaries": [{
+            "inferenceProfileId": "us.anthropic.claude-haiku-5-5",
+            "inferenceProfileArn": "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-haiku-5-5",
+            "inferenceProfileName": "US Claude Haiku 5.5",
+            "status": "ACTIVE",
+            "type": "SYSTEM_DEFINED",
+            "models": [{ "modelArn": haiku_arn }]
+        }]
+    });
+    let application_profiles = json!({
+        "inferenceProfileSummaries": [{
+            "inferenceProfileId": "abcd1234efgh",
+            "inferenceProfileArn": app_arn,
+            "inferenceProfileName": "Team Haiku",
+            "status": "ACTIVE",
+            "type": "APPLICATION",
+            "models": [{ "modelArn": haiku_arn }]
+        }]
+    });
+    let app = Router::new()
+        .route(
+            "/foundation-models",
+            get(move || {
+                let foundation = foundation.clone();
+                async move { json_response(foundation) }
+            }),
+        )
+        .route(
+            "/inference-profiles",
+            get(move |uri: Uri| {
+                let body = if uri.query().unwrap_or("").contains("type=APPLICATION") {
+                    application_profiles.clone()
+                } else {
+                    system_profiles.clone()
+                };
+                async move { json_response(body) }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let discovered = discover_bedrock_models(
+        &reqwest::Client::new(),
+        &auth,
+        Some(&format!("http://127.0.0.1:{port}")),
+    )
+    .await
+    .unwrap();
+    server.abort();
+
+    let ids: Vec<&str> = discovered.iter().map(|m| m.id.as_str()).collect();
+    assert!(ids.contains(&"amazon.nova-lite-v1:0"), "{ids:?}");
+    assert!(!ids.contains(&"anthropic.claude-haiku-5-5"), "{ids:?}");
+    assert!(!ids.contains(&"amazon.nova-canvas-v1:0"), "{ids:?}");
+    assert!(ids.contains(&app_arn), "{ids:?}");
+
+    let haiku = discovered
+        .iter()
+        .find(|m| m.id == "us.anthropic.claude-haiku-5-5")
+        .expect("system-defined profile for a profile-only model");
+    let efforts = haiku
+        .reasoning
+        .as_ref()
+        .and_then(|r| r.available_efforts.clone())
+        .unwrap();
+    assert_eq!(efforts, ["none", "low", "medium", "high", "xhigh", "max"]);
+    let team = discovered.iter().find(|m| m.id == app_arn).unwrap();
+    assert_eq!(team.display_name, "Team Haiku");
+    assert_eq!(team.supports_image_input, Some(true));
 }

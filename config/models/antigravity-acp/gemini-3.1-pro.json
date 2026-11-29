@@ -8,6 +8,5 @@
   "providerOptionsDefaults": {
     "reasoningEffort": "high"
   },
-  "supportedReasoningEfforts": ["low", "medium", "high"],
-  "isDefault": false
+  "supportedReasoningEfforts": ["low", "medium", "high"]
 }

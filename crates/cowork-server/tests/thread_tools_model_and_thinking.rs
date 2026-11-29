@@ -429,7 +429,7 @@ async fn create_thread_rejects_unsupported_thinking_without_creating_a_thread() 
         ),
         (
             json!({ "prompt": "never runs", "model": "gpt-5-mini", "thinking": "xhigh" }),
-            "Unsupported reasoning effort for openai:gpt-5-mini: xhigh. Supported efforts: none, minimal, low, medium, high".to_owned(),
+            "Unsupported reasoning effort for openai:gpt-5-mini: xhigh. Supported efforts: minimal, low, medium, high".to_owned(),
         ),
         (
             json!({
@@ -555,7 +555,7 @@ async fn send_message_rejects_invalid_model_or_thinking_without_applying_either(
                 "model": "gpt-5-mini",
                 "thinking": "xhigh"
             }),
-            "Unsupported reasoning effort for openai:gpt-5-mini: xhigh. Supported efforts: none, minimal, low, medium, high",
+            "Unsupported reasoning effort for openai:gpt-5-mini: xhigh. Supported efforts: minimal, low, medium, high",
         ),
     ];
     for (args, message) in cases {
@@ -638,7 +638,7 @@ async fn fork_thread_tool_applies_thinking_model_and_prompt() {
         .unwrap_err();
     assert_eq!(
         err,
-        "Unsupported reasoning effort for openai:gpt-5-mini: xhigh. Supported efforts: none, minimal, low, medium, high"
+        "Unsupported reasoning effort for openai:gpt-5-mini: xhigh. Supported efforts: minimal, low, medium, high"
     );
     assert_eq!(
         thread_count(&bridge).await,

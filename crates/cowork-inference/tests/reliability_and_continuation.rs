@@ -289,3 +289,38 @@ fn sha256_continuation_fingerprint_invalidates_on_system_tool_or_prefix_mutation
     assert_ne!(fp_prefix, fp1);
     assert!(validate_continuation_state(Some(&stored), "openai", "gpt-5.4", &fp_prefix).is_none());
 }
+
+#[test]
+fn stream_error_codes_classify_transient_and_quota_failures() {
+    for code in [
+        "overloaded_error",
+        "api_error",
+        "server_error",
+        "rate_limit_exceeded",
+        "service_unavailable",
+        "gateway_timeout",
+        "modelStreamErrorException",
+        "throttlingException",
+    ] {
+        let err = ProviderTransportError::stream_error(Some(code), "Overloaded");
+        assert!(err.is_retryable(), "{code} should be retryable");
+        assert_eq!(err.code.as_deref(), Some(code));
+    }
+    assert!(
+        ProviderTransportError::stream_error(Some("gateway_timeout"), "Deadline expired")
+            .is_timeout
+    );
+    for code in [Some("invalid_request_error"), Some("refusal"), None] {
+        assert!(
+            !ProviderTransportError::stream_error(code, "Bad schema").is_retryable(),
+            "{code:?} must not be retryable"
+        );
+    }
+
+    let mut spend_cap = ProviderTransportError::http(429, "HTTP 429: spend cap", HashMap::new());
+    assert!(spend_cap.is_retryable());
+    spend_cap.code = Some("enforced_spend_limit_reached".to_string());
+    assert!(!spend_cap.is_retryable());
+    spend_cap.code = Some("insufficient_quota".to_string());
+    assert!(!spend_cap.is_retryable());
+}

@@ -1,15 +1,10 @@
 {
   "id": "gpt-5.4-pro",
   "provider": "openai",
-  "displayName": "GPT-5.4 Pro",
-  "knowledgeCutoff": "August 31, 2025",
-  "supportsImageInput": true,
   "promptTemplate": "system-models/gpt-5.4.md",
   "providerOptionsDefaults": {
     "reasoningEffort": "high",
     "reasoningSummary": "detailed",
     "textVerbosity": "medium"
-  },
-  "supportedReasoningEfforts": ["none", "minimal", "low", "medium", "high", "xhigh"],
-  "isDefault": false
+  }
 }

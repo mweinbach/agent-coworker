@@ -38,7 +38,9 @@ const BUILTIN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 fn masks_api_keys_and_exposes_all_16_provider_auth_methods() {
     assert_eq!(mask_api_key(""), "****");
     assert_eq!(mask_api_key("abc"), "****");
-    assert_eq!(mask_api_key("12345678"), "********");
+    assert_eq!(mask_api_key("12345678"), "****");
+    assert_eq!(mask_api_key("sk-12345678"), "****");
+    assert_eq!(mask_api_key("exa-secret-key-1234"), "****...34");
     assert_eq!(mask_api_key("sk-proj-1234567890abcd"), "sk-p...abcd");
 
     let methods = default_provider_auth_methods();

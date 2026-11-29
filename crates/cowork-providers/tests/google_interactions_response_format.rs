@@ -1,8 +1,8 @@
-//! Parity with TS `googleInteractionsRuntime.buildGoogleStreamOptions` +
-//! `googleNative/buildRequest.ts`: `providerOptions.google.responseFormat` (any value, passed
-//! through verbatim) and `providerOptions.google.responseMimeType` (non-empty after trimming) are
-//! sent as top-level `response_format` / `response_mime_type` on the Interactions request body,
-//! and are omitted when not configured.
+//! `providerOptions.google.responseFormat` and `providerOptions.google.responseMimeType` (non-empty
+//! after trimming) become the top-level Interactions `response_format`. The Interactions schema has
+//! no top-level `response_mime_type`: the MIME type goes inside a `{"type": "text", "mime_type",
+//! "schema"}` entry, a bare JSON schema is wrapped in one, and typed entries pass through. Both are
+//! omitted when not configured.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -145,8 +145,11 @@ async fn configured_response_format_and_mime_type_are_forwarded_top_level() {
         }
     }))
     .await;
-    assert_eq!(body["response_mime_type"], "application/json");
-    assert_eq!(body["response_format"], response_format);
+    assert!(body.get("response_mime_type").is_none(), "{body}");
+    assert_eq!(
+        body["response_format"],
+        json!({ "type": "text", "mime_type": "application/json", "schema": response_format })
+    );
     let gen_cfg = body["generation_config"]
         .as_object()
         .expect("generation_config");
@@ -163,8 +166,54 @@ async fn vertex_section_is_used_when_google_section_is_absent() {
         }
     }))
     .await;
-    assert_eq!(body["response_mime_type"], "application/json");
-    assert_eq!(body["response_format"], json!({ "type": "string" }));
+    assert!(body.get("response_mime_type").is_none(), "{body}");
+    assert_eq!(
+        body["response_format"],
+        json!({ "type": "text", "mime_type": "application/json", "schema": { "type": "string" } })
+    );
+}
+
+#[tokio::test]
+async fn typed_response_format_entries_pass_through_with_mime_type_folded_in() {
+    // A typed `text` entry keeps its fields and gains the MIME type.
+    let schema = json!({ "type": "object", "properties": { "ok": { "type": "boolean" } } });
+    let body = request_body(json!({
+        "google": {
+            "responseMimeType": "application/json",
+            "responseFormat": { "type": "text", "schema": schema }
+        }
+    }))
+    .await;
+    assert_eq!(
+        body["response_format"],
+        json!({ "type": "text", "schema": schema, "mime_type": "application/json" })
+    );
+
+    // Multi-modality arrays keep their entries; an explicit entry MIME type wins.
+    let body = request_body(json!({
+        "google": {
+            "responseMimeType": "application/json",
+            "responseFormat": [{ "type": "text", "mime_type": "text/plain" }, { "type": "image" }]
+        }
+    }))
+    .await;
+    assert_eq!(
+        body["response_format"],
+        json!([{ "type": "text", "mime_type": "text/plain" }, { "type": "image" }])
+    );
+
+    // MIME type alone becomes a `text` entry; a bare schema alone defaults to JSON.
+    let body = request_body(json!({ "google": { "responseMimeType": "text/plain" } })).await;
+    assert_eq!(
+        body["response_format"],
+        json!({ "type": "text", "mime_type": "text/plain" })
+    );
+    let body = request_body(json!({ "google": { "responseFormat": schema } })).await;
+    assert_eq!(
+        body["response_format"],
+        json!({ "type": "text", "mime_type": "application/json", "schema": schema })
+    );
+    assert!(body.get("response_mime_type").is_none(), "{body}");
 }
 
 #[tokio::test]

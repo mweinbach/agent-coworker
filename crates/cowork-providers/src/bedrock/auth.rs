@@ -631,6 +631,33 @@ fn try_resolve_bedrock_auth_config_inner(
                         },
                     }));
                 }
+                // Like the AWS SDK default chain, `AWS_PROFILE` selects the shared-config
+                // profile before `[default]`; an unusable selected profile is an error.
+                if let Some(profile_name) = env_trimmed(env, "AWS_PROFILE") {
+                    let ini = load_aws_profile_from_disk(homedir, profile_name).ok_or_else(|| {
+                        format!(
+                            "AWS_PROFILE is set to '{profile_name}', but that profile was not found in ~/.aws/config or ~/.aws/credentials."
+                        )
+                    })?;
+                    let region = explicit_region
+                        .clone()
+                        .or(ambient_region.clone())
+                        .or(ini.region.clone())
+                        .unwrap_or_else(|| "us-east-1".into());
+                    let creds = resolve_profile_credentials(homedir, profile_name, &ini, &region)?;
+                    return Ok(Some(BedrockAuthConfig {
+                        method_id: "aws_default".into(),
+                        source: "saved".into(),
+                        region,
+                        has_configured_region: has_configured_region || ini.region.is_some(),
+                        has_configured_profile: true,
+                        auth: BedrockAuthMethod::SigV4 {
+                            access_key_id: creds.access_key_id,
+                            secret_access_key: creds.secret_access_key,
+                            session_token: creds.session_token,
+                        },
+                    }));
+                }
                 if let Some(ini) = load_aws_profile_from_disk(homedir, "default") {
                     let region = explicit_region
                         .clone()
@@ -1193,6 +1220,29 @@ pub fn percent_encode_bedrock_model_id(model_id: &str) -> String {
 pub fn is_aws_owned_endpoint_host(host: &str) -> bool {
     let host = host.trim().to_ascii_lowercase();
     host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn")
+}
+
+/// The signing region of an AWS-owned Bedrock runtime endpoint:
+/// `bedrock-runtime[-fips].<region>.amazonaws.com[.cn]` or a VPC endpoint such as
+/// `vpce-0abc-xyz.bedrock-runtime.<region>.vpce.amazonaws.com`. `None` for other hosts.
+pub fn bedrock_region_from_endpoint(base_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(base_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !is_aws_owned_endpoint_host(&host) {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let idx = labels
+        .iter()
+        .position(|l| *l == "bedrock-runtime" || *l == "bedrock-runtime-fips")?;
+    // A region label always has a hyphen and a trailing digit (`us-west-2`), unlike the
+    // `amazonaws` label of a region-less host.
+    let region = labels
+        .get(idx + 1)
+        .filter(|r| r.contains('-') && r.ends_with(|c: char| c.is_ascii_digit()))?;
+    crate::bedrock::bedrock_host_region(region)
+        .ok()
+        .map(ToOwned::to_owned)
 }
 
 pub fn should_use_explicit_bedrock_endpoint(

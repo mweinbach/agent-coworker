@@ -32,14 +32,20 @@ use crate::sse::build_http_client;
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 10_000;
 
+/// Masks a secret for display: `abcd...wxyz` for 20+ chars (at least 12 stay hidden),
+/// `****...yz` for 12-19 chars, and a fixed `****` below that.
 pub fn mask_api_key(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 8 {
-        return "*".repeat(chars.len().max(4));
+    if chars.len() >= 20 {
+        let first4: String = chars[..4].iter().collect();
+        let last4: String = chars[chars.len() - 4..].iter().collect();
+        return format!("{first4}...{last4}");
     }
-    let first4: String = chars[..4].iter().collect();
-    let last4: String = chars[chars.len() - 4..].iter().collect();
-    format!("{first4}...{last4}")
+    if chars.len() >= 12 {
+        let last2: String = chars[chars.len() - 2..].iter().collect();
+        return format!("****...{last2}");
+    }
+    "****".to_owned()
 }
 
 /// User-facing provider name (`displayName` in `config/providers.json`).
@@ -253,35 +259,20 @@ pub fn lmstudio_catalog_endpoint(
     endpoint
 }
 
+/// The layered registry models of `provider` (curated `config/models` overlays first, then
+/// models.dev-only models; `cowork_config::load_bundled_models_for`).
 fn load_builtin_models_for(built_in_dir: &Path, provider: ProviderName) -> Vec<SupportedModel> {
-    let dir = built_in_dir
-        .join("config")
-        .join("models")
-        .join(provider.as_str());
-    let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(raw) = std::fs::read_to_string(&p)
-                && let Ok(m) = serde_json::from_str::<SupportedModel>(&raw)
-            {
-                out.push(m);
-            }
-        }
-    }
-    out.sort_by(|a, b| {
-        b.is_default
-            .cmp(&a.is_default)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let mut out = cowork_config::load_bundled_models_for(built_in_dir, provider);
     if out.is_empty() && provider != ProviderName::Lmstudio {
         let reg = ModelRegistry::load_from_builtin_dir(built_in_dir);
         out.push(reg.default_for(provider));
     }
     out
+}
+
+/// models.dev's one-line description of a discovered model.
+fn models_dev_description(provider: ProviderName, model_id: &str) -> Option<String> {
+    cowork_config::models_dev::model_capabilities(provider, model_id).and_then(|c| c.description)
 }
 
 fn model_deny_regex() -> &'static Regex {
@@ -309,10 +300,33 @@ fn is_openai_reasoning_id(model_id: &str) -> bool {
         || lower.starts_with("o4.")
 }
 
-fn claude_reasoning_for_model(model_id: &str) -> Option<ProviderCatalogReasoning> {
+fn claude_reasoning_for_model(
+    provider: ProviderName,
+    model_id: &str,
+) -> Option<ProviderCatalogReasoning> {
     let lower = model_id.trim().to_ascii_lowercase();
     if !lower.contains("claude") {
         return None;
+    }
+    // models.dev ladder first (toggle -> `none`, budget-only -> low/medium/high).
+    if let Some(ladder) = cowork_config::models_dev::model_capabilities(provider, model_id)
+        .and_then(|caps| caps.supported_reasoning_efforts)
+        .filter(|ladder| !ladder.is_empty())
+    {
+        let default_effort = if ladder.iter().any(|e| e == "high") {
+            "high".to_string()
+        } else {
+            ladder
+                .iter()
+                .rev()
+                .find(|e| *e != "none")
+                .cloned()
+                .unwrap_or_else(|| ladder[0].clone())
+        };
+        return Some(ProviderCatalogReasoning {
+            default_effort,
+            available_efforts: ladder,
+        });
     }
     let adaptive = lower.contains("claude-opus-4-6")
         || lower.contains("claude-sonnet-4-6")
@@ -356,6 +370,18 @@ fn claude_reasoning_for_model(model_id: &str) -> Option<ProviderCatalogReasoning
 fn google_reasoning_for_model(model_id: &str) -> ProviderCatalogReasoning {
     let lower = model_id.to_ascii_lowercase();
     let mut efforts = vec!["dynamic".to_string()];
+    // models.dev thinking levels first; the hardcoded ladders below cover unlisted ids.
+    if let Some(levels) =
+        cowork_config::models_dev::model_capabilities(ProviderName::Google, model_id)
+            .map(|caps| caps.effort_values)
+            .filter(|levels| !levels.is_empty())
+    {
+        efforts.extend(levels.into_iter().filter(|l| l != "none"));
+        return ProviderCatalogReasoning {
+            default_effort: "dynamic".into(),
+            available_efforts: efforts,
+        };
+    }
     if matches!(lower.as_str(), "gemini-4-neon" | "gemini-4-hydrogen") {
         efforts.extend(
             ["low", "medium", "high", "xhigh"]
@@ -409,7 +435,8 @@ fn static_reasoning_for_supported(model: &SupportedModel) -> Option<ProviderCata
                 model.provider,
                 ProviderName::Anthropic | ProviderName::Bedrock
             ) {
-                return claude_reasoning_for_model(&model.id).map(|r| r.available_efforts);
+                return claude_reasoning_for_model(model.provider, &model.id)
+                    .map(|r| r.available_efforts);
             }
             default_effort
                 .as_ref()
@@ -421,7 +448,7 @@ fn static_reasoning_for_supported(model: &SupportedModel) -> Option<ProviderCata
             model.provider,
             ProviderName::Anthropic | ProviderName::Bedrock
         ) {
-            claude_reasoning_for_model(&model.id)
+            claude_reasoning_for_model(model.provider, &model.id)
                 .map(|r| r.default_effort)
                 .unwrap_or_else(|| available[0].clone())
         } else {
@@ -444,7 +471,14 @@ fn static_reasoning_for_supported(model: &SupportedModel) -> Option<ProviderCata
 }
 
 fn static_catalog_entry(built_in_dir: &Path, provider: ProviderName) -> ProviderCatalogEntry {
-    let supported = load_builtin_models_for(built_in_dir, provider);
+    // Without live discovery the catalog lists the curated overlays plus the models.dev
+    // successors enabled by default (`default_enabled_model_ids`), not every models.dev model.
+    let all = load_builtin_models_for(built_in_dir, provider);
+    let enabled = cowork_config::default_enabled_model_ids(&all);
+    let supported: Vec<SupportedModel> = all
+        .into_iter()
+        .filter(|m| enabled.contains(&m.id))
+        .collect();
     let default_model = if provider.is_runtime_discovery_provider() {
         String::new()
     } else {
@@ -753,7 +787,7 @@ async fn discover_api_models_http(
                 let sup = supported_by_id.get(model_id);
                 let reasoning = sup
                     .and_then(static_reasoning_for_supported)
-                    .or_else(|| claude_reasoning_for_model(model_id))
+                    .or_else(|| claude_reasoning_for_model(provider, model_id))
                     .map(|r| CachedModelReasoning {
                         default_effort: Some(r.default_effort),
                         available_efforts: Some(r.available_efforts),
@@ -768,7 +802,7 @@ async fn discover_api_models_http(
                         .map(ToOwned::to_owned)
                         .or_else(|| sup.map(|s| s.display_name.clone()))
                         .unwrap_or_else(|| humanize_model_id(model_id)),
-                    description: None,
+                    description: models_dev_description(provider, model_id),
                     knowledge_cutoff: sup.map(|s| s.knowledge_cutoff.clone()),
                     supports_image_input: Some(sup.map(|s| s.supports_image_input).unwrap_or(true)),
                     is_default: (static_default_id.as_deref() == Some(model_id)).then_some(true),
@@ -915,7 +949,8 @@ async fn discover_api_models_http(
             description: rec
                 .get("description")
                 .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+                .map(ToOwned::to_owned)
+                .or_else(|| models_dev_description(provider, model_id)),
             knowledge_cutoff: sup.map(|s| s.knowledge_cutoff.clone()),
             supports_image_input: Some(vision),
             is_default: (static_default_id.as_deref() == Some(model_id)).then_some(true),
@@ -1239,7 +1274,9 @@ fn merge_custom_models_and_preferences(
 ) -> ProviderCatalogEntry {
     let provider = entry.id;
     let supported = load_builtin_models_for(built_in_dir, provider);
-    let supported_ids: HashSet<String> = supported.iter().map(|m| m.id.clone()).collect();
+    // Curated overlays and their models.dev successors are enabled by default; other
+    // models.dev-only models are listed (when discovered) but start disabled.
+    let supported_ids: HashSet<String> = cowork_config::default_enabled_model_ids(&supported);
     let static_default_id = supported
         .iter()
         .find(|m| m.is_default)
@@ -1281,7 +1318,7 @@ fn merge_custom_models_and_preferences(
                         ],
                     })
                 } else if matches!(provider, ProviderName::Anthropic | ProviderName::Bedrock) {
-                    claude_reasoning_for_model(&cm.id)
+                    claude_reasoning_for_model(provider, &cm.id)
                 } else if provider == ProviderName::Google
                     && (cm.id.to_ascii_lowercase().starts_with("gemini-3")
                         || cm.id.to_ascii_lowercase().starts_with("gemini-4"))

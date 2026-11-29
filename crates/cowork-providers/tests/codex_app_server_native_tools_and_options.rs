@@ -22,8 +22,10 @@ use uuid::Uuid;
 /// Mock app-server; logs every client request to `logPath`. `behavior`:
 /// - `tools`: reasoning, a successful and a failed shell command with streamed output, a file
 ///   edit, an MCP call, another turn's command (ignored), then the final answer.
-/// - `todos`: `todoList` updates (notification, item completion, another turn's update).
-/// - `error`: a running shell command interrupted by an `error` notification.
+/// - `todos`: `turn/plan/updated` checklists (another turn's and an all-invalid update are
+///   ignored) plus a legacy `item/todoList/updated` shape.
+/// - `error`: a running shell command survives a retried (`willRetry: true`) `error`
+///   notification and is then interrupted by a terminal one.
 /// - `codemode`: code-mode `exec` / `wait` raw items with nested dynamic tool calls.
 /// - anything else: a plain one-message turn.
 const NATIVE_TOOLS_MOCK: &str = r#"
@@ -66,20 +68,21 @@ rl.on("line", (line) => {
       // Another turn's tool activity on the shared connection is ignored.
       send({ method: "item/started", params: { threadId, turnId: "turn-other", item: { type: "commandExecution", id: "x1", command: "rm -rf /", status: "inProgress" } } });
     } else if (behavior === "todos") {
-      note("item/todoList/updated", { todos: [
-        { content: "Read code", status: "completed" },
-        { title: "Write fix", status: "in-progress", active_form: "Writing fix" },
-        { text: "Ship", status: "weird" },
+      note("turn/plan/updated", { explanation: "Plan the fix", plan: [
+        { step: "Read code", status: "completed" },
+        { step: "Write fix", status: "inProgress" },
+        { step: "Ship", status: "pending" },
         { status: "pending" },
       ] });
-      send({ method: "todoList/updated", params: { threadId, turnId: "turn-other", todos: [{ content: "foreign" }] } });
-      note("item/completed", { item: { type: "todoList", id: "td1", items: [{ task: "Ship", status: "done" }] } });
-      note("todoList/updated", { todos: [{ status: "pending" }] });
+      send({ method: "turn/plan/updated", params: { threadId, turnId: "turn-other", explanation: null, plan: [{ step: "foreign", status: "pending" }] } });
+      note("item/todoList/updated", { todos: [{ title: "Ship", status: "done", active_form: "Shipping" }] });
+      note("turn/plan/updated", { explanation: null, plan: [{ status: "pending" }] });
     } else if (behavior === "error") {
       const cmd = { type: "commandExecution", id: "cmd9", command: "sleep 9", cwd: "/w", status: "inProgress" };
       note("item/started", { item: cmd });
       send({ method: "error", params: { threadId, turnId: "turn-other", error: { message: "not ours" }, willRetry: false } });
-      note("error", { error: { message: "stream disconnected" }, willRetry: true });
+      note("error", { error: { message: "reconnecting 1/5", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } }, willRetry: true });
+      note("error", { error: { message: "stream disconnected", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } }, willRetry: false });
     } else if (behavior === "codemode") {
       const raw = (item) => note("rawResponseItem/completed", { item });
       const cited = { contentItems: [{ type: "inputText", text: "cite:\n[Docs](https://docs.rs/x) turn0search0" }] };
@@ -572,12 +575,12 @@ async fn codex_todo_list_updates_reach_the_session_todos() {
         vec![
             vec![
                 json!({ "content": "Read code", "status": "completed", "activeForm": "Read code" }),
-                json!({ "content": "Write fix", "status": "in_progress", "activeForm": "Writing fix" }),
+                json!({ "content": "Write fix", "status": "in_progress", "activeForm": "Write fix" }),
                 json!({ "content": "Ship", "status": "pending", "activeForm": "Ship" }),
             ],
-            // The `todoList` item's `items`; another turn's update and an all-invalid list are
+            // The legacy todo-list shape; another turn's plan and an all-invalid plan are
             // ignored.
-            vec![json!({ "content": "Ship", "status": "completed", "activeForm": "Ship" })],
+            vec![json!({ "content": "Ship", "status": "completed", "activeForm": "Shipping" })],
         ]
     );
 }

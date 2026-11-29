@@ -11,6 +11,7 @@
       "discoveryBaseUrl": "https://generativelanguage.googleapis.com/v1beta/models",
       "defaultModel": "gemini-3.1-pro-preview",
       "titleModel": "gemini-3-flash-preview",
+      "modelsDev": { "provider": "google", "listModels": true },
       "authMethods": [
         { "id": "api_key", "type": "api", "label": "API key" },
         { "id": "exa_api_key", "type": "api", "label": "Exa API key (web search)" },
@@ -28,6 +29,7 @@
       "discoveryBaseUrl": "https://api.openai.com/v1",
       "defaultModel": "gpt-5.4",
       "titleModel": "gpt-5-mini",
+      "modelsDev": { "provider": "openai", "listModels": true },
       "authMethods": [{ "id": "api_key", "type": "api", "label": "API key" }]
     },
     {
@@ -41,6 +43,7 @@
       "discoveryBaseUrl": "https://api.anthropic.com/v1/models",
       "defaultModel": "claude-opus-4-8",
       "titleModel": "claude-haiku-4-5",
+      "modelsDev": { "provider": "anthropic", "listModels": true },
       "authMethods": [{ "id": "api_key", "type": "api", "label": "API key" }]
     },
     {
@@ -54,6 +57,7 @@
       "discoveryBaseUrl": null,
       "defaultModel": "amazon.nova-lite-v1:0",
       "titleModel": null,
+      "modelsDev": { "provider": "amazon-bedrock", "listModels": true },
       "authMethods": [
         {
           "id": "aws_default",
@@ -141,6 +145,7 @@
       "discoveryBaseUrl": "https://inference.baseten.co/v1",
       "defaultModel": "moonshotai/Kimi-K2.5",
       "titleModel": "moonshotai/Kimi-K2.5",
+      "modelsDev": { "provider": "baseten", "listModels": true },
       "authMethods": [{ "id": "api_key", "type": "api", "label": "API key" }]
     },
     {
@@ -154,6 +159,7 @@
       "discoveryBaseUrl": "https://api.together.xyz/v1",
       "defaultModel": "moonshotai/Kimi-K2.5",
       "titleModel": "moonshotai/Kimi-K2.5",
+      "modelsDev": { "provider": "togetherai", "listModels": true },
       "authMethods": [{ "id": "api_key", "type": "api", "label": "API key" }]
     },
     {
@@ -167,6 +173,7 @@
       "discoveryBaseUrl": "https://api.fireworks.ai/inference/v1",
       "defaultModel": "accounts/fireworks/models/kimi-k2p6",
       "titleModel": "accounts/fireworks/models/kimi-k2p6",
+      "modelsDev": { "provider": "fireworks-ai", "listModels": true },
       "authMethods": [{ "id": "api_key", "type": "api", "label": "API key" }]
     },
     {
@@ -180,6 +187,7 @@
       "discoveryBaseUrl": "https://api.fireworks.ai/inference/v1",
       "defaultModel": "accounts/fireworks/routers/kimi-k2p6-turbo",
       "titleModel": "accounts/fireworks/routers/kimi-k2p6-turbo",
+      "modelsDev": { "provider": "fireworks-ai", "listModels": false },
       "authMethods": [{ "id": "api_key", "type": "api", "label": "Fire Pass API key" }]
     },
     {
@@ -193,6 +201,7 @@
       "discoveryBaseUrl": "https://integrate.api.nvidia.com/v1",
       "defaultModel": "nvidia/nemotron-3-super-120b-a12b",
       "titleModel": "nvidia/nemotron-3-super-120b-a12b",
+      "modelsDev": { "provider": "nvidia", "listModels": true },
       "authMethods": [{ "id": "api_key", "type": "api", "label": "API key" }]
     },
     {
@@ -219,6 +228,7 @@
       "discoveryBaseUrl": "https://api.minimax.io/v1",
       "defaultModel": "MiniMax-M3",
       "titleModel": null,
+      "modelsDev": { "provider": "minimax", "listModels": true },
       "authMethods": [{ "id": "api_key", "type": "api", "label": "API key" }]
     },
     {
@@ -227,11 +237,12 @@
       "transport": "chat-completions",
       "userFacing": true,
       "discovery": "api",
-      "apiKeyEnvVars": ["OPENCODE_API_KEY", "OPENCODE_GO_API_KEY"],
+      "apiKeyEnvVars": ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"],
       "inferenceBaseUrl": "https://opencode.ai/zen/go/v1",
       "discoveryBaseUrl": "https://opencode.ai/zen/go/v1",
-      "defaultModel": "glm-5",
-      "titleModel": "glm-5",
+      "defaultModel": "deepseek-v4-pro",
+      "titleModel": "deepseek-v4-pro",
+      "modelsDev": { "provider": "opencode-go", "listModels": true },
       "authMethods": [{ "id": "api_key", "type": "api", "label": "API key" }]
     },
     {
@@ -243,8 +254,9 @@
       "apiKeyEnvVars": ["OPENCODE_ZEN_API_KEY", "OPENCODE_API_KEY"],
       "inferenceBaseUrl": "https://opencode.ai/zen/v1",
       "discoveryBaseUrl": "https://opencode.ai/zen/v1",
-      "defaultModel": "glm-5",
-      "titleModel": "glm-5",
+      "defaultModel": "deepseek-v4-pro",
+      "titleModel": "deepseek-v4-pro",
+      "modelsDev": { "provider": "opencode", "listModels": true },
       "authMethods": [{ "id": "api_key", "type": "api", "label": "API key" }]
     },
     {
@@ -259,6 +271,7 @@
       "discoveryBaseUrl": null,
       "defaultModel": "gpt-5.6-sol",
       "titleModel": "gpt-5.4-mini",
+      "modelsDev": { "provider": "openai", "listModels": false },
       "authMethods": [
         {
           "id": "oauth_cli",
@@ -280,6 +293,7 @@
       "discoveryBaseUrl": null,
       "defaultModel": "claude-opus-4-8",
       "titleModel": "claude-haiku-4-5",
+      "modelsDev": { "provider": "anthropic", "listModels": false },
       "authMethods": [
         { "id": "api_key", "type": "api", "label": "Anthropic API key or Claude OAuth token" }
       ]
@@ -296,6 +310,7 @@
       "discoveryBaseUrl": null,
       "defaultModel": "gemini-4-neon",
       "titleModel": "gemini-3.8-flash",
+      "modelsDev": { "provider": "google", "listModels": false },
       "authMethods": [
         { "id": "api_key", "type": "api", "label": "Gemini API key or Google Cloud ADC" }
       ]

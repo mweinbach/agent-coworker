@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::lmstudio::resolve_lmstudio_discovery_endpoint;
+use crate::models_dev::{
+    ModelCapabilities, ModelsDevSnapshot, is_listable_catalog_model, models_dev_catalog,
+};
 use crate::paths::{AiCoworkerPaths, get_ai_coworker_paths};
 use crate::providers::{ChildModelRoutingMode, ProviderName};
 use crate::stores::{
@@ -27,6 +30,20 @@ pub struct SupportedModel {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supported_reasoning_efforts: Option<Vec<String>>,
     pub is_default: bool,
+    /// Where the entry came from (local overlay or models.dev only); never serialized.
+    #[serde(skip)]
+    pub origin: ModelOrigin,
+}
+
+/// Provenance of a registry entry (`crate::models_dev` layering).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelOrigin {
+    /// Listed by models.dev only: no `config/models/<provider>/*.json` overlay curates it.
+    pub catalog_only: bool,
+    /// models.dev `family` (`claude-opus`, `gpt`, …).
+    pub family: Option<String>,
+    /// models.dev ISO release date.
+    pub release_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -76,6 +93,7 @@ fn fallback_supported_model(provider: ProviderName, id: &str) -> SupportedModel 
         provider_options_defaults: Map::new(),
         supported_reasoning_efforts: None,
         is_default: true,
+        origin: ModelOrigin::default(),
     }
 }
 
@@ -95,6 +113,7 @@ fn bedrock_placeholder_model(id: &str) -> SupportedModel {
         provider_options_defaults: Map::new(),
         supported_reasoning_efforts: None,
         is_default: false,
+        origin: ModelOrigin::default(),
     }
 }
 
@@ -106,42 +125,360 @@ fn placeholder_supported_model(provider: ProviderName, id: &str) -> SupportedMod
     }
 }
 
-impl ModelRegistry {
-    pub fn load_from_builtin_dir(built_in_dir: &Path) -> Self {
-        let mut by_key = HashMap::new();
-        let mut defaults = HashMap::new();
-        let models_root = built_in_dir.join("config").join("models");
+/// One `config/models/<provider>/<model>.json` file: a thin local overlay on top of the models.dev
+/// catalog (`crate::models_dev`). Only `id` and `provider` are required; every omitted field is
+/// filled from models.dev (display name, knowledge cutoff, image input, reasoning ladder) or a
+/// conservative default. Fields that are present always win, so an overlay is also how a wrong
+/// models.dev value is corrected.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelOverlay {
+    pub id: String,
+    pub provider: ProviderName,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub knowledge_cutoff: Option<String>,
+    #[serde(default)]
+    pub supports_image_input: Option<bool>,
+    #[serde(default)]
+    pub prompt_template: Option<String>,
+    #[serde(default)]
+    pub provider_options_defaults: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub supported_reasoning_efforts: Option<Vec<String>>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+    /// models.dev model id when it differs from `id`.
+    #[serde(default)]
+    pub models_dev_id: Option<String>,
+}
 
-        if let Ok(provider_dirs) = fs::read_dir(&models_root) {
-            for entry in provider_dirs.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
+/// Resolves an overlay against the models.dev catalog (overlay fields win).
+pub fn resolve_model_overlay(overlay: ModelOverlay, catalog: &ModelsDevSnapshot) -> SupportedModel {
+    let provider = overlay.provider;
+    let caps = catalog.capabilities(
+        provider,
+        overlay.models_dev_id.as_deref().unwrap_or(&overlay.id),
+    );
+    let base = placeholder_supported_model(provider, &overlay.id);
+    SupportedModel {
+        display_name: overlay
+            .display_name
+            .or_else(|| caps.as_ref().map(|c| c.display_name.clone()))
+            .unwrap_or_else(|| overlay.id.clone()),
+        knowledge_cutoff: overlay
+            .knowledge_cutoff
+            .or_else(|| caps.as_ref().and_then(|c| c.knowledge_cutoff.clone()))
+            .unwrap_or_else(|| "Unknown".to_owned()),
+        supports_image_input: overlay
+            .supports_image_input
+            .or_else(|| caps.as_ref().map(|c| c.supports_image_input))
+            .unwrap_or(false),
+        prompt_template: overlay.prompt_template.unwrap_or(base.prompt_template),
+        provider_options_defaults: overlay.provider_options_defaults.unwrap_or_default(),
+        supported_reasoning_efforts: overlay.supported_reasoning_efforts.or_else(|| {
+            caps.as_ref()
+                .and_then(|c| c.supported_reasoning_efforts.clone())
+        }),
+        is_default: overlay.is_default.unwrap_or(false),
+        origin: ModelOrigin {
+            catalog_only: false,
+            family: caps.as_ref().and_then(|c| c.family.clone()),
+            release_date: caps.as_ref().and_then(|c| c.release_date.clone()),
+        },
+        id: overlay.id,
+        provider,
+    }
+}
+
+/// Keeps `effort` when the ladder allows it, else the closest sensible choice.
+fn clamp_default_effort(effort: &str, ladder: &[String]) -> Option<String> {
+    if ladder.is_empty() || ladder.iter().any(|e| e == effort) {
+        return Some(effort.to_owned());
+    }
+    ["high", "medium", "xhigh", "low"]
+        .into_iter()
+        .find(|e| ladder.iter().any(|l| l == e))
+        .map(str::to_owned)
+        .or_else(|| ladder.iter().find(|e| *e != "none").cloned())
+}
+
+/// A registry entry for a models.dev model without a local overlay: placeholder metadata filled
+/// from models.dev, the prompt template of the newest curated model of the same family, and the
+/// provider default model's `providerOptionsDefaults` reduced to what the model supports.
+fn catalog_only_model(
+    provider: ProviderName,
+    caps: &ModelCapabilities,
+    curated: &[SupportedModel],
+) -> SupportedModel {
+    let base = placeholder_supported_model(provider, &caps.id);
+    let family_template = caps.family.as_deref().and_then(|family| {
+        curated
+            .iter()
+            .filter(|m| m.origin.family.as_deref() == Some(family))
+            .max_by(|a, b| a.origin.release_date.cmp(&b.origin.release_date))
+            .map(|m| m.prompt_template.clone())
+    });
+    let provider_defaults = curated
+        .iter()
+        .find(|m| m.is_default)
+        .map(|m| m.provider_options_defaults.clone())
+        .unwrap_or_default();
+    let mut defaults = placeholder_provider_option_defaults(
+        provider,
+        &caps.id,
+        &provider_defaults,
+        Some(caps.supports_reasoning),
+    );
+    if let Some(ladder) = caps.supported_reasoning_efforts.as_deref() {
+        for key in ["reasoningEffort", "effort"] {
+            let clamped = defaults
+                .get(key)
+                .and_then(Value::as_str)
+                .map(|effort| clamp_default_effort(effort, ladder));
+            match clamped {
+                Some(Some(effort)) => {
+                    defaults.insert(key.to_owned(), Value::String(effort));
                 }
-                let Ok(files) = fs::read_dir(&path) else {
-                    continue;
-                };
-                for file in files.flatten() {
-                    let fpath = file.path();
-                    if fpath.extension().and_then(|e| e.to_str()) != Some("json") {
-                        continue;
-                    }
-                    let Ok(raw) = fs::read_to_string(&fpath) else {
-                        continue;
-                    };
-                    let Ok(parsed) = serde_json::from_str::<SupportedModel>(&raw) else {
-                        continue;
-                    };
-                    let key = format!("{}:{}", parsed.provider.as_str(), parsed.id);
-                    if parsed.is_default {
-                        defaults.insert(parsed.provider, parsed.clone());
-                    }
-                    by_key.insert(key, parsed);
+                Some(None) => {
+                    defaults.remove(key);
                 }
+                None => {}
             }
         }
+    }
+    SupportedModel {
+        display_name: caps.display_name.clone(),
+        knowledge_cutoff: caps
+            .knowledge_cutoff
+            .clone()
+            .unwrap_or_else(|| "Unknown".to_owned()),
+        supports_image_input: caps.supports_image_input,
+        prompt_template: family_template.unwrap_or(base.prompt_template),
+        provider_options_defaults: defaults,
+        supported_reasoning_efforts: caps.supported_reasoning_efforts.clone(),
+        is_default: false,
+        origin: ModelOrigin {
+            catalog_only: true,
+            family: caps.family.clone(),
+            release_date: caps.release_date.clone(),
+        },
+        id: caps.id.clone(),
+        provider,
+    }
+}
 
+/// Layers the models.dev catalog under resolved overlays: the curated overlays first, then every
+/// listable models.dev model of each provider (`modelsDev.listModels`) that no overlay covers.
+pub fn layer_catalog_models(
+    curated: Vec<SupportedModel>,
+    catalog: &ModelsDevSnapshot,
+) -> Vec<SupportedModel> {
+    let mut out = curated;
+    for provider in ProviderName::ALL {
+        let Some(models) = catalog.provider_models(provider) else {
+            continue;
+        };
+        let provider_curated: Vec<SupportedModel> = out
+            .iter()
+            .filter(|m| m.provider == provider)
+            .cloned()
+            .collect();
+        let covered: HashSet<String> = provider_curated
+            .iter()
+            .map(|m| m.id.to_ascii_lowercase())
+            .collect();
+        for model in models.values() {
+            if !is_listable_catalog_model(provider, model)
+                || covered.contains(&model.id.to_ascii_lowercase())
+                || legacy_model_alias(provider, &model.id).is_some()
+            {
+                continue;
+            }
+            let caps = ModelCapabilities::from_models_dev(provider, model);
+            out.push(catalog_only_model(provider, &caps, &provider_curated));
+        }
+    }
+    out
+}
+
+/// Parses every overlay under `models_root/<provider>/*.json` (sorted), failing on the first
+/// unreadable or invalid file.
+pub fn read_model_overlays_strict(
+    models_root: &Path,
+) -> std::result::Result<Vec<ModelOverlay>, String> {
+    let mut provider_dirs: Vec<PathBuf> = fs::read_dir(models_root)
+        .map_err(|err| {
+            format!(
+                "Failed to read model registry directory {}: {err}",
+                models_root.display()
+            )
+        })?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    provider_dirs.sort();
+    let mut overlays = Vec::new();
+    for dir in provider_dirs {
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|err| {
+                format!(
+                    "Failed to read provider model directory {}: {err}",
+                    dir.display()
+                )
+            })?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        for path in files {
+            let raw = fs::read_to_string(&path).map_err(|err| {
+                format!("Failed to read model manifest {}: {err}", path.display())
+            })?;
+            let overlay: ModelOverlay = serde_json::from_str(&raw)
+                .map_err(|err| format!("Invalid model manifest {}: {err}", path.display()))?;
+            overlays.push(overlay);
+        }
+    }
+    Ok(overlays)
+}
+
+/// Lenient variant of [`read_model_overlays_strict`]: invalid files are skipped.
+fn read_model_overlays_lenient(models_root: &Path) -> Vec<ModelOverlay> {
+    let Ok(provider_dirs) = fs::read_dir(models_root) else {
+        return Vec::new();
+    };
+    let mut overlays = Vec::new();
+    for dir in provider_dirs
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+    {
+        let Ok(files) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for path in files.flatten().map(|e| e.path()) {
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(overlay) = fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<ModelOverlay>(&raw).ok())
+            {
+                overlays.push(overlay);
+            }
+        }
+    }
+    overlays.sort_by(|a, b| (a.provider.as_str(), &a.id).cmp(&(b.provider.as_str(), &b.id)));
+    overlays
+}
+
+/// The layered registry under `built_in_dir`: resolved `config/models` overlays followed by the
+/// models.dev-only models. Invalid overlay files are skipped.
+pub fn load_bundled_models(built_in_dir: &Path) -> Vec<SupportedModel> {
+    let catalog = models_dev_catalog();
+    let curated = read_model_overlays_lenient(&built_in_dir.join("config").join("models"))
+        .into_iter()
+        .map(|o| resolve_model_overlay(o, &catalog))
+        .collect();
+    layer_catalog_models(curated, &catalog)
+}
+
+/// [`load_bundled_models`] for one provider: curated overlays (default first, then by id),
+/// then models.dev-only models by id.
+pub fn load_bundled_models_for(built_in_dir: &Path, provider: ProviderName) -> Vec<SupportedModel> {
+    let mut models: Vec<SupportedModel> = load_bundled_models(built_in_dir)
+        .into_iter()
+        .filter(|m| m.provider == provider)
+        .collect();
+    models.sort_by(|a, b| {
+        a.origin
+            .catalog_only
+            .cmp(&b.origin.catalog_only)
+            .then_with(|| b.is_default.cmp(&a.is_default))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    models
+}
+
+/// Model ids a catalog enables before the user sets preferences: every curated overlay, plus the
+/// newest models.dev-only model of each family a curated model belongs to when it was released
+/// after that family's newest curated model (so `claude-opus-5-5` shows up once
+/// `claude-opus-4-8` is curated, without enabling every model a provider lists).
+pub fn default_enabled_model_ids(models: &[SupportedModel]) -> HashSet<String> {
+    let mut enabled: HashSet<String> = models
+        .iter()
+        .filter(|m| !m.origin.catalog_only)
+        .map(|m| m.id.clone())
+        .collect();
+    let mut newest_curated: HashMap<(ProviderName, &str), &str> = HashMap::new();
+    for m in models.iter().filter(|m| !m.origin.catalog_only) {
+        if let (Some(family), Some(date)) =
+            (m.origin.family.as_deref(), m.origin.release_date.as_deref())
+        {
+            let entry = newest_curated.entry((m.provider, family)).or_insert(date);
+            if date > *entry {
+                *entry = date;
+            }
+        }
+    }
+    let mut successors: HashMap<(ProviderName, &str), &SupportedModel> = HashMap::new();
+    for m in models.iter().filter(|m| m.origin.catalog_only) {
+        let (Some(family), Some(date)) =
+            (m.origin.family.as_deref(), m.origin.release_date.as_deref())
+        else {
+            continue;
+        };
+        let Some(curated_date) = newest_curated.get(&(m.provider, family)) else {
+            continue;
+        };
+        if date <= *curated_date {
+            continue;
+        }
+        let slot = successors.entry((m.provider, family)).or_insert(m);
+        if (date, m.id.as_str())
+            < (
+                slot.origin.release_date.as_deref().unwrap_or_default(),
+                slot.id.as_str(),
+            )
+        {
+            continue;
+        }
+        *slot = m;
+    }
+    enabled.extend(successors.values().map(|m| m.id.clone()));
+    enabled
+}
+
+impl ModelRegistry {
+    /// The layered registry (`config/models` overlays on the models.dev catalog) under
+    /// `built_in_dir`; see [`load_bundled_models`].
+    pub fn load_from_builtin_dir(built_in_dir: &Path) -> Self {
+        Self::from_models(load_bundled_models(built_in_dir))
+    }
+
+    /// Indexes resolved models; the first curated `isDefault` model of a provider is its default.
+    pub fn from_models(models: Vec<SupportedModel>) -> Self {
+        let mut by_key = HashMap::new();
+        let mut defaults = HashMap::new();
+        for model in models {
+            let key = format!("{}:{}", model.provider.as_str(), model.id);
+            if model.is_default && !model.origin.catalog_only {
+                defaults
+                    .entry(model.provider)
+                    .or_insert_with(|| model.clone());
+            }
+            by_key.entry(key).or_insert(model);
+        }
         Self { by_key, defaults }
+    }
+
+    /// Every registry entry (unordered).
+    pub fn models(&self) -> impl Iterator<Item = &SupportedModel> {
+        self.by_key.values()
     }
 
     pub fn get(&self, provider: ProviderName, model_id: &str) -> Option<&SupportedModel> {
@@ -1034,6 +1371,102 @@ mod tests {
         );
         assert!(find_discovered_model_sync(&paths, ProviderName::Google, "other").is_none());
         assert!(find_discovered_model_sync(&paths, ProviderName::Openai, "gemini-alias").is_none());
+    }
+
+    #[test]
+    fn models_dev_layer_adds_catalog_models_with_family_prompts_and_supported_defaults() {
+        let registry = bundled_registry();
+        let opus = registry
+            .get(ProviderName::Anthropic, "claude-opus-5-5")
+            .expect("models.dev lists claude-opus-5-5");
+        assert!(opus.origin.catalog_only);
+        assert!(!opus.is_default);
+        assert_eq!(opus.display_name, "Claude Opus 5.5");
+        // Newest curated model of the same models.dev family lends its prompt template.
+        assert_eq!(opus.prompt_template, "system-models/claude-opus-4-8.md");
+        // Opus 5.5 cannot disable thinking (no models.dev toggle), so no `none` in its ladder.
+        let ladder = opus.supported_reasoning_efforts.as_deref().unwrap();
+        assert!(!ladder.iter().any(|e| e == "none"));
+        assert!(ladder.iter().any(|e| e == "xhigh"));
+        assert_eq!(opus.provider_options_defaults["effort"], "high");
+
+        // Overlay fields win over models.dev ("Claude Haiku 4.5 (latest)" upstream).
+        let haiku = registry
+            .get(ProviderName::Anthropic, "claude-haiku-4-5")
+            .unwrap();
+        assert!(!haiku.origin.catalog_only);
+        assert_eq!(haiku.display_name, "Claude Haiku 4.5");
+        // Omitted overlay fields come from models.dev.
+        assert!(haiku.supports_image_input);
+        assert_ne!(haiku.knowledge_cutoff, "Unknown");
+
+        // Agent CLIs only enrich their overlays (`listModels: false`).
+        assert!(
+            registry
+                .get(ProviderName::ClaudeSdk, "claude-opus-5-5")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn configured_catalog_model_resolves_instead_of_falling_back_to_default() {
+        let resolved = resolve_isolated(ProviderName::Anthropic, "claude-opus-5-5");
+        assert_eq!(resolved.id, "claude-opus-5-5");
+        assert!(resolved.supports_image_input);
+    }
+
+    #[test]
+    fn default_enabled_models_are_curated_plus_newest_family_successor() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap();
+        let anthropic = load_bundled_models_for(repo_root, ProviderName::Anthropic);
+        let enabled = default_enabled_model_ids(&anthropic);
+        for curated in anthropic.iter().filter(|m| !m.origin.catalog_only) {
+            assert!(enabled.contains(&curated.id), "{}", curated.id);
+        }
+        // claude-opus-5-5 is the newest claude-opus; claude-opus-5 is an older successor.
+        assert!(enabled.contains("claude-opus-5-5"));
+        assert!(!enabled.contains("claude-opus-5"));
+        // Catalog-only models sort after the curated overlays.
+        let first_catalog = anthropic
+            .iter()
+            .position(|m| m.origin.catalog_only)
+            .unwrap();
+        assert!(
+            anthropic[first_catalog..]
+                .iter()
+                .all(|m| m.origin.catalog_only)
+        );
+    }
+
+    #[test]
+    fn overlays_reject_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider_dir = dir.path().join("openai");
+        std::fs::create_dir_all(&provider_dir).unwrap();
+        std::fs::write(
+            provider_dir.join("x.json"),
+            r#"{"id": "gpt-x", "provider": "openai", "displayname": "typo"}"#,
+        )
+        .unwrap();
+        let err = read_model_overlays_strict(dir.path()).unwrap_err();
+        assert!(err.contains("x.json"), "{err}");
+
+        std::fs::write(
+            provider_dir.join("x.json"),
+            r#"{"id": "gpt-x", "provider": "openai"}"#,
+        )
+        .unwrap();
+        let overlays = read_model_overlays_strict(dir.path()).unwrap();
+        let resolved = resolve_model_overlay(
+            overlays[0].clone(),
+            &crate::models_dev::bundled_models_dev_catalog(),
+        );
+        assert_eq!(resolved.display_name, "gpt-x");
+        assert_eq!(resolved.knowledge_cutoff, "Unknown");
+        assert!(!resolved.is_default);
     }
 
     #[test]

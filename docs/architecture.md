@@ -122,7 +122,7 @@ Each tool implements `BuiltinTool` (`crates/cowork-tools/src/context.rs`) and ex
 
 ### 4. Providers (`crates/cowork-providers/`, `src/providers/catalog.ts`)
 
-The registered providers and their static metadata (display name, wire transport, discovery mode, API-key env vars, base URLs, default/title models, auth methods, canonical order) are listed in `config/providers.json`. Wire transports live in `crates/cowork-providers/src/` (one module per protocol; OpenAI-compatible providers share the Chat Completions transport), TypeScript clients read the generated `src/generated/providerSpecs.ts`, and model metadata lives in per-provider config files under `config/models/<provider>/`.
+The registered providers and their static metadata (display name, wire transport, discovery mode, API-key env vars, base URLs, default/title models, auth methods, canonical order) are listed in `config/providers.json`. Wire transports live in `crates/cowork-providers/src/` (one module per protocol; OpenAI-compatible providers share the Chat Completions transport), TypeScript clients read the generated `src/generated/providerSpecs.ts`, and model metadata is the embedded models.dev snapshot (`config/models-dev.json`, refreshed daily at runtime) with per-provider overlays under `config/models/<provider>/` (`agent_docs/adding-models.md`).
 
 Provider selection flows through config with env var override (`AGENT_PROVIDER`).
 

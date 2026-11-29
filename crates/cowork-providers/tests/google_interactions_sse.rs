@@ -124,8 +124,8 @@ fn google_thought_signature_repair_propagates_prior_signature_and_tracks_unresol
         panic!("expected ToolCall");
     }
 
-    // Without any prior signature in the message, unresolved_tool_calls increments so transport
-    // disables thoughts (`thinking_summaries: "none"`) for that replay step.
+    // Without any prior signature in the message, unresolved_tool_calls increments. (Interactions
+    // replay itself never signs `function_call` steps, so this no longer disables thoughts.)
     let unsigned_msg = CanonicalMessage {
         id: "a2".to_string(),
         role: MessageRole::Assistant,
@@ -475,8 +475,9 @@ async fn google_gemini_interactions_sse_handles_citations_native_search_multimod
     assert!(t1_tools.iter().any(|t| t["type"] == "google_search"));
     assert!(t1_tools.iter().any(|t| t["type"] == "url_context"));
 
-    // Tier 2: Full canonical replay without `previous_interaction_id`, with repaired `sig_prev_turn` on `function_call`,
-    // stripped composite `|fc_strip_me` on `call_media`, image preserved, and audio replaced by explicit placeholder!
+    // Tier 2: Full canonical replay without `previous_interaction_id`: the signed thought replays as its
+    // own `thought` step (Interactions never signs `function_call` steps), composite `|fc_strip_me` is
+    // stripped from `call_media`, and image + audio tool results both pass through as content.
     let (_, p_t2) = &recorded[1];
     assert!(p_t2.get("previous_interaction_id").is_none());
     let t2_steps = p_t2["input"].as_array().unwrap();
@@ -485,7 +486,13 @@ async fn google_gemini_interactions_sse_handles_citations_native_search_multimod
         .find(|s| s["type"] == "function_call")
         .expect("Tier 2 function_call step");
     assert_eq!(fc_step["id"], "call_media");
-    assert_eq!(fc_step["signature"], "sig_prev_turn");
+    assert!(fc_step.get("signature").is_none(), "{fc_step}");
+    assert!(
+        t2_steps
+            .iter()
+            .any(|s| s["type"] == "thought" && s["signature"] == "sig_prev_turn")
+    );
+    assert_eq!(p_t2["generation_config"]["thinking_summaries"], "auto");
     let fr_step = t2_steps
         .iter()
         .find(|s| s["type"] == "function_result")
@@ -493,12 +500,9 @@ async fn google_gemini_interactions_sse_handles_citations_native_search_multimod
     let fr_parts = fr_step["result"].as_array().unwrap();
     assert!(fr_parts.iter().any(|p| p["type"] == "image"));
     assert!(fr_parts.iter().any(|p| {
-        p["type"] == "text"
-            && p["text"]
-                .as_str()
-                .unwrap_or("")
-                .contains("audio (audio/wav) tool result omitted: Gemini Interactions function_result supports text and image content only.")
+        p["type"] == "audio" && p["mime_type"] == "audio/wav" && p["data"] == "YXVkaW8="
     }));
+    assert!(fr_step.get("signature").is_none(), "{fr_step}");
 
     // Tier 3: Sanitized text-only transcript replay (no function_call / function_result steps, historical tool data rendered as text)!
     let (_, p_t3) = &recorded[2];

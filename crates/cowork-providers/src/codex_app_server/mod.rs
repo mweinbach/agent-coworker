@@ -697,7 +697,9 @@ impl ProviderTransport for CodexAppServerTransport {
                             });
                         }
                         // Plan/todo updates replace the session todo list (`updateTodos`).
-                        "todoList/updated" | "item/todoList/updated" => {
+                        // `turn/plan/updated` is the v2 protocol's checklist notification; the
+                        // other names are tolerated legacy shapes.
+                        "turn/plan/updated" | "todoList/updated" | "item/todoList/updated" => {
                             if !targets_codex_turn(params, &thread_id, codex_turn_id.as_deref()) {
                                 continue;
                             }
@@ -725,6 +727,11 @@ impl ProviderTransport for CodexAppServerTransport {
                         // outcome itself still comes from `turn/completed`.
                         "error" => {
                             if !targets_codex_turn(params, &thread_id, codex_turn_id.as_deref()) {
+                                continue;
+                            }
+                            // `willRetry: true` means the app-server retries the request itself
+                            // and the turn continues, so in-flight tools are not failed.
+                            if params.get("willRetry").and_then(Value::as_bool) == Some(true) {
                                 continue;
                             }
                             let message = codex_error_notification_message(params);
@@ -802,9 +809,12 @@ impl ProviderTransport for CodexAppServerTransport {
                 }
                 // The notification channel only closes when the app-server stdio stream ends
                 // (process exit/crash); a turn that never reported `turn/completed` is incomplete.
-                Err(ProviderTransportError::protocol(
-                    "Codex app-server exited before the turn completed.",
-                ))
+                let mut message = "Codex app-server exited before the turn completed.".to_owned();
+                if let Some(tail) = client.stderr_tail() {
+                    message.push_str(" stderr: ");
+                    message.push_str(&tail);
+                }
+                Err(ProviderTransportError::protocol(message))
             })
             .await;
 
@@ -970,7 +980,8 @@ fn codex_turn_outcome(turn: &Value, caller_cancelled: bool) -> Result<(), Provid
         .and_then(Value::as_str)
         .filter(|m| !m.trim().is_empty());
     match status {
-        "failed" => Err(ProviderTransportError::protocol(
+        "failed" => Err(codex_turn_error(
+            turn.get("error"),
             detail.unwrap_or("codex app-server turn failed."),
         )),
         "interrupted" | "cancelled" | "canceled" => {
@@ -985,6 +996,54 @@ fn codex_turn_outcome(turn: &Value, caller_cancelled: bool) -> Result<(), Provid
         }
         _ => Ok(()),
     }
+}
+
+/// Classifies a failed turn's `TurnError.codexErrorInfo` (a camelCase string, or a one-key object
+/// carrying `httpStatusCode`) so the harness's retry policy sees the real failure kind instead of
+/// an opaque protocol error. The raw Codex code is kept as the error `code`.
+fn codex_turn_error(error: Option<&Value>, message: &str) -> ProviderTransportError {
+    let info = error.and_then(|e| e.get("codexErrorInfo"));
+    let (code, http_status) = match info {
+        Some(Value::String(code)) => (Some(code.as_str()), None),
+        Some(Value::Object(map)) if map.len() == 1 => {
+            let (code, detail) = map.iter().next().expect("one entry");
+            let status = detail
+                .get("httpStatusCode")
+                .and_then(Value::as_u64)
+                .and_then(|s| u16::try_from(s).ok());
+            (Some(code.as_str()), status)
+        }
+        _ => (None, None),
+    };
+    let Some(code) = code else {
+        return ProviderTransportError::protocol(message);
+    };
+    let status = http_status.or(match code {
+        "unauthorized" => Some(401),
+        _ => None,
+    });
+    let mut err = match status {
+        Some(status) => {
+            let mut err = ProviderTransportError::http(status, message, HashMap::new());
+            err.code = Some(code.to_owned());
+            err
+        }
+        None => ProviderTransportError::stream_error(Some(code), message),
+    };
+    // Codex-specific transient kinds the shared stream-code table does not name. Without an
+    // upstream status, a dropped/unreachable Responses stream or an overloaded server is retryable.
+    if status.is_none()
+        && matches!(
+            code,
+            "serverOverloaded"
+                | "httpConnectionFailed"
+                | "responseStreamConnectionFailed"
+                | "responseStreamDisconnected"
+        )
+    {
+        err.is_network_transient = true;
+    }
+    err
 }
 
 /// Returns `(stored_thread_id, delta_start_index)` when the stored Codex continuation is for this
@@ -1604,9 +1663,10 @@ fn codex_web_search_tool_config(
     (!tool_config.is_empty()).then_some(Value::Object(tool_config))
 }
 
-/// `normalizeTodoList` parity: the `todos` (or `items`) array of a todo-list payload, or the
-/// payload itself when it is an array, as `{ content, status, activeForm }` items. `None` when
-/// entries exist but none is a usable todo; an empty list clears the todos.
+/// `normalizeTodoList` parity: the `plan` (`turn/plan/updated`), `todos` or `items` array of a
+/// todo-list payload, or the payload itself when it is an array, as
+/// `{ content, status, activeForm }` items. `None` when entries exist but none is a usable todo;
+/// an empty list clears the todos.
 fn normalize_codex_todo_list(value: &Value) -> Option<Vec<Value>> {
     let non_empty_array = |key: &str| {
         value
@@ -1614,7 +1674,10 @@ fn normalize_codex_todo_list(value: &Value) -> Option<Vec<Value>> {
             .and_then(Value::as_array)
             .filter(|a| !a.is_empty())
     };
-    let candidates: &[Value] = match non_empty_array("todos").or_else(|| non_empty_array("items")) {
+    let candidates: &[Value] = match non_empty_array("plan")
+        .or_else(|| non_empty_array("todos"))
+        .or_else(|| non_empty_array("items"))
+    {
         Some(items) => items,
         None => value.as_array().map(Vec::as_slice).unwrap_or_default(),
     };
@@ -1625,16 +1688,17 @@ fn normalize_codex_todo_list(value: &Value) -> Option<Vec<Value>> {
     (!todos.is_empty() || candidates.is_empty()).then_some(todos)
 }
 
-/// `normalizeTodoItem` parity.
+/// `normalizeTodoItem` parity; also accepts the v2 `TurnPlanStep` shape
+/// (`{ step, status: "pending" | "inProgress" | "completed" }`).
 fn normalize_codex_todo_item(value: &Value) -> Option<Value> {
     let record = value.as_object()?;
-    let content = ["content", "title", "text", "task"]
+    let content = ["content", "step", "title", "text", "task"]
         .iter()
         .find_map(|key| record.get(*key).and_then(Value::as_str))
         .filter(|c| !c.is_empty())?;
     let status = match record.get("status").and_then(Value::as_str) {
         Some(s @ ("completed" | "in_progress" | "pending")) => s,
-        Some("in-progress") => "in_progress",
+        Some("in-progress" | "inProgress") => "in_progress",
         Some("done") => "completed",
         _ => "pending",
     };
@@ -1661,15 +1725,16 @@ fn codex_error_notification_message(params: &Value) -> String {
         .unwrap_or_else(|| "codex app-server error".to_owned())
 }
 
-/// Normalized `codex-cli.reasoningEffort` (top-level fallback) forwarded as `turn/start.effort`
-/// (`normalizeEffort` parity: `none`/unknown values are omitted).
+/// Normalized `codex-cli.reasoningEffort` (top-level fallback) forwarded as `turn/start.effort`.
+/// `none` is a real app-server effort and must be sent: omitting `effort` keeps the thread's
+/// previous effort. Unknown values are omitted.
 fn codex_reasoning_effort(provider_options: &serde_json::Map<String, Value>) -> Option<String> {
     let raw = codex_provider_option_str(provider_options, "reasoningEffort")?
         .trim()
         .to_ascii_lowercase();
     matches!(
         raw.as_str(),
-        "minimal" | "light" | "low" | "medium" | "high" | "xhigh" | "max"
+        "none" | "minimal" | "light" | "low" | "medium" | "high" | "xhigh" | "max"
     )
     .then_some(raw)
 }
@@ -1758,4 +1823,55 @@ fn resolve_effective_codex_restrictions(
         restrictions.read_only_role = true;
     }
     restrictions
+}
+
+#[cfg(test)]
+mod turn_outcome_tests {
+    use super::*;
+
+    fn failed(error: Value) -> ProviderTransportError {
+        codex_turn_outcome(&json!({ "status": "failed", "error": error }), false)
+            .expect_err("failed turn")
+    }
+
+    #[test]
+    fn failed_turn_codex_error_info_drives_retry_classification() {
+        let err = failed(json!({ "message": "slow down", "codexErrorInfo": "rateLimitExceeded" }));
+        assert_eq!(err.code.as_deref(), Some("rateLimitExceeded"));
+        assert!(err.is_retryable());
+
+        let err = failed(json!({ "message": "busy", "codexErrorInfo": "serverOverloaded" }));
+        assert!(err.is_retryable());
+
+        let err = failed(json!({ "message": "dropped",
+            "codexErrorInfo": { "responseStreamDisconnected": { "httpStatusCode": null } } }));
+        assert_eq!(err.code.as_deref(), Some("responseStreamDisconnected"));
+        assert!(err.is_retryable());
+
+        let err = failed(json!({ "message": "upstream",
+            "codexErrorInfo": { "responseStreamConnectionFailed": { "httpStatusCode": 502 } } }));
+        assert_eq!(err.status, Some(502));
+        assert!(err.is_retryable());
+
+        let err = failed(json!({ "message": "sign in again", "codexErrorInfo": "unauthorized" }));
+        assert_eq!(err.status, Some(401));
+        assert!(!err.is_retryable());
+
+        let err =
+            failed(json!({ "message": "too long", "codexErrorInfo": "contextWindowExceeded" }));
+        assert_eq!(err.code.as_deref(), Some("contextWindowExceeded"));
+        assert_eq!(err.message, "too long");
+        assert!(!err.is_retryable());
+
+        let err = failed(json!({ "message": "boom" }));
+        assert!(err.code.is_none() && err.status.is_none());
+        assert_eq!(err.message, "boom");
+    }
+
+    #[test]
+    fn effort_none_is_forwarded() {
+        let mut opts = serde_json::Map::new();
+        opts.insert("codex-cli".into(), json!({ "reasoningEffort": "none" }));
+        assert_eq!(codex_reasoning_effort(&opts).as_deref(), Some("none"));
+    }
 }

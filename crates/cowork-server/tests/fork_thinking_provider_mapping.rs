@@ -436,7 +436,7 @@ async fn fork_thinking_validates_level_and_provider() {
         (
             openai.clone(),
             "xhigh",
-            "Unsupported reasoning effort for openai:gpt-5-mini: xhigh. Supported efforts: none, minimal, low, medium, high",
+            "Unsupported reasoning effort for openai:gpt-5-mini: xhigh. Supported efforts: minimal, low, medium, high",
         ),
     ];
     for (thread, thinking, message) in cases {

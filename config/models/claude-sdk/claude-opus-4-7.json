@@ -2,12 +2,8 @@
   "id": "claude-opus-4-7",
   "provider": "claude-sdk",
   "displayName": "Claude Opus 4.7 (Claude SDK)",
-  "knowledgeCutoff": "Unknown",
-  "supportsImageInput": true,
   "promptTemplate": "system-models/claude-opus-4-7.md",
   "providerOptionsDefaults": {
     "reasoningEffort": "high"
-  },
-  "supportedReasoningEfforts": ["none", "low", "medium", "high", "max"],
-  "isDefault": false
+  }
 }

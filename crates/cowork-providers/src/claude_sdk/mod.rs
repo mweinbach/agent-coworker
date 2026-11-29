@@ -160,9 +160,29 @@ fn claude_sdk_effort(provider_options: &Map<String, Value>) -> Option<&'static s
         "minimal" | "light" | "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
-        "xhigh" | "max" => Some("max"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
         _ => None,
     }
+}
+
+/// `none` / `off` disables extended thinking. Claude Code has no `--effort` value for that, so
+/// the subprocess gets `MAX_THINKING_TOKENS=0` (honoured on the Anthropic API for every model in
+/// `config/models/claude-sdk`).
+fn claude_sdk_thinking_disabled(provider_options: &Map<String, Value>) -> bool {
+    let section = provider_options
+        .get("claude-sdk")
+        .and_then(Value::as_object);
+    section
+        .and_then(|s| s.get("reasoningEffort").or_else(|| s.get("effort")))
+        .or_else(|| {
+            provider_options
+                .get("reasoningEffort")
+                .or_else(|| provider_options.get("effort"))
+        })
+        .and_then(Value::as_str)
+        .map(|raw| raw.trim().to_ascii_lowercase())
+        .is_some_and(|raw| matches!(raw.as_str(), "none" | "off"))
 }
 
 /// Maps a native Claude Code tool name (from `can_use_tool`) to Cowork's canonical built-in tool
@@ -567,6 +587,117 @@ fn parse_claude_usage(usage_val: &Value) -> TurnUsage {
     }
 }
 
+/// Sums the result message's per-model `modelUsage` totals, which (unlike `usage`) also cover
+/// subagent and compaction calls. Claude Code restores a resumed session's earlier totals into
+/// `modelUsage`, so callers only use it for runs that did not `--resume`.
+fn parse_claude_model_usage(model_usage: &Value) -> Option<TurnUsage> {
+    let models = model_usage.as_object().filter(|m| !m.is_empty())?;
+    let field = |entry: &Value, key: &str| entry.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (mut input, mut output, mut cache_read, mut cache_write) = (0u64, 0u64, 0u64, 0u64);
+    for entry in models.values() {
+        input = input.saturating_add(field(entry, "inputTokens"));
+        output = output.saturating_add(field(entry, "outputTokens"));
+        cache_read = cache_read.saturating_add(field(entry, "cacheReadInputTokens"));
+        cache_write = cache_write.saturating_add(field(entry, "cacheCreationInputTokens"));
+    }
+    Some(parse_claude_usage(&json!({
+        "input_tokens": input,
+        "output_tokens": output,
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": cache_write,
+    })))
+}
+
+/// Maps a Claude Code `result` message to a canonical stop reason. `stop_reason` is the final
+/// Messages API stop reason; `error_max_turns` is the agent loop's own turn limit.
+fn claude_result_stop_reason(result: &Value) -> StopReason {
+    if result.get("subtype").and_then(Value::as_str) == Some("error_max_turns") {
+        return StopReason::Length;
+    }
+    match result.get("stop_reason").and_then(Value::as_str) {
+        Some("max_tokens" | "model_context_window_exceeded") => StopReason::Length,
+        Some("refusal") => StopReason::Error,
+        _ => StopReason::Stop,
+    }
+}
+
+/// Whether a resumed run failed because Claude Code could not find the stored session
+/// transcript (for example after `claude purge` or a config-dir reset).
+fn claude_resume_target_missing(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("no conversation found")
+        || (lower.contains("session") && lower.contains("not found"))
+}
+
+/// Failure of one Claude Code run. `stale_resume` marks a `--resume` run that failed before any
+/// output because the stored session is gone, so the caller can retry with full history replay.
+struct ClaudeAttemptError {
+    error: ProviderTransportError,
+    stale_resume: bool,
+}
+
+impl From<ProviderTransportError> for ClaudeAttemptError {
+    fn from(error: ProviderTransportError) -> Self {
+        Self {
+            error,
+            stale_resume: false,
+        }
+    }
+}
+
+/// Private (`0600`) temp file holding the appended system prompt, so the prompt never appears on
+/// the command line (`ps`, Windows' 32K command-line limit). Removed on drop.
+struct ClaudePromptFile {
+    path: PathBuf,
+}
+
+impl ClaudePromptFile {
+    fn write(dir: &Path, contents: &str) -> Result<Self, String> {
+        use std::io::Write as _;
+        std::fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "Failed to create Claude SDK prompt dir {}: {e}",
+                dir.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let path = dir.join(format!("system-prompt-{}.md", Uuid::new_v4()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).map_err(|e| {
+            format!(
+                "Failed to create Claude SDK system prompt file {}: {e}",
+                path.display()
+            )
+        })?;
+        let prompt_file = Self { path };
+        file.write_all(contents.as_bytes())
+            .and_then(|()| file.flush())
+            .map_err(|e| {
+                format!(
+                    "Failed to write Claude SDK system prompt file {}: {e}",
+                    prompt_file.path.display()
+                )
+            })?;
+        Ok(prompt_file)
+    }
+}
+
+impl Drop for ClaudePromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[derive(Default)]
 struct StreamBlockState {
     kind: String,
@@ -584,26 +715,29 @@ fn build_claude_sdk_args(
     request: &ProviderStepRequest,
     resume_session_id: Option<&str>,
     tools_disabled: bool,
-    effective_system_prompt: &str,
+    system_prompt_path: Option<&Path>,
     mcp_config_path: Option<&Path>,
 ) -> Vec<String> {
     let mut args = base_args;
     args.push("--print".to_owned());
-    if claude_sdk_uses_oauth_token(request.api_key.as_deref()) {
-        // Claude Code's `--bare` intentionally ignores OAuth credentials including
-        // `CLAUDE_CODE_OAUTH_TOKEN`. Restrict settings strictly to `user` scope (which
-        // resolves to Cowork's isolated `CLAUDE_CONFIG_DIR`) so untrusted repository
-        // `project` (`.claude/settings.json`, `CLAUDE.md`, project skills/agents) and
-        // `local` (`.claude/settings.local.json`) settings are never loaded, paired with
-        // CLI-precedence `disableAllHooks`, `--strict-mcp-config`, and `--disable-slash-commands`.
-        args.push("--setting-sources".to_owned());
-        args.push("user".to_owned());
-    } else {
+    if !claude_sdk_uses_oauth_token(request.api_key.as_deref()) {
         // Bare mode skips all auto-discovery of project/user hooks, `CLAUDE.md`, skills,
-        // custom commands, subagents, installed plugins, auto-memory, and `.mcp.json`.
+        // custom commands, subagents, installed plugins, auto-memory, and `.mcp.json`. It
+        // intentionally ignores OAuth credentials (`CLAUDE_CODE_OAUTH_TOKEN`), so OAuth runs
+        // rely on the setting-source restriction below instead.
         args.push("--bare".to_owned());
     }
+    // Bare mode still reads settings files (permission rules, `defaultMode`, `env`), so in both
+    // modes restrict settings strictly to `user` scope (Cowork's isolated `CLAUDE_CONFIG_DIR`):
+    // untrusted repository `project` (`.claude/settings.json`, `CLAUDE.md`, project
+    // skills/agents) and `local` (`.claude/settings.local.json`) settings are never loaded,
+    // paired with CLI-precedence `disableAllHooks`, an explicit `default` permission mode (which
+    // overrides any `defaultMode`), `--strict-mcp-config`, and `--disable-slash-commands`.
     args.extend([
+        "--setting-sources".to_owned(),
+        "user".to_owned(),
+        "--permission-mode".to_owned(),
+        "default".to_owned(),
         "--settings".to_owned(),
         CLAUDE_SDK_ISOLATED_SETTINGS_JSON.to_owned(),
         "--strict-mcp-config".to_owned(),
@@ -633,9 +767,9 @@ fn build_claude_sdk_args(
         args.push("--resume".to_owned());
         args.push(session_id.to_owned());
     }
-    if !effective_system_prompt.trim().is_empty() {
-        args.push("--append-system-prompt".to_owned());
-        args.push(effective_system_prompt.to_owned());
+    if let Some(prompt_path) = system_prompt_path {
+        args.push("--append-system-prompt-file".to_owned());
+        args.push(prompt_path.to_string_lossy().into_owned());
     }
     if tools_disabled || request.authorized_tool_names.as_deref() == Some(&[]) {
         args.push("--tools".to_owned());
@@ -661,6 +795,35 @@ impl ProviderTransport for ClaudeSdkTransport {
         budget: &StepBudget,
         on_event: &mut StreamEventCallback<'_>,
     ) -> Result<ProviderStepResult, ProviderTransportError> {
+        match self
+            .stream_step_attempt(&request, budget, on_event, true)
+            .await
+        {
+            Err(ClaudeAttemptError {
+                error,
+                stale_resume: true,
+            }) => {
+                tracing::warn!(
+                    "[claude-sdk] stored session could not be resumed ({}); replaying full history",
+                    error.message
+                );
+                self.stream_step_attempt(&request, budget, on_event, false)
+                    .await
+                    .map_err(|e| e.error)
+            }
+            other => other.map_err(|e| e.error),
+        }
+    }
+}
+
+impl ClaudeSdkTransport {
+    async fn stream_step_attempt(
+        &self,
+        request: &ProviderStepRequest,
+        budget: &StepBudget,
+        on_event: &mut StreamEventCallback<'_>,
+        allow_resume: bool,
+    ) -> Result<ProviderStepResult, ClaudeAttemptError> {
         let env = self
             .env_override
             .clone()
@@ -699,7 +862,11 @@ impl ProviderTransport for ClaudeSdkTransport {
         };
         let wire_bridged_tools = bridged_tools_fingerprint_values(&bridged_tools);
 
-        let resume_plan = resolve_resume_session(&request, &wire_bridged_tools);
+        let resume_plan = if allow_resume {
+            resolve_resume_session(request, &wire_bridged_tools)
+        } else {
+            None
+        };
         let user_blocks = match resume_plan {
             Some((_, delta_start)) => {
                 build_claude_user_content(&request.messages[delta_start..], false)
@@ -709,7 +876,8 @@ impl ProviderTransport for ClaudeSdkTransport {
         if user_blocks.is_empty() {
             return Err(ProviderTransportError::protocol(
                 "Claude SDK runtime requires a user message.",
-            ));
+            )
+            .into());
         }
 
         let mut mcp_bridge = if !bridged_tools.is_empty()
@@ -743,13 +911,24 @@ impl ProviderTransport for ClaudeSdkTransport {
         } else {
             request.system_prompt.clone()
         };
+        let system_prompt_file = if effective_system_prompt.trim().is_empty() {
+            None
+        } else {
+            Some(
+                ClaudePromptFile::write(
+                    &resolve_claude_sdk_home(&cw_home),
+                    &effective_system_prompt,
+                )
+                .map_err(ProviderTransportError::protocol)?,
+            )
+        };
 
         let args = build_claude_sdk_args(
             base_args,
-            &request,
+            request,
             resume_plan.map(|(session_id, _)| session_id),
             tools_disabled,
-            &effective_system_prompt,
+            system_prompt_file.as_ref().map(|f| f.path.as_path()),
             mcp_config_path.as_deref(),
         );
 
@@ -784,6 +963,9 @@ impl ProviderTransport for ClaudeSdkTransport {
             uses_oauth: claude_sdk_uses_oauth_token(request.api_key.as_deref()),
         });
         let mut spawn_env = build_claude_sdk_spawn_env(&cw_home, &env, proxy_auth.as_ref());
+        if claude_sdk_thinking_disabled(&request.provider_options) {
+            spawn_env.insert("MAX_THINKING_TOKENS".to_owned(), "0".to_owned());
+        }
         if mcp_bridge.is_some() && proxy_auth.is_none() {
             let existing = spawn_env
                 .get("NO_PROXY")
@@ -866,6 +1048,7 @@ impl ProviderTransport for ClaudeSdkTransport {
         let mut usage = TurnUsage::default();
         let mut saw_result = false;
         let mut result_error: Option<String> = None;
+        let mut stop_reason = StopReason::Stop;
 
         let cancel = budget.cancellation_token().clone();
         let tool_handler = self.tool_handler.clone();
@@ -1101,6 +1284,12 @@ impl ProviderTransport for ClaudeSdkTransport {
                                                     delta.get("text").and_then(Value::as_str)
                                                     && !d.is_empty()
                                                 {
+                                                    // Separate text from distinct content blocks
+                                                    // (agent steps) in the persisted message.
+                                                    if st.text_buf.is_empty() && !final_text.is_empty()
+                                                    {
+                                                        final_text.push_str("\n\n");
+                                                    }
                                                     st.text_buf.push_str(d);
                                                     final_text.push_str(d);
                                                     on_event(StreamEvent::TextDelta {
@@ -1294,6 +1483,12 @@ impl ProviderTransport for ClaudeSdkTransport {
                             if let Some(u) = msg.get("usage") {
                                 usage = parse_claude_usage(u);
                             }
+                            if resume_plan.is_none()
+                                && let Some(u) = msg.get("modelUsage").and_then(parse_claude_model_usage)
+                            {
+                                usage = u;
+                            }
+                            stop_reason = claude_result_stop_reason(&msg);
                             if let Some(res_text) = msg.get("result").and_then(Value::as_str)
                                 && final_text.is_empty()
                                 && !res_text.is_empty()
@@ -1322,11 +1517,11 @@ impl ProviderTransport for ClaudeSdkTransport {
                                     annotations: Vec::new(),
                                 });
                             }
-                            if msg.get("is_error").and_then(Value::as_bool) == Some(true)
-                                || msg
-                                    .get("subtype")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|s| s.starts_with("error"))
+                            let subtype = msg.get("subtype").and_then(Value::as_str);
+                            // Hitting the agent-loop turn limit is a stop condition, not a failure.
+                            if subtype != Some("error_max_turns")
+                                && (msg.get("is_error").and_then(Value::as_bool) == Some(true)
+                                    || subtype.is_some_and(|s| s.starts_with("error")))
                             {
                                 let detail = msg
                                     .get("result")
@@ -1355,8 +1550,20 @@ impl ProviderTransport for ClaudeSdkTransport {
         drop(credential_proxy);
 
         stream_res?;
+        // A `--resume` run that failed before producing any output (missing session transcript)
+        // is retried once by the caller with full history replay.
+        let resume_failed_silently = resume_plan.is_some()
+            && !raw_events.iter().any(|m| {
+                matches!(
+                    m.get("type").and_then(Value::as_str),
+                    Some("stream_event" | "assistant" | "user")
+                )
+            });
         if let Some(err) = result_error {
-            return Err(ProviderTransportError::protocol(err));
+            return Err(ClaudeAttemptError {
+                stale_resume: resume_failed_silently && claude_resume_target_missing(&err),
+                error: ProviderTransportError::protocol(err),
+            });
         }
         if !saw_result {
             let detail = stderr_tail.lock().trim().to_owned();
@@ -1365,7 +1572,10 @@ impl ProviderTransport for ClaudeSdkTransport {
             } else {
                 format!("Claude SDK exited before returning a result event: {detail}")
             };
-            return Err(ProviderTransportError::protocol(msg));
+            return Err(ClaudeAttemptError {
+                stale_resume: resume_failed_silently,
+                error: ProviderTransportError::protocol(msg),
+            });
         }
 
         let mut content = Vec::new();
@@ -1395,7 +1605,7 @@ impl ProviderTransport for ClaudeSdkTransport {
             provider: Some("claude-sdk".to_owned()),
             api: Some("claude-sdk".to_owned()),
             model: Some(request.model_id.clone()),
-            stop_reason: Some(StopReason::Stop),
+            stop_reason: Some(stop_reason),
             provider_meta: ProviderOpaqueMeta::default(),
             created_at: Utc::now().to_rfc3339(),
         };
@@ -1403,9 +1613,9 @@ impl ProviderTransport for ClaudeSdkTransport {
 
         let mut next_prefix = request.messages.clone();
         next_prefix.push(persisted_assistant.as_ref().unwrap_or(&assistant).clone());
-        let fp = claude_fingerprint(&request, &wire_bridged_tools, &next_prefix);
+        let fp = claude_fingerprint(request, &wire_bridged_tools, &next_prefix);
         let continuation = session_id.map(|sid| ProviderContinuationState::ClaudeSdk {
-            model: request.model_id,
+            model: request.model_id.clone(),
             session_id: sid,
             updated_at: Utc::now().to_rfc3339(),
             request_fingerprint: Some(fp),

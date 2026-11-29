@@ -127,9 +127,10 @@ pub const CHAT_COMPLETIONS_REASONING_FIELDS: [&str; 3] =
 
 /// Maps a terminal `finish_reason` to a stop reason, or the provider error message for reasons
 /// pi `mapStopReason` treats as failures (`content_filter`, `network_error`, unknown values).
+/// Together documents `eos` (end-of-sequence token) as a normal stop.
 pub fn map_chat_completions_finish_reason(reason: &str) -> Result<StopReason, String> {
     match reason {
-        "stop" | "end" => Ok(StopReason::Stop),
+        "stop" | "end" | "eos" => Ok(StopReason::Stop),
         "length" => Ok(StopReason::Length),
         "function_call" | "tool_calls" => Ok(StopReason::ToolUse),
         other => Err(format!("Provider finish_reason: {other}")),
@@ -390,11 +391,20 @@ impl ChatCompletionsStreamAccumulator {
             let msg = err_val
                 .get("message")
                 .and_then(Value::as_str)
+                .or_else(|| err_val.as_str())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| err_val.to_string());
-            return Err(ProviderTransportError::protocol(format!(
-                "Provider stream error: {msg}"
-            )));
+            // OpenAI-style `{"error":{"code":..,"type":..}}`: the code (else type) drives retry.
+            let code = ["code", "type"].into_iter().find_map(|key| {
+                err_val
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            });
+            return Err(ProviderTransportError::stream_error(
+                code,
+                format!("Provider stream error: {msg}"),
+            ));
         }
 
         if let Some(id) = chunk.id.filter(|s| !s.is_empty()) {

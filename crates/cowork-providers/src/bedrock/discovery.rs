@@ -11,48 +11,15 @@ use crate::bedrock::auth::{BedrockAuthConfig, BedrockAuthMethod, sign_bedrock_re
 
 const DISCOVERY_TIMEOUT_SECS: u64 = 10;
 
+/// Claude thinking efforts by family + version (shared with request building), so new
+/// releases such as `claude-haiku-5-5` / `claude-mythos-5` are detected and `none` / `xhigh`
+/// are only advertised where the model accepts them.
 fn bedrock_claude_discovery_reasoning(model_id: &str) -> Option<CachedModelReasoning> {
-    let lower = model_id.trim().to_ascii_lowercase();
-    if !lower.contains("claude") {
-        return None;
-    }
-    if lower.contains("claude-opus-4-6")
-        || lower.contains("claude-sonnet-4-6")
-        || lower.contains("claude-opus-4-7")
-        || lower.contains("claude-sonnet-4-7")
-        || lower.contains("claude-opus-4-8")
-        || lower.contains("claude-sonnet-4-8")
-        || lower.contains("claude-opus-5")
-        || lower.contains("claude-sonnet-5")
-        || lower.contains("claude-fable-5")
-    {
-        return Some(CachedModelReasoning {
-            default_effort: Some("high".to_string()),
-            available_efforts: Some(vec![
-                "none".to_string(),
-                "low".to_string(),
-                "medium".to_string(),
-                "high".to_string(),
-                "max".to_string(),
-            ]),
-        });
-    }
-    if lower.contains("claude-3-7-sonnet")
-        || lower.contains("claude-opus-4")
-        || lower.contains("claude-sonnet-4")
-        || lower.contains("claude-haiku-4-5")
-    {
-        return Some(CachedModelReasoning {
-            default_effort: Some("high".to_string()),
-            available_efforts: Some(vec![
-                "none".to_string(),
-                "low".to_string(),
-                "medium".to_string(),
-                "high".to_string(),
-            ]),
-        });
-    }
-    None
+    let efforts = crate::bedrock::bedrock_claude_reasoning_efforts(model_id.trim())?;
+    Some(CachedModelReasoning {
+        default_effort: Some("high".to_string()),
+        available_efforts: Some(efforts.into_iter().map(str::to_string).collect()),
+    })
 }
 
 pub fn compute_bedrock_auth_fingerprint(auth: &BedrockAuthConfig) -> String {
@@ -106,6 +73,10 @@ struct FoundationModelSummary {
     response_streaming_supported: Option<bool>,
     #[serde(default)]
     input_modalities: Vec<String>,
+    #[serde(default)]
+    output_modalities: Vec<String>,
+    #[serde(default)]
+    inference_types_supported: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,6 +100,8 @@ struct InferenceProfileModelRef {
 struct InferenceProfileSummary {
     #[serde(default)]
     inference_profile_id: Option<String>,
+    #[serde(default)]
+    inference_profile_arn: Option<String>,
     #[serde(default)]
     inference_profile_name: Option<String>,
     #[serde(default)]
@@ -263,9 +236,23 @@ pub async fn discover_bedrock_models(
     let mut lookup: HashMap<String, CachedModelDiscoveryModel> = HashMap::new();
 
     for summary in fm_resp.model_summaries {
-        if summary.response_streaming_supported == Some(false) {
+        // Converse needs a streaming text-output model (no embedding / image generators).
+        if summary.response_streaming_supported == Some(false)
+            || (!summary.output_modalities.is_empty()
+                && !summary
+                    .output_modalities
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case("TEXT")))
+        {
             continue;
         }
+        // Models without ON_DEMAND (e.g. inference-profile-only Claude releases) cannot be
+        // invoked by model id; they stay in `lookup` so the profiles that route to them list.
+        let on_demand = summary.inference_types_supported.is_empty()
+            || summary
+                .inference_types_supported
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("ON_DEMAND"));
         let Some(id) = summary
             .model_id
             .as_deref()
@@ -309,78 +296,100 @@ pub async fn discover_bedrock_models(
         {
             lookup.insert(arn.to_string(), entry.clone());
         }
-        foundation_models.push(entry);
+        if on_demand {
+            foundation_models.push(entry);
+        }
     }
 
     let mut all_models = foundation_models;
 
-    // Inference profiles (paginated up to 20 pages)
-    let mut next_tok: Option<String> = None;
-    for _ in 0..20 {
-        let url = match &next_tok {
-            Some(tok) => format!(
-                "{base}/inference-profiles?maxResults=1000&nextToken={}",
-                url::form_urlencoded::byte_serialize(tok.as_bytes()).collect::<String>()
-            ),
-            None => format!("{base}/inference-profiles?maxResults=1000"),
-        };
-        let Ok(resp) = signed_get_json::<InferenceProfilesResponse>(client, &url, auth).await
-        else {
-            break;
-        };
-        for prof in resp.inference_profile_summaries {
-            if prof.status.as_deref() != Some("ACTIVE") {
-                continue;
-            }
-            let Some(id) = prof
-                .inference_profile_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
+    // System-defined (cross-region) and APPLICATION (user-created) inference profiles, each
+    // paginated up to 20 pages. `ListInferenceProfiles` returns only system-defined profiles
+    // unless `type=APPLICATION` is passed; application profiles are invoked by ARN.
+    for profile_type in ["", "&type=APPLICATION"] {
+        let mut next_tok: Option<String> = None;
+        for _ in 0..20 {
+            let url = match &next_tok {
+                Some(tok) => format!(
+                    "{base}/inference-profiles?maxResults=1000{profile_type}&nextToken={}",
+                    url::form_urlencoded::byte_serialize(tok.as_bytes()).collect::<String>()
+                ),
+                None => format!("{base}/inference-profiles?maxResults=1000{profile_type}"),
             };
-            let referenced: Vec<&CachedModelDiscoveryModel> = prof
-                .models
-                .iter()
-                .filter_map(|m| {
-                    let arn = m.model_arn.as_deref()?;
-                    lookup
-                        .get(arn)
-                        .or_else(|| foundation_id_from_arn(arn).and_then(|fid| lookup.get(fid)))
-                })
-                .collect();
-            if referenced.is_empty() {
-                continue;
+            let Ok(resp) = signed_get_json::<InferenceProfilesResponse>(client, &url, auth).await
+            else {
+                break;
+            };
+            for prof in resp.inference_profile_summaries {
+                if prof.status.as_deref() != Some("ACTIVE") {
+                    continue;
+                }
+                let profile_arn = prof
+                    .inference_profile_arn
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let profile_id = prof
+                    .inference_profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let id = if profile_type.is_empty() {
+                    profile_id
+                } else {
+                    profile_arn.or(profile_id)
+                };
+                let Some(id) = id else {
+                    continue;
+                };
+                let referenced: Vec<&CachedModelDiscoveryModel> = prof
+                    .models
+                    .iter()
+                    .filter_map(|m| {
+                        let arn = m.model_arn.as_deref()?;
+                        lookup
+                            .get(arn)
+                            .or_else(|| foundation_id_from_arn(arn).and_then(|fid| lookup.get(fid)))
+                    })
+                    .collect();
+                if referenced.is_empty() {
+                    continue;
+                }
+                let supports_image = referenced
+                    .iter()
+                    .any(|e| e.supports_image_input == Some(true));
+                let display_name = prof
+                    .inference_profile_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id)
+                    .to_string();
+                // Application profiles are invoked by ARN, which carries no model family, so the
+                // request builder cannot apply thinking settings to them (like provisioned models).
+                let reasoning = if profile_type.is_empty() {
+                    bedrock_claude_discovery_reasoning(id)
+                        .or_else(|| referenced.iter().find_map(|e| e.reasoning.clone()))
+                } else {
+                    None
+                };
+                all_models.push(CachedModelDiscoveryModel {
+                    id: id.to_string(),
+                    model: None,
+                    display_name,
+                    description: None,
+                    knowledge_cutoff: Some("Unknown".to_string()),
+                    supports_image_input: Some(supports_image),
+                    is_default: None,
+                    reasoning,
+                    runtime_options: None,
+                    runtime_overrides: None,
+                });
             }
-            let supports_image = referenced
-                .iter()
-                .any(|e| e.supports_image_input == Some(true));
-            let display_name = prof
-                .inference_profile_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(id)
-                .to_string();
-            let reasoning = bedrock_claude_discovery_reasoning(id)
-                .or_else(|| referenced.iter().find_map(|e| e.reasoning.clone()));
-            all_models.push(CachedModelDiscoveryModel {
-                id: id.to_string(),
-                model: None,
-                display_name,
-                description: None,
-                knowledge_cutoff: Some("Unknown".to_string()),
-                supports_image_input: Some(supports_image),
-                is_default: None,
-                reasoning,
-                runtime_options: None,
-                runtime_overrides: None,
-            });
-        }
-        next_tok = resp.next_token.filter(|s| !s.is_empty());
-        if next_tok.is_none() {
-            break;
+            next_tok = resp.next_token.filter(|s| !s.is_empty());
+            if next_tok.is_none() {
+                break;
+            }
         }
     }
 

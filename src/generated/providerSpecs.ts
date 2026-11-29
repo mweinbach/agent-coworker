@@ -336,8 +336,8 @@ export const PROVIDER_SPECS: { readonly [P in GeneratedProviderName]: ProviderSp
     transport: "chat-completions",
     userFacing: true,
     discovery: "api",
-    defaultModel: "glm-5",
-    titleModel: "glm-5",
+    defaultModel: "deepseek-v4-pro",
+    titleModel: "deepseek-v4-pro",
     authMethods: [
       {
         "id": "api_key",
@@ -351,8 +351,8 @@ export const PROVIDER_SPECS: { readonly [P in GeneratedProviderName]: ProviderSp
     transport: "chat-completions",
     userFacing: true,
     discovery: "api",
-    defaultModel: "glm-5",
-    titleModel: "glm-5",
+    defaultModel: "deepseek-v4-pro",
+    titleModel: "deepseek-v4-pro",
     authMethods: [
       {
         "id": "api_key",

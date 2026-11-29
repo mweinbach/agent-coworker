@@ -5,6 +5,5 @@
   "knowledgeCutoff": "Unknown",
   "supportsImageInput": true,
   "promptTemplate": "system.md",
-  "providerOptionsDefaults": {},
   "isDefault": true
 }

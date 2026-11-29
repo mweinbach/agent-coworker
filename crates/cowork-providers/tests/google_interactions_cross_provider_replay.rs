@@ -254,7 +254,7 @@ async fn send(messages: Vec<CanonicalMessage>) -> Value {
 }
 
 #[tokio::test]
-async fn google_to_google_replay_keeps_thought_signatures_and_repairs_tool_calls() {
+async fn google_to_google_replay_keeps_thought_signatures_off_function_calls() {
     let body = send(vec![
         user("u1", "go"),
         google_assistant(),
@@ -276,8 +276,7 @@ async fn google_to_google_replay_keeps_thought_signatures_and_repairs_tool_calls
                 "type": "function_call",
                 "id": "call_g1",
                 "name": "bash",
-                "arguments": {"cmd": "pwd"},
-                "signature": GOOGLE_SIG
+                "arguments": {"cmd": "pwd"}
             },
             {
                 "type": "function_result",
@@ -289,7 +288,7 @@ async fn google_to_google_replay_keeps_thought_signatures_and_repairs_tool_calls
             {"type": "user_input", "content": [{"type": "text", "text": "next"}]}
         ])
     );
-    // Every tool call was repaired, so thoughts stay enabled.
+    // Interactions signs only the `thought` step, so thoughts stay enabled.
     assert_eq!(body["generation_config"]["thinking_summaries"], "auto");
 }
 
@@ -351,9 +350,9 @@ async fn foreign_history_replays_reasoning_as_text_without_foreign_signatures() 
             .iter()
             .any(|step| step["type"] == "thought")
     );
-    // Foreign tool calls never get a Gemini signature, so they count as unresolved and thought
-    // summaries are disabled for this step (same rule as any unsigned replayed tool call).
-    assert_eq!(body["generation_config"]["thinking_summaries"], "none");
+    // Interactions never signs `function_call` steps, so unsigned foreign tool calls do not
+    // disable thought summaries.
+    assert_eq!(body["generation_config"]["thinking_summaries"], "auto");
 }
 
 #[tokio::test]
@@ -373,10 +372,8 @@ async fn mixed_history_keeps_google_signatures_but_not_foreign_ones() {
         .iter()
         .filter_map(|s| Some((s["type"].as_str()?, s["signature"].as_str()?)))
         .collect();
-    assert_eq!(
-        signed,
-        vec![("thought", GOOGLE_SIG), ("function_call", GOOGLE_SIG)]
-    );
+    // Only the `thought` step carries a signature; `function_call` steps never do.
+    assert_eq!(signed, vec![("thought", GOOGLE_SIG)]);
     let claude_call = steps
         .iter()
         .find(|s| s["type"] == "function_call" && s["id"] == "toolu_01")

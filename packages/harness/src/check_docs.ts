@@ -6,6 +6,7 @@ import path from "node:path";
 import { WEBSOCKET_PROTOCOL_VERSION } from "../../../src/shared/protocol";
 import { checkProviderSpecs } from "./generate_provider_specs";
 import { loadRustProtocolSchemaManifest } from "./protocolManifest";
+import { checkModelsDevSnapshot } from "./sync_models_dev";
 
 type CheckResult = { ok: true } | { ok: false; message: string };
 const REPO_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
@@ -383,6 +384,7 @@ async function main() {
     assertContains(wsProtocol, protocolVersionNeedle(), "docs/websocket-protocol.md"),
     ...checkJsonRpcMethodDrift(wsProtocol),
     ...(await checkProviderSpecs()).map((message) => ({ ok: false as const, message })),
+    ...(await checkModelsDevSnapshot()).map((message) => ({ ok: false as const, message })),
   ];
 
   for (const docPath of CURATED_DOCS_WITH_PATH_CHECKS) {

@@ -343,3 +343,40 @@ async fn cancelled_challenge_wait_aborts_loopback_listeners() {
         "dropping the challenge must abort its loopback servers"
     );
 }
+
+#[tokio::test]
+async fn cancelling_a_superseded_challenge_releases_its_listeners() {
+    let mgr = PkceOAuthManager::new();
+    let first = mgr
+        .start_challenge(loopback_config("http://127.0.0.1:9/oauth/token".into()))
+        .await
+        .unwrap();
+    let second = mgr
+        .start_challenge(loopback_config("http://127.0.0.1:9/oauth/token".into()))
+        .await
+        .unwrap();
+    let (first_port, second_port) = (first.bound_port.unwrap(), second.bound_port.unwrap());
+
+    assert!(mgr.cancel_challenge(&first.challenge_id));
+    assert!(!mgr.cancel_challenge(&first.challenge_id), "already gone");
+    assert!(
+        wait_until_listener_closed(first_port).await,
+        "cancelled challenge must abort its loopback servers"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", second_port))
+            .await
+            .is_ok(),
+        "the replacement challenge keeps listening"
+    );
+    let err = mgr
+        .complete_challenge(&first.challenge_id, None, None)
+        .await
+        .expect_err("cancelled challenge is unknown");
+    assert!(
+        err.message.contains("Unknown or expired"),
+        "{}",
+        err.message
+    );
+    assert!(mgr.cancel_challenge(&second.challenge_id));
+}

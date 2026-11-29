@@ -84,8 +84,6 @@ pub enum MaxTokensField {
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingFormat {
     OpenAi,
-    Together,
-    Qwen,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,14 +131,14 @@ impl ProviderQuirks {
         };
         match provider {
             ProviderName::Together => {
-                quirks.thinking_format = ThinkingFormat::Together;
+                // `reasoning_effort` (low/medium/high); "none" becomes `reasoning.enabled=false`.
+                quirks.supports_reasoning_effort = true;
             }
             ProviderName::Fireworks | ProviderName::Firepass => {
                 quirks.supports_reasoning_effort = true;
                 quirks.fireworks_schema_budget = true;
             }
             ProviderName::Nvidia => {
-                quirks.thinking_format = ThinkingFormat::Qwen;
                 quirks.nvidia_payload_normalization = true;
                 // NVIDIA rejects `reasoning_effort`; the normalizer translates it into
                 // `chat_template_kwargs.enable_thinking`, including an explicit off switch.
@@ -194,10 +192,25 @@ pub fn is_opencode_model_supported(
     }
 }
 
+/// Documented `max_tokens` ceilings of NVIDIA-hosted models (NIM API reference).
+const NVIDIA_MAX_TOKENS_LIMITS: &[(&str, u64)] = &[("nvidia/nemotron-3-super-120b-a12b", 32_768)];
+
 pub fn normalize_nvidia_chat_completions_body(payload: Value) -> Value {
     let Value::Object(mut obj) = payload else {
         return payload;
     };
+    let max_tokens = obj
+        .get("max_tokens")
+        .or_else(|| obj.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .map(|requested| {
+            let model = obj.get("model").and_then(Value::as_str).map(str::trim);
+            let limit = NVIDIA_MAX_TOKENS_LIMITS
+                .iter()
+                .find(|(id, _)| Some(*id) == model)
+                .map(|(_, limit)| *limit);
+            limit.map_or(requested, |limit| requested.min(limit)).max(1)
+        });
     let effort_disables = obj
         .get("reasoning_effort")
         .and_then(Value::as_str)
@@ -219,6 +232,9 @@ pub fn normalize_nvidia_chat_completions_body(payload: Value) -> Value {
         "enable_thinking",
     ] {
         obj.remove(forbidden);
+    }
+    if let Some(max_tokens) = max_tokens {
+        obj.insert("max_tokens".to_string(), Value::from(max_tokens));
     }
     let mut kwargs = match obj.remove("chat_template_kwargs") {
         Some(Value::Object(existing)) => existing,

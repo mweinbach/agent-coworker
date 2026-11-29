@@ -1,9 +1,6 @@
 {
   "id": "claude-opus-4-8",
   "provider": "anthropic",
-  "displayName": "Claude Opus 4.8",
-  "knowledgeCutoff": "January 2026",
-  "supportsImageInput": true,
   "promptTemplate": "system-models/claude-opus-4-8.md",
   "providerOptionsDefaults": {
     "thinking": {
@@ -12,6 +9,5 @@
     "effort": "high",
     "disableParallelToolUse": true
   },
-  "supportedReasoningEfforts": ["none", "low", "medium", "high", "max"],
   "isDefault": true
 }

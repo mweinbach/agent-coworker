@@ -203,7 +203,34 @@ fn extract_skill_improvement_history(si_event: Option<&Value>) -> Option<&Vec<Va
         .and_then(Value::as_array)
 }
 
-fn build_model_choices(s: &AppState, ws: Option<&WorkspaceRecord>) -> Vec<(String, String)> {
+/// One connected model offered by the memory / skill-improvement model selects.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ModelChoice {
+    /// `provider:model` ref stored in workspace defaults.
+    pub value: String,
+    /// Provider display name, shown as the option's group header.
+    pub provider: String,
+    /// Option label, unique across all choices (the select matches choices by label).
+    pub label: String,
+}
+
+/// Group header above the "Default (…)" option in grouped model selects.
+const DEFAULT_MODEL_GROUP: &str = "Automatic";
+/// Listbox width for grouped model selects: wide enough for model names next to the check mark.
+const MODEL_MENU_WIDTH: f32 = 320.0;
+
+/// `(group, option)` pairs for `Select::grouped`: the default option first, then each connected
+/// provider's models under its own header so long lists read as models, not repeated providers.
+pub(crate) fn grouped_model_options<'a>(
+    default_label: &'a str,
+    choices: &'a [ModelChoice],
+) -> Vec<(&'a str, &'a str)> {
+    std::iter::once((DEFAULT_MODEL_GROUP, default_label))
+        .chain(choices.iter().map(|c| (c.provider.as_str(), c.label.as_str())))
+        .collect()
+}
+
+fn build_model_choices(s: &AppState, ws: Option<&WorkspaceRecord>) -> Vec<ModelChoice> {
     let statuses = ws
         .and_then(|w| s.workspace_runtime_by_id.get(&w.id))
         .map(|rt| rt.provider_statuses.as_slice())
@@ -224,11 +251,41 @@ fn build_model_choices(s: &AppState, ws: Option<&WorkspaceRecord>) -> Vec<(Strin
             }
             out.push((
                 format!("{}:{}", p.id, m.id),
-                format!("{} · {}", p.name, model_display_name(m)),
+                p.name.clone(),
+                model_display_name(m).to_string(),
+                m.id.clone(),
             ));
         }
     }
-    out
+    unique_model_choices(out)
+}
+
+/// Labels each model by its display name, adding the provider (then the model id) only where
+/// that name would otherwise repeat, since grouped selects report the chosen option by label.
+fn unique_model_choices(raw: Vec<(String, String, String, String)>) -> Vec<ModelChoice> {
+    let count = |labels: &[String], label: &str| labels.iter().filter(|l| *l == label).count();
+    let names: Vec<String> = raw.iter().map(|(_, _, name, _)| name.clone()).collect();
+    let with_provider: Vec<String> = raw
+        .iter()
+        .map(|(_, provider, name, _)| format!("{name} ({provider})"))
+        .collect();
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, (value, provider, name, id))| {
+            let label = if count(&names, &name) == 1 {
+                name
+            } else if count(&with_provider, &with_provider[i]) == 1 {
+                with_provider[i].clone()
+            } else {
+                format!("{name} ({provider} · {id})")
+            };
+            ModelChoice {
+                value,
+                provider,
+                label,
+            }
+        })
+        .collect()
 }
 
 /// Builds strict `MemoryAdvancedUpsertParams` JSON (`slug?`, `name`, `description`, `type?`, `body`).
@@ -586,25 +643,22 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     if adv_mem_enabled {
         let current_gen_model =
             default_str_field(ws, "memoryGenerationModel", "defaultMemoryGenerationModel");
-        let mut gen_labels = vec!["Default (economical)".to_string()];
-        for (_, label) in &model_choices {
-            gen_labels.push(label.clone());
-        }
-        let gen_refs: Vec<&str> = gen_labels.iter().map(String::as_str).collect();
+        let gen_options = grouped_model_options("Default (economical)", &model_choices);
         let current_gen_label = model_choices
             .iter()
-            .find(|(v, _)| v == current_gen_model)
-            .map(|(_, l)| l.as_str())
+            .find(|c| c.value == current_gen_model)
+            .map(|c| c.label.as_str())
             .unwrap_or("Default (economical)");
         let gen_open = s.settings_ui.open_select_key.as_deref() == Some("memory-generation-model");
         let gen_pairs = model_choices.clone();
         let ws_id_gen = ws_id.clone();
 
         let gen_select = s.motion_tokens().build_select(
-            Select::new("memory-generation-model", &gen_refs)
+            Select::grouped("memory-generation-model", &gen_options)
                 .label("Memory generation model")
                 .appearance(SelectAppearance::Field)
                 .width(240.0)
+                .menu_width(MODEL_MENU_WIDTH)
                 .current(Some(current_gen_label))
                 .open(gen_open)
                 .on_toggle(|s: &mut AppState| {
@@ -624,8 +678,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .on_choose(move |s: &mut AppState, chosen, _tx| {
                     s.settings_ui.open_select_key = None;
                     let defaults =
-                        if let Some((val, _)) = gen_pairs.iter().find(|(_, l)| l == chosen) {
-                            json!({ "memoryGenerationModel": val })
+                        if let Some(choice) = gen_pairs.iter().find(|c| c.label == chosen) {
+                            json!({ "memoryGenerationModel": choice.value })
                         } else {
                             json!({ "clearMemoryGenerationModel": true })
                         };
@@ -722,15 +776,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         if si_enabled {
             let si_model =
                 default_str_field(ws, "skillImprovementModel", "defaultSkillImprovementModel");
-            let mut si_model_labels = vec!["Default (session model)".to_string()];
-            for (_, label) in &model_choices {
-                si_model_labels.push(label.clone());
-            }
-            let si_model_refs: Vec<&str> = si_model_labels.iter().map(String::as_str).collect();
+            let si_model_options =
+                grouped_model_options("Default (session model)", &model_choices);
             let si_model_cur = model_choices
                 .iter()
-                .find(|(v, _)| v == si_model)
-                .map(|(_, l)| l.as_str())
+                .find(|c| c.value == si_model)
+                .map(|c| c.label.as_str())
                 .unwrap_or("Default (session model)");
             let si_model_open =
                 s.settings_ui.open_select_key.as_deref() == Some("skill-improvement-model");
@@ -738,10 +789,11 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let ws_si_model = ws_id.clone();
 
             let si_model_select = s.motion_tokens().build_select(
-                Select::new("skill-improvement-model", &si_model_refs)
+                Select::grouped("skill-improvement-model", &si_model_options)
                     .label("Skill improvement model")
                     .appearance(SelectAppearance::Field)
                     .width(240.0)
+                    .menu_width(MODEL_MENU_WIDTH)
                     .current(Some(si_model_cur))
                     .open(si_model_open)
                     .on_toggle(|s: &mut AppState| {
@@ -762,10 +814,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     })
                     .on_choose(move |s: &mut AppState, chosen, _tx| {
                         s.settings_ui.open_select_key = None;
-                        let defaults = if let Some((val, _)) =
-                            si_model_pairs.iter().find(|(_, l)| l == chosen)
+                        let defaults = if let Some(choice) =
+                            si_model_pairs.iter().find(|c| c.label == chosen)
                         {
-                            json!({ "skillImprovementModel": val })
+                            json!({ "skillImprovementModel": choice.value })
                         } else {
                             json!({ "clearSkillImprovementModel": true })
                         };
@@ -2092,5 +2144,38 @@ mod tests {
             effective_excluded_skills(&ws, Some(&status)),
             vec!["zeta-excluded"]
         );
+    }
+
+    #[test]
+    fn model_choices_label_by_model_name_and_disambiguate_repeats() {
+        let raw = |value: &str, provider: &str, name: &str, id: &str| {
+            (
+                value.to_string(),
+                provider.to_string(),
+                name.to_string(),
+                id.to_string(),
+            )
+        };
+        let choices = unique_model_choices(vec![
+            raw("og:kimi", "OpenCode Go", "Kimi K2.5", "kimi"),
+            raw("og:glm", "OpenCode Go", "GLM 5", "glm"),
+            raw("or:glm", "OpenRouter", "GLM 5", "glm"),
+            raw("or:glm-free", "OpenRouter", "GLM 5", "glm-free"),
+        ]);
+        let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Kimi K2.5",
+                "GLM 5 (OpenCode Go)",
+                "GLM 5 (OpenRouter · glm)",
+                "GLM 5 (OpenRouter · glm-free)",
+            ]
+        );
+
+        let options = grouped_model_options("Default (economical)", &choices);
+        assert_eq!(options[0], (DEFAULT_MODEL_GROUP, "Default (economical)"));
+        assert_eq!(options[1], ("OpenCode Go", "Kimi K2.5"));
+        assert_eq!(options[3], ("OpenRouter", "GLM 5 (OpenRouter · glm)"));
     }
 }

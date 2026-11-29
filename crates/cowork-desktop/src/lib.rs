@@ -868,6 +868,16 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    // Live elapsed labels read the committed `live_clock_second`, not `now_secs`: commit when the
+    // second rolls over and wake at the next boundary so they tick between stream events.
+    // Scenes pin `now_secs`, so they keep the `now_secs` fallback and never schedule clock wakes.
+    if !state.scene_mode {
+        let (clock_changed, clock_wake) = state.tick_live_clock();
+        changed |= clock_changed;
+        if let Some(delay) = clock_wake {
+            tx.wake_at(state.app_elapsed_secs + delay);
+        }
+    }
     if state.shell_ui.os_accessibility.take_system_dark_changed()
         && state.desktop_settings.theme == theme::ThemePreference::System
     {

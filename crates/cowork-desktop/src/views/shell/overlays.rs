@@ -110,6 +110,20 @@ fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
         if let Some(desc) = toast.description.as_deref() {
             built = built.description(desc);
         }
+        if let Some(link) = toast.link.as_deref() {
+            // The link comes from a server event, so opening it goes through the same
+            // destination-domain confirmation as links in chat.
+            let (open_link, copy_link) = (link.to_owned(), link.to_owned());
+            built = built
+                .action(k, "Open sign-in page", true, move |s: &mut AppState, _tx| {
+                    s.dispatch(Action::Shell(ShellAction::RequestExternalUrl(
+                        open_link.clone(),
+                    )));
+                })
+                .action(k, "Copy link", false, move |s: &mut AppState, _tx| {
+                    s.dispatch(Action::Native(NativeAction::CopyText(copy_link.clone())));
+                });
+        }
         let el_toast = built.build(k).border(1.0, tint);
         region = region.toast(el_toast);
     }

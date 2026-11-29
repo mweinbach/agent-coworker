@@ -178,7 +178,7 @@ fn build_live_group_header(
 ) -> El {
     let toggle_id = group.id.clone();
     let elapsed_ms = if group.started_at_ms > 0 {
-        ((s.now_secs * 1000.0) as i64 - group.started_at_ms).max(0)
+        ((s.live_clock_secs() * 1000.0) as i64 - group.started_at_ms).max(0)
     } else {
         0
     };

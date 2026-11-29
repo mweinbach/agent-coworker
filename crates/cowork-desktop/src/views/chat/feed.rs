@@ -524,7 +524,7 @@ pub(super) fn compute_feed_surface_version(
     )
         .hash(&mut h);
     if props.thread_busy {
-        (1u8, s.now_secs as i64).hash(&mut h);
+        (1u8, s.live_clock_secs() as i64).hash(&mut h);
     } else {
         (0u8, local_day_bucket(s.now_secs)).hash(&mut h);
     }

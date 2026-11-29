@@ -964,6 +964,10 @@ pub struct NotificationRecord {
     pub description: Option<String>,
     pub tone: NotificationTone,
     pub created_at_secs: u64,
+    /// URL the toast offers to open or copy (an OAuth sign-in page), kept out of `description`
+    /// because an unbreakable URL cannot wrap inside the toast.
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 /// Long-running operation indicator displayed by `views/shell` and `views/settings`.
@@ -2034,6 +2038,11 @@ pub struct AppState {
     pub now_secs: f64,
     /// Monotonic Rune frame-loop elapsed seconds passed to `poll_app` (used with `tx.wake_at`).
     pub app_elapsed_secs: f64,
+    /// Whole wall-clock second that live elapsed labels (busy activity-group headers) render
+    /// with. Unlike `now_secs`, which `poll_app` refreshes on every poll without committing, this
+    /// only advances in `tick_live_clock` alongside a commit, so rows built at layout time
+    /// (virtual feed rows, scroll paint-keep) never see a newer second than the last commit did.
+    pub(crate) live_clock_second: Option<i64>,
     pub ui_scale: f32,
     pub canvas_document: Option<CanvasDocumentSession>,
     pub pending_canvas_transition: Option<PendingCanvasTransition>,
@@ -2206,6 +2215,7 @@ impl Default for AppState {
             scene_mode: false,
             now_secs: 0.0,
             app_elapsed_secs: 0.0,
+            live_clock_second: None,
             ui_scale: DEFAULT_UI_SCALE,
             canvas_document: None,
             pending_canvas_transition: None,
@@ -2911,6 +2921,31 @@ impl AppState {
     pub fn active_thread_runtime(&self) -> Option<&ThreadRuntime> {
         let id = self.nav.current().active_thread_id.as_deref()?;
         self.thread_runtime_by_id.get(id)
+    }
+
+    /// Seconds that live elapsed labels render with: the committed `live_clock_second` while a
+    /// thread is busy, else `now_secs` (no live label is on screen then).
+    pub fn live_clock_secs(&self) -> f64 {
+        self.live_clock_second.map_or(self.now_secs, |second| second as f64)
+    }
+
+    /// Advances `live_clock_second` while any thread is busy so live elapsed labels tick once a
+    /// second even when no stream event arrives (a long tool call). Returns whether the second
+    /// changed (the caller commits) and the delay until the next second boundary (the caller
+    /// wakes then).
+    pub(crate) fn tick_live_clock(&mut self) -> (bool, Option<f64>) {
+        let busy = self
+            .thread_runtime_by_id
+            .values()
+            .any(|r| r.streaming || r.active_turn_id.is_some());
+        if !busy {
+            self.live_clock_second = None;
+            return (false, None);
+        }
+        let second = self.now_secs.floor() as i64;
+        let changed = self.live_clock_second.replace(second) != Some(second);
+        let until_next = (second as f64 + 1.0 - self.now_secs).max(0.0);
+        (changed, Some(until_next + 0.005))
     }
 
     pub fn landing_composer_key(&self) -> String {
@@ -5151,6 +5186,7 @@ impl AppState {
             description: Some(message),
             tone: NotificationTone::Warning,
             created_at_secs: toast_ts,
+            link: None,
         });
     }
 
@@ -6759,6 +6795,7 @@ impl AppState {
                     description,
                     tone,
                     created_at_secs: self.wall_clock_secs(),
+                    link: None,
                 });
             }
             ShellAction::DismissToast(key) => {
@@ -8359,6 +8396,7 @@ impl AppState {
                             description: Some(message),
                             tone: NotificationTone::Warning,
                             created_at_secs: toast_ts,
+                            link: None,
                         });
                         return;
                     }
@@ -11562,6 +11600,7 @@ impl AppState {
                                 description: Some(body.clone()),
                                 tone: NotificationTone::Info,
                                 created_at_secs: (now_ms.max(0) as u64) / 1000,
+                                link: None,
                             });
                             self.send_native(NativeCommand::ShowDesktopNotification {
                                 title,
@@ -15797,6 +15836,7 @@ impl AppState {
                 NotificationTone::Error
             },
             created_at_secs: self.wall_clock_secs(),
+            link: None,
         });
     }
 
@@ -15821,18 +15861,28 @@ impl AppState {
             .pointer("/challenge/url")
             .and_then(Value::as_str)
             .filter(|u| !u.trim().is_empty());
-        let detail = match (instructions.trim().is_empty(), url) {
-            (false, Some(u)) => Some(format!("{instructions} URL: {u}")),
+        // The full URL rides on the toast's Open / Copy actions; the text names only its host.
+        let host = url.and_then(|u| {
+            url::Url::parse(u)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        });
+        let instructions = instructions.trim();
+        let detail = match (instructions.is_empty(), host) {
+            (false, Some(h)) => Some(format!("{instructions} Sign-in page: {h}")),
             (false, None) => Some(instructions.to_string()),
-            (true, Some(u)) => Some(u.to_string()),
+            (true, Some(h)) => Some(format!("Sign in at {h} to finish connecting.")),
             (true, None) => None,
         };
+        let key = format!("mcp-auth-challenge:{name}");
+        self.toasts.retain(|t| t.key != key);
         self.toasts.push(NotificationRecord {
-            key: format!("mcp-auth-challenge:{name}"),
-            title: format!("MCP auth challenge: {name}"),
+            key,
+            title: format!("Sign in to {name}"),
             description: detail,
             tone: NotificationTone::Info,
             created_at_secs: self.wall_clock_secs(),
+            link: url.map(str::to_owned),
         });
     }
 
@@ -15870,8 +15920,14 @@ impl AppState {
         if self.is_active_or_sole_workspace(workspace_id) {
             apply_to_list(&mut self.mcp_servers);
         }
+        // The sign-in flow is over either way: its challenge toast (and any earlier result for
+        // this server) would otherwise linger beside the new result.
+        let challenge_key = format!("mcp-auth-challenge:{name}");
+        let result_key = format!("mcp-auth-result:{name}");
+        self.toasts
+            .retain(|t| t.key != challenge_key && t.key != result_key);
         self.toasts.push(NotificationRecord {
-            key: format!("mcp-auth-result:{name}"),
+            key: result_key,
             title: if ok {
                 format!("MCP auth updated: {name}")
             } else {
@@ -15884,6 +15940,7 @@ impl AppState {
                 NotificationTone::Error
             },
             created_at_secs: self.wall_clock_secs(),
+            link: None,
         });
     }
 
@@ -32587,5 +32644,78 @@ mod tests {
             })),
         );
         assert!(state.archived_threads.is_empty());
+    }
+
+    #[test]
+    fn live_clock_advances_only_once_per_second_while_a_thread_is_busy() {
+        let mut state = AppState {
+            now_secs: 100.25,
+            ..AppState::default()
+        };
+        assert_eq!(state.tick_live_clock(), (false, None));
+        assert_eq!(state.live_clock_secs(), 100.25);
+
+        state.thread_runtime_by_id.insert(
+            "th-busy".to_string(),
+            ThreadRuntime {
+                streaming: true,
+                ..ThreadRuntime::default()
+            },
+        );
+        let (changed, wake) = state.tick_live_clock();
+        assert!(changed);
+        assert!(wake.is_some_and(|d| (d - 0.755).abs() < 1e-6));
+        assert_eq!(state.live_clock_secs(), 100.0);
+
+        // Polls within the same second refresh `now_secs` but leave the rendered clock alone.
+        state.now_secs = 100.9;
+        assert!(!state.tick_live_clock().0);
+        assert_eq!(state.live_clock_secs(), 100.0);
+
+        state.now_secs = 101.1;
+        assert!(state.tick_live_clock().0);
+        assert_eq!(state.live_clock_secs(), 101.0);
+
+        state.thread_runtime_by_id.clear();
+        assert_eq!(state.tick_live_clock(), (false, None));
+        assert_eq!(state.live_clock_second, None);
+    }
+
+    #[test]
+    fn mcp_auth_challenge_toast_links_the_url_and_clears_on_result() {
+        let mut state = AppState::default();
+        let challenge = json!({
+            "type": "mcp_server_auth_challenge",
+            "name": "Executor",
+            "challenge": {
+                "instructions": "Complete sign-in in your browser.",
+                "url": "https://app.executor.sh/api/auth/oauth2/authorize?response_type=code&client_id=abc",
+            },
+        });
+        state.apply_mcp_auth_event("ws-1", &challenge);
+        state.apply_mcp_auth_event("ws-1", &challenge);
+        assert_eq!(state.toasts.len(), 1, "a repeated challenge replaces its toast");
+        let toast = &state.toasts[0];
+        assert_eq!(toast.key, "mcp-auth-challenge:Executor");
+        assert_eq!(
+            toast.description.as_deref(),
+            Some("Complete sign-in in your browser. Sign-in page: app.executor.sh")
+        );
+        assert_eq!(
+            toast.link.as_deref(),
+            Some("https://app.executor.sh/api/auth/oauth2/authorize?response_type=code&client_id=abc")
+        );
+
+        state.apply_mcp_auth_event(
+            "ws-1",
+            &json!({
+                "type": "mcp_server_auth_result",
+                "name": "Executor",
+                "ok": true,
+                "message": "OAuth authorization completed.",
+            }),
+        );
+        let keys: Vec<&str> = state.toasts.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["mcp-auth-result:Executor"]);
     }
 }

@@ -1,8 +1,9 @@
-//! In-window application menu bar for Linux and Windows (`desktop_settings.show_menu_bar`).
+//! In-window application menu bar for Linux (`desktop_settings.show_menu_bar`).
 //!
-//! macOS uses the native global `NSMenu` bar driven by `crate::native::menu`, so this bar
-//! stays hidden whenever `effective_desktop_platform().is_macos()` is true (unless overridden via
-//! `COWORK_MENU_BAR_PLATFORM` / `menu_platform_override` for tests and headless `--snap`).
+//! macOS uses the native global `NSMenu` bar driven by `crate::native::menu`, and Windows
+//! disables the in-window `File / Edit / View / Window / Help` strip, so this bar stays
+//! hidden whenever `!supports_in_window_menu_bar(s)` (unless overridden via
+//! `COWORK_MENU_BAR_PLATFORM` / `menu_platform_override` to Linux for tests and headless `--snap`).
 //!
 //! Layout and behavior:
 //! - Wide viewports: renders an inline compact strip (`File  Edit  View  Window  Help`)
@@ -85,7 +86,13 @@ const MENU_FOCUS_BACKDROP_KEY: &str = "menu-bar-focus-backdrop";
 const MENU_BAR_MIN_INLINE_WIDTH: f32 = 520.0;
 const WINDOWS_CAPTION_RESERVE_ESTIMATE: f32 = 138.0;
 
-/// Transient state for the Linux/Windows in-window application menu bar.
+/// Whether the in-window `File / Edit / View / Window / Help` menu bar is enabled on the
+/// active desktop platform (Linux only; macOS uses native `NSMenu` and Windows disables it).
+pub fn supports_in_window_menu_bar(s: &AppState) -> bool {
+    s.effective_desktop_platform().is_linux()
+}
+
+/// Transient state for the Linux in-window application menu bar.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MenuBarUiState {
     /// Currently expanded top-level menu dropdown (`0..menus.len()`).
@@ -125,7 +132,7 @@ impl MenuBarUiState {
     /// Whether the in-window menu bar should be mounted in the top toolbar right now.
     pub fn is_bar_visible(&self, s: &AppState) -> bool {
         s.window_mode == WindowMode::Main
-            && !s.effective_desktop_platform().is_macos()
+            && supports_in_window_menu_bar(s)
             && (s.desktop_settings.show_menu_bar || self.temp_revealed || self.is_active())
     }
 
@@ -640,7 +647,7 @@ fn handle_dropdown_key(
 
 /// Handles global menu-bar activation (`Alt` tap, `F10`, `Alt+<mnemonic>`) and menu keyboard nav.
 pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.window_mode != WindowMode::Main || s.effective_desktop_platform().is_macos() {
+    if s.window_mode != WindowMode::Main || !supports_in_window_menu_bar(s) {
         return false;
     }
 
@@ -760,7 +767,7 @@ fn render_mnemonic_text(
 }
 
 /// Builds the top-bar menu strip (`File  Edit  View  Window  Help` or `"☰"` when compact),
-/// returning `None` on macOS or when `desktop_settings.show_menu_bar == false` and not revealed.
+/// returning `None` on macOS/Windows or when `desktop_settings.show_menu_bar == false` and not revealed.
 pub fn build_menu_bar_strip(
     s: &AppState,
     _k: &Kit,
@@ -1053,7 +1060,7 @@ pub fn push_menu_bar_overlay(
     overlays: &mut Vec<El>,
 ) {
     if s.window_mode != WindowMode::Main
-        || s.effective_desktop_platform().is_macos()
+        || !supports_in_window_menu_bar(s)
         || any_non_menu_overlay_open(s)
     {
         return;
@@ -1309,7 +1316,7 @@ mod tests {
     }
 
     #[test]
-    fn visibility_tracks_platform_override_and_macos_hides_in_window_bar() {
+    fn visibility_tracks_platform_override_and_hides_in_window_bar_on_macos_and_windows() {
         let mac_rt = make_runtime(DesktopPlatformOverride::MacOs, (1280.0, 820.0), 0.0, |_| {});
         assert!(element_rect(&mac_rt, MENU_STRIP_KEY).is_none());
         assert!(element_rect(&mac_rt, MENU_HAMBURGER_KEY).is_none());
@@ -1325,17 +1332,58 @@ mod tests {
             );
         }
 
-        let win_rt = make_runtime(
+        let mut win_rt = make_runtime(
             DesktopPlatformOverride::Windows,
             (1280.0, 820.0),
             138.0,
             |_| {},
         );
-        assert!(element_rect(&win_rt, MENU_STRIP_KEY).is_some());
+        assert!(element_rect(&win_rt, MENU_STRIP_KEY).is_none());
+        assert!(element_rect(&win_rt, MENU_HAMBURGER_KEY).is_none());
+
+        // F10, bare Alt tap, and Alt+F must NOT reveal or activate the disabled menu bar on Windows.
+        win_rt.key(KeyEvent::from(Key::Function(10)));
+        win_rt.frame(0.016);
+        assert!(!win_rt.state.shell_ui.menu_bar.temp_revealed);
+        assert!(!win_rt.state.shell_ui.menu_bar.is_active());
+        assert!(element_rect(&win_rt, MENU_STRIP_KEY).is_none());
+
+        win_rt.key(KeyEvent {
+            key: Key::Modifier {
+                modifier: Modifier::AltLeft,
+                pressed: true,
+            },
+            mods: Mods {
+                alt: true,
+                ..Default::default()
+            },
+        });
+        win_rt.key(KeyEvent {
+            key: Key::Modifier {
+                modifier: Modifier::AltLeft,
+                pressed: false,
+            },
+            mods: Mods::default(),
+        });
+        win_rt.frame(0.016);
+        assert!(!win_rt.state.shell_ui.menu_bar.temp_revealed);
+        assert!(!win_rt.state.shell_ui.menu_bar.is_active());
+        assert!(element_rect(&win_rt, MENU_STRIP_KEY).is_none());
+
+        win_rt.key(KeyEvent {
+            key: Key::Text("f".to_string()),
+            mods: Mods {
+                alt: true,
+                ..Default::default()
+            },
+        });
+        win_rt.frame(0.016);
+        assert!(!win_rt.state.shell_ui.menu_bar.is_active());
+        assert!(element_rect(&win_rt, MENU_DROPDOWN_MODAL_KEY).is_none());
     }
 
     #[test]
-    fn narrow_and_tight_windows_collapse_to_hamburger_and_open_categories() {
+    fn narrow_and_tight_linux_windows_collapse_to_hamburger_and_open_categories() {
         let mut narrow_rt =
             make_runtime(DesktopPlatformOverride::Linux, (640.0, 820.0), 0.0, |_| {});
         assert!(element_rect(&narrow_rt, MENU_STRIP_KEY).is_none());
@@ -1360,7 +1408,17 @@ mod tests {
         assert_eq!(narrow_rt.state.shell_ui.menu_bar.open_menu_idx, Some(0));
         assert!(element_rect(&narrow_rt, "menu-bar-narrow-back").is_some());
 
-        // Windows 840px with open 240px sidebar + 138px caption buttons also collapses cleanly to hamburger.
+        // Linux 840px with open 240px sidebar + 138px trailing caption reserve collapses cleanly to hamburger.
+        let linux_tight_rt = make_runtime(
+            DesktopPlatformOverride::Linux,
+            (840.0, 820.0),
+            138.0,
+            |_| {},
+        );
+        assert!(element_rect(&linux_tight_rt, MENU_STRIP_KEY).is_none());
+        assert!(element_rect(&linux_tight_rt, MENU_HAMBURGER_KEY).is_some());
+
+        // Windows hides both strip and hamburger even at tight widths.
         let win_tight_rt = make_runtime(
             DesktopPlatformOverride::Windows,
             (840.0, 820.0),
@@ -1368,7 +1426,7 @@ mod tests {
             |_| {},
         );
         assert!(element_rect(&win_tight_rt, MENU_STRIP_KEY).is_none());
-        assert!(element_rect(&win_tight_rt, MENU_HAMBURGER_KEY).is_some());
+        assert!(element_rect(&win_tight_rt, MENU_HAMBURGER_KEY).is_none());
     }
 
     #[test]
@@ -1576,7 +1634,7 @@ mod tests {
 
         let mut s = AppState {
             scene_mode: true,
-            menu_platform_override: Some(DesktopPlatformOverride::Windows),
+            menu_platform_override: Some(DesktopPlatformOverride::Linux),
             system_dark_override: Some(false),
             composer_edit: TextEdit::new("hello world"),
             ..Default::default()
@@ -1653,14 +1711,9 @@ mod tests {
 
     #[test]
     fn checkmarks_and_platform_shortcuts_render_inside_view_dropdown() {
-        let mut rt = make_runtime(
-            DesktopPlatformOverride::Windows,
-            (1280.0, 820.0),
-            138.0,
-            |s| {
-                s.dispatch(Action::Shell(ShellAction::SetSidebarOpen(true)));
-            },
-        );
+        let mut rt = make_runtime(DesktopPlatformOverride::Linux, (1280.0, 820.0), 0.0, |s| {
+            s.dispatch(Action::Shell(ShellAction::SetSidebarOpen(true)));
+        });
         let view_btn = element_rect(&rt, &menu_btn_key(2)).expect("View button");
         rt.pointer_down(view_btn[0] + 10.0, view_btn[1] + 10.0);
         rt.pointer_up(view_btn[0] + 10.0, view_btn[1] + 10.0);
@@ -1671,12 +1724,12 @@ mod tests {
         assert!(dumped.contains("Ctrl+B"));
         assert!(dumped.contains("F11"));
 
-        // Switch to Edit menu and confirm Windows uses Ctrl+Y for Redo.
+        // Switch to Edit menu and confirm Linux uses Ctrl+Shift+Z for Redo.
         let edit_btn = element_rect(&rt, &menu_btn_key(1)).expect("Edit button");
         rt.pointer_move(edit_btn[0] + 10.0, edit_btn[1] + 10.0);
         rt.frame(0.016);
         let edit_dump = format!("{:#?}", rt.elements());
-        assert!(edit_dump.contains("Ctrl+Y"));
+        assert!(edit_dump.contains("Ctrl+Shift+Z"));
     }
 
     #[test]

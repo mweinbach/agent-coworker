@@ -301,7 +301,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let os_hc = s.shell_ui.os_accessibility.high_contrast.get();
     let os_rm = s.shell_ui.os_accessibility.reduced_motion.get();
     let platform = s.effective_desktop_platform();
-    let show_menu_bar_row = platform.is_linux() || platform.is_windows();
+    let show_menu_bar_row = platform.is_linux();
 
     let mut app_h = DefaultHasher::new();
     (

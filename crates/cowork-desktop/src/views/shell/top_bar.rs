@@ -373,23 +373,11 @@ pub fn build_toolbar(
             .build(k)
             .key("topbar-inspector-toggle");
 
-        let settings_btn = IconButton::new(&icons::SETTINGS)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Regular)
-            .help("Settings")
-            .shortcut(crate::shortcut_label("Cmd+,"))
-            .on_press_tx(|s: &mut AppState, tx| {
-                s.dispatch_tx(Action::Navigate(NavAction::OpenSettings(None)), tx);
-            })
-            .build(k)
-            .key("topbar-settings");
-
         row()
             .gap(4.0)
             .center_y()
             .child(quick_chat_btn)
             .child(inspector_btn)
-            .child(settings_btn)
     });
 
     toolbar = toolbar.trailing(trailing_actions);

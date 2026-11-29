@@ -1810,28 +1810,31 @@ fn desktop_show_menu_bar_toggle_visibility_and_action() {
         s
     };
 
-    // Hidden on macOS.
-    let mut rt_mac = rune::Runtime::new(
-        make_desktop_state(DesktopPlatformOverride::MacOs),
-        render_desktop,
-        (1100.0, 900.0),
-        rune::Env::new(true, 1.0),
-    );
-    rt_mac.frame(0.0);
-    assert!(
-        !rt_mac.elements().iter().any(|e| {
-            e.label.as_deref() == Some("Show menu bar")
-                || e.text.as_deref() == Some("Show menu bar")
-                || e.text.as_deref() == Some("When off, press Alt or F10 to show it.")
-        }),
-        "macOS Desktop settings must not show the Linux/Windows menu bar toggle"
-    );
-
-    // Visible and interactive on Linux and Windows.
+    // Hidden on macOS and Windows.
     for platform in [
-        DesktopPlatformOverride::Linux,
+        DesktopPlatformOverride::MacOs,
         DesktopPlatformOverride::Windows,
     ] {
+        let mut rt_hidden = rune::Runtime::new(
+            make_desktop_state(platform),
+            render_desktop,
+            (1100.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt_hidden.frame(0.0);
+        assert!(
+            !rt_hidden.elements().iter().any(|e| {
+                e.label.as_deref() == Some("Show menu bar")
+                    || e.text.as_deref() == Some("Show menu bar")
+                    || e.text.as_deref() == Some("When off, press Alt or F10 to show it.")
+            }),
+            "{platform:?} Desktop settings must not show the Linux-only menu bar toggle"
+        );
+    }
+
+    // Visible and interactive on Linux.
+    {
+        let platform = DesktopPlatformOverride::Linux;
         let mut rt = rune::Runtime::new(
             make_desktop_state(platform),
             render_desktop,
@@ -1848,7 +1851,7 @@ fn desktop_show_menu_bar_toggle_visibility_and_action() {
         let switch = els
             .iter()
             .find(|e| e.focusable && e.label.as_deref() == Some("Show menu bar"))
-            .expect("Show menu bar switch must be present on Linux/Windows");
+            .expect("Show menu bar switch must be present on Linux");
         let [cx, cy] = [
             switch.rect[0] + switch.rect[2] * 0.5,
             switch.rect[1] + switch.rect[3] * 0.5,

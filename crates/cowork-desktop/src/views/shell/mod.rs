@@ -1539,6 +1539,7 @@ mod tests {
 
         for platform in [
             DesktopPlatformOverride::MacOs,
+            DesktopPlatformOverride::Windows,
             DesktopPlatformOverride::Linux,
         ] {
             let mut s = AppState {
@@ -1667,16 +1668,31 @@ mod tests {
             assert_eq!(rt.state.route().view, ViewId::Chat);
             assert!(rt.presented("settings-main-pane").is_none());
 
-            // 4. Collapse sidebar in Chat, then open Settings via topbar gear button and Escape back.
+            // 4. Collapse sidebar in Chat, confirm the removed topbar settings icon is absent,
+            // then open Settings via Cmd+, and Escape back.
+            assert!(
+                rt.presented("topbar-settings").is_none(),
+                "topbar-settings must not be rendered on {platform:?}"
+            );
             rt.update(|s, _| s.sidebar.set_open(false));
             rt.frame(0.0);
             rt.settle_all();
             rt.frame(1.0 / 60.0);
+            assert!(
+                rt.presented("topbar-settings").is_none(),
+                "topbar-settings must remain absent when sidebar is collapsed on {platform:?}"
+            );
 
-            click(&mut rt, "topbar-settings");
+            rt.key(KeyEvent {
+                key: Key::Command(','),
+                mods: Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
             assert_settled_swap(
                 &mut rt,
-                "collapsed Chat topbar-settings -> Settings",
+                "collapsed Chat Cmd+, -> Settings",
                 &["shell", "sidebar-pane", "main-column", "settings-main-pane"],
             );
             assert_eq!(rt.state.route().view, ViewId::Settings);
@@ -1700,7 +1716,7 @@ mod tests {
             );
             assert_eq!(rt.state.route().view, ViewId::Chat);
 
-            // 5. Cmd+, opens Settings settled on frame 1.
+            // 5. Re-opening Settings via Cmd+, settles on frame 1.
             rt.key(KeyEvent {
                 key: Key::Command(','),
                 mods: Mods {

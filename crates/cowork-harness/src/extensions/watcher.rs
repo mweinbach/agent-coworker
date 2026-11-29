@@ -111,7 +111,7 @@ impl SkillMutationBus {
                 *token_for_watcher.lock() = Some(dt);
             }
             let next = rev_for_watcher
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                     Some(cur.max(disk_rev).saturating_add(1))
                 })
                 .map(|prev| prev.max(disk_rev).saturating_add(1))

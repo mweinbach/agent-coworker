@@ -578,7 +578,11 @@ async fn cancelled_handshake_kills_stdio_process_group() {
     let env = std::env::vars().collect();
     // `initialize` would wait for the 60s request timeout; the caller gives up first (as
     // `validate_mcp_server_with_env` does after 10s) and drops the connect future.
-    let mut connect = Box::pin(super::connect_and_list_once(&server, &env));
+    let mut connect = Box::pin(super::connect_and_list_once(
+        &server,
+        &env,
+        &super::ConnectOptions::default(),
+    ));
     let grandchild = tokio::select! {
         _ = &mut connect => panic!("handshake must not complete"),
         pid = wait_for_pid_file(&pid_file) => pid,

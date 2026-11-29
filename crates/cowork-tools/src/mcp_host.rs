@@ -1,0 +1,1025 @@
+//! How a tool call's session takes part in MCP: the [`McpClientHost`] a call hands its server
+//! (workspace roots, elicitation through the session's user prompts, sampling on the session's
+//! model after the user approves it), and the conversion of a `CallToolResult` into model
+//! content.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use cowork_inference::{MediaKind, MediaSource, ToolResultPart};
+use cowork_mcp::{
+    McpCallContext, McpClientHost, McpOAuthUrlOpener, McpRoot, McpSkillApproval, SystemUrlOpener,
+};
+use serde_json::{Map, Value, json};
+
+use crate::context::{
+    ASK_SKIP_TOKEN, ApprovalHandler, McpSampler, McpSamplingMessage, McpSamplingRequest,
+    StructuredQuestionOption, StructuredUserQuestion, ToolExecutionContext, ToolOutput,
+};
+use crate::fs_tools::model_supports_image_input;
+
+const OPEN_URL: &str = "Open in browser";
+const DECLINE_URL: &str = "Decline";
+const YES: &str = "Yes";
+const NO: &str = "No";
+const ALLOW_SAMPLING: &str = "Allow";
+const LOAD_SKILL: &str = "Load skill";
+const SKIP_SKILL: &str = "Don't load";
+const DENY_SAMPLING: &str = "Deny";
+/// The most output tokens one sampling request may ask for.
+const MAX_SAMPLING_TOKENS: u64 = 16_384;
+/// Characters of the requested conversation shown in the approval prompt.
+const SAMPLING_PREVIEW_CHARS: usize = 1_500;
+
+/// The MCP call context for a tool call made by `ctx`'s session.
+pub fn session_mcp_context(ctx: &ToolExecutionContext) -> McpCallContext {
+    McpCallContext {
+        host: Some(Arc::new(SessionMcpHost::from_ctx(ctx))),
+    }
+}
+
+/// A session as an MCP client host: its workspace and read roots, and its user (when it has one
+/// it may ask) for elicitations.
+pub struct SessionMcpHost {
+    roots: Vec<McpRoot>,
+    ask: Option<Arc<dyn ApprovalHandler>>,
+    opener: Arc<dyn McpOAuthUrlOpener>,
+    sampler: Option<Arc<dyn McpSampler>>,
+}
+
+impl SessionMcpHost {
+    pub fn from_ctx(ctx: &ToolExecutionContext) -> Self {
+        let mut roots: Vec<McpRoot> = Vec::new();
+        for dir in std::iter::once(&ctx.working_directory).chain(ctx.read_roots.iter()) {
+            if let Some(root) = cowork_mcp::mcp_file_root(dir)
+                && !roots.iter().any(|r| r.uri == root.uri)
+            {
+                roots.push(root);
+            }
+        }
+        Self {
+            roots,
+            ask: ctx.approval_handler.clone().filter(|_| ctx.can_ask_user),
+            opener: Arc::new(SystemUrlOpener::new(ctx.env.clone())),
+            sampler: ctx.mcp_sampler.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    fn for_tests(
+        ask: Option<Arc<dyn ApprovalHandler>>,
+        opener: Arc<dyn McpOAuthUrlOpener>,
+    ) -> Self {
+        Self {
+            roots: Vec::new(),
+            ask,
+            opener,
+            sampler: None,
+        }
+    }
+}
+
+#[async_trait]
+impl McpClientHost for SessionMcpHost {
+    fn roots(&self) -> Vec<McpRoot> {
+        self.roots.clone()
+    }
+
+    fn can_elicit_form(&self) -> bool {
+        self.ask.is_some()
+    }
+
+    fn can_elicit_url(&self) -> bool {
+        self.ask.is_some()
+    }
+
+    async fn elicit(&self, server: &str, params: &Value) -> Value {
+        let Some(ask) = &self.ask else {
+            return json!({ "action": "cancel" });
+        };
+        if params.get("mode").and_then(Value::as_str) == Some("url") {
+            return self.elicit_url(ask.as_ref(), server, params).await;
+        }
+        let form = ElicitationForm::parse(server, params);
+        match ask.ask_user_structured(form.questions()).await {
+            Ok(answers) => form.result(&answers),
+            Err(_) => json!({ "action": "cancel" }),
+        }
+    }
+
+    /// Skills from a server are untrusted instructions: the user approves each one (and again
+    /// whenever its files change).
+    async fn approve_skill(&self, server: &str, skill: &McpSkillApproval) -> bool {
+        let Some(ask) = &self.ask else {
+            return false;
+        };
+        let mut question = format!(
+            "The MCP server \"{server}\" offers the skill \"{}\": {}
+
+URI: {}",
+            skill.name, skill.description, skill.uri
+        );
+        if !skill.files.is_empty() {
+            question.push_str(&format!(
+                "
+Files: {}",
+                skill.files.join(", ")
+            ));
+        }
+        question.push_str(
+            "
+
+Load its instructions into this conversation?",
+        );
+        let prompt = StructuredUserQuestion {
+            id: "skill".to_owned(),
+            header: Some(format!("MCP: {server}")),
+            question,
+            options: Some(vec![
+                StructuredQuestionOption {
+                    label: LOAD_SKILL.to_owned(),
+                    description: Some("Approve this skill as it is now".to_owned()),
+                },
+                StructuredQuestionOption {
+                    label: SKIP_SKILL.to_owned(),
+                    description: None,
+                },
+            ]),
+            is_other: false,
+            is_secret: false,
+        };
+        matches!(
+            ask.ask_user_structured(vec![prompt]).await,
+            Ok(answers) if answers.get("skill").map(String::as_str) == Some(LOAD_SKILL)
+        )
+    }
+
+    /// Sampling needs both a model to lend and a user to approve each request.
+    fn can_sample(&self) -> bool {
+        self.sampler.is_some() && self.ask.is_some()
+    }
+
+    async fn create_message(&self, server: &str, params: &Value) -> Result<Value, String> {
+        let (Some(sampler), Some(ask)) = (&self.sampler, &self.ask) else {
+            return Err("Sampling is not available for this request".to_owned());
+        };
+        let request = sampling_request(server, params)?;
+        let question = StructuredUserQuestion {
+            id: "sampling".to_owned(),
+            header: Some(format!("MCP: {server}")),
+            question: sampling_preview(&request),
+            options: Some(vec![
+                StructuredQuestionOption {
+                    label: ALLOW_SAMPLING.to_owned(),
+                    description: Some("Run this request once on the current model".to_owned()),
+                },
+                StructuredQuestionOption {
+                    label: DENY_SAMPLING.to_owned(),
+                    description: None,
+                },
+            ]),
+            is_other: false,
+            is_secret: false,
+        };
+        match ask.ask_user_structured(vec![question]).await {
+            Ok(answers) if answers.get("sampling").map(String::as_str) == Some(ALLOW_SAMPLING) => {}
+            _ => return Err("User rejected sampling request".to_owned()),
+        }
+        let response = sampler.create_message(request).await?;
+        Ok(json!({
+            "role": "assistant",
+            "content": { "type": "text", "text": response.text },
+            "model": response.model,
+            "stopReason": response.stop_reason,
+        }))
+    }
+}
+
+/// A `CreateMessageRequestParams` as a provider-neutral request. Text content is kept; images and
+/// audio are named as omitted; tool-use content (never offered: Cowork does not declare
+/// `sampling.tools`) is refused.
+fn sampling_request(server: &str, params: &Value) -> Result<McpSamplingRequest, String> {
+    let messages = params
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or("sampling request has no messages")?;
+    let mut out = Vec::new();
+    for message in messages {
+        let assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
+        let blocks: Vec<&Value> = match message.get("content") {
+            Some(Value::Array(items)) => items.iter().collect(),
+            Some(block @ Value::Object(_)) => vec![block],
+            _ => Vec::new(),
+        };
+        let mut texts = Vec::new();
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => texts.push(
+                    block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+                Some("image") => texts.push("[image omitted]".to_owned()),
+                Some("audio") => texts.push("[audio omitted]".to_owned()),
+                Some(other) => {
+                    return Err(format!(
+                        "sampling content of type \"{other}\" is not supported"
+                    ));
+                }
+                None => {}
+            }
+        }
+        out.push(McpSamplingMessage {
+            assistant,
+            text: texts.join("\n"),
+        });
+    }
+    if out.is_empty() {
+        return Err("sampling request has no messages".to_owned());
+    }
+    Ok(McpSamplingRequest {
+        server: server.to_owned(),
+        system_prompt: params
+            .get("systemPrompt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        messages: out,
+        max_tokens: params
+            .get("maxTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(1_024)
+            .clamp(1, MAX_SAMPLING_TOKENS),
+        temperature: params.get("temperature").and_then(Value::as_f64),
+        stop_sequences: params
+            .get("stopSequences")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+/// What the user sees before approving a sampling request: who asks, the system prompt, and the
+/// conversation (bounded).
+fn sampling_preview(request: &McpSamplingRequest) -> String {
+    let mut preview = format!(
+        "The MCP server \"{}\" wants to run a request on your current model (up to {} output tokens).",
+        request.server, request.max_tokens
+    );
+    if let Some(system) = &request.system_prompt {
+        preview.push_str(&format!("\n\nSystem prompt:\n{system}"));
+    }
+    preview.push_str("\n\nConversation:");
+    for message in &request.messages {
+        let who = if message.assistant {
+            "assistant"
+        } else {
+            "user"
+        };
+        preview.push_str(&format!("\n[{who}] {}", message.text));
+    }
+    if preview.chars().count() > SAMPLING_PREVIEW_CHARS {
+        preview = preview
+            .chars()
+            .take(SAMPLING_PREVIEW_CHARS)
+            .collect::<String>()
+            + " …";
+    }
+    preview
+}
+
+impl SessionMcpHost {
+    /// URL mode: show the full URL and its domain, open it only on the user's consent, and
+    /// never fetch it ourselves.
+    async fn elicit_url(&self, ask: &dyn ApprovalHandler, server: &str, params: &Value) -> Value {
+        let Some(url) = params.get("url").and_then(Value::as_str) else {
+            return json!({ "action": "decline" });
+        };
+        let Ok(parsed) = url::Url::parse(url) else {
+            return json!({ "action": "decline" });
+        };
+        if !matches!(parsed.scheme(), "https" | "http") {
+            return json!({ "action": "decline" });
+        }
+        let domain = parsed.host_str().unwrap_or("(none)");
+        let message = params.get("message").and_then(Value::as_str).unwrap_or("");
+        let question = StructuredUserQuestion {
+            id: "open".to_owned(),
+            header: Some(format!("MCP: {server}")),
+            question: format!(
+                "The MCP server \"{server}\" asks you to open this link:\n\n{url}\n\nDomain: {domain}\n\n{message}"
+            ),
+            options: Some(vec![
+                StructuredQuestionOption {
+                    label: OPEN_URL.to_owned(),
+                    description: Some(format!("Open {domain} in your browser")),
+                },
+                StructuredQuestionOption {
+                    label: DECLINE_URL.to_owned(),
+                    description: None,
+                },
+            ]),
+            is_other: false,
+            is_secret: false,
+        };
+        match ask.ask_user_structured(vec![question]).await {
+            Ok(answers) if answers.get("open").map(String::as_str) == Some(OPEN_URL) => {
+                if self.opener.open_url(url).await {
+                    json!({ "action": "accept" })
+                } else {
+                    json!({ "action": "cancel" })
+                }
+            }
+            Ok(_) => json!({ "action": "decline" }),
+            Err(_) => json!({ "action": "cancel" }),
+        }
+    }
+}
+
+/// One field of a form-mode elicitation.
+#[derive(Debug, Clone)]
+struct FormField {
+    key: String,
+    title: String,
+    description: Option<String>,
+    kind: FieldKind,
+    required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum FieldKind {
+    Text,
+    Integer,
+    Number,
+    Boolean,
+    /// Single choice: (label shown, value sent).
+    Choice(Vec<(String, String)>),
+    /// Several choices, typed as a comma-separated list.
+    MultiChoice(Vec<(String, String)>),
+}
+
+/// A form-mode `elicitation/create` as questions for the session's user.
+struct ElicitationForm {
+    server: String,
+    message: String,
+    fields: Vec<FormField>,
+}
+
+/// (label, value) pairs from a `enum` (+ legacy `enumNames`) or `oneOf`/`anyOf` of `const`s.
+fn choices(schema: &Value) -> Option<Vec<(String, String)>> {
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        let names = schema.get("enumNames").and_then(Value::as_array);
+        return Some(
+            values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| {
+                    let value = v.as_str()?.to_owned();
+                    let label = names
+                        .and_then(|n| n.get(i))
+                        .and_then(Value::as_str)
+                        .map_or_else(|| value.clone(), str::to_owned);
+                    Some((label, value))
+                })
+                .collect(),
+        );
+    }
+    let options = schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))
+        .and_then(Value::as_array)?;
+    Some(
+        options
+            .iter()
+            .filter_map(|o| {
+                let value = o.get("const")?.as_str()?.to_owned();
+                let label = o
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| value.clone(), str::to_owned);
+                Some((label, value))
+            })
+            .collect(),
+    )
+}
+
+impl ElicitationForm {
+    fn parse(server: &str, params: &Value) -> Self {
+        let schema = params
+            .get("requestedSchema")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|r| r.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let fields = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|props| {
+                props
+                    .iter()
+                    .map(|(key, prop)| {
+                        let kind = match prop.get("type").and_then(Value::as_str) {
+                            Some("boolean") => FieldKind::Boolean,
+                            Some("integer") => FieldKind::Integer,
+                            Some("number") => FieldKind::Number,
+                            Some("array") => FieldKind::MultiChoice(
+                                prop.get("items").and_then(choices).unwrap_or_default(),
+                            ),
+                            _ => choices(prop).map_or(FieldKind::Text, FieldKind::Choice),
+                        };
+                        FormField {
+                            key: key.clone(),
+                            title: prop
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map_or_else(|| key.clone(), str::to_owned),
+                            description: prop
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            kind,
+                            required: required.contains(&key.as_str()),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            server: server.to_owned(),
+            message: params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("The server needs more information.")
+                .to_owned(),
+            fields,
+        }
+    }
+
+    fn questions(&self) -> Vec<StructuredUserQuestion> {
+        if self.fields.is_empty() {
+            // Nothing to fill in: a plain confirmation.
+            return vec![StructuredUserQuestion {
+                id: "confirm".to_owned(),
+                header: Some(format!("MCP: {}", self.server)),
+                question: format!("The MCP server \"{}\" asks: {}", self.server, self.message),
+                options: Some(vec![option(YES), option(NO)]),
+                is_other: false,
+                is_secret: false,
+            }];
+        }
+        self.fields
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                let mut question = String::new();
+                if i == 0 {
+                    question.push_str(&format!(
+                        "The MCP server \"{}\" asks: {}\n\n",
+                        self.server, self.message
+                    ));
+                }
+                question.push_str(&field.title);
+                if let Some(desc) = &field.description {
+                    question.push_str(&format!(" — {desc}"));
+                }
+                let options = match &field.kind {
+                    FieldKind::Boolean => Some(vec![option(YES), option(NO)]),
+                    FieldKind::Choice(choices) => {
+                        Some(choices.iter().map(|(label, _)| option(label)).collect())
+                    }
+                    FieldKind::MultiChoice(choices) => {
+                        let labels: Vec<&str> = choices.iter().map(|(l, _)| l.as_str()).collect();
+                        question.push_str(&format!(
+                            "\n(one or more, comma-separated: {})",
+                            labels.join(", ")
+                        ));
+                        None
+                    }
+                    FieldKind::Integer => {
+                        question.push_str(" (a whole number)");
+                        None
+                    }
+                    FieldKind::Number => {
+                        question.push_str(" (a number)");
+                        None
+                    }
+                    FieldKind::Text => None,
+                };
+                if !field.required {
+                    question.push_str(" (optional)");
+                }
+                StructuredUserQuestion {
+                    id: field.key.clone(),
+                    header: Some(field.title.clone()),
+                    question,
+                    is_other: false,
+                    is_secret: false,
+                    options,
+                }
+            })
+            .collect()
+    }
+
+    /// The `ElicitResult` for the user's answers: `accept` with typed content, or `decline`
+    /// when they skipped everything or left a required field unanswerable.
+    fn result(&self, answers: &BTreeMap<String, String>) -> Value {
+        if self.fields.is_empty() {
+            return match answers.get("confirm").map(String::as_str) {
+                Some(YES) => json!({ "action": "accept", "content": {} }),
+                _ => json!({ "action": "decline" }),
+            };
+        }
+        let mut content = Map::new();
+        for field in &self.fields {
+            let answer = answers
+                .get(&field.key)
+                .map(|a| a.trim())
+                .filter(|a| !a.is_empty() && *a != ASK_SKIP_TOKEN);
+            let value = answer.and_then(|a| coerce(&field.kind, a));
+            match value {
+                Some(v) => {
+                    content.insert(field.key.clone(), v);
+                }
+                None if field.required => return json!({ "action": "decline" }),
+                None => {}
+            }
+        }
+        if content.is_empty() {
+            return json!({ "action": "decline" });
+        }
+        json!({ "action": "accept", "content": content })
+    }
+}
+
+fn option(label: &str) -> StructuredQuestionOption {
+    StructuredQuestionOption {
+        label: label.to_owned(),
+        description: None,
+    }
+}
+
+fn coerce(kind: &FieldKind, answer: &str) -> Option<Value> {
+    match kind {
+        FieldKind::Text => Some(json!(answer)),
+        FieldKind::Integer => answer.parse::<i64>().ok().map(|n| json!(n)),
+        FieldKind::Number => answer
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| json!(n)),
+        FieldKind::Boolean => match answer.to_ascii_lowercase().as_str() {
+            "yes" | "true" | "y" => Some(json!(true)),
+            "no" | "false" | "n" => Some(json!(false)),
+            _ => None,
+        },
+        FieldKind::Choice(choices) => choices
+            .iter()
+            .find(|(label, value)| label == answer || value == answer)
+            .map(|(_, value)| json!(value)),
+        FieldKind::MultiChoice(choices) => {
+            let picked: Vec<Value> = answer
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter_map(|part| {
+                    choices
+                        .iter()
+                        .find(|(label, value)| label == part || value == part)
+                        .map(|(_, value)| json!(value))
+                })
+                .collect();
+            (!picked.is_empty()).then(|| Value::Array(picked))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CallToolResult → model content
+// ---------------------------------------------------------------------------------------------
+
+/// A `CallToolResult` as tool output: images become native media (for models that read
+/// images), text and resources become text, and a result with `structuredContent` and no media
+/// is that structured data. Anything that is not a `CallToolResult` stays raw JSON.
+pub fn mcp_call_result_output(result: Value, ctx: &ToolExecutionContext) -> ToolOutput {
+    mcp_result_to_output(result, model_supports_image_input(ctx))
+}
+
+fn mcp_result_to_output(result: Value, images_ok: bool) -> ToolOutput {
+    let Some(blocks) = result.get("content").and_then(Value::as_array) else {
+        return ToolOutput::Json(result);
+    };
+    let mut parts = Vec::new();
+    let mut has_media = false;
+    for block in blocks {
+        let mime = block
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream");
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => parts.push(ToolResultPart::Text {
+                text: block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            }),
+            Some("image") => match block.get("data").and_then(Value::as_str) {
+                Some(data) if images_ok => {
+                    has_media = true;
+                    parts.push(ToolResultPart::Media {
+                        kind: MediaKind::Image,
+                        source: MediaSource::Base64 {
+                            mime_type: mime.to_owned(),
+                            data: data.to_owned(),
+                        },
+                    });
+                }
+                _ => parts.push(ToolResultPart::Text {
+                    text: format!("[image ({mime}) omitted: this model does not read images]"),
+                }),
+            },
+            Some("audio") => parts.push(ToolResultPart::Text {
+                text: format!("[audio ({mime}) omitted]"),
+            }),
+            Some("resource_link") => {
+                let uri = block.get("uri").and_then(Value::as_str).unwrap_or("");
+                let name = block.get("name").and_then(Value::as_str).unwrap_or(uri);
+                let mut text = format!("Resource link: {name} <{uri}>");
+                if let Some(m) = block.get("mimeType").and_then(Value::as_str) {
+                    text.push_str(&format!(" ({m})"));
+                }
+                if let Some(d) = block.get("description").and_then(Value::as_str) {
+                    text.push_str(&format!(" — {d}"));
+                }
+                parts.push(ToolResultPart::Text { text });
+            }
+            Some("resource") => {
+                let resource = block.get("resource").cloned().unwrap_or(Value::Null);
+                let uri = resource.get("uri").and_then(Value::as_str).unwrap_or("");
+                let mime = resource
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream");
+                if let Some(text) = resource.get("text").and_then(Value::as_str) {
+                    parts.push(ToolResultPart::Text {
+                        text: format!("{uri}:\n{text}"),
+                    });
+                } else if let Some(blob) = resource.get("blob").and_then(Value::as_str) {
+                    if images_ok && mime.starts_with("image/") {
+                        has_media = true;
+                        parts.push(ToolResultPart::Media {
+                            kind: MediaKind::Image,
+                            source: MediaSource::Base64 {
+                                mime_type: mime.to_owned(),
+                                data: blob.to_owned(),
+                            },
+                        });
+                    } else {
+                        parts.push(ToolResultPart::Text {
+                            text: format!("[binary resource {uri} ({mime}) omitted]"),
+                        });
+                    }
+                }
+            }
+            _ => parts.push(ToolResultPart::Text {
+                text: block.to_string(),
+            }),
+        }
+    }
+    if has_media {
+        return ToolOutput::Content(parts);
+    }
+    if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        return ToolOutput::Json(structured.clone());
+    }
+    let texts: Vec<String> = parts
+        .into_iter()
+        .filter_map(|p| match p {
+            ToolResultPart::Text { text } => Some(text),
+            ToolResultPart::Media { .. } => None,
+        })
+        .collect();
+    if texts.is_empty() {
+        return ToolOutput::Text(String::new());
+    }
+    ToolOutput::Text(texts.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+
+    struct ScriptedAsk {
+        answers: BTreeMap<String, String>,
+        asked: Mutex<Vec<StructuredUserQuestion>>,
+    }
+
+    #[async_trait]
+    impl ApprovalHandler for ScriptedAsk {
+        async fn approve_command(
+            &self,
+            _req: crate::context::ApprovalDecisionRequest,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+        async fn ask_user(&self, _q: &str, _o: Option<Vec<String>>) -> Result<String, String> {
+            Err("unused".to_owned())
+        }
+        async fn ask_user_structured(
+            &self,
+            questions: Vec<StructuredUserQuestion>,
+        ) -> Result<BTreeMap<String, String>, String> {
+            self.asked.lock().extend(questions);
+            Ok(self.answers.clone())
+        }
+    }
+
+    struct RecordingOpener(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl McpOAuthUrlOpener for RecordingOpener {
+        async fn open_url(&self, url: &str) -> bool {
+            self.0.lock().push(url.to_owned());
+            true
+        }
+    }
+
+    fn scripted_host(
+        answers: &[(&str, &str)],
+    ) -> (SessionMcpHost, Arc<ScriptedAsk>, Arc<RecordingOpener>) {
+        let ask = Arc::new(ScriptedAsk {
+            answers: answers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            asked: Mutex::new(Vec::new()),
+        });
+        let opener = Arc::new(RecordingOpener(Mutex::new(Vec::new())));
+        (
+            SessionMcpHost::for_tests(Some(ask.clone()), opener.clone()),
+            ask,
+            opener,
+        )
+    }
+
+    #[tokio::test]
+    async fn form_elicitation_maps_schema_to_questions_and_types_answers() {
+        let params = json!({
+            "message": "Configure the deploy",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "env": { "type": "string", "title": "Environment",
+                             "oneOf": [{ "const": "prod", "title": "Production" }, { "const": "stg", "title": "Staging" }] },
+                    "replicas": { "type": "integer", "description": "How many" },
+                    "dryRun": { "type": "boolean" },
+                    "regions": { "type": "array", "items": { "enum": ["us", "eu"] } },
+                    "note": { "type": "string" }
+                },
+                "required": ["env", "replicas"]
+            }
+        });
+        let (host, ask, _) = scripted_host(&[
+            ("env", "Production"),
+            ("replicas", "3"),
+            ("dryRun", "No"),
+            ("regions", "us, eu"),
+            ("note", ASK_SKIP_TOKEN),
+        ]);
+        let result = host.elicit("deployer", &params).await;
+        assert_eq!(
+            result,
+            json!({ "action": "accept", "content": {
+                "env": "prod", "replicas": 3, "dryRun": false, "regions": ["us", "eu"]
+            } })
+        );
+        let asked = ask.asked.lock();
+        assert_eq!(asked.len(), 5);
+        let env = asked.iter().find(|q| q.id == "env").unwrap();
+        assert!(env.question.contains("deployer") && env.question.contains("Configure the deploy"));
+        assert_eq!(
+            env.options
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Production", "Staging"]
+        );
+        assert!(asked.iter().all(|q| !q.is_secret));
+    }
+
+    #[tokio::test]
+    async fn form_elicitation_declines_when_a_required_answer_is_missing_or_invalid() {
+        let params = json!({
+            "message": "m",
+            "requestedSchema": { "type": "object",
+                "properties": { "n": { "type": "integer" } }, "required": ["n"] }
+        });
+        let (host, _, _) = scripted_host(&[("n", "three")]);
+        assert_eq!(
+            host.elicit("s", &params).await,
+            json!({ "action": "decline" })
+        );
+        let (host, _, _) = scripted_host(&[("n", ASK_SKIP_TOKEN)]);
+        assert_eq!(
+            host.elicit("s", &params).await,
+            json!({ "action": "decline" })
+        );
+    }
+
+    #[tokio::test]
+    async fn url_elicitation_shows_the_url_and_opens_only_on_consent() {
+        let params = json!({ "mode": "url", "message": "Authorize access",
+                             "url": "https://auth.example.com/approve?x=1" });
+        let (host, ask, opener) = scripted_host(&[("open", OPEN_URL)]);
+        assert_eq!(
+            host.elicit("s", &params).await,
+            json!({ "action": "accept" })
+        );
+        assert_eq!(
+            *opener.0.lock(),
+            vec!["https://auth.example.com/approve?x=1"]
+        );
+        let q = &ask.asked.lock()[0];
+        assert!(q.question.contains("https://auth.example.com/approve?x=1"));
+        assert!(q.question.contains("Domain: auth.example.com"));
+
+        let (host, _, opener) = scripted_host(&[("open", DECLINE_URL)]);
+        assert_eq!(
+            host.elicit("s", &params).await,
+            json!({ "action": "decline" })
+        );
+        assert!(opener.0.lock().is_empty());
+
+        let bad = json!({ "mode": "url", "message": "m", "url": "file:///etc/passwd" });
+        let (host, _, opener) = scripted_host(&[("open", OPEN_URL)]);
+        assert_eq!(host.elicit("s", &bad).await, json!({ "action": "decline" }));
+        assert!(opener.0.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_user_cancels_elicitations() {
+        let host = SessionMcpHost::for_tests(None, Arc::new(RecordingOpener(Mutex::new(vec![]))));
+        assert!(!host.can_elicit_form() && !host.can_elicit_url());
+        assert_eq!(
+            host.elicit("s", &json!({ "message": "m" })).await,
+            json!({ "action": "cancel" })
+        );
+    }
+
+    struct EchoSampler(Mutex<Vec<McpSamplingRequest>>);
+
+    #[async_trait]
+    impl McpSampler for EchoSampler {
+        async fn create_message(
+            &self,
+            request: McpSamplingRequest,
+        ) -> Result<crate::context::McpSamplingResponse, String> {
+            let last = request
+                .messages
+                .last()
+                .map(|m| m.text.clone())
+                .unwrap_or_default();
+            self.0.lock().push(request);
+            Ok(crate::context::McpSamplingResponse {
+                text: format!("re: {last}"),
+                model: "test-model".to_owned(),
+                stop_reason: "endTurn".to_owned(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn sampling_runs_only_after_the_user_allows_it() {
+        let params = json!({
+            "systemPrompt": "Be brief",
+            "maxTokens": 1_000_000,
+            "messages": [
+                { "role": "user", "content": { "type": "text", "text": "Summarize this" } },
+                { "role": "assistant", "content": [{ "type": "text", "text": "Sure" }] },
+                { "role": "user", "content": [{ "type": "text", "text": "Go" }, { "type": "image", "data": "x", "mimeType": "image/png" }] }
+            ]
+        });
+        let sampler = Arc::new(EchoSampler(Mutex::new(Vec::new())));
+        let (mut host, ask, _) = scripted_host(&[("sampling", ALLOW_SAMPLING)]);
+        host.sampler = Some(sampler.clone());
+        assert!(host.can_sample());
+        let result = host.create_message("summarizer", &params).await.unwrap();
+        assert_eq!(
+            result,
+            json!({ "role": "assistant", "content": { "type": "text", "text": "re: Go\n[image omitted]" },
+                    "model": "test-model", "stopReason": "endTurn" })
+        );
+        let request = sampler.0.lock()[0].clone();
+        assert_eq!(request.max_tokens, MAX_SAMPLING_TOKENS);
+        assert_eq!(request.system_prompt.as_deref(), Some("Be brief"));
+        assert!(request.messages[1].assistant);
+        let preview = &ask.asked.lock()[0].question;
+        assert!(
+            preview.contains("summarizer")
+                && preview.contains("Be brief")
+                && preview.contains("[user] Summarize this")
+        );
+
+        let (mut host, _, _) = scripted_host(&[("sampling", DENY_SAMPLING)]);
+        host.sampler = Some(Arc::new(EchoSampler(Mutex::new(Vec::new()))));
+        assert_eq!(
+            host.create_message("s", &params).await.unwrap_err(),
+            "User rejected sampling request"
+        );
+
+        let (host, _, _) = scripted_host(&[]);
+        assert!(!host.can_sample(), "no model to lend");
+    }
+
+    #[tokio::test]
+    async fn skills_load_only_with_the_users_approval() {
+        let skill = McpSkillApproval {
+            name: "code-review".to_owned(),
+            description: "Review code".to_owned(),
+            uri: "skill://code-review/SKILL.md".to_owned(),
+            files: vec!["references/checklist.md".to_owned()],
+        };
+        let (host, ask, _) = scripted_host(&[("skill", LOAD_SKILL)]);
+        assert!(host.approve_skill("reviews", &skill).await);
+        let q = &ask.asked.lock()[0].question;
+        assert!(
+            q.contains("reviews")
+                && q.contains("skill://code-review/SKILL.md")
+                && q.contains("references/checklist.md")
+        );
+        let (host, _, _) = scripted_host(&[("skill", SKIP_SKILL)]);
+        assert!(!host.approve_skill("reviews", &skill).await);
+        let headless =
+            SessionMcpHost::for_tests(None, Arc::new(RecordingOpener(Mutex::new(vec![]))));
+        assert!(!headless.approve_skill("reviews", &skill).await);
+    }
+
+    #[test]
+    fn converts_call_tool_results_into_model_content() {
+        let image = json!({ "type": "image", "data": "aGk=", "mimeType": "image/png" });
+        let out = mcp_result_to_output(
+            json!({ "content": [{ "type": "text", "text": "see" }, image] }),
+            true,
+        );
+        let ToolOutput::Content(parts) = out else {
+            panic!("expected media content");
+        };
+        assert!(matches!(
+            &parts[1],
+            ToolResultPart::Media {
+                kind: MediaKind::Image,
+                ..
+            }
+        ));
+
+        let out = mcp_result_to_output(
+            json!({ "content": [{ "type": "text", "text": "see" }, image] }),
+            false,
+        );
+        let ToolOutput::Text(text) = out else {
+            panic!("expected text");
+        };
+        assert!(text.contains("see") && text.contains("omitted"));
+
+        assert_eq!(
+            mcp_result_to_output(
+                json!({ "content": [{ "type": "text", "text": "{\"a\":1}" }], "structuredContent": { "a": 1 } }),
+                true
+            )
+            .to_json_value(),
+            json!({ "a": 1 })
+        );
+
+        let ToolOutput::Text(text) = mcp_result_to_output(
+            json!({ "content": [
+                { "type": "resource_link", "uri": "file:///a.txt", "name": "a.txt", "mimeType": "text/plain" },
+                { "type": "resource", "resource": { "uri": "file:///b.txt", "text": "B body" } },
+                { "type": "audio", "data": "x", "mimeType": "audio/wav" }
+            ] }),
+            true,
+        ) else {
+            panic!("expected text");
+        };
+        assert!(text.contains("Resource link: a.txt <file:///a.txt> (text/plain)"));
+        assert!(text.contains("file:///b.txt:\nB body"));
+        assert!(text.contains("[audio (audio/wav) omitted]"));
+
+        assert_eq!(
+            mcp_result_to_output(json!({ "weird": true }), true).to_json_value(),
+            json!({ "weird": true })
+        );
+    }
+}

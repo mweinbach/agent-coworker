@@ -386,9 +386,9 @@ impl StreamDecoder {
                         None => *odd_byte = Some(first),
                     }
                 }
-                let mut pairs = rest.chunks_exact(2);
-                units.extend(pairs.by_ref().map(|pair| unit(pair[0], pair[1])));
-                if let [last] = pairs.remainder() {
+                let (pairs, remainder) = rest.as_chunks::<2>();
+                units.extend(pairs.iter().map(|pair| unit(pair[0], pair[1])));
+                if let [last] = remainder {
                     *odd_byte = Some(*last);
                 }
                 for u in units {

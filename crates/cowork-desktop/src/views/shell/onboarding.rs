@@ -2258,7 +2258,12 @@ mod tests {
                     .expect("onboarding card on step 0");
                 assert!(card_rect[2] <= 521.0 && card_rect[3] < SNAP_VIEWPORT.1);
                 let rgba = render_offscreen_rgba(&gpu, &mut renderer, &mut rt, dark);
-                assert!(rgba.chunks_exact(4).any(|px| px[..3] != rgba[..3]));
+                assert!(
+                    rgba.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|px| px[..3] != rgba[..3])
+                );
                 maybe_save_snap(&format!("01_welcome_{suffix}"), &rgba, 2.0);
             }
 

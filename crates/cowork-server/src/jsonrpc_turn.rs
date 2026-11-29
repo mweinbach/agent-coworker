@@ -2553,6 +2553,19 @@ impl ServerRuntimeState {
                 on_todos_updated: Some(on_todos),
                 cancel_rx: None,
                 dns_override_for_tests: None,
+                // Lent to MCP servers for sampling; each request still needs the user's
+                // approval, so sessions without a user never sample.
+                mcp_sampler: Some(Arc::new(crate::mcp_sampling::SessionMcpSampler {
+                    provider,
+                    bedrock_auth: bedrock_auth.clone(),
+                    homedir: runtime.homedir.clone(),
+                    env: runtime.env.clone(),
+                    built_in_dir: runtime.built_in_dir.clone(),
+                    model_id: model_id.clone(),
+                    base_url: base_url.clone(),
+                    api_key: api_key.clone(),
+                    provider_options: merged_provider_opts.clone(),
+                })),
             };
 
             let initial_continuation = stored_provider_state

@@ -2362,7 +2362,7 @@ Layered MCP server snapshot with auth status, source attribution, and file diagn
 |-------|------|-------------|
 | `type` | `"mcp_servers"` | — |
 | `sessionId` | `string` | Session identifier |
-| `servers` | `Array<MCPServerConfig & { source, inherited, authMode, authScope, authMessage }>` | Effective servers with layer/auth metadata. `enabled: false` servers remain listed but are skipped when agent turns load MCP tools. `MCPServerConfig` accepts an optional `icon` (image URL or `data:` URI) that round-trips through `cowork/mcp/server/upsert`; plugin-provided servers fall back to the owning plugin's `composerIcon`/`logo` when no explicit icon is set. |
+| `servers` | `Array<MCPServerConfig & { source, inherited, authMode, authScope, authMessage }>` | Effective servers with layer/auth metadata. `enabled: false` servers remain listed but are skipped when agent turns load MCP tools. `MCPServerConfig` accepts an optional `icon` (image URL or `data:` URI) that round-trips through `cowork/mcp/server/upsert`; plugin-provided servers fall back to the owning plugin's `composerIcon`/`logo` when no explicit icon is set. Entries may also carry `serverIcons?: Array<{ src, mimeType?, sizes?, theme? }>`: the icons the server itself reported in its MCP `serverInfo` once Cowork has connected to or validated it, always as `data:image/...;base64,` URIs (the server fetches `https:` icons through its SSRF-safe fetcher, at most 128 KiB, image types only). `serverIcons` is read-only and never part of upserted config; prefer `icon` when both are present. |
 | `files` | `Array<{ source, path, exists, editable, legacy, parseError?, serverCount }>` | File-level diagnostics per layer |
 | `warnings` | `string[]` | Optional non-fatal parse warnings |
 
@@ -2399,6 +2399,7 @@ Result of `mcp_server_validate` (or best-effort auto-validation after save/auth 
 | `message` | `string` | Validation detail |
 | `toolCount` | `number?` | Tools discovered on success |
 | `latencyMs` | `number?` | Validation duration in milliseconds |
+| `serverIcons` | `Array<{ src, mimeType?, sizes?, theme? }>?` | Icons the server reported in its `serverInfo`, as `data:` URIs (see `mcp_servers`) |
 
 ---
 

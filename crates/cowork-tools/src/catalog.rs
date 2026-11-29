@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::agent_tools::all_subagent_tools;
 use crate::bash::BashTool;
 use crate::code_mode_tool::{
-    CODE_MODE_DESCRIPTION, CatalogToolSearchTool, CodeModeTool, is_reserved_code_mode_tool,
+    CatalogToolSearchTool, CodeModeTool, code_mode_description, is_reserved_code_mode_tool,
 };
 use crate::context::{
     BuiltinTool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult,
@@ -403,7 +403,7 @@ impl DeferredToolCatalog {
         if include_code_mode {
             defs.push(ToolDefinition {
                 name: "codeMode".to_owned(),
-                description: CODE_MODE_DESCRIPTION.to_owned(),
+                description: code_mode_description(self, &cowork_js_vm::CodeModeLimits::default()),
                 parameters: CodeModeTool::code_mode_input_schema(
                     cowork_js_vm::CodeModeLimits::default().max_source_bytes,
                 ),

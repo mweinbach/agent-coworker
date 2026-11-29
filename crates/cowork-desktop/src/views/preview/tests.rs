@@ -452,7 +452,10 @@ fn renders_spreadsheet_table_and_sheet_tabs_headlessly_in_light_and_dark() {
 
         let rgba = render_offscreen_rgba(&mut rt, dark);
         assert!(
-            rgba.chunks_exact(4).any(|px| px[..3] != rgba[..3]),
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[..3] != rgba[..3]),
             "rendered spreadsheet preview must not be blank (dark={dark})"
         );
         let label = if dark {
@@ -1086,7 +1089,10 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
         let mut canvas = HeadlessCanvas::new(PRES_VIEWPORT, rt.env.scale, dark);
         let rgba = canvas.draw(&mut rt);
         assert!(
-            rgba.chunks_exact(4).any(|px| px[..3] != rgba[..3]),
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[..3] != rgba[..3]),
             "rendered presentation preview must not be blank (dark={dark})"
         );
         let snap_name = if dark {

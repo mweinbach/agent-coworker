@@ -201,3 +201,34 @@ async fn non_wrapper_and_unsupported_values_stay_json() {
         assert!(!out.contains_media(), "{code}");
     }
 }
+
+#[tokio::test]
+async fn code_mode_description_lists_builtin_tool_signatures_and_direct_calls_work() {
+    let base = tempfile::tempdir().unwrap();
+    let ctx = vision_ctx(base.path());
+    let tool = CodeModeTool::new(DeferredToolCatalog::new(create_builtin_tools(&ctx)), None);
+    let description = cowork_tools::BuiltinTool::description(&tool).to_owned();
+    if std::env::var_os("COWORK_PRINT_CODE_MODE_DESCRIPTION").is_some() {
+        println!("{description}");
+    }
+    assert!(
+        description.contains("await tools.<name>(input)"),
+        "{description}"
+    );
+    assert!(description.contains("Promise.allSettled"), "{description}");
+    assert!(description.contains("- tools.read({"), "{description}");
+    assert!(!description.contains("- tools.codeMode"), "{description}");
+
+    let out = run_code_mode(
+        &ctx,
+        r#"
+        const [direct, legacy] = await Promise.all([
+          tools.read({ filePath: "pixel.png" }),
+          tools.call("read", { filePath: "pixel.png" }),
+        ]);
+        return { same: JSON.stringify(direct) === JSON.stringify(legacy) };
+        "#,
+    )
+    .await;
+    assert_eq!(out.to_json_value(), json!({ "same": true }));
+}

@@ -807,6 +807,7 @@ pub fn read_mcp_servers_snapshot(config: &AgentConfig) -> Result<McpServersSnaps
             plugin_display_name: winner.plugin_display_name,
             plugin_scope: winner.plugin_scope,
             auth_state,
+            server_icons: None,
         });
     }
 

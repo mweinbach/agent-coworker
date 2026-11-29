@@ -205,6 +205,10 @@ fn parse_strict_error_object(val: &Value) -> Option<JsonRpcLiteError> {
     })
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "built only for malformed frames; the error is the JSON-RPC reply sent back as-is"
+)]
 fn validate_object_envelope(
     obj: &Map<String, Value>,
 ) -> Result<JsonRpcLiteClientMessage, EnvelopeParseError> {
@@ -280,6 +284,10 @@ fn validate_object_envelope(
 }
 
 /// Strictly parses a UTF-8 JSON-RPC-lite text frame, rejecting `"jsonrpc": "2.0"`, batches, and unknown keys.
+#[allow(
+    clippy::result_large_err,
+    reason = "built only for malformed frames; the error is the JSON-RPC reply sent back as-is"
+)]
 pub fn parse_client_message(raw: &str) -> Result<JsonRpcLiteClientMessage, EnvelopeParseError> {
     let value: Value = serde_json::from_str(raw).map_err(|_| EnvelopeParseError {
         id: None,
@@ -297,6 +305,10 @@ pub fn parse_client_message(raw: &str) -> Result<JsonRpcLiteClientMessage, Envel
 }
 
 /// Decodes raw WebSocket binary or text bytes into a validated `JsonRpcLiteClientMessage`.
+#[allow(
+    clippy::result_large_err,
+    reason = "built only for malformed frames; the error is the JSON-RPC reply sent back as-is"
+)]
 pub fn decode_client_message_bytes(
     raw: &[u8],
 ) -> Result<JsonRpcLiteClientMessage, EnvelopeParseError> {

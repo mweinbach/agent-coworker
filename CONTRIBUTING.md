@@ -72,7 +72,7 @@ crates/
   cowork-providers/     # AI provider definitions + streaming clients
   cowork-sandbox/       # OS sandboxing (Seatbelt, bubblewrap/seccomp, Windows helper)
   cowork-env/           # Runtime environment bootstrap and verification
-  cowork-js-vm/         # QuickJS + oxc codeMode and workflow VM
+  cowork-js-vm/         # oxc + psychoscript codeMode, QuickJS workflow VM
   cowork-mcp/           # MCP server config, OAuth, and client pool
   cowork-tools/         # Built-in tool implementations
   cowork-harness/       # Agent turn loop, subagents, tasks, extensions, OOXML, backups

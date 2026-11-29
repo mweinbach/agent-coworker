@@ -2178,7 +2178,7 @@ mod tests {
             }
             buf.extend_from_slice(&bit_len.to_be_bytes());
 
-            for block in buf.chunks_exact(128) {
+            for block in buf.as_chunks::<128>().0.iter() {
                 let mut w = [0u64; 80];
                 for i in 0..16 {
                     w[i] = u64::from_be_bytes(block[i * 8..(i + 1) * 8].try_into().unwrap());

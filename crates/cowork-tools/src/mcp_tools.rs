@@ -377,6 +377,7 @@ impl BuiltinTool for McpCallTool {
             return Err(ToolError::Execution("MCP tool call aborted.".to_owned()));
         }
         let cancel_rx = ctx.cancel_rx.clone();
+        let mcp_ctx = crate::mcp_host::session_mcp_context(ctx);
         let ctx_clone = ctx.clone();
         let target_clone = target_tool.clone();
         let res = cache
@@ -398,7 +399,7 @@ impl BuiltinTool for McpCallTool {
                         &tool_handle.input_schema,
                         &call_args,
                     )?);
-                    call_unless_cancelled(tool_handle.call(validated), cancel_rx)
+                    call_unless_cancelled(tool_handle.call_with(validated, &mcp_ctx), cancel_rx)
                         .await
                         .map_err(ToolError::Execution)
                 })
@@ -406,7 +407,7 @@ impl BuiltinTool for McpCallTool {
             .await
             .map_err(ToolError::Execution)??;
 
-        Ok(ToolOutput::Json(res))
+        Ok(crate::mcp_host::mcp_call_result_output(res, ctx))
     }
 }
 
@@ -499,12 +500,13 @@ impl BuiltinTool for LoadedMcpBuiltinToolAdapter {
             &raw_args,
         )?);
         let cancel_rx = ctx.cancel_rx.clone();
+        let mcp_ctx = crate::mcp_host::session_mcp_context(ctx);
 
         let (Some(cache), Some(cfg)) = (&ctx.mcp_tool_cache, &ctx.agent_config) else {
-            let res = call_unless_cancelled(self.tool.call(validated), cancel_rx)
+            let res = call_unless_cancelled(self.tool.call_with(validated, &mcp_ctx), cancel_rx)
                 .await
                 .map_err(ToolError::Execution)?;
-            return Ok(ToolOutput::Json(res));
+            return Ok(crate::mcp_host::mcp_call_result_output(res, ctx));
         };
 
         let ctx_clone = ctx.clone();
@@ -522,13 +524,14 @@ impl BuiltinTool for LoadedMcpBuiltinToolAdapter {
                             "MCP tool '{qualified_name}' is no longer available."
                         ));
                     };
-                    call_unless_cancelled(tool_handle.call(validated), cancel_rx).await
+                    call_unless_cancelled(tool_handle.call_with(validated, &mcp_ctx), cancel_rx)
+                        .await
                 })
             })
             .await
             .map_err(ToolError::Execution)?
             .map_err(ToolError::Execution)?;
-        Ok(ToolOutput::Json(res))
+        Ok(crate::mcp_host::mcp_call_result_output(res, ctx))
     }
 }
 

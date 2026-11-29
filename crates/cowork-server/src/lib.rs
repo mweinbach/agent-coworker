@@ -21,6 +21,8 @@ pub mod http_desktop;
 pub mod http_fs;
 pub mod jsonrpc;
 pub mod jsonrpc_turn;
+mod mcp_icons;
+mod mcp_sampling;
 pub mod memory_and_fork_routes;
 pub mod mobile_h3;
 pub mod observability;

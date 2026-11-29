@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cowork_config::{AgentConfig, canonicalize_sync};
 use dashmap::DashMap;
 
+use crate::client::ConnectOptions;
 use crate::credentials::now_epoch_ms;
 use crate::registry::load_mcp_servers;
 use crate::transports::{
@@ -91,10 +92,13 @@ impl CacheGeneration {
         GenerationLease(Some(Arc::clone(self)))
     }
 
-    /// Whether every connection's transport is still usable; a reader/stream task that exited
-    /// (child died, SSE stream dropped) makes the generation unfit for reuse.
+    /// Whether every connection's transport is still usable and its tool list current; a
+    /// reader/stream task that exited (child died, SSE stream dropped) or a server's
+    /// `notifications/tools/list_changed` makes the generation unfit for reuse.
     fn all_connections_healthy(&self) -> bool {
-        self.connections.values().all(|c| c.invoker.is_healthy())
+        self.connections
+            .values()
+            .all(|c| c.invoker.is_healthy() && !c.invoker.tools_changed())
     }
 
     /// Gives back this generation's connection refs, closing every connection that drops to
@@ -369,6 +373,10 @@ impl WorkspaceMcpToolCache {
         base_env: &HashMap<String, String>,
         session_id: &str,
     ) -> Result<(GenerationLease, Option<Arc<CacheGeneration>>), String> {
+        let opts = ConnectOptions {
+            workspace_root: Some(config.working_directory.clone()),
+            task_store_path: Some(config.user_cowork_dir.join("state").join("mcp-tasks.json")),
+        };
         loop {
             let desired_servers = load_mcp_servers(config, false, |_| {})?;
             let desired_fp = Self::desired_generation_fingerprint(&desired_servers);
@@ -402,7 +410,8 @@ impl WorkspaceMcpToolCache {
             };
 
             let next_gen =
-                Self::build_next_generation(&desired_servers, desired_fp, refs, base_env).await?;
+                Self::build_next_generation(&desired_servers, desired_fp, refs, base_env, &opts)
+                    .await?;
             let lease = next_gen.begin_call();
 
             let mut state = ws_state.lock();
@@ -427,11 +436,11 @@ impl WorkspaceMcpToolCache {
         };
         for srv in desired_servers {
             let srv_fp = Self::server_fingerprint(srv);
-            if let Some(existing) = prev
-                .connections
-                .get(&srv.config.name)
-                .filter(|c| c.config_fingerprint == srv_fp && c.invoker.is_healthy())
-            {
+            if let Some(existing) = prev.connections.get(&srv.config.name).filter(|c| {
+                c.config_fingerprint == srv_fp
+                    && c.invoker.is_healthy()
+                    && !c.invoker.tools_changed()
+            }) {
                 existing.ref_count.fetch_add(1, Ordering::AcqRel);
                 reused.insert(srv.config.name.clone(), Arc::clone(existing));
             }
@@ -444,6 +453,7 @@ impl WorkspaceMcpToolCache {
         desired_fp: String,
         mut refs: ConnectionRefs,
         base_env: &HashMap<String, String>,
+        opts: &ConnectOptions,
     ) -> Result<Arc<CacheGeneration>, String> {
         let mut errors = Vec::new();
         let mut failed_retry_after = HashMap::new();
@@ -458,7 +468,7 @@ impl WorkspaceMcpToolCache {
         let results = futures::future::join_all(
             to_connect
                 .iter()
-                .map(|srv| connect_single_server_with_retries(srv, base_env)),
+                .map(|srv| connect_single_server_with_retries(srv, base_env, opts)),
         )
         .await;
 
@@ -548,6 +558,33 @@ impl WorkspaceMcpToolCache {
     ///
     /// Does not wait for an in-flight build: that build's result is served to its waiting callers
     /// once and then retired, and the next call reconnects.
+    /// The icons each live server connection of `working_dir`'s workspace reported
+    /// (`serverInfo.icons`, filtered to safe sources), by server name.
+    pub fn reported_server_icons(
+        &self,
+        working_dir: &Path,
+    ) -> HashMap<String, Vec<crate::types::McpIcon>> {
+        let key = canonicalize_sync(working_dir);
+        let Some(ws_state) = self.workspaces.get(&key).map(|e| Arc::clone(e.value())) else {
+            return HashMap::new();
+        };
+        let current = ws_state.lock().current.clone();
+        current
+            .map(|generation| {
+                generation
+                    .connections
+                    .iter()
+                    .filter_map(|(name, conn)| {
+                        let icons = crate::types::McpIcon::list_from_server_info(
+                            &conn.invoker.server_info(),
+                        );
+                        (!icons.is_empty()).then(|| (name.clone(), icons))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub async fn invalidate_workspace(&self, working_dir: &Path) {
         let key = canonicalize_sync(working_dir);
         let Some(ws_state) = self.workspaces.get(&key).map(|e| Arc::clone(e.value())) else {

@@ -633,8 +633,18 @@ mod tests {
         for size in [16usize, 18usize] {
             let rgba = build_tray_bitmap_rgba(size);
             assert_eq!(rgba.len(), size * size * 4);
-            let opaque_count = rgba.chunks_exact(4).filter(|px| px[3] == 255).count();
-            let transparent_count = rgba.chunks_exact(4).filter(|px| px[3] == 0).count();
+            let opaque_count = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] == 255)
+                .count();
+            let transparent_count = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] == 0)
+                .count();
             assert!(opaque_count > 0);
             assert!(transparent_count > 0);
         }

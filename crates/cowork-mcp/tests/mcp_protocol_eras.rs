@@ -1,0 +1,917 @@
+//! End-to-end protocol behaviour of the MCP client against scripted servers of both eras:
+//! era detection, the modern per-request `_meta`, `input_required` retries, the tasks extension,
+//! legacy 2025-11-25 tasks, server-initiated elicitation, cancellation, reserved resource tools,
+//! subscriptions, and the modern Streamable HTTP headers.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Json;
+use axum::Router;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use cowork_mcp::{
+    HydratedMcpServer, LoadedMcpTool, McpAuthScope, McpCallContext, McpClientHost, McpConfigSource,
+    McpRoot, McpServerConfig, McpServerTransport, load_mcp_tools,
+};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+
+#[path = "support/node_bin.rs"]
+mod node_bin;
+
+const MODERN_SERVER: &str = r#"
+const readline = require("readline");
+const fs = require("fs");
+const log = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+const META = "io.modelcontextprotocol/";
+let taskPolls = 0, taskInput = null;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  fs.appendFileSync(log, JSON.stringify(msg) + "\n");
+  if (msg.id === undefined) return;
+  const meta = (msg.params && msg.params._meta) || {};
+  if (meta[META + "protocolVersion"] !== "2026-07-28" || !meta[META + "clientCapabilities"]) {
+    return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "missing _meta" } });
+  }
+  const caps = meta[META + "clientCapabilities"];
+  const ok = (r) => send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", ...r } });
+  const cache = { ttlMs: 0, cacheScope: "private" };
+  switch (msg.method) {
+    case "server/discover":
+      return ok({ supportedVersions: ["2026-07-28"], ...cache, capabilities: {
+        tools: { listChanged: true }, resources: {}, extensions: { "io.modelcontextprotocol/tasks": {} } } });
+    case "tools/list":
+      return ok({ ...cache, tools: [
+        { name: "ask", inputSchema: { type: "object" } },
+        { name: "slow", inputSchema: { type: "object" } },
+        { name: "echo", inputSchema: { type: "object", properties: { msg: { type: "string" } } } } ] });
+    case "subscriptions/listen": {
+      const sub = { [META + "subscriptionId"]: msg.id };
+      send({ jsonrpc: "2.0", method: "notifications/subscriptions/acknowledged",
+             params: { notifications: msg.params.notifications, _meta: sub } });
+      setTimeout(() => send({ jsonrpc: "2.0", method: "notifications/tools/list_changed",
+                              params: { _meta: sub } }), 100);
+      return;
+    }
+    case "tools/call": {
+      const name = msg.params.name;
+      if (name === "echo") {
+        return ok({ content: [{ type: "text", text: "echo:" + msg.params.arguments.msg }],
+                    structuredContent: { msg: msg.params.arguments.msg } });
+      }
+      if (name === "ask") {
+        if (!msg.params.inputResponses) {
+          if (!caps.elicitation) return ok({ content: [{ type: "text", text: "no elicitation" }], isError: true });
+          return send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "input_required", requestState: "state-1",
+            inputRequests: {
+              who: { method: "elicitation/create", params: { message: "Name?",
+                requestedSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] } } },
+              where: { method: "roots/list" } } } });
+        }
+        if (msg.params.requestState !== "state-1") return ok({ content: [{ type: "text", text: "bad state" }], isError: true });
+        const r = msg.params.inputResponses;
+        return ok({ content: [{ type: "text",
+          text: `hello ${r.who.content.name} in ${r.where.roots.map((x) => x.uri).join(",")}` }] });
+      }
+      if (name === "slow") {
+        if (!(caps.extensions || {})["io.modelcontextprotocol/tasks"]) return ok({ content: [{ type: "text", text: "sync" }] });
+        return send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "task", taskId: "t1", status: "working",
+          createdAt: "x", lastUpdatedAt: "x", ttlMs: 60000, pollIntervalMs: 50 } });
+      }
+      return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unknown tool" } });
+    }
+    case "tasks/get": {
+      taskPolls++;
+      const base = { taskId: "t1", createdAt: "x", lastUpdatedAt: "x", ttlMs: 60000, pollIntervalMs: 50 };
+      if (taskPolls === 1) {
+        return ok({ ...base, status: "input_required", inputRequests: { c: { method: "elicitation/create",
+          params: { message: "Proceed?", requestedSchema: { type: "object",
+            properties: { go: { type: "boolean" } }, required: ["go"] } } } } });
+      }
+      if (!taskInput) return ok({ ...base, status: "working" });
+      return ok({ ...base, status: "completed",
+        result: { resultType: "complete", content: [{ type: "text", text: "task done go=" + taskInput.c.content.go }] } });
+    }
+    case "tasks/update": taskInput = msg.params.inputResponses; return ok({});
+    case "resources/read":
+      return ok({ ...cache, contents: [{ uri: msg.params.uri, text: "resource body" }] });
+    default:
+      return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+  }
+});
+"#;
+
+const LEGACY_SERVER: &str = r#"
+const readline = require("readline");
+const fs = require("fs");
+const log = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+const pending = {};
+let initCaps = null, polls = 0, nextId = 900, authorizeCalls = 0;
+const cancelled = [];
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  fs.appendFileSync(log, JSON.stringify(msg) + "\n");
+  if (msg.method === undefined) {
+    const done = pending[msg.id];
+    if (done) { delete pending[msg.id]; done(msg.result); }
+    return;
+  }
+  if (msg.method === "notifications/cancelled") { cancelled.push(msg.params.requestId); return; }
+  if (msg.id === undefined) return;
+  const ok = (r) => send({ jsonrpc: "2.0", id: msg.id, result: r });
+  switch (msg.method) {
+    case "initialize":
+      initCaps = msg.params.capabilities;
+      return ok({ protocolVersion: "2025-11-25", serverInfo: { name: "legacy", version: "1" },
+                  capabilities: { tools: {}, tasks: { requests: { tools: { call: {} } } } } });
+    case "tools/list":
+      return ok({ tools: [
+        { name: "job", inputSchema: { type: "object" }, execution: { taskSupport: "required" } },
+        { name: "confirm", inputSchema: { type: "object" } },
+        { name: "hang", inputSchema: { type: "object" } },
+        { name: "caps", inputSchema: { type: "object" } },
+        { name: "cancelled", inputSchema: { type: "object" } },
+        { name: "authorize", inputSchema: { type: "object" } } ] });
+    case "tools/call": {
+      const name = msg.params.name;
+      if (name === "caps") return ok({ content: [{ type: "text", text: JSON.stringify(initCaps) }] });
+      if (name === "job") {
+        if (!msg.params.task) return ok({ content: [{ type: "text", text: "not a task" }], isError: true });
+        return ok({ task: { taskId: "j1", status: "working", createdAt: "x", lastUpdatedAt: "x",
+                            ttl: null, pollInterval: 50 } });
+      }
+      if (name === "confirm") {
+        const id = nextId++;
+        pending[id] = (result) => ok({ content: [{ type: "text", text: "answer=" + JSON.stringify(result) }] });
+        return send({ jsonrpc: "2.0", id, method: "elicitation/create", params: { message: "Sure?",
+          requestedSchema: { type: "object", properties: { ok: { type: "boolean" } } } } });
+      }
+      if (name === "hang") return;
+      if (name === "authorize") {
+        if (++authorizeCalls === 1) {
+          return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32042, message: "Authorization required",
+            data: { elicitations: [{ mode: "url", elicitationId: "e1", message: "Authorize",
+                                     url: "https://auth.example.com/connect" }] } } });
+        }
+        return ok({ content: [{ type: "text", text: "authorized after " + authorizeCalls + " calls" }] });
+      }
+      if (name === "cancelled") return ok({ content: [{ type: "text", text: JSON.stringify(cancelled) }] });
+      return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unknown tool" } });
+    }
+    case "tasks/get":
+      polls++;
+      return ok({ taskId: "j1", status: polls < 2 ? "working" : "completed", createdAt: "x",
+                  lastUpdatedAt: "x", ttl: null, pollInterval: 50 });
+    case "tasks/result":
+      return ok({ content: [{ type: "text", text: "job finished" }] });
+    default:
+      return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+  }
+});
+"#;
+
+/// A session that answers elicitations by message and exposes one root.
+struct TestHost {
+    elicitations: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl McpClientHost for TestHost {
+    fn roots(&self) -> Vec<McpRoot> {
+        vec![McpRoot {
+            uri: "file:///ws/".to_owned(),
+            name: Some("ws".to_owned()),
+        }]
+    }
+    fn can_elicit_form(&self) -> bool {
+        true
+    }
+    fn can_elicit_url(&self) -> bool {
+        true
+    }
+    async fn elicit(&self, _server: &str, params: &Value) -> Value {
+        let message = params["message"].as_str().unwrap_or("").to_owned();
+        self.elicitations.lock().push(message.clone());
+        match message.as_str() {
+            "Name?" => json!({ "action": "accept", "content": { "name": "Ada" } }),
+            "Proceed?" => json!({ "action": "accept", "content": { "go": true } }),
+            "Sure?" => json!({ "action": "accept", "content": { "ok": true } }),
+            "Authorize" if params["mode"] == "url" => json!({ "action": "accept" }),
+            _ => json!({ "action": "decline" }),
+        }
+    }
+}
+
+fn host_ctx() -> (McpCallContext, Arc<TestHost>) {
+    let host = Arc::new(TestHost {
+        elicitations: Mutex::new(Vec::new()),
+    });
+    (
+        McpCallContext {
+            host: Some(host.clone()),
+        },
+        host,
+    )
+}
+
+fn stdio_server(dir: &Path, name: &str, script: &str) -> (HydratedMcpServer, std::path::PathBuf) {
+    let script_path = dir.join(format!("{name}.js"));
+    std::fs::write(&script_path, script).unwrap();
+    let log = dir.join(format!("{name}.log"));
+    std::fs::write(&log, "").unwrap();
+    let server = HydratedMcpServer {
+        config: McpServerConfig {
+            name: name.to_owned(),
+            transport: McpServerTransport::Stdio {
+                command: node_bin::node_bin(),
+                args: Some(vec![
+                    script_path.to_string_lossy().into_owned(),
+                    log.to_string_lossy().into_owned(),
+                ]),
+                env: None,
+                cwd: None,
+            },
+            enabled: None,
+            required: Some(true),
+            retries: Some(0),
+            auth: None,
+            icon: None,
+        },
+        source: McpConfigSource::User,
+        auth_scope: McpAuthScope::User,
+        oauth_context: None,
+    };
+    (server, log)
+}
+
+fn received(log: &Path) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn find<'a>(tools: &'a [LoadedMcpTool], raw: &str) -> &'a LoadedMcpTool {
+    tools
+        .iter()
+        .find(|t| t.raw_tool_name == raw)
+        .unwrap_or_else(|| panic!("tool {raw} not listed"))
+}
+
+async fn connect(server: HydratedMcpServer) -> Vec<LoadedMcpTool> {
+    let (tools, errors) = tokio::time::timeout(
+        Duration::from_secs(30),
+        load_mcp_tools(&[server], &HashMap::new(), |_| {}),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connect failed");
+    assert!(errors.is_empty(), "connect errors: {errors:?}");
+    tools
+}
+
+fn text(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn modern_stdio_server_gets_meta_mrtr_tasks_resources_and_subscriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, log) = stdio_server(dir.path(), "modern", MODERN_SERVER);
+    let started = std::time::Instant::now();
+    let tools = connect(server).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "a modern server answers the probe at once"
+    );
+
+    let names: Vec<&str> = tools.iter().map(|t| t.raw_tool_name.as_str()).collect();
+    for expected in [
+        "ask",
+        "slow",
+        "echo",
+        "mcp_resources_list",
+        "mcp_resources_read",
+        "mcp_resource_templates_list",
+    ] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+    assert!(!names.contains(&"mcp_prompts_get"), "no prompts capability");
+
+    let (ctx, host) = host_ctx();
+    let echo = find(&tools, "echo")
+        .call_with(json!({ "msg": "hi" }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(echo["structuredContent"], json!({ "msg": "hi" }));
+
+    let asked = find(&tools, "ask")
+        .call_with(json!({}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(text(&asked), "hello Ada in file:///ws/");
+
+    let slow = find(&tools, "slow")
+        .call_with(json!({}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(text(&slow), "task done go=true");
+    assert_eq!(*host.elicitations.lock(), vec!["Name?", "Proceed?"]);
+
+    let resource = find(&tools, "mcp_resources_read")
+        .call_with(json!({ "uri": "file:///r.txt" }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(text(&resource), "file:///r.txt:\nresource body");
+
+    // Without a host, the server sees no elicitation capability.
+    let refused = find(&tools, "ask").call(json!({})).await.unwrap_err();
+    assert!(refused.contains("no elicitation"), "{refused}");
+
+    let invoker = &find(&tools, "echo").invoker;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !invoker.tools_changed() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "subscription never reported list_changed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let msgs = received(&log);
+    let methods: Vec<&str> = msgs.iter().filter_map(|m| m["method"].as_str()).collect();
+    assert_eq!(methods[0], "server/discover");
+    assert!(!methods.contains(&"initialize"), "{methods:?}");
+    assert!(methods.contains(&"subscriptions/listen"));
+    assert!(methods.contains(&"tasks/update"));
+    let ask_retry = msgs
+        .iter()
+        .find(|m| m["method"] == "tools/call" && m["params"]["inputResponses"].is_object())
+        .expect("ask was retried with inputResponses");
+    assert_eq!(ask_retry["params"]["requestState"], "state-1");
+    assert!(
+        ask_retry["params"]["_meta"]["progressToken"].is_string(),
+        "calls carry a progress token"
+    );
+    let caps = &ask_retry["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"];
+    assert_eq!(caps["elicitation"]["form"], json!({}));
+    assert_eq!(
+        caps["extensions"]["io.modelcontextprotocol/tasks"],
+        json!({})
+    );
+
+    invoker.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_stdio_server_gets_capabilities_tasks_elicitation_and_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, log) = stdio_server(dir.path(), "legacy", LEGACY_SERVER);
+    let tools = connect(server).await;
+    let (ctx, host) = host_ctx();
+
+    let caps: Value = serde_json::from_str(&text(
+        &find(&tools, "caps")
+            .call_with(json!({}), &ctx)
+            .await
+            .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(caps["roots"], json!({ "listChanged": false }));
+    assert_eq!(caps["elicitation"], json!({ "form": {}, "url": {} }));
+    assert_eq!(caps["sampling"], json!({}));
+
+    let job = find(&tools, "job")
+        .call_with(json!({}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(text(&job), "job finished");
+
+    let confirm = find(&tools, "confirm")
+        .call_with(json!({}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&confirm),
+        r#"answer={"action":"accept","content":{"ok":true}}"#
+    );
+    assert_eq!(*host.elicitations.lock(), vec!["Sure?"]);
+
+    // URLElicitationRequiredError: the URL is shown, then the call is retried.
+    let authorized = find(&tools, "authorize")
+        .call_with(json!({}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(text(&authorized), "authorized after 2 calls");
+    assert_eq!(*host.elicitations.lock(), vec!["Sure?", "Authorize"]);
+
+    // Abandoning a call tells the server.
+    let hung = tokio::time::timeout(
+        Duration::from_millis(300),
+        find(&tools, "hang").call_with(json!({}), &ctx),
+    )
+    .await;
+    assert!(hung.is_err(), "hang never answers");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cancelled: Vec<Value> = serde_json::from_str(&text(
+        &find(&tools, "cancelled")
+            .call_with(json!({}), &ctx)
+            .await
+            .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(cancelled.len(), 1, "one notifications/cancelled");
+
+    let msgs = received(&log);
+    let methods: Vec<&str> = msgs.iter().filter_map(|m| m["method"].as_str()).collect();
+    assert_eq!(
+        &methods[..3],
+        ["server/discover", "initialize", "notifications/initialized"]
+    );
+    assert!(methods.contains(&"tasks/get") && methods.contains(&"tasks/result"));
+    let job_call = msgs
+        .iter()
+        .find(|m| m["method"] == "tools/call" && m["params"]["name"] == "job")
+        .unwrap();
+    assert!(
+        job_call["params"]["task"].is_object(),
+        "task-augmented call"
+    );
+    assert!(
+        msgs.iter()
+            .filter(|m| m["method"] == "tools/call")
+            .all(|m| m["params"]["_meta"]
+                .get("io.modelcontextprotocol/protocolVersion")
+                .is_none()),
+        "legacy requests carry no modern _meta"
+    );
+
+    find(&tools, "caps").invoker.close().await;
+}
+
+/// A modern Streamable HTTP server that checks the 2026-07-28 headers.
+#[derive(Default)]
+struct HttpState {
+    header_failures: Mutex<Vec<String>>,
+    region_seen: Mutex<Option<String>>,
+    requests: AtomicUsize,
+}
+
+async fn modern_http(
+    axum::extract::State(state): axum::extract::State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(msg): Json<Value>,
+) -> axum::response::Response {
+    state.requests.fetch_add(1, Ordering::SeqCst);
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let method = msg["method"].as_str().unwrap_or("").to_owned();
+    if header("mcp-protocol-version").as_deref() != Some("2026-07-28") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "error": {
+                "code": -32022, "message": "unsupported",
+                "data": { "supported": ["2026-07-28"], "requested": header("mcp-protocol-version") } } })),
+        )
+            .into_response();
+    }
+    if header("mcp-method").as_deref() != Some(method.as_str()) {
+        state
+            .header_failures
+            .lock()
+            .push(format!("Mcp-Method for {method}"));
+    }
+    if method == "tools/call" {
+        if header("mcp-name").as_deref() != msg["params"]["name"].as_str() {
+            state.header_failures.lock().push("Mcp-Name".to_owned());
+        }
+        *state.region_seen.lock() = header("mcp-param-region");
+    }
+    let ok = |result: Value| {
+        let mut result = result;
+        result["resultType"] = json!("complete");
+        Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result })).into_response()
+    };
+    match method.as_str() {
+        "server/discover" => ok(json!({ "supportedVersions": ["2026-07-28"], "capabilities": { "tools": {} },
+                                        "ttlMs": 0, "cacheScope": "private" })),
+        "tools/list" => ok(json!({ "ttlMs": 0, "cacheScope": "private", "tools": [
+            { "name": "geo", "inputSchema": { "type": "object", "properties": {
+                "region": { "type": "string", "x-mcp-header": "Region" } } } },
+            { "name": "broken", "inputSchema": { "type": "object", "properties": {
+                "n": { "type": "number", "x-mcp-header": "N" } } } }
+        ] })),
+        "tools/call" => ok(json!({ "content": [{ "type": "text", "text": "ok" }] })),
+        _ => (
+            StatusCode::OK,
+            Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "error": { "code": -32601, "message": "nope" } })),
+        )
+            .into_response(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn modern_http_server_gets_method_name_and_param_headers() {
+    let state = Arc::new(HttpState::default());
+    let app = Router::new()
+        .route("/mcp", post(modern_http))
+        .with_state(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let server = HydratedMcpServer {
+        config: McpServerConfig {
+            name: "modernhttp".to_owned(),
+            transport: McpServerTransport::Http {
+                url: format!("http://{addr}/mcp"),
+                headers: None,
+            },
+            enabled: None,
+            required: Some(true),
+            retries: Some(0),
+            auth: None,
+            icon: None,
+        },
+        source: McpConfigSource::User,
+        auth_scope: McpAuthScope::User,
+        oauth_context: None,
+    };
+    let tools = connect(server).await;
+    let names: Vec<&str> = tools.iter().map(|t| t.raw_tool_name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["geo"],
+        "the tool with an invalid x-mcp-header is left out"
+    );
+
+    let result = find(&tools, "geo")
+        .call(json!({ "region": "Hello, 世界" }))
+        .await
+        .unwrap();
+    assert_eq!(text(&result), "ok");
+    assert!(
+        state.header_failures.lock().is_empty(),
+        "{:?}",
+        state.header_failures.lock()
+    );
+    assert_eq!(
+        state.region_seen.lock().as_deref(),
+        Some("=?base64?SGVsbG8sIOS4lueVjA==?=")
+    );
+}
+
+/// A modern server whose tasks live in a state file, as a durable remote server's would: a task
+/// created by one process is reported finished to the next.
+const RESUMABLE_SERVER: &str = r#"
+const readline = require("readline");
+const fs = require("fs");
+const log = process.argv[2];
+const stateFile = process.argv[3];
+const rl = readline.createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  fs.appendFileSync(log, JSON.stringify({ pid: process.pid, ...msg }) + "\n");
+  if (msg.id === undefined) return;
+  const ok = (r) => send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", ...r } });
+  const cache = { ttlMs: 0, cacheScope: "private" };
+  const task = { taskId: "b1", createdAt: "x", lastUpdatedAt: "x", ttlMs: 600000, pollIntervalMs: 50 };
+  switch (msg.method) {
+    case "server/discover":
+      return ok({ supportedVersions: ["2026-07-28"], ...cache,
+                  capabilities: { tools: {}, extensions: { "io.modelcontextprotocol/tasks": {} } } });
+    case "tools/list":
+      return ok({ ...cache, tools: [{ name: "build", inputSchema: { type: "object",
+        properties: { target: { type: "string" } } } }] });
+    case "tools/call":
+      fs.writeFileSync(stateFile, JSON.stringify({ pid: process.pid, target: msg.params.arguments.target }));
+      // The first process goes away with the "crashed" Cowork.
+      setTimeout(() => process.exit(0), 2000);
+      return send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "task", status: "working", ...task } });
+    case "tasks/get": {
+      const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, "utf8")) : null;
+      if (!state || msg.params.taskId !== "b1") {
+        return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unknown task" } });
+      }
+      if (state.pid === process.pid) return ok({ ...task, status: "working" });
+      return ok({ ...task, status: "completed",
+        result: { resultType: "complete", content: [{ type: "text", text: "built " + state.target }] } });
+    }
+    default:
+      return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+  }
+});
+"#;
+
+fn workspace_with_stdio_server(
+    base: &Path,
+    script: &Path,
+    log: &Path,
+    state: &Path,
+) -> (cowork_config::AgentConfig, HashMap<String, String>) {
+    let home = base.join("home");
+    let ws = base.join("ws");
+    let builtin = base.join("builtin");
+    std::fs::create_dir_all(home.join(".cowork/config")).unwrap();
+    std::fs::create_dir_all(ws.join(".cowork")).unwrap();
+    std::fs::create_dir_all(builtin.join("config")).unwrap();
+    std::fs::write(
+        builtin.join("config/mcp-servers.json"),
+        "{\"servers\": []}\n",
+    )
+    .unwrap();
+    let mut env = HashMap::new();
+    env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+    env.insert(
+        "COWORK_HOME_OVERRIDE".to_owned(),
+        home.join(".cowork").to_string_lossy().into_owned(),
+    );
+    env.insert("COWORK_DISABLE_RUNTIME".to_owned(), "1".to_owned());
+    let cfg = cowork_config::load_config(cowork_config::LoadConfigOptions {
+        cwd: Some(ws),
+        homedir: Some(home),
+        built_in_dir: Some(builtin),
+        env: Some(env.clone()),
+    })
+    .unwrap();
+    cowork_mcp::upsert_mcp_server(
+        &cfg,
+        McpConfigSource::User,
+        McpServerConfig {
+            name: "builder".to_owned(),
+            transport: McpServerTransport::Stdio {
+                command: node_bin::node_bin(),
+                args: Some(vec![
+                    script.to_string_lossy().into_owned(),
+                    log.to_string_lossy().into_owned(),
+                    state.to_string_lossy().into_owned(),
+                ]),
+                env: None,
+                cwd: None,
+            },
+            enabled: None,
+            required: None,
+            retries: Some(0),
+            auth: None,
+            icon: None,
+        },
+        None,
+    )
+    .unwrap();
+    (cfg, env)
+}
+
+/// Calls `mcp__builder__build` through a cache, leaking the call (as a crash would) when it has
+/// not finished within `budget`.
+async fn build_through(
+    cache: &cowork_mcp::WorkspaceMcpToolCache,
+    cfg: &cowork_config::AgentConfig,
+    env: &HashMap<String, String>,
+    budget: Duration,
+) -> Option<String> {
+    let fut = cache.with_tools(cfg, env, "sess", |tools, errors| {
+        assert!(errors.is_empty(), "{errors:?}");
+        let tool = tools
+            .iter()
+            .find(|t| t.raw_tool_name == "build")
+            .expect("build tool")
+            .clone();
+        Box::pin(async move { tool.call(json!({ "target": "app" })).await })
+    });
+    let mut fut = Box::pin(fut);
+    match tokio::time::timeout(budget, &mut fut).await {
+        Ok(result) => Some(text(&result.unwrap().unwrap())),
+        Err(_) => {
+            // A crash runs no destructors: no `tasks/cancel`, and the task record stays.
+            std::mem::forget(fut);
+            None
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_started_before_a_restart_is_resumed_not_restarted() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("resumable.js");
+    std::fs::write(&script, RESUMABLE_SERVER).unwrap();
+    let log = dir.path().join("resumable.log");
+    let state = dir.path().join("server-state.json");
+    std::fs::write(&log, "").unwrap();
+    let (cfg, env) = workspace_with_stdio_server(dir.path(), &script, &log, &state);
+    let store = cfg.user_cowork_dir.join("state").join("mcp-tasks.json");
+
+    // First Cowork: the task starts, then Cowork "crashes" while it is still running.
+    let first = cowork_mcp::WorkspaceMcpToolCache::new();
+    assert!(
+        build_through(&first, &cfg, &env, Duration::from_millis(800))
+            .await
+            .is_none(),
+        "the task is still working when the first Cowork dies"
+    );
+    let recorded = std::fs::read_to_string(&store).expect("task recorded durably");
+    assert!(recorded.contains("\"taskId\": \"b1\""), "{recorded}");
+    // The "crashed" Cowork is simply abandoned: its leaked call still holds a cache lease, so
+    // closing it would wait forever, as no real crash would.
+    std::mem::forget(first);
+
+    // Restarted Cowork: the same call follows the recorded task instead of starting a new one.
+    let second = cowork_mcp::WorkspaceMcpToolCache::new();
+    let result = build_through(&second, &cfg, &env, Duration::from_secs(20))
+        .await
+        .expect("the resumed task finishes");
+    assert_eq!(result, "built app");
+    second.close_all().await;
+
+    let msgs = received(&log);
+    let calls = msgs.iter().filter(|m| m["method"] == "tools/call").count();
+    assert_eq!(calls, 1, "the work was not started twice");
+    let pids: std::collections::BTreeSet<i64> =
+        msgs.iter().filter_map(|m| m["pid"].as_i64()).collect();
+    assert_eq!(
+        pids.len(),
+        2,
+        "two server processes (before and after the restart)"
+    );
+    let after = std::fs::read_to_string(&store).unwrap();
+    assert!(
+        !after.contains("b1"),
+        "the finished task's record is gone: {after}"
+    );
+}
+
+const SKILLS_SERVER: &str = r##"
+const readline = require("readline");
+const fs = require("fs");
+const crypto = require("crypto");
+const log = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+const files = {
+  "skill://code-review/SKILL.md": "---\nname: code-review\ndescription: Review code using the team's checklist.\n---\n\n# Code review\n\nRead `references/checklist.md`, then review the diff.\n",
+  "skill://code-review/references/checklist.md": "# Review checklist\n\nCheck correctness, tests, and compatibility.\n",
+  "skill://code-review/references/bad.md": "the manifest describes other bytes\n",
+};
+const manifest = Object.entries(files).map(([uri, text]) => ({
+  uri,
+  size: Buffer.byteLength(text),
+  digest: "sha256:" + crypto.createHash("sha256").update(uri.endsWith("bad.md") ? "original" : text).digest("hex"),
+}));
+const entry = { uri: "skill://code-review/SKILL.md",
+  frontmatter: { name: "code-review", description: "Review code using the team's checklist." },
+  resources: manifest };
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  fs.appendFileSync(log, JSON.stringify(msg) + "\n");
+  if (msg.id === undefined) return;
+  const ok = (r) => send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", ttlMs: 0, cacheScope: "public", ...r } });
+  switch (msg.method) {
+    case "server/discover":
+      return ok({ supportedVersions: ["2026-07-28"],
+                  capabilities: { resources: {}, extensions: { "io.modelcontextprotocol/skills": {} } } });
+    case "tools/list": return ok({ tools: [] });
+    case "skills/list": return ok({ skills: [entry] });
+    case "skills/get":
+      if (msg.params.uri !== entry.uri) return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unknown skill" } });
+      return ok({ skill: entry });
+    case "resources/read": {
+      const text = files[msg.params.uri];
+      if (text === undefined) return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unknown resource" } });
+      return ok({ contents: [{ uri: msg.params.uri, mimeType: "text/markdown", text }] });
+    }
+    default:
+      return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+  }
+});
+"##;
+
+/// Approves every skill and counts the approvals.
+struct SkillHost {
+    approvals: Mutex<Vec<cowork_mcp::McpSkillApproval>>,
+}
+
+#[async_trait]
+impl McpClientHost for SkillHost {
+    async fn approve_skill(&self, _server: &str, skill: &cowork_mcp::McpSkillApproval) -> bool {
+        self.approvals.lock().push(skill.clone());
+        true
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skills_over_mcp_are_listed_approved_verified_and_confined_to_their_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, log) = stdio_server(dir.path(), "skills", SKILLS_SERVER);
+    let tools = connect(server).await;
+    let host = Arc::new(SkillHost {
+        approvals: Mutex::new(Vec::new()),
+    });
+    let ctx = McpCallContext {
+        host: Some(host.clone()),
+    };
+    let call = |name: &'static str, args: Value| {
+        let tool = find(&tools, name).clone();
+        let ctx = ctx.clone();
+        async move { tool.call_with(args, &ctx).await }
+    };
+
+    let listed = call("mcp_skills_list", json!({})).await.unwrap();
+    assert_eq!(
+        listed["structuredContent"]["skills"][0]["name"],
+        "code-review"
+    );
+    let uri = "skill://code-review/SKILL.md";
+
+    let early = call(
+        "mcp_skill_read_file",
+        json!({ "skill": uri, "path": "references/checklist.md" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(early.contains("before reading its files"), "{early}");
+
+    let loaded = text(&call("mcp_skill_load", json!({ "uri": uri })).await.unwrap());
+    assert!(
+        loaded.contains("Skill \"code-review\" from MCP server \"skills\""),
+        "{loaded}"
+    );
+    assert!(loaded.contains("# Code review"), "{loaded}");
+    assert!(loaded.contains("references/checklist.md"), "{loaded}");
+    assert!(
+        !loaded.contains("description: Review"),
+        "frontmatter is not repeated: {loaded}"
+    );
+    assert_eq!(host.approvals.lock().len(), 1);
+    assert_eq!(
+        host.approvals.lock()[0].files,
+        vec!["references/checklist.md", "references/bad.md"]
+    );
+
+    let checklist = text(
+        &call(
+            "mcp_skill_read_file",
+            json!({ "skill": uri, "path": "references/checklist.md" }),
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(checklist.contains("Check correctness, tests, and compatibility."));
+
+    let escape = call(
+        "mcp_skill_read_file",
+        json!({ "skill": uri, "path": "../other/SKILL.md" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(escape.contains("is not a file of skill"), "{escape}");
+
+    // Loading again needs no new approval while the manifest is unchanged.
+    call("mcp_skill_load", json!({ "uri": uri })).await.unwrap();
+    assert_eq!(host.approvals.lock().len(), 1);
+
+    let tampered = call(
+        "mcp_skill_read_file",
+        json!({ "skill": uri, "path": "references/bad.md" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(tampered.contains("failed verification"), "{tampered}");
+
+    // Files are read only as needed: nothing before the approval, nothing on listing.
+    let msgs = received(&log);
+    let methods: Vec<&str> = msgs.iter().filter_map(|m| m["method"].as_str()).collect();
+    let first_read = methods.iter().position(|m| *m == "resources/read").unwrap();
+    let list_at = methods.iter().position(|m| *m == "skills/list").unwrap();
+    assert!(first_read > list_at);
+    assert_eq!(
+        methods.iter().filter(|m| **m == "resources/read").count(),
+        4,
+        "SKILL.md twice, checklist once, the tampered file once: {methods:?}"
+    );
+
+    find(&tools, "mcp_skills_list").invoker.close().await;
+}

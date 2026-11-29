@@ -409,7 +409,7 @@ fn decode_base64_bytes(input: &str) -> Result<Vec<u8>> {
     }
 
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.chunks_exact(4) {
+    for chunk in cleaned.as_chunks::<4>().0.iter() {
         let a = val(chunk[0]).ok_or_else(|| anyhow::anyhow!("Invalid base64 character"))?;
         let b = val(chunk[1]).ok_or_else(|| anyhow::anyhow!("Invalid base64 character"))?;
         let c = if chunk[2] == b'=' {

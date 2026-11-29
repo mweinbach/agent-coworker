@@ -2,15 +2,20 @@
 //! Tuple-Safe JSON Schema Normalizer & Generation-Refcounted `WorkspaceMcpToolCache`.
 
 pub mod cache;
+mod client;
 pub mod credentials;
 pub mod oauth;
 pub mod plugin_overrides;
+pub mod protocol;
 pub mod registry;
 pub mod schema;
+mod skills;
+mod task_store;
 pub mod transports;
 pub mod types;
 
 pub use cache::WorkspaceMcpToolCache;
+pub use client::file_root as mcp_file_root;
 pub use credentials::{
     McpCredentialsFile, auth_scope_for_source, compute_auth_state, credentials_path_for_scope,
     mask_secret, mutate_credentials_for_scope, read_credentials_file, read_credentials_for_scope,
@@ -36,12 +41,13 @@ pub use schema::{
 };
 pub use transports::{load_mcp_tools, validate_mcp_server, validate_mcp_server_with_env};
 pub use types::{
-    HydratedMcpServer, LoadedMcpTool, McpAuthMode, McpAuthMutationResult, McpAuthScope,
-    McpAuthStatus, McpConfigFileSummary, McpConfigSource, McpOAuthChallengePayload,
-    McpOAuthChallengeResult, McpOAuthRuntimeContext, McpServerAuthConfig, McpServerAuthState,
-    McpServerCatalogEntry, McpServerConfig, McpServerTransport, McpServersSnapshot,
-    McpToolErrorEntry, McpToolInvoker, McpTransportKind, McpValidatedToolSummary,
-    McpValidationResult,
+    HydratedMcpServer, LoadedMcpTool, MAX_MCP_ICON_DATA_URI_BYTES, McpAuthMode,
+    McpAuthMutationResult, McpAuthScope, McpAuthStatus, McpCallContext, McpClientHost,
+    McpConfigFileSummary, McpConfigSource, McpIcon, McpOAuthChallengePayload,
+    McpOAuthChallengeResult, McpOAuthRuntimeContext, McpRoot, McpServerAuthConfig,
+    McpServerAuthState, McpServerCatalogEntry, McpServerConfig, McpServerTransport,
+    McpServersSnapshot, McpSkillApproval, McpToolErrorEntry, McpToolInvoker, McpTransportKind,
+    McpValidatedToolSummary, McpValidationResult,
 };
 
 /// Configuration discovery runs before workspace MCP trust is evaluated. Reject special files

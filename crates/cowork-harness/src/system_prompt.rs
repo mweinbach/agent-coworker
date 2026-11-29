@@ -77,7 +77,7 @@ pub struct PromptTemplateContext {
     /// Cowork's harness `toolSearch` / `toolCall` meta-tools.
     pub native_tool_search_enabled: bool,
     /// True when programmatic tool calling uses the provider's native code execution wire
-    /// protocol rather than Cowork's QuickJS `codeMode` tool.
+    /// protocol rather than Cowork's psychoscript `codeMode` tool.
     pub native_code_execution_enabled: bool,
 }
 
@@ -813,7 +813,7 @@ pub fn build_layered_system_prompt(opts: &SystemPromptBuildOptions) -> String {
         );
     } else if opts.code_mode_enabled {
         sections.push(
-            "## Code Mode\nWhen chaining multiple tool calls, filtering large results, or coordinating multi-step transformations, prefer `codeMode` to run a sandboxed TypeScript program calling `await tools.search(query)` and `await tools.call(name, args)` in a single pass.".to_owned(),
+            "## Code Mode\nWhen a task needs several tool calls, independent calls that can run in parallel, or filtering of large results, prefer one `codeMode` run over many separate tool calls. Inside it, call tools directly as `await tools.<name>(input)` using exactly the names and input shapes listed in the `codeMode` tool description, run independent calls together with `Promise.all` / `Promise.allSettled`, and `return` only the data you need.".to_owned(),
         );
     }
 

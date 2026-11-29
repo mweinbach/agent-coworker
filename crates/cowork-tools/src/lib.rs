@@ -6,10 +6,12 @@
 pub mod agent_tools;
 pub mod bash;
 pub mod catalog;
+pub mod code_mode_prompt;
 pub mod code_mode_tool;
 pub mod context;
 pub mod fs_tools;
 pub mod interactive;
+pub mod mcp_host;
 pub mod mcp_tools;
 pub mod memory;
 pub mod mutation;
@@ -33,17 +35,19 @@ pub use catalog::{
     ToolMap, ToolSearchResult, create_builtin_tools, execute_tool_batch,
 };
 pub use code_mode_tool::{
-    CODE_MODE_DESCRIPTION, CatalogToolSearchTool, CodeModeTool, is_reserved_code_mode_tool,
+    CODE_MODE_DESCRIPTION, CatalogToolSearchTool, CodeModeTool, code_mode_description,
+    is_reserved_code_mode_tool,
 };
 pub use context::{
     ASK_SKIP_TOKEN, AgentControlBridge, ApprovalDecisionRequest, ApprovalHandler,
-    BeforeToolInvocationHook, BuiltinTool, CostTrackerBridge, DnsOverrideFn,
-    StructuredQuestionOption, StructuredUserQuestion, TaskToolBridge, ThreadControlBridge,
-    TodosUpdatedCallback, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput,
-    ToolResult, WorkflowProgressCallback, assert_read_path_allowed, assert_write_path_allowed,
-    canonicalize_with_missing_tail, cowork_home_read_roots, create_read_path_checker,
-    lexical_tool_path, normalize_and_validate_args, normalize_lexical_path,
-    protected_credential_roots, resolve_tool_path,
+    BeforeToolInvocationHook, BuiltinTool, CostTrackerBridge, DnsOverrideFn, McpSampler,
+    McpSamplingMessage, McpSamplingRequest, McpSamplingResponse, StructuredQuestionOption,
+    StructuredUserQuestion, TaskToolBridge, ThreadControlBridge, TodosUpdatedCallback, ToolError,
+    ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult, WorkflowProgressCallback,
+    assert_read_path_allowed, assert_write_path_allowed, canonicalize_with_missing_tail,
+    cowork_home_read_roots, create_read_path_checker, lexical_tool_path,
+    normalize_and_validate_args, normalize_lexical_path, protected_credential_roots,
+    resolve_tool_path,
 };
 pub use fs_tools::{EditTool, ReadTool, WriteTool};
 pub use interactive::{

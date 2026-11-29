@@ -124,7 +124,9 @@ function isPlainRelativeDocLink(reference: string): boolean {
   return /\.md$/i.test(normalized);
 }
 
-const NON_PATH_INLINE_TOKENS = new Set<string>(["config/read"]);
+// JSON-RPC / MCP method names that share a first segment with a repo directory (`config/`,
+// `prompts/`).
+const NON_PATH_INLINE_TOKENS = new Set<string>(["config/read", "prompts/get", "prompts/list"]);
 
 function isGeneratedRepoPath(candidate: string): boolean {
   return GENERATED_REPO_PATH_PREFIXES.some((prefix) => candidate.startsWith(prefix));

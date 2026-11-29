@@ -474,7 +474,14 @@ fn render_server_row(
             }
         })
         .child(disclosure_chevron(is_expanded, 14.0, k.motion.disclosure).color(t.text_muted))
-        .child(entity_icon(s, None, &srv.name, EntityIconSize::Sm, k, t))
+        .child(entity_icon(
+            s,
+            server_icon_src(s, srv, t.dark),
+            &srv.name,
+            EntityIconSize::Sm,
+            k,
+            t,
+        ))
         .child(
             text(&srv.name)
                 .font(k.ty.ui_medium)
@@ -1390,4 +1397,72 @@ fn append_delete_confirm_dialog(s: &AppState, ws_id: &str, k: &Kit, overlays: &m
         k,
         overlays,
     );
+}
+
+/// The icon a server row shows: the one its config names, else the best one the server itself
+/// reported (`serverIcons`, already `data:` URIs) for the current theme.
+fn server_icon_src<'a>(s: &'a AppState, srv: &'a McpServerSummary, dark: bool) -> Option<&'a str> {
+    if let Some(icon) = srv
+        .config
+        .get("icon")
+        .and_then(Value::as_str)
+        .filter(|icon| !icon.trim().is_empty())
+    {
+        return Some(icon);
+    }
+    let reported = srv
+        .config
+        .get("serverIcons")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            s.mcp_validation_by_server
+                .get(&srv.name)
+                .and_then(|evt| evt.get("serverIcons"))
+                .and_then(Value::as_array)
+        })?;
+    pick_server_icon(reported, dark)
+}
+
+/// Prefers an icon made for the current theme, then one with no theme.
+fn pick_server_icon(icons: &[Value], dark: bool) -> Option<&str> {
+    let wanted = if dark { "dark" } else { "light" };
+    icons
+        .iter()
+        .filter(|icon| {
+            icon.get("src")
+                .and_then(Value::as_str)
+                .is_some_and(|src| src.starts_with("data:image/"))
+        })
+        .max_by_key(|icon| match icon.get("theme").and_then(Value::as_str) {
+            Some(theme) if theme == wanted => 2,
+            None => 1,
+            Some(_) => 0,
+        })
+        .and_then(|icon| icon.get("src").and_then(Value::as_str))
+}
+
+#[cfg(test)]
+mod server_icon_tests {
+    use super::pick_server_icon;
+    use serde_json::json;
+
+    #[test]
+    fn picks_the_icon_for_the_current_theme() {
+        let icons = json!([
+            { "src": "data:image/png;base64,TElHSFQ=", "theme": "light" },
+            { "src": "data:image/png;base64,REFSSw==", "theme": "dark" },
+            { "src": "https://example.com/not-resolved.png" }
+        ]);
+        let icons = icons.as_array().unwrap();
+        assert_eq!(
+            pick_server_icon(icons, true),
+            Some("data:image/png;base64,REFSSw==")
+        );
+        assert_eq!(
+            pick_server_icon(icons, false),
+            Some("data:image/png;base64,TElHSFQ=")
+        );
+        let only_url = json!([{ "src": "https://example.com/x.png" }]);
+        assert_eq!(pick_server_icon(only_url.as_array().unwrap(), true), None);
+    }
 }

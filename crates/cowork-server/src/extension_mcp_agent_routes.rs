@@ -654,6 +654,7 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             on_todos_updated: None,
             cancel_rx: None,
             dns_override_for_tests: None,
+            mcp_sampler: None,
         };
 
         // Install cancellation before the Codex bridge clones `tool_ctx`, so Stop reaches
@@ -1716,8 +1717,14 @@ impl ServerRuntimeState {
 
         match method {
             "cowork/mcp/list" => {
-                let snap = read_mcp_servers_snapshot(&cfg)
+                crate::mcp_icons::refresh_from_live_connections(
+                    self.mcp_tool_cache
+                        .reported_server_icons(&cfg.working_directory),
+                )
+                .await;
+                let mut snap = read_mcp_servers_snapshot(&cfg)
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
+                crate::mcp_icons::apply_server_icons(&mut snap.servers);
                 let evt =
                     build_mcp_servers_event(&session_id, snap.clone(), cfg.trust_workspace_mcp);
                 Ok(json!({
@@ -1726,6 +1733,11 @@ impl ServerRuntimeState {
                 }))
             }
             "cowork/mcp/servers/read" => {
+                crate::mcp_icons::refresh_from_live_connections(
+                    self.mcp_tool_cache
+                        .reported_server_icons(&cfg.working_directory),
+                )
+                .await;
                 let snap = read_mcp_servers_snapshot(&cfg)
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
                 Ok(json!({
@@ -1849,6 +1861,13 @@ impl ServerRuntimeState {
                 }
                 if let Some(lat) = val_res.latency_ms {
                     evt["latencyMs"] = json!(lat);
+                }
+                if let Some(icons) = &val_res.server_icons {
+                    let resolved =
+                        crate::mcp_icons::record_server_icons(&val_res.name, icons).await;
+                    if !resolved.is_empty() {
+                        evt["serverIcons"] = json!(resolved);
+                    }
                 }
                 Ok(json!({ "event": evt }))
             }
@@ -2210,7 +2229,7 @@ impl ServerRuntimeState {
                     parent_hctx.as_ref(),
                 )
                 .await
-                .map_err(&map_agent_mut_err)?;
+                .map_err(map_agent_mut_err)?;
                 Ok(json!({}))
             }
             "cowork/session/agent/list" => {
@@ -2226,7 +2245,7 @@ impl ServerRuntimeState {
                     .unwrap_or(false);
                 ctrl.send_input(&agent_id, &message, interrupt)
                     .await
-                    .map_err(&map_agent_mut_err)?;
+                    .map_err(map_agent_mut_err)?;
                 Ok(json!({}))
             }
             "cowork/session/agent/wait" => {
@@ -2290,7 +2309,7 @@ impl ServerRuntimeState {
             }
             "cowork/session/agent/resume" => {
                 let agent_id = req_str(method, &params_obj, "agentId")?;
-                ctrl.resume(&agent_id).await.map_err(&map_agent_mut_err)?;
+                ctrl.resume(&agent_id).await.map_err(map_agent_mut_err)?;
                 Ok(json!({}))
             }
             "cowork/session/agent/close" => {
@@ -2549,6 +2568,8 @@ pub(crate) fn build_mcp_servers_event(
     snap: cowork_mcp::McpServersSnapshot,
     workspace_trusted: bool,
 ) -> Value {
+    let mut snap = snap;
+    crate::mcp_icons::apply_server_icons(&mut snap.servers);
     let mut evt = json!({
         "type": "mcp_servers",
         "sessionId": session_id,

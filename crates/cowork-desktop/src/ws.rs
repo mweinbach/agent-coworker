@@ -1026,6 +1026,10 @@ where
     SessionEnd::TransportLost(reason)
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err hands the unsent request back to the caller's retry queue"
+)]
 async fn send_request_wire<S>(
     ws_stream: &mut S,
     pending: &mut HashMap<String, InFlightRequest>,

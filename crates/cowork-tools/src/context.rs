@@ -263,6 +263,45 @@ pub struct ToolExecutionContext {
     pub cost_tracker_bridge: Option<Arc<dyn CostTrackerBridge>>,
     pub cancel_rx: Option<watch::Receiver<bool>>,
     pub dns_override_for_tests: Option<DnsOverrideFn>,
+    /// Runs MCP `sampling/createMessage` requests on the session's model (after the user approves
+    /// each one); `None` where the session has no model connection to lend.
+    pub mcp_sampler: Option<Arc<dyn McpSampler>>,
+}
+
+/// One MCP sampling request (`sampling/createMessage`) in provider-neutral form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpSamplingRequest {
+    pub server: String,
+    pub system_prompt: Option<String>,
+    pub messages: Vec<McpSamplingMessage>,
+    pub max_tokens: u64,
+    pub temperature: Option<f64>,
+    pub stop_sequences: Vec<String>,
+}
+
+/// One message of a sampling conversation: `user` or `assistant`, as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSamplingMessage {
+    pub assistant: bool,
+    pub text: String,
+}
+
+/// The completion a sampling request produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSamplingResponse {
+    pub text: String,
+    pub model: String,
+    /// `endTurn`, `maxTokens`, or `stopSequence`.
+    pub stop_reason: String,
+}
+
+/// Runs an approved MCP sampling request on the session's model.
+#[async_trait]
+pub trait McpSampler: Send + Sync {
+    async fn create_message(
+        &self,
+        request: McpSamplingRequest,
+    ) -> Result<McpSamplingResponse, String>;
 }
 
 impl ToolExecutionContext {
@@ -339,6 +378,7 @@ impl ToolExecutionContext {
             cost_tracker_bridge: None,
             cancel_rx: None,
             dns_override_for_tests: None,
+            mcp_sampler: None,
         }
     }
 

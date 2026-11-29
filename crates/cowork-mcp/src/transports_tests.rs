@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    BoundedLine, RpcTransport, SseTransport, StdioTransport, StreamableHttpTransport,
+    BoundedLine, PendingMap, RpcTransport, SseTransport, StdioTransport, StreamableHttpTransport,
     TransportTimeouts, dispatch_jsonrpc_response, extract_matching_rpc_result, read_bounded_line,
 };
 
@@ -28,7 +28,7 @@ mod node_bin;
 
 #[test]
 fn server_request_with_pending_id_is_answered_not_dispatched() {
-    let pending: DashMap<u64, oneshot::Sender<Result<Value, String>>> = DashMap::new();
+    let pending: PendingMap = DashMap::new();
     let (tx, mut rx) = oneshot::channel();
     pending.insert(3, tx);
 

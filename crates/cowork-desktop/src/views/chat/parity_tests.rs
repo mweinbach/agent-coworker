@@ -364,7 +364,10 @@ fn renders_populated_active_thread_light_and_dark_with_zero_overflows() {
         rt.frame(0.0);
         let rgba = render_offscreen_rgba(&mut rt, dark);
         assert!(
-            rgba.chunks_exact(4).any(|px| px[..3] != rgba[..3]),
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[..3] != rgba[..3]),
             "rendered chat frame must not be blank (dark={dark})"
         );
         let label = if dark {
@@ -2199,7 +2202,10 @@ Malformed fallback: $$\\frac{1}{$$ and streaming tail: $$x + ";
         rt.frame(0.0);
         let rgba = render_offscreen_rgba(&mut rt, dark);
         assert!(
-            rgba.chunks_exact(4).any(|px| px[..3] != rgba[..3]),
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[..3] != rgba[..3]),
             "rendered math chat frame must not be blank (dark={dark})"
         );
         let label = if dark {

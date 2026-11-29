@@ -252,6 +252,69 @@ pub struct McpConfigFileSummary {
 }
 
 /// Matches `mcpServersEventSchema.shape.servers.element` (`.passthrough()`).
+/// Largest `data:` icon kept, in bytes of the URI.
+pub const MAX_MCP_ICON_DATA_URI_BYTES: usize = 256 * 1024;
+/// Most icons kept per server.
+pub const MAX_MCP_ICONS: usize = 8;
+
+/// An icon a server reports in its `Implementation` (`serverInfo.icons`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpIcon {
+    /// An `https:` URL or a `data:image/...;base64,` URI.
+    pub src: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizes: Option<Vec<String>>,
+    /// `light` or `dark`: the background the icon is drawn for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+}
+
+/// The image types an icon may have.
+const ICON_MIME_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/svg+xml",
+];
+
+impl McpIcon {
+    /// Whether `mime` is an icon image type clients render.
+    pub fn is_icon_mime(mime: &str) -> bool {
+        ICON_MIME_TYPES.contains(&mime.trim().to_ascii_lowercase().as_str())
+    }
+
+    /// The icons a `serverInfo` reports that are safe to pass on: `https:` URLs and bounded
+    /// base64 `data:` URIs of an icon image type. Anything else (`http:`, `file:`, `javascript:`,
+    /// oversized data) is dropped.
+    pub fn list_from_server_info(server_info: &Value) -> Vec<McpIcon> {
+        server_info
+            .get("icons")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|raw| serde_json::from_value::<McpIcon>(raw.clone()).ok())
+            .filter(|icon| {
+                let src = icon.src.trim();
+                if let Some(rest) = src.strip_prefix("data:") {
+                    let Some((mime, _)) = rest.split_once(";base64,") else {
+                        return false;
+                    };
+                    src.len() <= MAX_MCP_ICON_DATA_URI_BYTES && Self::is_icon_mime(mime)
+                } else {
+                    url::Url::parse(src).is_ok_and(|u| {
+                        u.scheme() == "https" && u.username().is_empty() && u.password().is_none()
+                    })
+                }
+            })
+            .take(MAX_MCP_ICONS)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerCatalogEntry {
@@ -271,6 +334,9 @@ pub struct McpServerCatalogEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_scope: Option<String>,
     pub auth_state: McpServerAuthState,
+    /// Icons the server itself reported (as `data:` URIs), when Cowork has connected to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_icons: Option<Vec<McpIcon>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +388,9 @@ pub struct McpValidationResult {
     pub tools: Option<Vec<McpValidatedToolSummary>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    /// The icons the server reported (`serverInfo.icons`), filtered to safe sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_icons: Option<Vec<McpIcon>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,15 +432,128 @@ pub struct McpToolErrorEntry {
     pub error: String,
 }
 
+/// A filesystem or URI root the client exposes to servers (`roots/list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRoot {
+    pub uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// What the session making an MCP call can do for the server while the call runs: answer
+/// `roots/list`, show elicitations to its user, run sampling, and observe progress. Servers
+/// only see the capabilities the host can actually service.
+#[async_trait::async_trait]
+pub trait McpClientHost: Send + Sync {
+    fn roots(&self) -> Vec<McpRoot> {
+        Vec::new()
+    }
+    /// Whether form-mode elicitation can reach a user.
+    fn can_elicit_form(&self) -> bool {
+        false
+    }
+    /// Whether URL-mode elicitation (consent to open a URL) can reach a user.
+    fn can_elicit_url(&self) -> bool {
+        false
+    }
+    /// Answers `elicitation/create`: an `ElicitResult` (`{ action, content? }`).
+    async fn elicit(&self, _server: &str, _params: &Value) -> Value {
+        serde_json::json!({ "action": "decline" })
+    }
+    fn can_sample(&self) -> bool {
+        false
+    }
+    /// Answers `sampling/createMessage` with a `CreateMessageResult`, or an error message
+    /// (user rejection included).
+    async fn create_message(&self, _server: &str, _params: &Value) -> Result<Value, String> {
+        Err("Sampling is not supported by this client".to_owned())
+    }
+    /// Asks the user to approve loading a skill the server offers (Skills over MCP). The
+    /// approval covers this exact manifest; `false` when the session has no user to ask.
+    async fn approve_skill(&self, _server: &str, _skill: &McpSkillApproval) -> bool {
+        false
+    }
+    /// A `notifications/progress` for the call: `progress`, optional `total` and `message`.
+    fn on_progress(
+        &self,
+        _server: &str,
+        _progress: f64,
+        _total: Option<f64>,
+        _message: Option<&str>,
+    ) {
+    }
+}
+
+/// A skill a server offers, as the user is asked to approve loading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSkillApproval {
+    pub name: String,
+    pub description: String,
+    pub uri: String,
+    /// The supporting files the skill brings, relative to its root.
+    pub files: Vec<String>,
+}
+
+/// Per-call options for [`McpToolInvoker::call_tool_with`] and [`McpToolInvoker::request`].
+#[derive(Clone, Default)]
+pub struct McpCallContext {
+    /// The calling session's host; without one only `roots/list` (the workspace root) and
+    /// `ping` are answered.
+    pub host: Option<std::sync::Arc<dyn McpClientHost>>,
+}
+
+impl std::fmt::Debug for McpCallContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpCallContext")
+            .field("host", &self.host.is_some())
+            .finish()
+    }
+}
+
 #[async_trait::async_trait]
 pub trait McpToolInvoker: Send + Sync {
     async fn call_tool(&self, raw_tool_name: &str, arguments: Value) -> Result<Value, String>;
+    /// [`Self::call_tool`] on behalf of a session that can answer the server's requests.
+    async fn call_tool_with(
+        &self,
+        raw_tool_name: &str,
+        arguments: Value,
+        _ctx: &McpCallContext,
+    ) -> Result<Value, String> {
+        self.call_tool(raw_tool_name, arguments).await
+    }
+    /// Any other client request (`resources/list`, `resources/read`, `prompts/get`,
+    /// `completion/complete`, …), framed for the server's protocol era.
+    async fn request(
+        &self,
+        method: &str,
+        _params: Value,
+        _ctx: &McpCallContext,
+    ) -> Result<Value, String> {
+        Err(format!(
+            "MCP method \"{method}\" is not supported by this connection"
+        ))
+    }
+    /// The server's declared capabilities (`ServerCapabilities`), `null` when unknown.
+    fn server_capabilities(&self) -> Value {
+        Value::Null
+    }
+    /// The server's `Implementation` (`serverInfo`: name, version, title, icons, …), `null` when
+    /// unknown.
+    fn server_info(&self) -> Value {
+        Value::Null
+    }
     async fn close(&self);
     /// Whether the underlying connection is still usable. A transport whose stdio reader or
     /// SSE event stream has ended reports `false`, so the workspace tool cache reconnects it
     /// instead of reusing a dead connection until every call times out.
     fn is_healthy(&self) -> bool {
         true
+    }
+    /// Whether the server announced that its tool list changed since it was loaded
+    /// (`notifications/tools/list_changed`); the cache then reconnects and lists again.
+    fn tools_changed(&self) -> bool {
+        false
     }
 }
 
@@ -398,6 +580,13 @@ impl std::fmt::Debug for LoadedMcpTool {
 impl LoadedMcpTool {
     pub async fn call(&self, arguments: Value) -> Result<Value, String> {
         self.invoker.call_tool(&self.raw_tool_name, arguments).await
+    }
+
+    /// [`Self::call`] on behalf of a session that can answer the server's requests.
+    pub async fn call_with(&self, arguments: Value, ctx: &McpCallContext) -> Result<Value, String> {
+        self.invoker
+            .call_tool_with(&self.raw_tool_name, arguments, ctx)
+            .await
     }
 }
 

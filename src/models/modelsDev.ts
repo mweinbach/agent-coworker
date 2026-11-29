@@ -52,7 +52,7 @@ const MONTHS = [
 const BEDROCK_REGION_PREFIXES = ["us.", "eu.", "apac.", "au.", "jp.", "global."];
 
 /** `2026-01` -> `January 2026`; `2025-12-01` -> `December 01, 2025`. */
-export function formatKnowledgeCutoff(iso: string | undefined): string | null {
+function formatKnowledgeCutoff(iso: string | undefined): string | null {
   const match = iso?.match(/^(\d{4})-(\d{2})(?:-(\d{2}))?$/);
   if (!match) return null;
   const month = MONTHS[Number(match[2]) - 1];
@@ -60,7 +60,7 @@ export function formatKnowledgeCutoff(iso: string | undefined): string | null {
   return match[3] ? `${month} ${match[3]}, ${match[1]}` : `${month} ${match[1]}`;
 }
 
-export function lookupModelsDevModel(provider: string, modelId: string): ModelsDevModel | null {
+function lookupModelsDevModel(provider: string, modelId: string): ModelsDevModel | null {
   const mapping = PROVIDERS.get(provider)?.modelsDev;
   if (!mapping) return null;
   const models = SNAPSHOT.providers[mapping.provider]?.models ?? {};
@@ -79,7 +79,7 @@ export function lookupModelsDevModel(provider: string, modelId: string): ModelsD
 }
 
 /** The effort ladder in the provider transport's vocabulary (`transport_reasoning_efforts`). */
-export function transportReasoningEfforts(
+function transportReasoningEfforts(
   provider: string,
   model: ModelsDevModel,
 ): string[] | null {

@@ -457,6 +457,14 @@ async fn spawn_mock_openai_sse(replies: Vec<String>) -> (String, Arc<AtomicUsize
                         )
                             .into_response();
                     }
+                    // Shown only for a failing test: what each tool actually returned.
+                    if let Some(items) = parsed.get("input").and_then(Value::as_array) {
+                        for item in items.iter().filter(|i| {
+                            i.get("type").and_then(Value::as_str) == Some("function_call_output")
+                        }) {
+                            eprintln!("mock received tool output: {item}");
+                        }
+                    }
                     let n = st.calls.fetch_add(1, Ordering::SeqCst);
                     let body = st
                         .replies
@@ -574,7 +582,13 @@ async fn repl_streams_turns_handles_approval_and_ask_user_question_and_renders_r
         output1.contains("Configured staging and wrote marker file."),
         "output1={output1}"
     );
-    assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "staging-ok");
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap_or_else(|e| panic!(
+            "bash did not write {} ({e}); see the tool output logged above. output1={output1}",
+            target_file.display()
+        )),
+        "staging-ok"
+    );
 
     let saved_thread = get_stored_session_for_cwd(&iso.home_dir, &iso.env, &iso.workspace_dir)
         .expect("saved thread id");

@@ -488,12 +488,13 @@ async fn serves_all_17_provider_rpc_routes_and_3_openai_native_connector_routes(
     assert_eq!(methods["claude-sdk"][0]["id"], "api_key");
     assert_eq!(methods["antigravity-acp"][0]["id"], "api_key");
 
-    // 3. auth/setApiKey (default methodId omitted for CLI compatibility + explicit exa_api_key + validation)
+    // 3. auth/setApiKey (methodId is required since protocol 7.49) + explicit exa_api_key + validation
     let set_openai = ws_rpc(
         &mut ws,
         "r3",
         "cowork/provider/auth/setApiKey",
         json!({
+            "methodId": "api_key",
             "cwd": cwd,
             "provider": "openai",
             "apiKey": "sk-proj-supersecret9876"
@@ -792,7 +793,12 @@ async fn serves_all_17_provider_rpc_routes_and_3_openai_native_connector_routes(
     .await;
     assert_eq!(agy_rt_st["result"]["provider"], "antigravity-acp");
     assert_eq!(agy_rt_st["result"]["status"]["source"], "missing");
-    assert_eq!(agy_rt_st["result"]["status"]["pinnedVersion"], "1.5.14");
+    // Antigravity follows the latest release in the official manifest rather than a pinned
+    // version; with no manifest cached yet there is nothing to report.
+    assert!(
+        agy_rt_st["result"]["status"]["pinnedVersion"].is_null(),
+        "{agy_rt_st}"
+    );
 
     let bad_rt_st = ws_rpc(
         &mut ws,
@@ -2023,7 +2029,9 @@ async fn bedrock_server_turn_runner_honors_saved_region_isolated_env_and_nested_
     assert_eq!(st_unauth, "failed");
     assert_eq!(captured_bdrk.lock().unwrap().len(), 0);
 
-    // 2. Save Bedrock Bearer `api_key` (`methodId: "api_key"`, `region: "eu-west-1"`) via `setConfig`
+    // 2. Save Bedrock Bearer `api_key` (`methodId: "api_key"`, `region: "eu-west-1"`) via `setConfig`.
+    //    A bearer key is only ever sent to an AWS-owned host, so with the mock (non-AWS) endpoint
+    //    the turn must fail closed without reaching it.
     let set_bearer = ws_rpc(
         &mut ws,
         "b-cfg-bearer",
@@ -2056,24 +2064,13 @@ async fn bedrock_server_turn_runner_honors_saved_region_isolated_env_and_nested_
         .unwrap()
         .to_string();
 
-    // Configure nested `providerOptions.bedrock` (`maxTokens`, `reasoningEffort`) + top-level `temperature` fallback
-    seed_session_provider_options(
-        &server,
-        &thr_bearer,
-        json!({
-            "temperature": 0.4,
-            "maxTokens": 999,
-            "bedrock": {
-                "maxTokens": 4096,
-                "reasoningEffort": "high"
-            }
-        }),
+    let (st_bearer, _) = run_turn_and_wait(&mut ws, "b-turn-1", &thr_bearer, "Hi Bearer").await;
+    assert_eq!(st_bearer, "failed");
+    assert_eq!(
+        captured_bdrk.lock().unwrap().len(),
+        0,
+        "a bearer key must never reach a non-AWS endpoint"
     );
-
-    let (st_bearer, txt_bearer) =
-        run_turn_and_wait(&mut ws, "b-turn-1", &thr_bearer, "Hi Bearer").await;
-    assert_eq!(st_bearer, "completed");
-    assert_eq!(txt_bearer, "Bedrock reply ok");
 
     // 3. Save Bedrock `aws_profile` (`srv-prof` in isolated `<homedir>/.aws`, `region = ap-northeast-1`),
     //    then verify both profile region and nested `providerOptions.bedrock.region` override
@@ -2150,7 +2147,7 @@ async fn bedrock_server_turn_runner_honors_saved_region_isolated_env_and_nested_
         json!({
             "cwd": cwd,
             "provider": "bedrock",
-            "model": "amazon.nova-lite-v1:0"
+            "model": "us.anthropic.claude-sonnet-4-6"
         }),
     )
     .await["result"]["thread"]["id"]
@@ -2158,45 +2155,58 @@ async fn bedrock_server_turn_runner_honors_saved_region_isolated_env_and_nested_
         .unwrap()
         .to_string();
 
-    let (st_keys, _) = run_turn_and_wait(&mut ws, "b-turn-4", &thr_keys, "Keys turn").await;
+    // Configure nested `providerOptions.bedrock` (`maxTokens`, `reasoningEffort`) + top-level `temperature` fallback
+    seed_session_provider_options(
+        &server,
+        &thr_keys,
+        json!({
+            "temperature": 0.4,
+            "maxTokens": 999,
+            "bedrock": {
+                "maxTokens": 4096,
+                "reasoningEffort": "high"
+            }
+        }),
+    );
+
+    let (st_keys, txt_keys) = run_turn_and_wait(&mut ws, "b-turn-4", &thr_keys, "Keys turn").await;
     assert_eq!(st_keys, "completed");
+    assert_eq!(txt_keys, "Bedrock reply ok");
 
     bdrk_srv.abort();
     server.shutdown().await;
 
     let seen = captured_bdrk.lock().unwrap();
-    assert_eq!(seen.len(), 4);
+    assert_eq!(seen.len(), 3);
 
-    // Request 0: Bearer token + nested `providerOptions.bedrock.{maxTokens, reasoningEffort}`;
-    // `temperature` is omitted when Claude thinking is enabled (Bedrock rejects custom temperature with thinking).
-    assert_eq!(seen[0].1, "Bearer ABSK-server-saved-bearer-token");
-    assert_eq!(seen[0].2["inferenceConfig"]["maxTokens"], json!(4096));
-    assert!(seen[0].2["inferenceConfig"].get("temperature").is_none());
-    assert_eq!(
-        seen[0].2["additionalModelRequestFields"]["output_config"]["effort"],
-        json!("high")
+    // Request 0: Isolated `~/.aws` profile `srv-prof` SigV4 signed with `ap-northeast-1`
+    assert!(
+        seen[0].1.contains("/ap-northeast-1/bedrock/aws4_request"),
+        "expected ap-northeast-1 SigV4 credential scope, got: {}",
+        seen[0].1
     );
 
-    // Request 1: Isolated `~/.aws` profile `srv-prof` SigV4 signed with `ap-northeast-1`
+    // Request 1: Nested `providerOptions.bedrock.region = eu-central-1` overrides SigV4 signing region
     assert!(
-        seen[1].1.contains("/ap-northeast-1/bedrock/aws4_request"),
-        "expected ap-northeast-1 SigV4 credential scope, got: {}",
+        seen[1].1.contains("/eu-central-1/bedrock/aws4_request"),
+        "expected eu-central-1 SigV4 credential scope, got: {}",
         seen[1].1
     );
+    assert_eq!(seen[1].2["inferenceConfig"]["maxTokens"], json!(2222));
 
-    // Request 2: Nested `providerOptions.bedrock.region = eu-central-1` overrides SigV4 signing region
-    assert!(
-        seen[2].1.contains("/eu-central-1/bedrock/aws4_request"),
-        "expected eu-central-1 SigV4 credential scope, got: {}",
-        seen[2].1
+    // Request 2: Saved `connections.json` SigV4 `aws_keys` signed with `sa-east-1`, with nested
+    // `providerOptions.bedrock.{maxTokens, reasoningEffort}`; `temperature` is omitted when Claude
+    // thinking is enabled (Bedrock rejects custom temperature with thinking).
+    assert_eq!(seen[2].2["inferenceConfig"]["maxTokens"], json!(4096));
+    assert!(seen[2].2["inferenceConfig"].get("temperature").is_none());
+    assert_eq!(
+        seen[2].2["additionalModelRequestFields"]["output_config"]["effort"],
+        json!("high")
     );
-    assert_eq!(seen[2].2["inferenceConfig"]["maxTokens"], json!(2222));
-
-    // Request 3: Saved `connections.json` SigV4 `aws_keys` signed with `sa-east-1`
     assert!(
-        seen[3].1.contains("/sa-east-1/bedrock/aws4_request"),
+        seen[2].1.contains("/sa-east-1/bedrock/aws4_request"),
         "expected sa-east-1 SigV4 credential scope, got: {}",
-        seen[3].1
+        seen[2].1
     );
 }
 
@@ -2375,7 +2385,7 @@ async fn lmstudio_local_status_and_start_suppress_saved_key_for_client_override_
         &mut ws,
         "lms-key",
         "cowork/provider/auth/setApiKey",
-        json!({ "cwd": cwd, "provider": "lmstudio", "apiKey": "lms-secret-token" }),
+        json!({ "methodId": "api_key", "cwd": cwd, "provider": "lmstudio", "apiKey": "lms-secret-token" }),
     )
     .await;
     assert!(save_key.get("error").is_none(), "{save_key}");

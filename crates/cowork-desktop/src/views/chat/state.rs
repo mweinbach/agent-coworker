@@ -251,6 +251,10 @@ pub struct ChatUiState {
     pub composer_rubber_band_height: Option<f32>,
     /// Pointer velocity tracker for vertical composer resize releases.
     pub composer_resize_velocity: crate::motion::VelocityTracker,
+    /// Live visual thumb position `(slider_key_prefix, track_x)` while dragging a reasoning effort slider.
+    pub effort_drag_state: Option<(String, f32)>,
+    /// Pointer velocity tracker for reasoning effort slider momentum detent snapping.
+    pub effort_drag_velocity: crate::motion::VelocityTracker,
     /// Confirmation modal when stopping a turn that has running subagents.
     pub cancel_subagents_open: bool,
     /// Originating thread ID captured when opening the cancel-subagents modal.
@@ -311,6 +315,8 @@ impl Default for ChatUiState {
             composer_resize_start_height: None,
             composer_rubber_band_height: None,
             composer_resize_velocity: crate::motion::VelocityTracker::new(),
+            effort_drag_state: None,
+            effort_drag_velocity: crate::motion::VelocityTracker::new(),
             cancel_subagents_open: false,
             cancel_subagents_thread_id: None,
             feed_visible_count_by_thread: HashMap::new(),

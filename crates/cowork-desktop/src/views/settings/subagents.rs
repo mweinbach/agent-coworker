@@ -600,51 +600,54 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let open =
                 s.settings_ui.open_select_key.as_deref() == Some("subagent-workspace-select");
             Some(
-                Select::new("subagent-workspace-select", &label_refs)
-                    .label("Profile workspace")
-                    .appearance(SelectAppearance::Field)
-                    .width(220.0)
-                    .current(Some(ws_name.as_str()))
-                    .open(open)
-                    .on_toggle(|s: &mut AppState| {
-                        let open = s.settings_ui.open_select_key.as_deref()
-                            == Some("subagent-workspace-select");
-                        s.settings_ui.open_select_key = if open {
-                            None
-                        } else {
-                            Some("subagent-workspace-select".to_string())
-                        };
-                    })
-                    .on_close(|s: &mut AppState| {
-                        if s.settings_ui.open_select_key.as_deref()
-                            == Some("subagent-workspace-select")
-                        {
-                            s.settings_ui.open_select_key = None;
-                        }
-                    })
-                    .on_choose(move |s: &mut AppState, chosen, _tx| {
-                        s.settings_ui.open_select_key = None;
-                        if let Some((_, id)) = pairs.iter().find(|(lbl, _)| lbl == chosen) {
-                            let changed = resolve_subagent_workspace(s).map(|w| w.id.as_str())
-                                != Some(id.as_str());
-                            s.settings_ui.subagent_workspace_id = Some(id.clone());
-                            if changed {
-                                s.settings_ui.subagent_delete_confirm = None;
-                                s.settings_ui.subagent_dialog_open = false;
-                                s.settings_ui.subagent_editing_id = None;
-                                s.settings_ui.subagent_saving = false;
-                                s.settings_ui.subagent_save_error = None;
-                                s.pending_agent_profile_upsert_rpc = None;
+                s.motion_tokens().build_select(
+                    Select::new("subagent-workspace-select", &label_refs)
+                        .label("Profile workspace")
+                        .appearance(SelectAppearance::Field)
+                        .width(220.0)
+                        .current(Some(ws_name.as_str()))
+                        .open(open)
+                        .on_toggle(|s: &mut AppState| {
+                            let open = s.settings_ui.open_select_key.as_deref()
+                                == Some("subagent-workspace-select");
+                            s.settings_ui.open_select_key = if open {
+                                None
+                            } else {
+                                Some("subagent-workspace-select".to_string())
+                            };
+                        })
+                        .on_close(|s: &mut AppState| {
+                            if s.settings_ui.open_select_key.as_deref()
+                                == Some("subagent-workspace-select")
+                            {
+                                s.settings_ui.open_select_key = None;
                             }
-                            s.sync_active_workspace_agent_profiles();
-                            s.dispatch(Action::Settings(
-                                SettingsAction::ReadAgentProfilesCatalog {
-                                    workspace_id: id.clone(),
-                                },
-                            ));
-                        }
-                    })
-                    .build(k, &mut overlays),
+                        })
+                        .on_choose(move |s: &mut AppState, chosen, _tx| {
+                            s.settings_ui.open_select_key = None;
+                            if let Some((_, id)) = pairs.iter().find(|(lbl, _)| lbl == chosen) {
+                                let changed = resolve_subagent_workspace(s).map(|w| w.id.as_str())
+                                    != Some(id.as_str());
+                                s.settings_ui.subagent_workspace_id = Some(id.clone());
+                                if changed {
+                                    s.settings_ui.subagent_delete_confirm = None;
+                                    s.settings_ui.subagent_dialog_open = false;
+                                    s.settings_ui.subagent_editing_id = None;
+                                    s.settings_ui.subagent_saving = false;
+                                    s.settings_ui.subagent_save_error = None;
+                                    s.pending_agent_profile_upsert_rpc = None;
+                                }
+                                s.sync_active_workspace_agent_profiles();
+                                s.dispatch(Action::Settings(
+                                    SettingsAction::ReadAgentProfilesCatalog {
+                                        workspace_id: id.clone(),
+                                    },
+                                ));
+                            }
+                        }),
+                    k,
+                    &mut overlays,
+                ),
             )
         } else {
             None
@@ -957,69 +960,76 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         };
         let scope_options = ["Global", "Workspace"];
         let scope_open = s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-scope");
-        let scope_select = Select::new("subagent-dialog-scope", &scope_options)
-            .label("Subagent profile scope")
-            .appearance(SelectAppearance::Field)
-            .width(150.0)
-            .disabled(editing_existing)
-            .current(Some(scope_label))
-            .open(scope_open)
-            .on_toggle(|s: &mut AppState| {
-                let open =
-                    s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-scope");
-                s.settings_ui.open_select_key = if open {
-                    None
-                } else {
-                    Some("subagent-dialog-scope".to_string())
-                };
-            })
-            .on_close(|s: &mut AppState| {
-                if s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-scope") {
+        let scope_select = s.motion_tokens().build_select(
+            Select::new("subagent-dialog-scope", &scope_options)
+                .label("Subagent profile scope")
+                .appearance(SelectAppearance::Field)
+                .width(150.0)
+                .disabled(editing_existing)
+                .current(Some(scope_label))
+                .open(scope_open)
+                .on_toggle(|s: &mut AppState| {
+                    let open =
+                        s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-scope");
+                    s.settings_ui.open_select_key = if open {
+                        None
+                    } else {
+                        Some("subagent-dialog-scope".to_string())
+                    };
+                })
+                .on_close(|s: &mut AppState| {
+                    if s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-scope") {
+                        s.settings_ui.open_select_key = None;
+                    }
+                })
+                .on_choose(|s: &mut AppState, chosen, _tx| {
                     s.settings_ui.open_select_key = None;
-                }
-            })
-            .on_choose(|s: &mut AppState, chosen, _tx| {
-                s.settings_ui.open_select_key = None;
-                s.settings_ui.subagent_scope = if chosen == "Workspace" {
-                    "workspace".to_string()
-                } else {
-                    "global".to_string()
-                };
-            })
-            .build(k, &mut overlays);
+                    s.settings_ui.subagent_scope = if chosen == "Workspace" {
+                        "workspace".to_string()
+                    } else {
+                        "global".to_string()
+                    };
+                }),
+            k,
+            &mut overlays,
+        );
 
         let role_labels: Vec<&str> = ROLE_OPTIONS.iter().map(|(_, l)| *l).collect();
         let role_open = s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-role");
         let current_role_label = role_label(&s.settings_ui.subagent_base_role);
-        let role_select = Select::new("subagent-dialog-role", &role_labels)
-            .label("Subagent base role")
-            .appearance(SelectAppearance::Field)
-            .width(160.0)
-            .current(Some(current_role_label))
-            .open(role_open)
-            .on_toggle(|s: &mut AppState| {
-                let open = s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-role");
-                s.settings_ui.open_select_key = if open {
-                    None
-                } else {
-                    Some("subagent-dialog-role".to_string())
-                };
-            })
-            .on_close(|s: &mut AppState| {
-                if s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-role") {
+        let role_select = s.motion_tokens().build_select(
+            Select::new("subagent-dialog-role", &role_labels)
+                .label("Subagent base role")
+                .appearance(SelectAppearance::Field)
+                .width(160.0)
+                .current(Some(current_role_label))
+                .open(role_open)
+                .on_toggle(|s: &mut AppState| {
+                    let open =
+                        s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-role");
+                    s.settings_ui.open_select_key = if open {
+                        None
+                    } else {
+                        Some("subagent-dialog-role".to_string())
+                    };
+                })
+                .on_close(|s: &mut AppState| {
+                    if s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-role") {
+                        s.settings_ui.open_select_key = None;
+                    }
+                })
+                .on_choose(|s: &mut AppState, chosen, _tx| {
                     s.settings_ui.open_select_key = None;
-                }
-            })
-            .on_choose(|s: &mut AppState, chosen, _tx| {
-                s.settings_ui.open_select_key = None;
-                let role = role_from_label(chosen);
-                s.settings_ui.subagent_base_role = role.to_string();
-                s.settings_ui.subagent_draft_allowed_tools = role_default_tools(role)
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect();
-            })
-            .build(k, &mut overlays);
+                    let role = role_from_label(chosen);
+                    s.settings_ui.subagent_base_role = role.to_string();
+                    s.settings_ui.subagent_draft_allowed_tools = role_default_tools(role)
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect();
+                }),
+            k,
+            &mut overlays,
+        );
 
         let model_options = collect_model_options(s, Some(ws));
         let mut model_label_refs: Vec<&str> = Vec::with_capacity(model_options.len() + 1);
@@ -1044,46 +1054,49 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .unwrap_or("Inherit parent model");
         let model_open = s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-model");
         let model_pairs = Arc::clone(&model_options);
-        let model_select = Select::new("subagent-dialog-model", &model_label_refs)
-            .label("Subagent model")
-            .appearance(SelectAppearance::Field)
-            .width(260.0)
-            .current(Some(current_model_label))
-            .open(model_open)
-            .on_toggle(|s: &mut AppState| {
-                let open =
-                    s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-model");
-                s.settings_ui.open_select_key = if open {
-                    None
-                } else {
-                    Some("subagent-dialog-model".to_string())
-                };
-            })
-            .on_close(|s: &mut AppState| {
-                if s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-model") {
+        let model_select = s.motion_tokens().build_select(
+            Select::new("subagent-dialog-model", &model_label_refs)
+                .label("Subagent model")
+                .appearance(SelectAppearance::Field)
+                .width(260.0)
+                .current(Some(current_model_label))
+                .open(model_open)
+                .on_toggle(|s: &mut AppState| {
+                    let open =
+                        s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-model");
+                    s.settings_ui.open_select_key = if open {
+                        None
+                    } else {
+                        Some("subagent-dialog-model".to_string())
+                    };
+                })
+                .on_close(|s: &mut AppState| {
+                    if s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-model") {
+                        s.settings_ui.open_select_key = None;
+                    }
+                })
+                .on_choose(move |s: &mut AppState, chosen, _tx| {
                     s.settings_ui.open_select_key = None;
-                }
-            })
-            .on_choose(move |s: &mut AppState, chosen, _tx| {
-                s.settings_ui.open_select_key = None;
-                if let Some((val, _)) = model_pairs.iter().find(|(_, l)| l == chosen) {
-                    if let Some((prov, model)) = val.split_once(':') {
-                        s.settings_ui.subagent_draft_provider = prov.to_string();
-                        s.settings_ui.subagent_draft_model = model.to_string();
+                    if let Some((val, _)) = model_pairs.iter().find(|(_, l)| l == chosen) {
+                        if let Some((prov, model)) = val.split_once(':') {
+                            s.settings_ui.subagent_draft_provider = prov.to_string();
+                            s.settings_ui.subagent_draft_model = model.to_string();
+                        } else {
+                            s.settings_ui.subagent_draft_provider.clear();
+                            s.settings_ui.subagent_draft_model = val.clone();
+                        }
+                        if !model_supports_reasoning(val) {
+                            s.settings_ui.subagent_reasoning_effort = None;
+                        }
                     } else {
                         s.settings_ui.subagent_draft_provider.clear();
-                        s.settings_ui.subagent_draft_model = val.clone();
-                    }
-                    if !model_supports_reasoning(val) {
+                        s.settings_ui.subagent_draft_model.clear();
                         s.settings_ui.subagent_reasoning_effort = None;
                     }
-                } else {
-                    s.settings_ui.subagent_draft_provider.clear();
-                    s.settings_ui.subagent_draft_model.clear();
-                    s.settings_ui.subagent_reasoning_effort = None;
-                }
-            })
-            .build(k, &mut overlays);
+                }),
+            k,
+            &mut overlays,
+        );
 
         let top_controls = row()
             .w_full()
@@ -1187,36 +1200,40 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .unwrap_or("Inherit");
             let eff_open =
                 s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-reasoning");
-            let eff_select = Select::new("subagent-dialog-reasoning", &eff_options)
-                .label("Subagent reasoning effort")
-                .appearance(SelectAppearance::Field)
-                .width(150.0)
-                .current(Some(eff_cur))
-                .open(eff_open)
-                .on_toggle(|s: &mut AppState| {
-                    let open = s.settings_ui.open_select_key.as_deref()
-                        == Some("subagent-dialog-reasoning");
-                    s.settings_ui.open_select_key = if open {
-                        None
-                    } else {
-                        Some("subagent-dialog-reasoning".to_string())
-                    };
-                })
-                .on_close(|s: &mut AppState| {
-                    if s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-reasoning")
-                    {
+            let eff_select = s.motion_tokens().build_select(
+                Select::new("subagent-dialog-reasoning", &eff_options)
+                    .label("Subagent reasoning effort")
+                    .appearance(SelectAppearance::Field)
+                    .width(150.0)
+                    .current(Some(eff_cur))
+                    .open(eff_open)
+                    .on_toggle(|s: &mut AppState| {
+                        let open = s.settings_ui.open_select_key.as_deref()
+                            == Some("subagent-dialog-reasoning");
+                        s.settings_ui.open_select_key = if open {
+                            None
+                        } else {
+                            Some("subagent-dialog-reasoning".to_string())
+                        };
+                    })
+                    .on_close(|s: &mut AppState| {
+                        if s.settings_ui.open_select_key.as_deref()
+                            == Some("subagent-dialog-reasoning")
+                        {
+                            s.settings_ui.open_select_key = None;
+                        }
+                    })
+                    .on_choose(|s: &mut AppState, chosen, _tx| {
                         s.settings_ui.open_select_key = None;
-                    }
-                })
-                .on_choose(|s: &mut AppState, chosen, _tx| {
-                    s.settings_ui.open_select_key = None;
-                    s.settings_ui.subagent_reasoning_effort = if chosen == "Inherit" {
-                        None
-                    } else {
-                        Some(chosen.to_string())
-                    };
-                })
-                .build(k, &mut overlays);
+                        s.settings_ui.subagent_reasoning_effort = if chosen == "Inherit" {
+                            None
+                        } else {
+                            Some(chosen.to_string())
+                        };
+                    }),
+                k,
+                &mut overlays,
+            );
             model_row = model_row.child(
                 col()
                     .gap(4.0)
@@ -1561,6 +1578,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                 .scroll(ScrollSpec {
                                     stick_bottom: false,
                                 })
+                                .scroll_edge_fade(12.0)
                                 .child(scroll_inner),
                         ),
                     )

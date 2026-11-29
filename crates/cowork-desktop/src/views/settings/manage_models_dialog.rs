@@ -262,6 +262,7 @@ pub fn push_overlay(
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .scroll_edge_fade(12.0)
             .child(list_col),
     );
 

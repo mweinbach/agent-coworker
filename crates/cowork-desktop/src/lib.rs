@@ -873,6 +873,42 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     {
         state.arm_theme_color_motion();
     }
+    // Schedule/consume post-close unmount wakes for docked split panes so hidden sidebars
+    // unmount right after their collapse spring settles (0 commits once settled).
+    if state.scene_mode || state.window_mode == WindowMode::Main {
+        let mirror = &state.shell_ui.render_mirror;
+        if let Some(deadline) = mirror.sidebar_anim_until.get() {
+            let closed = !state.sidebar.is_open();
+            if !deadline.is_active(now) {
+                mirror.sidebar_anim_until.set(None);
+                if closed {
+                    changed = true;
+                }
+            } else if closed
+                && let views::shell::state::PaneAnimDeadline::ElapsedSecs(until) = deadline
+            {
+                tx.wake_at(until);
+            }
+        }
+        if let Some(deadline) = mirror.inspector_anim_until.get() {
+            let canvas_active = views::shell::state::has_active_canvas_target(state);
+            let closed = if canvas_active {
+                !state.shell_ui.canvas_pane.is_open()
+            } else {
+                !state.context_sidebar.is_open()
+            };
+            if !deadline.is_active(now) {
+                mirror.inspector_anim_until.set(None);
+                if closed {
+                    changed = true;
+                }
+            } else if closed
+                && let views::shell::state::PaneAnimDeadline::ElapsedSecs(until) = deadline
+            {
+                tx.wake_at(until);
+            }
+        }
+    }
     // Fallback for navigations and theme blends triggered inside `poll_app` (menu commands,
     // OS dark-mode flips, deep links) or handlers without `Tx`. Input handlers apply these on
     // their own frame via `AppState::dispatch_tx` / `take_navigation_settle`.
@@ -1423,6 +1459,764 @@ mod motion_and_theme_runtime_tests {
         assert!(
             bad_overlay.is_empty(),
             "palette and theme switch should settle cleanly without lingering wakes: {bad_overlay:?}"
+        );
+    }
+
+    fn boot_chat_demo_runtime() -> Runtime<AppState> {
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        scene_chat_demo(&mut s);
+        s.workspace_socket_by_id
+            .insert("ws-demo".to_string(), ws::WsConnectionState::Connected);
+        s.onboarding.completed = true;
+        s.shell_ui.viewport_width = 1280.0;
+        s.desktop_settings.theme = ThemePreference::Dark;
+        s.desktop_settings.reduce_motion = false;
+        s.desktop_settings.motion_style = MotionStyle::Expressive;
+        s.sidebar.set_open(true);
+        s.sidebar.set_width(240.0);
+
+        let mut rt = Runtime::new(s, root_view, (1280.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn model_picker_and_reasoning_popovers_animate_from_trigger_and_settle_cleanly() {
+        let rt = boot_chat_demo_runtime();
+        let mut run = Run::new(rt, 60.0);
+        run.idle(0.1);
+        run.step();
+
+        // 1. Open Model Picker via real trigger click and verify cohesive trigger-origin bloom
+        //    morph (solid opacity >= 0.90, no blank-box flight or rotated trigger labels).
+        let (closed_model_label_rect, _) = run
+            .rt
+            .presented("composer-model-picker-label")
+            .expect("model picker trigger label mounted");
+        run.act("open model picker", |rt| {
+            let (rect, _) = rt
+                .presented("composer-model-picker-button")
+                .expect("model picker trigger mounted");
+            let x = rect[0] + rect[2] * 0.5;
+            let y = rect[1] + rect[3] * 0.5;
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        });
+        let mut saw_model_bloom = false;
+        let mut min_model_enter_op = 1.0_f32;
+        for _ in 0..40 {
+            run.step();
+            if let Some((r, op)) = run.rt.presented("composer-model-picker-content") {
+                min_model_enter_op = min_model_enter_op.min(op);
+                if r[2] < 495.0 {
+                    saw_model_bloom = true;
+                }
+            }
+        }
+        assert!(
+            saw_model_bloom,
+            "Model Picker must physically bloom/grow from its trigger corner rather than snapping"
+        );
+        assert!(
+            min_model_enter_op >= 0.90,
+            "Model Picker must stay near-solid while blooming open (min opacity {min_model_enter_op})"
+        );
+        assert!(
+            run.rt.presented("composer-model-picker-content").is_some(),
+            "model picker popover content should be presented"
+        );
+
+        // 2. Dismiss Model Picker via scrim (verifying trigger label stays upright & unshifted),
+        //    then open Reasoning Selector popover and verify cohesive bloom morph.
+        run.act("close model picker via scrim", |rt| {
+            rt.pointer_move(20.0, 20.0);
+            rt.pointer_down(20.0, 20.0);
+            rt.pointer_up(20.0, 20.0);
+        });
+        run.play(0.5);
+        let (reclosed_model_label_rect, _) = run
+            .rt
+            .presented("composer-model-picker-label")
+            .expect("model picker trigger label mounted after close");
+        assert!(
+            (reclosed_model_label_rect[0] - closed_model_label_rect[0]).abs() < 1.0
+                && (reclosed_model_label_rect[3] - closed_model_label_rect[3]).abs() < 1.0,
+            "closing Model Picker must never rotate or shift trigger text: before={closed_model_label_rect:?} after={reclosed_model_label_rect:?}"
+        );
+
+        run.act("open reasoning selector", |rt| {
+            let (rect, _) = rt
+                .presented("composer-reasoning-select-trigger")
+                .expect("reasoning trigger mounted");
+            let x = rect[0] + rect[2] * 0.5;
+            let y = rect[1] + rect[3] * 0.5;
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        });
+        let mut saw_reasoning_bloom = false;
+        let mut min_reasoning_enter_op = 1.0_f32;
+        for _ in 0..40 {
+            run.step();
+            if let Some((r, op)) = run.rt.presented("composer-reasoning-popover") {
+                min_reasoning_enter_op = min_reasoning_enter_op.min(op);
+                if r[2] < 260.0 {
+                    saw_reasoning_bloom = true;
+                }
+            }
+        }
+        assert!(
+            saw_reasoning_bloom,
+            "Reasoning Selector must physically bloom/grow from its trigger corner"
+        );
+        assert!(
+            min_reasoning_enter_op >= 0.90,
+            "Reasoning Selector must stay near-solid while blooming open (min opacity {min_reasoning_enter_op})"
+        );
+        assert!(
+            run.rt.presented("composer-reasoning-popover").is_some(),
+            "reasoning popover should be presented"
+        );
+
+        // 3. Click the High detent stop inside the reasoning popover to verify spring settle.
+        run.act("click high reasoning stop", |rt| {
+            let (rect, _) = rt
+                .presented("composer-reasoning-stop-2")
+                .expect("high reasoning stop mounted");
+            let x = rect[0] + rect[2] * 0.5;
+            let y = rect[1] + rect[3] * 0.5;
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        });
+        run.play(0.65);
+        assert_eq!(
+            run.rt
+                .state
+                .threads
+                .iter()
+                .find(|t| t.id == "th-demo")
+                .and_then(|t| t.reasoning_effort.as_deref()),
+            Some("high"),
+            "clicking stop 2 must select High effort"
+        );
+
+        // 4. Dismiss reasoning popover and confirm clean settle + upright trigger label.
+        run.act("close reasoning popover", |rt| {
+            rt.pointer_move(20.0, 20.0);
+            rt.pointer_down(20.0, 20.0);
+            rt.pointer_up(20.0, 20.0);
+        });
+        run.play(0.65);
+        assert!(
+            run.rt.presented("composer-reasoning-label").is_some(),
+            "reasoning trigger label must remain mounted and crisp after dismiss"
+        );
+        run.quiet();
+        run.play(0.25);
+
+        let findings = run.finish();
+        let bad: Vec<_> = findings
+            .iter()
+            .filter(|f| matches!(f.kind, "never-settles" | "wakes-after-end"))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "model picker and reasoning popover interactions must settle cleanly: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_slider_rubber_bands_and_projects_velocity_on_release() {
+        let mut rt = boot_chat_demo_runtime();
+        rt.update(|s, _| {
+            if let Some(tr) = s.threads.iter_mut().find(|t| t.id == "th-demo") {
+                tr.reasoning_effort = Some("low".to_string());
+            }
+            let key = s.composer_key();
+            s.composer_drafts.entry(key).or_default().reasoning_effort =
+                Some(state::ReasoningEffortValue::Low);
+            s.chat_ui.reasoning_open = true;
+        });
+        for _ in 0..35 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (track_rect, _) = rt
+            .presented("composer-reasoning-track")
+            .expect("effort slider track presented");
+        let pad = 7.0_f32;
+        let max_cx = track_rect[0] + track_rect[2] - pad;
+        let cy = track_rect[1] + track_rect[3] * 0.5;
+
+        // 1. Over-drag past the right end of the track: thumb rubber-bands softly beyond max_cx.
+        let start_x = track_rect[0] + pad;
+        rt.pointer_move(start_x, cy);
+        rt.pointer_down(start_x, cy);
+        rt.frame(1.0 / 60.0);
+        let far_x = track_rect[0] + track_rect[2] + 90.0;
+        rt.pointer_move(far_x, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.chat_ui.effort_drag_state.is_some());
+
+        let (rb_thumb, _) = rt
+            .presented("composer-reasoning-thumb")
+            .expect("effort thumb presented");
+        let rb_cx = rb_thumb[0] + rb_thumb[2] * 0.5;
+        assert!(
+            rb_cx > max_cx + 1.0 && rb_cx < max_cx + 10.5,
+            "over-dragging past track end must rubber-band into (max_cx+1, max_cx+10.5): max_cx={max_cx} rb_cx={rb_cx}"
+        );
+
+        // 2. Releasing springs back onto the High stop and clears drag state.
+        rt.pointer_up(far_x, cy);
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.chat_ui.effort_drag_state.is_none());
+        let (settled_thumb, _) = rt
+            .presented("composer-reasoning-thumb")
+            .expect("settled thumb");
+        let settled_cx = settled_thumb[0] + settled_thumb[2] * 0.5;
+        assert!(
+            (settled_cx - max_cx).abs() < 1.5,
+            "released thumb must settle back onto max_cx ({max_cx}): got {settled_cx}"
+        );
+
+        // 3. Reset to Low and flick quickly rightward across only ~22% of track: momentum projects
+        // past Low onto Medium or High.
+        rt.update(|s, _| {
+            if let Some(tr) = s.threads.iter_mut().find(|t| t.id == "th-demo") {
+                tr.reasoning_effort = Some("low".to_string());
+            }
+            let key = s.composer_key();
+            s.composer_drafts.entry(key).or_default().reasoning_effort =
+                Some(state::ReasoningEffortValue::Low);
+        });
+        for _ in 0..35 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_move(start_x, cy);
+        rt.pointer_down(start_x, cy);
+        rt.frame(1.0 / 60.0);
+        for step in 1..=3 {
+            rt.pointer_move(start_x + step as f32 * 16.0, cy);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(start_x + 48.0, cy);
+        rt.frame(1.0 / 60.0);
+        let projected = rt
+            .state
+            .threads
+            .iter()
+            .find(|t| t.id == "th-demo")
+            .and_then(|t| t.reasoning_effort.as_deref());
+        assert!(
+            matches!(projected, Some("medium" | "high")),
+            "fast rightward flick from Low must project onto medium/high, got {projected:?}"
+        );
+    }
+
+    #[test]
+    fn sidebar_and_inspector_animate_smoothly_when_reopening_from_settled_closed() {
+        let mut rt = boot_chat_demo_runtime();
+        rt.on_key = Some(handle_key);
+        let mut clock = 1.0_f64;
+        let step = |rt: &mut Runtime<AppState>, clock: &mut f64| {
+            *clock += 1.0 / 60.0;
+            let now = *clock;
+            rt.update_if(|s, tx| poll_app(s, now, tx));
+            rt.frame(1.0 / 60.0)
+        };
+        let click = |rt: &mut Runtime<AppState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        // Drain startup `poll_app` (including initial `pending_navigation_settle`) before interacting,
+        // matching the real native loop (`Harness::new` settles on boot).
+        step(&mut rt, &mut clock);
+
+        // 1. Close left sidebar via toggle button and let it settle closed so `pane-content` unmounts.
+        click(&mut rt, "sidebar-toggle");
+        let mut saw_mid_close = false;
+        for _ in 0..80 {
+            step(&mut rt, &mut clock);
+            if let Some((rect, _)) = rt.presented("sidebar-pane")
+                && rect[2] > 20.0
+                && rect[2] < 220.0
+            {
+                saw_mid_close = true;
+            }
+        }
+        assert!(saw_mid_close, "left sidebar must animate closing");
+        assert!(
+            rt.presented("pane-content").is_none(),
+            "settled-closed left sidebar should unmount pane-content after deadline"
+        );
+
+        // 2. Reopen left sidebar from settled-closed via toggle button: must NOT snap instantly,
+        //    and pane-content must morph/unfold solidly at full opacity (no fade from transparent).
+        click(&mut rt, "sidebar-toggle");
+        let mut saw_mid_open = false;
+        let mut saw_content_entering = false;
+        let mut min_content_opacity = 1.0_f32;
+        for _ in 0..80 {
+            step(&mut rt, &mut clock);
+            if let Some((slot, _)) = rt.presented("sidebar-pane")
+                && slot[2] > 20.0
+                && slot[2] < 220.0
+            {
+                saw_mid_open = true;
+                if let Some((content, op)) = rt.presented("pane-content") {
+                    min_content_opacity = min_content_opacity.min(op);
+                    if content[0] < -1.0 {
+                        saw_content_entering = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_mid_open,
+            "left sidebar opening from settled-closed via click must animate width across frames"
+        );
+        assert!(
+            saw_content_entering,
+            "reopening left sidebar pane-content must play morph/slide entrance"
+        );
+        assert!(
+            min_content_opacity >= 0.99,
+            "reopening left sidebar must morph solidly without fading in (min opacity {min_content_opacity})"
+        );
+        let (reopened_slot, _) = rt.presented("sidebar-pane").expect("reopened sidebar");
+        assert!(
+            (reopened_slot[2] - 240.0).abs() < 1.0,
+            "reopened sidebar must settle at target width 240: got {reopened_slot:?}"
+        );
+
+        // 3. Close again, settle, then reopen via native macOS menu command through `poll_app`.
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('b'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        for _ in 0..80 {
+            step(&mut rt, &mut clock);
+        }
+        assert!(!rt.state.sidebar.is_open());
+        assert!(rt.presented("pane-content").is_none());
+
+        rt.update(|s, _| {
+            s.pending_menu_command = Some("toggle_sidebar".to_string());
+        });
+        let mut saw_menu_open = false;
+        for _ in 0..80 {
+            step(&mut rt, &mut clock);
+            if let Some((slot, _)) = rt.presented("sidebar-pane")
+                && slot[2] > 20.0
+                && slot[2] < 220.0
+            {
+                saw_menu_open = true;
+            }
+        }
+        assert!(
+            saw_menu_open,
+            "left sidebar reopening via native menu command in poll_app must animate"
+        );
+
+        // 4. Right inspector: open -> settle -> close -> settle -> reopen must morph solidly BOTH ways.
+        click(&mut rt, "topbar-inspector-toggle");
+        let mut saw_insp_open_1 = false;
+        let mut min_insp_opacity = 1.0_f32;
+        for _ in 0..90 {
+            step(&mut rt, &mut clock);
+            if let Some((slot, op)) = rt.presented("inspector-pane")
+                && slot[2] > 20.0
+                && slot[2] < 260.0
+            {
+                saw_insp_open_1 = true;
+                min_insp_opacity = min_insp_opacity.min(op);
+            }
+        }
+        assert!(saw_insp_open_1, "right inspector must animate opening");
+
+        click(&mut rt, "topbar-inspector-toggle");
+        let mut saw_insp_close = false;
+        for _ in 0..90 {
+            step(&mut rt, &mut clock);
+            if let Some((slot, op)) = rt.presented("inspector-pane")
+                && slot[2] > 20.0
+                && slot[2] < 260.0
+            {
+                saw_insp_close = true;
+                min_insp_opacity = min_insp_opacity.min(op);
+            }
+        }
+        assert!(
+            saw_insp_close,
+            "right inspector must animate closing after having opened"
+        );
+
+        click(&mut rt, "topbar-inspector-toggle");
+        let mut saw_insp_reopen = false;
+        for _ in 0..90 {
+            step(&mut rt, &mut clock);
+            if let Some((slot, op)) = rt.presented("inspector-pane")
+                && slot[2] > 20.0
+                && slot[2] < 260.0
+            {
+                saw_insp_reopen = true;
+                min_insp_opacity = min_insp_opacity.min(op);
+            }
+        }
+        assert!(
+            saw_insp_reopen,
+            "right inspector must animate reopening from settled closed"
+        );
+        assert!(
+            min_insp_opacity >= 0.99,
+            "right inspector must morph width solidly without fading in/out (min opacity {min_insp_opacity})"
+        );
+    }
+
+    #[test]
+    fn collapsible_sidebar_sections_and_project_folders_morph_and_settle_cleanly() {
+        let rt = boot_chat_demo_runtime();
+        let mut run = Run::new(rt, 60.0);
+        run.idle(0.1);
+        run.step();
+
+        // Collapse and reopen the Projects section, then collapse and reopen the workspace folder,
+        // verifying physical height folding (`fold_glide`) at full opacity with zero fade in/out.
+        for label in [
+            "collapse projects section",
+            "reopen projects section",
+            "collapse workspace folder",
+            "reopen workspace folder",
+        ] {
+            let (target_key, fold_key) = if label.contains("projects") {
+                ("section-projects", "section-projects")
+            } else {
+                ("ws-toggle-ws-demo", "ws-group-ws-demo")
+            };
+            let start_h = run
+                .rt
+                .presented(fold_key)
+                .map(|(r, _)| r[3])
+                .unwrap_or_else(|| panic!("missing {fold_key} before {label}"));
+            run.act(label, |rt| {
+                let (rect, _) = rt
+                    .presented(target_key)
+                    .unwrap_or_else(|| panic!("missing {target_key} for {label}"));
+                let x = rect[0] + 24.0_f32.min(rect[2] * 0.5);
+                let y = rect[1] + 14.0_f32.min(rect[3] * 0.5);
+                rt.pointer_move(x, y);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            });
+            let mut heights = Vec::new();
+            let mut min_op = 1.0_f32;
+            for _ in 0..40 {
+                run.step();
+                if let Some((r, op)) = run.rt.presented(fold_key) {
+                    heights.push(r[3]);
+                    min_op = min_op.min(op);
+                }
+            }
+            let end_h = *heights.last().unwrap_or(&start_h);
+            let lo = start_h.min(end_h);
+            let hi = start_h.max(end_h);
+            let saw_intermediate = heights.iter().any(|&h| h > lo + 1.5 && h < hi - 1.5);
+            assert!(
+                saw_intermediate,
+                "{label} must physically fold height across intermediate frames instead of snapping/fading: start={start_h} end={end_h} samples={heights:?}"
+            );
+            assert!(
+                min_op >= 0.99,
+                "{label} must stay solid while folding (min opacity {min_op})"
+            );
+        }
+
+        run.quiet();
+        run.play(0.25);
+
+        let findings = run.finish();
+        let bad: Vec<_> = findings
+            .iter()
+            .filter(|f| matches!(f.kind, "never-settles" | "wakes-after-end"))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "collapsible sidebar sections and project folders must settle cleanly: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn right_inspector_moves_context_chat_bubble_and_composer_in_lockstep() {
+        let mut rt = boot_chat_demo_runtime();
+        // Append a visible user bubble at the bottom of the transcript (matching the scrolled
+        // active-chat viewport where the latest user prompt sits beside the right inspector).
+        rt.update(|s, tx| {
+            tx.settle();
+            if let Some(tr) = s.thread_runtime_by_id.get_mut("th-demo") {
+                tr.feed.push(state::FeedItem::Message {
+                    id: "msg-user-visible".to_string(),
+                    role: state::FeedMessageRole::User,
+                    content: "Can you find me nice examples of a good morph animation in software"
+                        .to_string(),
+                    client_message_id: Some("cm-visible".to_string()),
+                    attachments: Vec::new(),
+                    references: Vec::new(),
+                    citations: Vec::new(),
+                    streaming: false,
+                    timestamp_ms: 1_700_000_090_000,
+                });
+                tr.feed_rev = tr.feed_rev.wrapping_add(1);
+            }
+        });
+        let mut clock = 0.0_f64;
+        let step = |rt: &mut Runtime<AppState>, clock: &mut f64| {
+            *clock += 1.0 / 60.0;
+            let now = *clock;
+            rt.update_if(|s, tx| poll_app(s, now, tx));
+            rt.frame(1.0 / 60.0)
+        };
+        let click = |rt: &mut Runtime<AppState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        // Drain initial frames so the right inspector starts settled closed.
+        for _ in 0..4 {
+            step(&mut rt, &mut clock);
+        }
+
+        let (closed_slot, _) = rt.presented("inspector-pane").expect("inspector-pane");
+        assert!(
+            closed_slot[2] < 0.5,
+            "inspector should start settled closed: {closed_slot:?}"
+        );
+        assert!(
+            rt.presented("context-sidebar-header").is_none(),
+            "settled-closed inspector should keep context content unmounted"
+        );
+        let (closed_bubble, _) = rt
+            .presented("mention-anchor:msg-user-visible")
+            .expect("visible user message bubble");
+        assert!(
+            closed_bubble[1] >= 40.0 && closed_bubble[1] < 720.0,
+            "test user bubble must be visible inside the chat viewport: {closed_bubble:?}"
+        );
+        let (closed_composer, _) = rt.presented("chat-composer-card").expect("composer card");
+        let (closed_trailing, _) = rt
+            .presented("topbar-trailing-actions")
+            .expect("topbar trailing actions");
+        let closed_bubble_right = closed_bubble[0] + closed_bubble[2];
+        let closed_composer_right = closed_composer[0] + closed_composer[2];
+        let closed_trailing_x = closed_trailing[0];
+
+        struct Sample {
+            slot_x: f32,
+            slot_w: f32,
+            hdr: Option<(f32, f32)>,
+            div: Option<(f32, f32)>,
+            bubble_right: f32,
+            composer_right: f32,
+            trailing_x: f32,
+        }
+        let sample = |rt: &Runtime<AppState>| -> Sample {
+            let (slot, _) = rt.presented("inspector-pane").expect("inspector-pane");
+            let hdr = rt
+                .presented("context-sidebar-header")
+                .map(|(r, op)| (r[0], op));
+            let div = rt.presented("inspector-divider").map(|(r, op)| (r[0], op));
+            let (bubble, _) = rt
+                .presented("mention-anchor:msg-user-visible")
+                .expect("visible user message bubble");
+            let (composer, _) = rt.presented("chat-composer-card").expect("composer card");
+            let (trailing, _) = rt
+                .presented("topbar-trailing-actions")
+                .expect("topbar trailing actions");
+            Sample {
+                slot_x: slot[0],
+                slot_w: slot[2],
+                hdr,
+                div,
+                bubble_right: bubble[0] + bubble[2],
+                composer_right: composer[0] + composer[2],
+                trailing_x: trailing[0],
+            }
+        };
+
+        let check_phase = |phase: &str,
+                           samples: &[Sample],
+                           open_slot_w: f32,
+                           open_bubble_right: f32,
+                           open_composer_right: f32| {
+            let mut saw_mid = false;
+            for (idx, s) in samples.iter().enumerate() {
+                assert!(
+                    (s.trailing_x - closed_trailing_x).abs() < 0.5,
+                    "{phase} frame {idx}: top-right toolbar must stay pinned (got {}, expected {closed_trailing_x})",
+                    s.trailing_x
+                );
+                let p = s.slot_w / open_slot_w;
+                let expected_bubble_right =
+                    closed_bubble_right + (open_bubble_right - closed_bubble_right) * p;
+                let expected_composer_right =
+                    closed_composer_right + (open_composer_right - closed_composer_right) * p;
+                assert!(
+                    (s.bubble_right - expected_bubble_right).abs() < 2.0,
+                    "{phase} frame {idx} (p={p:.3}, slot_w={:.1}): user bubble must move at the exact same spring rate as inspector (got {:.1}, expected {:.1})",
+                    s.slot_w,
+                    s.bubble_right,
+                    expected_bubble_right
+                );
+                assert!(
+                    (s.composer_right - expected_composer_right).abs() < 2.0,
+                    "{phase} frame {idx} (p={p:.3}, slot_w={:.1}): composer must move at the exact same spring rate as inspector (got {:.1}, expected {:.1})",
+                    s.slot_w,
+                    s.composer_right,
+                    expected_composer_right
+                );
+                assert!(
+                    s.bubble_right <= s.slot_x - 20.0,
+                    "{phase} frame {idx}: user bubble ({:.1}) must never overlap inspector divider ({:.1})",
+                    s.bubble_right,
+                    s.slot_x
+                );
+                if s.slot_w > 20.0 && s.slot_w < open_slot_w - 20.0 {
+                    saw_mid = true;
+                    let (hdr_x, hdr_op) = s.hdr.unwrap_or_else(|| {
+                        panic!("{phase} frame {idx}: missing context-sidebar-header mid-animation")
+                    });
+                    let (div_x, div_op) = s.div.unwrap_or_else(|| {
+                        panic!("{phase} frame {idx}: missing inspector-divider mid-animation")
+                    });
+                    assert!(
+                        (hdr_x - s.slot_x).abs() < 1.0 && hdr_op >= 0.99,
+                        "{phase} frame {idx}: Context header must stay flush 1:1 with inspector leading edge at full opacity (hdr_x={hdr_x:.1}, slot_x={:.1}, op={hdr_op:.2})",
+                        s.slot_x
+                    );
+                    assert!(
+                        (div_x - s.slot_x).abs() < 1.0 && div_op >= 0.99,
+                        "{phase} frame {idx}: inspector divider must stay flush 1:1 with inspector leading edge (div_x={div_x:.1}, slot_x={:.1}, op={div_op:.2})",
+                        s.slot_x
+                    );
+                }
+            }
+            assert!(
+                saw_mid,
+                "{phase}: must observe animated intermediate right inspector frames"
+            );
+        };
+
+        // 1. Open right inspector from settled closed.
+        click(&mut rt, "topbar-inspector-toggle");
+        let mut open_samples = Vec::with_capacity(90);
+        for _ in 0..90 {
+            step(&mut rt, &mut clock);
+            open_samples.push(sample(&rt));
+        }
+        let open_end = open_samples.last().expect("open samples");
+        assert!(
+            open_end.slot_w > 250.0,
+            "inspector must settle open: slot_w={}",
+            open_end.slot_w
+        );
+        assert!(
+            open_end.bubble_right < closed_bubble_right - 100.0,
+            "user bubble should shift left when inspector opens: closed={closed_bubble_right} open={}",
+            open_end.bubble_right
+        );
+        assert!(
+            open_end.composer_right < closed_composer_right - 100.0,
+            "composer should shift left when inspector opens: closed={closed_composer_right} open={}",
+            open_end.composer_right
+        );
+        let open_slot_w = open_end.slot_w;
+        let open_bubble_right = open_end.bubble_right;
+        let open_composer_right = open_end.composer_right;
+        check_phase(
+            "inspector open",
+            &open_samples,
+            open_slot_w,
+            open_bubble_right,
+            open_composer_right,
+        );
+
+        // 2. Close right inspector and settle closed.
+        click(&mut rt, "topbar-inspector-toggle");
+        let mut close_samples = Vec::with_capacity(90);
+        for _ in 0..90 {
+            step(&mut rt, &mut clock);
+            close_samples.push(sample(&rt));
+        }
+        let close_end = close_samples.last().expect("close samples");
+        assert!(
+            close_end.slot_w < 0.5,
+            "inspector must settle closed: slot_w={}",
+            close_end.slot_w
+        );
+        assert!(
+            rt.presented("context-sidebar-header").is_none(),
+            "settled-closed inspector must unmount context content after deadline"
+        );
+        check_phase(
+            "inspector close",
+            &close_samples,
+            open_slot_w,
+            open_bubble_right,
+            open_composer_right,
+        );
+
+        // 3. Reopen right inspector from settled closed.
+        click(&mut rt, "topbar-inspector-toggle");
+        let mut reopen_samples = Vec::with_capacity(90);
+        for _ in 0..90 {
+            step(&mut rt, &mut clock);
+            reopen_samples.push(sample(&rt));
+        }
+        check_phase(
+            "inspector reopen",
+            &reopen_samples,
+            open_slot_w,
+            open_bubble_right,
+            open_composer_right,
+        );
+
+        // 4. Verify motion_gate settles cleanly with no lingering wakes on inspector toggle.
+        let mut run = Run::new(boot_chat_demo_runtime(), 60.0);
+        run.idle(0.1);
+        run.step();
+        run.act("open right inspector", |rt| {
+            click(rt, "topbar-inspector-toggle");
+        });
+        run.play(0.9);
+        run.act("close right inspector", |rt| {
+            click(rt, "topbar-inspector-toggle");
+        });
+        run.play(0.9);
+        run.quiet();
+        run.play(0.25);
+        let findings = run.finish();
+        let bad: Vec<_> = findings
+            .iter()
+            .filter(|f| matches!(f.kind, "never-settles" | "wakes-after-end"))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "right inspector open/close should settle cleanly without lingering wakes: {bad:?}"
         );
     }
 }

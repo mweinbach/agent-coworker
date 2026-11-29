@@ -477,6 +477,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
+                    .scroll_edge_fade(12.0)
                     .child(list_stack),
             )
             .w_full(),
@@ -777,6 +778,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .scroll_edge_fade(12.0)
             .child(settings_page(blocks)),
     );
 

@@ -187,7 +187,9 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
                     item_row = item_row.child(status_pill_for(k, t, "waiting_for_input"));
                 }
 
-                el().key(format!("util-th-{}", th.id))
+                let motion = s.motion_tokens();
+                let card = el()
+                    .key(format!("util-th-{}", th.id))
                     .w_full()
                     .px(10.0)
                     .py(7.0)
@@ -201,16 +203,19 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
                         }));
                         tx.close_window();
                     })
-                    .child(item_row)
+                    .child(item_row);
+                motion.apply_tactile_press(card)
             }))
     };
 
+    let (hover_enter, hover_exit) = s.motion_tokens().hover_motion();
     col()
         .key("menu-bar-utility-shell")
         .w_full()
         .h_full()
         .min_h(0.0)
         .fill(t.panel_bg)
+        .hover_motion_within(hover_enter, hover_exit)
         .child(header)
         .child(el().w_full().h(1.0).fill(t.border_muted))
         .child(
@@ -222,6 +227,7 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(12.0)
                 .padding(14.0)
                 .gap(12.0)
                 .children(ws_summary)
@@ -330,12 +336,14 @@ pub fn build_quick_chat_window(
                 .key("quick-chat-close"),
         );
 
+    let (hover_enter, hover_exit) = s.motion_tokens().hover_motion();
     let frame = col()
         .key("quick-chat-shell")
         .w_full()
         .h_full()
         .min_h(0.0)
         .fill(t.app_bg)
+        .hover_motion_within(hover_enter, hover_exit)
         .child(header)
         .child(el().w_full().h(1.0).fill(t.border_muted))
         .child(

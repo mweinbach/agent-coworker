@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rune::{El, Key, ScrollSpec, col, el, memo, row, spacer, text, text_input};
+use rune::{El, Key, ScrollSpec, Transition, col, el, memo, row, spacer, text, text_input};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
     IconButtonVariant, Kit, Menu, MenuItem, Placement, glyphs,
@@ -89,9 +89,11 @@ fn context_section(
 fn hash_theme_fp(s: &AppState, t: &ThemeTokens, h: &mut DefaultHasher) {
     (
         t.dark,
-        s.desktop_settings.reduced_transparency,
-        s.desktop_settings.high_contrast,
+        s.effective_reduced_transparency(),
+        s.effective_high_contrast(),
         std::mem::discriminant(&s.desktop_settings.accent_palette),
+        s.desktop_settings.motion_style,
+        s.effective_reduce_motion(),
         s.ui_scale.to_bits(),
     )
         .hash(h);
@@ -981,6 +983,7 @@ pub(crate) fn explorer_parent_dir(s: &AppState, workspace_id: &str, raw: &str) -
 }
 
 fn build_explorer_context_menu(
+    s: &AppState,
     menu: &super::state::ExplorerContextMenu,
     expanded: bool,
     trigger: Option<El>,
@@ -1077,6 +1080,7 @@ fn build_explorer_context_menu(
                     }),
             )
             .build(k, layer);
+    s.motion_tokens().polish_pushed_popover(layer, false);
 
     menu.point.is_none().then_some(menu_el)
 }
@@ -1127,12 +1131,13 @@ fn push_explorer_tree(
         };
 
         let leading = if is_dir {
-            let chev = if expanded {
-                &glyphs::CHEVRON_DOWN
-            } else {
-                &icons::CHEVRON_RIGHT
-            };
-            rune::icon(chev, 12.0).color(k.c.icon_muted)
+            crate::views::disclosure_chevron(
+                &icons::CHEVRON_RIGHT,
+                expanded,
+                12.0,
+                k.motion.disclosure,
+            )
+            .color(k.c.icon_muted)
         } else {
             el().w(12.0).h(12.0)
         };
@@ -1143,10 +1148,8 @@ fn push_explorer_tree(
             .as_ref()
             .is_some_and(|(w, p)| w == ws_id && p == &entry.path);
 
-        if is_renaming {
-            rows.push(build_explorer_rename_row(
-                s, ws_id, entry, indent, leading, file_glyph, k, t,
-            ));
+        let row_el = if is_renaming {
+            build_explorer_rename_row(s, ws_id, entry, indent, leading, file_glyph, k, t)
         } else {
             let ws_ctx = ws_id.to_owned();
             let path_ctx = entry.path.clone();
@@ -1164,6 +1167,7 @@ fn push_explorer_tree(
                 .gap(6.0)
                 .radius(k.radius.sm)
                 .center_y()
+                .motion(k.motion.disclosure)
                 .hover(k.c.hover)
                 .on_press_tx(move |s: &mut AppState, _| {
                     open_or_toggle_explorer_entry(s, &ws_id_owned, &path, is_dir);
@@ -1222,26 +1226,48 @@ fn push_explorer_tree(
                 .filter(|m| m.workspace_id == ws_id && m.path == entry.path);
             let trailing_control = if let Some(menu) = active_menu {
                 if menu.point.is_none() {
-                    build_explorer_context_menu(menu, expanded, Some(actions_btn.clone()), k, layer)
-                        .unwrap_or(actions_btn)
+                    build_explorer_context_menu(
+                        s,
+                        menu,
+                        expanded,
+                        Some(actions_btn.clone()),
+                        k,
+                        layer,
+                    )
+                    .unwrap_or(actions_btn)
                 } else {
-                    let _ = build_explorer_context_menu(menu, expanded, None, k, layer);
+                    let _ = build_explorer_context_menu(s, menu, expanded, None, k, layer);
                     actions_btn
                 }
             } else {
                 actions_btn
             };
 
-            rows.push(item.child(trailing_control));
+            item.child(trailing_control)
+        };
+
+        if !is_dir {
+            rows.push(row_el);
+            continue;
         }
+
+        let motion = s.motion_tokens();
+        let mut dir_group = col()
+            .key(format!("ws-dir-group-{}", entry.path))
+            .w_full()
+            .gap(1.0)
+            .fold_glide(motion.fold_spring())
+            .fold_feather(12.0)
+            .child(row_el);
 
         if expanded {
             let child_indent = 20.0 + (depth as f32) * 14.0;
+            let mut child_rows = Vec::new();
             match lookup_explorer_entries(s, &entry.path) {
                 Some([]) => {
                     if *budget > 0 {
                         *budget -= 1;
-                        rows.push(
+                        child_rows.push(
                             row()
                                 .key(format!("ws-dir-empty-{}", entry.path))
                                 .w_full()
@@ -1254,7 +1280,7 @@ fn push_explorer_tree(
                 }
                 Some(_) => {
                     push_explorer_tree(
-                        rows,
+                        &mut child_rows,
                         s,
                         ws_id,
                         &entry.path,
@@ -1269,7 +1295,7 @@ fn push_explorer_tree(
                 None => {
                     if *budget > 0 {
                         *budget -= 1;
-                        rows.push(
+                        child_rows.push(
                             row()
                                 .key(format!("ws-dir-loading-{}", entry.path))
                                 .w_full()
@@ -1281,7 +1307,19 @@ fn push_explorer_tree(
                     }
                 }
             }
+            if !child_rows.is_empty() {
+                dir_group = dir_group.child(
+                    col()
+                        .key(format!("ws-dir-children-{}", entry.path))
+                        .w_full()
+                        .gap(1.0)
+                        .growth(motion.fold_growth_spec())
+                        .transition(Transition::none())
+                        .children(child_rows),
+                );
+            }
         }
+        rows.push(dir_group);
     }
 }
 
@@ -1360,7 +1398,13 @@ fn build_workspace_files_card(
                 t,
                 layer,
             );
-            col().w_full().gap(2.0).children(rows)
+            let motion = s.motion_tokens();
+            col()
+                .key("ws-files-fold-stack")
+                .w_full()
+                .gap(2.0)
+                .growth(motion.fold_growth_spec())
+                .children(rows)
         }
     };
 

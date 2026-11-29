@@ -53,23 +53,24 @@ pub fn build_settings_toolbar(
 
     if narrow {
         let drawer_open = s.settings_ui.mobile_nav_open;
-        let narrow_nav_btn = IconButton::new(&shell::SIDEBAR)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .help(if drawer_open {
-                "Close settings navigation"
-            } else {
-                "Open settings navigation"
-            })
-            .on_press(|s: &mut AppState| {
-                s.settings_ui.mobile_nav_open = !s.settings_ui.mobile_nav_open;
-                if s.settings_ui.mobile_nav_open {
-                    s.shell_ui.right_overlay_open = false;
-                }
-            })
-            .build(k)
-            .key("topbar-narrow-settings-nav-toggle");
-        toolbar = toolbar.leading(narrow_nav_btn);
+        toolbar = toolbar.leading(
+            IconButton::new(&shell::SIDEBAR)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help(if drawer_open {
+                    "Close settings navigation"
+                } else {
+                    "Open settings navigation"
+                })
+                .on_press(|s: &mut AppState| {
+                    s.settings_ui.mobile_nav_open = !s.settings_ui.mobile_nav_open;
+                    if s.settings_ui.mobile_nav_open {
+                        s.shell_ui.right_overlay_open = false;
+                    }
+                })
+                .build(k)
+                .key("topbar-narrow-settings-nav-toggle"),
+        );
     }
 
     if let Some(menu_strip) =
@@ -174,16 +175,18 @@ pub fn build_toolbar(
     let active_rt = s.active_thread_runtime();
     let is_busy = active_rt
         .is_some_and(|rt| rt.streaming || rt.pending_turn_count > 0 || rt.active_turn_id.is_some());
-    let reduce_motion = s.desktop_settings.reduce_motion;
+    let motion = s.motion_tokens();
+    let reduce_motion = motion.reduced;
     let active_thread_id = s.route().active_thread_id.as_deref();
 
     let heading_ver = {
         let mut h = DefaultHasher::new();
         (
             t.dark,
-            s.desktop_settings.reduced_transparency,
-            s.desktop_settings.high_contrast,
+            s.effective_reduced_transparency(),
+            s.effective_high_contrast(),
             std::mem::discriminant(&s.desktop_settings.accent_palette),
+            s.desktop_settings.motion_style,
             s.ui_scale.to_bits(),
             compact,
             workspace_label,
@@ -237,6 +240,8 @@ pub fn build_toolbar(
                     .radius(999.0)
                     .fill(t.accent_soft)
                     .center_y()
+                    .transition(motion.floating_pill_transition())
+                    .motion_intent(motion.overshoot_intent())
                     .child(busy_glyph)
                     .child(text("Busy").font(k.ty.small_medium).color(t.accent)),
             );
@@ -264,22 +269,22 @@ pub fn build_toolbar(
     let mut toolbar = ShellToolbar::new();
     if narrow {
         // `FullBleedSplit` already pads leading toolbar items past traffic lights on narrow viewports.
-        let drawer_open = s.shell_ui.left_overlay_open;
-        let narrow_sidebar_btn = IconButton::new(&shell::SIDEBAR)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Regular)
-            .expanded(drawer_open)
-            .help("Toggle navigation drawer")
-            .shortcut(crate::shortcut_label("Cmd+B"))
-            .on_press_tx(|s: &mut AppState, _| {
-                s.shell_ui.left_overlay_open = !s.shell_ui.left_overlay_open;
-                if s.shell_ui.left_overlay_open {
-                    s.shell_ui.right_overlay_open = false;
-                }
-            })
-            .build(k)
-            .key("topbar-narrow-sidebar-toggle");
-        toolbar = toolbar.leading(narrow_sidebar_btn);
+        toolbar = toolbar.leading(
+            IconButton::new(&shell::SIDEBAR)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .expanded(s.shell_ui.left_overlay_open)
+                .help("Toggle navigation drawer")
+                .shortcut(crate::shortcut_label("Cmd+B"))
+                .on_press_tx(|s: &mut AppState, _| {
+                    s.shell_ui.left_overlay_open = !s.shell_ui.left_overlay_open;
+                    if s.shell_ui.left_overlay_open {
+                        s.shell_ui.right_overlay_open = false;
+                    }
+                })
+                .build(k)
+                .key("topbar-narrow-sidebar-toggle"),
+        );
     }
 
     if let Some(menu_strip) =
@@ -323,10 +328,13 @@ pub fn build_toolbar(
         let mut h = DefaultHasher::new();
         (
             t.dark,
-            s.desktop_settings.reduced_transparency,
-            s.desktop_settings.high_contrast,
+            s.effective_reduced_transparency(),
+            s.effective_high_contrast(),
             std::mem::discriminant(&s.desktop_settings.accent_palette),
+            s.desktop_settings.motion_style,
+            s.effective_reduce_motion(),
             s.ui_scale.to_bits(),
+            right_overlay_mode,
             canvas_active,
             canvas_max,
             inspector_open,
@@ -542,7 +550,8 @@ fn build_usage_popover(
         body
     };
 
-    Popover::new("topbar-usage-popover")
+    let before_overlays = layer.len();
+    let trigger = Popover::new("topbar-usage-popover")
         .trigger(trigger)
         .title("Thread Usage")
         .placement(Placement::BottomEnd)
@@ -551,7 +560,10 @@ fn build_usage_popover(
             s.shell_ui.usage_popover_open = false;
         })
         .child(body)
-        .build(k, layer)
+        .build(k, layer);
+    s.motion_tokens()
+        .polish_pushed_popover_since(layer, before_overlays, false);
+    trigger
 }
 
 fn usage_row(label: &str, value: String, t: &ThemeTokens) -> El {

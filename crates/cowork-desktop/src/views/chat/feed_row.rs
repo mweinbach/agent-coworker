@@ -219,6 +219,7 @@ fn build_user_message_row(
         .max_w(768.0)
         .items_end()
         .gap(4.0)
+        .animate_layout()
         .child(row().w_full().justify_end().child(bubble));
 
     if !visible.text.is_empty() {
@@ -309,7 +310,7 @@ fn build_assistant_message_row(
         &md_key,
         ctx.is_agent_viewer,
         streaming,
-        s.desktop_settings.reduce_motion,
+        s.effective_reduce_motion(),
         ctx.workspace_id,
         ctx.workspace_path,
         &chat_citations,
@@ -625,8 +626,7 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
             )
             .child(text(desc).font(k.ty.ui).color(t.text_muted).wrap().w_full());
         let surface = popover::raised(k, card, k.radius.md);
-        overlays.push(popover::anchored(
-            k,
+        overlays.push(s.motion_tokens().anchored_popover(
             surface,
             &pop.anchor_key,
             Placement::BottomEnd,
@@ -760,8 +760,7 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
             .child(header)
             .child(body);
         let surface = popover::raised(k, card, k.radius.md);
-        overlays.push(popover::anchored(
-            k,
+        overlays.push(s.motion_tokens().anchored_popover(
             surface,
             &pop.anchor_key,
             Placement::BottomStart,

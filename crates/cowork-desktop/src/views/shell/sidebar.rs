@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use rune::{El, col, el, memo, row, text};
-use rune_kit::shell::{RowStatus, Sidebar, SidebarRow, SidebarSection};
+use rune_kit::shell::{RowStatus, Sidebar, SidebarRow};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem};
 
 use crate::actions::{Action, ChatAction, NativeAction, NavAction, ShellAction, SidebarSectionKey};
@@ -228,33 +228,31 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
     let active_thread_id = s.route().active_thread_id.as_deref();
     let active_task_id = s.route().active_task_id.as_deref();
 
-    let mut first_section = true;
-    let mut gap = |sb: Sidebar| -> Sidebar {
-        if std::mem::take(&mut first_section) {
-            sb
-        } else {
-            sb.child(el().h(SECTION_GAP).a11y_hidden())
-        }
-    };
+    let motion = s.motion_tokens();
+    let mut sections_stack = col()
+        .key("sidebar-sections-stack")
+        .w_full()
+        .gap(SECTION_GAP)
+        .growth(motion.fold_growth_spec());
 
-    for section_key in &s.desktop_settings.sidebar_section_order {
+    for &section_key in &s.desktop_settings.sidebar_section_order {
         match section_key {
             SidebarSectionKey::Pinned => {
                 if let Some(sec) =
                     build_pinned_section(s, k, t, &threads, active_thread_id, allow_spinners)
                 {
-                    sb = gap(sb).section(sec);
+                    sections_stack = sections_stack.child(sec);
                 }
             }
             SidebarSectionKey::Tasks => {
                 if let Some(sec) =
                     build_tasks_section(s, k, t, query, active_task_id, allow_spinners)
                 {
-                    sb = gap(sb).section(sec);
+                    sections_stack = sections_stack.child(sec);
                 }
             }
             SidebarSectionKey::Chats => {
-                sb = gap(sb).section(build_chats_section(
+                sections_stack = sections_stack.child(build_chats_section(
                     s,
                     k,
                     t,
@@ -266,19 +264,19 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
                 ));
             }
             SidebarSectionKey::Workspaces => {
-                sb = build_workspaces_section(
+                sections_stack = sections_stack.child(build_workspaces_section(
                     s,
                     k,
                     t,
-                    gap(sb),
                     &projects,
                     &threads,
                     active_thread_id,
                     allow_spinners,
-                );
+                ));
             }
         }
     }
+    sb = sb.child(sections_stack);
 
     let settings_selected = s.route().view == ViewId::Settings;
     let footer = col()
@@ -453,6 +451,85 @@ fn show_more_row(
     r.build(k).key(key)
 }
 
+/// Collapsible sidebar section with a spring-rotated disclosure chevron and physical height-folding
+/// (`fold_glide` + `fold_feather` inside `sidebar-sections-stack`'s `fold_growth_spec()`) so
+/// opening and closing physically fold the container height at full opacity without fading.
+fn build_collapsible_section(
+    s: &AppState,
+    k: &Kit,
+    section_key: &'static str,
+    title: &'static str,
+    toggle_key: SidebarSectionKey,
+    action: Option<El>,
+    rows: Vec<El>,
+) -> El {
+    let collapsed = s.collapsed_sidebar_sections.contains(&toggle_key);
+    let motion = s.motion_tokens();
+    let title_row = row()
+        .key("section-title")
+        .gap(4.0)
+        .center_y()
+        .shrink()
+        .child(
+            text(title)
+                .font(k.ty.text_xsmall_medium)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink(),
+        )
+        .child(
+            crate::views::disclosure_chevron(
+                &icons::CHEVRON_RIGHT,
+                !collapsed,
+                12.0,
+                k.motion.disclosure,
+            )
+            .key("disclosure")
+            .color(k.c.icon_faint),
+        );
+
+    let mut header = row()
+        .key("section-header")
+        .label(title)
+        .w_full()
+        .h(ROW_H)
+        .pt(4.0)
+        .px(8.0)
+        .center_y()
+        .radius(k.radius.md)
+        .child(title_row.a11y_hidden())
+        .child(el().key("spacer").grow(1.0).a11y_hidden());
+    if let Some(act) = action {
+        header = header.child(act);
+    }
+    let header = k
+        .interactive(header.on_press_tx(toggle_section(toggle_key)))
+        .role("button")
+        .expanded(!collapsed)
+        .focusable(false);
+
+    let mut sec = col()
+        .key(section_key)
+        .role("group")
+        .label(title)
+        .w_full()
+        .gap(2.0)
+        .fold_glide(motion.fold_spring())
+        .fold_feather(14.0)
+        .child(header);
+    if !collapsed {
+        sec = sec.child(
+            col()
+                .key(format!("{section_key}-body"))
+                .w_full()
+                .gap(1.0)
+                .transition(rune::Transition::none())
+                .children(rows),
+        );
+    }
+    sec
+}
+
 fn build_pinned_section(
     s: &AppState,
     k: &Kit,
@@ -460,7 +537,7 @@ fn build_pinned_section(
     threads: &[&ThreadRecord],
     active_thread_id: Option<&str>,
     allow_spinners: bool,
-) -> Option<SidebarSection> {
+) -> Option<El> {
     let pinned: Vec<&ThreadRecord> = threads.iter().copied().filter(|tr| tr.pinned).collect();
     if pinned.is_empty() {
         return None;
@@ -468,22 +545,33 @@ fn build_pinned_section(
     let collapsed = s
         .collapsed_sidebar_sections
         .contains(&SidebarSectionKey::Pinned);
-    let mut sec = SidebarSection::new("Pinned")
-        .key("section-pinned")
-        .collapsed(collapsed)
-        .on_toggle(toggle_section(SidebarSectionKey::Pinned));
-    for tr in pinned {
-        sec = sec.row(build_thread_row(
-            s,
-            k,
-            t,
-            tr,
-            active_thread_id == Some(tr.id.as_str()),
-            ThreadIndent::TopLevel,
-            allow_spinners,
-        ));
-    }
-    Some(sec)
+    let rows = if collapsed {
+        Vec::new()
+    } else {
+        pinned
+            .into_iter()
+            .map(|tr| {
+                build_thread_row(
+                    s,
+                    k,
+                    t,
+                    tr,
+                    active_thread_id == Some(tr.id.as_str()),
+                    ThreadIndent::TopLevel,
+                    allow_spinners,
+                )
+            })
+            .collect()
+    };
+    Some(build_collapsible_section(
+        s,
+        k,
+        "section-pinned",
+        "Pinned",
+        SidebarSectionKey::Pinned,
+        None,
+        rows,
+    ))
 }
 
 fn build_tasks_section(
@@ -493,7 +581,7 @@ fn build_tasks_section(
     query: &str,
     active_task_id: Option<&str>,
     allow_spinners: bool,
-) -> Option<SidebarSection> {
+) -> Option<El> {
     if !super::helpers::tasks_feature_enabled(s) {
         return None;
     }
@@ -517,42 +605,51 @@ fn build_tasks_section(
         .collapsed_sidebar_sections
         .contains(&SidebarSectionKey::Tasks);
     let reduce_motion = s.effective_reduce_motion();
-    let mut sec = SidebarSection::new("Tasks")
-        .key("section-tasks")
-        .collapsed(collapsed)
-        .on_toggle(toggle_section(SidebarSectionKey::Tasks));
-    for task in visible {
-        let task_id = task.id.clone();
-        let status = match task.status.as_str() {
-            "running" | "in_progress" => Some(RowStatus::Busy),
-            "needs_input" | "waiting" | "blocked" => Some(RowStatus::Attention),
-            _ => None,
-        };
-        let selected = s.route().view == ViewId::Task && active_task_id == Some(task.id.as_str());
-        let mut r = warm_row(SidebarRow::new(task.title.clone()), None, selected, k, t)
-            .height(ROW_H)
-            .selected(selected)
-            .on_select(move |s: &mut AppState, tx| {
-                s.dispatch_tx(Action::Navigate(NavAction::OpenTask(task_id.clone())), tx);
-            });
-        match status {
-            Some(RowStatus::Busy) => {
-                if !allow_spinners {
-                    // Collapsed/closing pane: omit animated busy spinners.
-                } else if reduce_motion {
-                    r = r.trailing(el().size(6.0, 6.0).radius(3.0).fill(t.accent).a11y_hidden());
-                } else {
-                    r = r.status(RowStatus::Busy);
+    let mut rows = Vec::new();
+    if !collapsed {
+        for task in visible {
+            let task_id = task.id.clone();
+            let status = match task.status.as_str() {
+                "running" | "in_progress" => Some(RowStatus::Busy),
+                "needs_input" | "waiting" | "blocked" => Some(RowStatus::Attention),
+                _ => None,
+            };
+            let selected =
+                s.route().view == ViewId::Task && active_task_id == Some(task.id.as_str());
+            let mut r = warm_row(SidebarRow::new(task.title.clone()), None, selected, k, t)
+                .height(ROW_H)
+                .selected(selected)
+                .on_select(move |s: &mut AppState, tx| {
+                    s.dispatch_tx(Action::Navigate(NavAction::OpenTask(task_id.clone())), tx);
+                });
+            match status {
+                Some(RowStatus::Busy) => {
+                    if !allow_spinners {
+                        // Collapsed/closing pane: omit animated busy spinners.
+                    } else if reduce_motion {
+                        r = r
+                            .trailing(el().size(6.0, 6.0).radius(3.0).fill(t.accent).a11y_hidden());
+                    } else {
+                        r = r.status(RowStatus::Busy);
+                    }
                 }
+                Some(other) => {
+                    r = r.status(other);
+                }
+                None => {}
             }
-            Some(other) => {
-                r = r.status(other);
-            }
-            None => {}
+            rows.push(warm_selected(r.build(k), selected, t).key(format!("task-{}", task.id)));
         }
-        sec = sec.row(warm_selected(r.build(k), selected, t).key(format!("task-{}", task.id)));
     }
-    Some(sec)
+    Some(build_collapsible_section(
+        s,
+        k,
+        "section-tasks",
+        "Tasks",
+        SidebarSectionKey::Tasks,
+        None,
+        rows,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -565,7 +662,7 @@ fn build_chats_section(
     primary_one_off: Option<&str>,
     active_thread_id: Option<&str>,
     allow_spinners: bool,
-) -> SidebarSection {
+) -> El {
     let chat_threads: Vec<&ThreadRecord> = threads
         .iter()
         .copied()
@@ -576,73 +673,77 @@ fn build_chats_section(
         .collapsed_sidebar_sections
         .contains(&SidebarSectionKey::Chats);
     let one_off_ws = primary_one_off.map(str::to_string);
-    let mut sec = SidebarSection::new("Chats")
-        .key("section-chats")
-        .collapsed(collapsed)
-        .on_toggle(toggle_section(SidebarSectionKey::Chats))
-        .action(section_add_button(
-            k,
-            "New chat",
-            "new-oneoff-chat",
-            move |s, tx| {
-                s.dispatch_tx(
-                    Action::Navigate(NavAction::OpenNewChat {
-                        workspace_id: one_off_ws.clone(),
-                    }),
-                    tx,
-                );
-            },
-        ));
+    let add_btn = section_add_button(k, "New chat", "new-oneoff-chat", move |s, tx| {
+        s.dispatch_tx(
+            Action::Navigate(NavAction::OpenNewChat {
+                workspace_id: one_off_ws.clone(),
+            }),
+            tx,
+        );
+    });
 
-    if chat_threads.is_empty() {
-        let placeholder = row()
-            .key("chats-empty")
-            .px(8.0)
-            .h(ROW_H)
-            .center_y()
-            .child(text("No chats yet").font(k.ty.small).color(k.c.text_faint));
-        return sec.row(placeholder);
-    }
-
-    let search_active = !s.sidebar_search.trim().is_empty();
-    let show_count = if search_active || s.shell_ui.chats_expanded {
-        chat_threads.len()
-    } else {
-        MAX_THREADS_PER_WORKSPACE
-    };
-
-    for tr in chat_threads.iter().take(show_count) {
-        sec = sec.row(build_thread_row(
-            s,
-            k,
-            t,
-            tr,
-            active_thread_id == Some(tr.id.as_str()),
-            ThreadIndent::TopLevel,
-            allow_spinners,
-        ));
-    }
-
-    if !search_active && chat_threads.len() > MAX_THREADS_PER_WORKSPACE {
-        let label = if s.shell_ui.chats_expanded {
-            "Show less".to_string()
+    let mut rows = Vec::new();
+    if !collapsed {
+        if chat_threads.is_empty() {
+            rows.push(
+                row()
+                    .key("chats-empty")
+                    .px(8.0)
+                    .h(ROW_H)
+                    .center_y()
+                    .child(text("No chats yet").font(k.ty.small).color(k.c.text_faint)),
+            );
         } else {
-            format!(
-                "Show {} more",
-                chat_threads.len() - MAX_THREADS_PER_WORKSPACE
-            )
-        };
-        sec = sec.row(show_more_row(
-            k,
-            label,
-            ThreadIndent::TopLevel,
-            "chats-show-more".into(),
-            |s: &mut AppState, _| {
-                s.shell_ui.chats_expanded = !s.shell_ui.chats_expanded;
-            },
-        ));
+            let search_active = !s.sidebar_search.trim().is_empty();
+            let show_count = if search_active || s.shell_ui.chats_expanded {
+                chat_threads.len()
+            } else {
+                MAX_THREADS_PER_WORKSPACE
+            };
+
+            for tr in chat_threads.iter().take(show_count) {
+                rows.push(build_thread_row(
+                    s,
+                    k,
+                    t,
+                    tr,
+                    active_thread_id == Some(tr.id.as_str()),
+                    ThreadIndent::TopLevel,
+                    allow_spinners,
+                ));
+            }
+
+            if !search_active && chat_threads.len() > MAX_THREADS_PER_WORKSPACE {
+                let label = if s.shell_ui.chats_expanded {
+                    "Show less".to_string()
+                } else {
+                    format!(
+                        "Show {} more",
+                        chat_threads.len() - MAX_THREADS_PER_WORKSPACE
+                    )
+                };
+                rows.push(show_more_row(
+                    k,
+                    label,
+                    ThreadIndent::TopLevel,
+                    "chats-show-more".into(),
+                    |s: &mut AppState, _| {
+                        s.shell_ui.chats_expanded = !s.shell_ui.chats_expanded;
+                    },
+                ));
+            }
+        }
     }
-    sec
+
+    build_collapsible_section(
+        s,
+        k,
+        "section-chats",
+        "Chats",
+        SidebarSectionKey::Chats,
+        Some(add_btn),
+        rows,
+    )
 }
 
 /// A small "+" on a section header. Section headers don't track hover, so it stays visible,
@@ -667,38 +768,48 @@ fn build_workspaces_section(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
-    mut sb: Sidebar,
     projects: &[&WorkspaceRecord],
     threads: &[&ThreadRecord],
     active_thread_id: Option<&str>,
     allow_spinners: bool,
-) -> Sidebar {
+) -> El {
     let section_collapsed = s
         .collapsed_sidebar_sections
         .contains(&SidebarSectionKey::Workspaces);
-    let mut projects_header = SidebarSection::new("Projects")
-        .key("section-projects")
-        .collapsed(section_collapsed)
-        .on_toggle(toggle_section(SidebarSectionKey::Workspaces))
-        .action(section_add_button(
+    let add_btn = section_add_button(k, "Add project folder", "projects-add-btn", |s, _| {
+        s.dispatch(Action::Native(NativeAction::PickWorkspaceFolder));
+    });
+
+    if section_collapsed {
+        return build_collapsible_section(
+            s,
             k,
-            "Add project folder",
-            "projects-add-btn",
-            |s, _| s.dispatch(Action::Native(NativeAction::PickWorkspaceFolder)),
-        ));
+            "section-projects",
+            "Projects",
+            SidebarSectionKey::Workspaces,
+            Some(add_btn),
+            Vec::new(),
+        );
+    }
 
     if projects.is_empty() {
-        let empty = projects_header.row(
-            SidebarRow::new("Add a project folder…")
-                .icon(&icons::FOLDER_PLUS)
-                .height(ROW_H)
-                .on_select(|s: &mut AppState, _| {
-                    s.dispatch(Action::Native(NativeAction::PickWorkspaceFolder));
-                })
-                .build(k)
-                .key("projects-empty-add"),
+        let empty_row = SidebarRow::new("Add a project folder…")
+            .icon(&icons::FOLDER_PLUS)
+            .height(ROW_H)
+            .on_select(|s: &mut AppState, _| {
+                s.dispatch(Action::Native(NativeAction::PickWorkspaceFolder));
+            })
+            .build(k)
+            .key("projects-empty-add");
+        return build_collapsible_section(
+            s,
+            k,
+            "section-projects",
+            "Projects",
+            SidebarSectionKey::Workspaces,
+            Some(add_btn),
+            vec![empty_row],
         );
-        return sb.section(empty);
     }
 
     // Group threads by workspace in a single O(T) pass instead of O(P * T) filtering per project.
@@ -711,8 +822,14 @@ fn build_workspaces_section(
             .push(tr);
     }
 
+    let motion = s.motion_tokens();
     let search_active = !s.sidebar_search.trim().is_empty();
     let project_count = projects.len();
+    let mut projects_stack = col()
+        .key("projects-fold-stack")
+        .w_full()
+        .gap(1.0)
+        .growth(motion.fold_growth_spec());
     for (idx, ws) in projects.iter().enumerate() {
         let ws_id = ws.id.clone();
         let ws_id_new = ws.id.clone();
@@ -796,14 +913,21 @@ fn build_workspaces_section(
         .pl(2.0)
         .key(format!("ws-{}", ws.id));
 
-        projects_header = projects_header.row(
-            row()
-                .w_full()
-                .pl(4.0)
-                .center_y()
-                .child(disclosure)
-                .child(ws_row),
-        );
+        let mut ws_group = col()
+            .key(format!("ws-group-{}", ws.id))
+            .w_full()
+            .gap(1.0)
+            .fold_glide(motion.fold_spring())
+            .fold_feather(12.0)
+            .child(
+                row()
+                    .key(format!("ws-header-{}", ws.id))
+                    .w_full()
+                    .pl(4.0)
+                    .center_y()
+                    .child(disclosure)
+                    .child(ws_row),
+            );
 
         if !collapsed {
             let expanded = s.shell_ui.expanded_thread_workspaces.contains(&ws.id);
@@ -812,8 +936,9 @@ fn build_workspaces_section(
             } else {
                 MAX_THREADS_PER_WORKSPACE
             };
+            let mut ws_rows = Vec::new();
             for tr in ws_threads.iter().take(show_count) {
-                projects_header = projects_header.row(build_thread_row(
+                ws_rows.push(build_thread_row(
                     s,
                     k,
                     t,
@@ -830,7 +955,7 @@ fn build_workspaces_section(
                 } else {
                     format!("Show {} more", ws_threads.len() - MAX_THREADS_PER_WORKSPACE)
                 };
-                projects_header = projects_header.row(show_more_row(
+                ws_rows.push(show_more_row(
                     k,
                     label,
                     ThreadIndent::UnderProject,
@@ -844,11 +969,29 @@ fn build_workspaces_section(
                     },
                 ));
             }
+            if !ws_rows.is_empty() {
+                ws_group = ws_group.child(
+                    col()
+                        .key(format!("ws-threads-{}", ws.id))
+                        .w_full()
+                        .gap(1.0)
+                        .transition(rune::Transition::none())
+                        .children(ws_rows),
+                );
+            }
         }
+        projects_stack = projects_stack.child(ws_group);
     }
 
-    sb = sb.section(projects_header);
-    sb
+    build_collapsible_section(
+        s,
+        k,
+        "section-projects",
+        "Projects",
+        SidebarSectionKey::Workspaces,
+        Some(add_btn),
+        vec![projects_stack],
+    )
 }
 
 pub(crate) fn reorder_project_workspaces(s: &AppState, from: usize, to: usize) -> Vec<String> {
@@ -950,6 +1093,7 @@ fn push_thread_context_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 }),
         )
         .build(k, layer);
+    s.motion_tokens().polish_pushed_popover(layer, false);
 }
 
 /// One chat: its title, plus a status mark only while it is working, waiting on the user or

@@ -314,39 +314,43 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .collect();
         let current_label = active_target.map(|t| t.label.as_str());
         let open = s.settings_ui.open_select_key.as_deref() == Some("memory-target-select");
-        let picker = Select::new("memory-target-select", &label_refs)
-            .label("Memory target")
-            .appearance(SelectAppearance::Field)
-            .width(220.0)
-            .current(current_label)
-            .open(open)
-            .on_toggle(|s: &mut AppState| {
-                let open = s.settings_ui.open_select_key.as_deref() == Some("memory-target-select");
-                s.settings_ui.open_select_key = if open {
-                    None
-                } else {
-                    Some("memory-target-select".to_string())
-                };
-            })
-            .on_close(|s: &mut AppState| {
-                if s.settings_ui.open_select_key.as_deref() == Some("memory-target-select") {
-                    s.settings_ui.open_select_key = None;
-                }
-            })
-            .on_choose(move |s: &mut AppState, chosen, _tx| {
-                s.settings_ui.open_select_key = None;
-                if let Some((_, id)) = pairs.iter().find(|(lbl, _)| lbl == chosen) {
-                    s.dispatch(Action::Navigate(NavAction::SelectWorkspace(id.clone())));
-                    if s.settings_ui.skill_improvement_expanded {
-                        s.dispatch(Action::Settings(
-                            SettingsAction::RefreshSkillImprovementStatus {
-                                workspace_id: id.clone(),
-                            },
-                        ));
+        let picker = s.motion_tokens().build_select(
+            Select::new("memory-target-select", &label_refs)
+                .label("Memory target")
+                .appearance(SelectAppearance::Field)
+                .width(220.0)
+                .current(current_label)
+                .open(open)
+                .on_toggle(|s: &mut AppState| {
+                    let open =
+                        s.settings_ui.open_select_key.as_deref() == Some("memory-target-select");
+                    s.settings_ui.open_select_key = if open {
+                        None
+                    } else {
+                        Some("memory-target-select".to_string())
+                    };
+                })
+                .on_close(|s: &mut AppState| {
+                    if s.settings_ui.open_select_key.as_deref() == Some("memory-target-select") {
+                        s.settings_ui.open_select_key = None;
                     }
-                }
-            })
-            .build(k, &mut overlays);
+                })
+                .on_choose(move |s: &mut AppState, chosen, _tx| {
+                    s.settings_ui.open_select_key = None;
+                    if let Some((_, id)) = pairs.iter().find(|(lbl, _)| lbl == chosen) {
+                        s.dispatch(Action::Navigate(NavAction::SelectWorkspace(id.clone())));
+                        if s.settings_ui.skill_improvement_expanded {
+                            s.dispatch(Action::Settings(
+                                SettingsAction::RefreshSkillImprovementStatus {
+                                    workspace_id: id.clone(),
+                                },
+                            ));
+                        }
+                    }
+                }),
+            k,
+            &mut overlays,
+        );
 
         sections.push(
             Section::new()
@@ -596,39 +600,43 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         let gen_pairs = model_choices.clone();
         let ws_id_gen = ws_id.clone();
 
-        let gen_select = Select::new("memory-generation-model", &gen_refs)
-            .label("Memory generation model")
-            .appearance(SelectAppearance::Field)
-            .width(240.0)
-            .current(Some(current_gen_label))
-            .open(gen_open)
-            .on_toggle(|s: &mut AppState| {
-                let open =
-                    s.settings_ui.open_select_key.as_deref() == Some("memory-generation-model");
-                s.settings_ui.open_select_key = if open {
-                    None
-                } else {
-                    Some("memory-generation-model".to_string())
-                };
-            })
-            .on_close(|s: &mut AppState| {
-                if s.settings_ui.open_select_key.as_deref() == Some("memory-generation-model") {
+        let gen_select = s.motion_tokens().build_select(
+            Select::new("memory-generation-model", &gen_refs)
+                .label("Memory generation model")
+                .appearance(SelectAppearance::Field)
+                .width(240.0)
+                .current(Some(current_gen_label))
+                .open(gen_open)
+                .on_toggle(|s: &mut AppState| {
+                    let open =
+                        s.settings_ui.open_select_key.as_deref() == Some("memory-generation-model");
+                    s.settings_ui.open_select_key = if open {
+                        None
+                    } else {
+                        Some("memory-generation-model".to_string())
+                    };
+                })
+                .on_close(|s: &mut AppState| {
+                    if s.settings_ui.open_select_key.as_deref() == Some("memory-generation-model") {
+                        s.settings_ui.open_select_key = None;
+                    }
+                })
+                .on_choose(move |s: &mut AppState, chosen, _tx| {
                     s.settings_ui.open_select_key = None;
-                }
-            })
-            .on_choose(move |s: &mut AppState, chosen, _tx| {
-                s.settings_ui.open_select_key = None;
-                let defaults = if let Some((val, _)) = gen_pairs.iter().find(|(_, l)| l == chosen) {
-                    json!({ "memoryGenerationModel": val })
-                } else {
-                    json!({ "clearMemoryGenerationModel": true })
-                };
-                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                    workspace_id: ws_id_gen.clone(),
-                    defaults,
-                }));
-            })
-            .build(k, &mut overlays);
+                    let defaults =
+                        if let Some((val, _)) = gen_pairs.iter().find(|(_, l)| l == chosen) {
+                            json!({ "memoryGenerationModel": val })
+                        } else {
+                            json!({ "clearMemoryGenerationModel": true })
+                        };
+                    s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                        workspace_id: ws_id_gen.clone(),
+                        defaults,
+                    }));
+                }),
+            k,
+            &mut overlays,
+        );
 
         adv_mem_section = adv_mem_section.child(
             SettingsRow::new("Memory generation model")
@@ -729,40 +737,46 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let si_model_pairs = model_choices.clone();
             let ws_si_model = ws_id.clone();
 
-            let si_model_select = Select::new("skill-improvement-model", &si_model_refs)
-                .label("Skill improvement model")
-                .appearance(SelectAppearance::Field)
-                .width(240.0)
-                .current(Some(si_model_cur))
-                .open(si_model_open)
-                .on_toggle(|s: &mut AppState| {
-                    let open =
-                        s.settings_ui.open_select_key.as_deref() == Some("skill-improvement-model");
-                    s.settings_ui.open_select_key = if open {
-                        None
-                    } else {
-                        Some("skill-improvement-model".to_string())
-                    };
-                })
-                .on_close(|s: &mut AppState| {
-                    if s.settings_ui.open_select_key.as_deref() == Some("skill-improvement-model") {
+            let si_model_select = s.motion_tokens().build_select(
+                Select::new("skill-improvement-model", &si_model_refs)
+                    .label("Skill improvement model")
+                    .appearance(SelectAppearance::Field)
+                    .width(240.0)
+                    .current(Some(si_model_cur))
+                    .open(si_model_open)
+                    .on_toggle(|s: &mut AppState| {
+                        let open = s.settings_ui.open_select_key.as_deref()
+                            == Some("skill-improvement-model");
+                        s.settings_ui.open_select_key = if open {
+                            None
+                        } else {
+                            Some("skill-improvement-model".to_string())
+                        };
+                    })
+                    .on_close(|s: &mut AppState| {
+                        if s.settings_ui.open_select_key.as_deref()
+                            == Some("skill-improvement-model")
+                        {
+                            s.settings_ui.open_select_key = None;
+                        }
+                    })
+                    .on_choose(move |s: &mut AppState, chosen, _tx| {
                         s.settings_ui.open_select_key = None;
-                    }
-                })
-                .on_choose(move |s: &mut AppState, chosen, _tx| {
-                    s.settings_ui.open_select_key = None;
-                    let defaults =
-                        if let Some((val, _)) = si_model_pairs.iter().find(|(_, l)| l == chosen) {
+                        let defaults = if let Some((val, _)) =
+                            si_model_pairs.iter().find(|(_, l)| l == chosen)
+                        {
                             json!({ "skillImprovementModel": val })
                         } else {
                             json!({ "clearSkillImprovementModel": true })
                         };
-                    s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                        workspace_id: ws_si_model.clone(),
-                        defaults,
-                    }));
-                })
-                .build(k, &mut overlays);
+                        s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                            workspace_id: ws_si_model.clone(),
+                            defaults,
+                        }));
+                    }),
+                k,
+                &mut overlays,
+            );
 
             si_section = si_section.child(
                 SettingsRow::new("Improvement model")
@@ -782,39 +796,44 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let si_scope_open =
                 s.settings_ui.open_select_key.as_deref() == Some("skill-improvement-scope");
             let ws_si_scope = ws_id.clone();
-            let si_scope_select = Select::new("skill-improvement-scope", &si_scope_opts)
-                .label("Skill improvement scope")
-                .appearance(SelectAppearance::Field)
-                .width(190.0)
-                .current(Some(si_scope_label))
-                .open(si_scope_open)
-                .on_toggle(|s: &mut AppState| {
-                    let open =
-                        s.settings_ui.open_select_key.as_deref() == Some("skill-improvement-scope");
-                    s.settings_ui.open_select_key = if open {
-                        None
-                    } else {
-                        Some("skill-improvement-scope".to_string())
-                    };
-                })
-                .on_close(|s: &mut AppState| {
-                    if s.settings_ui.open_select_key.as_deref() == Some("skill-improvement-scope") {
+            let si_scope_select = s.motion_tokens().build_select(
+                Select::new("skill-improvement-scope", &si_scope_opts)
+                    .label("Skill improvement scope")
+                    .appearance(SelectAppearance::Field)
+                    .width(190.0)
+                    .current(Some(si_scope_label))
+                    .open(si_scope_open)
+                    .on_toggle(|s: &mut AppState| {
+                        let open = s.settings_ui.open_select_key.as_deref()
+                            == Some("skill-improvement-scope");
+                        s.settings_ui.open_select_key = if open {
+                            None
+                        } else {
+                            Some("skill-improvement-scope".to_string())
+                        };
+                    })
+                    .on_close(|s: &mut AppState| {
+                        if s.settings_ui.open_select_key.as_deref()
+                            == Some("skill-improvement-scope")
+                        {
+                            s.settings_ui.open_select_key = None;
+                        }
+                    })
+                    .on_choose(move |s: &mut AppState, chosen, _tx| {
                         s.settings_ui.open_select_key = None;
-                    }
-                })
-                .on_choose(move |s: &mut AppState, chosen, _tx| {
-                    s.settings_ui.open_select_key = None;
-                    let val = if chosen == "All eligible skills" {
-                        "all"
-                    } else {
-                        "user"
-                    };
-                    s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                        workspace_id: ws_si_scope.clone(),
-                        defaults: json!({ "skillImprovementScope": val }),
-                    }));
-                })
-                .build(k, &mut overlays);
+                        let val = if chosen == "All eligible skills" {
+                            "all"
+                        } else {
+                            "user"
+                        };
+                        s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                            workspace_id: ws_si_scope.clone(),
+                            defaults: json!({ "skillImprovementScope": val }),
+                        }));
+                    }),
+                k,
+                &mut overlays,
+            );
 
             si_section = si_section.child(
                 SettingsRow::new("Improvement scope")
@@ -1294,30 +1313,34 @@ fn build_advanced_memory_section(
                 .trim()
                 .is_empty();
         let type_open = s.settings_ui.open_select_key.as_deref() == Some("advanced-memory-type");
-        let type_select = Select::new("advanced-memory-type", ADVANCED_MEMORY_TYPES)
-            .label("Memory record type")
-            .appearance(SelectAppearance::Field)
-            .width(180.0)
-            .current(Some(s.settings_ui.advanced_memory_type.as_str()))
-            .open(type_open)
-            .on_toggle(|s: &mut AppState| {
-                let open = s.settings_ui.open_select_key.as_deref() == Some("advanced-memory-type");
-                s.settings_ui.open_select_key = if open {
-                    None
-                } else {
-                    Some("advanced-memory-type".to_string())
-                };
-            })
-            .on_close(|s: &mut AppState| {
-                if s.settings_ui.open_select_key.as_deref() == Some("advanced-memory-type") {
+        let type_select = s.motion_tokens().build_select(
+            Select::new("advanced-memory-type", ADVANCED_MEMORY_TYPES)
+                .label("Memory record type")
+                .appearance(SelectAppearance::Field)
+                .width(180.0)
+                .current(Some(s.settings_ui.advanced_memory_type.as_str()))
+                .open(type_open)
+                .on_toggle(|s: &mut AppState| {
+                    let open =
+                        s.settings_ui.open_select_key.as_deref() == Some("advanced-memory-type");
+                    s.settings_ui.open_select_key = if open {
+                        None
+                    } else {
+                        Some("advanced-memory-type".to_string())
+                    };
+                })
+                .on_close(|s: &mut AppState| {
+                    if s.settings_ui.open_select_key.as_deref() == Some("advanced-memory-type") {
+                        s.settings_ui.open_select_key = None;
+                    }
+                })
+                .on_choose(|s: &mut AppState, chosen, _tx| {
                     s.settings_ui.open_select_key = None;
-                }
-            })
-            .on_choose(|s: &mut AppState, chosen, _tx| {
-                s.settings_ui.open_select_key = None;
-                s.settings_ui.advanced_memory_type = chosen.to_string();
-            })
-            .build(k, overlays);
+                    s.settings_ui.advanced_memory_type = chosen.to_string();
+                }),
+            k,
+            overlays,
+        );
 
         let ws_save = ws_id.to_string();
         let footer = row()
@@ -1694,64 +1717,72 @@ fn build_legacy_memory_section(
                 let scope_edit = entry_scope.to_string();
                 let id_del = entry.id.clone();
                 let scope_del = entry_scope.to_string();
-                item = item
-                    .child(
-                        col()
-                            .w_full()
-                            .px(12.0)
-                            .py(12.0)
-                            .radius(k.radius.md)
-                            .fill(t.elevated_bg)
-                            .child(
-                                text(entry.content.as_str())
-                                    .font(k.ty.ui)
-                                    .color(t.text_base)
-                                    .wrap(),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(8.0)
-                            .child(
-                                Button::new("Edit")
-                                    .variant(ButtonVariant::Outline)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(move |s: &mut AppState| {
-                                        let content = scoped_memory_entries(s, &ws_edit)
-                                            .into_iter()
-                                            .find(|e| {
-                                                let sc = if e.scope == "user" {
-                                                    "user"
-                                                } else {
-                                                    "workspace"
-                                                };
-                                                e.id == id_edit && sc == scope_edit
-                                            })
-                                            .map(|e| e.content)
-                                            .unwrap_or_default();
-                                        s.settings_ui.memory_editing_key = Some(id_edit.clone());
-                                        s.settings_ui.memory_editing_scope = scope_edit.clone();
-                                        s.settings_ui.memory_draft_scope = scope_edit.clone();
-                                        s.settings_ui.memory_key_edit =
-                                            TextEdit::new(id_edit.as_str());
-                                        s.settings_ui.memory_content_edit = TextEdit::new(content);
-                                        s.settings_ui.memory_dialog_open = true;
-                                    })
-                                    .build(k),
-                            )
-                            .child(
-                                Button::new("Delete")
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .icon(&icons::TRASH)
-                                    .on_press(move |s: &mut AppState| {
-                                        s.settings_ui.memory_delete_confirm =
-                                            Some((scope_del.clone(), id_del.clone()));
-                                    })
-                                    .build(k),
-                            ),
-                    );
+                item = item.child(
+                    col()
+                        .key(format!("legacy-mem-body:{entry_scope}:{}", entry.id))
+                        .w_full()
+                        .gap(8.0)
+                        .transition(s.motion_tokens().disclosure_body_transition())
+                        .child(
+                            col()
+                                .w_full()
+                                .px(12.0)
+                                .py(12.0)
+                                .radius(k.radius.md)
+                                .fill(t.elevated_bg)
+                                .child(
+                                    text(entry.content.as_str())
+                                        .font(k.ty.ui)
+                                        .color(t.text_base)
+                                        .wrap(),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .child(
+                                    Button::new("Edit")
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |s: &mut AppState| {
+                                            let content = scoped_memory_entries(s, &ws_edit)
+                                                .into_iter()
+                                                .find(|e| {
+                                                    let sc = if e.scope == "user" {
+                                                        "user"
+                                                    } else {
+                                                        "workspace"
+                                                    };
+                                                    e.id == id_edit && sc == scope_edit
+                                                })
+                                                .map(|e| e.content)
+                                                .unwrap_or_default();
+                                            s.settings_ui.memory_editing_key =
+                                                Some(id_edit.clone());
+                                            s.settings_ui.memory_editing_scope = scope_edit.clone();
+                                            s.settings_ui.memory_draft_scope = scope_edit.clone();
+                                            s.settings_ui.memory_key_edit =
+                                                TextEdit::new(id_edit.as_str());
+                                            s.settings_ui.memory_content_edit =
+                                                TextEdit::new(content);
+                                            s.settings_ui.memory_dialog_open = true;
+                                        })
+                                        .build(k),
+                                )
+                                .child(
+                                    Button::new("Delete")
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .icon(&icons::TRASH)
+                                        .on_press(move |s: &mut AppState| {
+                                            s.settings_ui.memory_delete_confirm =
+                                                Some((scope_del.clone(), id_del.clone()));
+                                        })
+                                        .build(k),
+                                ),
+                        ),
+                );
             }
             section = section.child(item);
         }
@@ -1769,35 +1800,39 @@ fn build_legacy_memory_section(
 
         let scope_options = ["Workspace", "Everywhere"];
         let scope_open = s.settings_ui.open_select_key.as_deref() == Some("legacy-memory-scope");
-        let scope_select = Select::new("legacy-memory-scope", &scope_options)
-            .label("Memory scope")
-            .appearance(SelectAppearance::Field)
-            .width(180.0)
-            .disabled(editing)
-            .current(Some(memory_scope_label(&active_scope)))
-            .open(scope_open)
-            .on_toggle(|s: &mut AppState| {
-                let open = s.settings_ui.open_select_key.as_deref() == Some("legacy-memory-scope");
-                s.settings_ui.open_select_key = if open {
-                    None
-                } else {
-                    Some("legacy-memory-scope".to_string())
-                };
-            })
-            .on_close(|s: &mut AppState| {
-                if s.settings_ui.open_select_key.as_deref() == Some("legacy-memory-scope") {
+        let scope_select = s.motion_tokens().build_select(
+            Select::new("legacy-memory-scope", &scope_options)
+                .label("Memory scope")
+                .appearance(SelectAppearance::Field)
+                .width(180.0)
+                .disabled(editing)
+                .current(Some(memory_scope_label(&active_scope)))
+                .open(scope_open)
+                .on_toggle(|s: &mut AppState| {
+                    let open =
+                        s.settings_ui.open_select_key.as_deref() == Some("legacy-memory-scope");
+                    s.settings_ui.open_select_key = if open {
+                        None
+                    } else {
+                        Some("legacy-memory-scope".to_string())
+                    };
+                })
+                .on_close(|s: &mut AppState| {
+                    if s.settings_ui.open_select_key.as_deref() == Some("legacy-memory-scope") {
+                        s.settings_ui.open_select_key = None;
+                    }
+                })
+                .on_choose(|s: &mut AppState, chosen, _tx| {
                     s.settings_ui.open_select_key = None;
-                }
-            })
-            .on_choose(|s: &mut AppState, chosen, _tx| {
-                s.settings_ui.open_select_key = None;
-                s.settings_ui.memory_draft_scope = if chosen == "Everywhere" {
-                    "user".to_string()
-                } else {
-                    "workspace".to_string()
-                };
-            })
-            .build(k, overlays);
+                    s.settings_ui.memory_draft_scope = if chosen == "Everywhere" {
+                        "user".to_string()
+                    } else {
+                        "workspace".to_string()
+                    };
+                }),
+            k,
+            overlays,
+        );
 
         let footer = row()
             .w_full()
@@ -1876,6 +1911,7 @@ fn build_legacy_memory_section(
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
+                    .scroll_edge_fade(12.0)
                     .child(
                         col()
                             .w_full()

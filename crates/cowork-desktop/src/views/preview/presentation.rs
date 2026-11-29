@@ -801,8 +801,10 @@ fn presentation_theme_sig(s: &AppState, t: &ThemeTokens) -> u64 {
         t.panel_bg.r.to_bits(),
         t.sidebar_bg.r.to_bits(),
         t.border_muted.a.to_bits(),
-        s.desktop_settings.reduced_transparency,
-        s.desktop_settings.high_contrast,
+        s.effective_reduced_transparency(),
+        s.effective_high_contrast(),
+        s.effective_reduce_motion(),
+        s.desktop_settings.motion_style,
         s.ui_scale.to_bits(),
     )
         .hash(&mut h);
@@ -1473,12 +1475,15 @@ fn build_thumbnail_tile(
         .child(slide_number_pill(idx, 4.0, 1.0, 4.0, t));
 
     let title = slide_display_title(slide, idx);
+    let motion = s.motion_tokens();
     let mut tile = col()
         .gap(4.0)
         .padding(5.0)
         .radius(6.0)
         .border(if active { 1.5 } else { 1.0 }, border_col)
         .fill(bg_col)
+        .motion(motion.effects.fast)
+        .frame_motion(rune::Anim::INSTANT)
         .focusable(true)
         .cursor(Cursor::Pointer)
         .role("button")
@@ -1500,7 +1505,7 @@ fn build_thumbnail_tile(
     } else {
         tile = tile.w_full();
     }
-    k.interactive_with(tile, t.hover, t.pressed)
+    motion.apply_tactile_press(k.interactive_with(tile, t.hover, t.pressed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1602,6 +1607,7 @@ fn build_deck_view(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(12.0)
                 .child(rows_stack),
         )
     };
@@ -1773,6 +1779,7 @@ fn build_memoized_grid_card(
             ))
             .child(slide_number_pill(idx, 5.0, 2.0, 6.0, t));
 
+        let motion = s.motion_tokens();
         let card = col()
             .grow(1.0)
             .shrink()
@@ -1782,6 +1789,8 @@ fn build_memoized_grid_card(
             .radius(8.0)
             .border(if active { 1.5 } else { 1.0 }, border_col)
             .fill(bg_col)
+            .motion(motion.effects.fast)
+            .frame_motion(rune::Anim::INSTANT)
             .focusable(true)
             .cursor(Cursor::Pointer)
             .role("button")
@@ -1799,7 +1808,7 @@ fn build_memoized_grid_card(
                     .truncate()
                     .w_full(),
             );
-        k.interactive_with(card, t.hover, t.pressed)
+        motion.apply_tactile_press(k.interactive_with(card, t.hover, t.pressed))
     })
 }
 
@@ -1884,6 +1893,7 @@ fn build_grid_view(
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .scroll_edge_fade(12.0)
             .child(grid_rows),
     )
 }

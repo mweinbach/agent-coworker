@@ -736,6 +736,13 @@ pub fn dispatch_menu_command_with_tx(state: &mut AppState, tx: &mut Tx, command_
 
     let handled = state.dispatch_menu_command_with_tx(tx, normalized);
     if handled {
+        if matches!(
+            normalized,
+            "toggle_sidebar" | "view.toggle_sidebar" | "view.toggle_show_menu_bar"
+        ) && !state.effective_reduce_motion()
+        {
+            tx.animated();
+        }
         if matches!(normalized, "open_updates" | "help.updates") {
             state.send_native(crate::actions::NativeCommand::CheckForUpdates);
         }

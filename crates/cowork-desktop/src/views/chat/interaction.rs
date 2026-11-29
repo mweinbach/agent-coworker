@@ -252,7 +252,8 @@ pub fn build_interaction_card(
     interaction_errors: &HashMap<String, String>,
 ) -> El {
     let ws_id = workspace_id.unwrap_or_default().to_string();
-    match interaction {
+    let motion = s.motion_tokens();
+    let card = match interaction {
         ChatInteraction::CommandApproval {
             request_id,
             item_id,
@@ -312,7 +313,9 @@ pub fn build_interaction_card(
             total,
             lookup_interaction_error(interaction_errors, request_id, item_id),
         ),
-    }
+    };
+    card.transition(motion.inline_card_transition())
+        .motion_intent(motion.overshoot_intent())
 }
 
 fn lookup_interaction_error<'a>(

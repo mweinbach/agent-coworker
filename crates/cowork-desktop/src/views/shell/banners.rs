@@ -101,6 +101,7 @@ pub fn build_primary_content(
         .min_h(0.0);
 
     if !top_banners.is_empty() {
+        let motion = s.motion_tokens();
         stack = stack.child(
             col()
                 .key("primary-top-banners")
@@ -108,6 +109,8 @@ pub fn build_primary_content(
                 .px(16.0)
                 .py(10.0)
                 .gap(8.0)
+                .transition(motion.banner_transition())
+                .motion_intent(motion.overshoot_intent())
                 .children(top_banners),
         );
     }
@@ -743,6 +746,7 @@ fn build_inline_file_preview(
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .scroll_edge_fade(12.0)
             .padding(12.0)
             .gap(8.0)
             .child(

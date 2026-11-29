@@ -381,13 +381,27 @@ pub fn build_task_view(
                         );
                     })
                     .build(k);
+                let motion = s.motion_tokens();
                 Some(
                     col()
                         .key("task-conversation")
                         .grow(1.0)
                         .min_w(0.0)
                         .min_h(0.0)
-                        .child(row().w_full().h(36.0).px(8.0).center_y().child(tabs))
+                        .fill(t.panel_bg)
+                        .transition(motion.section_grow_transition())
+                        .motion_intent(motion.overshoot_intent())
+                        .child(
+                            row()
+                                .key("task-conversation-tab-bar")
+                                .w_full()
+                                .h(36.0)
+                                .px(8.0)
+                                .center_y()
+                                .transition(motion.bar_reveal_transition(rune::Edge::Top))
+                                .motion_intent(motion.overshoot_intent())
+                                .child(tabs),
+                        )
                         .child(chat.content),
                 )
             } else {
@@ -526,6 +540,7 @@ fn build_task_create_card(
         .on_edit(|s: &mut AppState| &mut s.shell_ui.task_create_objective_edit)
         .build(k);
 
+    let motion = s.motion_tokens();
     let mut form = col()
         .key("task-create-card")
         .w_full()
@@ -534,6 +549,8 @@ fn build_task_create_card(
         .fill(t.card_bg)
         .border(1.0, t.accent)
         .gap(10.0)
+        .transition(motion.section_grow_transition())
+        .motion_intent(motion.overshoot_intent())
         .child(
             text("Create structured task")
                 .font(t.label)
@@ -1271,9 +1288,11 @@ fn artifact_review_card_version(s: &AppState, task: &TaskRecordView, t: &ThemeTo
     let mut h = DefaultHasher::new();
     (
         t.dark,
-        s.desktop_settings.reduced_transparency,
-        s.desktop_settings.high_contrast,
+        s.effective_reduced_transparency(),
+        s.effective_high_contrast(),
         std::mem::discriminant(&s.desktop_settings.accent_palette),
+        s.desktop_settings.motion_style,
+        s.effective_reduce_motion(),
         s.ui_scale.to_bits(),
         &task.summary.workspace_id,
         &task.summary.id,
@@ -2061,6 +2080,7 @@ fn build_active_artifact_detail(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(12.0)
                 .child(text(content).font(t.code).color(t.text_base).wrap()),
         );
     } else if selected_vid.is_some() {
@@ -2156,14 +2176,17 @@ fn build_work_graph_card(
         return None;
     }
 
+    let motion = s.motion_tokens();
     let collapsed = s.shell_ui.task_work_graph_collapsed;
     let ver = {
         let mut h = DefaultHasher::new();
         (
             t.dark,
-            s.desktop_settings.reduced_transparency,
-            s.desktop_settings.high_contrast,
+            s.effective_reduced_transparency(),
+            s.effective_high_contrast(),
             std::mem::discriminant(&s.desktop_settings.accent_palette),
+            s.desktop_settings.motion_style,
+            motion.reduced,
             s.ui_scale.to_bits(),
             collapsed,
             task.summary.completed_work_item_count,
@@ -2212,6 +2235,12 @@ fn build_work_graph_card(
             );
 
         if !collapsed {
+            let mut list = col()
+                .key("task-work-graph-body")
+                .w_full()
+                .gap(8.0)
+                .transition(motion.disclosure_body_transition())
+                .motion_intent(motion.overshoot_intent());
             for (idx, item) in items.iter().enumerate() {
                 let title = item
                     .get("title")
@@ -2222,7 +2251,7 @@ fn build_work_graph_card(
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("pending");
-                card = card.child(
+                list = list.child(
                     row()
                         .key(format!("task-wi-{idx}"))
                         .w_full()
@@ -2241,6 +2270,7 @@ fn build_work_graph_card(
                         .child(status_pill_for(k, t, status)),
                 );
             }
+            card = card.child(list);
         }
 
         card
@@ -2261,6 +2291,7 @@ fn build_task_inspector_sidebar(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .scroll_edge_fade(12.0)
         .padding(14.0)
         .gap(12.0)
         .fill(t.panel_bg);

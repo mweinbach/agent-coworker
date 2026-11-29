@@ -100,6 +100,34 @@ impl PaneAnimDeadline {
     }
 }
 
+/// Per-frame rendered shell state mirrored via interior mutability during `views::shell::view`
+/// so inline split-pane open/collapse springs, settled-closed unmounting, and route swaps stay
+/// accurate on every commit (not only viewport resizes that fire `root.on_layout_tx`).
+#[derive(Clone, Debug)]
+pub struct ShellRenderMirror {
+    pub last_route_view: Cell<Option<ViewId>>,
+    pub sidebar_last_rendered_open: Cell<bool>,
+    pub inspector_last_rendered_open: Cell<bool>,
+    pub sidebar_anim_until: Cell<Option<PaneAnimDeadline>>,
+    pub inspector_anim_until: Cell<Option<PaneAnimDeadline>>,
+    /// Suppresses starting a split-pane spring on the next commit (set when a viewport resize
+    /// crosses a breakpoint and `on_layout_tx` already requests `tx.instant()`).
+    pub suppress_pane_anim_once: Cell<bool>,
+}
+
+impl Default for ShellRenderMirror {
+    fn default() -> Self {
+        Self {
+            last_route_view: Cell::new(None),
+            sidebar_last_rendered_open: Cell::new(true),
+            inspector_last_rendered_open: Cell::new(false),
+            sidebar_anim_until: Cell::new(None),
+            inspector_anim_until: Cell::new(None),
+            suppress_pane_anim_once: Cell::new(false),
+        }
+    }
+}
+
 /// Ephemeral UI state owned by `views/shell` (wired onto `AppState` when Step 2 integrates it).
 #[derive(Clone)]
 pub struct ShellUiState {
@@ -162,11 +190,7 @@ pub struct ShellUiState {
     pub sidebar_rubber_band_width: Option<f32>,
     pub inspector_rubber_band_width: Option<f32>,
     pub os_accessibility: OsAccessibilityMirror,
-    pub sidebar_last_rendered_open: bool,
-    pub inspector_last_rendered_open: bool,
-    pub sidebar_anim_until: Option<PaneAnimDeadline>,
-    pub inspector_anim_until: Option<PaneAnimDeadline>,
-    pub last_route_view: Option<ViewId>,
+    pub render_mirror: ShellRenderMirror,
     pub sidebar_reorder_rev: u64,
     pub menu_bar: super::menu_bar::MenuBarUiState,
 }
@@ -347,11 +371,7 @@ impl Default for ShellUiState {
             sidebar_rubber_band_width: None,
             inspector_rubber_band_width: None,
             os_accessibility: OsAccessibilityMirror::default(),
-            sidebar_last_rendered_open: true,
-            inspector_last_rendered_open: false,
-            sidebar_anim_until: None,
-            inspector_anim_until: None,
-            last_route_view: None,
+            render_mirror: ShellRenderMirror::default(),
             sidebar_reorder_rev: 0,
             menu_bar: super::menu_bar::MenuBarUiState::default(),
         }

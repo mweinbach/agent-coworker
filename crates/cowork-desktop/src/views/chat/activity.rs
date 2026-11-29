@@ -195,12 +195,6 @@ fn build_live_group_header(
         )
     };
 
-    let chevron = if expanded {
-        &icons::CHEVRON_DOWN
-    } else {
-        &icons::CHEVRON_RIGHT
-    };
-
     let mut header = row()
         .key(format!("group-hdr:{}", group.id))
         .w_full()
@@ -261,7 +255,15 @@ fn build_live_group_header(
                 .color(t.text_faint),
         );
     }
-    header.child(icon(chevron, 13.0).color(t.text_muted))
+    header.child(
+        crate::views::disclosure_chevron(
+            &icons::CHEVRON_RIGHT,
+            expanded,
+            13.0,
+            k.motion.disclosure,
+        )
+        .color(t.text_muted),
+    )
 }
 
 fn build_completed_group_header(
@@ -550,22 +552,31 @@ fn build_reasoning_node(
             .clip_rounded(10.0)
             .child(trigger);
         if is_open && !sec.body.trim().is_empty() {
-            sec_col = sec_col.child(col().w_full().px(12.0).pb(10.0).pl(31.0).child(
-                desktop_markdown(
-                    k,
-                    t,
-                    &sec.body,
-                    &sec_key,
-                    true,
-                    *streaming && idx + 1 == total,
-                    s.effective_reduce_motion(),
-                    ctx.workspace_id,
-                    ctx.workspace_path,
-                    &[],
-                    ctx.external_cache.clone(),
-                    md_hooks.clone(),
-                ),
-            ));
+            let motion = s.motion_tokens();
+            sec_col = sec_col.child(
+                col()
+                    .key(format!("{sec_key}:body"))
+                    .w_full()
+                    .px(12.0)
+                    .pb(10.0)
+                    .pl(31.0)
+                    .transition(motion.disclosure_body_transition())
+                    .motion_intent(motion.overshoot_intent())
+                    .child(desktop_markdown(
+                        k,
+                        t,
+                        &sec.body,
+                        &sec_key,
+                        true,
+                        *streaming && idx + 1 == total,
+                        s.effective_reduce_motion(),
+                        ctx.workspace_id,
+                        ctx.workspace_path,
+                        &[],
+                        ctx.external_cache.clone(),
+                        md_hooks.clone(),
+                    )),
+            );
         }
         stack = stack.child(sec_col);
     }
@@ -761,9 +772,20 @@ fn build_tool_cluster_card(
         }
     }
 
-    let mut container = col().key(cluster_key).w_full().gap(6.0).child(trigger);
+    let mut container = col()
+        .key(cluster_key.clone())
+        .w_full()
+        .gap(6.0)
+        .child(trigger);
     if expanded {
-        let mut nested = col().w_full().pl(8.0).gap(6.0);
+        let motion = s.motion_tokens();
+        let mut nested = col()
+            .key(format!("{cluster_key}:body"))
+            .w_full()
+            .pl(8.0)
+            .gap(6.0)
+            .transition(motion.disclosure_body_transition())
+            .motion_intent(motion.overshoot_intent());
         for item in items {
             nested = nested.child(build_tool_card(s, k, t, item, ctx));
         }
@@ -1014,7 +1036,9 @@ fn build_tool_card(
         .child(hdr);
 
     if expanded {
+        let motion = s.motion_tokens();
         let mut details_col = col()
+            .key(format!("tool-details:{id}"))
             .w_full()
             .min_w(0.0)
             .gap(8.0)
@@ -1024,7 +1048,9 @@ fn build_tool_card(
             .fill(t.card_bg)
             .border(1.0, t.border_muted)
             .border_layout()
-            .clip_rounded(8.0);
+            .clip_rounded(8.0)
+            .transition(motion.disclosure_body_transition())
+            .motion_intent(motion.overshoot_intent());
 
         if let Some(err_msg) = error.as_deref().filter(|e| !e.trim().is_empty()) {
             details_col = details_col.child(

@@ -532,34 +532,38 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let select_open =
                 s.settings_ui.open_select_key.as_deref() == Some("behavior-settings-target");
 
-            let picker = Select::new("behavior-settings-target", &label_refs)
-                .label("Target workspace or chat")
-                .appearance(SelectAppearance::Field)
-                .width(220.0)
-                .current(current_label.as_deref())
-                .open(select_open)
-                .on_toggle(|s: &mut AppState| {
-                    let open = s.settings_ui.open_select_key.as_deref()
-                        == Some("behavior-settings-target");
-                    s.settings_ui.open_select_key = if open {
-                        None
-                    } else {
-                        Some("behavior-settings-target".to_string())
-                    };
-                })
-                .on_close(|s: &mut AppState| {
-                    if s.settings_ui.open_select_key.as_deref() == Some("behavior-settings-target")
-                    {
+            let picker = s.motion_tokens().build_select(
+                Select::new("behavior-settings-target", &label_refs)
+                    .label("Target workspace or chat")
+                    .appearance(SelectAppearance::Field)
+                    .width(220.0)
+                    .current(current_label.as_deref())
+                    .open(select_open)
+                    .on_toggle(|s: &mut AppState| {
+                        let open = s.settings_ui.open_select_key.as_deref()
+                            == Some("behavior-settings-target");
+                        s.settings_ui.open_select_key = if open {
+                            None
+                        } else {
+                            Some("behavior-settings-target".to_string())
+                        };
+                    })
+                    .on_close(|s: &mut AppState| {
+                        if s.settings_ui.open_select_key.as_deref()
+                            == Some("behavior-settings-target")
+                        {
+                            s.settings_ui.open_select_key = None;
+                        }
+                    })
+                    .on_choose(move |s: &mut AppState, chosen, _tx| {
                         s.settings_ui.open_select_key = None;
-                    }
-                })
-                .on_choose(move |s: &mut AppState, chosen, _tx| {
-                    s.settings_ui.open_select_key = None;
-                    if let Some((_, id)) = pairs.iter().find(|(lbl, _)| lbl == chosen) {
-                        s.dispatch(Action::Navigate(NavAction::SelectWorkspace(id.clone())));
-                    }
-                })
-                .build(k, &mut overlays);
+                        if let Some((_, id)) = pairs.iter().find(|(lbl, _)| lbl == chosen) {
+                            s.dispatch(Action::Navigate(NavAction::SelectWorkspace(id.clone())));
+                        }
+                    }),
+                k,
+                &mut overlays,
+            );
             target_row = target_row.control(picker);
         }
 
@@ -669,36 +673,41 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         s.settings_ui.open_select_key.as_deref() == Some("behavior-tool-calling-strategy");
     let ws_id_strat = ws_id.clone();
     let tc_strat = tc.clone();
-    let strategy_select = Select::new("behavior-tool-calling-strategy", &strategy_labels)
-        .label("Execution strategy")
-        .appearance(SelectAppearance::Field)
-        .width(230.0)
-        .current(Some(strategy_label(&tc.strategy)))
-        .open(strategy_open)
-        .on_toggle(|s: &mut AppState| {
-            let open =
-                s.settings_ui.open_select_key.as_deref() == Some("behavior-tool-calling-strategy");
-            s.settings_ui.open_select_key = if open {
-                None
-            } else {
-                Some("behavior-tool-calling-strategy".to_string())
-            };
-        })
-        .on_close(|s: &mut AppState| {
-            if s.settings_ui.open_select_key.as_deref() == Some("behavior-tool-calling-strategy") {
+    let strategy_select = s.motion_tokens().build_select(
+        Select::new("behavior-tool-calling-strategy", &strategy_labels)
+            .label("Execution strategy")
+            .appearance(SelectAppearance::Field)
+            .width(230.0)
+            .current(Some(strategy_label(&tc.strategy)))
+            .open(strategy_open)
+            .on_toggle(|s: &mut AppState| {
+                let open = s.settings_ui.open_select_key.as_deref()
+                    == Some("behavior-tool-calling-strategy");
+                s.settings_ui.open_select_key = if open {
+                    None
+                } else {
+                    Some("behavior-tool-calling-strategy".to_string())
+                };
+            })
+            .on_close(|s: &mut AppState| {
+                if s.settings_ui.open_select_key.as_deref()
+                    == Some("behavior-tool-calling-strategy")
+                {
+                    s.settings_ui.open_select_key = None;
+                }
+            })
+            .on_choose(move |s: &mut AppState, chosen, _tx| {
                 s.settings_ui.open_select_key = None;
-            }
-        })
-        .on_choose(move |s: &mut AppState, chosen, _tx| {
-            s.settings_ui.open_select_key = None;
-            let mut next = tc_strat.clone();
-            next.strategy = strategy_from_label(chosen).to_string();
-            s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                workspace_id: ws_id_strat.clone(),
-                defaults: build_tool_calling_patch(&next),
-            }));
-        })
-        .build(k, &mut overlays);
+                let mut next = tc_strat.clone();
+                next.strategy = strategy_from_label(chosen).to_string();
+                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                    workspace_id: ws_id_strat.clone(),
+                    defaults: build_tool_calling_patch(&next),
+                }));
+            }),
+        k,
+        &mut overlays,
+    );
 
     let strategy_row = SettingsRow::new("Execution strategy")
         .description(
@@ -1094,61 +1103,66 @@ fn models_defaults_sections_inner(
     let prov_open = s.settings_ui.open_select_key.as_deref() == Some("models-default-provider");
     let ws_prov = ws_id.clone();
     let rm_prov = routing_mode.clone();
-    let prov_select = Select::new("models-default-provider", &provider_label_refs)
-        .label("Default chat provider")
-        .appearance(SelectAppearance::Field)
-        .width(240.0)
-        .current(Some(active_provider_entry.name.as_str()))
-        .open(prov_open)
-        .on_toggle(|s: &mut AppState| {
-            let open = s.settings_ui.open_select_key.as_deref() == Some("models-default-provider");
-            s.settings_ui.open_select_key = if open {
-                None
-            } else {
-                Some("models-default-provider".to_string())
-            };
-        })
-        .on_close(|s: &mut AppState| {
-            if s.settings_ui.open_select_key.as_deref() == Some("models-default-provider") {
-                s.settings_ui.open_select_key = None;
-            }
-        })
-        .on_choose(move |s: &mut AppState, chosen, _tx| {
-            s.settings_ui.open_select_key = None;
-            if let Some((_, pid, first_m)) = provider_pairs.iter().find(|(lbl, _, _)| lbl == chosen)
-            {
-                let next_default = s
-                    .default_model_by_provider
-                    .get(pid)
-                    .cloned()
-                    .filter(|m| !m.trim().is_empty())
-                    .or_else(|| first_m.clone())
-                    .unwrap_or_default();
-                let mut patch = serde_json::Map::new();
-                patch.insert("defaultProvider".to_string(), Value::String(pid.clone()));
-                if !next_default.is_empty() {
-                    patch.insert(
-                        "defaultModel".to_string(),
-                        Value::String(next_default.clone()),
-                    );
-                    patch.insert(
-                        "defaultPreferredChildModel".to_string(),
-                        Value::String(next_default.clone()),
-                    );
-                    if rm_prov == "same-provider" {
-                        patch.insert(
-                            "defaultPreferredChildModelRef".to_string(),
-                            Value::String(format!("{pid}:{next_default}")),
-                        );
-                    }
+    let prov_select = s.motion_tokens().build_select(
+        Select::new("models-default-provider", &provider_label_refs)
+            .label("Default chat provider")
+            .appearance(SelectAppearance::Field)
+            .width(240.0)
+            .current(Some(active_provider_entry.name.as_str()))
+            .open(prov_open)
+            .on_toggle(|s: &mut AppState| {
+                let open =
+                    s.settings_ui.open_select_key.as_deref() == Some("models-default-provider");
+                s.settings_ui.open_select_key = if open {
+                    None
+                } else {
+                    Some("models-default-provider".to_string())
+                };
+            })
+            .on_close(|s: &mut AppState| {
+                if s.settings_ui.open_select_key.as_deref() == Some("models-default-provider") {
+                    s.settings_ui.open_select_key = None;
                 }
-                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                    workspace_id: ws_prov.clone(),
-                    defaults: Value::Object(patch),
-                }));
-            }
-        })
-        .build(k, overlays);
+            })
+            .on_choose(move |s: &mut AppState, chosen, _tx| {
+                s.settings_ui.open_select_key = None;
+                if let Some((_, pid, first_m)) =
+                    provider_pairs.iter().find(|(lbl, _, _)| lbl == chosen)
+                {
+                    let next_default = s
+                        .default_model_by_provider
+                        .get(pid)
+                        .cloned()
+                        .filter(|m| !m.trim().is_empty())
+                        .or_else(|| first_m.clone())
+                        .unwrap_or_default();
+                    let mut patch = serde_json::Map::new();
+                    patch.insert("defaultProvider".to_string(), Value::String(pid.clone()));
+                    if !next_default.is_empty() {
+                        patch.insert(
+                            "defaultModel".to_string(),
+                            Value::String(next_default.clone()),
+                        );
+                        patch.insert(
+                            "defaultPreferredChildModel".to_string(),
+                            Value::String(next_default.clone()),
+                        );
+                        if rm_prov == "same-provider" {
+                            patch.insert(
+                                "defaultPreferredChildModelRef".to_string(),
+                                Value::String(format!("{pid}:{next_default}")),
+                            );
+                        }
+                    }
+                    s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                        workspace_id: ws_prov.clone(),
+                        defaults: Value::Object(patch),
+                    }));
+                }
+            }),
+        k,
+        overlays,
+    );
 
     let mut model_opts = provider_models.clone();
     if !default_model.is_empty() && !model_opts.iter().any(|m| m == &default_model) {
@@ -1164,63 +1178,66 @@ fn models_defaults_sections_inner(
         .clone()
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| default_model.clone());
-    let model_select = Select::new("models-default-model", &model_refs)
-        .label("Default chat model")
-        .appearance(SelectAppearance::Field)
-        .width(240.0)
-        .current((!default_model.is_empty()).then_some(default_model.as_str()))
-        .disabled(model_opts.is_empty())
-        .open(mod_open)
-        .on_toggle(|s: &mut AppState| {
-            let open = s.settings_ui.open_select_key.as_deref() == Some("models-default-model");
-            s.settings_ui.open_select_key = if open {
-                None
-            } else {
-                Some("models-default-model".to_string())
-            };
-        })
-        .on_close(|s: &mut AppState| {
-            if s.settings_ui.open_select_key.as_deref() == Some("models-default-model") {
+    let model_select = s.motion_tokens().build_select(
+        Select::new("models-default-model", &model_refs)
+            .label("Default chat model")
+            .appearance(SelectAppearance::Field)
+            .width(240.0)
+            .current((!default_model.is_empty()).then_some(default_model.as_str()))
+            .disabled(model_opts.is_empty())
+            .open(mod_open)
+            .on_toggle(|s: &mut AppState| {
+                let open = s.settings_ui.open_select_key.as_deref() == Some("models-default-model");
+                s.settings_ui.open_select_key = if open {
+                    None
+                } else {
+                    Some("models-default-model".to_string())
+                };
+            })
+            .on_close(|s: &mut AppState| {
+                if s.settings_ui.open_select_key.as_deref() == Some("models-default-model") {
+                    s.settings_ui.open_select_key = None;
+                }
+            })
+            .on_choose(move |s: &mut AppState, chosen, _tx| {
                 s.settings_ui.open_select_key = None;
-            }
-        })
-        .on_choose(move |s: &mut AppState, chosen, _tx| {
-            s.settings_ui.open_select_key = None;
-            let next_child = if child_m.is_empty() {
-                chosen.to_string()
-            } else {
-                child_m.clone()
-            };
-            let mut patch = serde_json::Map::new();
-            if !pid_mod.trim().is_empty() {
-                patch.insert(
-                    "defaultProvider".to_string(),
-                    Value::String(pid_mod.clone()),
-                );
-            }
-            patch.insert(
-                "defaultModel".to_string(),
-                Value::String(chosen.to_string()),
-            );
-            if rm_mod == "same-provider" {
-                patch.insert(
-                    "defaultPreferredChildModel".to_string(),
-                    Value::String(next_child.clone()),
-                );
+                let next_child = if child_m.is_empty() {
+                    chosen.to_string()
+                } else {
+                    child_m.clone()
+                };
+                let mut patch = serde_json::Map::new();
                 if !pid_mod.trim().is_empty() {
                     patch.insert(
-                        "defaultPreferredChildModelRef".to_string(),
-                        Value::String(format!("{pid_mod}:{next_child}")),
+                        "defaultProvider".to_string(),
+                        Value::String(pid_mod.clone()),
                     );
                 }
-            }
-            let defaults = Value::Object(patch);
-            s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                workspace_id: ws_mod.clone(),
-                defaults,
-            }));
-        })
-        .build(k, overlays);
+                patch.insert(
+                    "defaultModel".to_string(),
+                    Value::String(chosen.to_string()),
+                );
+                if rm_mod == "same-provider" {
+                    patch.insert(
+                        "defaultPreferredChildModel".to_string(),
+                        Value::String(next_child.clone()),
+                    );
+                    if !pid_mod.trim().is_empty() {
+                        patch.insert(
+                            "defaultPreferredChildModelRef".to_string(),
+                            Value::String(format!("{pid_mod}:{next_child}")),
+                        );
+                    }
+                }
+                let defaults = Value::Object(patch);
+                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                    workspace_id: ws_mod.clone(),
+                    defaults,
+                }));
+            }),
+        k,
+        overlays,
+    );
 
     let primary_row = row()
         .w_full()
@@ -1264,47 +1281,51 @@ fn models_defaults_sections_inner(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| default_model.clone());
 
-    let source_select = Select::new("models-subagent-source", &source_labels)
-        .label("Subagent model source")
-        .appearance(SelectAppearance::Field)
-        .width(240.0)
-        .current(Some(current_source_label))
-        .open(src_open)
-        .on_toggle(|s: &mut AppState| {
-            let open = s.settings_ui.open_select_key.as_deref() == Some("models-subagent-source");
-            s.settings_ui.open_select_key = if open {
-                None
-            } else {
-                Some("models-subagent-source".to_string())
-            };
-        })
-        .on_close(|s: &mut AppState| {
-            if s.settings_ui.open_select_key.as_deref() == Some("models-subagent-source") {
+    let source_select = s.motion_tokens().build_select(
+        Select::new("models-subagent-source", &source_labels)
+            .label("Subagent model source")
+            .appearance(SelectAppearance::Field)
+            .width(240.0)
+            .current(Some(current_source_label))
+            .open(src_open)
+            .on_toggle(|s: &mut AppState| {
+                let open =
+                    s.settings_ui.open_select_key.as_deref() == Some("models-subagent-source");
+                s.settings_ui.open_select_key = if open {
+                    None
+                } else {
+                    Some("models-subagent-source".to_string())
+                };
+            })
+            .on_close(|s: &mut AppState| {
+                if s.settings_ui.open_select_key.as_deref() == Some("models-subagent-source") {
+                    s.settings_ui.open_select_key = None;
+                }
+            })
+            .on_choose(move |s: &mut AppState, chosen, _tx| {
                 s.settings_ui.open_select_key = None;
-            }
-        })
-        .on_choose(move |s: &mut AppState, chosen, _tx| {
-            s.settings_ui.open_select_key = None;
-            let next_mode = if chosen == "Any connected provider" {
-                "cross-provider-allowlist"
-            } else {
-                "same-provider"
-            };
-            let defaults = if next_mode == "same-provider" && !fallback_child.is_empty() {
-                json!({
-                    "defaultChildModelRoutingMode": next_mode,
-                    "defaultPreferredChildModel": fallback_child,
-                    "defaultPreferredChildModelRef": format!("{pid_src}:{fallback_child}"),
-                })
-            } else {
-                json!({ "defaultChildModelRoutingMode": next_mode })
-            };
-            s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                workspace_id: ws_src.clone(),
-                defaults,
-            }));
-        })
-        .build(k, overlays);
+                let next_mode = if chosen == "Any connected provider" {
+                    "cross-provider-allowlist"
+                } else {
+                    "same-provider"
+                };
+                let defaults = if next_mode == "same-provider" && !fallback_child.is_empty() {
+                    json!({
+                        "defaultChildModelRoutingMode": next_mode,
+                        "defaultPreferredChildModel": fallback_child,
+                        "defaultPreferredChildModelRef": format!("{pid_src}:{fallback_child}"),
+                    })
+                } else {
+                    json!({ "defaultChildModelRoutingMode": next_mode })
+                };
+                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                    workspace_id: ws_src.clone(),
+                    defaults,
+                }));
+            }),
+        k,
+        overlays,
+    );
 
     let subagent_secondary: El = if routing_mode == "same-provider" {
         let cur_child = ws
@@ -1316,38 +1337,42 @@ fn models_defaults_sections_inner(
             s.settings_ui.open_select_key.as_deref() == Some("models-subagent-preferred");
         let ws_ch = ws_id.clone();
         let pid_ch = current_provider_id;
-        let child_select = Select::new("models-subagent-preferred", &model_refs)
-            .label("Preferred subagent model")
-            .appearance(SelectAppearance::Field)
-            .width(240.0)
-            .current((!cur_child.is_empty()).then_some(cur_child.as_str()))
-            .disabled(model_opts.is_empty())
-            .open(child_open)
-            .on_toggle(|s: &mut AppState| {
-                let open =
-                    s.settings_ui.open_select_key.as_deref() == Some("models-subagent-preferred");
-                s.settings_ui.open_select_key = if open {
-                    None
-                } else {
-                    Some("models-subagent-preferred".to_string())
-                };
-            })
-            .on_close(|s: &mut AppState| {
-                if s.settings_ui.open_select_key.as_deref() == Some("models-subagent-preferred") {
+        let child_select = s.motion_tokens().build_select(
+            Select::new("models-subagent-preferred", &model_refs)
+                .label("Preferred subagent model")
+                .appearance(SelectAppearance::Field)
+                .width(240.0)
+                .current((!cur_child.is_empty()).then_some(cur_child.as_str()))
+                .disabled(model_opts.is_empty())
+                .open(child_open)
+                .on_toggle(|s: &mut AppState| {
+                    let open = s.settings_ui.open_select_key.as_deref()
+                        == Some("models-subagent-preferred");
+                    s.settings_ui.open_select_key = if open {
+                        None
+                    } else {
+                        Some("models-subagent-preferred".to_string())
+                    };
+                })
+                .on_close(|s: &mut AppState| {
+                    if s.settings_ui.open_select_key.as_deref() == Some("models-subagent-preferred")
+                    {
+                        s.settings_ui.open_select_key = None;
+                    }
+                })
+                .on_choose(move |s: &mut AppState, chosen, _tx| {
                     s.settings_ui.open_select_key = None;
-                }
-            })
-            .on_choose(move |s: &mut AppState, chosen, _tx| {
-                s.settings_ui.open_select_key = None;
-                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                    workspace_id: ws_ch.clone(),
-                    defaults: json!({
-                        "defaultPreferredChildModel": chosen,
-                        "defaultPreferredChildModelRef": format!("{pid_ch}:{chosen}"),
-                    }),
-                }));
-            })
-            .build(k, overlays);
+                    s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                        workspace_id: ws_ch.clone(),
+                        defaults: json!({
+                            "defaultPreferredChildModel": chosen,
+                            "defaultPreferredChildModelRef": format!("{pid_ch}:{chosen}"),
+                        }),
+                    }));
+                }),
+            k,
+            overlays,
+        );
 
         col()
             .grow(1.0)

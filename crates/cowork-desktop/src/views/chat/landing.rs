@@ -138,6 +138,8 @@ fn build_workspace_target_picker(
         &icons::MESSAGE_SQUARE
     };
 
+    let motion = s.motion_tokens();
+    let is_open = s.chat_ui.landing_target_open;
     let trigger = row()
         .key("landing-target-trigger")
         .items_center()
@@ -145,25 +147,44 @@ fn build_workspace_target_picker(
         .px(8.0)
         .py(5.0)
         .radius(8.0)
-        .fill(rune::Color::TRANSPARENT)
+        .fill(if is_open {
+            t.hover
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .motion(motion.effects.fast)
+        .frame_motion(rune::Anim::INSTANT)
         .focusable(true)
         .cursor(Cursor::Pointer)
+        .expanded(is_open)
         .help("Select workspace target")
         .on_press(|s: &mut AppState| {
             s.chat_ui.landing_target_open = !s.chat_ui.landing_target_open;
         })
-        .child(icon(leading_glyph, 13.0).color(t.text_muted))
+        .child(
+            icon(leading_glyph, 13.0)
+                .key("landing-target-icon")
+                .color(t.text_muted),
+        )
         .child(
             text(display_label)
+                .key("landing-target-label")
                 .font(k.ty.small_medium)
                 .color(t.text_base)
                 .max_w(220.0)
                 .truncate(),
         )
-        .child(icon(k.glyph.chevron_down, 12.0).color(t.text_faint));
-    let trigger = k.interactive_with(trigger, t.hover, t.pressed);
+        .child(
+            icon(k.glyph.chevron_down, 12.0)
+                .key("landing-target-chevron")
+                .color(t.text_faint)
+                .rotate(if is_open { std::f32::consts::PI } else { 0.0 })
+                .rotate_motion(k.motion.disclosure)
+                .motion_intent(motion.overshoot_intent()),
+        );
+    let trigger = motion.apply_tactile_press(k.interactive_with(trigger, t.hover, t.pressed));
 
-    if s.chat_ui.landing_target_open {
+    if is_open {
         let mut items: Vec<PopupItem> = Vec::new();
         for ws in s
             .resolve_workspace_display_targets()
@@ -217,6 +238,7 @@ fn build_workspace_target_picker(
                 }
             })
             .build(k, overlays);
+        motion.polish_pushed_popover(overlays, false);
     }
 
     trigger
@@ -324,6 +346,7 @@ fn build_starter_prompts(
                 }));
             });
         let card = k.interactive_with(card, t.hover, t.pressed);
+        let card = card.press_scale(0.98).scale_motion(k.motion.control);
 
         cards.push(card);
     }

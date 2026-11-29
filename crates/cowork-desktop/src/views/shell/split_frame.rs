@@ -1,6 +1,8 @@
 //! Full-bleed desktop split shell replacing inset card chrome so panes meet window edges cleanly.
 
-use rune::{Anim, Color, Cursor, El, Phase, Spring, Transition, Tx, col, el, row};
+use std::cell::Cell;
+
+use rune::{Align, Anim, Color, Cursor, El, Phase, Side, Spring, Transition, Tx, col, el, row};
 use rune_kit::shell::{PaneState, SIDEBAR};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 
@@ -80,6 +82,71 @@ impl ShellToolbar {
                     .children(self.trailing),
             )
     }
+
+    /// Builds a window-spanning transparent toolbar band whose leading cluster (chat title,
+    /// inline menu strip, busy pill) tracks `anchor_key`'s live drawn trailing edge 1:1 at
+    /// `TOOLBAR_EDGE_PAD` points away and clamps cleanly at `min_leading_x` beside the pinned
+    /// sidebar toggle/nav cluster without lagging or colliding during collapse/expand animations.
+    fn build_anchored(self, min_leading_x: f32, anchor_key: &str) -> El {
+        // `El::anchored_in` insets its boundary by 8 pt on every side (`MARGIN`), so offsetting
+        // `toolbar-title-bounds` left by 8 pt puts `left_min` at `min_leading_x` and `right_max`
+        // 8 pt before the trailing controls.
+        const ANCHOR_MARGIN: f32 = 8.0;
+        let left_reserve = (min_leading_x - ANCHOR_MARGIN).max(0.0);
+        let leading = row()
+            .key("leading")
+            .w_full()
+            .h(32.0)
+            .gap(4.0)
+            .center_y()
+            .shrink()
+            .min_w(0.0)
+            .window_drag()
+            .children(self.leading)
+            .anchored_fit(anchor_key, Side::Right, Align::Center, TOOLBAR_EDGE_PAD)
+            .anchored_in("toolbar-title-bounds");
+
+        let title_bounds = el()
+            .key("toolbar-title-bounds")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(
+                el().key("toolbar-title-inner")
+                    .pin(
+                        Some(ANCHOR_MARGIN),
+                        Some(0.0),
+                        Some(ANCHOR_MARGIN),
+                        Some(0.0),
+                    )
+                    .clip_soft(0.0)
+                    .child(leading),
+            );
+
+        row()
+            .key("toolbar")
+            .role("toolbar")
+            .pin(Some(0.0), Some(0.0), Some(0.0), None)
+            .h(TOOLBAR_HEIGHT)
+            .pr(TOOLBAR_EDGE_PAD)
+            .center_y()
+            .window_drag()
+            .child(
+                el().key("toolbar-cluster-reserve")
+                    .w(left_reserve)
+                    .h_full()
+                    .a11y_hidden()
+                    .inert(),
+            )
+            .child(title_bounds)
+            .child(
+                row()
+                    .key("trailing")
+                    .gap(4.0)
+                    .center_y()
+                    .children(self.trailing),
+            )
+    }
 }
 
 impl Default for ShellToolbar {
@@ -87,6 +154,8 @@ impl Default for ShellToolbar {
         Self::new()
     }
 }
+
+type AnimDeadlineAccess = fn(&AppState) -> &Cell<Option<PaneAnimDeadline>>;
 
 struct SplitPaneSpec {
     state: PaneState,
@@ -100,7 +169,7 @@ struct SplitPaneSpec {
     drag_start: fn(&mut AppState) -> &mut Option<f32>,
     velocity_access: Option<fn(&mut AppState) -> &mut VelocityTracker>,
     rubber_band_access: Option<fn(&mut AppState) -> &mut Option<f32>>,
-    anim_deadline_access: Option<fn(&mut AppState) -> &mut Option<PaneAnimDeadline>>,
+    anim_deadline_access: Option<AnimDeadlineAccess>,
 }
 
 /// Full-bleed split window shell without inset frame padding or nested corner radii.
@@ -113,10 +182,8 @@ pub struct FullBleedSplit {
     show_toggle: bool,
     unread: bool,
     toggle_shortcut: Option<String>,
-    reduced_motion: bool,
+    motion: MotionTokens,
     spring: Spring,
-    effects_fast: Spring,
-    interactive_spring: Spring,
     sidebar_vibrancy: Option<f32>,
     sidebar_nav: Vec<El>,
 }
@@ -133,10 +200,8 @@ impl FullBleedSplit {
             show_toggle: true,
             unread: false,
             toggle_shortcut: None,
-            reduced_motion: false,
+            motion: crate::motion::EXPRESSIVE,
             spring: crate::motion::PANE,
-            effects_fast: crate::motion::EXPRESSIVE.effects.fast,
-            interactive_spring: crate::motion::EXPRESSIVE.spatial.interactive,
             sidebar_vibrancy: None,
             sidebar_nav: Vec::new(),
         }
@@ -198,7 +263,7 @@ impl FullBleedSplit {
         allow_flick_collapse: bool,
         velocity_access: fn(&mut AppState) -> &mut VelocityTracker,
         rubber_band_access: fn(&mut AppState) -> &mut Option<f32>,
-        anim_deadline_access: fn(&mut AppState) -> &mut Option<PaneAnimDeadline>,
+        anim_deadline_access: AnimDeadlineAccess,
     ) -> Self {
         if let Some(sb) = &mut self.sidebar {
             sb.rubber_band_width = rubber_band_width;
@@ -261,7 +326,7 @@ impl FullBleedSplit {
         allow_flick_collapse: bool,
         velocity_access: fn(&mut AppState) -> &mut VelocityTracker,
         rubber_band_access: fn(&mut AppState) -> &mut Option<f32>,
-        anim_deadline_access: fn(&mut AppState) -> &mut Option<PaneAnimDeadline>,
+        anim_deadline_access: AnimDeadlineAccess,
     ) -> Self {
         if let Some(insp) = &mut self.inspector {
             insp.rubber_band_width = rubber_band_width;
@@ -309,18 +374,16 @@ impl FullBleedSplit {
         self
     }
 
-    /// Configures active physics tokens (Effects S-curve dot fade, interactive rebound, and
-    /// Reduce Motion state) for the split frame.
+    /// Configures active physics tokens (Effects S-curve dot fade, interactive rebound, pane
+    /// content entrance morph, and Reduce Motion state) for the split frame.
     pub fn motion_tokens(mut self, tokens: MotionTokens) -> Self {
-        self.reduced_motion = tokens.reduced;
-        self.effects_fast = tokens.effects.fast;
-        self.interactive_spring = tokens.spatial.interactive;
+        self.motion = tokens;
         self
     }
 
     /// Disables pane open/collapse spring motion when Reduce Motion is active.
     pub fn reduced_motion(mut self, reduced: bool) -> Self {
-        self.reduced_motion = reduced;
+        self.motion = MotionTokens::resolve(self.motion.style, reduced);
         self
     }
 
@@ -332,25 +395,26 @@ impl FullBleedSplit {
 
     /// Builds the full-bleed split view tree.
     pub fn build(mut self, k: &Kit) -> El {
-        let width_spring = if self.reduced_motion {
+        let motion = self.motion;
+        let width_spring = if motion.reduced {
             Spring::NONE
         } else {
             self.spring
         };
-        let fade_anim: Anim = if self.reduced_motion {
+        let fade_anim: Anim = if motion.reduced {
             Anim::INSTANT
         } else {
             width_spring.into()
         };
-        let dot_fade: Anim = if self.reduced_motion {
+        let dot_fade: Anim = if motion.reduced {
             Anim::INSTANT
         } else {
-            self.effects_fast.into()
+            motion.effects.fast.into()
         };
-        let interactive_spring = if self.reduced_motion {
+        let interactive_spring = if motion.reduced {
             Spring::NONE
         } else {
-            self.interactive_spring
+            motion.spatial.interactive
         };
 
         let collapsed_toggle_x = if self.titlebar_inset > 0.0 {
@@ -377,11 +441,12 @@ impl FullBleedSplit {
             )
         });
 
+        let min_title_x = collapsed_toggle_x + cluster_width + TOGGLE_CONTENT_GAP;
         let toolbar_pl = if toggle_visible {
             if sidebar_open {
                 TOOLBAR_EDGE_PAD
             } else {
-                collapsed_toggle_x + cluster_width + TOGGLE_CONTENT_GAP
+                min_title_x
             }
         } else if has_sidebar {
             TOOLBAR_EDGE_PAD
@@ -399,6 +464,7 @@ impl FullBleedSplit {
                 "sidebar-pane",
                 sb,
                 true,
+                motion,
                 width_spring,
                 interactive_spring,
                 fade_anim,
@@ -411,6 +477,7 @@ impl FullBleedSplit {
                 "inspector-pane",
                 insp,
                 false,
+                motion,
                 width_spring,
                 interactive_spring,
                 fade_anim,
@@ -419,7 +486,24 @@ impl FullBleedSplit {
             )
         });
 
-        let toolbar_el = self.toolbar.build(toolbar_pl, width_spring);
+        let (main_toolbar_el, shell_toolbar_el) = if toggle_visible {
+            (
+                el().key("toolbar-spacer")
+                    .w_full()
+                    .h(TOOLBAR_HEIGHT)
+                    .window_drag()
+                    .a11y_hidden(),
+                Some(
+                    self.toolbar
+                        .build_anchored(min_title_x, "sidebar-toolbar-anchor"),
+                ),
+            )
+        } else {
+            (self.toolbar.build(toolbar_pl, width_spring), None)
+        };
+        // Omit `.hold_landing_width()`: `main-pane`'s full-width child stays at `local.x == 0`,
+        // so landing holds compute a `0` offset while snapping the entire chat feed and composer
+        // on frame 0 instead of gliding in lockstep with the sidebar and right inspector.
         let main_pane = col()
             .key("main-pane")
             .role("main")
@@ -428,7 +512,6 @@ impl FullBleedSplit {
             .min_h(0.0)
             .h_full()
             .motion(width_spring)
-            .hold_landing_width()
             .child(self.main.grow(1.0).min_h(0.0));
 
         let mut below = row()
@@ -453,7 +536,7 @@ impl FullBleedSplit {
             .h_full()
             .fill(k.c.bg_base)
             .motion(width_spring)
-            .child(toolbar_el)
+            .child(main_toolbar_el)
             .child(below);
 
         // `split` always spans the full viewport; omit `width_spring` so OS window resizes never lag.
@@ -475,6 +558,9 @@ impl FullBleedSplit {
             .h_full()
             .fill(root_fill)
             .child(split.child(main_column));
+        if let Some(toolbar) = shell_toolbar_el {
+            root = root.child(toolbar);
+        }
         if let Some(toggle) = floating_toggle {
             root = root.child(toggle);
         }
@@ -541,6 +627,7 @@ fn build_pane_slot(
     key: &'static str,
     pane: SplitPaneSpec,
     leading: bool,
+    motion: MotionTokens,
     width_spring: Spring,
     interactive_spring: Spring,
     fade_anim: Anim,
@@ -563,6 +650,14 @@ fn build_pane_slot(
     };
     let sign = if leading { 1.0 } else { -1.0 };
 
+    let slot_corners = if motion.reduced || open || pane.dragging {
+        [0.0; 4]
+    } else if leading {
+        [0.0, 14.0, 14.0, 0.0]
+    } else {
+        [14.0, 0.0, 0.0, 14.0]
+    };
+
     if !open && !pane.dragging && pane.settled_closed {
         let mut slot = el()
             .key(key)
@@ -570,6 +665,7 @@ fn build_pane_slot(
             .label(if leading { "Sidebar" } else { "Inspector" })
             .w(0.0)
             .h_full()
+            .corners(slot_corners)
             .motion(width_spring)
             .clip_soft(0.0)
             .a11y_hidden()
@@ -587,6 +683,14 @@ fn build_pane_slot(
                         .a11y_hidden(),
                 );
             }
+            slot = slot.child(
+                el().key("sidebar-toolbar-anchor")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                    .h(TOOLBAR_HEIGHT)
+                    .motion(width_spring)
+                    .a11y_hidden()
+                    .inert(),
+            );
         }
         return slot;
     }
@@ -596,7 +700,8 @@ fn build_pane_slot(
         .w(content_w)
         .h_full()
         .pl(pane.padding[0])
-        .pr(pane.padding[1]);
+        .pr(pane.padding[1])
+        .transition(motion.pane_content_enter_transition(leading, width_spring));
 
     if leading {
         let titlebar = row()
@@ -616,11 +721,14 @@ fn build_pane_slot(
             content_col = content_col.inert();
         }
     } else {
+        // Keep trailing inspector/Canvas content solid during physical morph/slide collapse and
+        // expand (only crossfading under Reduce Motion).
         content_col = content_col
-            .opacity(if open { 1.0 } else { 0.0 })
+            .opacity(if !motion.reduced || open { 1.0 } else { 0.0 })
             .opacity_motion(fade_anim)
             .fill(k.c.bg_base)
-            .pin(Some(0.0), Some(0.0), None, Some(0.0));
+            .pin(Some(0.0), Some(0.0), None, Some(0.0))
+            .motion(width_spring);
         if !open && !pane.dragging {
             content_col = content_col.inert();
         }
@@ -655,6 +763,7 @@ fn build_pane_slot(
         .label(if leading { "Sidebar" } else { "Inspector" })
         .w(shown_w)
         .h_full()
+        .corners(slot_corners)
         .motion(width_spring)
         .clip_soft(0.0);
     if !leading {
@@ -675,6 +784,14 @@ fn build_pane_slot(
                     .a11y_hidden(),
             );
         }
+        slot = slot.child(
+            el().key("sidebar-toolbar-anchor")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .h(TOOLBAR_HEIGHT)
+                .motion(width_spring)
+                .a11y_hidden()
+                .inert(),
+        );
     }
 
     slot = slot.child(body);
@@ -834,8 +951,8 @@ fn build_pane_slot(
                         if let Some(dl) = anim_deadline_access
                             && settle > 0.0
                         {
-                            *(dl)(app) =
-                                Some(PaneAnimDeadline::after(app.app_elapsed_secs, settle));
+                            (dl)(app)
+                                .set(Some(PaneAnimDeadline::after(app.app_elapsed_secs, settle)));
                             if app.app_elapsed_secs > 0.0 {
                                 tx.wake_at(app.app_elapsed_secs + settle);
                             }
@@ -942,24 +1059,55 @@ mod tests {
         );
         let open_toggle_x = toggle_rect[0];
         let open_back_x = back_rect[0];
+        let (fwd_rect, _) = rt.presented("topbar-forward").expect("fwd btn mounted");
+        let min_title_x = fwd_rect[0] + fwd_rect[2] + super::TOGGLE_CONTENT_GAP;
 
-        // Collapse: the toggle/nav cluster stays put while the sidebar slides away.
+        let assert_title_locked = |rt: &Runtime<AppState>, phase: &str| {
+            let (sb, _) = rt.presented("sidebar-pane").expect("sidebar-pane");
+            let (title, _) = rt.presented("topbar-title").expect("topbar-title");
+            let expected_x = (sb[2] + super::TOOLBAR_EDGE_PAD).max(min_title_x);
+            assert!(
+                (title[0] - expected_x).abs() < 1.0,
+                "{phase}: topbar-title must track sidebar edge 1:1 until cluster stop: sb_w={} title_x={} expected={expected_x}",
+                sb[2],
+                title[0]
+            );
+        };
+        assert_title_locked(&rt, "open-rest");
+
+        // Collapse: the toggle/nav cluster stays put while the sidebar slides away, and the chat
+        // title tracks the sidebar edge 1:1 until reaching the toggle/nav cluster.
         rt.update(|s, _| s.sidebar.set_open(false));
         rt.frame(0.0);
-        for _ in 0..15 {
+        let mut saw_tracking_collapse = false;
+        let mut saw_clamped_collapse = false;
+        for _ in 0..45 {
             rt.frame(1.0 / 60.0);
             let (mid_toggle, _) = rt.presented("sidebar-toggle").unwrap();
             let (mid_back, _) = rt.presented("topbar-back").unwrap();
+            let (sb, _) = rt.presented("sidebar-pane").unwrap();
             assert!(
                 (mid_toggle[1] - toggle_y).abs() < 0.5
                     && (mid_toggle[0] - open_toggle_x).abs() < 0.5
                     && (mid_back[0] - open_back_x).abs() < 0.5,
                 "toggle and nav must not move mid-collapse: toggle={mid_toggle:?}, back={mid_back:?}"
             );
+            assert_title_locked(&rt, "mid-collapse");
+            if sb[2] > min_title_x - super::TOOLBAR_EDGE_PAD + 4.0 && sb[2] < 236.0 {
+                saw_tracking_collapse = true;
+            }
+            if sb[2] < min_title_x - super::TOOLBAR_EDGE_PAD - 4.0 && sb[2] > 1.0 {
+                saw_clamped_collapse = true;
+            }
         }
-        for _ in 0..90 {
+        assert!(
+            saw_tracking_collapse && saw_clamped_collapse,
+            "expected both 1:1 sidebar-tracking frames and cluster-clamped frames during collapse"
+        );
+        for _ in 0..60 {
             rt.frame(1.0 / 60.0);
         }
+        assert_title_locked(&rt, "collapsed-rest");
 
         let (collapsed_main, _) = rt.presented("main-column").unwrap();
         let (collapsed_toggle, _) = rt.presented("sidebar-toggle").unwrap();
@@ -980,6 +1128,31 @@ mod tests {
             collapsed_title[0] >= collapsed_fwd[0] + collapsed_fwd[2] + 6.0,
             "toolbar title must clear the toggle/nav cluster when collapsed: fwd={collapsed_fwd:?}, title={collapsed_title:?}"
         );
+
+        // Expand back open: title waits beside the cluster until the sidebar catches up, then
+        // rides the sidebar divider rightward at the exact same rate.
+        rt.update(|s, _| s.sidebar.set_open(true));
+        let mut saw_clamped_expand = false;
+        let mut saw_tracking_expand = false;
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+            let (sb, _) = rt.presented("sidebar-pane").unwrap();
+            assert_title_locked(&rt, "mid-expand");
+            if sb[2] > 1.0 && sb[2] < min_title_x - super::TOOLBAR_EDGE_PAD - 4.0 {
+                saw_clamped_expand = true;
+            }
+            if sb[2] > min_title_x - super::TOOLBAR_EDGE_PAD + 4.0 && sb[2] < 236.0 {
+                saw_tracking_expand = true;
+            }
+        }
+        assert!(
+            saw_clamped_expand && saw_tracking_expand,
+            "expected both cluster-waiting frames and 1:1 sidebar-riding frames during expand"
+        );
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_title_locked(&rt, "reopened-rest");
     }
 
     #[test]

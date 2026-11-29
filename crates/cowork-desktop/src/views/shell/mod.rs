@@ -63,8 +63,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
         }
     };
 
-    rune_kit::root(base, overlays::build_overlays(s, k, t, layer)).on_layout_tx::<AppState>(
-        move |s, rect, tx| {
+    let (hover_enter, hover_exit) = s.motion_tokens().hover_motion();
+    rune_kit::root(base, overlays::build_overlays(s, k, t, layer))
+        .hover_motion_within(hover_enter, hover_exit)
+        .on_layout_tx::<AppState>(move |s, rect, tx| {
             let mut needs_commit = false;
             let mut resized = false;
             let width = rect[2];
@@ -158,9 +160,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                     || before_right_ov != s.shell_ui.right_overlay_open
                     || before_canvas_drawer_w != after_canvas_drawer_w;
                 if structural_changed {
+                    s.shell_ui.render_mirror.suppress_pane_anim_once.set(true);
                     needs_commit = true;
                     tx.instant();
                 }
+            }
+            if resized {
+                s.shell_ui.render_mirror.sidebar_anim_until.set(None);
+                s.shell_ui.render_mirror.inspector_anim_until.set(None);
             }
 
             let (canvas_key_changed, has_next_canvas, next_canvas_owned) = {
@@ -176,7 +183,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                 };
                 (changed, next_canvas_ref.is_some(), owned)
             };
-            let mut canvas_auto_opened = false;
             if canvas_key_changed {
                 let was_dismissed = s.shell_ui.canvas_overlay_dismissed_key.is_some();
                 s.shell_ui.last_canvas_key = next_canvas_owned;
@@ -184,115 +190,20 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                 if has_next_canvas {
                     let was_closed = !s.shell_ui.canvas_pane.is_open();
                     s.shell_ui.canvas_pane.set_open(true);
-                    if was_closed {
-                        canvas_auto_opened = true;
-                        needs_commit = true;
-                    } else if was_dismissed {
+                    if was_closed || was_dismissed {
                         needs_commit = true;
                     }
                 }
             }
 
-            // Record last-rendered route, inline pane open states, and spring animation windows
-            // without forcing extra commits.
-            let prev_route_view = s.shell_ui.last_route_view;
-            let cur_route_view = s.route().view;
-            let was_initial_frame = prev_route_view.is_none();
-            let was_route_swapped = prev_route_view.is_some_and(|prev| prev != cur_route_view);
-            let cur_adaptive = resolve_shell_adaptive_layout(s, canvas_active);
-            let cur_canvas_max = canvas_active && crate::views::chat::is_canvas_maximized(s);
-            let cur_right_overlay =
-                cur_adaptive.tier == helpers::AdaptiveTier::Narrow || cur_adaptive.right_overlay;
-            s.shell_ui.last_route_view = Some(cur_route_view);
-            if was_initial_frame {
+            if !s.visual_bootstrapped {
                 s.visual_bootstrapped = true;
-            }
-
-            if cur_route_view == ViewId::Settings {
-                s.shell_ui.sidebar_anim_until = None;
-                s.shell_ui.inspector_anim_until = None;
-            } else {
-                let motion = s.motion_tokens();
-                let suppress_pane_anim =
-                    was_initial_frame || was_route_swapped || resized || motion.reduced;
-                let cur_sidebar_inline_open = !cur_adaptive.left_overlay && s.sidebar.is_open();
-                let cur_inspector_inline_open = !cur_canvas_max
-                    && !cur_right_overlay
-                    && if canvas_active {
-                        (!canvas_auto_opened || suppress_pane_anim)
-                            && s.shell_ui.canvas_pane.is_open()
-                    } else {
-                        s.context_sidebar.is_open()
-                    };
-
-                if suppress_pane_anim {
-                    s.shell_ui.sidebar_anim_until = None;
-                    s.shell_ui.inspector_anim_until = None;
-                } else {
-                    if s.shell_ui.sidebar_resize_start_width.is_some() || cur_adaptive.left_overlay
-                    {
-                        s.shell_ui.sidebar_anim_until = None;
-                    } else if cur_sidebar_inline_open != s.shell_ui.sidebar_last_rendered_open {
-                        let settle_secs = motion.pane_settle_secs(s.sidebar.width());
-                        s.shell_ui.sidebar_anim_until = Some(state::PaneAnimDeadline::after(
-                            s.app_elapsed_secs,
-                            settle_secs,
-                        ));
-                        if !cur_sidebar_inline_open && s.app_elapsed_secs > 0.0 && settle_secs > 0.0
-                        {
-                            tx.wake_at(s.app_elapsed_secs + settle_secs);
-                        }
-                    } else if s
-                        .shell_ui
-                        .sidebar_anim_until
-                        .is_some_and(|d| !d.is_active(s.app_elapsed_secs))
-                    {
-                        s.shell_ui.sidebar_anim_until = None;
-                    }
-
-                    if s.shell_ui.inspector_resize_start_width.is_some()
-                        || cur_canvas_max
-                        || cur_right_overlay
-                    {
-                        s.shell_ui.inspector_anim_until = None;
-                    } else if canvas_auto_opened
-                        || cur_inspector_inline_open != s.shell_ui.inspector_last_rendered_open
-                    {
-                        let insp_width = if canvas_active {
-                            s.shell_ui.canvas_pane.width()
-                        } else {
-                            s.context_sidebar.width()
-                        };
-                        let settle_secs = motion.pane_settle_secs(insp_width);
-                        s.shell_ui.inspector_anim_until = Some(state::PaneAnimDeadline::after(
-                            s.app_elapsed_secs,
-                            settle_secs,
-                        ));
-                        if !canvas_auto_opened
-                            && !cur_inspector_inline_open
-                            && s.app_elapsed_secs > 0.0
-                            && settle_secs > 0.0
-                        {
-                            tx.wake_at(s.app_elapsed_secs + settle_secs);
-                        }
-                    } else if s
-                        .shell_ui
-                        .inspector_anim_until
-                        .is_some_and(|d| !d.is_active(s.app_elapsed_secs))
-                    {
-                        s.shell_ui.inspector_anim_until = None;
-                    }
-                }
-
-                s.shell_ui.sidebar_last_rendered_open = cur_sidebar_inline_open;
-                s.shell_ui.inspector_last_rendered_open = cur_inspector_inline_open;
             }
 
             if !needs_commit {
                 tx.live_only();
             }
-        },
-    )
+        })
 }
 
 /// Tint alpha over the sidebar's native vibrancy material, or `None` for an opaque sidebar.
@@ -416,6 +327,12 @@ fn build_settings_frame(
     layout: crate::views::settings::SettingsLayout,
     layer: &mut Vec<El>,
 ) -> El {
+    let mirror = &s.shell_ui.render_mirror;
+    mirror.last_route_view.set(Some(ViewId::Settings));
+    mirror.sidebar_anim_until.set(None);
+    mirror.inspector_anim_until.set(None);
+    mirror.suppress_pane_anim_once.set(false);
+
     let chrome = cx.chrome_insets();
     let leading_lights = chrome.leading.max(cx.titlebar_inset());
     layer.extend(layout.overlays);
@@ -454,7 +371,7 @@ fn build_settings_frame(
                 false,
                 |s: &mut AppState| &mut s.shell_ui.sidebar_velocity,
                 |s: &mut AppState| &mut s.shell_ui.sidebar_rubber_band_width,
-                |s: &mut AppState| &mut s.shell_ui.sidebar_anim_until,
+                |s: &AppState| &s.shell_ui.render_mirror.sidebar_anim_until,
             )
             .sidebar_padding(4.0, 4.0);
     }
@@ -498,28 +415,50 @@ fn build_workspace_split_frame(
     let adaptive = resolve_shell_adaptive_layout(s, canvas_active);
 
     let route_view = s.route().view;
-    let is_initial_frame = s.shell_ui.last_route_view.is_none();
-    let route_swapped = s
-        .shell_ui
-        .last_route_view
-        .is_some_and(|prev| prev != route_view);
+    let mirror = &s.shell_ui.render_mirror;
+    let prev_route_view = mirror.last_route_view.get();
+    let is_initial_frame = prev_route_view.is_none();
+    let route_swapped = prev_route_view.is_some_and(|prev| prev != route_view);
+    let suppressed_resize = mirror.suppress_pane_anim_once.replace(false);
+    mirror.last_route_view.set(Some(route_view));
 
     let motion = s.motion_tokens();
+    let suppress_pane_anim =
+        is_initial_frame || route_swapped || suppressed_resize || motion.reduced;
+
     let sidebar_open = s.sidebar.is_open();
     let sidebar_dragging = s.shell_ui.sidebar_resize_start_width.is_some();
     let sidebar_inline_open = !adaptive.left_overlay && sidebar_open;
-    let sidebar_toggled_now = !is_initial_frame
-        && !route_swapped
-        && !adaptive.left_overlay
-        && sidebar_inline_open != s.shell_ui.sidebar_last_rendered_open;
-    let sidebar_anim_active = !is_initial_frame
-        && !route_swapped
+    let prev_sidebar_open = mirror.sidebar_last_rendered_open.get();
+    let sidebar_toggled_now = !suppress_pane_anim
         && !adaptive.left_overlay
         && !sidebar_dragging
-        && !motion.reduced
+        && sidebar_inline_open != prev_sidebar_open;
+    if suppress_pane_anim || sidebar_dragging || adaptive.left_overlay {
+        mirror.sidebar_anim_until.set(None);
+    } else if sidebar_toggled_now {
+        let settle_secs = motion.pane_settle_secs(s.sidebar.width());
+        mirror
+            .sidebar_anim_until
+            .set(Some(state::PaneAnimDeadline::after(
+                s.app_elapsed_secs,
+                settle_secs,
+            )));
+    } else if mirror
+        .sidebar_anim_until
+        .get()
+        .is_some_and(|d| !d.is_active(s.app_elapsed_secs))
+    {
+        mirror.sidebar_anim_until.set(None);
+    }
+    mirror.sidebar_last_rendered_open.set(sidebar_inline_open);
+    let sidebar_anim_active = !suppress_pane_anim
+        && !adaptive.left_overlay
+        && !sidebar_dragging
         && (sidebar_toggled_now
-            || s.shell_ui
+            || mirror
                 .sidebar_anim_until
+                .get()
                 .is_some_and(|d| d.is_active(s.app_elapsed_secs)));
     let sidebar_closing_anim = !sidebar_open && sidebar_anim_active;
     let sidebar_settled_closed = !sidebar_open && !sidebar_dragging && !sidebar_closing_anim;
@@ -536,27 +475,46 @@ fn build_workspace_split_frame(
     } else {
         s.context_sidebar.is_open()
     };
-    let inspector_rendered_open = !canvas_maximized
-        && !right_is_overlay
-        && if canvas_active {
-            s.shell_ui.canvas_pane.is_open()
-        } else {
-            s.context_sidebar.is_open()
-        };
-    let inspector_toggled_now = !is_initial_frame
-        && !route_swapped
-        && !canvas_maximized
-        && !right_is_overlay
-        && inspector_rendered_open != s.shell_ui.inspector_last_rendered_open;
-    let inspector_anim_active = !is_initial_frame
-        && !route_swapped
+    let inspector_rendered_open = !canvas_maximized && !right_is_overlay && inspector_open;
+    let prev_inspector_open = mirror.inspector_last_rendered_open.get();
+    let inspector_toggled_now = !suppress_pane_anim
         && !canvas_maximized
         && !right_is_overlay
         && !inspector_dragging
-        && !motion.reduced
+        && inspector_rendered_open != prev_inspector_open;
+    if suppress_pane_anim || inspector_dragging || canvas_maximized || right_is_overlay {
+        mirror.inspector_anim_until.set(None);
+    } else if inspector_toggled_now {
+        let insp_width = if canvas_active {
+            s.shell_ui.canvas_pane.width()
+        } else {
+            s.context_sidebar.width()
+        };
+        let settle_secs = motion.pane_settle_secs(insp_width);
+        mirror
+            .inspector_anim_until
+            .set(Some(state::PaneAnimDeadline::after(
+                s.app_elapsed_secs,
+                settle_secs,
+            )));
+    } else if mirror
+        .inspector_anim_until
+        .get()
+        .is_some_and(|d| !d.is_active(s.app_elapsed_secs))
+    {
+        mirror.inspector_anim_until.set(None);
+    }
+    mirror
+        .inspector_last_rendered_open
+        .set(inspector_rendered_open);
+    let inspector_anim_active = !suppress_pane_anim
+        && !canvas_maximized
+        && !right_is_overlay
+        && !inspector_dragging
         && (inspector_toggled_now
-            || s.shell_ui
+            || mirror
                 .inspector_anim_until
+                .get()
                 .is_some_and(|d| d.is_active(s.app_elapsed_secs)));
     let inspector_closing_anim = !inspector_open && inspector_anim_active;
     let inspector_settled_closed =
@@ -660,7 +618,7 @@ fn build_workspace_split_frame(
                 true,
                 |s: &mut AppState| &mut s.shell_ui.sidebar_velocity,
                 |s: &mut AppState| &mut s.shell_ui.sidebar_rubber_band_width,
-                |s: &mut AppState| &mut s.shell_ui.sidebar_anim_until,
+                |s: &AppState| &s.shell_ui.render_mirror.sidebar_anim_until,
             )
             .sidebar_settled_closed(sidebar_settled_closed)
             .sidebar_padding(4.0, 4.0)
@@ -729,7 +687,7 @@ fn build_workspace_split_frame(
                     true,
                     |s: &mut AppState| &mut s.shell_ui.inspector_velocity,
                     |s: &mut AppState| &mut s.shell_ui.inspector_rubber_band_width,
-                    |s: &mut AppState| &mut s.shell_ui.inspector_anim_until,
+                    |s: &AppState| &s.shell_ui.render_mirror.inspector_anim_until,
                 )
                 .inspector_settled_closed(inspector_settled_closed);
         } else {
@@ -746,7 +704,7 @@ fn build_workspace_split_frame(
                     true,
                     |s: &mut AppState| &mut s.shell_ui.inspector_velocity,
                     |s: &mut AppState| &mut s.shell_ui.inspector_rubber_band_width,
-                    |s: &mut AppState| &mut s.shell_ui.inspector_anim_until,
+                    |s: &AppState| &s.shell_ui.render_mirror.inspector_anim_until,
                 )
                 .inspector_settled_closed(inspector_settled_closed);
         }

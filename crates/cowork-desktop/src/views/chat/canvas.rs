@@ -957,8 +957,8 @@ pub fn canvas_pane(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> Option<Subvi
     let dark = s.effective_dark(cx.system_dark());
     let t = resolve_cached_tokens(
         dark,
-        s.desktop_settings.reduced_transparency,
-        s.desktop_settings.high_contrast,
+        s.effective_reduced_transparency(),
+        s.effective_high_contrast(),
         s.desktop_settings.accent_palette,
     );
 
@@ -1995,6 +1995,7 @@ fn build_document_tab(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(12.0)
                 .child(blocks_stack);
         }
     }
@@ -2010,10 +2011,11 @@ fn build_document_tab(
     inputs.doc_math_gen.hash(&mut h);
     inputs.doc_img_gen.hash(&mut h);
     inputs.dark.hash(&mut h);
-    s.desktop_settings.reduced_transparency.hash(&mut h);
-    s.desktop_settings.high_contrast.hash(&mut h);
+    s.effective_reduced_transparency().hash(&mut h);
+    s.effective_high_contrast().hash(&mut h);
     s.desktop_settings.accent_palette.hash(&mut h);
-    s.desktop_settings.reduce_motion.hash(&mut h);
+    s.effective_reduce_motion().hash(&mut h);
+    s.desktop_settings.motion_style.hash(&mut h);
     s.ui_scale.to_bits().hash(&mut h);
     s.services.waker.is_some().hash(&mut h);
     let body_ver = h.finish();
@@ -2086,6 +2088,7 @@ fn build_document_tab(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .scroll_edge_fade(12.0)
         .child(
             col()
                 .w_full()
@@ -2179,6 +2182,7 @@ fn build_source_tab(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .scroll_edge_fade(12.0)
         .child(field);
     if !read_only {
         editor_card = editor_card.on_press_tx(|_: &mut AppState, tx| {

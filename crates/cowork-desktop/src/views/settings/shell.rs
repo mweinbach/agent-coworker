@@ -395,6 +395,7 @@ pub(crate) fn settings_layout_with_groups(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(12.0)
                 .child(
                     col()
                         .key(inner_page_key)

@@ -224,7 +224,7 @@ fn managed_runtime_section(
             "Cowork downloads and SHA-256 verifies the pinned Claude Code SDK runtime on demand."
         }
         "antigravity-acp" => {
-            "Cowork downloads and SHA-512 verifies the pinned Antigravity ACP runtime on demand."
+            "Cowork runs a compatible installed agy (>= 1.5.0) when present, otherwise it downloads and SHA-512 verifies the latest Antigravity ACP runtime."
         }
         _ => "Check runtime status to inspect the managed binary installation.",
     };
@@ -283,7 +283,7 @@ fn managed_runtime_section(
     }
     if let Some(req) = pinned {
         card = card.child(
-            text(format!("Pinned version: {req}"))
+            text(format!("Latest version: {req}"))
                 .font(k.ty.small)
                 .color(t.text_muted),
         );
@@ -1488,6 +1488,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(12.0)
                 .child(picker_list),
         );
 

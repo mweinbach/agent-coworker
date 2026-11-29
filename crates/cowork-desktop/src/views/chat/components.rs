@@ -638,7 +638,7 @@ pub fn scroll_to_latest_pill(
         "Scroll to bottom".to_string()
     };
 
-    row()
+    let mut pill = row()
         .items_center()
         .gap(6.0)
         .px(12.0)
@@ -650,7 +650,11 @@ pub fn scroll_to_latest_pill(
         .cursor(Cursor::Pointer)
         .on_press_tx(on_press)
         .child(icon(&icons::ARROW_DOWN, 14.0).color(t.text_base))
-        .child(text(label).font(k.ty.text_xsmall_medium).color(t.text_base))
+        .child(text(label).font(k.ty.text_xsmall_medium).color(t.text_base));
+    if k.motion.control != rune::Spring::NONE {
+        pill = pill.press_scale(0.975).scale_motion(k.motion.control);
+    }
+    pill
 }
 
 #[cfg(test)]

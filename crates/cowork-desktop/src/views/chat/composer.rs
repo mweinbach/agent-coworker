@@ -13,7 +13,7 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonVariant, ComboboxEvent, ComboboxOption, ControlSize, IconButton,
-    IconButtonVariant, Kit, Placement, PopupItem, PopupList, TextInput, popover, scrim,
+    IconButtonVariant, Kit, Placement, PopupItem, PopupList, TextInput, scrim,
 };
 
 use crate::actions::{Action, ChatAction, NativeAction, NavAction};
@@ -257,14 +257,15 @@ pub fn build_composer(
             t.border
         };
 
+        // Inherit `main-pane`'s motion (`width_spring` during sidebar/inspector transitions,
+        // `Spring::NONE` at rest) so the card and its right-aligned submit controls glide 1:1
+        // with side panes without snapping width on frame 0 or bouncing height while typing.
         let mut card = col()
             .key("chat-composer-card")
             .w_full()
             .radius(radius)
             .fill(t.input_bg)
-            .border(1.0, border_color)
-            .motion(motion.effects.fast)
-            .frame_motion(rune::Anim::INSTANT);
+            .border(1.0, border_color);
         if !file_drop_disabled {
             card = card
                 .on_drop_hover(|s: &mut AppState, over, _| {
@@ -291,7 +292,9 @@ pub fn build_composer(
         card = card.child(input_area).child(footer);
 
         let mut stack = col().w_full().gap(6.0);
-        if !is_landing && let Some(banner) = build_submission_feedback(k, t, thread, runtime) {
+        if !is_landing
+            && let Some(banner) = build_submission_feedback(k, t, motion, thread, runtime)
+        {
             stack = stack.child(banner);
         }
         stack = stack.child(card);
@@ -326,8 +329,8 @@ pub fn build_composer(
         is_landing,
         key.as_str(),
         t.dark,
-        ds.reduced_transparency,
-        ds.high_contrast,
+        s.effective_reduced_transparency(),
+        s.effective_high_contrast(),
         ds.accent_palette,
         ds.developer_mode,
         s.ui_scale.to_bits(),
@@ -728,6 +731,8 @@ fn build_suggestion_popup(
             }
         })
         .build(k, overlays);
+    s.motion_tokens()
+        .polish_pushed_popover(overlays, !is_landing);
 }
 
 fn build_draft_attachments_row(
@@ -852,7 +857,7 @@ fn build_composer_footer(
             .child(rp);
     }
 
-    let right_controls = build_right_submit_controls(k, t, &ctx);
+    let right_controls = build_right_submit_controls(s, k, t, &ctx);
 
     row()
         .w_full()
@@ -1121,6 +1126,7 @@ fn format_effort_description(effort: &str) -> &'static str {
 
 #[allow(clippy::too_many_arguments)]
 fn build_effort_drag_bar(
+    s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
     key_prefix: &str,
@@ -1132,6 +1138,7 @@ fn build_effort_drag_bar(
     provider_id: String,
     disabled: bool,
 ) -> El {
+    let motion = s.motion_tokens();
     let effort_vals: Vec<ReasoningEffortValue> = raw_efforts
         .iter()
         .filter_map(|e| parse_reasoning_effort(e))
@@ -1153,9 +1160,25 @@ fn build_effort_drag_bar(
         }
     };
     let active_cx = stop_cx(active_idx);
+    let live_drag_x = s
+        .chat_ui
+        .effort_drag_state
+        .as_ref()
+        .filter(|(prefix, _)| prefix == key_prefix)
+        .map(|(_, x)| *x);
+    let is_dragging = live_drag_x.is_some();
+    let visual_cx = live_drag_x.unwrap_or(active_cx);
+    let fill_w = visual_cx.clamp(4.0, track_w);
+    let slider_spring = motion.slider_spring();
+    let track_frame_motion: rune::Anim = if is_dragging {
+        rune::Anim::INSTANT
+    } else {
+        slider_spring.into()
+    };
 
     let mut track = row()
         .key(format!("{key_prefix}-track"))
+        .animated_changes()
         .role("slider")
         .label("Reasoning effort")
         .a11y_value(format_effort_label(current.as_str()))
@@ -1164,43 +1187,68 @@ fn build_effort_drag_bar(
         .w(track_w)
         .h(22.0)
         .child(
-            el().h(4.0)
+            el().key(format!("{key_prefix}-rail"))
+                .h(4.0)
                 .radius(9999.0)
                 .fill(k.alpha(t.text_base, if t.dark { 0.13 } else { 0.10 }))
                 .pin(Some(0.0), Some(9.0), Some(0.0), None)
                 .a11y_hidden(),
         )
         .child(
-            el().w(active_cx.max(4.0))
+            el().key(format!("{key_prefix}-fill"))
+                .w(fill_w)
                 .h(4.0)
                 .radius(9999.0)
                 .fill(t.accent)
+                .motion(motion.effects.fast)
+                .frame_motion(track_frame_motion)
+                .motion_intent(motion.overshoot_intent())
                 .pin(Some(0.0), Some(9.0), None, None)
                 .a11y_hidden(),
         );
 
     for idx in 0..count {
-        let dot_color = if idx <= active_idx {
+        let dot_cx = stop_cx(idx);
+        let dot_reached = if is_dragging {
+            visual_cx + 1.0 >= dot_cx
+        } else {
+            idx <= active_idx
+        };
+        let dot_color = if dot_reached {
             t.accent
         } else {
             k.alpha(t.text_base, if t.dark { 0.24 } else { 0.20 })
         };
         track = track.child(
-            el().size(4.0, 4.0)
+            el().key(format!("{key_prefix}-dot-{idx}"))
+                .size(4.0, 4.0)
                 .radius(9999.0)
                 .fill(dot_color)
-                .pin(Some(stop_cx(idx) - 2.0), Some(9.0), None, None)
+                .motion(motion.effects.fast)
+                .frame_motion(rune::Anim::INSTANT)
+                .pin(Some(dot_cx - 2.0), Some(9.0), None, None)
                 .a11y_hidden(),
         );
     }
 
     let thumb_fill = if t.dark { Color::WHITE } else { t.elevated_bg };
+    let thumb_scale = if is_dragging && !motion.reduced {
+        1.08
+    } else {
+        1.0
+    };
     track = track.child(
-        el().size(14.0, 14.0)
+        el().key(format!("{key_prefix}-thumb"))
+            .size(14.0, 14.0)
             .radius(9999.0)
             .fill(thumb_fill)
             .border(2.0, t.accent)
-            .pin(Some(active_cx - 7.0), Some(4.0), None, None)
+            .scale(thumb_scale)
+            .motion(motion.effects.fast)
+            .frame_motion(track_frame_motion)
+            .scale_motion(motion.spatial.interactive)
+            .motion_intent(motion.overshoot_intent())
+            .pin(Some(visual_cx - 7.0), Some(4.0), None, None)
             .a11y_hidden(),
     );
 
@@ -1223,23 +1271,71 @@ fn build_effort_drag_bar(
 
         let live_drag = Rc::clone(&live_idx);
         let select_drag = Rc::clone(&select);
+        let drag_prefix = key_prefix.to_string();
         track = track.focusable(true).cursor(Cursor::Pointer).on_drag(
-            move |s: &mut AppState, d: &mut Drag, _tx| {
+            move |s: &mut AppState, d: &mut Drag, tx: &mut rune::Tx| {
                 if d.phase == Phase::Down {
                     d.data = live_drag.get() as f32;
                 }
+                let max_x = (d.w - pad).max(pad);
                 match d.phase {
-                    Phase::Down | Phase::Move => {
+                    Phase::Down => {
+                        s.chat_ui.effort_drag_state = None;
+                        s.chat_ui.effort_drag_velocity.reset();
+                        s.chat_ui.effort_drag_velocity.push(d.x, d.y, tx.clock());
                         let idx = effort_index_from_drag_x(d.x, d.w, pad, last_idx + 1);
                         live_drag.set(idx);
                         select_drag(s, idx);
                     }
-                    Phase::Up if d.cancelled() => {
-                        let idx = (d.data.round() as usize).min(last_idx);
+                    Phase::Move => {
+                        s.chat_ui.effort_drag_velocity.push(d.x, d.y, tx.clock());
+                        let rb_x = crate::motion::rubber_band_clamp(d.x, pad, max_x, 10.0);
+                        s.chat_ui.effort_drag_state = Some((drag_prefix.clone(), rb_x));
+                        let idx = effort_index_from_drag_x(d.x, d.w, pad, last_idx + 1);
                         live_drag.set(idx);
                         select_drag(s, idx);
                     }
-                    Phase::Up => {}
+                    Phase::Up => {
+                        let dragged = s
+                            .chat_ui
+                            .effort_drag_state
+                            .take()
+                            .filter(|(p, _)| p == &drag_prefix);
+                        let (vx, _) = s.chat_ui.effort_drag_velocity.velocity_at(Some(tx.clock()));
+                        s.chat_ui.effort_drag_velocity.reset();
+                        if d.cancelled() {
+                            let idx = (d.data.round() as usize).min(last_idx);
+                            live_drag.set(idx);
+                            select_drag(s, idx);
+                        } else if let Some((_, released_x)) = dragged {
+                            let released_idx =
+                                effort_index_from_drag_x(released_x, d.w, pad, last_idx + 1);
+                            let projected_x = crate::motion::project_destination(
+                                released_x,
+                                vx,
+                                crate::motion::DECEL_FAST,
+                            );
+                            let raw_idx =
+                                effort_index_from_drag_x(projected_x, d.w, pad, last_idx + 1);
+                            let idx = raw_idx.clamp(
+                                released_idx.saturating_sub(1),
+                                (released_idx + 1).min(last_idx),
+                            );
+                            live_drag.set(idx);
+                            select_drag(s, idx);
+                            let target_cx = if last_idx == 0 {
+                                max_x
+                            } else {
+                                pad + (max_x - pad).max(1.0) * (idx as f32 / last_idx as f32)
+                            };
+                            tx.motion_curve(crate::motion::release_anim(
+                                s.motion_tokens().slider_spring(),
+                                vx,
+                                released_x,
+                                target_cx,
+                            ));
+                        }
+                    }
                 }
             },
         );
@@ -1285,12 +1381,12 @@ fn build_effort_drag_bar(
             .radius(4.0)
             .child(
                 text(label)
-                    .font(if selected {
-                        k.ty.small_medium
-                    } else {
-                        k.ty.text_xsmall
+                    .font(rune::TextStyle {
+                        weight: if selected { 600.0 } else { 400.0 },
+                        ..k.ty.text_xsmall
                     })
-                    .color(if selected { t.text_base } else { t.text_faint }),
+                    .color(if selected { t.text_base } else { t.text_faint })
+                    .motion(motion.effects.fast),
             );
         if !disabled && let Some(val) = parse_reasoning_effort(raw) {
             let ck_click = composer_key.clone();
@@ -1304,6 +1400,7 @@ fn build_effort_drag_bar(
                         apply_effort_selection(s, &ck_click, tid_click.as_deref(), &pid_click, val);
                     });
             lbl_el = k.interactive_with(lbl_el, t.hover, t.pressed);
+            lbl_el = motion.apply_tactile_press(lbl_el);
         }
 
         let positioned = if idx == 0 {
@@ -1337,6 +1434,7 @@ fn build_model_selector(
     ctx: &FooterCtx<'_>,
     resolved: Option<&ResolvedComposerModel>,
 ) -> El {
+    let motion = s.motion_tokens();
     let current_id = resolved.map(|r| encode_model_option_id(&r.provider_id, &r.model_id));
     let model_disabled = ctx.input_disabled || ctx.non_draft_locked;
     let is_open = s.chat_ui.model_combobox.is_open() && !model_disabled;
@@ -1354,6 +1452,8 @@ fn build_model_selector(
         .py(4.0)
         .radius(7.0)
         .fill(if is_open { t.pressed } else { t.hover })
+        .motion(motion.effects.fast)
+        .frame_motion(rune::Anim::INSTANT)
         .help("Choose provider and model");
 
     if let Some(res) = resolved {
@@ -1361,15 +1461,22 @@ fn build_model_selector(
             trigger = trigger
                 .child(
                     text(res.provider_name.clone())
+                        .key("composer-model-picker-provider")
                         .font(k.ty.small)
                         .color(t.text_faint)
                         .max_w(104.0)
                         .truncate(),
                 )
-                .child(text("/").font(k.ty.small).color(t.text_faint));
+                .child(
+                    text("/")
+                        .key("composer-model-picker-sep")
+                        .font(k.ty.small)
+                        .color(t.text_faint),
+                );
         }
         trigger = trigger.child(
             text(res.model_label.clone())
+                .key("composer-model-picker-label")
                 .font(k.ty.small_medium)
                 .color(if model_disabled {
                     t.text_muted
@@ -1382,32 +1489,42 @@ fn build_model_selector(
     } else {
         trigger = trigger.child(
             text("Select model")
+                .key("composer-model-picker-placeholder")
                 .font(k.ty.small_medium)
                 .color(t.text_muted),
         );
     }
 
-    trigger = trigger.child(icon(k.glyph.chevron_down, 12.0).color(t.text_faint));
+    trigger = trigger.child(
+        icon(k.glyph.chevron_down, 12.0)
+            .key("composer-model-picker-chevron")
+            .color(t.text_faint)
+            .rotate(if is_open { std::f32::consts::PI } else { 0.0 })
+            .rotate_motion(k.motion.disclosure)
+            .motion_intent(motion.overshoot_intent()),
+    );
 
     if model_disabled {
         trigger = trigger.layer_opacity(0.55);
     } else {
         let current_for_toggle = current_id.clone();
-        trigger = trigger
-            .hover(t.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut AppState, _tx| {
-                s.chat_ui.reasoning_open = false;
-                if s.chat_ui.model_combobox.is_open() {
-                    close_model_picker(s);
-                } else {
-                    s.chat_ui.model_picker_search.clear();
-                    s.chat_ui.model_picker_search.focused = true;
-                    let _ = s.chat_ui.model_combobox.step(ComboboxEvent::Toggle {
-                        current: current_for_toggle.as_deref(),
-                    });
-                }
-            });
+        trigger = motion.apply_tactile_press(
+            trigger
+                .hover(t.pressed)
+                .cursor(Cursor::Pointer)
+                .on_press_tx(move |s: &mut AppState, _tx| {
+                    s.chat_ui.reasoning_open = false;
+                    if s.chat_ui.model_combobox.is_open() {
+                        close_model_picker(s);
+                    } else {
+                        s.chat_ui.model_picker_search.clear();
+                        s.chat_ui.model_picker_search.focused = true;
+                        let _ = s.chat_ui.model_combobox.step(ComboboxEvent::Toggle {
+                            current: current_for_toggle.as_deref(),
+                        });
+                    }
+                }),
+        );
     }
 
     if !is_open {
@@ -1573,6 +1690,8 @@ fn build_model_selector(
                 } else {
                     Color::TRANSPARENT
                 })
+                .motion(motion.effects.fast)
+                .frame_motion(rune::Anim::INSTANT)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut AppState| {
@@ -1635,6 +1754,8 @@ fn build_model_selector(
                     } else {
                         Color::TRANSPARENT
                     })
+                    .motion(motion.effects.fast)
+                    .frame_motion(rune::Anim::INSTANT)
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut AppState| {
@@ -1681,11 +1802,12 @@ fn build_model_selector(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .scroll_edge_fade(12.0)
         .child(rail_items);
 
     // Right models list
     let show_group_headers = !query.trim().is_empty() || active_filter.is_none();
-    let mut models_list = col().w_full().gap(1.0).padding(6.0);
+    let mut models_list = col().w_full().gap(1.0).padding(6.0).instant_changes();
     if visible_groups.is_empty() {
         models_list = models_list.child(
             col()
@@ -1754,6 +1876,8 @@ fn build_model_selector(
                     } else {
                         Color::TRANSPARENT
                     })
+                    .motion(motion.effects.fast)
+                    .frame_motion(rune::Anim::INSTANT)
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut AppState| {
@@ -1785,8 +1909,13 @@ fn build_model_selector(
                 mrow = mrow.child(
                     el().size(14.0, 14.0).center().shrink().child(
                         icon(k.glyph.check_small, 13.0)
+                            .animated_changes()
                             .color(t.accent)
-                            .opacity(if is_selected { 1.0 } else { 0.0 }),
+                            .opacity(if is_selected { 1.0 } else { 0.0 })
+                            .opacity_motion(motion.effects.fast)
+                            .scale(if is_selected { 1.0 } else { 0.72 })
+                            .scale_motion(motion.spatial.fast)
+                            .motion_intent(motion.overshoot_intent()),
                     ),
                 );
                 mrow = k.interactive_with(mrow, t.hover, t.pressed);
@@ -1804,6 +1933,7 @@ fn build_model_selector(
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .scroll_edge_fade(12.0)
             .child(models_list),
     );
 
@@ -1817,11 +1947,12 @@ fn build_model_selector(
     let manage_btn = Button::new("Manage…")
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Mini)
-        .on_press(|s: &mut AppState| {
+        .on_press_tx(|s: &mut AppState, tx| {
             close_model_picker(s);
-            s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
-                SettingsPageId::Models,
-            ))));
+            s.dispatch_tx(
+                Action::Navigate(NavAction::OpenSettings(Some(SettingsPageId::Models))),
+                tx,
+            );
         })
         .build(k)
         .key("composer-model-manage");
@@ -1833,7 +1964,7 @@ fn build_model_selector(
             let current_label = format_effort_label(current_effort.as_str());
             let current_desc = format_effort_description(current_effort.as_str());
             let reasoning_disabled = ctx.input_disabled || ctx.streaming || ctx.non_draft_locked;
-            let track_w = MODEL_POPOVER_WIDTH - 24.0;
+            let track_w = MODEL_POPOVER_WIDTH - 26.0;
 
             col()
                 .w_full()
@@ -1869,6 +2000,7 @@ fn build_model_selector(
                         .child(manage_btn),
                 )
                 .child(build_effort_drag_bar(
+                    s,
                     k,
                     t,
                     "model-popover-effort",
@@ -1913,25 +2045,30 @@ fn build_model_selector(
             .child(manage_btn)
     };
 
-    let surface = col()
-        .key("composer-model-picker-content")
-        .role("dialog")
-        .label("Model and reasoning selector")
-        .w(MODEL_POPOVER_WIDTH)
-        .radius(11.0)
-        .fill(t.popover_bg)
-        .border(1.0, t.border)
-        .clip_rounded(11.0)
+    let inner = col()
+        .w_full()
+        .radius(10.0)
+        .clip_rounded(10.0)
         .child(search_bar)
         .child(el().w_full().h(1.0).fill(t.border_muted).a11y_hidden())
         .child(split_body)
         .child(effort_footer);
 
+    let surface = col()
+        .key("composer-model-picker-content")
+        .role("dialog")
+        .label("Model and reasoning selector")
+        .w(MODEL_POPOVER_WIDTH)
+        .padding(1.0)
+        .radius(11.0)
+        .fill(t.popover_bg)
+        .border(1.0, t.border)
+        .child(inner);
+
     overlays.push(scrim("composer-model-picker-scrim", |s: &mut AppState| {
         close_model_picker(s);
     }));
-    overlays.push(popover::anchored(
-        k,
+    overlays.push(motion.anchored_popover(
         k.elevate(surface, &k.elevation.floating),
         "composer-model-picker-button",
         placement,
@@ -1949,6 +2086,7 @@ fn build_reasoning_selector(
     ctx: &FooterCtx<'_>,
     resolved: Option<&ResolvedComposerModel>,
 ) -> Option<El> {
+    let motion = s.motion_tokens();
     let model = resolved?;
     let effort_refs = resolved_effort_refs(model)?;
     let current_effort = resolve_current_effort(ctx.draft, ctx.thread, ctx.ws, &effort_refs);
@@ -1957,41 +2095,56 @@ fn build_reasoning_selector(
     let reasoning_disabled = ctx.input_disabled || ctx.streaming || ctx.non_draft_locked;
     let is_open = s.chat_ui.reasoning_open && !reasoning_disabled;
 
-    let mut trigger =
-        row()
-            .key("composer-reasoning-select-trigger")
-            .role("button")
-            .label("Reasoning effort")
-            .expanded(is_open)
-            .disabled(reasoning_disabled)
-            .focusable(!reasoning_disabled)
-            .items_center()
-            .gap(5.0)
-            .px(7.0)
-            .py(4.0)
-            .radius(7.0)
-            .fill(if is_open { t.pressed } else { t.hover })
-            .help("Adjust reasoning effort")
-            .child(icon(&icons::SIGNAL_BARS, 12.0).color(t.text_muted))
-            .child(text(current_label.clone()).font(k.ty.small_medium).color(
-                if reasoning_disabled {
+    let mut trigger = row()
+        .key("composer-reasoning-select-trigger")
+        .role("button")
+        .label("Reasoning effort")
+        .expanded(is_open)
+        .disabled(reasoning_disabled)
+        .focusable(!reasoning_disabled)
+        .items_center()
+        .gap(5.0)
+        .px(7.0)
+        .py(4.0)
+        .radius(7.0)
+        .fill(if is_open { t.pressed } else { t.hover })
+        .motion(motion.effects.fast)
+        .frame_motion(rune::Anim::INSTANT)
+        .help("Adjust reasoning effort")
+        .child(
+            icon(&icons::SIGNAL_BARS, 12.0)
+                .key("composer-reasoning-icon")
+                .color(t.text_muted),
+        )
+        .child(
+            text(current_label.clone())
+                .key("composer-reasoning-label")
+                .font(k.ty.small_medium)
+                .color(if reasoning_disabled {
                     t.text_faint
                 } else {
                     t.text_muted
-                },
-            ))
-            .child(icon(k.glyph.chevron_down, 11.0).color(t.text_faint));
+                }),
+        )
+        .child(
+            icon(k.glyph.chevron_down, 11.0)
+                .key("composer-reasoning-chevron")
+                .color(t.text_faint)
+                .rotate(if is_open { std::f32::consts::PI } else { 0.0 })
+                .rotate_motion(k.motion.disclosure)
+                .motion_intent(motion.overshoot_intent()),
+        );
 
     if reasoning_disabled {
         trigger = trigger.layer_opacity(0.55);
     } else {
-        trigger = trigger
-            .hover(t.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut AppState| {
-                close_model_picker(s);
-                s.chat_ui.reasoning_open = !s.chat_ui.reasoning_open;
-            });
+        trigger =
+            motion.apply_tactile_press(trigger.hover(t.pressed).cursor(Cursor::Pointer).on_press(
+                |s: &mut AppState| {
+                    close_model_picker(s);
+                    s.chat_ui.reasoning_open = !s.chat_ui.reasoning_open;
+                },
+            ));
     }
 
     if is_open {
@@ -2029,6 +2182,7 @@ fn build_reasoning_selector(
                     .child(text(current_label).font(k.ty.small_medium).color(t.accent)),
             )
             .child(build_effort_drag_bar(
+                s,
                 k,
                 t,
                 "composer-reasoning",
@@ -2049,8 +2203,7 @@ fn build_reasoning_selector(
         overlays.push(scrim("composer-reasoning-scrim", |s: &mut AppState| {
             s.chat_ui.reasoning_open = false;
         }));
-        overlays.push(popover::anchored(
-            k,
+        overlays.push(motion.anchored_popover(
             k.elevate(surface, &k.elevation.floating),
             "composer-reasoning-select-trigger",
             placement,
@@ -2061,7 +2214,8 @@ fn build_reasoning_selector(
     Some(trigger)
 }
 
-fn build_right_submit_controls(k: &Kit, t: &ThemeTokens, ctx: &FooterCtx<'_>) -> El {
+fn build_right_submit_controls(s: &AppState, k: &Kit, t: &ThemeTokens, ctx: &FooterCtx<'_>) -> El {
+    let motion = s.motion_tokens();
     let mut row_btns = row().items_center().gap(6.0);
 
     if ctx.disconnected
@@ -2089,25 +2243,29 @@ fn build_right_submit_controls(k: &Kit, t: &ThemeTokens, ctx: &FooterCtx<'_>) ->
         let has_active_subagents = ctx
             .runtime
             .is_some_and(|rt| rt.agents.iter().any(is_active_child_agent));
-        let stop_btn = Button::new("Stop")
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .icon(&icons::STOP_SQUARE)
-            .help("Stop generating")
-            .on_press(move |s: &mut AppState| {
-                if has_active_subagents {
-                    s.chat_ui.cancel_subagents_thread_id = Some(stop_tid.clone());
-                    s.chat_ui.cancel_subagents_open = true;
-                } else {
-                    s.dispatch(Action::Chat(ChatAction::CancelTurn {
-                        thread_id: stop_tid.clone(),
-                        include_subagents: false,
-                    }));
-                }
-            })
-            .build(k)
-            .key("composer-stop-btn")
-            .radius(9999.0);
+        let stop_btn = motion.apply_tactile_press(
+            Button::new("Stop")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .icon(&icons::STOP_SQUARE)
+                .help("Stop generating")
+                .on_press(move |s: &mut AppState| {
+                    if has_active_subagents {
+                        s.chat_ui.cancel_subagents_thread_id = Some(stop_tid.clone());
+                        s.chat_ui.cancel_subagents_open = true;
+                    } else {
+                        s.dispatch(Action::Chat(ChatAction::CancelTurn {
+                            thread_id: stop_tid.clone(),
+                            include_subagents: false,
+                        }));
+                    }
+                })
+                .build(k)
+                .key("composer-stop-btn")
+                .radius(9999.0)
+                .transition(motion.floating_pill_transition())
+                .motion_intent(motion.overshoot_intent()),
+        );
         row_btns = row_btns.child(stop_btn);
     }
 
@@ -2135,8 +2293,14 @@ fn build_right_submit_controls(k: &Kit, t: &ThemeTokens, ctx: &FooterCtx<'_>) ->
                 submit_composer_message(s);
             });
         }
-        let mut built = send_btn.build(k).radius(9999.0);
-        if !ctx.can_submit {
+        let mut built = send_btn
+            .build(k)
+            .radius(9999.0)
+            .motion(motion.effects.fast)
+            .frame_motion(rune::Anim::INSTANT);
+        if ctx.can_submit {
+            built = motion.apply_tactile_press(built);
+        } else {
             built = built.fill(k.alpha(t.text_muted, 0.14));
         }
         row_btns = row_btns.child(if ctx.can_submit && ctx.streaming {
@@ -2286,6 +2450,7 @@ fn build_dev_resizer_bar(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
 fn build_submission_feedback(
     k: &Kit,
     t: &ThemeTokens,
+    motion: crate::motion::MotionTokens,
     thread: Option<&ThreadRecord>,
     runtime: Option<&ThreadRuntime>,
 ) -> Option<El> {
@@ -2296,6 +2461,7 @@ fn build_submission_feedback(
         let cap_tid = tid.clone();
         return Some(
             row()
+                .key("composer-usage-hard-cap-banner")
                 .w_full()
                 .items_center()
                 .gap(10.0)
@@ -2304,6 +2470,7 @@ fn build_submission_feedback(
                 .radius(10.0)
                 .fill(k.alpha(t.warning, 0.12))
                 .border(1.0, k.alpha(t.warning, 0.35))
+                .transition(motion.banner_transition())
                 .child(icon(&icons::ALERT, 15.0).color(t.warning))
                 .child(
                     text("Thread spend cap reached.")
@@ -2333,6 +2500,7 @@ fn build_submission_feedback(
 
     Some(
         row()
+            .key("composer-submission-failed-banner")
             .w_full()
             .items_center()
             .gap(10.0)
@@ -2341,6 +2509,7 @@ fn build_submission_feedback(
             .radius(10.0)
             .fill(k.alpha(t.danger, 0.10))
             .border(1.0, k.alpha(t.danger, 0.35))
+            .transition(motion.banner_transition())
             .child(icon(&icons::ALERT, 15.0).color(t.danger))
             .child(
                 text(err_msg)
@@ -2949,6 +3118,7 @@ mod tests {
                 .and_then(|d| d.reasoning_effort)
                 .unwrap_or(ReasoningEffortValue::Low);
             build_effort_drag_bar(
+                s,
                 &k,
                 &t,
                 KEY,

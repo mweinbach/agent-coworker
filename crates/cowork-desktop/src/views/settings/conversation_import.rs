@@ -374,7 +374,11 @@ fn mapping_control(
                 }),
         );
     }
-    menu.build(k, layer)
+    let before_menus = layer.len();
+    let trigger = menu.build(k, layer);
+    s.motion_tokens()
+        .polish_pushed_popover_since(layer, before_menus, false);
+    trigger
 }
 
 pub(crate) fn render(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<El>) {
@@ -589,6 +593,7 @@ pub(crate) fn render(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<
                             .scroll(ScrollSpec {
                                 stick_bottom: false,
                             })
+                            .scroll_edge_fade(12.0)
                             .child(body),
                     ),
                 )

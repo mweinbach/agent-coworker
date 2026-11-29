@@ -79,33 +79,37 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let current_retention = retention_label_for_days(retention_days);
     let select_open = s.settings_ui.open_select_key.as_deref() == Some("chats-retention-select");
 
-    let retention_select = Select::new("chats-retention-select", &retention_labels)
-        .label("Auto-delete archived chats")
-        .appearance(SelectAppearance::Field)
-        .width(210.0)
-        .current(Some(current_retention.as_str()))
-        .open(select_open)
-        .on_toggle(|s: &mut AppState| {
-            let open = s.settings_ui.open_select_key.as_deref() == Some("chats-retention-select");
-            s.settings_ui.open_select_key = if open {
-                None
-            } else {
-                Some("chats-retention-select".to_string())
-            };
-        })
-        .on_close(|s: &mut AppState| {
-            if s.settings_ui.open_select_key.as_deref() == Some("chats-retention-select") {
+    let retention_select = s.motion_tokens().build_select(
+        Select::new("chats-retention-select", &retention_labels)
+            .label("Auto-delete archived chats")
+            .appearance(SelectAppearance::Field)
+            .width(210.0)
+            .current(Some(current_retention.as_str()))
+            .open(select_open)
+            .on_toggle(|s: &mut AppState| {
+                let open =
+                    s.settings_ui.open_select_key.as_deref() == Some("chats-retention-select");
+                s.settings_ui.open_select_key = if open {
+                    None
+                } else {
+                    Some("chats-retention-select".to_string())
+                };
+            })
+            .on_close(|s: &mut AppState| {
+                if s.settings_ui.open_select_key.as_deref() == Some("chats-retention-select") {
+                    s.settings_ui.open_select_key = None;
+                }
+            })
+            .on_choose(|s: &mut AppState, chosen, _tx| {
                 s.settings_ui.open_select_key = None;
-            }
-        })
-        .on_choose(|s: &mut AppState, chosen, _tx| {
-            s.settings_ui.open_select_key = None;
-            let days = days_for_retention_label(chosen);
-            update_desktop_settings(s, |next| {
-                next.archived_chats_auto_delete_days = days;
-            });
-        })
-        .build(k, &mut overlays);
+                let days = days_for_retention_label(chosen);
+                update_desktop_settings(s, |next| {
+                    next.archived_chats_auto_delete_days = days;
+                });
+            }),
+        k,
+        &mut overlays,
+    );
 
     let retention_section = Section::new()
         .title("Retention")
@@ -322,6 +326,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
+                    .scroll_edge_fade(12.0)
                     .child(rows_stack),
             )
             .w_full(),

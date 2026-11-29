@@ -242,6 +242,7 @@ pub(crate) fn push_onboarding_overlays(
         _ => build_first_thread_step(s, k, t),
     };
 
+    let motion = s.motion_tokens();
     let card = col()
         .key("desktop-onboarding-card")
         .role("dialog")
@@ -254,6 +255,8 @@ pub(crate) fn push_onboarding_overlays(
         .continuous_corners()
         .fill(t.popover_bg)
         .token_motion(k.motion.overlay)
+        .transition(motion.overlay_card_transition())
+        .motion_intent(motion.overshoot_intent())
         .child(top_bar)
         .child(
             // Keep the step dots and footer buttons visible on short windows; only the body
@@ -264,6 +267,7 @@ pub(crate) fn push_onboarding_overlays(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(12.0)
                 .child(step_body),
         )
         .child(footer);
@@ -279,6 +283,7 @@ pub(crate) fn push_onboarding_overlays(
             .fill(t.scrim)
             .center()
             .padding(24.0)
+            .transition(motion.scrim_transition())
             .modal(false, |_: &mut AppState| {})
             .child(elevated_card),
     );
@@ -318,6 +323,7 @@ fn build_top_bar(s: &AppState, step_idx: usize, k: &Kit, t: &ThemeTokens) -> El 
                 .radius(999.0)
                 .fill(pill_fill)
                 .motion(k.motion.control)
+                .motion_intent(s.motion_tokens().overshoot_intent())
                 .label(format!("Step {}: {}", i + 1, step_labels[i]));
 
             if reachable && !active {
@@ -558,35 +564,38 @@ fn build_workspace_step(
         let is_open =
             s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-workspace-select");
 
-        let select_el = Select::new("onboarding-workspace-select", &label_refs)
-            .label("Active workspace")
-            .appearance(SelectAppearance::Field)
-            .width(260.0)
-            .current(current_label.as_deref())
-            .open(is_open)
-            .on_toggle(|s: &mut AppState| {
-                let open = s.shell_ui.onboarding_open_select.as_deref()
-                    == Some("onboarding-workspace-select");
-                s.shell_ui.onboarding_open_select = if open {
-                    None
-                } else {
-                    Some("onboarding-workspace-select".to_owned())
-                };
-            })
-            .on_close(|s: &mut AppState| {
-                if s.shell_ui.onboarding_open_select.as_deref()
-                    == Some("onboarding-workspace-select")
-                {
+        let select_el = s.motion_tokens().build_select(
+            Select::new("onboarding-workspace-select", &label_refs)
+                .label("Active workspace")
+                .appearance(SelectAppearance::Field)
+                .width(260.0)
+                .current(current_label.as_deref())
+                .open(is_open)
+                .on_toggle(|s: &mut AppState| {
+                    let open = s.shell_ui.onboarding_open_select.as_deref()
+                        == Some("onboarding-workspace-select");
+                    s.shell_ui.onboarding_open_select = if open {
+                        None
+                    } else {
+                        Some("onboarding-workspace-select".to_owned())
+                    };
+                })
+                .on_close(|s: &mut AppState| {
+                    if s.shell_ui.onboarding_open_select.as_deref()
+                        == Some("onboarding-workspace-select")
+                    {
+                        s.shell_ui.onboarding_open_select = None;
+                    }
+                })
+                .on_choose(move |s: &mut AppState, chosen, _tx| {
                     s.shell_ui.onboarding_open_select = None;
-                }
-            })
-            .on_choose(move |s: &mut AppState, chosen, _tx| {
-                s.shell_ui.onboarding_open_select = None;
-                if let Some((_, ws_id)) = pairs.iter().find(|(lbl, _)| lbl == chosen) {
-                    s.dispatch(Action::Navigate(NavAction::SelectWorkspace(ws_id.clone())));
-                }
-            })
-            .build(k, select_overlays);
+                    if let Some((_, ws_id)) = pairs.iter().find(|(lbl, _)| lbl == chosen) {
+                        s.dispatch(Action::Navigate(NavAction::SelectWorkspace(ws_id.clone())));
+                    }
+                }),
+            k,
+            select_overlays,
+        );
 
         body = body.child(
             row()
@@ -957,6 +966,7 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .scroll_edge_fade(12.0)
             .child(list_col),
     );
 
@@ -1433,60 +1443,66 @@ fn build_defaults_step(
     let prov_open =
         s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-provider");
     let ws_for_prov = active_ws.map(|w| w.id.clone());
-    let prov_select = Select::new("onboarding-default-provider", &prov_label_refs)
-        .label("Default provider")
-        .appearance(SelectAppearance::Field)
-        .width(196.0)
-        .current(Some(effective_prov_name.as_str()))
-        .disabled(ws_for_prov.is_none() || prov_label_refs.is_empty())
-        .open(prov_open)
-        .on_toggle(|s: &mut AppState| {
-            let open =
-                s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-provider");
-            s.shell_ui.onboarding_open_select = if open {
-                None
-            } else {
-                Some("onboarding-default-provider".to_owned())
-            };
-        })
-        .on_close(|s: &mut AppState| {
-            if s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-provider") {
-                s.shell_ui.onboarding_open_select = None;
-            }
-        })
-        .on_choose(move |s: &mut AppState, chosen, _tx| {
-            s.shell_ui.onboarding_open_select = None;
-            let Some(ws_id) = &ws_for_prov else {
-                return;
-            };
-            if let Some((_, pid, first_m)) = prov_pairs.iter().find(|(lbl, _, _)| lbl == chosen) {
-                let next_model = s
-                    .default_model_by_provider
-                    .get(pid)
-                    .cloned()
-                    .filter(|m| !m.trim().is_empty())
-                    .or_else(|| first_m.clone())
-                    .unwrap_or_default();
-                let mut patch = serde_json::Map::new();
-                patch.insert("defaultProvider".to_owned(), Value::String(pid.clone()));
-                if !next_model.is_empty() {
-                    patch.insert("defaultModel".to_owned(), Value::String(next_model.clone()));
-                    patch.insert(
-                        "defaultPreferredChildModel".to_owned(),
-                        Value::String(next_model.clone()),
-                    );
-                    patch.insert(
-                        "defaultPreferredChildModelRef".to_owned(),
-                        Value::String(format!("{pid}:{next_model}")),
-                    );
+    let prov_select = s.motion_tokens().build_select(
+        Select::new("onboarding-default-provider", &prov_label_refs)
+            .label("Default provider")
+            .appearance(SelectAppearance::Field)
+            .width(196.0)
+            .current(Some(effective_prov_name.as_str()))
+            .disabled(ws_for_prov.is_none() || prov_label_refs.is_empty())
+            .open(prov_open)
+            .on_toggle(|s: &mut AppState| {
+                let open = s.shell_ui.onboarding_open_select.as_deref()
+                    == Some("onboarding-default-provider");
+                s.shell_ui.onboarding_open_select = if open {
+                    None
+                } else {
+                    Some("onboarding-default-provider".to_owned())
+                };
+            })
+            .on_close(|s: &mut AppState| {
+                if s.shell_ui.onboarding_open_select.as_deref()
+                    == Some("onboarding-default-provider")
+                {
+                    s.shell_ui.onboarding_open_select = None;
                 }
-                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                    workspace_id: ws_id.clone(),
-                    defaults: Value::Object(patch),
-                }));
-            }
-        })
-        .build(k, select_overlays);
+            })
+            .on_choose(move |s: &mut AppState, chosen, _tx| {
+                s.shell_ui.onboarding_open_select = None;
+                let Some(ws_id) = &ws_for_prov else {
+                    return;
+                };
+                if let Some((_, pid, first_m)) = prov_pairs.iter().find(|(lbl, _, _)| lbl == chosen)
+                {
+                    let next_model = s
+                        .default_model_by_provider
+                        .get(pid)
+                        .cloned()
+                        .filter(|m| !m.trim().is_empty())
+                        .or_else(|| first_m.clone())
+                        .unwrap_or_default();
+                    let mut patch = serde_json::Map::new();
+                    patch.insert("defaultProvider".to_owned(), Value::String(pid.clone()));
+                    if !next_model.is_empty() {
+                        patch.insert("defaultModel".to_owned(), Value::String(next_model.clone()));
+                        patch.insert(
+                            "defaultPreferredChildModel".to_owned(),
+                            Value::String(next_model.clone()),
+                        );
+                        patch.insert(
+                            "defaultPreferredChildModelRef".to_owned(),
+                            Value::String(format!("{pid}:{next_model}")),
+                        );
+                    }
+                    s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                        workspace_id: ws_id.clone(),
+                        defaults: Value::Object(patch),
+                    }));
+                }
+            }),
+        k,
+        select_overlays,
+    );
 
     let mut model_opts: Vec<String> = effective_provider
         .map(|p| {
@@ -1519,42 +1535,46 @@ fn build_defaults_step(
     let ws_for_mod = active_ws.map(|w| w.id.clone());
     let pid_for_mod = effective_prov_id.clone();
 
-    let model_select = Select::new("onboarding-default-model", &model_refs)
-        .label("Default model")
-        .appearance(SelectAppearance::Field)
-        .width(196.0)
-        .current((!saved_model.is_empty()).then_some(saved_model.as_str()))
-        .disabled(ws_for_mod.is_none() || model_refs.is_empty())
-        .open(mod_open)
-        .on_toggle(|s: &mut AppState| {
-            let open =
-                s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-model");
-            s.shell_ui.onboarding_open_select = if open {
-                None
-            } else {
-                Some("onboarding-default-model".to_owned())
-            };
-        })
-        .on_close(|s: &mut AppState| {
-            if s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-model") {
+    let model_select = s.motion_tokens().build_select(
+        Select::new("onboarding-default-model", &model_refs)
+            .label("Default model")
+            .appearance(SelectAppearance::Field)
+            .width(196.0)
+            .current((!saved_model.is_empty()).then_some(saved_model.as_str()))
+            .disabled(ws_for_mod.is_none() || model_refs.is_empty())
+            .open(mod_open)
+            .on_toggle(|s: &mut AppState| {
+                let open = s.shell_ui.onboarding_open_select.as_deref()
+                    == Some("onboarding-default-model");
+                s.shell_ui.onboarding_open_select = if open {
+                    None
+                } else {
+                    Some("onboarding-default-model".to_owned())
+                };
+            })
+            .on_close(|s: &mut AppState| {
+                if s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-model")
+                {
+                    s.shell_ui.onboarding_open_select = None;
+                }
+            })
+            .on_choose(move |s: &mut AppState, chosen, _tx| {
                 s.shell_ui.onboarding_open_select = None;
-            }
-        })
-        .on_choose(move |s: &mut AppState, chosen, _tx| {
-            s.shell_ui.onboarding_open_select = None;
-            let Some(ws_id) = &ws_for_mod else {
-                return;
-            };
-            s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                workspace_id: ws_id.clone(),
-                defaults: json!({
-                    "defaultModel": chosen,
-                    "defaultPreferredChildModel": chosen,
-                    "defaultPreferredChildModelRef": format!("{pid_for_mod}:{chosen}"),
-                }),
-            }));
-        })
-        .build(k, select_overlays);
+                let Some(ws_id) = &ws_for_mod else {
+                    return;
+                };
+                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                    workspace_id: ws_id.clone(),
+                    defaults: json!({
+                        "defaultModel": chosen,
+                        "defaultPreferredChildModel": chosen,
+                        "defaultPreferredChildModelRef": format!("{pid_for_mod}:{chosen}"),
+                    }),
+                }));
+            }),
+        k,
+        select_overlays,
+    );
 
     let enable_mcp = active_ws.map(|w| w.default_enable_mcp).unwrap_or(true);
     let enable_backups = active_ws

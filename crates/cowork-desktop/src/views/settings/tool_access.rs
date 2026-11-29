@@ -2507,44 +2507,47 @@ fn search_tab_view(
     let backend_open =
         s.settings_ui.open_select_key.as_deref() == Some("tool-access-search-backend");
     let ws_id_backend = ws.id.clone();
-    let backend_select = Select::new("tool-access-search-backend", &backend_labels)
-        .label("Web search provider")
-        .appearance(SelectAppearance::Field)
-        .width(220.0)
-        .current(Some(backend_current))
-        .open(backend_open)
-        .on_toggle(|s: &mut AppState| {
-            let open =
-                s.settings_ui.open_select_key.as_deref() == Some("tool-access-search-backend");
-            s.settings_ui.open_select_key = if open {
-                None
-            } else {
-                Some("tool-access-search-backend".to_string())
-            };
-        })
-        .on_close(|s: &mut AppState| {
-            if s.settings_ui.open_select_key.as_deref() == Some("tool-access-search-backend") {
+    let backend_select = s.motion_tokens().build_select(
+        Select::new("tool-access-search-backend", &backend_labels)
+            .label("Web search provider")
+            .appearance(SelectAppearance::Field)
+            .width(220.0)
+            .current(Some(backend_current))
+            .open(backend_open)
+            .on_toggle(|s: &mut AppState| {
+                let open =
+                    s.settings_ui.open_select_key.as_deref() == Some("tool-access-search-backend");
+                s.settings_ui.open_select_key = if open {
+                    None
+                } else {
+                    Some("tool-access-search-backend".to_string())
+                };
+            })
+            .on_close(|s: &mut AppState| {
+                if s.settings_ui.open_select_key.as_deref() == Some("tool-access-search-backend") {
+                    s.settings_ui.open_select_key = None;
+                }
+            })
+            .on_choose(move |s: &mut AppState, chosen, _tx| {
                 s.settings_ui.open_select_key = None;
-            }
-        })
-        .on_choose(move |s: &mut AppState, chosen, _tx| {
-            s.settings_ui.open_select_key = None;
-            if let Some((backend_id, _)) =
-                WEB_SEARCH_BACKENDS.iter().find(|(_, lbl)| *lbl == chosen)
-            {
-                let existing_opts = s
-                    .workspaces
-                    .iter()
-                    .find(|w| w.id == ws_id_backend)
-                    .and_then(|w| w.provider_options.as_ref());
-                let next_opts = patch_search_provider(existing_opts, backend_id);
-                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                    workspace_id: ws_id_backend.clone(),
-                    defaults: json!({ "providerOptions": next_opts }),
-                }));
-            }
-        })
-        .build(k, overlays);
+                if let Some((backend_id, _)) =
+                    WEB_SEARCH_BACKENDS.iter().find(|(_, lbl)| *lbl == chosen)
+                {
+                    let existing_opts = s
+                        .workspaces
+                        .iter()
+                        .find(|w| w.id == ws_id_backend)
+                        .and_then(|w| w.provider_options.as_ref());
+                    let next_opts = patch_search_provider(existing_opts, backend_id);
+                    s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                        workspace_id: ws_id_backend.clone(),
+                        defaults: json!({ "providerOptions": next_opts }),
+                    }));
+                }
+            }),
+        k,
+        overlays,
+    );
 
     let mut search_section = Section::new()
         .title("Search")
@@ -2593,45 +2596,50 @@ fn search_tab_view(
         let fb_open =
             s.settings_ui.open_select_key.as_deref() == Some("tool-access-search-fallback");
         let ws_id_fb = ws.id.clone();
-        let fb_select = Select::new("tool-access-search-fallback", &fb_labels)
-            .label("Fallback local search tool")
-            .appearance(SelectAppearance::Field)
-            .width(220.0)
-            .current(Some(fb_current))
-            .open(fb_open)
-            .on_toggle(|s: &mut AppState| {
-                let open =
-                    s.settings_ui.open_select_key.as_deref() == Some("tool-access-search-fallback");
-                s.settings_ui.open_select_key = if open {
-                    None
-                } else {
-                    Some("tool-access-search-fallback".to_string())
-                };
-            })
-            .on_close(|s: &mut AppState| {
-                if s.settings_ui.open_select_key.as_deref() == Some("tool-access-search-fallback") {
+        let fb_select = s.motion_tokens().build_select(
+            Select::new("tool-access-search-fallback", &fb_labels)
+                .label("Fallback local search tool")
+                .appearance(SelectAppearance::Field)
+                .width(220.0)
+                .current(Some(fb_current))
+                .open(fb_open)
+                .on_toggle(|s: &mut AppState| {
+                    let open = s.settings_ui.open_select_key.as_deref()
+                        == Some("tool-access-search-fallback");
+                    s.settings_ui.open_select_key = if open {
+                        None
+                    } else {
+                        Some("tool-access-search-fallback".to_string())
+                    };
+                })
+                .on_close(|s: &mut AppState| {
+                    if s.settings_ui.open_select_key.as_deref()
+                        == Some("tool-access-search-fallback")
+                    {
+                        s.settings_ui.open_select_key = None;
+                    }
+                })
+                .on_choose(move |s: &mut AppState, chosen, _tx| {
                     s.settings_ui.open_select_key = None;
-                }
-            })
-            .on_choose(move |s: &mut AppState, chosen, _tx| {
-                s.settings_ui.open_select_key = None;
-                if let Some((fb_id, _)) = LOCAL_SEARCH_FALLBACKS
-                    .iter()
-                    .find(|(_, lbl)| *lbl == chosen)
-                {
-                    let existing_opts = s
-                        .workspaces
+                    if let Some((fb_id, _)) = LOCAL_SEARCH_FALLBACKS
                         .iter()
-                        .find(|w| w.id == ws_id_fb)
-                        .and_then(|w| w.provider_options.as_ref());
-                    let next_opts = patch_local_search_fallback(existing_opts, fb_id);
-                    s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                        workspace_id: ws_id_fb.clone(),
-                        defaults: json!({ "providerOptions": next_opts }),
-                    }));
-                }
-            })
-            .build(k, overlays);
+                        .find(|(_, lbl)| *lbl == chosen)
+                    {
+                        let existing_opts = s
+                            .workspaces
+                            .iter()
+                            .find(|w| w.id == ws_id_fb)
+                            .and_then(|w| w.provider_options.as_ref());
+                        let next_opts = patch_local_search_fallback(existing_opts, fb_id);
+                        s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                            workspace_id: ws_id_fb.clone(),
+                            defaults: json!({ "providerOptions": next_opts }),
+                        }));
+                    }
+                }),
+            k,
+            overlays,
+        );
 
         search_section = search_section.child(
             row()
@@ -2664,40 +2672,44 @@ fn search_tab_view(
 
     let mode_open = s.settings_ui.open_select_key.as_deref() == Some("tool-access-codex-mode");
     let ws_id_mode = ws.id.clone();
-    let mode_select = Select::new("tool-access-codex-mode", CODEX_WEB_SEARCH_MODES)
-        .label("Codex web search mode")
-        .appearance(SelectAppearance::Field)
-        .width(220.0)
-        .disabled(!uses_native)
-        .current(Some(codex_mode))
-        .open(mode_open)
-        .on_toggle(|s: &mut AppState| {
-            let open = s.settings_ui.open_select_key.as_deref() == Some("tool-access-codex-mode");
-            s.settings_ui.open_select_key = if open {
-                None
-            } else {
-                Some("tool-access-codex-mode".to_string())
-            };
-        })
-        .on_close(|s: &mut AppState| {
-            if s.settings_ui.open_select_key.as_deref() == Some("tool-access-codex-mode") {
+    let mode_select = s.motion_tokens().build_select(
+        Select::new("tool-access-codex-mode", CODEX_WEB_SEARCH_MODES)
+            .label("Codex web search mode")
+            .appearance(SelectAppearance::Field)
+            .width(220.0)
+            .disabled(!uses_native)
+            .current(Some(codex_mode))
+            .open(mode_open)
+            .on_toggle(|s: &mut AppState| {
+                let open =
+                    s.settings_ui.open_select_key.as_deref() == Some("tool-access-codex-mode");
+                s.settings_ui.open_select_key = if open {
+                    None
+                } else {
+                    Some("tool-access-codex-mode".to_string())
+                };
+            })
+            .on_close(|s: &mut AppState| {
+                if s.settings_ui.open_select_key.as_deref() == Some("tool-access-codex-mode") {
+                    s.settings_ui.open_select_key = None;
+                }
+            })
+            .on_choose(move |s: &mut AppState, chosen, _tx| {
                 s.settings_ui.open_select_key = None;
-            }
-        })
-        .on_choose(move |s: &mut AppState, chosen, _tx| {
-            s.settings_ui.open_select_key = None;
-            let existing_opts = s
-                .workspaces
-                .iter()
-                .find(|w| w.id == ws_id_mode)
-                .and_then(|w| w.provider_options.as_ref());
-            let next_opts = patch_codex_search_mode(existing_opts, chosen);
-            s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                workspace_id: ws_id_mode.clone(),
-                defaults: json!({ "providerOptions": next_opts }),
-            }));
-        })
-        .build(k, overlays);
+                let existing_opts = s
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == ws_id_mode)
+                    .and_then(|w| w.provider_options.as_ref());
+                let next_opts = patch_codex_search_mode(existing_opts, chosen);
+                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                    workspace_id: ws_id_mode.clone(),
+                    defaults: json!({ "providerOptions": next_opts }),
+                }));
+            }),
+        k,
+        overlays,
+    );
 
     search_section = search_section.child(
         row()

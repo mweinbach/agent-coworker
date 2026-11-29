@@ -507,40 +507,46 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .iter()
                     .map(|entry| (entry.label.clone(), entry.id.clone()))
                     .collect();
-                let select_el = Select::new("dev-overflow-ws", &labels)
-                    .label("Context overflow target workspace")
-                    .appearance(SelectAppearance::Field)
-                    .width(240.0)
-                    .current(Some(target.label.as_str()))
-                    .open(open)
-                    .on_toggle(|s: &mut AppState| {
-                        let currently =
-                            s.settings_ui.open_select_key.as_deref() == Some("dev-overflow-ws");
-                        s.settings_ui.open_select_key = if currently {
-                            None
-                        } else {
-                            Some("dev-overflow-ws".to_string())
-                        };
-                    })
-                    .on_close(|s: &mut AppState| {
-                        if s.settings_ui.open_select_key.as_deref() == Some("dev-overflow-ws") {
+                let select_el = s.motion_tokens().build_select(
+                    Select::new("dev-overflow-ws", &labels)
+                        .label("Context overflow target workspace")
+                        .appearance(SelectAppearance::Field)
+                        .width(240.0)
+                        .current(Some(target.label.as_str()))
+                        .open(open)
+                        .on_toggle(|s: &mut AppState| {
+                            let currently =
+                                s.settings_ui.open_select_key.as_deref() == Some("dev-overflow-ws");
+                            s.settings_ui.open_select_key = if currently {
+                                None
+                            } else {
+                                Some("dev-overflow-ws".to_string())
+                            };
+                        })
+                        .on_close(|s: &mut AppState| {
+                            if s.settings_ui.open_select_key.as_deref() == Some("dev-overflow-ws") {
+                                s.settings_ui.open_select_key = None;
+                            }
+                        })
+                        .on_choose(move |s: &mut AppState, chosen, _tx| {
                             s.settings_ui.open_select_key = None;
-                        }
-                    })
-                    .on_choose(move |s: &mut AppState, chosen, _tx| {
-                        s.settings_ui.open_select_key = None;
-                        if let Some((_, id)) = target_ids.iter().find(|(lbl, _)| lbl == chosen) {
-                            s.settings_ui.developer_overflow_threshold_workspace = Some(id.clone());
-                            let ws_rec = s.workspaces.iter().find(|w| w.id == *id);
-                            let rt = s.workspace_runtime_by_id.get(id);
-                            let (_, _, _, chars) = resolve_workspace_overflow_config(ws_rec, rt);
-                            let chars_str = chars.to_string();
-                            s.settings_ui.developer_overflow_threshold_edit =
-                                TextEdit::new(chars_str.as_str());
-                            s.settings_ui.developer_overflow_threshold_synced = Some(chars_str);
-                        }
-                    })
-                    .build(k, &mut overlays);
+                            if let Some((_, id)) = target_ids.iter().find(|(lbl, _)| lbl == chosen)
+                            {
+                                s.settings_ui.developer_overflow_threshold_workspace =
+                                    Some(id.clone());
+                                let ws_rec = s.workspaces.iter().find(|w| w.id == *id);
+                                let rt = s.workspace_runtime_by_id.get(id);
+                                let (_, _, _, chars) =
+                                    resolve_workspace_overflow_config(ws_rec, rt);
+                                let chars_str = chars.to_string();
+                                s.settings_ui.developer_overflow_threshold_edit =
+                                    TextEdit::new(chars_str.as_str());
+                                s.settings_ui.developer_overflow_threshold_synced = Some(chars_str);
+                            }
+                        }),
+                    k,
+                    &mut overlays,
+                );
 
                 overflow_section = overflow_section.child(
                     SettingsRow::new("Workspace")

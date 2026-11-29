@@ -772,6 +772,7 @@ pub fn build_menu_bar_strip(
         return None;
     }
 
+    let motion = s.motion_tokens();
     let compact = is_compact_menu_bar(s, primary_width, chrome_trailing);
     if compact {
         let open =
@@ -786,6 +787,8 @@ pub fn build_menu_bar_strip(
             .radius(6.0)
             .cursor(Cursor::Pointer)
             .keeps_text_selection()
+            .transition(motion.bar_reveal_transition(rune::Edge::Leading))
+            .motion_intent(motion.overshoot_intent())
             .fill(if open {
                 t.glass_active
             } else {
@@ -832,7 +835,9 @@ pub fn build_menu_bar_strip(
         .role("menubar")
         .h(28.0)
         .gap(1.0)
-        .center_y();
+        .center_y()
+        .transition(motion.bar_reveal_transition(rune::Edge::Top))
+        .motion_intent(motion.overshoot_intent());
 
     for (idx, menu) in STATIC_TOP_MENUS.iter().enumerate() {
         let is_open = open_idx == Some(idx);
@@ -1196,6 +1201,7 @@ pub fn push_menu_bar_overlay(
         (MENU_HAMBURGER_KEY.to_string(), 220.0, root_col)
     };
 
+    let motion = s.motion_tokens();
     let dropdown = col()
         .key(MENU_DROPDOWN_MODAL_KEY)
         .role("menu")
@@ -1207,6 +1213,8 @@ pub fn push_menu_bar_overlay(
         .fill(t.popover_bg)
         .border(1.0, t.border_strong)
         .shadow(6.0, 18.0, t.scrim)
+        .transition(motion.popover_menu_transition())
+        .motion_intent(motion.overshoot_intent())
         .anchored_fit(&anchor_key, Side::Bottom, Align::Start, 4.0)
         .on_key(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
             let menus = build_application_menu(s);

@@ -76,8 +76,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
     let dark = s.effective_dark(cx.system_dark());
     let t = resolve_cached_tokens(
         dark,
-        s.desktop_settings.reduced_transparency,
-        s.desktop_settings.high_contrast,
+        s.effective_reduced_transparency(),
+        s.effective_high_contrast(),
         s.desktop_settings.accent_palette,
     );
 
@@ -180,6 +180,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
             .min_h(0.0)
             .child(main_col);
         if let Some(drawer) = build_agent_run_drawer(s, k, &t, chat_view_width) {
+            let motion = s.motion_tokens();
+            let drawer = drawer
+                .transition(motion.drawer_transition(rune::Edge::Trailing))
+                .motion_intent(motion.overshoot_intent());
             if chat_view_width.is_some_and(|w| w < 820.0) {
                 split = split.child(
                     col()
@@ -187,6 +191,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                         .fill(t.scrim)
                         .items_end()
+                        .transition(motion.scrim_transition())
                         .modal(true, |s: &mut AppState| {
                             s.dispatch(crate::actions::Action::Chat(
                                 crate::actions::ChatAction::CloseAgentViewer,

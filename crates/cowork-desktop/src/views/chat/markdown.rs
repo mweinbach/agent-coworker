@@ -1573,7 +1573,24 @@ pub fn citation_sources_carousel(
         .child(row().items_center().child(trigger));
 
     if expanded {
-        let mut strip = row().w_full().flex_wrap().gap(8.0);
+        let exit_fade = if k.motion.disclosure == rune::Spring::NONE {
+            crate::motion::REDUCED.effects.fast
+        } else {
+            crate::motion::EXPRESSIVE.effects.fast
+        };
+        let mut strip = row()
+            .key(format!("{message_key}:sources-strip"))
+            .w_full()
+            .flex_wrap()
+            .gap(8.0)
+            .transition(
+                if k.motion.disclosure == rune::Spring::NONE {
+                    rune::Transition::opacity()
+                } else {
+                    rune::Transition::offset(0.0, -4.0).combined(rune::Transition::opacity())
+                }
+                .springs(rune::SpringPair::new(k.motion.disclosure, exit_fade)),
+            );
         for (idx, source) in sources.iter().enumerate() {
             let domain = display_domain(&source.url);
             let title_text = source
@@ -1597,6 +1614,9 @@ pub fn citation_sources_carousel(
                 .border(1.0, t.border_muted)
                 .help(source.url.clone());
             card = k.interactive_with(card, t.elevated_bg, t.pressed);
+            if k.motion.control != rune::Spring::NONE {
+                card = card.press_scale(0.98).scale_motion(k.motion.control);
+            }
             if is_allowed_external_url(&open_url) {
                 card = card
                     .cursor(Cursor::Pointer)

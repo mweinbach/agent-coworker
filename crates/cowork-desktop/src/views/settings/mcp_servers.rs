@@ -1342,6 +1342,7 @@ fn append_editor_dialog(
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(12.0)
                 .child(fields),
         )
         .child(footer);

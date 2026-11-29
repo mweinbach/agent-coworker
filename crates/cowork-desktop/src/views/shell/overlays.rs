@@ -987,6 +987,7 @@ fn push_workflow_run_detail_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(12.0)
                 .padding(10.0)
                 .radius(8.0)
                 .fill(t.elevated_bg)

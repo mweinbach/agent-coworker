@@ -2926,7 +2926,8 @@ impl AppState {
     /// Seconds that live elapsed labels render with: the committed `live_clock_second` while a
     /// thread is busy, else `now_secs` (no live label is on screen then).
     pub fn live_clock_secs(&self) -> f64 {
-        self.live_clock_second.map_or(self.now_secs, |second| second as f64)
+        self.live_clock_second
+            .map_or(self.now_secs, |second| second as f64)
     }
 
     /// Advances `live_clock_second` while any thread is busy so live elapsed labels tick once a
@@ -32694,7 +32695,11 @@ mod tests {
         });
         state.apply_mcp_auth_event("ws-1", &challenge);
         state.apply_mcp_auth_event("ws-1", &challenge);
-        assert_eq!(state.toasts.len(), 1, "a repeated challenge replaces its toast");
+        assert_eq!(
+            state.toasts.len(),
+            1,
+            "a repeated challenge replaces its toast"
+        );
         let toast = &state.toasts[0];
         assert_eq!(toast.key, "mcp-auth-challenge:Executor");
         assert_eq!(
@@ -32703,7 +32708,9 @@ mod tests {
         );
         assert_eq!(
             toast.link.as_deref(),
-            Some("https://app.executor.sh/api/auth/oauth2/authorize?response_type=code&client_id=abc")
+            Some(
+                "https://app.executor.sh/api/auth/oauth2/authorize?response_type=code&client_id=abc"
+            )
         );
 
         state.apply_mcp_auth_event(

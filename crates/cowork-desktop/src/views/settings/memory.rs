@@ -226,7 +226,11 @@ pub(crate) fn grouped_model_options<'a>(
     choices: &'a [ModelChoice],
 ) -> Vec<(&'a str, &'a str)> {
     std::iter::once((DEFAULT_MODEL_GROUP, default_label))
-        .chain(choices.iter().map(|c| (c.provider.as_str(), c.label.as_str())))
+        .chain(
+            choices
+                .iter()
+                .map(|c| (c.provider.as_str(), c.label.as_str())),
+        )
         .collect()
 }
 
@@ -776,8 +780,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         if si_enabled {
             let si_model =
                 default_str_field(ws, "skillImprovementModel", "defaultSkillImprovementModel");
-            let si_model_options =
-                grouped_model_options("Default (session model)", &model_choices);
+            let si_model_options = grouped_model_options("Default (session model)", &model_choices);
             let si_model_cur = model_choices
                 .iter()
                 .find(|c| c.value == si_model)

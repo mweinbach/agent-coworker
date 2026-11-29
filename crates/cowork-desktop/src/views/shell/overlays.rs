@@ -115,11 +115,16 @@ fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
             // destination-domain confirmation as links in chat.
             let (open_link, copy_link) = (link.to_owned(), link.to_owned());
             built = built
-                .action(k, "Open sign-in page", true, move |s: &mut AppState, _tx| {
-                    s.dispatch(Action::Shell(ShellAction::RequestExternalUrl(
-                        open_link.clone(),
-                    )));
-                })
+                .action(
+                    k,
+                    "Open sign-in page",
+                    true,
+                    move |s: &mut AppState, _tx| {
+                        s.dispatch(Action::Shell(ShellAction::RequestExternalUrl(
+                            open_link.clone(),
+                        )));
+                    },
+                )
                 .action(k, "Copy link", false, move |s: &mut AppState, _tx| {
                     s.dispatch(Action::Native(NativeAction::CopyText(copy_link.clone())));
                 });

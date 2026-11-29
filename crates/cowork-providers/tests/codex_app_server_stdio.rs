@@ -49,12 +49,19 @@ fn spawns_isolated_codex_home_strips_codex_env_and_leaves_foreign_codex_home_unt
     parent_env.insert("CODEX_API_KEY".into(), "leaked".into());
     parent_env.insert("codex_home".into(), "/bad/path".into());
     parent_env.insert("COWORK_DESKTOP_PARENT_MANAGED".into(), "1".into());
+    parent_env.insert("OPENAI_API_KEY".into(), "leaked".into());
+    parent_env.insert("ANTHROPIC_API_KEY".into(), "leaked".into());
+    parent_env.insert("AWS_SECRET_ACCESS_KEY".into(), "leaked".into());
     parent_env.insert("PATH".into(), "/usr/bin:/bin".into());
 
     let spawn_env = build_codex_spawn_env(&cowork_home, &parent_env);
     assert!(!spawn_env.contains_key("CODEX_API_KEY"));
     assert!(!spawn_env.contains_key("codex_home"));
     assert!(!spawn_env.contains_key("COWORK_DESKTOP_PARENT_MANAGED"));
+    // Ambient credentials from other providers must not reach Codex's shell children.
+    assert!(!spawn_env.contains_key("OPENAI_API_KEY"));
+    assert!(!spawn_env.contains_key("ANTHROPIC_API_KEY"));
+    assert!(!spawn_env.contains_key("AWS_SECRET_ACCESS_KEY"));
     assert_eq!(
         spawn_env.get("CODEX_HOME").map(String::as_str),
         Some(codex_home.to_str().unwrap())

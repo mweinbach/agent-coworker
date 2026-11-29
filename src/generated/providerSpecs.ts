@@ -403,7 +403,7 @@ export const PROVIDER_SPECS: { readonly [P in GeneratedProviderName]: ProviderSp
       {
         "id": "api_key",
         "type": "api",
-        "label": "Gemini API key"
+        "label": "Gemini API key or Google Cloud ADC"
       }
     ],
   },

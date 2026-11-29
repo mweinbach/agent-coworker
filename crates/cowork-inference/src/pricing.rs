@@ -454,15 +454,26 @@ fn build_base_pricing_table() -> HashMap<String, ModelPricing> {
         );
     }
 
-    // Anthropic & Claude SDK
-    for provider in ["anthropic", "claude-sdk"] {
-        for opus in ["claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8"] {
+    // Anthropic & Claude SDK (only ids each catalog actually ships)
+    for (provider, opus_models, sonnet_models) in [
+        (
+            "anthropic",
+            &["claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8"][..],
+            &["claude-sonnet-4-5", "claude-sonnet-4-6"][..],
+        ),
+        (
+            "claude-sdk",
+            &["claude-opus-4-7", "claude-opus-4-8"][..],
+            &["claude-sonnet-4-6"][..],
+        ),
+    ] {
+        for opus in opus_models {
             put(
                 &format!("{provider}:{opus}"),
                 ModelPricing::with_cache(5.0, 25.0, Some(0.5), Some(6.25)),
             );
         }
-        for sonnet in ["claude-sonnet-4-6", "claude-sonnet-4-5"] {
+        for sonnet in sonnet_models {
             put(
                 &format!("{provider}:{sonnet}"),
                 ModelPricing::with_cache(3.0, 15.0, Some(0.3), Some(3.75)),
@@ -473,6 +484,20 @@ fn build_base_pricing_table() -> HashMap<String, ModelPricing> {
             ModelPricing::with_cache(1.0, 5.0, Some(0.1), Some(1.25)),
         );
     }
+
+    // Amazon Bedrock (public on-demand prices per 1M tokens)
+    put(
+        "bedrock:amazon.nova-micro-v1:0",
+        ModelPricing::standard(0.035, 0.14),
+    );
+    put(
+        "bedrock:amazon.nova-lite-v1:0",
+        ModelPricing::standard(0.06, 0.24),
+    );
+    put(
+        "bedrock:anthropic.claude-3-5-haiku-20241022-v1:0",
+        ModelPricing::standard(0.80, 4.00),
+    );
 
     // Baseten
     put(
@@ -614,10 +639,6 @@ fn build_base_pricing_table() -> HashMap<String, ModelPricing> {
     put(
         "codex-cli:gpt-5.4-mini",
         ModelPricing::with_cache(0.75, 4.5, Some(0.075), None),
-    );
-    put(
-        "codex-cli:gpt-5.3-codex",
-        ModelPricing::with_cache(1.75, 14.0, Some(0.175), None),
     );
     put(
         "codex-cli:gpt-5.3-codex-spark",

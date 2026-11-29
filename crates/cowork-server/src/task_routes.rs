@@ -1937,6 +1937,11 @@ fn map_task_coordinator_error(err: TaskCoordinatorError) -> JsonRpcLiteError {
             lock.message,
             lock.data.to_json_value(),
         ),
+        // The `task/*` prefix is routed as a group; an unknown suffix is a missing method, not
+        // a malformed request.
+        TaskCoordinatorError::InvalidRequest(message) if message.starts_with("Unknown method") => {
+            JsonRpcLiteError::new(error_codes::METHOD_NOT_FOUND, message)
+        }
         other => JsonRpcLiteError::new(error_codes::INVALID_REQUEST, other.to_string()),
     }
 }

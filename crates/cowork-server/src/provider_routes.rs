@@ -24,7 +24,8 @@ use cowork_protocol::{
 use cowork_providers::CatalogBuildOptions;
 use cowork_providers::antigravity_acp::{
     AntigravityAcpInstallOptions, antigravity_acp_override_configured,
-    resolve_antigravity_acp_status, update_managed_antigravity_acp,
+    resolve_antigravity_acp_release, resolve_antigravity_acp_status,
+    update_managed_antigravity_acp,
 };
 use cowork_providers::chat_completions::lmstudio::{
     LmStudioLocalService, is_loopback_lmstudio_url, resolve_lmstudio_options,
@@ -458,7 +459,7 @@ impl ServerRuntimeState {
         Ok(json!({ "status": status }))
     }
 
-    pub fn handle_provider_runtime_status(
+    pub async fn handle_provider_runtime_status(
         &self,
         params: &ProviderRuntimeStatusParams,
     ) -> Result<Value, JsonRpcLiteError> {
@@ -467,6 +468,15 @@ impl ServerRuntimeState {
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let provider = parse_provider_param(&params.provider)?;
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+        if provider == ProviderName::AntigravityAcp
+            && params.check_latest == Some(true)
+            && !antigravity_acp_override_configured(&self.env)
+        {
+            let opts = AntigravityAcpInstallOptions::from_env(&self.env);
+            if let Err(err) = resolve_antigravity_acp_release(&paths.root_dir, &opts).await {
+                tracing::warn!("[antigravity-acp] runtime status refresh failed: {err}");
+            }
+        }
         let status = match provider {
             ProviderName::CodexCli => {
                 serde_json::to_value(resolve_codex_app_server_status(&paths.root_dir, &self.env))
@@ -481,10 +491,22 @@ impl ServerRuntimeState {
                     })?
             }
             ProviderName::AntigravityAcp => {
-                serde_json::to_value(resolve_antigravity_acp_status(&paths.root_dir, &self.env))
-                    .map_err(|e| {
-                        JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
-                    })?
+                // Resolution can run a blocking system `agy --version` probe.
+                let root = paths.root_dir.clone();
+                let env = self.env.clone();
+                let status = tokio::task::spawn_blocking(move || {
+                    resolve_antigravity_acp_status(&root, &env)
+                })
+                .await
+                .map_err(|e| {
+                    JsonRpcLiteError::new(
+                        error_codes::INTERNAL_ERROR,
+                        format!("runtime status probe failed: {e}"),
+                    )
+                })?;
+                serde_json::to_value(status).map_err(|e| {
+                    JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
+                })?
             }
             other => {
                 return Err(JsonRpcLiteError::new(
@@ -549,10 +571,20 @@ impl ServerRuntimeState {
             }
             ProviderName::AntigravityAcp => {
                 let st = if antigravity_acp_override_configured(&self.env) {
-                    resolve_antigravity_acp_status(&paths.root_dir, &self.env)
+                    let root = paths.root_dir.clone();
+                    let env = self.env.clone();
+                    tokio::task::spawn_blocking(move || resolve_antigravity_acp_status(&root, &env))
+                        .await
+                        .map_err(|e| {
+                            JsonRpcLiteError::new(
+                                error_codes::INTERNAL_ERROR,
+                                format!("runtime status probe failed: {e}"),
+                            )
+                        })?
                 } else {
                     update_managed_antigravity_acp(
                         &paths.root_dir,
+                        &self.env,
                         force,
                         &AntigravityAcpInstallOptions::from_env(&self.env),
                     )
@@ -1087,19 +1119,13 @@ impl ServerRuntimeState {
             ));
         }
 
-        let method_id = match params.method_id.as_deref() {
-            None => "api_key",
-            Some(raw) => {
-                let t = raw.trim();
-                if t.is_empty() {
-                    return Err(JsonRpcLiteError::new(
-                        error_codes::INVALID_PARAMS,
-                        "methodId must not be empty",
-                    ));
-                }
-                t
-            }
-        };
+        let method_id = params.method_id.trim();
+        if method_id.is_empty() {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                "methodId must not be empty",
+            ));
+        }
 
         let session_id = self.get_or_create_workspace_state_id(&cwd);
         let trimmed_key = params.api_key.trim();

@@ -568,10 +568,11 @@ fn build_anthropic_messages_payload(
         betas.push("fine-grained-tool-streaming-2025-05-14".to_string());
     }
 
-    // TS `buildPiStreamOptions` + pi-ai 1.0.1 `stream()`/`buildParams`: thinking is only on when
-    // `thinking.type` is `adaptive` or `enabled`; `effort` alone (or `disabled`) sends no
-    // `thinking` field. Force-adaptive models (Claude 4.6+) turn an `enabled` budget config into
-    // `{type: adaptive}` without the interleaved beta; older models send the budget as-is.
+    // Thinking is on when `thinking.type` is `adaptive`/`enabled`, or (for consistency with the
+    // other transports' `reasoningEffort` handling) when an effort is set and the model reasons.
+    // An explicit `disabled`, `none`, or `off` always wins. Force-adaptive models (Claude 4.6+)
+    // turn an `enabled` budget config into `{type: adaptive}` without the interleaved beta;
+    // older models send the budget as-is.
     let spec = anthropic_model_spec(model_id);
     let thinking_cfg = read_anthropic_opt(provider_options, "thinking").and_then(Value::as_object);
     let thinking_type = thinking_cfg
@@ -585,8 +586,11 @@ fn build_anthropic_messages_payload(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
     let effort_disables_thinking = matches!(raw_effort.as_deref(), Some("none" | "off"));
-    let thinking_enabled =
-        matches!(thinking_type, Some("adaptive" | "enabled")) && !effort_disables_thinking;
+    let thinking_enabled = match thinking_type {
+        Some("adaptive" | "enabled") => !effort_disables_thinking,
+        Some(_) => false,
+        None => spec.reasoning && raw_effort.is_some() && !effort_disables_thinking,
+    };
     let adaptive_effort = raw_effort.as_deref().and_then(|e| match e {
         "minimal" | "light" | "low" => Some("low".to_string()),
         "medium" => Some("medium".to_string()),

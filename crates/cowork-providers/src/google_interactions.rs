@@ -642,8 +642,38 @@ impl GoogleInteractionsTransport {
 
                 async move {
                     let timeout_dur = budget.attempt_timeout(attempt_timeout_ms)?;
-                    let mut sse =
-                        post_json_sse(&client, &endpoint, headers, &wire_body, timeout_dur).await?;
+                    // Some models reject native tools with HTTP 400 (for example when a preview
+                    // model does not support google_search yet). Drop only the native tool
+                    // declarations and retry once; function tools are preserved.
+                    let mut body = wire_body.clone();
+                    let mut downgraded = false;
+                    let mut sse = loop {
+                        match post_json_sse(
+                            &client,
+                            &endpoint,
+                            headers.clone(),
+                            &body,
+                            timeout_dur,
+                        )
+                        .await
+                        {
+                            Ok(sse) => break sse,
+                            Err(err)
+                                if !downgraded && is_google_native_tool_rejection(&err) =>
+                            {
+                                let Some(stripped) = strip_google_native_tools(&body) else {
+                                    return Err(err);
+                                };
+                                tracing::warn!(
+                                    "[google] native tool request rejected ({}); retrying without native tools",
+                                    err.message
+                                );
+                                downgraded = true;
+                                body = stripped;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    };
 
                     let mut decoder = GoogleStreamState::new(turn_id, model_id);
                     while let Some(frame_res) = sse.next().await {
@@ -3157,7 +3187,12 @@ impl GoogleStreamState {
                 "Google Interactions stream ended before interaction completion.",
             ));
         };
-        if completion_status != "completed" && completion_status != "requires_action" {
+        // A token-budget stop is a normal completion with `Length`, not a failure.
+        let truncated_by_length = is_google_length_status(completion_status);
+        if completion_status != "completed"
+            && completion_status != "requires_action"
+            && !truncated_by_length
+        {
             let status = if completion_status.is_empty() {
                 "unknown"
             } else {
@@ -3185,6 +3220,8 @@ impl GoogleStreamState {
         }
         let stop_reason = if has_tool_calls {
             StopReason::ToolUse
+        } else if truncated_by_length {
+            StopReason::Length
         } else {
             StopReason::Stop
         };
@@ -3229,10 +3266,55 @@ impl GoogleStreamState {
 }
 
 fn is_failed_google_status(status: &str) -> bool {
-    matches!(
-        status,
-        "failed" | "cancelled" | "incomplete" | "budget_exceeded"
-    )
+    matches!(status, "failed" | "cancelled")
+}
+
+/// Statuses that mean the model hit the output token budget, not that the request failed.
+fn is_google_length_status(status: &str) -> bool {
+    matches!(status, "incomplete" | "budget_exceeded")
+}
+
+/// Whether a request failed only because the model rejects one of the native tool types, so the
+/// same turn can be retried with function tools alone.
+fn is_google_native_tool_rejection(err: &ProviderTransportError) -> bool {
+    let lower = err.message.to_ascii_lowercase();
+    let mentions_native_tool = [
+        "google_search",
+        "url_context",
+        "file_search",
+        "google_maps",
+        "mcp_server",
+        "native tool",
+        "tool type",
+        "tool is not supported",
+        "unsupported tool",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let looks_like_rejection = err.status == Some(400)
+        || lower.contains("400")
+        || lower.contains("not supported")
+        || lower.contains("unsupported");
+    mentions_native_tool && looks_like_rejection
+}
+
+/// Removes native tool declarations from a built request body, or `None` when there were none.
+fn strip_google_native_tools(body: &Value) -> Option<Value> {
+    fn is_native(tool: &Value) -> bool {
+        matches!(
+            tool.get("type").and_then(Value::as_str),
+            Some("google_search" | "url_context" | "file_search" | "google_maps" | "mcp_server")
+        )
+    }
+    let tools = body.get("tools")?.as_array()?;
+    if !tools.iter().any(is_native) {
+        return None;
+    }
+    let mut next = body.clone();
+    if let Some(array) = next.get_mut("tools").and_then(Value::as_array_mut) {
+        array.retain(|tool| !is_native(tool));
+    }
+    Some(next)
 }
 
 #[cfg(test)]

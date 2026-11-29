@@ -584,8 +584,7 @@ pub struct ProviderAuthLogoutParams {
 pub struct ProviderAuthSetApiKeyParams {
     pub cwd: Option<String>,
     pub provider: String,
-    pub method_id: Option<String>,
-    #[serde(alias = "key")]
+    pub method_id: String,
     pub api_key: String,
 }
 

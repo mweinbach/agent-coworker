@@ -321,7 +321,7 @@ Clients can modify session config at runtime via `cowork/session/config/set`:
 }
 ```
 
-`backupsEnabled` is opt-in and should usually stay off for git workspaces that can use `git diff`, `git stash`, and `git worktree` for checkpointing. See `SessionConfigPatch` in `src/shared/protocolTypes.ts` and `crates/cowork-protocol/src/schemas.rs` for all available fields.
+`backupsEnabled` is opt-in and should usually stay off for git workspaces that can use `git diff`, `git stash`, and `git worktree` for checkpointing. See `SessionConfigSetParams` in `crates/cowork-protocol/src/schemas.rs` for all available fields.
 
 ## Server Lifecycle Management
 

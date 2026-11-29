@@ -17,7 +17,7 @@ use cowork_providers::bedrock::{
     BedrockStreamFrameDecoder, compute_bedrock_auth_fingerprint, discover_bedrock_models,
     encode_eventstream_exception_frame, encode_eventstream_json_frame, mask_bedrock_field_values,
     percent_encode_bedrock_model_id, resolve_bedrock_auth_config,
-    should_use_explicit_bedrock_endpoint,
+    should_use_explicit_bedrock_endpoint, sign_bedrock_request,
 };
 use cowork_providers::{ProviderStepRequest, ProviderTransport, ToolDefinition};
 use serde_json::{Map, Value, json};
@@ -334,8 +334,26 @@ async fn signs_converse_stream_requests_with_sigv4_or_bearer_and_encodes_arn_mod
             token: "ABSK-bedrock-bearer-tok".into(),
         },
     };
+    // The bearer header itself is exercised directly: it must never be attached to a
+    // workspace-controlled (non-AWS) endpoint, so the loopback call below must fail closed.
+    let mut bearer_headers = HeaderMap::new();
+    sign_bedrock_request(
+        "POST",
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/amazon.nova-lite-v1:0/converse-stream",
+        &mut bearer_headers,
+        b"{}",
+        &bearer_auth,
+    )
+    .unwrap();
+    assert_eq!(
+        bearer_headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer ABSK-bedrock-bearer-tok")
+    );
+
     let bearer_transport = BedrockConverseTransport::with_auth(bearer_auth);
-    let _ = bearer_transport
+    let bearer_err = match bearer_transport
         .stream_step(
             ProviderStepRequest {
                 model_id: "amazon.nova-lite-v1:0".into(),
@@ -371,7 +389,11 @@ async fn signs_converse_stream_requests_with_sigv4_or_bearer_and_encodes_arn_mod
             &mut |_| {},
         )
         .await
-        .unwrap();
+    {
+        Ok(_) => panic!("bearer auth must be refused for a non-AWS endpoint"),
+        Err(err) => err,
+    };
+    assert!(bearer_err.message.contains("amazonaws.com"));
 
     server.abort();
 
@@ -384,7 +406,7 @@ async fn signs_converse_stream_requests_with_sigv4_or_bearer_and_encodes_arn_mod
     assert!(events.iter().any(|e| matches!(e, StreamEvent::ThinkingEnd { signature: Some(sig), .. } if sig == "sig-bedrock-1")));
 
     let reqs = captured.lock().unwrap();
-    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs.len(), 1);
     // SigV4 request assertions
     assert!(reqs[0].raw_uri.contains("%2F"));
     let auth_hdr = reqs[0]
@@ -402,12 +424,6 @@ async fn signs_converse_stream_requests_with_sigv4_or_bearer_and_encodes_arn_mod
     assert_eq!(
         reqs[0].body["additionalModelRequestFields"]["output_config"]["effort"],
         "high"
-    );
-
-    // Bearer request assertions
-    assert_eq!(
-        reqs[1].headers.get("authorization").map(String::as_str),
-        Some("Bearer ABSK-bedrock-bearer-tok")
     );
 }
 

@@ -76,7 +76,7 @@ impl ProviderName {
         )
     }
 
-    /// Providers supporting enabled/disabled model preferences (`src/shared/modelPreferences.ts`).
+    /// Providers supporting enabled/disabled model preferences (`config/models/`).
     pub fn supports_model_preferences(&self) -> bool {
         !matches!(self, Self::Lmstudio)
     }

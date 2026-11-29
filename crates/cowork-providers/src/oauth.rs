@@ -62,7 +62,7 @@ pub struct OAuthPkceChallenge {
     pub ipv6_listening: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedOAuthCredentials {
     pub access_token: String,
@@ -77,7 +77,23 @@ pub struct PersistedOAuthCredentials {
     pub updated_at: String,
 }
 
-#[derive(Debug, Deserialize)]
+impl std::fmt::Debug for PersistedOAuthCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedOAuthCredentials")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("token_type", &self.token_type)
+            .field("scope", &self.scope)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 struct TokenEndpointResponse {
     access_token: String,
     #[serde(default)]

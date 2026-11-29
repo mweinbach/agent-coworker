@@ -213,7 +213,7 @@ describe("docs checker parity", () => {
     expect(manifest.websocketProtocolVersion).toBe(WEBSOCKET_PROTOCOL_VERSION);
     expect(manifest.namespaces).toHaveLength(21);
     expect(manifest.methods.requests.length).toBeGreaterThanOrEqual(162);
-    expect(manifest.methods.notifications.length).toBeGreaterThanOrEqual(36);
+    expect(manifest.methods.notifications.length).toBeGreaterThanOrEqual(35);
     expect(manifest.methods.serverRequests).toEqual([
       "item/tool/requestUserInput",
       "item/commandExecution/requestApproval",

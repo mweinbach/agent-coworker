@@ -2277,27 +2277,9 @@ pub async fn build_provider_statuses(
         }
 
         if provider == ProviderName::CodexCli {
-            if let Some(entry) = store.services.get(&ProviderName::CodexCli)
-                && entry.mode == ConnectionMode::ApiKey
-                && entry
-                    .api_key
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-            {
-                out.push(ProviderStatusEntry {
-                    provider,
-                    authorized: true,
-                    verified: false,
-                    mode: "api_key".into(),
-                    account: None,
-                    message: "API key saved.".into(),
-                    checked_at: checked_at.clone(),
-                    method_id: None,
-                    saved_api_key_masks,
-                    saved_field_masks,
-                });
-                continue;
-            }
+            // Codex app-server authenticates only through its isolated ChatGPT account
+            // (`auth.json`); the transport never sends a saved API key, so do not report one as
+            // authorized just because a legacy connection-store entry exists.
             if paths.codex_auth_dir.join("auth.json").is_file() {
                 out.push(ProviderStatusEntry {
                     provider,

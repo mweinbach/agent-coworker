@@ -82,7 +82,7 @@ fn fallback_supported_model(provider: ProviderName, id: &str) -> SupportedModel 
 /// Placeholder metadata for a Bedrock model ID absent from the bundled
 /// manifests (inference-profile ARNs, newly released foundation models, …).
 /// Matches `buildBedrockPlaceholderMetadata` in the TypeScript
-/// `src/providers/bedrockShared.ts`: the ID is used verbatim, with conservative
+/// `config/models/bedrock/`: the ID is used verbatim, with conservative
 /// capabilities (no image input) and the shared `system.md` prompt template.
 fn bedrock_placeholder_model(id: &str) -> SupportedModel {
     SupportedModel {
@@ -177,7 +177,7 @@ impl ModelRegistry {
     }
 
     /// The provider's default model when none is configured, like `resolveDefaultModelMetadata`
-    /// (`src/models/metadata.ts`). For LM Studio, TypeScript asks the live server and picks
+    /// (`src/models/registry.ts`). For LM Studio, TypeScript asks the live server and picks
     /// its default LLM (`selectDefaultLmStudioModel`); config resolution here is synchronous and
     /// offline, so it reads the catalog's discovery snapshot instead — from the cache file
     /// scoped to the same `[baseUrl, apiKey]` the catalog writes — and falls back to the
@@ -244,7 +244,7 @@ impl ModelRegistry {
 
         // Check provider discovery cache or user custom-models store. A discovered entry wins
         // over a custom-store placeholder so its real capabilities (reasoning) seed the session
-        // (`resolveModelMetadata` in `src/models/metadata.ts`). Both carry capability-aware
+        // (`resolveModelMetadata` in `src/models/registry.ts`). Both carry capability-aware
         // `providerOptionsDefaults` so the configured `providerOptions` are reconciled against
         // what the model actually supports (`mergeProviderOptionDefaults` in `src/config.ts`).
         if let Some(cached) = find_discovered_model_sync(&paths, provider, normalized_id) {
@@ -286,7 +286,7 @@ impl ModelRegistry {
         }
 
         // Bedrock resolves models at runtime like TypeScript's
-        // `isRuntimeDiscoveryProvider` (`src/models/metadata.ts`): any configured
+        // `isRuntimeDiscoveryProvider` (`src/models/registry.ts`): any configured
         // identifier — including inference-profile ARNs and foundation models
         // missing from the bundled manifests — is preserved verbatim with
         // placeholder metadata instead of silently switching to the default.
@@ -299,7 +299,7 @@ impl ModelRegistry {
     }
 
     /// `providerOptionsDefaults` the model declares, resolved like `getResolvedModelMetadataSync`
-    /// (`src/models/metadata.ts`): the bundled registry first, then the provider's discovery
+    /// (`src/models/registry.ts`): the bundled registry first, then the provider's discovery
     /// cache (whose reasoning info decides whether reasoning keys survive,
     /// `buildDiscoveredModelMetadata`), then the custom-id placeholder heuristics
     /// (`buildProviderPlaceholderMetadata`). lmstudio/bedrock/codex-cli skip the generic
@@ -345,7 +345,7 @@ fn uses_generic_discovery_cache(provider: ProviderName) -> bool {
 }
 
 /// Drops model-gated reasoning/thinking keys carried over from a previous model when the
-/// newly resolved model's `providerOptionsDefaults` does not declare them (`src/models/metadata.ts`).
+/// newly resolved model's `providerOptionsDefaults` does not declare them (`src/models/registry.ts`).
 pub fn reconcile_reasoning_provider_options(
     provider_options: &Map<String, Value>,
     provider: ProviderName,
@@ -388,7 +388,7 @@ pub fn is_openai_reasoning_effort(value: &str) -> bool {
 }
 
 /// Provider-default keys that make a runtime emit a reasoning/thinking payload
-/// (`REASONING_PROVIDER_OPTION_KEYS` in `src/models/metadata.ts`).
+/// (`REASONING_PROVIDER_OPTION_KEYS` in `src/models/registry.ts`).
 fn reasoning_provider_option_keys(provider: ProviderName) -> &'static [&'static str] {
     match provider {
         ProviderName::Openai => &["reasoningEffort", "reasoningSummary"],
@@ -429,7 +429,7 @@ fn custom_model_id_likely_supports_gpt5_params(provider: ProviderName, model_id:
 }
 
 /// `providerOptionsDefaults` for a non-bundled model id, derived from the provider default
-/// model's defaults (`buildProviderPlaceholderMetadata` in `src/models/metadata.ts`).
+/// model's defaults (`buildProviderPlaceholderMetadata` in `src/models/registry.ts`).
 ///
 /// `supports_reasoning` is the explicit capability decision a discovered model carries; `None`
 /// falls back to the id heuristic used for custom ids.
@@ -465,7 +465,7 @@ pub fn discovered_model_supports_reasoning(cached: &CachedModelDiscoveryModel) -
 
 /// `providerOptionsDefaults` for a model found in the provider's discovery cache, honouring the
 /// cached entry's reasoning info instead of the custom-id heuristic
-/// (`buildDiscoveredModelMetadata` in `src/models/metadata.ts`).
+/// (`buildDiscoveredModelMetadata` in `src/models/registry.ts`).
 pub fn discovered_provider_option_defaults(
     provider: ProviderName,
     cached: &CachedModelDiscoveryModel,
@@ -516,7 +516,7 @@ pub fn discovered_provider_option_defaults(
 }
 
 /// Looks up `model_id` (by `id` or `model`) in the provider's unscoped discovery cache under
-/// `paths` (`getDiscoveredModelMetadataSync` in `src/models/metadata.ts`). Missing or invalid
+/// `paths` (`getDiscoveredModelMetadataSync` in `src/models/registry.ts`). Missing or invalid
 /// caches read as `None`.
 pub fn find_discovered_model_sync(
     paths: &AiCoworkerPaths,
@@ -678,7 +678,7 @@ pub fn normalize_child_routing_config(
 }
 
 /// Providers whose catalogs are resolved entirely at runtime, so any configured model id
-/// passes through (`isRuntimeDiscoveryProvider` in `src/models/metadata.ts`).
+/// passes through (`isRuntimeDiscoveryProvider` in `src/models/registry.ts`).
 fn is_runtime_catalog_provider(provider: ProviderName) -> bool {
     matches!(
         provider,

@@ -565,24 +565,31 @@ pub fn build_chat_completions_payload_with_options(
         body.insert(key.to_string(), json!(max_tokens));
     }
 
+    let requested_effort =
+        read_chat_completions_opt(provider_options, quirks.provider, "reasoningEffort")
+            .or_else(|| {
+                read_chat_completions_opt(provider_options, quirks.provider, "reasoning_effort")
+            })
+            .or_else(|| read_chat_completions_opt(provider_options, quirks.provider, "effort"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+    let reasoning_disabled = matches!(requested_effort.as_deref(), Some("none") | Some("off"));
+
     if quirks.supports_reasoning_effort
-        && let Some(effort) =
-            read_chat_completions_opt(provider_options, quirks.provider, "reasoningEffort")
-                .or_else(|| {
-                    read_chat_completions_opt(provider_options, quirks.provider, "reasoning_effort")
-                })
-                .or_else(|| read_chat_completions_opt(provider_options, quirks.provider, "effort"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "none" && *s != "off")
+        && let Some(effort) = requested_effort.as_deref()
     {
-        body.insert(
-            "reasoning_effort".to_string(),
-            Value::String(effort.to_string()),
-        );
+        // NVIDIA strips `reasoning_effort` but needs the explicit "none" to turn thinking off.
+        if !reasoning_disabled || quirks.nvidia_payload_normalization {
+            body.insert(
+                "reasoning_effort".to_string(),
+                Value::String(effort.to_string()),
+            );
+        }
     }
 
-    if quirks.provider == ProviderName::Minimax {
+    if quirks.provider == ProviderName::Minimax && !reasoning_disabled {
         body.insert("thinking".to_string(), json!({ "type": "adaptive" }));
     }
 

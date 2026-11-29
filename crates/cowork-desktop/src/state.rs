@@ -9170,7 +9170,9 @@ impl AppState {
                 api_key,
             } => {
                 let cwd = self.workspace_path(&workspace_id);
-                let method_id = self.resolve_provider_api_key_method(&provider);
+                let method_id = self
+                    .resolve_provider_api_key_method(&provider)
+                    .unwrap_or_else(|| "api_key".to_string());
                 let params = ProviderAuthSetApiKeyParams {
                     cwd,
                     provider,
@@ -9194,7 +9196,7 @@ impl AppState {
                 let params = ProviderAuthSetApiKeyParams {
                     cwd,
                     provider,
-                    method_id: Some(method_id),
+                    method_id,
                     api_key,
                 };
                 let _ = self.send_ws_typed(

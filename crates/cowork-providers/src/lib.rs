@@ -1,7 +1,7 @@
 //! `cowork-providers` — Inference & Scripting Engines Layer.
 //!
 //! Module boundaries owned by this crate:
-//! - **6 native wire transports**:
+//! - **8 native wire transports** covering 16 providers:
 //!   1. OpenAI Responses SSE (`openai`)
 //!   2. Anthropic Messages SSE (`anthropic`)
 //!   3. Google Gemini Interactions SSE (`google`)
@@ -9,6 +9,10 @@
 //!      `firepass`, `nvidia`, `minimax`, `lmstudio`, `opencode-go`, `opencode-zen`, `baseten`)
 //!   5. AWS Bedrock ConverseStream (`bedrock` via `aws-smithy-eventstream` + `aws-sigv4`/Bearer)
 //!   6. Codex App-Server stdio JSON-RPC (`codex-cli` under isolated `~/.cowork/auth/codex-cli`)
+//!   7. Claude Code SDK stream-json stdio (`claude-sdk` under isolated
+//!      `~/.cowork/auth/claude-sdk`)
+//!   8. Antigravity ACP stdio JSON-RPC (`antigravity-acp` under isolated
+//!      `~/.cowork/auth/antigravity-acp`)
 //! - **Dual-stack OAuth 2.1 PKCE**: Loopback `127.0.0.1` + `[::1]` ephemeral callback listeners,
 //!   S256 PKCE verification, and token refresh.
 

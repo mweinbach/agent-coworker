@@ -1,3 +1,9 @@
+// LEGACY CONTRACT (not the wire source of truth).
+//
+// The canonical wire schemas live in `src/shared/jsonrpcControlSchemas.ts` (zod) and
+// `crates/cowork-protocol/src/ws_jsonrpc_schema.json`. These hand-written `SessionEvent`
+// payload types are retained only for downstream consumers that still import them; new
+// client code should use the zod contracts.
 import type { SessionUsageSnapshot, TurnUsage } from "../session/costTracker";
 import type {
   AgentConfig,
@@ -59,7 +65,7 @@ type MCPServerAuthMode = "none" | "missing" | "api_key" | "oauth" | "oauth_pendi
 
 // Version of the internal session event payload schema documented for JSON-RPC
 // control envelopes and persisted session artifacts.
-export const WEBSOCKET_PROTOCOL_VERSION = "7.48";
+export const WEBSOCKET_PROTOCOL_VERSION = "7.49";
 
 type SessionConfigPatch = {
   yolo?: boolean;

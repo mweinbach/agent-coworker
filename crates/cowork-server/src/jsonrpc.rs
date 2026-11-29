@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use cowork_protocol::{
     ClientInfo, CommandExecuteParams, CommandListParams, ConnectorsOpenAiNativeListParams,
@@ -36,6 +36,13 @@ use serde_json::{Map, Value, json};
 use crate::http_desktop::build_workspace_summaries;
 use crate::registry::ServerRuntimeState;
 
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[derive(Debug)]
 struct HandshakeFlags {
     initialize_received: bool,
@@ -56,6 +63,8 @@ pub struct ConnectionRpcState {
     flags: Mutex<HandshakeFlags>,
     pending_requests: Arc<AtomicUsize>,
     deferred_broadcasts: Mutex<Vec<JsonRpcLiteNotification>>,
+    /// Last activity in epoch seconds, used to reclaim idle `/rpc` client state.
+    last_active: AtomicU64,
     /// A reply to a replayed request waits until resume installs the live subscription.
     pub(crate) replay_gate: tokio::sync::Mutex<()>,
 }
@@ -95,8 +104,20 @@ impl ConnectionRpcState {
             }),
             pending_requests: Arc::new(AtomicUsize::new(0)),
             deferred_broadcasts: Mutex::new(Vec::new()),
+            last_active: AtomicU64::new(epoch_secs()),
             replay_gate: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Records activity so the idle reaper does not reclaim a live `/rpc` client.
+    pub fn touch(&self) {
+        self.last_active.store(epoch_secs(), Ordering::Relaxed);
+    }
+
+    /// How long since this connection last handled a message.
+    pub fn idle_for(&self) -> std::time::Duration {
+        let last = self.last_active.load(Ordering::Relaxed);
+        std::time::Duration::from_secs(epoch_secs().saturating_sub(last))
     }
 
     pub fn defer_post_response_broadcast(&self, notif: JsonRpcLiteNotification) {
@@ -712,11 +733,13 @@ async fn route_ready_request(
 
         "turn/steer" => {
             let p: TurnSteerParams = parse_params_required(method, req.params.as_ref())?;
+            runtime.ensure_thread_subscription(&conn.connection_id, &p.thread_id)?;
             runtime.handle_turn_steer(&p)
         }
 
         "turn/interrupt" => {
             let p: TurnInterruptParams = parse_params_required(method, req.params.as_ref())?;
+            runtime.ensure_thread_subscription(&conn.connection_id, &p.thread_id)?;
             runtime.handle_turn_interrupt(&p)
         }
 
@@ -758,7 +781,7 @@ async fn route_ready_request(
         "cowork/provider/runtime/status" => {
             let p: ProviderRuntimeStatusParams =
                 parse_params_required(method, req.params.as_ref())?;
-            runtime.handle_provider_runtime_status(&p)
+            runtime.handle_provider_runtime_status(&p).await
         }
 
         "cowork/provider/runtime/update" => {

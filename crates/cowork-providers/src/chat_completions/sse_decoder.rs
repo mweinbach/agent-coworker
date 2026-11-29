@@ -147,6 +147,14 @@ struct ToolCallAcc {
     stream_index: Option<usize>,
 }
 
+/// A text segment or tool call in stream order, so the final assistant content mirrors what the
+/// provider actually emitted instead of collapsing all text ahead of every tool call.
+#[derive(Debug, Clone, Copy)]
+enum ChatBlockRef {
+    Text(usize),
+    Tool(usize),
+}
+
 pub struct ChatCompletionsStreamAccumulator {
     provider: ProviderName,
     model_id: String,
@@ -158,9 +166,12 @@ pub struct ChatCompletionsStreamAccumulator {
     thinking_closed: bool,
     thinking_text: String,
     thinking_field: Option<&'static str>,
-    text_started: bool,
-    text_closed: bool,
-    visible_text: String,
+    /// Text segments, split whenever a tool call interrupts the text stream.
+    text_segments: Vec<String>,
+    /// Index of the currently open segment in `text_segments`.
+    current_text: Option<usize>,
+    /// Text/tool interleaving order for final content assembly.
+    block_order: Vec<ChatBlockRef>,
     tool_calls: Vec<ToolCallAcc>,
     tool_calls_by_index: HashMap<usize, usize>,
     tool_calls_by_id: HashMap<String, usize>,
@@ -195,9 +206,9 @@ impl ChatCompletionsStreamAccumulator {
             thinking_closed: false,
             thinking_text: String::new(),
             thinking_field: None,
-            text_started: false,
-            text_closed: false,
-            visible_text: String::new(),
+            text_segments: Vec::new(),
+            current_text: None,
+            block_order: Vec::new(),
             tool_calls: Vec::new(),
             tool_calls_by_index: HashMap::new(),
             tool_calls_by_id: HashMap::new(),
@@ -249,30 +260,36 @@ impl ChatCompletionsStreamAccumulator {
             return;
         }
         self.close_thinking_if_open(emit);
-        if !self.text_started {
-            self.text_started = true;
-            emit(StreamEvent::TextStart {
-                turn_id: self.turn_id.clone(),
-                block_index: 0,
-                phase: None,
-            });
-        }
-        self.visible_text.push_str(delta);
+        let index = match self.current_text {
+            Some(index) => index,
+            None => {
+                self.text_segments.push(String::new());
+                let index = self.text_segments.len() - 1;
+                self.current_text = Some(index);
+                self.block_order.push(ChatBlockRef::Text(index));
+                emit(StreamEvent::TextStart {
+                    turn_id: self.turn_id.clone(),
+                    block_index: index,
+                    phase: None,
+                });
+                index
+            }
+        };
+        self.text_segments[index].push_str(delta);
         emit(StreamEvent::TextDelta {
             turn_id: self.turn_id.clone(),
-            block_index: 0,
+            block_index: index,
             delta: delta.to_string(),
             phase: None,
         });
     }
 
     fn close_text_if_open(&mut self, emit: &mut dyn FnMut(StreamEvent)) {
-        if self.text_started && !self.text_closed {
-            self.text_closed = true;
+        if let Some(index) = self.current_text.take() {
             emit(StreamEvent::TextEnd {
                 turn_id: self.turn_id.clone(),
-                block_index: 0,
-                text: self.visible_text.clone(),
+                block_index: index,
+                text: self.text_segments[index].clone(),
                 phase: None,
                 citations: Vec::new(),
                 annotations: Vec::new(),
@@ -447,6 +464,13 @@ impl ChatCompletionsStreamAccumulator {
 
                     let provider_id = tc.id.filter(|s| !s.is_empty());
                     let slot = self.ensure_tool_call_slot(tc.index, provider_id.as_deref());
+                    if !self
+                        .block_order
+                        .iter()
+                        .any(|b| matches!(b, ChatBlockRef::Tool(s) if *s == slot))
+                    {
+                        self.block_order.push(ChatBlockRef::Tool(slot));
+                    }
                     let turn_id = &self.turn_id;
                     let entry = &mut self.tool_calls[slot];
                     if let Some(id) = provider_id
@@ -553,8 +577,9 @@ impl ChatCompletionsStreamAccumulator {
         self.close_thinking_if_open(emit);
         self.close_text_if_open(emit);
 
-        let mut content = Vec::new();
-        if !self.thinking_text.is_empty() {
+        let thinking_block = if self.thinking_text.is_empty() {
+            None
+        } else {
             let mut provider_meta = ProviderOpaqueMeta::default();
             if let Some(field) = self.thinking_field {
                 provider_meta.extra.insert(
@@ -562,22 +587,26 @@ impl ChatCompletionsStreamAccumulator {
                     Value::String(field.to_string()),
                 );
             }
-            content.push(ContentBlock::Thinking {
+            Some(ContentBlock::Thinking {
                 text: self.thinking_text.clone(),
                 summary: None,
                 redacted: false,
                 signature: None,
                 provider_meta,
-            });
-        }
-        if !self.visible_text.is_empty() {
-            content.push(ContentBlock::Text {
-                text: self.visible_text.clone(),
-                phase: None,
-                citations: Vec::new(),
-                provider_meta: ProviderOpaqueMeta::default(),
-            });
-        }
+            })
+        };
+        let mut text_blocks: Vec<Option<ContentBlock>> = std::mem::take(&mut self.text_segments)
+            .into_iter()
+            .map(|text| {
+                Some(ContentBlock::Text {
+                    text,
+                    phase: None,
+                    citations: Vec::new(),
+                    provider_meta: ProviderOpaqueMeta::default(),
+                })
+            })
+            .collect();
+        let mut tool_blocks: Vec<Option<ContentBlock>> = Vec::new();
 
         let has_tools = !self.tool_calls.is_empty();
         for (idx, (mut tc, parsed_args)) in self
@@ -614,7 +643,7 @@ impl ChatCompletionsStreamAccumulator {
                 input_digest: None,
             });
 
-            content.push(ContentBlock::ToolCall {
+            tool_blocks.push(Some(ContentBlock::ToolCall {
                 id: tc.id,
                 name: tc.name,
                 arguments: cleaned_args,
@@ -624,8 +653,31 @@ impl ChatCompletionsStreamAccumulator {
                     Some(tc.raw_args)
                 },
                 provider_meta: ProviderOpaqueMeta::default(),
-            });
+            }));
         }
+
+        // Rebuild content in the order the provider streamed it: text, tool, text, ...
+        let mut content = Vec::new();
+        if let Some(thinking) = thinking_block {
+            content.push(thinking);
+        }
+        for block in std::mem::take(&mut self.block_order) {
+            match block {
+                ChatBlockRef::Text(index) => {
+                    if let Some(block) = text_blocks.get_mut(index).and_then(Option::take) {
+                        content.push(block);
+                    }
+                }
+                ChatBlockRef::Tool(index) => {
+                    if let Some(block) = tool_blocks.get_mut(index).and_then(Option::take) {
+                        content.push(block);
+                    }
+                }
+            }
+        }
+        // Safety net: anything assembled without an order entry keeps its relative position.
+        content.extend(text_blocks.into_iter().flatten());
+        content.extend(tool_blocks.into_iter().flatten());
 
         let stop_reason = if has_tools {
             StopReason::ToolUse

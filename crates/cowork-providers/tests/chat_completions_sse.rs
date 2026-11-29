@@ -389,6 +389,44 @@ fn sanitizes_fireworks_and_firepass_tool_schemas_within_size_caps() {
 }
 
 #[test]
+fn minimax_and_nvidia_reasoning_effort_respect_disable() {
+    let minimax = ProviderQuirks::for_provider(ProviderName::Minimax).unwrap();
+    let mut opts = Map::new();
+    opts.insert("minimax".into(), json!({ "reasoningEffort": "none" }));
+    let body = build_chat_completions_payload(&minimax, "MiniMax-M3", "sys", &[], &[], &opts);
+    assert!(body.get("thinking").is_none());
+    opts.insert("minimax".into(), json!({ "reasoningEffort": "high" }));
+    let body = build_chat_completions_payload(&minimax, "MiniMax-M3", "sys", &[], &[], &opts);
+    assert_eq!(body["thinking"]["type"], json!("adaptive"));
+
+    let nvidia = ProviderQuirks::for_provider(ProviderName::Nvidia).unwrap();
+    let mut opts = Map::new();
+    opts.insert("nvidia".into(), json!({ "reasoningEffort": "none" }));
+    let body = build_chat_completions_payload(
+        &nvidia,
+        "nvidia/nemotron-3-super-120b-a12b",
+        "sys",
+        &[],
+        &[],
+        &opts,
+    );
+    assert_eq!(
+        body["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
+    opts.insert("nvidia".into(), json!({ "reasoningEffort": "high" }));
+    let body = build_chat_completions_payload(
+        &nvidia,
+        "nvidia/nemotron-3-super-120b-a12b",
+        "sys",
+        &[],
+        &[],
+        &opts,
+    );
+    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(true));
+}
+
+#[test]
 fn normalizes_nvidia_payload_and_together_opencode_baseten_quirks() {
     // 1. NVIDIA payload normalization
     let raw_nvidia = json!({
@@ -398,7 +436,6 @@ fn normalizes_nvidia_payload_and_together_opencode_baseten_quirks() {
         "max_completion_tokens": 4096,
         "reasoning_budget": 2048,
         "reasoning_effort": "high",
-        "enable_thinking": false,
         "chat_template_kwargs": { "custom_flag": 1 }
     });
     let norm = normalize_nvidia_chat_completions_body(raw_nvidia);
@@ -417,6 +454,15 @@ fn normalizes_nvidia_payload_and_together_opencode_baseten_quirks() {
     }
     assert_eq!(norm["chat_template_kwargs"]["custom_flag"], json!(1));
     assert_eq!(norm["chat_template_kwargs"]["enable_thinking"], json!(true));
+
+    // An explicit effort of none/off must disable NVIDIA thinking instead of forcing it on.
+    let off = normalize_nvidia_chat_completions_body(json!({ "reasoning_effort": "none" }));
+    assert_eq!(off["chat_template_kwargs"]["enable_thinking"], json!(false));
+    let explicit_off = normalize_nvidia_chat_completions_body(json!({ "enable_thinking": false }));
+    assert_eq!(
+        explicit_off["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
 
     // 2. Baseten UI gating & discovery header prefix
     assert!(!is_user_facing_provider_enabled(ProviderName::Baseten));
@@ -685,4 +731,95 @@ fn forwards_nested_provider_section_temperature_and_max_tokens_in_payload() {
 
     assert_eq!(payload["temperature"], json!(0.0));
     assert_eq!(payload["max_tokens"], json!(512));
+}
+
+#[tokio::test]
+async fn keeps_text_tool_text_ordering_when_output_interleaves() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|body: String| async move {
+            let _: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let sse = concat!(
+                "data: {\"id\":\"chatcmpl-order\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Before \"}}]}\n\n",
+                "data: {\"id\":\"chatcmpl-order\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_order_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}]}\n\n",
+                "data: {\"id\":\"chatcmpl-order\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"After\"}}]}\n\n",
+                "data: {\"id\":\"chatcmpl-order\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap()
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let transport = ChatCompletionsTransport::new(ProviderName::Lmstudio)
+        .expect("lmstudio maps to ChatCompletionsTransport");
+    let mut events = Vec::new();
+    let result = transport
+        .stream_step(
+            ProviderStepRequest {
+                model_id: "ornith-1.5-122b-uncensored@q4_k_m".into(),
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                api_key: None,
+                extra_headers: HashMap::new(),
+                system_prompt: "You are a helpful coding assistant.".into(),
+                messages: vec![make_user_message("Read README.md")],
+                tools: vec![ToolDefinition {
+                    name: "read_file".into(),
+                    description: "Read a file".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } },
+                        "required": ["path"]
+                    }),
+                }],
+                authorized_tool_names: None,
+                provider_options: Map::new(),
+                continuation: None,
+                policy: RequestPolicy::default(),
+                turn_id: "turn-order".into(),
+            },
+            &StepBudget::new(30_000, None),
+            &mut |ev| events.push(ev),
+        )
+        .await
+        .unwrap();
+    server.abort();
+
+    let starts: Vec<usize> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            StreamEvent::TextStart { block_index, .. } => Some(*block_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        starts,
+        vec![0, 1],
+        "text after a tool call opens a new block"
+    );
+    let first_end = events
+        .iter()
+        .position(|ev| matches!(ev, StreamEvent::TextEnd { block_index: 0, .. }))
+        .expect("first text block closes before the tool call");
+    let tool_start = events
+        .iter()
+        .position(|ev| matches!(ev, StreamEvent::ToolCallStart { .. }))
+        .expect("tool call starts");
+    assert!(first_end < tool_start);
+
+    let content = &result.assistant.content;
+    assert_eq!(content.len(), 3);
+    assert!(matches!(&content[0], ContentBlock::Text { text, .. } if text == "Before "));
+    assert!(matches!(&content[1], ContentBlock::ToolCall { name, .. } if name == "read_file"));
+    assert!(matches!(&content[2], ContentBlock::Text { text, .. } if text == "After"));
+    assert_eq!(result.assistant.stop_reason, Some(StopReason::ToolUse));
 }

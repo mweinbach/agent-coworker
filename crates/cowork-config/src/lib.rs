@@ -146,6 +146,6 @@ mod tests {
         assert!(ConfigTier::Workspace < ConfigTier::Environment);
         assert_eq!(FEATURE_FLAG_NAMES.len(), 8);
         assert!(FEATURE_FLAG_NAMES.contains(&"remoteAccess"));
-        assert_eq!(supported_protocol_version(), "7.48");
+        assert_eq!(supported_protocol_version(), "7.49");
     }
 }

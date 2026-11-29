@@ -37,8 +37,10 @@ use crate::security::{
 use crate::startup::ShutdownCoordinator;
 use crate::workspace_file_monitor::broadcast_workspace_file_changed;
 
-const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+// Sized to carry the 25MB inline-attachment budget (base64) and the 100MB upload payload
+// inside one frame after encoding.
+const MAX_HTTP_BODY_BYTES: usize = 140 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 40 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -451,6 +453,26 @@ async fn run_websocket_session(
     writer_task.abort();
 }
 
+/// How long a `/rpc` client may sit idle before its connection state is reclaimed. HTTP has no
+/// disconnect signal, so without this every client id (and any thread it subscribed to) would
+/// leak for the lifetime of the process.
+const HTTP_CLIENT_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn evict_idle_http_clients(state: &AppState, keep_client_id: &str) {
+    let stale: Vec<(String, String)> = state
+        .http_clients
+        .iter()
+        .filter(|entry| {
+            entry.key() != keep_client_id && entry.value().idle_for() > HTTP_CLIENT_IDLE_TTL
+        })
+        .map(|entry| (entry.key().clone(), entry.value().connection_id.clone()))
+        .collect();
+    for (client_id, connection_id) in stale {
+        state.http_clients.remove(&client_id);
+        state.runtime.remove_connection(&connection_id);
+    }
+}
+
 async fn handle_loopback_rpc(
     state: &AppState,
     remote_addr: SocketAddr,
@@ -516,6 +538,9 @@ async fn handle_loopback_rpc(
         })
         .value()
         .clone();
+
+    conn_state.touch();
+    evict_idle_http_clients(state, &client_id);
 
     let is_request = matches!(client_msg, JsonRpcLiteClientMessage::Request(_));
     let maybe_resp = dispatch_client_message(&state.runtime, &conn_state, client_msg).await;

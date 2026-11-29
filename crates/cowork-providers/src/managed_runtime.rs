@@ -3,8 +3,10 @@
 //! Shared by runtime-downloaded stdio providers (`codex-cli`, `claude-sdk`, `antigravity-acp`).
 //! Every managed runtime obeys the same security and lifecycle invariants:
 //!
-//! 1. **Never searches `PATH`**: only an explicit env override or the repo-pinned, checksum-verified
-//!    runtime under `~/.cowork/<runtime_dir>/{versions/<version>,current}/<platform>-<arch>/` may run.
+//! 1. **Managed installs never search `PATH`**: only an explicit env override or the
+//!    checksum-verified runtime under `~/.cowork/<runtime_dir>/{versions/<version>,current}/<platform>-<arch>/`
+//!    is used for a managed install. Providers may resolve a system binary instead when the vendor
+//!    ships a self-updating CLI and the provider documents that behavior (see `antigravity_acp`).
 //! 2. **Verify before extract/promote/execute**: downloaded bytes are hashed (SHA-256 or SHA-512)
 //!    against the repository-pinned checksum table while streaming under strict timeout and byte
 //!    limits; mismatched or oversized downloads fail closed and delete partial files immediately.

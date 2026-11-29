@@ -19,7 +19,7 @@ use cowork_config::{ConnectionMode, ConnectionStore, ProviderName};
 use cowork_inference::ProviderTransportError;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum BedrockAuthMethod {
     BearerToken {
         token: String,
@@ -31,7 +31,7 @@ pub enum BedrockAuthMethod {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BedrockAuthConfig {
     pub method_id: String,
     pub source: String,
@@ -39,6 +39,28 @@ pub struct BedrockAuthConfig {
     pub has_configured_region: bool,
     pub has_configured_profile: bool,
     pub auth: BedrockAuthMethod,
+}
+
+impl std::fmt::Debug for BedrockAuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BearerToken { .. } => f.write_str("BearerToken { token: \"<redacted>\" }"),
+            Self::SigV4 { .. } => f.write_str("SigV4 { credentials: \"<redacted>\" }"),
+        }
+    }
+}
+
+impl std::fmt::Debug for BedrockAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BedrockAuthConfig")
+            .field("method_id", &self.method_id)
+            .field("source", &self.source)
+            .field("region", &self.region)
+            .field("has_configured_region", &self.has_configured_region)
+            .field("has_configured_profile", &self.has_configured_profile)
+            .field("auth", &self.auth)
+            .finish()
+    }
 }
 
 /// The few profile fields Cowork reads itself: existence, region, and whether the profile names
@@ -1165,6 +1187,12 @@ pub fn percent_encode_bedrock_model_id(model_id: &str) -> String {
         }
     }
     out
+}
+
+/// True for AWS-owned API hosts (standard and China partitions).
+pub fn is_aws_owned_endpoint_host(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn")
 }
 
 pub fn should_use_explicit_bedrock_endpoint(

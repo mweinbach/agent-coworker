@@ -296,7 +296,9 @@
       "discoveryBaseUrl": null,
       "defaultModel": "gemini-4-neon",
       "titleModel": "gemini-3.8-flash",
-      "authMethods": [{ "id": "api_key", "type": "api", "label": "Gemini API key" }]
+      "authMethods": [
+        { "id": "api_key", "type": "api", "label": "Gemini API key or Google Cloud ADC" }
+      ]
     }
   ]
 }

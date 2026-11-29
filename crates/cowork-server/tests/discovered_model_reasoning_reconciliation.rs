@@ -3,7 +3,7 @@
 //! A non-bundled Google model whose persisted discovery entry advertises reasoning must keep the
 //! user's saved `google.thinkingConfig` across model switches and the pre-turn reconciliation,
 //! while a discovered entry without reasoning info still has it pruned
-//! (`buildDiscoveredModelMetadata` in `src/models/metadata.ts`).
+//! (`buildDiscoveredModelMetadata` in `src/models/registry.ts`).
 
 use std::collections::HashMap;
 use std::fs;

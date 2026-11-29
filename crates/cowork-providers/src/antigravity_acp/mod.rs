@@ -38,9 +38,12 @@ use crate::transport::{
 };
 
 pub use installer::{
-    ANTIGRAVITY_ACP_MANAGED_VERSION, AntigravityAcpInstallOptions, AntigravityProxyAuth,
-    antigravity_acp_override_configured, build_antigravity_acp_spawn_env, install_antigravity_acp,
-    resolve_antigravity_acp_home, resolve_antigravity_acp_status, update_managed_antigravity_acp,
+    ANTIGRAVITY_MIN_ACP_VERSION, AntigravityAcpInstallOptions, AntigravityProxyAuth,
+    AntigravityRuntimeMode, antigravity_acp_override_configured, antigravity_adc_requested,
+    antigravity_runtime_mode, build_antigravity_acp_spawn_env, discover_system_antigravity_acp,
+    install_antigravity_acp, prepare_antigravity_gemini_dir, resolve_antigravity_acp_home,
+    resolve_antigravity_acp_release, resolve_antigravity_acp_status,
+    resolve_antigravity_gemini_dir, update_managed_antigravity_acp, version_is_older,
 };
 
 const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -112,35 +115,79 @@ pub(crate) async fn ensure_antigravity_acp_runtime_command(
     env: &HashMap<String, String>,
     opts: &AntigravityAcpInstallOptions,
 ) -> Result<(String, Vec<String>), ProviderTransportError> {
-    let status = resolve_antigravity_acp_status(cowork_home_dir, env);
-    let stale_managed = status.source == "managed" && status.pin_matches_current == Some(false);
-    if !status.available || stale_managed {
-        match install_antigravity_acp(
-            cowork_home_dir,
-            ANTIGRAVITY_ACP_MANAGED_VERSION,
-            false,
-            opts,
-        )
-        .await
+    // Status resolution may execute a system `agy --version` probe; keep it off the async worker.
+    let status = {
+        let root = cowork_home_dir.to_path_buf();
+        let env = env.clone();
+        tokio::task::spawn_blocking(move || resolve_antigravity_acp_status(&root, &env))
+            .await
+            .map_err(|e| {
+                ProviderTransportError::protocol(format!(
+                    "Antigravity ACP runtime status probe failed: {e}"
+                ))
+            })?
+    };
+    let mode = antigravity_runtime_mode(env);
+
+    // A compatible system agy always wins outside managed-only mode; never download over it.
+    if status.available && status.source != "managed" {
+        return match status.command {
+            Some(command) => Ok((command, status.args.unwrap_or_default())),
+            None => Err(ProviderTransportError::protocol(status.message)),
+        };
+    }
+
+    if status.available {
+        let installed = status.version.clone().unwrap_or_default();
+        let mut target = status.pinned_version.clone();
+        // Refresh the official manifest when the cached copy has aged out so a long-lived
+        // install still tracks upstream instead of freezing at the last check.
+        if !installer::antigravity_version_pinned(env)
+            && (target.is_none()
+                || status.pin_matches_current == Some(false)
+                || installer::antigravity_manifest_is_stale(cowork_home_dir))
         {
-            Ok(installed) => {
-                return Ok((installed.command.to_string_lossy().into_owned(), Vec::new()));
-            }
-            Err(err) if status.available => {
-                tracing::warn!(
-                    "[antigravity-acp] could not update managed runtime to {ANTIGRAVITY_ACP_MANAGED_VERSION}; using installed runtime: {err}"
-                );
-            }
-            Err(err) => {
-                return Err(ProviderTransportError::protocol(format!(
-                    "Failed to install the Cowork-managed Antigravity ACP runtime {ANTIGRAVITY_ACP_MANAGED_VERSION}: {err}"
-                )));
+            match resolve_antigravity_acp_release(cowork_home_dir, opts).await {
+                Ok(release) => target = Some(release.version),
+                Err(err) => tracing::warn!(
+                    "[antigravity-acp] could not refresh the release manifest; using installed runtime: {err}"
+                ),
             }
         }
+        if target
+            .as_deref()
+            .is_some_and(|latest| version_is_older(&installed, latest))
+        {
+            match update_managed_antigravity_acp(cowork_home_dir, env, false, opts).await {
+                Ok(updated) => {
+                    return Ok((
+                        updated.command.unwrap_or_default(),
+                        updated.args.unwrap_or_default(),
+                    ));
+                }
+                Err(err) => tracing::warn!(
+                    "[antigravity-acp] could not update the managed runtime; using installed {installed}: {err}"
+                ),
+            }
+        }
+        return match status.command {
+            Some(command) => Ok((command, status.args.unwrap_or_default())),
+            None => Err(ProviderTransportError::protocol(status.message)),
+        };
     }
-    match status.command {
-        Some(command) => Ok((command, status.args.unwrap_or_default())),
-        None => Err(ProviderTransportError::protocol(status.message)),
+
+    if mode == AntigravityRuntimeMode::System {
+        return Err(ProviderTransportError::protocol(status.message));
+    }
+
+    match update_managed_antigravity_acp(cowork_home_dir, env, false, opts).await {
+        Ok(installed) => Ok((
+            installed.command.unwrap_or_default(),
+            installed.args.unwrap_or_default(),
+        )),
+        Err(err) => Err(ProviderTransportError::protocol(format!(
+            "Failed to install the Cowork-managed Antigravity ACP runtime: {err}"
+        ))),
     }
 }
 
@@ -787,6 +834,48 @@ fn select_permission_option(params: &Value, approved: bool) -> Value {
     })
 }
 
+fn acp_session_id(value: Value) -> Result<String, ProviderTransportError> {
+    value
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            ProviderTransportError::protocol("Antigravity ACP session/new did not return sessionId")
+        })
+}
+
+fn acp_available_models(session: &Value) -> Vec<String> {
+    let mut models = Vec::new();
+    for pointer in ["/models/availableModels", "/availableModels"] {
+        if let Some(entries) = session.pointer(pointer).and_then(Value::as_array) {
+            for entry in entries {
+                if let Some(id) = entry
+                    .get("modelId")
+                    .or_else(|| entry.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    models.push(id.to_owned());
+                }
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    models
+}
+
+fn map_acp_auth_error(err: ProviderTransportError) -> ProviderTransportError {
+    let lower = err.message.to_ascii_lowercase();
+    if lower.contains("authentication required") || lower.contains("not authenticated") {
+        return ProviderTransportError::protocol(
+            "Antigravity ACP is not authenticated. Add a Gemini API key (or configure Google Cloud ADC with AGY_ADC_AUTH=true). Cowork does not use Antigravity personal Google OAuth because Google's Antigravity Terms of Service prohibit third-party harnesses from accessing the service with it.",
+        );
+    }
+    err
+}
+
 fn parse_acp_usage(value: &Value) -> Option<TurnUsage> {
     let usage = value.get("usage").unwrap_or(value);
     let input = usage
@@ -813,6 +902,9 @@ fn parse_acp_usage(value: &Value) -> Option<TurnUsage> {
     if input.is_none() && output.is_none() {
         return None;
     }
+    // Gemini reports `inputTokens` inclusive of cached tokens (unlike Anthropic/Bedrock, whose
+    // input counts exclude cache reads/writes), so `cached_prompt_tokens` stays a subset and must
+    // not be added into `prompt_tokens`.
     let prompt_tokens = input.unwrap_or(0);
     let completion_tokens = output.unwrap_or(0);
     Some(TurnUsage {
@@ -913,11 +1005,6 @@ impl ProviderTransport for AntigravityAcpTransport {
                 ensure_antigravity_acp_runtime_command(&cw_home, &env, &opts).await?
             }
         };
-        if !args.iter().any(|a| a == "acp") {
-            args.push("acp".to_owned());
-            args.push("--disable-telemetry".to_owned());
-        }
-
         let cwd = request
             .provider_options
             .get("cwd")
@@ -950,6 +1037,38 @@ impl ProviderTransport for AntigravityAcpTransport {
             None
         };
         let mcp_lookup = mcp_bridge.as_ref().map(HarnessMcpBridge::lookup);
+
+        let api_key_present = request
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|key| !key.is_empty());
+        let adc_auth = antigravity_adc_requested(&env);
+        if !api_key_present && !adc_auth {
+            return Err(ProviderTransportError::protocol(
+                "Antigravity ACP requires a Gemini API key or Google Cloud Application Default Credentials. Cowork does not use Antigravity personal Google OAuth because Google's Antigravity Terms of Service prohibit third-party harnesses from accessing the service with it.",
+            ));
+        }
+        let gemini_dir = prepare_antigravity_gemini_dir(&cw_home, api_key_present)
+            .map_err(ProviderTransportError::protocol)?;
+
+        if !args.iter().any(|a| a == "acp") {
+            args.push("acp".to_owned());
+        }
+        if !args.iter().any(|a| a == "--disable-telemetry") {
+            args.push("--disable-telemetry".to_owned());
+        }
+        if !args
+            .iter()
+            .any(|a| a == "--gemini-dir" || a == "--gemini_dir")
+        {
+            args.push("--gemini-dir".to_owned());
+            args.push(gemini_dir.to_string_lossy().into_owned());
+        }
+        if mcp_bridge.is_some() && !args.iter().any(|a| a == "--process-per-session") {
+            // ACP requires this flag for HTTP MCP servers configured by the client.
+            args.push("--process-per-session".to_owned());
+        }
 
         let credential_proxy = if let Some(secret) = request
             .api_key
@@ -1213,33 +1332,9 @@ impl ProviderTransport for AntigravityAcpTransport {
                 ));
             }
 
-            // Authenticate via Gemini API key if the agent advertises authMethods and we have a key.
-            let advertises_gemini_key = init_res
-                .get("authMethods")
-                .and_then(Value::as_array)
-                .is_some_and(|methods| {
-                    methods
-                        .iter()
-                        .any(|m| m.get("id").and_then(Value::as_str) == Some("gemini-api-key"))
-                });
-            if advertises_gemini_key
-                && request
-                    .api_key
-                    .as_deref()
-                    .is_some_and(|k| !k.trim().is_empty())
-            {
-                let _ = client
-                    .request(
-                        "authenticate",
-                        json!({ "methodId": "gemini-api-key" }),
-                        Some(ACP_RPC_TIMEOUT),
-                    )
-                    .await;
-            }
-
             let cwd_str = cwd.to_string_lossy().into_owned();
             let mut resumed = false;
-            let session_id = if let Some((stored_sid, _)) = resume_plan {
+            let (session_id, session_info) = if let Some((stored_sid, _)) = resume_plan {
                 match client
                     .request(
                         "session/resume",
@@ -1252,9 +1347,9 @@ impl ProviderTransport for AntigravityAcpTransport {
                     )
                     .await
                 {
-                    Ok(_) => {
+                    Ok(info) => {
                         resumed = true;
-                        stored_sid.to_owned()
+                        (stored_sid.to_owned(), info)
                     }
                     Err(_) => {
                         let created = client
@@ -1263,16 +1358,9 @@ impl ProviderTransport for AntigravityAcpTransport {
                                 json!({ "cwd": cwd_str, "mcpServers": mcp_servers_payload.clone() }),
                                 Some(ACP_RPC_TIMEOUT),
                             )
-                            .await?;
-                        created
-                            .get("sessionId")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
-                            .ok_or_else(|| {
-                                ProviderTransportError::protocol(
-                                    "Antigravity ACP session/new did not return sessionId",
-                                )
-                            })?
+                            .await
+                            .map_err(map_acp_auth_error)?;
+                        (acp_session_id(created.clone())?, created)
                     }
                 }
             } else {
@@ -1282,30 +1370,48 @@ impl ProviderTransport for AntigravityAcpTransport {
                         json!({ "cwd": cwd_str, "mcpServers": mcp_servers_payload.clone() }),
                         Some(ACP_RPC_TIMEOUT),
                     )
-                    .await?;
-                created
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .ok_or_else(|| {
-                        ProviderTransportError::protocol(
-                            "Antigravity ACP session/new did not return sessionId",
-                        )
-                    })?
+                    .await
+                    .map_err(map_acp_auth_error)?;
+                (acp_session_id(created.clone())?, created)
             };
 
-            if !request.model_id.trim().is_empty() {
+            let available_models = acp_available_models(&session_info);
+            let mut selected_model = request.model_id.trim().to_owned();
+            if !selected_model.is_empty()
+                && !available_models.is_empty()
+                && !available_models.iter().any(|id| id == &selected_model)
+            {
+                let fallback = available_models
+                    .iter()
+                    .find(|id| id.eq_ignore_ascii_case(&selected_model))
+                    .cloned()
+                    .unwrap_or_else(|| available_models[0].clone());
+                tracing::warn!(
+                    "[antigravity-acp] runtime does not advertise '{}' (available: {}); using '{}'",
+                    selected_model,
+                    available_models.join(", "),
+                    fallback
+                );
+                selected_model = fallback;
+            }
+            if !selected_model.is_empty() {
                 client
                     .request(
                         "session/set_model",
-                        json!({ "sessionId": session_id, "modelId": request.model_id }),
+                        json!({ "sessionId": session_id, "modelId": selected_model }),
                         Some(ACP_RPC_TIMEOUT),
                     )
                     .await
                     .map_err(|err| {
                         ProviderTransportError::protocol(format!(
-                            "Antigravity ACP failed to select model '{}': {}",
-                            request.model_id, err.message
+                            "Antigravity ACP failed to select model '{}': {}. Available models: {}",
+                            selected_model,
+                            err.message,
+                            if available_models.is_empty() {
+                                "none advertised".to_owned()
+                            } else {
+                                available_models.join(", ")
+                            }
                         ))
                     })?;
             }

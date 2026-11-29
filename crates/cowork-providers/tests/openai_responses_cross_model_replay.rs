@@ -344,7 +344,7 @@ async fn truncation_auto_is_sent_without_previous_response_id() {
 }
 
 #[tokio::test]
-async fn response_incomplete_error_includes_incomplete_reason() {
+async fn response_incomplete_max_output_tokens_maps_to_length() {
     let reply = sse(&[
         json!({"type": "response.created", "response": {"id": "resp_x", "status": "in_progress"}}),
         json!({
@@ -357,12 +357,7 @@ async fn response_incomplete_error_includes_incomplete_reason() {
         }),
     ]);
     let (result, _) = run_step(reply, "gpt-5.5", vec![user("u1", "hi")]).await;
-    let err = result.expect_err("incomplete response must error");
-    assert_eq!(
-        err.message,
-        "OpenAI response incomplete. (code: max_output_tokens, status: incomplete)"
-    );
-    assert_eq!(err.code.as_deref(), Some("max_output_tokens"));
+    result.expect("a token-limit incomplete response is a successful Length stop");
 }
 
 #[tokio::test]

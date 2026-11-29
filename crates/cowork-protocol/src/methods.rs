@@ -11,10 +11,11 @@ use serde_json::Value;
 /// Canonical minified JSON Schema bundle for the Cowork WebSocket JSON-RPC-lite wire protocol.
 const CANONICAL_WS_JSONRPC_SCHEMA_JSON: &str = include_str!("ws_jsonrpc_schema.json");
 
-/// All 165 client-to-server JSON-RPC-lite request/handshake methods across the 21 protocol namespaces.
+/// All 167 client-to-server JSON-RPC-lite request/handshake methods across the 21 protocol namespaces.
 pub const REQUEST_METHODS: &[&str] = &[
     "initialize",
     "initialized",
+    "ping",
     "thread/start",
     "thread/resume",
     "thread/list",
@@ -111,6 +112,7 @@ pub const REQUEST_METHODS: &[&str] = &[
     "cowork/marketplaces/detail",
     "cowork/marketplaces/add",
     "cowork/marketplaces/remove",
+    "cowork/mcp/list",
     "cowork/import/list",
     "cowork/import/plugin",
     "cowork/import/skill",
@@ -180,9 +182,10 @@ pub const REQUEST_METHODS: &[&str] = &[
     "task/retry",
 ];
 
-/// All 164 server-to-client JSON-RPC-lite result schemas (every request method except `initialized`).
+/// All 166 server-to-client JSON-RPC-lite result schemas (every request method except `initialized`).
 pub const RESULT_METHODS: &[&str] = &[
     "initialize",
+    "ping",
     "thread/start",
     "thread/resume",
     "thread/list",
@@ -279,6 +282,7 @@ pub const RESULT_METHODS: &[&str] = &[
     "cowork/marketplaces/detail",
     "cowork/marketplaces/add",
     "cowork/marketplaces/remove",
+    "cowork/mcp/list",
     "cowork/import/list",
     "cowork/import/plugin",
     "cowork/import/skill",
@@ -348,7 +352,7 @@ pub const RESULT_METHODS: &[&str] = &[
     "task/retry",
 ];
 
-/// All 36 server-to-client JSON-RPC-lite notification methods.
+/// All 35 server-to-client JSON-RPC-lite notification methods.
 pub const NOTIFICATION_METHODS: &[&str] = &[
     "thread/started",
     "thread/closed",
@@ -369,7 +373,6 @@ pub const NOTIFICATION_METHODS: &[&str] = &[
     "cowork/session/budgetWarning",
     "cowork/session/budgetExceeded",
     "cowork/session/backupState",
-    "cowork/session/harnessContext",
     "cowork/session/agentList",
     "cowork/session/agentSpawned",
     "cowork/session/agentStatus",

@@ -322,7 +322,8 @@ const providerCatalogModelEntrySchema = z
     runtimeOverrides: z.record(z.string(), z.unknown()).optional(),
     enabled: z.boolean().optional(),
   })
-  .strict();
+  // Additive Rust fields must not throw away the whole catalog notification on older clients.
+  .passthrough();
 
 const providerCatalogEntrySchema = z
   .object({

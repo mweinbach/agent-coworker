@@ -2059,21 +2059,30 @@ impl OpenAiStreamState {
                             estimated_cost_usd: None,
                         };
                     }
-                    if env.event_type != "response.completed" {
+                    // A token-limit truncation is a successful step with `Length`; every other
+                    // `failed` / `cancelled` / `incomplete` status is an error.
+                    let truncated_by_length = env.event_type == "response.incomplete"
+                        && resp
+                            .get("incomplete_details")
+                            .and_then(|d| d.get("reason"))
+                            .and_then(Value::as_str)
+                            == Some("max_output_tokens");
+                    if env.event_type != "response.completed" && !truncated_by_length {
                         return Err(openai_response_failed_error(&env));
                     }
-                    // `mapStopReason(response.status)`: a `failed` / `cancelled` / `incomplete`
-                    // (or unknown) status on the terminal event is never a normal completion.
-                    if let Some(status) = resp
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    if !truncated_by_length
+                        && let Some(status) = resp
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                         && !matches!(status, "completed" | "in_progress" | "queued")
                     {
                         return Err(openai_response_failed_error(&env));
                     }
-                    self.stop_reason = if self
+                    self.stop_reason = if truncated_by_length {
+                        StopReason::Length
+                    } else if self
                         .finished_blocks
                         .values()
                         .any(|b| matches!(b, ContentBlock::ToolCall { .. }))

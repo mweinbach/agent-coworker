@@ -227,7 +227,7 @@ fn model_registry_loads_all_builtin_provider_manifests_and_resolves_aliases() {
     let registry = InferenceModelRegistry::load_from_repo_root(&repo_root())
         .expect("load config/models/<provider>/*.json");
 
-    // There are 106 static JSON manifests across 13 provider folders under config/models/.
+    // There are 117 static JSON manifests across 15 provider folders under config/models/.
     assert!(
         registry.all_models().len() >= 100,
         "expected >=100 static models, got {}",

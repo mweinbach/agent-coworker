@@ -104,8 +104,12 @@ async fn run_step(
         region: "us-east-1".into(),
         has_configured_region: false,
         has_configured_profile: false,
-        auth: BedrockAuthMethod::BearerToken {
-            token: "ABSK-test".into(),
+        // SigV4 so the test's loopback endpoint is allowed to receive the request; a bearer
+        // token is intentionally restricted to AWS-owned hosts.
+        auth: BedrockAuthMethod::SigV4 {
+            access_key_id: "AKIATESTHARDENING".into(),
+            secret_access_key: "test-secret".into(),
+            session_token: None,
         },
     });
     // Single attempt so a retryable failure surfaces directly instead of consuming later replies.

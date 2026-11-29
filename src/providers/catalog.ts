@@ -21,12 +21,18 @@ import type { ProviderName } from "../types";
 function openAiReasoningConfigForSupportedModel(
   model: Pick<SupportedModel, "providerOptionsDefaults" | "supportedReasoningEfforts">,
 ): { defaultEffort: OpenAiReasoningEffort; availableEfforts: OpenAiReasoningEffort[] } | null {
-  const defaultEffort =
+  const configuredDefault =
     model.providerOptionsDefaults.reasoningEffort ?? model.providerOptionsDefaults.effort;
-  if (!isOpenAiReasoningEffort(defaultEffort)) return null;
+  const declaredEfforts = (model.supportedReasoningEfforts ?? []).filter(isOpenAiReasoningEffort);
+  // Match the Rust catalog: a manifest that declares efforts without a default uses the first
+  // declared effort instead of hiding the selector.
+  const defaultEffort = isOpenAiReasoningEffort(configuredDefault)
+    ? configuredDefault
+    : declaredEfforts[0];
+  if (!defaultEffort) return null;
   const declared = new Set<OpenAiReasoningEffort>([
     defaultEffort,
-    ...(model.supportedReasoningEfforts ?? DEFAULT_OPENAI_REASONING_EFFORT_VALUES),
+    ...(declaredEfforts.length > 0 ? declaredEfforts : DEFAULT_OPENAI_REASONING_EFFORT_VALUES),
   ]);
   return {
     defaultEffort,

@@ -2148,6 +2148,26 @@ impl ServerRuntimeState {
         Ok(Some(installed))
     }
 
+    /// Validates that `thread_id` exists and registers `connection_id` as a subscriber, mirroring
+    /// `turn/start`. Used by thread-targeting methods that do not otherwise attach a live session.
+    pub fn ensure_thread_subscription(
+        &self,
+        connection_id: &str,
+        thread_id: &str,
+    ) -> Result<(), JsonRpcLiteError> {
+        let live = if connection_id == "internal" || connection_id.is_empty() {
+            self.load_thread(thread_id)
+        } else {
+            self.subscribe(connection_id, thread_id)
+        };
+        live.map(|_| ()).ok_or_else(|| {
+            JsonRpcLiteError::new(
+                cowork_protocol::error_codes::INVALID_PARAMS,
+                format!("Unknown thread: {thread_id}"),
+            )
+        })
+    }
+
     pub fn subscribe(
         &self,
         connection_id: &str,
@@ -2886,7 +2906,7 @@ impl ServerRuntimeState {
 
     /// Provider-option defaults the selected model declares, used to gate model-specific
     /// reasoning keys. Shares `ModelRegistry::resolved_provider_option_defaults` with config
-    /// resolution (`getResolvedModelMetadataSync` in `src/models/metadata.ts`): static registry
+    /// resolution (`getResolvedModelMetadataSync` in `src/models/registry.ts`): static registry
     /// metadata, then the provider's discovery cache, then the custom-id placeholder heuristics.
     pub(crate) fn model_provider_option_defaults(
         &self,
@@ -3520,6 +3540,14 @@ impl ServerRuntimeState {
                 );
             }
             set_child_routing_patch(&mut proj_patch, routed);
+        }
+
+        // Fail before writing project config when the targeted session is already running; the
+        // post-persist check below narrows the remaining race but must not be the only guard.
+        if let Some((_, live_arc)) = &target
+            && live_arc.lock().busy
+        {
+            return Err("Agent is busy".to_owned());
         }
 
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);

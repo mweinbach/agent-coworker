@@ -7,8 +7,7 @@ Cowork supports one live WebSocket protocol on `/ws`: JSON-RPC-lite. The canonic
 ## Connection
 
 - URL: `ws://127.0.0.1:{port}/ws`
-- Session resume: `?resumeSessionId=<sessionId>`
-- Current protocol version: `7.48`
+- Current protocol version: `7.49`
 - WebSocket protocol mode: `jsonrpc`
 
 Loopback listeners (`127.0.0.1`, `localhost`, or `::1`) allow local non-browser clients to
@@ -367,7 +366,7 @@ The `input` array accepts three part types:
 - `{ "type": "file", "filename": "image.png", "contentBase64": "iVBORw0KGgo...", "mimeType": "image/png" }` — an inline file attachment
 - `{ "type": "uploadedFile", "filename": "large-video.mov", "path": "/workspace/User Uploads/large-video.mov", "mimeType": "video/quicktime" }` — a previously uploaded file reference
 
-Inline `file` parts are capped at about `25MB` of decoded file content each, with a combined inline budget of about `25MB` per turn. All file attachments are surfaced to the model as hidden system notes containing the saved path in the workspace uploads directory.
+Inline `file` parts are capped at `25MB` of decoded file content each, with a combined inline budget of `25MB` per turn. The WebSocket frame limit is 40 MiB and the `POST /rpc` body limit is 140 MiB so those payloads fit after base64 encoding. All file attachments are surfaced to the model as hidden system notes containing the saved path in the workspace uploads directory.
 
 For inline `file` parts, models that support multimodal input (`supportsImageInput: true`) also receive image bytes directly. Google/Gemini sessions additionally receive inline audio, video, and PDF bytes when those parts are sent as inline `file` attachments. `uploadedFile` parts are path-only references and are not inlined into the provider payload.
 
@@ -377,7 +376,6 @@ Example request with an inline file attachment:
 
 ```json
 {
-  "jsonrpc": "2.0",
   "id": 5,
   "method": "turn/start",
   "params": {
@@ -394,7 +392,6 @@ Example request with a previously uploaded file path:
 
 ```json
 {
-  "jsonrpc": "2.0",
   "id": 6,
   "method": "turn/start",
   "params": {
@@ -432,7 +429,6 @@ Example request referencing a skill and a plugin:
 
 ```json
 {
-  "jsonrpc": "2.0",
   "id": 7,
   "method": "turn/start",
   "params": {
@@ -941,11 +937,17 @@ present pending checks as progress rather than as a failure, and re-poll until t
 - `cowork/session/agentWaitResult`
 - `cowork/session/workflowProgress`
 - `cowork/session/backupState`
-- `cowork/session/harnessContext`
 - `cowork/agentProfiles/catalog`
 - `cowork/control/event`
 - `cowork/log`
 - `cowork/todos`
+- `workspace/listChanged`
+- `cowork/workspace/fileChanged`
+- `error`
+- `task/created`
+- `task/updated`
+- `task/activity`
+- `task/checkpointCreated`
 
 ### Server-initiated JSON-RPC requests currently available
 
@@ -1039,10 +1041,23 @@ Studio via `cowork/provider/lmstudio/local/start`, and re-issue `turn/start` wit
 Cowork reserves JSON-RPC error code `-32001` for bounded-queue overload handling:
 
 ```json
-{ "id": 42, "error": { "code": -32001, "message": "Server overloaded; retry later." } }
+{ "id": 42, "error": { "code": -32001, "message": "Too many in-flight JSON-RPC requests" } }
 ```
 
 Clients should treat this as retryable and use backoff with jitter.
+
+### Structured `error.data` categories
+
+Domain errors use the standard JSON-RPC codes plus a `category` in `error.data`:
+`task_locked`, `revision_conflict`, `artifact_conflict`, `permission_denied`,
+`interaction_response_not_found`, `interaction_response_conflict`,
+`interaction_response_invalid`, and `interaction_response_not_pending`. Task errors may also
+include `expectedRevision`/`currentRevision` or artifact digests.
+
+Client replies to server requests must be a JSON-RPC result. File-approval and command-approval
+prompts accept `{ "decision": "accept" | "decline" }`, `{ "approved": boolean }`, or a bare
+boolean; user-input prompts accept `{ "answer": string, "skipped"?: boolean }`. An `{"error": ...}`
+member is treated as a malformed reply and the prompt is re-issued.
 
 ## JSON-RPC method and notification reference
 
@@ -1060,6 +1075,35 @@ The remainder of this document describes the JSON-RPC method and notification pa
 - [Session event payload shapes](#session-event-payload-shapes)
 
 ## Protocol v7 Notes
+
+Changes in `7.49`:
+- `ping` and the legacy `cowork/mcp/list` alias are now registered methods. `ping` takes no
+  params and returns `{}`.
+- The `harnessContext` notification was removed from the notification list; it was declared
+  but never emitted. The `get` and `set` methods still return the event.
+- `cowork/control/event` now documents the `mcp_server_auth_result` broadcast.
+- `cowork/provider/auth/setApiKey` requires `methodId`; the undocumented `key` alias for
+  `apiKey` is gone.
+- `task/create` and `task/decision/record` no longer require fields the server defaults
+  (`decisions`, `reviewRequired`, `reviewRounds`, `source`, and item-level defaults).
+- `cowork/skills/install` declares `selectedSkillNames`/`overwrite`, `cowork/session/agent/spawn`
+  declares `systemPromptSuffix`, `thread/start` declares `creationKey`, and `turn/start` input
+  parts declare the accepted `input_text`, `mention`, and path-only `file` variants.
+- `turn/steer` and `turn/interrupt` validate the thread and subscribe the connection, matching
+  `turn/start`.
+- Frame limits are 40 MiB for WebSocket messages and 140 MiB for `POST /rpc` bodies, sized for the
+  25MB inline-attachment and 100MB upload budgets after base64 encoding.
+
+Changes in `7.48`:
+- `cowork/provider/runtime/status` for `antigravity-acp` reports `source: "system"` when a
+  compatible installed `agy` (>= 1.5.0) is used, and `pinnedVersion` is the latest release known
+  from the official update manifest rather than a repo-side pin. `checkLatest: true` refreshes
+  that manifest. Managed installs resolve version, URL, and SHA-512 from the manifest and verify
+  the archive before extraction or execution. `COWORK_ANTIGRAVITY_ACP_RUNTIME=auto|system|managed`
+  selects the source and `COWORK_ANTIGRAVITY_ACP_VERSION` pins an exact managed release.
+- Antigravity ACP authenticates with a Gemini API key or Google Cloud Application Default
+  Credentials (`AGY_ADC_AUTH=true`). Cowork never selects Antigravity personal OAuth and runs
+  `agy` with an isolated `--gemini-dir`, per Google's Antigravity Additional Terms section 6.
 
 Changes in `7.47`:
 - `turn/steer` now claims `clientMessageId` with an exact payload fingerprint and returns a stable
@@ -1408,10 +1452,18 @@ JSON-RPC notifications and method results can also be validated client-side with
 
 Types referenced across multiple messages.
 
+### Thread authorization
+
+`turn/start`, `turn/steer`, and `turn/interrupt` validate that the thread exists and subscribe
+the calling connection. Other thread-targeting control methods (title/model/config setters,
+`thread/fork`) rely on transport-level trust: the local desktop connection, or a mobile H3 device
+holding the corresponding permission grant. Devices are not yet scoped per workspace, so a grant
+applies to every thread id the device can name.
+
 ### ProviderName
 
 ```
-"google" | "openai" | "anthropic" | "bedrock" | "baseten" | "together" | "fireworks" | "firepass" | "nvidia" | "lmstudio" | "opencode-go" | "opencode-zen" | "codex-cli" | "antigravity" | "minimax"
+"google" | "openai" | "anthropic" | "bedrock" | "baseten" | "together" | "fireworks" | "firepass" | "nvidia" | "lmstudio" | "minimax" | "opencode-go" | "opencode-zen" | "codex-cli" | "claude-sdk" | "antigravity-acp"
 ```
 
 ### PublicConfig

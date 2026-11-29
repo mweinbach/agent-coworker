@@ -11,7 +11,7 @@ use axum::{
 };
 use cowork_inference::{
     CanonicalMessage, ContentBlock, MessageRole, ProviderOpaqueMeta, RequestPolicy, StepBudget,
-    StreamEvent, TextPhase, ToolResultPart,
+    StopReason, StreamEvent, TextPhase, ToolResultPart,
 };
 use cowork_providers::{
     OpenAiResponsesTransport, ProviderStepRequest, ProviderTransport, ToolDefinition,
@@ -733,4 +733,95 @@ async fn openai_responses_sse_handles_interleaved_parallel_tool_calls_and_midstr
     );
     // Exactly 2 HTTP calls total (1 for parallel, 1 for truncated — zero duplicate retries!).
     assert_eq!(mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn maps_max_output_tokens_incomplete_to_length() {
+    let sse = [
+        sse_frame(json!({
+            "type": "response.created",
+            "response": {"id": "resp_len", "status": "in_progress"}
+        })),
+        sse_frame(json!({
+            "type": "response.output_item.added",
+            "item": {"id": "msg_len", "type": "message", "content": []}
+        })),
+        sse_frame(json!({
+            "type": "response.content_part.added",
+            "part": {"type": "output_text", "text": ""}
+        })),
+        sse_frame(json!({
+            "type": "response.output_text.delta",
+            "delta": "partial"
+        })),
+        sse_frame(json!({
+            "type": "response.output_text.done",
+            "text": "partial"
+        })),
+        sse_frame(json!({
+            "type": "response.output_item.done",
+            "item": {
+                "id": "msg_len",
+                "type": "message",
+                "content": [{"type": "output_text", "text": "partial"}]
+            }
+        })),
+        sse_frame(json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_len",
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+            }
+        })),
+    ]
+    .concat();
+    let (base_url, _mock) = spawn_mock_openai_server(vec![MockSseReply {
+        status: StatusCode::OK,
+        headers: Vec::new(),
+        body: sse,
+    }])
+    .await;
+
+    let transport = OpenAiResponsesTransport::new();
+    let result = transport
+        .stream_step(
+            ProviderStepRequest {
+                model_id: "gpt-5.4".to_string(),
+                base_url: Some(base_url),
+                api_key: Some("sk-test".to_string()),
+                extra_headers: HashMap::new(),
+                system_prompt: "System".to_string(),
+                messages: vec![CanonicalMessage {
+                    id: "u-len".to_string(),
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::Text {
+                        text: "hello".to_string(),
+                        phase: None,
+                        citations: Vec::new(),
+                        provider_meta: ProviderOpaqueMeta::default(),
+                    }],
+                    phase: None,
+                    provider: None,
+                    api: None,
+                    model: None,
+                    stop_reason: None,
+                    provider_meta: ProviderOpaqueMeta::default(),
+                    created_at: "2026-10-30T00:00:00Z".to_string(),
+                }],
+                tools: vec![],
+                authorized_tool_names: None,
+                provider_options: Map::new(),
+                continuation: None,
+                policy: RequestPolicy::default(),
+                turn_id: "turn_oai_len".to_string(),
+            },
+            &StepBudget::new(30_000, None),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.assistant.stop_reason, Some(StopReason::Length));
 }

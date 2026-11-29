@@ -320,7 +320,17 @@ impl ProviderTransport for CodexAppServerTransport {
         let dynamic_tools = if tools_disabled {
             Vec::new()
         } else {
-            filter_codex_dynamic_tools(&request.tools, !restrictions.target_paths.is_empty())
+            let mut filtered =
+                filter_codex_dynamic_tools(&request.tools, !restrictions.target_paths.is_empty());
+            // Defense in depth: never advertise a tool outside the per-turn allowlist, even if a
+            // caller forgot to pre-filter `request.tools`.
+            if let Some(authorized) = request.authorized_tool_names.as_deref() {
+                filtered.retain(|tool| {
+                    let canonical = from_codex_mcp_tool_name(&tool.name);
+                    authorized.iter().any(|name| name == &canonical)
+                });
+            }
+            filtered
         };
         let effective_tool_handler = (!tools_disabled)
             .then(|| self.tool_handler.clone())

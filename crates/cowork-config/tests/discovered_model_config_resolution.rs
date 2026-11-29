@@ -1,6 +1,6 @@
 //! Config resolution must seed non-bundled models with capability-aware `providerOptionsDefaults`
 //! before reconciling the configured `providerOptions` (`mergeProviderOptionDefaults` +
-//! `getResolvedModelMetadataSync` in `src/config.ts` / `src/models/metadata.ts`): a discovered
+//! `getResolvedModelMetadataSync` in `src/config.ts` / `src/models/registry.ts`): a discovered
 //! model that advertises reasoning keeps the saved thinking/reasoning settings, a discovered model
 //! without reasoning info has them stripped, and custom-store ids follow the id heuristics.
 

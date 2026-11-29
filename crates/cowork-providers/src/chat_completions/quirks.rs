@@ -142,6 +142,9 @@ impl ProviderQuirks {
             ProviderName::Nvidia => {
                 quirks.thinking_format = ThinkingFormat::Qwen;
                 quirks.nvidia_payload_normalization = true;
+                // NVIDIA rejects `reasoning_effort`; the normalizer translates it into
+                // `chat_template_kwargs.enable_thinking`, including an explicit off switch.
+                quirks.supports_reasoning_effort = true;
             }
             ProviderName::Minimax => {
                 quirks.max_tokens_field = MaxTokensField::MaxCompletionTokens;
@@ -195,6 +198,18 @@ pub fn normalize_nvidia_chat_completions_body(payload: Value) -> Value {
     let Value::Object(mut obj) = payload else {
         return payload;
     };
+    let effort_disables = obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(|effort| matches!(effort.trim().to_ascii_lowercase().as_str(), "none" | "off"))
+        .unwrap_or(false);
+    let explicit_disable = obj.get("enable_thinking").and_then(Value::as_bool) == Some(false)
+        || obj
+            .get("chat_template_kwargs")
+            .and_then(Value::as_object)
+            .and_then(|kwargs| kwargs.get("enable_thinking"))
+            .and_then(Value::as_bool)
+            == Some(false);
     for forbidden in [
         "store",
         "max_tokens",
@@ -209,7 +224,11 @@ pub fn normalize_nvidia_chat_completions_body(payload: Value) -> Value {
         Some(Value::Object(existing)) => existing,
         _ => Map::new(),
     };
-    kwargs.insert("enable_thinking".to_string(), Value::Bool(true));
+    // NVIDIA defaults to reasoning on, but callers must be able to turn it off.
+    kwargs.insert(
+        "enable_thinking".to_string(),
+        Value::Bool(!(effort_disables || explicit_disable)),
+    );
     obj.insert("chat_template_kwargs".to_string(), Value::Object(kwargs));
     Value::Object(obj)
 }

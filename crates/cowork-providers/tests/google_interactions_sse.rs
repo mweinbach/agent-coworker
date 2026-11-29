@@ -745,3 +745,185 @@ async fn google_gemini_interactions_sse_handles_parallel_tool_calls_code_exec_re
     assert_eq!(recorded.len(), 3); // 1 parallel + 1 code_exec + 1 mid-stream (Tier 1 used inter_par_1 and did NOT retry!)
     assert_eq!(recorded[2].1["previous_interaction_id"], "inter_par_1");
 }
+
+#[tokio::test]
+async fn maps_token_budget_completion_to_length() {
+    let sse = [
+        gemini_sse(json!({
+            "event_type": "content.start",
+            "index": 0,
+            "content": {"type": "text", "text": ""}
+        })),
+        gemini_sse(json!({
+            "event_type": "content.delta",
+            "index": 0,
+            "delta": {"type": "text", "text": "partial"}
+        })),
+        gemini_sse(json!({"event_type": "content.stop", "index": 0})),
+        gemini_sse(json!({
+            "event_type": "interaction.complete",
+            "interaction": {"id": "inter_len", "status": "incomplete"}
+        })),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, _mock) = spawn_mock_google_server(vec![MockGoogleReply {
+        status: StatusCode::OK,
+        body: sse,
+    }])
+    .await;
+
+    let transport = GoogleInteractionsTransport::new();
+    let result = transport
+        .stream_step(
+            ProviderStepRequest {
+                model_id: "gemini-3.1-pro-preview".to_string(),
+                base_url: Some(base_url),
+                api_key: Some("goog-key".to_string()),
+                extra_headers: HashMap::new(),
+                system_prompt: "System".to_string(),
+                messages: vec![CanonicalMessage {
+                    id: "u-len".to_string(),
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::Text {
+                        text: "hello".to_string(),
+                        phase: None,
+                        citations: Vec::new(),
+                        provider_meta: ProviderOpaqueMeta::default(),
+                    }],
+                    phase: None,
+                    provider: None,
+                    api: None,
+                    model: None,
+                    stop_reason: None,
+                    provider_meta: ProviderOpaqueMeta::default(),
+                    created_at: "2026-10-30T00:00:00Z".to_string(),
+                }],
+                tools: vec![],
+                authorized_tool_names: None,
+                provider_options: Map::new(),
+                continuation: None,
+                policy: RequestPolicy::default(),
+                turn_id: "turn_g_len".to_string(),
+            },
+            &StepBudget::new(30_000, None),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.assistant.stop_reason, Some(StopReason::Length));
+    assert!(
+        result
+            .assistant
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { text, .. } if text == "partial"))
+    );
+}
+
+#[tokio::test]
+async fn retries_without_native_tools_when_the_model_rejects_them() {
+    let success = [
+        gemini_sse(json!({
+            "event_type": "content.start",
+            "index": 0,
+            "content": {"type": "text", "text": ""}
+        })),
+        gemini_sse(json!({
+            "event_type": "content.delta",
+            "index": 0,
+            "delta": {"type": "text", "text": "done"}
+        })),
+        gemini_sse(json!({"event_type": "content.stop", "index": 0})),
+        gemini_sse(json!({
+            "event_type": "interaction.complete",
+            "interaction": {"id": "inter_retry", "status": "completed"}
+        })),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, mock) = spawn_mock_google_server(vec![
+        MockGoogleReply {
+            status: StatusCode::BAD_REQUEST,
+            body: json!({"error": {"message": "google_search is not supported for this model"}})
+                .to_string(),
+        },
+        MockGoogleReply {
+            status: StatusCode::OK,
+            body: success,
+        },
+    ])
+    .await;
+
+    let transport = GoogleInteractionsTransport::new();
+    let result = transport
+        .stream_step(
+            ProviderStepRequest {
+                model_id: "gemini-3.1-pro-preview".to_string(),
+                base_url: Some(base_url),
+                api_key: Some("goog-key".to_string()),
+                extra_headers: HashMap::new(),
+                system_prompt: "System".to_string(),
+                messages: vec![CanonicalMessage {
+                    id: "u-retry".to_string(),
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::Text {
+                        text: "search and run".to_string(),
+                        phase: None,
+                        citations: Vec::new(),
+                        provider_meta: ProviderOpaqueMeta::default(),
+                    }],
+                    phase: None,
+                    provider: None,
+                    api: None,
+                    model: None,
+                    stop_reason: None,
+                    provider_meta: ProviderOpaqueMeta::default(),
+                    created_at: "2026-10-30T00:00:00Z".to_string(),
+                }],
+                tools: vec![
+                    ToolDefinition {
+                        name: "webSearch".to_string(),
+                        description: "Search the web".to_string(),
+                        parameters: json!({"type": "object"}),
+                    },
+                    ToolDefinition {
+                        name: "bash".to_string(),
+                        description: "Run a command".to_string(),
+                        parameters: json!({"type": "object"}),
+                    },
+                ],
+                authorized_tool_names: Some(vec!["webSearch".to_string(), "bash".to_string()]),
+                provider_options: Map::new(),
+                continuation: None,
+                policy: RequestPolicy::default(),
+                turn_id: "turn_g_retry".to_string(),
+            },
+            &StepBudget::new(30_000, None),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.assistant.stop_reason, Some(StopReason::Stop));
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the request is retried once after the 400"
+    );
+    let first_tools = requests[0].1["tools"].as_array().unwrap();
+    assert!(
+        first_tools
+            .iter()
+            .any(|tool| tool["type"] == "google_search")
+    );
+    let second_tools = requests[1].1["tools"].as_array().unwrap();
+    assert!(
+        second_tools
+            .iter()
+            .all(|tool| tool["type"] != "google_search" && tool["type"] != "url_context")
+    );
+    assert!(second_tools.iter().any(|tool| tool["name"] == "bash"));
+}

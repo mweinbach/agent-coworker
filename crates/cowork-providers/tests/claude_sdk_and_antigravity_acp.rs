@@ -16,9 +16,8 @@ use cowork_inference::{
     ProviderOpaqueMeta, RequestPolicy, StepBudget, StreamEvent,
 };
 use cowork_providers::antigravity_acp::{
-    ANTIGRAVITY_ACP_MANAGED_VERSION, AntigravityAcpInstallOptions, AntigravityAcpTransport,
-    AntigravityProxyAuth, build_antigravity_acp_spawn_env, install_antigravity_acp,
-    resolve_antigravity_acp_home, resolve_antigravity_acp_status,
+    AntigravityAcpInstallOptions, AntigravityAcpTransport, AntigravityProxyAuth,
+    build_antigravity_acp_spawn_env, install_antigravity_acp, resolve_antigravity_acp_status,
 };
 use cowork_providers::claude_sdk::{
     CLAUDE_SDK_MANAGED_VERSION, ClaudeSdkInstallOptions, ClaudeSdkProxyAuth, ClaudeSdkTransport,
@@ -237,8 +236,10 @@ async fn antigravity_acp_installer_verifies_sha512_extracts_and_fails_closed() {
     };
     let artifact_url = format!("http://127.0.0.1:{port}{artifact_path}");
     let manifest_path = format!("/manifests/{platform_key}.json");
+    // The manifest is the single source of truth for version, URL, and digest: no repo-side pin.
+    let release_version = "1.5.19";
     let manifest_body = json!({
-        "version": ANTIGRAVITY_ACP_MANAGED_VERSION,
+        "version": release_version,
         "url": artifact_url,
         "sha512": good_sha512,
     })
@@ -286,36 +287,42 @@ async fn antigravity_acp_installer_verifies_sha512_extracts_and_fails_closed() {
 
     let tmp = TempDir::new().unwrap();
     let cowork_home = tmp.path().join(".cowork");
-    let mut checksums = HashMap::new();
-    checksums.insert(platform_key.clone(), good_sha512);
+    let mut status_env = HashMap::new();
+    status_env.insert(
+        "HOME".to_owned(),
+        tmp.path().join("home").display().to_string(),
+    );
+    status_env.insert(
+        "PATH".to_owned(),
+        tmp.path().join("empty-path").display().to_string(),
+    );
 
     let opts = AntigravityAcpInstallOptions {
         manifest_base_url: format!("http://127.0.0.1:{port}"),
         target: Some(target.clone()),
-        expected_checksums: Some(checksums),
         download_timeout: None,
         max_download_bytes: None,
     };
 
     // 1. Tampered archive fails closed BEFORE extraction.
     tampered.store(true, Ordering::Relaxed);
-    let err = install_antigravity_acp(&cowork_home, ANTIGRAVITY_ACP_MANAGED_VERSION, false, &opts)
+    let err = install_antigravity_acp(&cowork_home, release_version, false, &opts)
         .await
         .expect_err("tampered archive must fail SHA-512 verification");
     assert!(err.contains("SHA-512"), "unexpected error: {err}");
-    assert!(!resolve_antigravity_acp_status(&cowork_home, &HashMap::new()).available);
+    assert!(!resolve_antigravity_acp_status(&cowork_home, &status_env).available);
 
-    // 2. Verified archive installs cleanly.
+    // 2. Verified archive installs cleanly at the manifest version.
     tampered.store(false, Ordering::Relaxed);
-    let installed =
-        install_antigravity_acp(&cowork_home, ANTIGRAVITY_ACP_MANAGED_VERSION, false, &opts)
-            .await
-            .expect("verified archive must install");
-    assert_eq!(installed.version, ANTIGRAVITY_ACP_MANAGED_VERSION);
+    let installed = install_antigravity_acp(&cowork_home, release_version, false, &opts)
+        .await
+        .expect("verified archive must install");
+    assert_eq!(installed.version, release_version);
     assert!(installed.command.is_file());
-    let status = resolve_antigravity_acp_status(&cowork_home, &HashMap::new());
+    let status = resolve_antigravity_acp_status(&cowork_home, &status_env);
     assert!(status.available);
     assert_eq!(status.source, "managed");
+    assert_eq!(status.version.as_deref(), Some(release_version));
     assert_eq!(status.pin_matches_current, Some(true));
 
     // 3. Isolated env strips inherited ANTIGRAVITY_* / AGY_* / cross-provider secrets and pins
@@ -330,14 +337,8 @@ async fn antigravity_acp_installer_verifies_sha512_extracts_and_fails_closed() {
         proxy_token: "AIzaSyCoworkProxy0123456789".into(),
     };
     let spawn_env = build_antigravity_acp_spawn_env(&cowork_home, &parent, Some(&proxy_auth));
-    assert_eq!(
-        spawn_env.get("ANTIGRAVITY_HOME").map(String::as_str),
-        Some(
-            resolve_antigravity_acp_home(&cowork_home)
-                .to_string_lossy()
-                .as_ref()
-        )
-    );
+    assert!(!spawn_env.contains_key("ANTIGRAVITY_HOME"));
+    assert!(!spawn_env.contains_key("AGY_ADC_AUTH"));
     assert!(!spawn_env.contains_key("AGY_TOKEN"));
     assert!(!spawn_env.contains_key("ANTHROPIC_API_KEY"));
     assert_eq!(
@@ -348,12 +349,70 @@ async fn antigravity_acp_installer_verifies_sha512_extracts_and_fails_closed() {
         spawn_env.get("GEMINI_API_KEY").map(String::as_str),
         Some("AIzaSyCoworkProxy0123456789")
     );
+    // agy reads only GEMINI_API_KEY; GOOGLE_API_KEY is ignored upstream.
+    assert!(!spawn_env.contains_key("GOOGLE_API_KEY"));
+
+    // ADC auth is re-added after AGY_* stripping because agy requires it in-band.
+    parent.insert("AGY_ADC_AUTH".into(), "true".into());
+    let adc_env = build_antigravity_acp_spawn_env(&cowork_home, &parent, None);
     assert_eq!(
-        spawn_env.get("GOOGLE_API_KEY").map(String::as_str),
-        Some("AIzaSyCoworkProxy0123456789")
+        adc_env.get("AGY_ADC_AUTH").map(String::as_str),
+        Some("true")
     );
 
     server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_status_prefers_a_compatible_system_agy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_agy(dir: &std::path::Path, version: &str) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("agy");
+        std::fs::write(&path, format!("#!/bin/sh\necho {version}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let cowork_home = tmp.path().join(".cowork");
+    let bin_dir = tmp.path().join("bin");
+    let agy = write_agy(&bin_dir, "1.5.19");
+    let mut env = HashMap::new();
+    env.insert("PATH".to_owned(), bin_dir.display().to_string());
+    env.insert(
+        "HOME".to_owned(),
+        tmp.path().join("home").display().to_string(),
+    );
+
+    let status = resolve_antigravity_acp_status(&cowork_home, &env);
+    assert!(status.available);
+    assert_eq!(status.source, "system");
+    assert_eq!(status.version.as_deref(), Some("1.5.19"));
+    assert_eq!(
+        status.command.as_deref(),
+        Some(agy.to_string_lossy().as_ref())
+    );
+
+    // Managed-only mode never runs the system binary.
+    env.insert(
+        "COWORK_ANTIGRAVITY_ACP_RUNTIME".to_owned(),
+        "managed".to_owned(),
+    );
+    let managed = resolve_antigravity_acp_status(&cowork_home, &env);
+    assert_ne!(managed.source, "system");
+
+    // A CLI older than 1.5.0 (without the acp subcommand) is ignored.
+    env.remove("COWORK_ANTIGRAVITY_ACP_RUNTIME");
+    let old_bin_dir = tmp.path().join("old-bin");
+    write_agy(&old_bin_dir, "1.4.9");
+    env.insert("PATH".to_owned(), old_bin_dir.display().to_string());
+    let old = resolve_antigravity_acp_status(&cowork_home, &env);
+    assert_ne!(old.source, "system");
 }
 
 #[cfg(unix)]
@@ -538,7 +597,7 @@ async fn antigravity_acp_transport_speaks_acp_jsonrpc_permissions_and_resumes() 
     let tmp = TempDir::new().unwrap();
     let script_path = tmp.path().join("mock-agy.py");
     let script = r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -547,7 +606,16 @@ def send(obj):
 model = "default"
 thought = "default"
 resumed = False
-authed = False
+args = sys.argv[1:]
+gemini_dir = args[args.index("--gemini-dir") + 1] if "--gemini-dir" in args else None
+settings = {}
+if gemini_dir:
+    try:
+        with open(gemini_dir + "/antigravity-cli/settings.json") as fh:
+            settings = json.load(fh)
+    except OSError:
+        settings = {}
+authed = settings.get("modelProvider") == "gemini" and bool(os.environ.get("GEMINI_API_KEY"))
 
 for line in sys.stdin:
     line = line.strip()
@@ -568,9 +636,6 @@ for line in sys.stdin:
                 "agentInfo": {"name": "mock-agy", "version": "1.5.14"}
             }
         })
-    elif method == "authenticate":
-        authed = params.get("methodId") == "gemini-api-key"
-        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
     elif method == "session/new":
         send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "acp-sess-99"}})
     elif method == "session/resume":
@@ -916,7 +981,7 @@ async fn antigravity_acp_enforces_authorized_tool_allowlist_and_preserves_histor
     let tmp = TempDir::new().unwrap();
     let script_path = tmp.path().join("mock-agy-allowlist.py");
     let script = r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1147,7 +1212,7 @@ async fn antigravity_acp_returns_error_on_subprocess_exit_without_spinning() {
     let tmp = tempfile::tempdir().unwrap();
     let script_path = tmp.path().join("mock-acp-crash.py");
     let script = r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1218,7 +1283,7 @@ async fn antigravity_acp_completes_text_segments_separately_across_tool_calls() 
     let tmp = tempfile::tempdir().unwrap();
     let script_path = tmp.path().join("mock-acp-segments.py");
     let script = r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1954,7 +2019,7 @@ async fn antigravity_acp_merges_incremental_tool_call_updates_before_completion(
     let tmp = TempDir::new().unwrap();
     let script_path = tmp.path().join("mock-agy-incremental.py");
     let script = r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -2573,7 +2638,7 @@ for line in sys.stdin:
             ProviderStepRequest {
                 model_id: "gemini-4-neon".to_owned(),
                 base_url: None,
-                api_key: None,
+                api_key: Some("gemini-secret".to_owned()),
                 extra_headers: HashMap::new(),
                 system_prompt: "Review the task.".to_owned(),
                 messages: vec![user_msg("Run review")],
@@ -2642,7 +2707,7 @@ for line in sys.stdin:
             ProviderStepRequest {
                 model_id: "gemini-4-neon".to_owned(),
                 base_url: None,
-                api_key: None,
+                api_key: Some("gemini-secret".to_owned()),
                 extra_headers: HashMap::new(),
                 system_prompt: "Review the task.".to_owned(),
                 messages: vec![
@@ -2691,7 +2756,7 @@ for line in sys.stdin:
             ProviderStepRequest {
                 model_id: "gemini-4-neon".to_owned(),
                 base_url: None,
-                api_key: None,
+                api_key: Some("gemini-secret".to_owned()),
                 extra_headers: HashMap::new(),
                 system_prompt: String::new(),
                 messages: vec![user_msg("Needs bridge")],
@@ -2960,7 +3025,7 @@ for line in sys.stdin:
                 ProviderStepRequest {
                     model_id: "gemini-4-neon".to_owned(),
                     base_url: None,
-                    api_key: None,
+                    api_key: Some("gemini-secret".to_owned()),
                     extra_headers: HashMap::new(),
                     system_prompt: "Fetch docs.".to_owned(),
                     messages: vec![user_msg("Read https://example.com")],

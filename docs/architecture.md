@@ -60,7 +60,7 @@ The server is the heart of the system. It handles:
 
 - `crates/cowork-server/src/lib.rs` — Server initialization, HTTP routes, and WebSocket routing
 - `crates/cowork-harness/src/lib.rs` — Per-session turn orchestration, subagents, tasks, workflows, and backups
-- `src/shared/protocol.ts` — Shared `SessionEvent` payload types consumed by UI clients
+- `src/shared/jsonrpcControlSchemas.ts` — zod wire contracts consumed by TS UI clients
 - `crates/cowork-server/src/jsonrpc.rs` — JSON-RPC transport, schemas, routes, and notification projectors
 - `crates/cowork-storage/src/lib.rs` — SQLite persistence and JSONL thread journal
 
@@ -263,7 +263,7 @@ Configuration merges across three tiers (each overrides the previous):
 ### Adding a WebSocket Message
 
 1. Add JSON-RPC request/result/notification schemas in `crates/cowork-protocol/src/schemas.rs`, register the method in `crates/cowork-protocol/src/ws_jsonrpc_schema.json` (`crates/cowork-protocol/src/methods.rs`), and update client control schemas in `src/shared/jsonrpcControlSchemas.ts`
-2. Add a `SessionEvent` type in `src/shared/protocol.ts` when consumed by clients
+2. Add a zod schema in `src/shared/jsonrpcControlSchemas.ts` when the method is consumed by TS clients
 3. Add handler in `crates/cowork-server/src/` or `crates/cowork-harness/`
 4. Document in `docs/websocket-protocol.md` and run `bun run docs:check`
 

@@ -1,3 +1,4 @@
+// LEGACY CONTRACT (see `protocol.ts`): prefer `jsonrpcControlSchemas.ts`.
 import type { SupportedModel } from "../models/registry";
 import type { AgentConfig, ProviderName, SkillScope } from "../types";
 import type { CatalogReasoningEffort } from "./openaiCompatibleOptions";

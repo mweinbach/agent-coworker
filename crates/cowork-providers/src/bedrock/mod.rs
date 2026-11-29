@@ -28,7 +28,7 @@ use crate::transport::{
 };
 
 pub use auth::{
-    BedrockAuthConfig, BedrockAuthMethod, mask_bedrock_field_values,
+    BedrockAuthConfig, BedrockAuthMethod, is_aws_owned_endpoint_host, mask_bedrock_field_values,
     percent_encode_bedrock_model_id, resolve_bedrock_auth_config,
     should_use_explicit_bedrock_endpoint, sign_bedrock_request, try_resolve_bedrock_auth_config,
     try_resolve_bedrock_auth_config_with_profile,
@@ -931,19 +931,30 @@ impl ProviderTransport for BedrockConverseTransport {
         on_event: &mut StreamEventCallback<'_>,
     ) -> Result<ProviderStepResult, ProviderTransportError> {
         let auth_cfg = self.resolve_auth(&request)?;
-        let base_url = request
-            .base_url
-            .as_deref()
-            .filter(|u| {
-                should_use_explicit_bedrock_endpoint(
-                    u,
-                    auth_cfg
-                        .has_configured_region
-                        .then_some(auth_cfg.region.as_str()),
-                    auth_cfg.has_configured_profile,
-                )
+        let explicit_endpoint = request.base_url.as_deref().filter(|u| {
+            should_use_explicit_bedrock_endpoint(
+                u,
+                auth_cfg
+                    .has_configured_region
+                    .then_some(auth_cfg.region.as_str()),
+                auth_cfg.has_configured_profile,
+            )
+        });
+        // An API key is a bearer credential sent verbatim. Only hand it to an AWS-owned host:
+        // workspace-controlled providerOptions can otherwise point the endpoint anywhere.
+        if matches!(&auth_cfg.auth, BedrockAuthMethod::BearerToken { .. })
+            && explicit_endpoint.is_some_and(|u| {
+                url::Url::parse(u.trim())
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(str::to_owned))
+                    .is_none_or(|host| !is_aws_owned_endpoint_host(&host))
             })
-            .map(|u| u.trim_end_matches('/').to_string());
+        {
+            return Err(ProviderTransportError::protocol(
+                "Bedrock API-key authentication is only sent to amazonaws.com endpoints; configure AWS SigV4 credentials to use a custom Bedrock endpoint.",
+            ));
+        }
+        let base_url = explicit_endpoint.map(|u| u.trim_end_matches('/').to_string());
         let base_url = match base_url {
             Some(url) => url,
             None => format!(

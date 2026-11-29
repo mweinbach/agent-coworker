@@ -450,10 +450,16 @@ async fn request_bodies_match_pi_per_model_family() {
 
 #[tokio::test]
 async fn request_bodies_follow_ts_option_handling() {
-    // No thinking config: TS sent no `thinking` (and no effort) even for adaptive models.
+    // `effort` alone now enables adaptive thinking, matching the other transports instead of
+    // silently dropping reasoning unless the caller also sends a `thinking` object.
     assert_eq!(
         request_shape("claude-opus-4-7", json!({ "effort": "high" })).await,
-        json!({ "max_tokens": 128000, "thinking": null, "output_config": null, "betas": null })
+        json!({
+            "max_tokens": 128000,
+            "thinking": { "type": "adaptive", "display": "summarized" },
+            "output_config": { "effort": "high" },
+            "betas": null,
+        })
     );
     // `thinking.type: disabled` sends nothing.
     assert_eq!(

@@ -41,6 +41,6 @@ Everything above, plus:
 
 - [Astra migration constraints](astra.md#api-migration-requirements) — Responses-only tools, reasoning, sampling, caching, and transport requirements for `gpt-6-astra`; documentation alone does not register the model
 - Example entry: `config/models/google/gemini-3.5-flash.json`
-- Existing provider dirs: `config/models/` (`anthropic`, `baseten`, `bedrock`, `codex-cli`, `firepass`, `fireworks`, `google`, `minimax`, `nvidia`, `openai`, `opencode-go`, `opencode-zen`, `together`)
+- Existing provider dirs: `config/models/` (`anthropic`, `antigravity-acp`, `baseten`, `bedrock`, `claude-sdk`, `codex-cli`, `firepass`, `fireworks`, `google`, `minimax`, `nvidia`, `openai`, `opencode-go`, `opencode-zen`, `together`; `lmstudio` is dynamic)
 - Registry consumers: `crates/cowork-inference/src/registry.rs` (server model registry and pricing) and `src/models/registry.ts` (shared client catalog consumer)
 - Provider generator and checks: `packages/harness/src/generate_provider_specs.ts` (`bun run providers:generate`, `bun run providers:check`; also run by `bun run docs:check`)

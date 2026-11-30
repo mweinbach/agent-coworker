@@ -4917,12 +4917,100 @@ fn pick_google_thinking_config(obj: &Map<String, Value>) -> Option<Map<String, V
     }
 }
 
+/// TS `pickStringArray` (trimmed, non-empty entries), kept only when at least one survives.
+fn pick_non_empty_string_array(value: Option<&Value>) -> Option<Value> {
+    let kept: Vec<Value> = value?
+        .as_array()?
+        .iter()
+        .filter_map(|v| pick_trimmed_string(Some(v)))
+        .map(Value::String)
+        .collect();
+    (!kept.is_empty()).then_some(Value::Array(kept))
+}
+
+fn pick_finite_number(value: Option<&Value>) -> Option<Value> {
+    let n = value?.as_f64().filter(|n| n.is_finite())?;
+    serde_json::Number::from_f64(n).map(Value::Number)
+}
+
+/// TS `pickGoogleNativeFileSearch`: a store-name list, or the documented object fields.
+fn pick_google_native_file_search(value: &Value) -> Option<Value> {
+    if value.is_array() {
+        return pick_non_empty_string_array(Some(value));
+    }
+    let obj = value.as_object()?;
+    let mut dst = Map::new();
+    if let Some(b) = cowork_config::web_search_options::pick_boolean(obj.get("enabled")) {
+        dst.insert("enabled".to_owned(), Value::Bool(b));
+    }
+    for key in ["storeNames", "fileSearchStoreNames"] {
+        if let Some(names) = pick_non_empty_string_array(obj.get(key)) {
+            dst.insert(key.to_owned(), names);
+        }
+    }
+    if let Some(n) = pick_positive_integer(obj.get("topK")) {
+        dst.insert("topK".to_owned(), Value::from(n));
+    }
+    if let Some(filter) = pick_trimmed_string(obj.get("metadataFilter")) {
+        dst.insert("metadataFilter".to_owned(), Value::String(filter));
+    }
+    (!dst.is_empty()).then_some(Value::Object(dst))
+}
+
+/// TS `pickGoogleNativeMaps`: a boolean, or the documented object fields.
+fn pick_google_native_maps(value: &Value) -> Option<Value> {
+    if let Some(b) = cowork_config::web_search_options::pick_boolean(Some(value)) {
+        return Some(Value::Bool(b));
+    }
+    let obj = value.as_object()?;
+    let mut dst = Map::new();
+    for key in ["enabled", "enableWidget"] {
+        if let Some(b) = cowork_config::web_search_options::pick_boolean(obj.get(key)) {
+            dst.insert(key.to_owned(), Value::Bool(b));
+        }
+    }
+    for key in ["latitude", "longitude"] {
+        if let Some(n) = pick_finite_number(obj.get(key)) {
+            dst.insert(key.to_owned(), n);
+        }
+    }
+    (!dst.is_empty()).then_some(Value::Object(dst))
+}
+
 /// TS `pickGoogleProviderOptionsSection`. A `null` `responseFormat` is dropped (TS kept any
 /// defined value) so the Google request never carries `response_format: null`.
+///
+/// SECURITY BOUNDARY: `nativeMcpServer`/`nativeMcpServers` are not editable here. They carry a
+/// remote endpoint, request headers and a credential, which a session override never persists
+/// (see [`store_client_provider_options`]); they are honored only from trusted config tiers.
 fn pick_google_section(obj: &Map<String, Value>) -> Option<Map<String, Value>> {
     let mut dst = Map::new();
-    if let Some(b) = cowork_config::web_search_options::pick_boolean(obj.get("nativeWebSearch")) {
-        dst.insert("nativeWebSearch".to_owned(), Value::Bool(b));
+    for key in ["nativeWebSearch", "nativeImageSearch", "nativeUrlContext"] {
+        if let Some(b) = cowork_config::web_search_options::pick_boolean(obj.get(key)) {
+            dst.insert(key.to_owned(), Value::Bool(b));
+        }
+    }
+    if let Some(types) = obj.get("nativeWebSearchTypes").and_then(Value::as_array) {
+        let kept: Vec<Value> = types
+            .iter()
+            .filter(|t| matches!(t.as_str(), Some("web_search" | "image_search")))
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            dst.insert("nativeWebSearchTypes".to_owned(), Value::Array(kept));
+        }
+    }
+    if let Some(fs) = obj
+        .get("nativeFileSearch")
+        .and_then(pick_google_native_file_search)
+    {
+        dst.insert("nativeFileSearch".to_owned(), fs);
+    }
+    if let Some(maps) = obj
+        .get("nativeGoogleMaps")
+        .and_then(pick_google_native_maps)
+    {
+        dst.insert("nativeGoogleMaps".to_owned(), maps);
     }
     if let Some(tc) = obj
         .get("thinkingConfig")

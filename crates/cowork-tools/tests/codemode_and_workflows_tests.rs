@@ -94,6 +94,18 @@ impl CostTrackerBridge for SharedTestCostBridge {
             .record_unattributed_cost(usd_cost)
             .map_err(|e| e.to_string())
     }
+
+    fn record_model_usage(
+        &self,
+        provider: cowork_config::ProviderName,
+        model: &str,
+        usage: cowork_inference::TurnUsage,
+    ) -> Result<(), String> {
+        self.tracker
+            .lock()
+            .record_turn("mcp-sampling", provider, model, usage, None);
+        Ok(())
+    }
 }
 
 #[derive(Clone)]

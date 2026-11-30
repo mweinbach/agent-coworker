@@ -217,6 +217,14 @@ pub type BeforeToolInvocationHook = Arc<dyn Fn(&str) -> Result<(), String> + Sen
 pub trait CostTrackerBridge: Send + Sync {
     fn get_budget_status(&self) -> cowork_inference::BudgetStatus;
     fn record_unattributed_cost(&self, usd_cost: f64) -> Result<(), String>;
+    /// Records a model call made for the session outside the turn's own steps (an approved MCP
+    /// sampling request): its tokens and cost count toward the session's usage and budget.
+    fn record_model_usage(
+        &self,
+        provider: ProviderName,
+        model: &str,
+        usage: cowork_inference::TurnUsage,
+    ) -> Result<(), String>;
 }
 
 #[derive(Clone)]
@@ -287,12 +295,14 @@ pub struct McpSamplingMessage {
 }
 
 /// The completion a sampling request produced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct McpSamplingResponse {
     pub text: String,
     pub model: String,
     /// `endTurn`, `maxTokens`, or `stopSequence`.
     pub stop_reason: String,
+    /// What the provider reported the request used, for the session's usage and budget.
+    pub usage: cowork_inference::TurnUsage,
 }
 
 /// Runs an approved MCP sampling request on the session's model.

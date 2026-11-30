@@ -54,12 +54,37 @@ fn message(role: MessageRole, text: String) -> CanonicalMessage {
     }
 }
 
+/// Every spelling of an output-token limit a provider adapter reads.
+const OUTPUT_LIMIT_KEYS: [&str; 4] = [
+    "maxTokens",
+    "maxOutputTokens",
+    "max_tokens",
+    "max_output_tokens",
+];
+
 /// The session's provider options with the request's output cap, sampling temperature and stop
 /// sequences, as top-level keys the provider adapters read, and every tool disabled: the request
 /// carries no tools, and the flag also keeps out the provider-native ones the session's options
 /// configure (Gemini File Search, Maps, native MCP servers, native web search).
+///
+/// Adapters prefer a value in the provider's own section (`anthropic.maxTokens`) and try several
+/// spellings before `maxTokens`, so the session's own limit and temperature are removed from the
+/// top level and from every section first. Otherwise a session limit would replace the cap the
+/// user approved.
 fn sampling_options(base: &Map<String, Value>, request: &McpSamplingRequest) -> Map<String, Value> {
     let mut options = base.clone();
+    let drop_session_values = |section: &mut Map<String, Value>| {
+        for key in OUTPUT_LIMIT_KEYS {
+            section.remove(key);
+        }
+        if request.temperature.is_some() {
+            section.remove("temperature");
+        }
+    };
+    drop_session_values(&mut options);
+    for section in options.values_mut().filter_map(Value::as_object_mut) {
+        drop_session_values(section);
+    }
     options.insert(COWORK_TOOLS_DISABLED_OPTION_KEY.to_owned(), json!(true));
     options.insert("maxTokens".to_owned(), json!(request.max_tokens));
     if let Some(t) = request.temperature {
@@ -140,6 +165,7 @@ impl McpSampler for SessionMcpSampler {
             text,
             model: self.model_id.clone(),
             stop_reason: stop_reason.to_owned(),
+            usage: result.usage,
         })
     }
 }
@@ -170,6 +196,67 @@ mod tests {
         assert_eq!(options["temperature"], 0.2);
         assert_eq!(options["stopSequences"], json!(["END"]));
         assert!(cowork_providers::request_disables_all_tools(&options));
+    }
+
+    #[test]
+    fn the_approved_output_cap_replaces_every_session_limit() {
+        // Adapters read the provider's own section first, and several spellings before
+        // `maxTokens`; any of these left in place would be sent instead of the approved 256.
+        let base: Map<String, Value> = serde_json::from_value(json!({
+            "maxOutputTokens": 8192,
+            "max_output_tokens": 8192,
+            "temperature": 1.0,
+            "anthropic": { "maxTokens": 8192, "max_tokens": 8192, "temperature": 1.0, "effort": "low" },
+            "openai": { "maxOutputTokens": 8192 },
+            "google": { "maxOutputTokens": 8192, "nativeWebSearch": true },
+        }))
+        .unwrap();
+        let mut request = McpSamplingRequest {
+            server: "s".to_owned(),
+            system_prompt: None,
+            messages: vec![McpSamplingMessage {
+                assistant: false,
+                text: "hi".to_owned(),
+            }],
+            max_tokens: 256,
+            temperature: Some(0.2),
+            stop_sequences: Vec::new(),
+        };
+        let options = sampling_options(&base, &request);
+        assert_eq!(options["maxTokens"], 256);
+        assert_eq!(options["temperature"], 0.2);
+        for key in OUTPUT_LIMIT_KEYS.iter().filter(|k| **k != "maxTokens") {
+            assert!(
+                !options.contains_key(*key),
+                "top-level {key} must not survive"
+            );
+        }
+        for section in ["anthropic", "openai", "google"] {
+            let section = options[section].as_object().unwrap();
+            for key in OUTPUT_LIMIT_KEYS {
+                assert!(
+                    !section.contains_key(key),
+                    "{key} must not survive in a section"
+                );
+            }
+            assert!(!section.contains_key("temperature"));
+        }
+        // Unrelated session options are kept.
+        assert_eq!(options["anthropic"]["effort"], "low");
+        assert_eq!(options["google"]["nativeWebSearch"], true);
+
+        // A request with no temperature leaves the session's in place.
+        request.temperature = None;
+        let options = sampling_options(&base, &request);
+        assert_eq!(options["temperature"], 1.0);
+        assert_eq!(options["anthropic"]["temperature"], 1.0);
+        assert_eq!(options["maxTokens"], 256);
+        assert!(
+            !options["anthropic"]
+                .as_object()
+                .unwrap()
+                .contains_key("maxTokens")
+        );
     }
 
     #[test]

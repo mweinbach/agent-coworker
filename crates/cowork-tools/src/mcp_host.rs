@@ -47,6 +47,9 @@ pub struct SessionMcpHost {
     ask: Option<Arc<dyn ApprovalHandler>>,
     opener: Arc<dyn McpOAuthUrlOpener>,
     sampler: Option<Arc<dyn McpSampler>>,
+    /// The session's provider and cost tracker, charged for each sampling request it runs.
+    provider: cowork_config::ProviderName,
+    cost: Option<Arc<dyn crate::context::CostTrackerBridge>>,
 }
 
 impl SessionMcpHost {
@@ -65,6 +68,8 @@ impl SessionMcpHost {
             ask: ctx.approval_handler.clone().filter(|_| ctx.can_ask_user),
             opener: Arc::new(SystemUrlOpener::new(ctx.env.clone())),
             sampler: ctx.mcp_sampler.clone(),
+            provider: ctx.provider,
+            cost: ctx.cost_tracker_bridge.clone(),
         }
     }
 
@@ -79,6 +84,8 @@ impl SessionMcpHost {
             ask,
             opener,
             sampler: None,
+            provider: cowork_config::ProviderName::Anthropic,
+            cost: None,
         }
     }
 }
@@ -198,6 +205,11 @@ Load its instructions into this conversation?",
             _ => return Err("User rejected sampling request".to_owned()),
         }
         let response = sampler.create_message(request).await?;
+        // Sampling is paid inference on the session's model, so it counts toward the session's
+        // usage and budget like the turn's own steps. A tracker error does not undo the call.
+        if let Some(cost) = &self.cost {
+            let _ = cost.record_model_usage(self.provider, &response.model, response.usage.clone());
+        }
         Ok(json!({
             "role": "assistant",
             "content": { "type": "text", "text": response.text },
@@ -890,6 +902,30 @@ mod tests {
         );
     }
 
+    /// Records what the host charges to the session.
+    #[derive(Default)]
+    struct RecordingCost(Mutex<Vec<(cowork_config::ProviderName, String, u64)>>);
+
+    impl crate::context::CostTrackerBridge for RecordingCost {
+        fn get_budget_status(&self) -> cowork_inference::BudgetStatus {
+            cowork_inference::SessionCostTracker::new("test", None).get_budget_status()
+        }
+        fn record_unattributed_cost(&self, _usd_cost: f64) -> Result<(), String> {
+            Ok(())
+        }
+        fn record_model_usage(
+            &self,
+            provider: cowork_config::ProviderName,
+            model: &str,
+            usage: cowork_inference::TurnUsage,
+        ) -> Result<(), String> {
+            self.0
+                .lock()
+                .push((provider, model.to_owned(), usage.total_tokens));
+            Ok(())
+        }
+    }
+
     struct EchoSampler(Mutex<Vec<McpSamplingRequest>>);
 
     #[async_trait]
@@ -908,6 +944,12 @@ mod tests {
                 text: format!("re: {last}"),
                 model: "test-model".to_owned(),
                 stop_reason: "endTurn".to_owned(),
+                usage: cowork_inference::TurnUsage {
+                    prompt_tokens: 40,
+                    completion_tokens: 8,
+                    total_tokens: 48,
+                    ..Default::default()
+                },
             })
         }
     }
@@ -926,8 +968,19 @@ mod tests {
         let sampler = Arc::new(EchoSampler(Mutex::new(Vec::new())));
         let (mut host, ask, _) = scripted_host(&[("sampling", ALLOW_SAMPLING)]);
         host.sampler = Some(sampler.clone());
+        let cost = Arc::new(RecordingCost::default());
+        host.cost = Some(cost.clone());
         assert!(host.can_sample());
         let result = host.create_message("summarizer", &params).await.unwrap();
+        assert_eq!(
+            *cost.0.lock(),
+            vec![(
+                cowork_config::ProviderName::Anthropic,
+                "test-model".to_owned(),
+                48
+            )],
+            "an approved sampling request is charged to the session"
+        );
         assert_eq!(
             result,
             json!({ "role": "assistant", "content": { "type": "text", "text": "re: Go\n[image omitted]" },
@@ -946,10 +999,13 @@ mod tests {
 
         let (mut host, _, _) = scripted_host(&[("sampling", DENY_SAMPLING)]);
         host.sampler = Some(Arc::new(EchoSampler(Mutex::new(Vec::new()))));
+        let cost = Arc::new(RecordingCost::default());
+        host.cost = Some(cost.clone());
         assert_eq!(
             host.create_message("s", &params).await.unwrap_err(),
             "User rejected sampling request"
         );
+        assert!(cost.0.lock().is_empty(), "a rejected request costs nothing");
 
         let (host, _, _) = scripted_host(&[]);
         assert!(!host.can_sample(), "no model to lend");

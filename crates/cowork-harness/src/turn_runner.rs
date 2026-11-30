@@ -325,6 +325,7 @@ impl TurnStepRunner {
                 state: Arc::clone(&shared_cost),
                 sink: Arc::clone(&sink),
                 session_id: self.cfg.thread_id.clone(),
+                turn_id: self.cfg.turn_id.clone(),
             }));
             true
         } else {
@@ -1332,19 +1333,22 @@ struct TurnSharedCostBridge {
     state: Arc<Mutex<(SessionCostTracker, bool)>>,
     sink: Arc<dyn HarnessEventSink>,
     session_id: String,
+    /// The turn the bridge serves; model usage recorded through it folds into that turn's entry.
+    turn_id: String,
 }
 
-impl CostTrackerBridge for TurnSharedCostBridge {
-    fn record_unattributed_cost(&self, amount_usd: f64) -> Result<(), String> {
+impl TurnSharedCostBridge {
+    /// Applies `charge` to the session tracker and announces a budget threshold it crosses.
+    fn charge(
+        &self,
+        charge: impl FnOnce(&mut SessionCostTracker) -> Result<(), String>,
+    ) -> Result<(), String> {
         let (warn_evt, stop_evt) = {
             let mut guard = self.state.lock();
             let before = guard.0.get_budget_status();
             let warn_before = before.warning_triggered;
             let stop_before = before.stop_triggered;
-            guard
-                .0
-                .record_unattributed_cost(amount_usd)
-                .map_err(|e| e.to_string())?;
+            charge(&mut guard.0)?;
             let now = guard.0.get_budget_status();
             let warn_evt = (!warn_before && now.warning_triggered).then(|| {
                 (
@@ -1386,6 +1390,28 @@ impl CostTrackerBridge for TurnSharedCostBridge {
             );
         }
         Ok(())
+    }
+}
+
+impl CostTrackerBridge for TurnSharedCostBridge {
+    fn record_unattributed_cost(&self, amount_usd: f64) -> Result<(), String> {
+        self.charge(|tracker| {
+            tracker
+                .record_unattributed_cost(amount_usd)
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn record_model_usage(
+        &self,
+        provider: cowork_config::ProviderName,
+        model: &str,
+        usage: cowork_inference::TurnUsage,
+    ) -> Result<(), String> {
+        self.charge(|tracker| {
+            tracker.record_turn(&self.turn_id, provider, model, usage, None);
+            Ok(())
+        })
     }
 
     fn get_budget_status(&self) -> cowork_inference::BudgetStatus {
@@ -3349,6 +3375,66 @@ mod tests {
             self.notifications.lock().push((method.to_owned(), params));
         }
         fn send_server_request(&self, _request_id: &str, _method: &str, _params: Value) {}
+    }
+
+    #[test]
+    fn model_usage_recorded_through_the_cost_bridge_counts_toward_the_turn_and_budget() {
+        let usage = |prompt: u64, completion: u64| cowork_inference::TurnUsage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            ..Default::default()
+        };
+        let mut tracker = SessionCostTracker::new("s", None);
+        tracker
+            .update_budget(cowork_inference::BudgetThresholdUpdate {
+                warn_at_usd: None,
+                stop_at_usd: Some(Some(0.01)),
+            })
+            .unwrap();
+        // The turn's own first step.
+        tracker.record_turn(
+            "turn",
+            ProviderName::Anthropic,
+            "claude-sonnet-4-5",
+            usage(100, 20),
+            None,
+        );
+        let sink = Arc::new(RecordingSink {
+            notifications: Mutex::new(Vec::new()),
+        });
+        let bridge = TurnSharedCostBridge {
+            state: Arc::new(Mutex::new((tracker, false))),
+            sink: sink.clone(),
+            session_id: "s".to_owned(),
+            turn_id: "turn".to_owned(),
+        };
+
+        // A sampling call during that turn: enough tokens to cross the stop threshold.
+        bridge
+            .record_model_usage(
+                ProviderName::Anthropic,
+                "claude-sonnet-4-5",
+                usage(1_000_000, 100_000),
+            )
+            .unwrap();
+
+        let snapshot = bridge.state.lock().0.get_snapshot();
+        assert_eq!(
+            snapshot.total_turns, 1,
+            "it folds into the turn, not a new one"
+        );
+        assert_eq!(snapshot.total_prompt_tokens, 1_000_100);
+        assert_eq!(snapshot.total_completion_tokens, 100_020);
+        assert!(bridge.get_budget_status().stop_triggered);
+        let exceeded: Vec<_> = sink
+            .notifications
+            .lock()
+            .iter()
+            .filter(|(method, _)| method == "cowork/session/budgetExceeded")
+            .map(|(_, params)| params["sessionId"].clone())
+            .collect();
+        assert_eq!(exceeded, vec![json!("s")], "the crossing is announced once");
     }
 
     /// How [`SteerThenInterruptTransport`] ends its step after queueing a steer.

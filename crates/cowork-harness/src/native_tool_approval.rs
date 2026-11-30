@@ -2394,6 +2394,18 @@ fn normalize_command_stem(cmd_basename: &str) -> &str {
     stripped.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
 }
 
+/// The utility a command word names once a Windows executable suffix is removed: Git Bash and
+/// MSYS run `cp.exe` as `cp`. Every check keyed on the command name must see this form, or a
+/// suffixed spelling passes the allowlist and then skips that utility's operand rules.
+fn strip_executable_suffix(cmd_basename: &str) -> &str {
+    cmd_basename
+        .strip_suffix(".exe")
+        .or_else(|| cmd_basename.strip_suffix(".cmd"))
+        .or_else(|| cmd_basename.strip_suffix(".bat"))
+        .or_else(|| cmd_basename.strip_suffix(".com"))
+        .unwrap_or(cmd_basename)
+}
+
 fn is_nested_posix_shell(cmd_basename: &str) -> bool {
     matches!(
         normalize_command_stem(cmd_basename),
@@ -2413,12 +2425,7 @@ fn is_unsandboxed_allowed_command(cmd_basename: &str) -> bool {
     if is_nested_posix_shell(cmd_basename) {
         return true;
     }
-    let exact = cmd_basename
-        .strip_suffix(".exe")
-        .or_else(|| cmd_basename.strip_suffix(".cmd"))
-        .or_else(|| cmd_basename.strip_suffix(".bat"))
-        .or_else(|| cmd_basename.strip_suffix(".com"))
-        .unwrap_or(cmd_basename);
+    let exact = strip_executable_suffix(cmd_basename);
 
     matches!(
         exact,
@@ -4003,13 +4010,16 @@ fn validate_native_shell_command_text(
                             "Command '{base}' is not allowed in unsandboxed native shell execution; use Cowork's OS-sandboxed bash tool or an audited file command instead."
                         ));
                     }
-                    // Only the bare word is the shell builtin. A path-qualified `cd` (`/bin/cd`)
-                    // is a separate program that cannot change the shell's directory, so
-                    // tracking it as a directory change would check the operands that follow
-                    // against the wrong directory.
+                    // From here on the command is known by the utility it names, so `cp.exe`
+                    // gets the same mutation, option and operand rules as `cp`.
+                    let base = strip_executable_suffix(&base).to_owned();
+                    // Only the bare word is the shell builtin. A path-qualified or suffixed `cd`
+                    // (`/bin/cd`, `cd.exe`) is a separate program that cannot change the shell's
+                    // directory, so tracking it as a directory change would check the operands
+                    // that follow against the wrong directory.
                     if base == "cd" && text != "cd" {
                         return Err(format!(
-                            "Path-qualified '{text}' is blocked in unsandboxed native shell execution because only the 'cd' builtin changes the shell's directory."
+                            "'{text}' is blocked in unsandboxed native shell execution because only the bare 'cd' builtin changes the shell's directory."
                         ));
                     }
                     if is_mutating_shell_command(&base) {

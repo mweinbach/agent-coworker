@@ -1744,6 +1744,8 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
             "cd safe 2>/dev/null && cat ok.rs",
             "cat\tREADME.md",
             "echo 'a\u{0b}b'",
+            "cat.exe README.md",
+            "cp.exe README.md copy.md",
         ] {
             let req = claude_tool("Bash", json!({ "command": ok_cmd }));
             if yolo {
@@ -2057,6 +2059,17 @@ async fn unsandboxed_native_shell_enforces_strict_command_allowlist_and_blocks_c
             "chmod -R 644 safe",
             "stat -L README.md",
             "bash -lc 'echo hi'",
+            // A Windows executable suffix names the same utility (Git Bash runs `cp.exe` as
+            // `cp`), so it gets that utility's write and option rules.
+            "cp README.md .git/config",
+            "cp.exe README.md .git/config",
+            "cp.com README.md .git/config",
+            "cp.exe -t .git/hooks README.md",
+            "tee.exe .git/config",
+            "uniq.exe README.md .git/config",
+            "sort.exe -o out.txt README.md",
+            // A suffixed `cd` is a program, not the builtin that changes directory.
+            "cd.exe safe && cat ok.rs",
         ];
         for cmd in blocked {
             assert!(

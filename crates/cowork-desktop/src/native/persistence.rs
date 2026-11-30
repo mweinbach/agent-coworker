@@ -2458,14 +2458,22 @@ fn sanitize_desktop_settings(
     Value::Object(map)
 }
 
+/// Normalizes each consent flag on its own: a missing or non-boolean flag falls back to its
+/// default without discarding the flags that are valid (a partial legacy document, or the
+/// upgrade bridge's lone `cloudSyncEnabled`).
 fn sanitize_privacy_telemetry_settings(raw: Option<&Value>) -> Value {
-    if let Some(val) = raw
-        && let Ok(parsed) = serde_json::from_value::<PrivacyTelemetrySettings>(val.clone())
-        && let Ok(serialized) = serde_json::to_value(parsed)
-    {
-        return serialized;
+    let mut out = match serde_json::to_value(PrivacyTelemetrySettings::default()) {
+        Ok(Value::Object(defaults)) => defaults,
+        _ => Map::new(),
+    };
+    if let Some(saved) = raw.and_then(Value::as_object) {
+        for (key, slot) in out.iter_mut() {
+            if let Some(Value::Bool(flag)) = saved.get(key) {
+                *slot = Value::Bool(*flag);
+            }
+        }
     }
-    serde_json::to_value(PrivacyTelemetrySettings::default()).unwrap_or_else(|_| json!({}))
+    Value::Object(out)
 }
 
 fn sanitize_feature_flags(raw: Option<&Value>) -> Value {
@@ -3531,6 +3539,68 @@ mod tests {
                 effort.as_str()
             );
         }
+    }
+
+    /// Loads a profile saved with `extra` merged into the state document and returns its
+    /// normalized privacy settings.
+    fn privacy_settings_after_upgrade(extra: Value) -> Value {
+        let tmp = tempdir().unwrap();
+        let service = PersistenceService::new(tmp.path().join("Cowork"), None, true, None);
+        let mut doc = json!({ "version": 2, "workspaces": [] });
+        for (key, value) in extra.as_object().unwrap() {
+            doc[key] = value.clone();
+        }
+        fs::create_dir_all(tmp.path().join("Cowork")).unwrap();
+        fs::write(
+            service.state_file_path(),
+            serde_json::to_vec_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+        service.load_state_value().unwrap()["privacyTelemetrySettings"].clone()
+    }
+
+    #[test]
+    fn legacy_cloud_sync_consent_survives_an_upgrade_without_privacy_settings() {
+        let privacy = privacy_settings_after_upgrade(json!({ "cloudSync": { "enabled": true } }));
+        assert_eq!(
+            privacy,
+            json!({
+                "crashReportsEnabled": false,
+                "productAnalyticsEnabled": false,
+                "aiTraceTelemetryEnabled": false,
+                "aiTracePayloadsEnabled": false,
+                "diagnosticsUploadEnabled": false,
+                "cloudSyncEnabled": true
+            })
+        );
+        let doc = json!({ "privacyTelemetrySettings": privacy });
+        let settings = core_desktop_settings_from_document(doc.as_object().unwrap());
+        assert!(settings.privacy_telemetry.cloud_sync_enabled);
+    }
+
+    #[test]
+    fn partial_privacy_settings_keep_their_valid_flags() {
+        // Valid flags survive next to missing and mistyped ones, and the bridge still applies.
+        let privacy = privacy_settings_after_upgrade(json!({
+            "cloudSync": { "enabled": true },
+            "privacyTelemetrySettings": {
+                "crashReportsEnabled": true,
+                "productAnalyticsEnabled": "yes"
+            }
+        }));
+        assert_eq!(privacy["crashReportsEnabled"], true);
+        assert_eq!(privacy["productAnalyticsEnabled"], false);
+        assert_eq!(privacy["diagnosticsUploadEnabled"], false);
+        assert_eq!(privacy["cloudSyncEnabled"], true);
+
+        // A saved newer decision outranks the legacy consent, and nothing is consented by default.
+        let declined = privacy_settings_after_upgrade(json!({
+            "cloudSync": { "enabled": true },
+            "privacyTelemetrySettings": { "cloudSyncEnabled": false }
+        }));
+        assert_eq!(declined["cloudSyncEnabled"], false);
+        let fresh = privacy_settings_after_upgrade(json!({}));
+        assert!(fresh.as_object().unwrap().values().all(|v| v == false));
     }
 
     #[test]

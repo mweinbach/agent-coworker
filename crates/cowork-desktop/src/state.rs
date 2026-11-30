@@ -1812,8 +1812,10 @@ pub struct OnboardingState {
     pub completed_steps: HashSet<String>,
 }
 
+/// Consent flags, all off by default. A flag missing from a saved document is off; it never
+/// invalidates the flags that are present.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct PrivacyTelemetrySettings {
     pub crash_reports_enabled: bool,
     pub product_analytics_enabled: bool,

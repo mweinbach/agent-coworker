@@ -120,10 +120,21 @@ fn sampling_options(
     if let Some(t) = request.temperature {
         options.insert("temperature".to_owned(), json!(t));
     }
-    if !request.stop_sequences.is_empty() {
-        options.insert("stopSequences".to_owned(), json!(request.stop_sequences));
-    }
     options
+}
+
+/// `text` up to the first place any of `stop_sequences` appears, or `None` when none does.
+///
+/// Stop sequences are enforced here, on the finished text, because the provider adapters have
+/// no common way to send them (the Responses API has none at all). The requesting server gets
+/// exactly what a provider-side stop would return: the text before the sequence, without it.
+fn cut_at_stop_sequence<'a>(text: &'a str, stop_sequences: &[String]) -> Option<&'a str> {
+    stop_sequences
+        .iter()
+        .filter(|sequence| !sequence.is_empty())
+        .filter_map(|sequence| text.find(sequence.as_str()))
+        .min()
+        .map(|at| &text[..at])
 }
 
 /// Whether `provider`'s transport sends a sampling request's output cap to the model.
@@ -215,9 +226,15 @@ impl McpSampler for SessionMcpSampler {
             })
             .collect::<Vec<_>>()
             .join("");
-        let stop_reason = match result.assistant.stop_reason {
-            Some(StopReason::Length) => "maxTokens",
-            _ => "endTurn",
+        let (text, stop_reason) = match cut_at_stop_sequence(&text, &request.stop_sequences) {
+            Some(before) => (before.to_owned(), "stopSequence"),
+            None => {
+                let reason = match result.assistant.stop_reason {
+                    Some(StopReason::Length) => "maxTokens",
+                    _ => "endTurn",
+                };
+                (text, reason)
+            }
         };
         Ok(McpSamplingResponse {
             text,
@@ -252,8 +269,33 @@ mod tests {
         assert_eq!(options["reasoningEffort"], "low");
         assert_eq!(options["maxTokens"], 256);
         assert_eq!(options["temperature"], 0.2);
-        assert_eq!(options["stopSequences"], json!(["END"]));
         assert!(cowork_providers::request_disables_all_tools(&options));
+    }
+
+    #[test]
+    fn text_is_cut_at_the_earliest_stop_sequence() {
+        let stops = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            cut_at_stop_sequence("{\"a\":1}\nEND trailing", &stops(&["END"])),
+            Some("{\"a\":1}\n")
+        );
+        // The earliest match wins, whatever the order the sequences were given in.
+        assert_eq!(
+            cut_at_stop_sequence("one STOP two END", &stops(&["END", "STOP"])),
+            Some("one ")
+        );
+        assert_eq!(cut_at_stop_sequence("END", &stops(&["END"])), Some(""));
+        // Multi-byte text is cut on a character boundary.
+        assert_eq!(
+            cut_at_stop_sequence("caf\u{e9} \u{2014} fin", &stops(&["\u{2014}"])),
+            Some("caf\u{e9} ")
+        );
+        assert_eq!(
+            cut_at_stop_sequence("no match here", &stops(&["END"])),
+            None
+        );
+        assert_eq!(cut_at_stop_sequence("anything", &stops(&[""])), None);
+        assert_eq!(cut_at_stop_sequence("anything", &[]), None);
     }
 
     #[test]
@@ -495,12 +537,21 @@ mod tests {
         let response = http.create_message(request(256)).await.unwrap();
         assert_eq!(response.text, "partial");
         assert_eq!(response.stop_reason, "maxTokens");
-        let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 1);
-        assert_eq!(
-            bodies[0]["max_output_tokens"], 256,
-            "the approved cap is sent"
-        );
+        {
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(
+                bodies[0]["max_output_tokens"], 256,
+                "the approved cap is sent"
+            );
+        }
+
+        // A requested stop sequence ends the returned text, whatever the provider generated.
+        let mut stopping = request(256);
+        stopping.stop_sequences = vec!["ti".to_owned()];
+        let response = http.create_message(stopping).await.unwrap();
+        assert_eq!(response.text, "par");
+        assert_eq!(response.stop_reason, "stopSequence");
     }
 
     #[test]

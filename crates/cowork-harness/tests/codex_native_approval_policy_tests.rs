@@ -1716,6 +1716,23 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
             "cp {auth.json,README.md} dropbox".to_owned(),
             "cd dropbox && cp ../auth.json .".to_owned(),
             "mv auth.json dropbox".to_owned(),
+            // The destination directory may also arrive as an option value.
+            "cp -t dropbox auth.json".to_owned(),
+            "cp -tdropbox auth.json".to_owned(),
+            "cp --target-directory=dropbox auth.json".to_owned(),
+            "cp --target-directory dropbox auth.json".to_owned(),
+            "cp auth.json --target-directory=dropbox".to_owned(),
+            "cp -t dropbox a*.json".to_owned(),
+            "mv -tdropbox auth.json".to_owned(),
+            // The shell opens a command's redirections before it runs, so `cd`'s own
+            // redirections name files in the directory it is leaving.
+            "cd safe >credential-link".to_owned(),
+            "cd safe >>credential-link".to_owned(),
+            "cd safe 2>credential-link".to_owned(),
+            "cd safe &>credential-link".to_owned(),
+            "cd safe >|credential-link".to_owned(),
+            "cd safe <credential-link".to_owned(),
+            ">credential-link cd safe".to_owned(),
             // Unmodeled `cd` options and directory-stack operands.
             "cd -x safe; cat credential-link".to_owned(),
             "cd +0; cat credential-link".to_owned(),
@@ -1767,6 +1784,10 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
             "cp auth.json safe/",
             "cp *.md safe",
             "mv README.md safe",
+            "cp -tsafe README.md",
+            "cp --target-directory=safe README.md",
+            "cp -t dropbox README.md",
+            "cd safe >out.txt",
         ] {
             let req = claude_tool("Bash", json!({ "command": ok_cmd }));
             if yolo {

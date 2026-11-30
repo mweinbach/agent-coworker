@@ -2389,6 +2389,31 @@ fn authorize_directory_placements(
     Ok(())
 }
 
+/// Adds `text` to a directory-targeting command's operands (a positional operand, or an option
+/// value such as `--target-directory=DIR` and `-tDIR`, which may name the destination) and
+/// authorizes the placements it makes possible.
+fn record_placed_operand(
+    operands: &mut Vec<PlacedOperand>,
+    current_cmd: &str,
+    text: &str,
+    has_unquoted_glob: bool,
+    has_unquoted_brace: bool,
+    possible_dirs: &[PathBuf],
+    ctx: &ToolExecutionContext,
+) -> Result<(), String> {
+    if !places_operands_into_directory(current_cmd) {
+        return Ok(());
+    }
+    operands.push(PlacedOperand {
+        text: text.to_owned(),
+        names_known: !(has_unquoted_glob && segment_has_glob_meta(text)) && !has_unquoted_brace,
+    });
+    for dir in possible_dirs {
+        authorize_directory_placements(operands, operands.len() - 1, dir, ctx)?;
+    }
+    Ok(())
+}
+
 fn contains_identifier_token(haystack_upper: &str, needle_upper: &str) -> bool {
     let bytes = haystack_upper.as_bytes();
     let mut start = 0usize;
@@ -3969,6 +3994,9 @@ fn validate_native_shell_command_text(
                         "Quoted or escaped tilde path '{text}' is blocked in unsandboxed native shell execution because the shell does not expand it; write the path without quoting the leading '~/'."
                     ));
                 }
+                // The shell opens a command's redirections before running it, so their targets
+                // resolve in the directory the command starts in (`segment_start_dirs`), not
+                // one a `cd` operand earlier on the same command has already moved to.
                 if expect_fd_dup_or_write {
                     expect_fd_dup_or_write = false;
                     if !is_fd_dup_spec(text) {
@@ -3978,7 +4006,7 @@ fn validate_native_shell_command_text(
                                 return Err(CONCURRENT_MUTATION_ERR.to_owned());
                             }
                         }
-                        for dir in &possible_dirs {
+                        for dir in &segment_start_dirs {
                             if *has_unquoted_glob && segment_has_glob_meta(text) {
                                 validate_shell_glob_operand(text, dir, ctx, "", true)?;
                             } else {
@@ -4005,7 +4033,7 @@ fn validate_native_shell_command_text(
                             return Err(CONCURRENT_MUTATION_ERR.to_owned());
                         }
                     }
-                    for dir in &possible_dirs {
+                    for dir in &segment_start_dirs {
                         if *has_unquoted_glob && segment_has_glob_meta(text) {
                             validate_shell_glob_operand(text, dir, ctx, "", true)?;
                         } else {
@@ -4016,7 +4044,7 @@ fn validate_native_shell_command_text(
                 }
                 if expect_read_target {
                     expect_read_target = false;
-                    for dir in &possible_dirs {
+                    for dir in &segment_start_dirs {
                         if *has_unquoted_glob && segment_has_glob_meta(text) {
                             validate_shell_glob_operand(text, dir, ctx, "", false)?;
                         } else {
@@ -4234,6 +4262,16 @@ fn validate_native_shell_command_text(
                             arg_outcome.force_write_operand,
                         )?;
                     }
+                    // `--target-directory=DIR` names the destination as an option value.
+                    record_placed_operand(
+                        &mut placed_operands,
+                        &current_cmd,
+                        rhs,
+                        *has_unquoted_glob,
+                        *has_unquoted_brace,
+                        &possible_dirs,
+                        ctx,
+                    )?;
                     continue;
                 }
 
@@ -4262,6 +4300,16 @@ fn validate_native_shell_command_text(
                             )?;
                         }
                     }
+                    // `-tDIR` names the destination as an attached option value.
+                    record_placed_operand(
+                        &mut placed_operands,
+                        &current_cmd,
+                        attached,
+                        *has_unquoted_glob,
+                        *has_unquoted_brace,
+                        &possible_dirs,
+                        ctx,
+                    )?;
                     continue;
                 }
 
@@ -4280,22 +4328,16 @@ fn validate_native_shell_command_text(
                         arg_outcome.force_write_operand,
                     )?;
                 }
-                if places_operands_into_directory(&current_cmd)
-                    && (options_ended || !text.starts_with('-'))
-                {
-                    placed_operands.push(PlacedOperand {
-                        text: text.to_owned(),
-                        names_known: !(*has_unquoted_glob && segment_has_glob_meta(text))
-                            && !*has_unquoted_brace,
-                    });
-                    for dir in &possible_dirs {
-                        authorize_directory_placements(
-                            &placed_operands,
-                            placed_operands.len() - 1,
-                            dir,
-                            ctx,
-                        )?;
-                    }
+                if options_ended || !text.starts_with('-') {
+                    record_placed_operand(
+                        &mut placed_operands,
+                        &current_cmd,
+                        text,
+                        *has_unquoted_glob,
+                        *has_unquoted_brace,
+                        &possible_dirs,
+                        ctx,
+                    )?;
                 }
             }
         }

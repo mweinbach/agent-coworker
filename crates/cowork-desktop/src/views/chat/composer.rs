@@ -2673,18 +2673,7 @@ fn resolve_current_effort(
 }
 
 fn parse_reasoning_effort(raw: &str) -> Option<ReasoningEffortValue> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" => Some(ReasoningEffortValue::None),
-        "minimal" => Some(ReasoningEffortValue::Minimal),
-        "light" => Some(ReasoningEffortValue::Light),
-        "low" => Some(ReasoningEffortValue::Low),
-        "medium" => Some(ReasoningEffortValue::Medium),
-        "high" => Some(ReasoningEffortValue::High),
-        "xhigh" | "extra high" => Some(ReasoningEffortValue::Xhigh),
-        "max" => Some(ReasoningEffortValue::Max),
-        "dynamic" => Some(ReasoningEffortValue::Dynamic),
-        _ => None,
-    }
+    ReasoningEffortValue::parse(raw)
 }
 
 #[cfg(test)]

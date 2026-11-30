@@ -1707,20 +1707,6 @@ fn is_empty_composer_draft(draft: &ComposerDraft) -> bool {
         && draft.reasoning_effort.is_none()
 }
 
-fn parse_persisted_reasoning_effort(raw: Option<&str>) -> Option<ReasoningEffortValue> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" => Some(ReasoningEffortValue::None),
-        "minimal" => Some(ReasoningEffortValue::Minimal),
-        "low" => Some(ReasoningEffortValue::Low),
-        "medium" => Some(ReasoningEffortValue::Medium),
-        "high" => Some(ReasoningEffortValue::High),
-        "xhigh" | "extra high" => Some(ReasoningEffortValue::Xhigh),
-        "max" => Some(ReasoningEffortValue::Max),
-        "dynamic" => Some(ReasoningEffortValue::Dynamic),
-        _ => None,
-    }
-}
-
 fn parse_persisted_composer_attachment(value: &Value) -> Option<TurnAttachmentInputPart> {
     if let Ok(parsed) = serde_json::from_value::<TurnAttachmentInputPart>(value.clone()) {
         return Some(parsed);
@@ -1755,8 +1741,10 @@ fn core_composer_draft_from_value(value: &Value) -> Option<(ComposerDraft, i64)>
         .to_string();
     let provider = non_empty_string(map.get("provider"));
     let model = non_empty_string(map.get("model"));
-    let reasoning_effort =
-        parse_persisted_reasoning_effort(map.get("reasoningEffort").and_then(Value::as_str));
+    let reasoning_effort = map
+        .get("reasoningEffort")
+        .and_then(Value::as_str)
+        .and_then(ReasoningEffortValue::parse);
     let attachments: Vec<TurnAttachmentInputPart> = map
         .get("attachments")
         .and_then(Value::as_array)
@@ -3510,6 +3498,39 @@ mod tests {
                 .and_then(|d| d.get("research"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn every_reasoning_effort_round_trips_through_a_saved_composer_draft() {
+        let (_tmp, service) = research_draft_test_service();
+        for effort in ReasoningEffortValue::ALL {
+            let mut snapshot = core_state_from_document(&service.load_state_value().unwrap());
+            let draft = ComposerDraft {
+                text: "Plan the migration".to_string(),
+                reasoning_effort: Some(effort),
+                ..ComposerDraft::default()
+            };
+            snapshot.composer_drafts.clear();
+            snapshot
+                .composer_drafts
+                .insert("new:project:ws-a".to_string(), draft.clone());
+            let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+            assert_eq!(
+                saved["composerDrafts"]["new:project:ws-a"]["reasoningEffort"],
+                effort.as_str()
+            );
+
+            let reloaded = core_state_from_document(&service.load_state_value().unwrap());
+            assert_eq!(
+                reloaded
+                    .composer_drafts
+                    .get("new:project:ws-a")
+                    .and_then(|d| d.reasoning_effort),
+                Some(effort),
+                "{} did not survive save and reload",
+                effort.as_str()
+            );
+        }
     }
 
     #[test]

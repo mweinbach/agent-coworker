@@ -480,6 +480,31 @@ pub enum ReasoningEffortValue {
 }
 
 impl ReasoningEffortValue {
+    /// Every variant, in picker order.
+    pub const ALL: [ReasoningEffortValue; 9] = [
+        ReasoningEffortValue::None,
+        ReasoningEffortValue::Minimal,
+        ReasoningEffortValue::Light,
+        ReasoningEffortValue::Low,
+        ReasoningEffortValue::Medium,
+        ReasoningEffortValue::High,
+        ReasoningEffortValue::Xhigh,
+        ReasoningEffortValue::Max,
+        ReasoningEffortValue::Dynamic,
+    ];
+
+    /// The one parser for persisted, wire and picker-label effort strings: accepts every
+    /// `as_str` value (case-insensitive, trimmed) plus the legacy `off` and `extra high` spellings.
+    pub fn parse(raw: &str) -> Option<ReasoningEffortValue> {
+        let raw = raw.trim().to_ascii_lowercase();
+        match raw.as_str() {
+            "off" => return Some(ReasoningEffortValue::None),
+            "extra high" => return Some(ReasoningEffortValue::Xhigh),
+            _ => {}
+        }
+        Self::ALL.into_iter().find(|effort| effort.as_str() == raw)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ReasoningEffortValue::None => "none",

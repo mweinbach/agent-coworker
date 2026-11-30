@@ -120,18 +120,7 @@ pub fn reasoning_effort_label(effort: ReasoningEffortValue) -> &'static str {
 
 /// Parses a persisted/thread reasoning effort string back into `ReasoningEffortValue`.
 pub fn parse_reasoning_effort(raw: Option<&str>) -> Option<ReasoningEffortValue> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" => Some(ReasoningEffortValue::None),
-        "minimal" => Some(ReasoningEffortValue::Minimal),
-        "light" => Some(ReasoningEffortValue::Light),
-        "low" => Some(ReasoningEffortValue::Low),
-        "medium" => Some(ReasoningEffortValue::Medium),
-        "high" => Some(ReasoningEffortValue::High),
-        "xhigh" | "extra high" => Some(ReasoningEffortValue::Xhigh),
-        "max" => Some(ReasoningEffortValue::Max),
-        "dynamic" => Some(ReasoningEffortValue::Dynamic),
-        _ => None,
-    }
+    ReasoningEffortValue::parse(raw?)
 }
 
 /// Returns whether a feed message is the hidden synthetic retry turn prompt.

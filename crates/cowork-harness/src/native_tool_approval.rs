@@ -1233,9 +1233,13 @@ enum ShellToken {
         has_unquoted_brace: bool,
         has_unquoted_dollar: bool,
         has_unquoted_backtick: bool,
+        /// The word begins with an unquoted `~` that is the whole word or is followed by an
+        /// unquoted `/`, i.e. a tilde-prefix the shell expands to `$HOME`.
+        tilde_expandable: bool,
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_shell_word_token(
     tokens: &mut Vec<ShellToken>,
     word: String,
@@ -1244,6 +1248,7 @@ fn push_shell_word_token(
     has_unquoted_brace: bool,
     has_unquoted_dollar: bool,
     has_unquoted_backtick: bool,
+    tilde_expandable: bool,
 ) -> Result<(), String> {
     if has_unquoted_brace && word.contains('{') && word.contains('}') {
         let mut expanded = Vec::new();
@@ -1260,6 +1265,9 @@ fn push_shell_word_token(
                     has_unquoted_brace: false,
                     has_unquoted_dollar,
                     has_unquoted_backtick,
+                    // Brace expansion precedes tilde expansion, so variants keep the original
+                    // word's unquoted leading `~/` (a word that starts with `{` has none).
+                    tilde_expandable,
                 });
             }
             return Ok(());
@@ -1273,8 +1281,22 @@ fn push_shell_word_token(
         has_unquoted_brace,
         has_unquoted_dollar,
         has_unquoted_backtick,
+        tilde_expandable,
     });
     Ok(())
+}
+
+/// POSIX shells separate words only on blanks (space and tab) and newline; other Unicode
+/// whitespace (vertical tab, form feed, NBSP, ...) is an ordinary word character to the shell.
+fn is_shell_blank(ch: char) -> bool {
+    matches!(ch, ' ' | '\t')
+}
+
+fn unsupported_shell_whitespace(ch: char) -> String {
+    format!(
+        "Unquoted whitespace character U+{:04X} is blocked in unsandboxed native shell execution because shells do not treat it as a word separator.",
+        ch as u32
+    )
 }
 
 fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
@@ -1289,12 +1311,15 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
             i += 2;
             continue;
         }
-        if ch.is_whitespace() {
+        if is_shell_blank(ch) || ch == '\n' {
             if ch == '\n' {
                 tokens.push(ShellToken::Operator("\n".to_owned()));
             }
             i += 1;
             continue;
+        }
+        if ch.is_whitespace() {
+            return Err(unsupported_shell_whitespace(ch));
         }
         // POSIX shell comment: an unquoted `#` at the start of a word ignores through `<LF>`.
         if ch == '#' {
@@ -1368,6 +1393,9 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
         let mut has_unquoted_brace = false;
         let mut has_unquoted_dollar = false;
         let mut has_unquoted_backtick = false;
+        let word_start = i;
+        let mut leading_tilde_unquoted = false;
+        let mut tilde_slash_unquoted = false;
         while i < chars.len() {
             let c = chars[i];
             if c == '\'' {
@@ -1439,11 +1467,19 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
                 }
                 word.push(next);
                 i += 2;
-            } else if c.is_whitespace()
+            } else if is_shell_blank(c)
+                || c == '\n'
                 || matches!(c, '|' | '&' | '>' | '<' | ';' | '(' | ')' | '`')
             {
                 break;
+            } else if c.is_whitespace() {
+                return Err(unsupported_shell_whitespace(c));
             } else {
+                if c == '~' && i == word_start {
+                    leading_tilde_unquoted = true;
+                } else if c == '/' && i == word_start + 1 && leading_tilde_unquoted {
+                    tilde_slash_unquoted = true;
+                }
                 if matches!(c, '*' | '?' | '[') {
                     has_unquoted_glob = true;
                 }
@@ -1458,6 +1494,7 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
             }
         }
         if !word.is_empty() || quoted {
+            let tilde_expandable = leading_tilde_unquoted && (word == "~" || tilde_slash_unquoted);
             push_shell_word_token(
                 &mut tokens,
                 word,
@@ -1466,6 +1503,7 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
                 has_unquoted_brace,
                 has_unquoted_dollar,
                 has_unquoted_backtick,
+                tilde_expandable,
             )?;
         }
     }
@@ -1582,41 +1620,25 @@ fn command_mentions_protected_credential_path(
     None
 }
 
-fn expand_shell_known_prefix(raw: &str, base_dir: &Path, homedir: &Path) -> Option<PathBuf> {
-    if raw == "~"
-        || raw == "$HOME"
-        || raw == "${HOME}"
-        || raw.eq_ignore_ascii_case("%USERPROFILE%")
-        || raw.eq_ignore_ascii_case("$ENV:USERPROFILE")
-    {
-        return Some(normalize_lexical_path(homedir));
+/// Expands the shell tilde-prefix `~` / `~/...` against `homedir`. Callers must only pass words
+/// whose leading `~/` is unquoted (see `ShellToken::Word::tilde_expandable`).
+///
+/// The joined spelling keeps `.` and `..` intact: the shell opens `~/ws/link/../x` by resolving
+/// `link` before `..`, so canonical validation must see the same unnormalized components rather
+/// than a lexically collapsed `~/ws/x`.
+fn expand_shell_tilde_prefix(raw: &str, homedir: &Path) -> Option<PathBuf> {
+    if raw == "~" {
+        return Some(homedir.to_path_buf());
     }
-    if raw == "$PWD" || raw == "${PWD}" {
-        return Some(normalize_lexical_path(base_dir));
-    }
-    for prefix in ["~/", "~\\", "$HOME/", "$HOME\\", "${HOME}/", "${HOME}\\"] {
-        if let Some(rest) = raw.strip_prefix(prefix) {
-            return Some(normalize_lexical_path(&homedir.join(rest)));
-        }
-    }
-    for prefix in ["$PWD/", "$PWD\\", "${PWD}/", "${PWD}\\"] {
-        if let Some(rest) = raw.strip_prefix(prefix) {
-            return Some(normalize_lexical_path(&base_dir.join(rest)));
-        }
-    }
-    let lower = raw.to_ascii_lowercase();
-    for prefix in [
-        "%userprofile%\\",
-        "%userprofile%/",
-        "$env:userprofile\\",
-        "$env:userprofile/",
-    ] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            let tail = &raw[raw.len() - rest.len()..];
-            return Some(normalize_lexical_path(&homedir.join(tail)));
-        }
-    }
-    None
+    raw.strip_prefix("~/").map(|rest| homedir.join(rest))
+}
+
+/// `$HOME`, `$PWD` and similar spellings reach path validation only as literal text: unquoted
+/// and double-quoted `$` expansions are rejected before this point, so the shell never expands
+/// them, while Windows `%USERPROFILE%` / `$env:` spellings are literals to POSIX shells but not
+/// to cmd/PowerShell. Neither reading can be authorized safely, so these spellings fail closed.
+fn is_unexpanded_variable_spelling(raw: &str) -> bool {
+    raw.starts_with('$') || raw.to_ascii_lowercase().starts_with("%userprofile%")
 }
 
 fn is_safe_stdio_device(path: &str) -> bool {
@@ -1764,19 +1786,13 @@ fn validate_shell_path_token(
     if at_command_pos && !require_write && is_safe_system_executable_path(raw) {
         return Ok(None);
     }
-    let resolved = if let Some(expanded) = expand_shell_known_prefix(raw, base_dir, &ctx.homedir) {
+    let resolved = if let Some(expanded) = expand_shell_tilde_prefix(raw, &ctx.homedir) {
         expanded
     } else if raw.starts_with('~') {
         return Err(format!(
             "Native shell command uses blocked tilde user path '{raw}'."
         ));
-    } else if raw.starts_with('$')
-        && (require_write
-            || raw.contains("/../")
-            || raw.contains("\\..\\")
-            || raw.ends_with("/..")
-            || raw.ends_with("\\.."))
-    {
+    } else if is_unexpanded_variable_spelling(raw) {
         return Err(format!(
             "Native shell command uses ambiguous variable path '{raw}'."
         ));
@@ -2026,19 +2042,10 @@ fn validate_shell_glob_operand(
             return Err(format!(
                 "Native shell glob uses blocked tilde user path '{raw}'."
             ));
-        } else if let Some(rest) = normalized
-            .strip_prefix("$HOME/")
-            .or_else(|| normalized.strip_prefix("${HOME}/"))
-        {
-            (
-                normalize_lexical_path(&ctx.homedir),
-                rest.split('/').collect(),
-            )
-        } else if let Some(rest) = normalized
-            .strip_prefix("$PWD/")
-            .or_else(|| normalized.strip_prefix("${PWD}/"))
-        {
-            (normalize_lexical_path(base_dir), rest.split('/').collect())
+        } else if is_unexpanded_variable_spelling(normalized) {
+            return Err(format!(
+                "Native shell glob uses ambiguous variable path '{raw}'."
+            ));
         } else if let Some(rest) = normalized.strip_prefix('/') {
             (PathBuf::from("/"), rest.split('/').collect())
         } else if has_windows_drive_prefix(normalized) {
@@ -3458,6 +3465,27 @@ impl SimpleCommandOptionState {
     }
 }
 
+/// Whether `cd` into `path` can succeed: it must be a directory the current user may search.
+/// `cd` into a non-searchable directory fails and leaves the shell where it was.
+fn shell_can_enter_directory(path: &Path) -> bool {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn merge_possible_dirs(dst: &mut Vec<PathBuf>, src: &[PathBuf]) -> Result<(), String> {
     for dir in src {
         if !dst.iter().any(|existing| existing == dir) {
@@ -3528,7 +3556,11 @@ fn validate_native_shell_command_text(
     let mut expect_subshell_script = false;
     let mut nested_shell_got_script = false;
     let mut saw_cd_arg = false;
+    let mut cd_saw_end_of_options = false;
     let mut cd_updated_this_cmd = false;
+    // Any redirection on the current simple command; a failed redirection skips the command, so a
+    // redirected `cd` may leave the shell where it started.
+    let mut cmd_has_redirect = false;
     let mut option_state = SimpleCommandOptionState::default();
 
     let is_fd_dup_spec = |s: &str| -> bool {
@@ -3543,8 +3575,10 @@ fn validate_native_shell_command_text(
                                  saw_cd_arg: bool,
                                  nested_shell_got_script: bool,
                                  pending_redirect: bool,
+                                 cmd_has_redirect: bool,
                                  in_conditional_chain: bool,
                                  option_state: &SimpleCommandOptionState,
+                                 pre_command_dirs: &[PathBuf],
                                  possible_dirs: &mut Vec<PathBuf>,
                                  cd_updated_this_cmd: &mut bool|
      -> Result<(), String> {
@@ -3556,11 +3590,17 @@ fn validate_native_shell_command_text(
             let home_canon =
                 assert_read_path_allowed(&ctx.homedir, ctx).map_err(|e| e.to_string())?;
             *cd_updated_this_cmd = true;
-            if in_conditional_chain || !std::fs::metadata(&home_canon).is_ok_and(|m| m.is_dir()) {
+            if in_conditional_chain || !shell_can_enter_directory(&home_canon) {
                 merge_possible_dirs(possible_dirs, &[home_canon])?;
             } else {
                 *possible_dirs = vec![home_canon];
             }
+        }
+        if current_cmd == "cd" && cmd_has_redirect {
+            // The shell performs redirections before running `cd`; if one fails (missing input,
+            // unwritable output), `cd` never runs and the shell stays in its prior directory.
+            *cd_updated_this_cmd = true;
+            merge_possible_dirs(possible_dirs, pre_command_dirs)?;
         }
         if is_nested_posix_shell(current_cmd) && !nested_shell_got_script {
             return Err(format!(
@@ -3584,6 +3624,12 @@ fn validate_native_shell_command_text(
                     return Err(format!(
                         "Dynamic shell operator '{op}' is blocked in unsandboxed native shell execution."
                     ));
+                }
+                if matches!(
+                    op_body,
+                    ">" | ">>" | "&>" | "&>>" | ">|" | "<>" | ">&" | "<&" | "<"
+                ) {
+                    cmd_has_redirect = true;
                 }
                 if matches!(op_body, ">" | ">>" | "&>" | "&>>" | ">|" | "<>") {
                     if prior_cmd_mutated {
@@ -3649,7 +3695,9 @@ fn validate_native_shell_command_text(
                     expect_subshell_script = false;
                     nested_shell_got_script = false;
                     saw_cd_arg = false;
+                    cd_saw_end_of_options = false;
                     cd_updated_this_cmd = false;
+                    cmd_has_redirect = false;
                     option_state.reset();
                 } else if op == ")" {
                     finish_simple_command(
@@ -3660,8 +3708,10 @@ fn validate_native_shell_command_text(
                             || expect_read_target
                             || expect_fd_dup_or_write
                             || expect_fd_dup_only,
+                        cmd_has_redirect,
                         in_conditional_chain,
                         &option_state,
+                        &segment_start_dirs,
                         &mut possible_dirs,
                         &mut cd_updated_this_cmd,
                     )?;
@@ -3686,7 +3736,9 @@ fn validate_native_shell_command_text(
                     expect_subshell_script = false;
                     nested_shell_got_script = false;
                     saw_cd_arg = false;
+                    cd_saw_end_of_options = false;
                     cd_updated_this_cmd = false;
+                    cmd_has_redirect = false;
                     option_state.reset();
                 } else {
                     finish_simple_command(
@@ -3697,8 +3749,10 @@ fn validate_native_shell_command_text(
                             || expect_read_target
                             || expect_fd_dup_or_write
                             || expect_fd_dup_only,
+                        cmd_has_redirect,
                         in_conditional_chain,
                         &option_state,
+                        &segment_start_dirs,
                         &mut possible_dirs,
                         &mut cd_updated_this_cmd,
                     )?;
@@ -3763,7 +3817,9 @@ fn validate_native_shell_command_text(
                     expect_subshell_script = false;
                     nested_shell_got_script = false;
                     saw_cd_arg = false;
+                    cd_saw_end_of_options = false;
                     cd_updated_this_cmd = false;
+                    cmd_has_redirect = false;
                     option_state.reset();
                 }
             }
@@ -3774,6 +3830,7 @@ fn validate_native_shell_command_text(
                 has_unquoted_brace,
                 has_unquoted_dollar,
                 has_unquoted_backtick,
+                tilde_expandable,
             } => {
                 if prior_cmd_mutated {
                     return Err(POST_MUTATION_ERR.to_owned());
@@ -3791,6 +3848,13 @@ fn validate_native_shell_command_text(
                 }
                 if let Some(reason) = command_references_sensitive_provider_env(text) {
                     return Err(reason);
+                }
+                // A quoted or escaped tilde (`'~/x'`, `\~/x`, `~"/x"`) is a literal workspace
+                // name to the shell, not `$HOME`; inline `sh -c` scripts are re-tokenized below.
+                if !expect_subshell_script && text.starts_with('~') && !*tilde_expandable {
+                    return Err(format!(
+                        "Quoted or escaped tilde path '{text}' is blocked in unsandboxed native shell execution because the shell does not expand it; write the path without quoting the leading '~/'."
+                    ));
                 }
                 if expect_fd_dup_or_write {
                     expect_fd_dup_or_write = false;
@@ -3890,11 +3954,13 @@ fn validate_native_shell_command_text(
                             "Executing opaque local or custom executable '{text}' is blocked in unsandboxed native shell execution."
                         ));
                     }
+                    // Builtin and utility names are case-sensitive to the shell (`CD` is not
+                    // `cd`), so command identity is matched exactly; other spellings are denied.
                     let base = Path::new(text)
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or(text)
-                        .to_ascii_lowercase();
+                        .to_owned();
                     if !is_unsandboxed_allowed_command(&base) {
                         if base == "git" {
                             return Err(
@@ -3916,6 +3982,7 @@ fn validate_native_shell_command_text(
                     at_command_pos = false;
                     nested_shell_got_script = false;
                     saw_cd_arg = false;
+                    cd_saw_end_of_options = false;
                     cd_updated_this_cmd = false;
                     option_state.reset();
                     continue;
@@ -3931,9 +3998,34 @@ fn validate_native_shell_command_text(
                     ));
                 }
 
+                // Bash tilde-expands the value of an assignment-shaped argument (`a=~/x`,
+                // `a=x:~/y`); the validator does not model that, so it fails closed.
+                if let Some((lhs, rhs)) = text.split_once('=')
+                    && !lhs.is_empty()
+                    && !lhs.starts_with(|c: char| c.is_ascii_digit())
+                    && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && rhs.split(':').any(|part| part.starts_with('~'))
+                {
+                    return Err(format!(
+                        "Tilde in assignment-shaped argument '{text}' is blocked in unsandboxed native shell execution because the shell may expand it."
+                    ));
+                }
+
                 if current_cmd == "cd" {
-                    if !saw_cd_arg && matches!(text.as_str(), "--" | "-L" | "-P") {
+                    if !saw_cd_arg
+                        && !cd_saw_end_of_options
+                        && matches!(text.as_str(), "--" | "-L" | "-P")
+                    {
+                        cd_saw_end_of_options = text == "--";
                         continue;
+                    }
+                    // Bash rejects a second operand ("too many arguments") and stays put, while
+                    // zsh treats `cd old new` as a substitution in `$PWD`.
+                    if saw_cd_arg {
+                        return Err(
+                            "'cd' with more than one directory operand is blocked in unsandboxed native shell execution."
+                                .to_owned(),
+                        );
                     }
                     saw_cd_arg = true;
                     if text == "-" {
@@ -3941,6 +4033,13 @@ fn validate_native_shell_command_text(
                             "Dynamic 'cd -' is blocked in unsandboxed native shell execution."
                                 .to_owned(),
                         );
+                    }
+                    // Other options (`-e`, `-@`, bundles, invalid flags that make `cd` fail) and
+                    // zsh directory-stack operands (`+N`, `-N`) cannot be modeled.
+                    if text.starts_with('-') || text.starts_with('+') {
+                        return Err(format!(
+                            "'cd' option or directory-stack operand '{text}' is blocked in unsandboxed native shell execution."
+                        ));
                     }
                     if text.split('/').any(|component| component == "..") {
                         return Err(
@@ -3966,7 +4065,7 @@ fn validate_native_shell_command_text(
                             merge_possible_dirs(&mut next_dirs, std::slice::from_ref(&resolved))?;
                             // If the target directory does not exist (or isn't a searchable dir),
                             // `cd` fails at runtime and leaves the shell in `dir`.
-                            if !std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+                            if !shell_can_enter_directory(&resolved) {
                                 merge_possible_dirs(&mut next_dirs, std::slice::from_ref(dir))?;
                             }
                         } else {
@@ -3991,6 +4090,11 @@ fn validate_native_shell_command_text(
                 if arg_outcome.treat_as_option_eq
                     && let Some((_, rhs)) = text.split_once('=')
                 {
+                    if rhs.starts_with('~') {
+                        return Err(format!(
+                            "Tilde in option value '{text}' is blocked in unsandboxed native shell execution because the shell does not expand it there."
+                        ));
+                    }
                     for dir in &possible_dirs {
                         validate_shell_operand_candidate(
                             rhs,
@@ -4008,6 +4112,11 @@ fn validate_native_shell_command_text(
 
                 // Inspect attached short-flag value operands (e.g. `cp -t.git/hooks evil`).
                 if let Some(attached) = arg_outcome.attached_short_value.as_deref() {
+                    if attached.starts_with('~') {
+                        return Err(format!(
+                            "Tilde in option value '{text}' is blocked in unsandboxed native shell execution because the shell does not expand it there."
+                        ));
+                    }
                     if arg_outcome.force_write_operand
                         || looks_like_filesystem_path(attached)
                         || attached.contains('/')
@@ -4053,8 +4162,10 @@ fn validate_native_shell_command_text(
         saw_cd_arg,
         nested_shell_got_script,
         expect_write_target || expect_read_target || expect_fd_dup_or_write || expect_fd_dup_only,
+        cmd_has_redirect,
         in_conditional_chain,
         &option_state,
+        &segment_start_dirs,
         &mut possible_dirs,
         &mut cd_updated_this_cmd,
     )?;

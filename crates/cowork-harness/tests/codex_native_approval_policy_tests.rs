@@ -55,6 +55,8 @@ struct Turn {
     targets: Vec<&'static str>,
     /// Installs a task-mutation lock hook (as the server does) that blocks while this is set.
     task_lock: Option<Arc<AtomicBool>>,
+    /// Places the workspace at `~/ws` instead of beside the home directory.
+    ws_under_home: bool,
 }
 
 struct Harness {
@@ -72,8 +74,12 @@ impl Harness {
     fn new(turn: Turn) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let ws = root.join("ws");
         let home = root.join("home");
+        let ws = if turn.ws_under_home {
+            home.join("ws")
+        } else {
+            root.join("ws")
+        };
         std::fs::create_dir_all(ws.join("src")).unwrap();
         std::fs::create_dir_all(ws.join("docs")).unwrap();
         std::fs::create_dir_all(&home).unwrap();
@@ -1602,6 +1608,148 @@ async fn unsandboxed_native_shell_restores_parent_cwd_after_subshell_and_control
                 );
             }
         }
+    }
+}
+
+/// The validator must model the shell's tokenization, home expansion and `cd` outcome exactly;
+/// wherever it cannot, it must fail closed instead of authorizing a path the shell never opens.
+#[cfg(unix)]
+#[tokio::test]
+async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    for yolo in [true, false] {
+        let h = Harness::new(Turn {
+            yolo,
+            mode: Some(SandboxMode::DangerFullAccess),
+            network: Some(true),
+            ws_under_home: true,
+            ..Turn::default()
+        });
+        let ws = &h.ws;
+        let cred_file = h.home.join(".cowork/auth/codex-cli/auth.json");
+        std::fs::create_dir_all(cred_file.parent().unwrap()).unwrap();
+        std::fs::write(&cred_file, r#"{"token":"secret"}"#).unwrap();
+        std::fs::write(ws.join("README.md"), "# demo\n").unwrap();
+        std::fs::write(ws.join("src/ok.rs"), "fn ok() {}\n").unwrap();
+        std::fs::create_dir_all(ws.join("safe")).unwrap();
+        std::fs::write(ws.join("safe/ok.rs"), "fn main() {}\n").unwrap();
+        symlink(&cred_file, ws.join("credential-link")).unwrap();
+        // `safe-link/..` is physically `nested`, which holds a credential link; the lexical
+        // collapse `~/ws/nestedcred` does not exist.
+        std::fs::create_dir_all(ws.join("nested/dir")).unwrap();
+        std::fs::write(ws.join("nested/ok.txt"), "ok\n").unwrap();
+        symlink(ws.join("nested/dir"), ws.join("safe-link")).unwrap();
+        symlink(&cred_file, ws.join("nested/nestedcred")).unwrap();
+        // Directories whose literal names are spellings the shell does not expand.
+        let home_rel = h.home.strip_prefix("/").unwrap();
+        for literal in ["~", "$HOME", "%USERPROFILE%", "a=", "$PWD"] {
+            let dir = if literal == "a=" {
+                ws.join(literal).join(home_rel).join("ws")
+            } else if literal == "$PWD" {
+                ws.join(literal)
+            } else {
+                ws.join(literal).join("ws")
+            };
+            std::fs::create_dir_all(&dir).unwrap();
+            symlink(&cred_file, dir.join("README.md")).unwrap();
+        }
+        // A zsh directory-stack spelling and a directory `cd` cannot enter.
+        std::fs::create_dir_all(ws.join("+0")).unwrap();
+        std::fs::create_dir_all(ws.join("locked")).unwrap();
+        std::fs::set_permissions(ws.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let running_as_root = unsafe { libc::geteuid() } == 0;
+
+        let mut blocked = vec![
+            // Home-prefix expansion must resolve symlinks before `..`.
+            "cat ~/ws/safe-link/../nestedcred".to_owned(),
+            "cat < ~/ws/safe-link/../nestedcred".to_owned(),
+            // Quoted or escaped tildes and `$` / Windows variable spellings stay literal in the
+            // shell, so they name workspace paths, not the home directory.
+            "cat '~/ws/README.md'".to_owned(),
+            "cat \"~\"/ws/README.md".to_owned(),
+            "cat ~\"/ws/README.md\"".to_owned(),
+            r"cat \~/ws/README.md".to_owned(),
+            "cat '$HOME/ws/README.md'".to_owned(),
+            r"cat \$HOME/ws/README.md".to_owned(),
+            "cat '$PWD/README.md'".to_owned(),
+            "cat %USERPROFILE%/ws/README.md".to_owned(),
+            // Bash tilde-expands the value of an assignment-shaped argument.
+            "cat a=~/ws/README.md".to_owned(),
+            // `cd` with several operands fails in Bash (and substitutes in zsh).
+            "cd safe .; cat credential-link".to_owned(),
+            "cd safe safe; cat credential-link".to_owned(),
+            "cd -P safe .; cat credential-link".to_owned(),
+            // Builtin names are case-sensitive.
+            "CD safe; cat credential-link".to_owned(),
+            "Cd safe; cat credential-link".to_owned(),
+            // A failed redirection skips the `cd` entirely.
+            "cd safe < absent; cat credential-link".to_owned(),
+            "< absent cd safe; cat credential-link".to_owned(),
+            "cd safe 2> missing-dir/err; cat credential-link".to_owned(),
+            // Only space, tab and newline separate shell words.
+            "cd\u{0b}safe; cat credential-link".to_owned(),
+            "cd\u{0c}safe; cat credential-link".to_owned(),
+            "cd\u{a0}safe; cat credential-link".to_owned(),
+            // Unmodeled `cd` options and directory-stack operands.
+            "cd -x safe; cat credential-link".to_owned(),
+            "cd +0; cat credential-link".to_owned(),
+        ];
+        if !running_as_root {
+            blocked.push("cd locked; cat credential-link".to_owned());
+        }
+        let mut allowed = Vec::new();
+        for cmd in &blocked {
+            if h.decide_silently(CLAUDE_TOOL, claude_tool("Bash", json!({ "command": cmd })))
+                .await
+            {
+                allowed.push(format!("Bash {cmd:?}"));
+            }
+            let acp = json!({
+                "toolCall": {
+                    "title": "run_cmd",
+                    "kind": "execute",
+                    "rawInput": { "command": cmd }
+                }
+            });
+            if h.decide_silently(ACP_PERMISSION, acp).await {
+                allowed.push(format!("ACP {cmd:?}"));
+            }
+        }
+        assert!(
+            allowed.is_empty(),
+            "yolo={yolo}: shell-model divergences must be denied: {allowed:#?}"
+        );
+
+        for ok_cmd in [
+            "cat ~/ws/README.md",
+            "cat ~/ws/src/ok.rs",
+            "cat ~/ws/safe-link/../ok.txt",
+            "ls ~/ws/{src,docs}",
+            "cd safe; cat ok.rs",
+            "cd safe && cat ok.rs",
+            "cd -- safe && cat ok.rs",
+            "cd -P safe && cat ok.rs",
+            "cd ~/ws/safe && cat ok.rs",
+            "cd safe 2>/dev/null && cat ok.rs",
+            "cat\tREADME.md",
+            "echo 'a\u{0b}b'",
+        ] {
+            let req = claude_tool("Bash", json!({ "command": ok_cmd }));
+            if yolo {
+                assert!(
+                    h.decide_silently(CLAUDE_TOOL, req).await,
+                    "benign shell command must pass under YOLO: {ok_cmd:?}"
+                );
+            } else {
+                assert!(
+                    h.decide_interactively(CLAUDE_TOOL, req, true).await,
+                    "benign shell command must remain approvable interactively: {ok_cmd:?}"
+                );
+            }
+        }
+        std::fs::set_permissions(ws.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
     }
 }
 

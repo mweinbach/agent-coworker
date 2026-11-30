@@ -1683,6 +1683,10 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
             // Builtin names are case-sensitive.
             "CD safe; cat credential-link".to_owned(),
             "Cd safe; cat credential-link".to_owned(),
+            // Only the bare word is the builtin: a path-qualified `cd` is a separate program
+            // and leaves the shell where it was.
+            "/bin/cd safe; cat credential-link".to_owned(),
+            "/usr/bin/cd safe; cat credential-link".to_owned(),
             // A failed redirection skips the `cd` entirely.
             "cd safe < absent; cat credential-link".to_owned(),
             "< absent cd safe; cat credential-link".to_owned(),

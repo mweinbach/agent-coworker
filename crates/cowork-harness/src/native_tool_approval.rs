@@ -3972,6 +3972,15 @@ fn validate_native_shell_command_text(
                             "Command '{base}' is not allowed in unsandboxed native shell execution; use Cowork's OS-sandboxed bash tool or an audited file command instead."
                         ));
                     }
+                    // Only the bare word is the shell builtin. A path-qualified `cd` (`/bin/cd`)
+                    // is a separate program that cannot change the shell's directory, so
+                    // tracking it as a directory change would check the operands that follow
+                    // against the wrong directory.
+                    if base == "cd" && text != "cd" {
+                        return Err(format!(
+                            "Path-qualified '{text}' is blocked in unsandboxed native shell execution because only the 'cd' builtin changes the shell's directory."
+                        ));
+                    }
                     if is_mutating_shell_command(&base) {
                         current_cmd_mutated = true;
                         if saw_concurrent_operator {

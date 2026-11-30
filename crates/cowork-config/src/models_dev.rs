@@ -11,7 +11,9 @@
 //!    (`cowork_providers::models_dev_refresh`), trims it to the same shape, validates it, writes
 //!    `~/.cowork/cache/models-dev.json` and [`install_models_dev_catalog`]s it. A refreshed cache
 //!    is only accepted when it is newer than the bundled snapshot and not suspiciously smaller.
-//!    `COWORK_MODELS_DEV_REFRESH=0` turns the network refresh off.
+//!    Every server start (binary or embedded, e.g. the CLI) installs that cache from its own
+//!    home before resolving models ([`ensure_models_dev_cache_loaded`]); only the binary
+//!    downloads. `COWORK_MODELS_DEV_REFRESH=0` turns the network refresh off.
 //!
 //! Local `config/models/<provider>/*.json` overlays (see [`crate::models`]) always win over
 //! models.dev values, and everything read here is clamped by [`ModelsDevSnapshot::sanitize`].
@@ -591,9 +593,12 @@ pub fn install_models_dev_catalog(snapshot: ModelsDevSnapshot) -> Result<(), Mod
 
 /// Restores the bundled snapshot (tests).
 pub fn reset_models_dev_catalog() {
-    let mut active = ACTIVE.write();
-    *active = Arc::clone(&BUNDLED);
-    GENERATION.fetch_add(1, Ordering::AcqRel);
+    {
+        let mut active = ACTIVE.write();
+        *active = Arc::clone(&BUNDLED);
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+    LOADED_CACHES.lock().clear();
 }
 
 /// Trims a raw `https://models.dev/api.json` payload to the mapped providers and catalog fields.
@@ -655,6 +660,30 @@ pub fn write_models_dev_cache_sync(
 /// Loads the cached refresh into the active catalog when it is valid and newer than the bundle.
 pub fn load_models_dev_cache(paths: &AiCoworkerPaths) -> bool {
     read_models_dev_cache_sync(paths).is_some_and(|cache| install_models_dev_catalog(cache).is_ok())
+}
+
+/// Cache files [`ensure_models_dev_cache_loaded`] already read, with the `(mtime, len)` seen.
+static LOADED_CACHES: LazyLock<parking_lot::Mutex<HashMap<PathBuf, CacheStamp>>> =
+    LazyLock::new(Default::default);
+type CacheStamp = (Option<std::time::SystemTime>, u64);
+
+/// Server startup: installs the on-disk refresh cache under `paths` (no network) once per file
+/// version. A missing, invalid or not-newer cache is ignored, so an older cache never replaces a
+/// newer catalog already in effect; repeat calls for an unchanged file cost one `stat`.
+/// Returns whether this call installed a catalog.
+pub fn ensure_models_dev_cache_loaded(paths: &AiCoworkerPaths) -> bool {
+    let path = models_dev_cache_path(paths);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    let stamp = (meta.modified().ok(), meta.len());
+    // Held across the load so a concurrent start of the same home waits for the install.
+    let mut loaded = LOADED_CACHES.lock();
+    if loaded.get(&path) == Some(&stamp) {
+        return false;
+    }
+    loaded.insert(path, stamp);
+    load_models_dev_cache(paths)
 }
 
 /// Whether `snapshot` was fetched less than [`MODELS_DEV_CACHE_TTL_MS`] before `now_ms`.

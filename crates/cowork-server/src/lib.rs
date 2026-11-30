@@ -324,6 +324,13 @@ async fn start_server_inner(
 
     let ai_paths = get_ai_coworker_paths(Some(&homedir), &opts.env);
     ensure_ai_coworker_home(&ai_paths)?;
+    // Install this home's accepted models.dev refresh cache (no network) before any model is
+    // resolved, so embedded servers (the CLI) know the same models as the binary.
+    let cache_paths = ai_paths.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        cowork_config::models_dev::ensure_models_dev_cache_loaded(&cache_paths)
+    })
+    .await;
 
     let session_db = Arc::new(
         SessionDb::open(SessionDbOptions {
@@ -555,10 +562,10 @@ pub async fn run_from_cli_with_parent_flag(
         return Ok(());
     }
 
-    // models.dev catalog (`cowork_config::models_dev`): once the server is listening, apply the
-    // cached refresh and download a newer one in the background. Only the server binary does
-    // this, so in-process servers (tests, embedders) keep the deterministic bundled snapshot; the
-    // short delay keeps snapshot parsing off the cold-start path.
+    // models.dev catalog (`cowork_config::models_dev`): `start_server_inner` already installed
+    // the cached refresh; once the server is listening, download a newer one in the background.
+    // Only the server binary downloads, so in-process servers (tests, embedders) never touch the
+    // network; the short delay keeps the refresh off the cold-start path.
     {
         let homedir = resolve_home_dir(&models_dev_env, cowork_config::host_platform());
         let paths = get_ai_coworker_paths(Some(&homedir), &models_dev_env);

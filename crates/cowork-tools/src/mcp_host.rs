@@ -852,9 +852,9 @@ mod tests {
             *opener.0.lock(),
             vec!["https://auth.example.com/approve?x=1"]
         );
-        let q = &ask.asked.lock()[0];
-        assert!(q.question.contains("https://auth.example.com/approve?x=1"));
-        assert!(q.question.contains("Domain: auth.example.com"));
+        let q = ask.asked.lock()[0].question.clone();
+        assert!(q.contains("https://auth.example.com/approve?x=1"));
+        assert!(q.contains("Domain: auth.example.com"));
 
         let (host, _, opener) = scripted_host(&[("open", DECLINE_URL)]);
         assert_eq!(
@@ -926,7 +926,7 @@ mod tests {
         assert_eq!(request.max_tokens, MAX_SAMPLING_TOKENS);
         assert_eq!(request.system_prompt.as_deref(), Some("Be brief"));
         assert!(request.messages[1].assistant);
-        let preview = &ask.asked.lock()[0].question;
+        let preview = ask.asked.lock()[0].question.clone();
         assert!(
             preview.contains("summarizer")
                 && preview.contains("Be brief")
@@ -954,7 +954,7 @@ mod tests {
         };
         let (host, ask, _) = scripted_host(&[("skill", LOAD_SKILL)]);
         assert!(host.approve_skill("reviews", &skill).await);
-        let q = &ask.asked.lock()[0].question;
+        let q = ask.asked.lock()[0].question.clone();
         assert!(
             q.contains("reviews")
                 && q.contains("skill://code-review/SKILL.md")

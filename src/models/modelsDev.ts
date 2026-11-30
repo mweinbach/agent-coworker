@@ -79,10 +79,7 @@ function lookupModelsDevModel(provider: string, modelId: string): ModelsDevModel
 }
 
 /** The effort ladder in the provider transport's vocabulary (`transport_reasoning_efforts`). */
-function transportReasoningEfforts(
-  provider: string,
-  model: ModelsDevModel,
-): string[] | null {
+function transportReasoningEfforts(provider: string, model: ModelsDevModel): string[] | null {
   if (model.reasoning !== true) return null;
   const options = model.reasoning_options ?? [];
   const values = options.find((o) => o.type === "effort")?.values ?? [];

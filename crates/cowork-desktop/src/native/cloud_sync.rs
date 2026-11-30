@@ -317,18 +317,23 @@ pub fn build_cloud_sync_settings_snapshot(
     })
 }
 
-enum CloudSyncJob {
-    Push {
-        generation: u64,
-        endpoint: String,
-        token: Option<String>,
-        target_key: String,
-        digest: String,
-        patch: Value,
-        revision: u64,
-        attempt: u32,
-        retry_tx: mpsc::Sender<CloudSyncJob>,
-    },
+/// The newest settings patch that has not been uploaded yet. Each save replaces it, so a stalled
+/// or failing upload never causes a newer snapshot to be dropped or an older one to be sent after
+/// it; a failed upload stays here until it succeeds or a newer snapshot replaces it.
+#[derive(Clone)]
+struct PendingPatch {
+    endpoint: String,
+    token: Option<String>,
+    target_key: String,
+    digest: String,
+    patch: Value,
+    revision: u64,
+}
+
+/// Messages to the upload worker. The pending patch itself lives in [`CloudSyncInner`]; the
+/// channel only wakes the worker, so a full channel cannot lose a snapshot.
+enum CloudSyncSignal {
+    Wake,
     Flush(oneshot::Sender<()>),
 }
 
@@ -342,9 +347,22 @@ struct CloudSyncInner {
     last_target_key: Option<String>,
     last_synced_digest: Option<String>,
     latest_patch_revision: u64,
-    pending_jobs: usize,
-    sender: Option<mpsc::Sender<CloudSyncJob>>,
+    pending: Option<PendingPatch>,
+    sender: Option<mpsc::Sender<CloudSyncSignal>>,
     on_status_change: Option<StatusChangeCallback>,
+}
+
+impl CloudSyncInner {
+    fn queued(&self) -> usize {
+        usize::from(self.pending.is_some())
+    }
+
+    /// Detaches the current worker (it exits once its channel closes) and drops unsent work.
+    fn stop_worker(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.sender = None;
+        self.pending = None;
+    }
 }
 
 /// Manages asynchronous, privacy-redacted cloud preferences patch uploads and live status tracking.
@@ -393,7 +411,7 @@ impl CloudSyncService {
                 last_target_key: None,
                 last_synced_digest: None,
                 latest_patch_revision: 0,
-                pending_jobs: 0,
+                pending: None,
                 sender: None,
                 on_status_change,
             })),
@@ -417,27 +435,21 @@ impl CloudSyncService {
         );
         let target_key = next_cfg.target_key();
         if target_key != guard.last_target_key {
-            guard.generation = guard.generation.wrapping_add(1);
+            guard.stop_worker();
             guard.last_target_key = target_key.clone();
             guard.last_synced_digest = None;
-            guard.pending_jobs = 0;
-            guard.sender = None;
         }
         guard.config = next_cfg.clone();
 
         if next_cfg.network_telemetry_disabled || !next_cfg.enabled || !next_cfg.sync_settings {
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.sender = None;
-            guard.pending_jobs = 0;
+            guard.stop_worker();
             guard.last_synced_digest = None;
             guard.status = CloudSyncRuntimeStatus::disabled();
             return guard.status.clone();
         }
 
         if !next_cfg.provider_custom || next_cfg.endpoint.is_none() {
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.sender = None;
-            guard.pending_jobs = 0;
+            guard.stop_worker();
             guard.last_synced_digest = None;
             guard.status = CloudSyncRuntimeStatus::not_configured(next_cfg.enabled);
             return guard.status.clone();
@@ -449,77 +461,65 @@ impl CloudSyncService {
                 status: "error",
                 configured: true,
                 enabled: true,
-                queued: guard.pending_jobs,
+                queued: guard.queued(),
                 message: Some("Cloud sync blocked an unsafe settings payload.".to_string()),
             };
             return guard.status.clone();
         }
 
         let digest = serde_json::to_string(&payload).unwrap_or_default();
-        if guard.last_synced_digest.as_deref() == Some(digest.as_str())
-            && guard.status.status == "connected"
-            && guard.pending_jobs == 0
-        {
-            return guard.status.clone();
+        match guard.pending.as_ref() {
+            // This exact snapshot is already waiting (or being uploaded); nothing new to send.
+            Some(pending) if pending.digest == digest => return guard.status.clone(),
+            // Nothing is outstanding and the endpoint already has this snapshot.
+            None if guard.last_synced_digest.as_deref() == Some(digest.as_str()) => {
+                guard.status = CloudSyncRuntimeStatus {
+                    status: "connected",
+                    configured: true,
+                    enabled: true,
+                    queued: 0,
+                    message: None,
+                };
+                return guard.status.clone();
+            }
+            _ => {}
         }
 
         if guard.sender.is_none() {
             guard.sender = Some(spawn_cloud_sync_worker(
                 Arc::clone(&self.inner),
+                guard.generation,
                 self.http_timeout,
             ));
         }
-        let generation = guard.generation;
-        let sender = guard.sender.clone();
-        let endpoint = next_cfg.endpoint.clone().unwrap_or_default();
-        let target_key = target_key.unwrap_or_default();
-        let patch = json!({
-            "version": CLOUD_SYNC_PAYLOAD_VERSION,
-            "id": Uuid::new_v4().to_string(),
-            "scope": "settings",
-            "dedupeKey": CLOUD_SYNC_SETTINGS_DEDUPE_KEY,
-            "createdAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "payload": payload,
+        let revision = guard.latest_patch_revision.wrapping_add(1);
+        guard.latest_patch_revision = revision;
+        guard.pending = Some(PendingPatch {
+            endpoint: next_cfg.endpoint.clone().unwrap_or_default(),
+            token: next_cfg.token,
+            target_key: target_key.unwrap_or_default(),
+            digest,
+            patch: json!({
+                "version": CLOUD_SYNC_PAYLOAD_VERSION,
+                "id": Uuid::new_v4().to_string(),
+                "scope": "settings",
+                "dedupeKey": CLOUD_SYNC_SETTINGS_DEDUPE_KEY,
+                "createdAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "payload": payload,
+            }),
+            revision,
         });
-
-        if let Some(tx) = sender {
-            let revision = guard.latest_patch_revision.wrapping_add(1);
-            match tx.try_send(CloudSyncJob::Push {
-                generation,
-                endpoint,
-                token: next_cfg.token,
-                target_key,
-                digest,
-                patch,
-                revision,
-                attempt: 0,
-                retry_tx: tx.clone(),
-            }) {
-                Ok(()) => {
-                    guard.latest_patch_revision = revision;
-                    guard.pending_jobs += 1;
-                    if guard.status.status != "connected" {
-                        guard.status = CloudSyncRuntimeStatus {
-                            status: "queued",
-                            configured: true,
-                            enabled: true,
-                            queued: guard.pending_jobs,
-                            message: None,
-                        };
-                    } else {
-                        guard.status.queued = guard.pending_jobs;
-                    }
-                }
-                Err(_) => {
-                    guard.status = CloudSyncRuntimeStatus {
-                        status: "error",
-                        configured: true,
-                        enabled: true,
-                        queued: guard.pending_jobs,
-                        message: Some("Cloud sync queue is full.".to_string()),
-                    };
-                }
-            }
+        guard.status = CloudSyncRuntimeStatus {
+            status: "queued",
+            configured: true,
+            enabled: true,
+            queued: guard.queued(),
+            message: None,
+        };
+        if let Some(tx) = guard.sender.as_ref() {
+            // A full channel already holds a wake-up, and the worker always reads the newest
+            // pending patch, so a failed wake-up loses nothing.
+            let _ = tx.try_send(CloudSyncSignal::Wake);
         }
         guard.status.clone()
     }
@@ -546,7 +546,7 @@ impl CloudSyncService {
             status: "queued",
             configured: true,
             enabled: true,
-            queued: guard.pending_jobs,
+            queued: guard.queued(),
             message: None,
         }
     }
@@ -561,7 +561,7 @@ impl CloudSyncService {
             return;
         };
         let (done_tx, done_rx) = oneshot::channel();
-        if sender.send(CloudSyncJob::Flush(done_tx)).await.is_ok() {
+        if sender.send(CloudSyncSignal::Flush(done_tx)).await.is_ok() {
             let _ = tokio::time::timeout(self.http_timeout, done_rx).await;
         }
     }
@@ -569,9 +569,7 @@ impl CloudSyncService {
     /// Stops accepting new upload jobs without blocking.
     pub fn shutdown(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.sender = None;
-        guard.pending_jobs = 0;
+        guard.stop_worker();
     }
 }
 
@@ -613,125 +611,182 @@ fn retry_backoff_duration(attempt: u32) -> Duration {
     }
 }
 
+fn lock_inner(inner: &Mutex<CloudSyncInner>) -> std::sync::MutexGuard<'_, CloudSyncInner> {
+    inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+enum NextUpload {
+    /// This worker's generation was replaced (target change, consent revoked, shutdown).
+    Exit,
+    Idle,
+    Upload(PendingPatch),
+}
+
+/// Picks the newest pending patch, revalidating consent and the active target before every POST
+/// so turning off cloud sync or changing endpoints never sends a buffered snapshot.
+fn next_upload(inner: &Mutex<CloudSyncInner>, generation: u64) -> NextUpload {
+    let guard = lock_inner(inner);
+    if guard.generation != generation {
+        return NextUpload::Exit;
+    }
+    match guard.pending.as_ref() {
+        Some(pending)
+            if guard.config.is_active()
+                && guard.last_target_key.as_deref() == Some(pending.target_key.as_str()) =>
+        {
+            NextUpload::Upload(pending.clone())
+        }
+        _ => NextUpload::Idle,
+    }
+}
+
+fn pending_revision(inner: &Mutex<CloudSyncInner>) -> Option<u64> {
+    lock_inner(inner).pending.as_ref().map(|p| p.revision)
+}
+
+async fn post_patch(client: &reqwest::Client, job: &PendingPatch) -> Result<(), String> {
+    let url = format!("{}/v1/patch", job.endpoint.trim_end_matches('/'));
+    let mut req = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .json(&job.patch);
+    if let Some(tok) = job
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        req = req.header("authorization", format!("Bearer {tok}"));
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => Ok(()),
+        Ok(resp) => Err(format!("HTTP {}", resp.status().as_u16())),
+        Err(err) => Err(sanitize_sync_error(&err.to_string())),
+    }
+}
+
+/// Records an upload result. Returns true when the uploaded patch is still the newest pending
+/// one and failed, so the worker should back off before retrying it.
+fn record_upload_outcome(
+    inner: &Mutex<CloudSyncInner>,
+    generation: u64,
+    job: &PendingPatch,
+    outcome: Result<(), String>,
+) -> bool {
+    let mut retry = false;
+    let notify = {
+        let mut guard = lock_inner(inner);
+        if guard.generation != generation
+            || !guard.config.is_active()
+            || guard.last_target_key.as_deref() != Some(job.target_key.as_str())
+        {
+            return false;
+        }
+        let next = match outcome {
+            Ok(()) => {
+                guard.last_synced_digest = Some(job.digest.clone());
+                if guard
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.digest == job.digest)
+                {
+                    guard.pending = None;
+                }
+                // Connected only once the newest known snapshot is on the endpoint.
+                CloudSyncRuntimeStatus {
+                    status: if guard.pending.is_some() {
+                        "queued"
+                    } else {
+                        "connected"
+                    },
+                    configured: true,
+                    enabled: true,
+                    queued: guard.queued(),
+                    message: None,
+                }
+            }
+            Err(msg) => {
+                retry = guard
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.revision == job.revision);
+                CloudSyncRuntimeStatus {
+                    status: "error",
+                    configured: true,
+                    enabled: true,
+                    queued: guard.queued(),
+                    message: Some(msg),
+                }
+            }
+        };
+        let changed = guard.status != next;
+        guard.status = next.clone();
+        changed
+            .then(|| guard.on_status_change.clone().map(|cb| (cb, next)))
+            .flatten()
+    };
+    if let Some((cb, next_status)) = notify {
+        cb(&next_status);
+    }
+    retry
+}
+
 fn spawn_cloud_sync_worker(
     inner: Arc<Mutex<CloudSyncInner>>,
+    generation: u64,
     timeout: Duration,
-) -> mpsc::Sender<CloudSyncJob> {
-    let (tx, mut rx) = mpsc::channel::<CloudSyncJob>(CLOUD_SYNC_QUEUE_CAPACITY);
+) -> mpsc::Sender<CloudSyncSignal> {
+    let (tx, mut rx) = mpsc::channel::<CloudSyncSignal>(CLOUD_SYNC_QUEUE_CAPACITY);
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
     let worker = async move {
-        while let Some(job) = rx.recv().await {
-            match job {
-                CloudSyncJob::Push {
-                    generation,
-                    endpoint,
-                    token,
-                    target_key,
-                    digest,
-                    patch,
-                    revision,
-                    attempt,
-                    retry_tx,
-                } => {
-                    // Revalidate consent and active target before every POST so turning off
-                    // cloud sync or changing endpoints discards buffered jobs without sending.
-                    let still_authorized = {
-                        let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.generation == generation
-                            && guard.config.is_active()
-                            && guard.last_target_key.as_deref() == Some(target_key.as_str())
-                            && guard.latest_patch_revision == revision
-                    };
-                    if !still_authorized {
-                        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.pending_jobs = guard.pending_jobs.saturating_sub(1);
+        // Revision of the patch that last failed, and how many retries it has had.
+        let mut last_failure: Option<(u64, u32)> = None;
+        loop {
+            let job = match next_upload(&inner, generation) {
+                NextUpload::Exit => return,
+                NextUpload::Upload(job) => job,
+                NextUpload::Idle => match rx.recv().await {
+                    None => return,
+                    Some(CloudSyncSignal::Wake) => continue,
+                    Some(CloudSyncSignal::Flush(done)) => {
+                        let _ = done.send(());
                         continue;
                     }
+                },
+            };
 
-                    let url = format!("{}/v1/patch", endpoint.trim_end_matches('/'));
-                    let mut req = client
-                        .post(&url)
-                        .header("content-type", "application/json")
-                        .json(&patch);
-                    if let Some(tok) = token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        req = req.header("authorization", format!("Bearer {tok}"));
-                    }
-                    let outcome = match req.send().await {
-                        Ok(resp) if resp.status().is_success() => Ok(()),
-                        Ok(resp) => Err(format!("HTTP {}", resp.status().as_u16())),
-                        Err(err) => Err(sanitize_sync_error(&err.to_string())),
-                    };
-                    let mut should_retry = false;
+            let outcome = post_patch(&client, &job).await;
+            if !record_upload_outcome(&inner, generation, &job, outcome) {
+                continue;
+            }
 
-                    let maybe_notify = {
-                        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.generation == generation
-                            && guard.last_target_key.as_deref() == Some(target_key.as_str())
-                            && guard.config.is_active()
-                        {
-                            should_retry =
-                                outcome.is_err() && guard.latest_patch_revision == revision;
-                            if !should_retry {
-                                guard.pending_jobs = guard.pending_jobs.saturating_sub(1);
-                            }
-                            let next = match outcome {
-                                Ok(()) => {
-                                    guard.last_synced_digest = Some(digest.clone());
-                                    CloudSyncRuntimeStatus {
-                                        status: "connected",
-                                        configured: true,
-                                        enabled: true,
-                                        queued: guard.pending_jobs,
-                                        message: None,
-                                    }
-                                }
-                                Err(msg) => CloudSyncRuntimeStatus {
-                                    status: "error",
-                                    configured: true,
-                                    enabled: true,
-                                    queued: guard.pending_jobs,
-                                    message: Some(msg),
-                                },
-                            };
-                            let changed = guard.status != next;
-                            guard.status = next.clone();
-                            changed
-                                .then(|| guard.on_status_change.clone().map(|cb| (cb, next)))
-                                .flatten()
-                        } else {
-                            None
+            // The newest snapshot failed: keep it pending and retry after a backoff. Flushes are
+            // answered meanwhile, and a newer snapshot is uploaded without waiting.
+            let attempt = match last_failure {
+                Some((revision, attempt)) if revision == job.revision => attempt.saturating_add(1),
+                _ => 0,
+            };
+            last_failure = Some((job.revision, attempt));
+            let backoff = tokio::time::sleep(retry_backoff_duration(attempt));
+            tokio::pin!(backoff);
+            loop {
+                tokio::select! {
+                    () = &mut backoff => break,
+                    signal = rx.recv() => match signal {
+                        None => return,
+                        Some(CloudSyncSignal::Flush(done)) => {
+                            let _ = done.send(());
                         }
-                    };
-
-                    if let Some((cb, next_status)) = maybe_notify {
-                        cb(&next_status);
-                    }
-
-                    if should_retry {
-                        let backoff = retry_backoff_duration(attempt);
-                        let retry_job = CloudSyncJob::Push {
-                            generation,
-                            endpoint,
-                            token,
-                            target_key,
-                            digest,
-                            patch,
-                            revision,
-                            attempt: attempt.saturating_add(1),
-                            retry_tx: retry_tx.clone(),
-                        };
-                        tokio::spawn(async move {
-                            tokio::time::sleep(backoff).await;
-                            let _ = retry_tx.send(retry_job).await;
-                        });
-                    }
-                }
-                CloudSyncJob::Flush(done) => {
-                    let _ = done.send(());
+                        Some(CloudSyncSignal::Wake) => {
+                            if pending_revision(&inner) != Some(job.revision) {
+                                break;
+                            }
+                        }
+                    },
                 }
             }
         }
@@ -998,6 +1053,194 @@ mod tests {
 
         svc.shutdown();
         server.abort();
+    }
+
+    /// Local sync endpoint that records each patch, reports its arrival, and holds its response
+    /// until the test grants a permit, so a test can stall uploads deterministically.
+    struct GatedSyncServer {
+        port: u16,
+        received: Arc<Mutex<Vec<Value>>>,
+        arrived: mpsc::UnboundedReceiver<usize>,
+        release: Arc<tokio::sync::Semaphore>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl GatedSyncServer {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let (arrived_tx, arrived) = mpsc::unbounded_channel();
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            let received_srv = Arc::clone(&received);
+            let release_srv = Arc::clone(&release);
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let received_srv = Arc::clone(&received_srv);
+                    let release_srv = Arc::clone(&release_srv);
+                    let arrived_tx = arrived_tx.clone();
+                    tokio::spawn(async move {
+                        let Some((_req_line, _auth, body)) = read_http_request(&mut stream).await
+                        else {
+                            return;
+                        };
+                        let idx = {
+                            let mut reqs = received_srv.lock().unwrap();
+                            reqs.push(body);
+                            reqs.len()
+                        };
+                        let _ = arrived_tx.send(idx);
+                        if let Ok(permit) = release_srv.acquire().await {
+                            permit.forget();
+                        }
+                        let payload = r#"{"cursor":"cur-1"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                port,
+                received,
+                arrived,
+                release,
+                handle,
+            }
+        }
+
+        fn env(&self) -> HashMap<String, String> {
+            let mut env = HashMap::new();
+            env.insert(
+                "COWORK_CLOUD_SYNC_ENDPOINT".into(),
+                format!("http://127.0.0.1:{}", self.port),
+            );
+            env
+        }
+
+        async fn next_arrival(&mut self) -> usize {
+            tokio::time::timeout(Duration::from_secs(5), self.arrived.recv())
+                .await
+                .expect("an upload should reach the sync endpoint")
+                .expect("sync endpoint stopped")
+        }
+
+        fn received_days(&self) -> Vec<u64> {
+            self.received
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|patch| {
+                    patch["payload"]["desktopSettings"]["archivedChatsAutoDeleteDays"]
+                        .as_u64()
+                        .unwrap()
+                })
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn newest_snapshot_is_uploaded_after_a_stalled_upload_and_a_save_burst() {
+        let mut server = GatedSyncServer::start().await;
+        let env = server.env();
+        let mut persisted = PersistedDesktopState::default();
+        persisted.settings.privacy_telemetry.cloud_sync_enabled = true;
+
+        let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let observed_cb = Arc::clone(&observed);
+        let svc = CloudSyncService::with_timeout(
+            false,
+            &persisted.settings.privacy_telemetry,
+            None,
+            &env,
+            Some(Arc::new(move |st| {
+                observed_cb.lock().unwrap().push(st.status.to_string());
+            })),
+            Duration::from_secs(5),
+        );
+
+        // The first upload stalls at the endpoint.
+        let _ = svc.sync_persisted_state(&persisted, None, &env);
+        assert_eq!(server.next_arrival().await, 1);
+
+        // More saves than the old job queue could hold, each a distinct snapshot.
+        let final_days = (CLOUD_SYNC_QUEUE_CAPACITY + 8) as u32;
+        for days in 1..=final_days {
+            persisted.settings.archived_chats_auto_delete_days = days;
+            let status = svc.sync_persisted_state(&persisted, None, &env);
+            assert_eq!(
+                status.status, "queued",
+                "save {days} must be kept for upload"
+            );
+        }
+
+        // Releasing the stalled upload leads straight to the newest snapshot, not an older one,
+        // and the service does not claim to be connected while that snapshot is outstanding.
+        server.release.add_permits(1);
+        assert_eq!(server.next_arrival().await, 2);
+        assert_eq!(server.received_days(), vec![0, u64::from(final_days)]);
+        let mid = svc.status_for_env(&persisted.settings.privacy_telemetry, None, &env);
+        assert_eq!(mid.status, "queued");
+        assert!(!observed.lock().unwrap().iter().any(|s| s == "connected"));
+
+        server.release.add_permits(1);
+        svc.flush().await;
+        let done = svc.status_for_env(&persisted.settings.privacy_telemetry, None, &env);
+        assert_eq!(done.status, "connected");
+        assert_eq!(done.queued, 0);
+        assert_eq!(server.received_days(), vec![0, u64::from(final_days)]);
+        assert_eq!(
+            observed.lock().unwrap().last().map(String::as_str),
+            Some("connected")
+        );
+
+        svc.shutdown();
+        server.handle.abort();
+    }
+
+    #[tokio::test]
+    async fn identical_snapshots_saved_during_a_stalled_upload_are_not_uploaded_again() {
+        let mut server = GatedSyncServer::start().await;
+        let env = server.env();
+        let mut persisted = PersistedDesktopState::default();
+        persisted.settings.privacy_telemetry.cloud_sync_enabled = true;
+
+        let svc = CloudSyncService::with_timeout(
+            false,
+            &persisted.settings.privacy_telemetry,
+            None,
+            &env,
+            None,
+            Duration::from_secs(5),
+        );
+
+        let _ = svc.sync_persisted_state(&persisted, None, &env);
+        assert_eq!(server.next_arrival().await, 1);
+        for _ in 0..CLOUD_SYNC_QUEUE_CAPACITY * 2 {
+            let status = svc.sync_persisted_state(&persisted, None, &env);
+            assert_eq!(status.status, "queued");
+        }
+
+        // Let any (unwanted) extra upload complete so it would be counted.
+        server.release.add_permits(CLOUD_SYNC_QUEUE_CAPACITY * 4);
+        svc.flush().await;
+        let status = svc.status_for_env(&persisted.settings.privacy_telemetry, None, &env);
+        assert_eq!(status.status, "connected");
+        assert_eq!(server.received_days(), vec![0]);
+
+        // A real change afterwards is still uploaded.
+        persisted.settings.archived_chats_auto_delete_days = 7;
+        let _ = svc.sync_persisted_state(&persisted, None, &env);
+        svc.flush().await;
+        assert_eq!(server.received_days(), vec![0, 7]);
+
+        svc.shutdown();
+        server.handle.abort();
     }
 
     #[tokio::test]

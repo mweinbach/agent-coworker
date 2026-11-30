@@ -9,11 +9,19 @@
 //! [`MAX_RECORD_AGE`]). A poll that fails for any other reason (the server unreachable or
 //! erroring) keeps the record. While a live call follows a task it holds a [`TaskClaim`], so a
 //! second identical call in flight at the same time starts its own task.
+//!
+//! The file is shared by every Cowork server process of the user (one per open workspace), so
+//! each read-modify-write holds an interprocess file lock (and the in-process gate that comes with
+//! it) for just that read and write, and the file is replaced atomically through a temporary file
+//! of its own. The OS drops the lock of a holder that dies; a live holder that keeps it longer
+//! than [`LOCK_TIMEOUT`] makes the operation give up (logged): nothing is resumed, recorded or
+//! forgotten that time, and the call goes on as if the store were not there.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cowork_config::{ConfigError, FileLockOptions, with_file_lock_sync, write_text_file_atomic};
 use data_encoding::HEXLOWER;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -24,9 +32,9 @@ use sha2::{Digest, Sha256};
 const MAX_RECORD_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Most records kept (oldest dropped first).
 const MAX_RECORDS: usize = 256;
-
-/// Serializes every read-modify-write of task store files in this process.
-static STORE_LOCK: Mutex<()> = Mutex::new(());
+/// The longest one store operation waits for the file lock. Callers are on async paths, so this
+/// stays short; holders keep the lock only for one small read and write.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,11 +118,22 @@ pub(crate) fn task_key(
 pub(crate) struct TaskStore {
     path: PathBuf,
     claims: Arc<TaskClaims>,
+    lock_timeout: Duration,
 }
 
 impl TaskStore {
     pub(crate) fn new(path: PathBuf, claims: Arc<TaskClaims>) -> Self {
-        Self { path, claims }
+        Self {
+            path,
+            claims,
+            lock_timeout: LOCK_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
     }
 
     fn read(path: &Path) -> StoreFile {
@@ -124,52 +143,81 @@ impl TaskStore {
             .unwrap_or_default()
     }
 
+    /// Replaces the file through a temporary file unique to this write, so writers never share
+    /// (or rename away) each other's temporary file.
     fn write(path: &Path, file: &StoreFile) {
         let Ok(text) = serde_json::to_string_pretty(file) else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        if let Err(error) = write_text_file_atomic(path, &text, Some(0o600)) {
+            tracing::warn!(path = %path.display(), %error, "could not write the MCP task store");
         }
     }
 
-    /// Read-modify-write under the process lock, dropping expired records.
-    fn update<R>(&self, f: impl FnOnce(&mut Vec<StoredTask>) -> R) -> R {
-        let _guard = STORE_LOCK.lock();
-        let mut file = Self::read(&self.path);
-        let now = now_ms();
-        let before = file.tasks.len();
-        file.tasks.retain(|t| t.expires_at_ms > now);
-        let pruned = file.tasks.len() != before;
-        let snapshot = file.tasks.clone();
-        let result = f(&mut file.tasks);
-        if file.tasks.len() > MAX_RECORDS {
-            file.tasks.sort_by_key(|t| t.created_at_ms);
-            let excess = file.tasks.len() - MAX_RECORDS;
-            file.tasks.drain(..excess);
+    /// Read-modify-write under the interprocess file lock, dropping expired records. `None` when
+    /// the lock could not be taken within the timeout (nothing is read or written then).
+    fn update<R>(&self, f: impl FnOnce(&mut Vec<StoredTask>) -> R) -> Option<R> {
+        // The lock databases live beside the store, so every process using this file finds
+        // the same ones whatever its environment.
+        let lock_root = self
+            .path
+            .parent()
+            .map(|dir| dir.join("locks"))
+            .unwrap_or_else(|| PathBuf::from("locks"));
+        let options = FileLockOptions {
+            acquire_timeout_ms: Some(u64::try_from(self.lock_timeout.as_millis()).unwrap_or(1)),
+            lock_root: Some(lock_root),
+            ..Default::default()
+        };
+        let locked = with_file_lock_sync::<R, ConfigError, _>(
+            &self.path,
+            || {
+                let mut file = Self::read(&self.path);
+                let now = now_ms();
+                let before = file.tasks.len();
+                file.tasks.retain(|t| t.expires_at_ms > now);
+                let pruned = file.tasks.len() != before;
+                let snapshot = file.tasks.clone();
+                let result = f(&mut file.tasks);
+                if file.tasks.len() > MAX_RECORDS {
+                    file.tasks.sort_by_key(|t| t.created_at_ms);
+                    let excess = file.tasks.len() - MAX_RECORDS;
+                    file.tasks.drain(..excess);
+                }
+                if pruned || file.tasks != snapshot {
+                    Self::write(&self.path, &file);
+                }
+                Ok(result)
+            },
+            options,
+        );
+        match locked {
+            Ok(result) => Some(result),
+            Err(error) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %error,
+                    "MCP task store unavailable; continuing without it for this call"
+                );
+                None
+            }
         }
-        if pruned || file.tasks != snapshot {
-            Self::write(&self.path, &file);
-        }
-        result
     }
 
     /// The unexpired task recorded for `key`, if any.
     #[cfg(test)]
     pub(crate) fn find(&self, key: &str) -> Option<StoredTask> {
         self.update(|tasks| tasks.iter().find(|t| t.key == key).cloned())
+            .flatten()
     }
 
     /// An unexpired task recorded for `key` that no live call in this process is following,
     /// claimed for the caller. A task another call is following (two identical calls in flight
     /// at once) is not taken over: only a call repeated after that one ended resumes it.
     pub(crate) fn find_unclaimed(&self, key: &str) -> Option<(StoredTask, TaskClaim)> {
-        let candidates: Vec<StoredTask> =
-            self.update(|tasks| tasks.iter().filter(|t| t.key == key).cloned().collect());
+        let candidates: Vec<StoredTask> = self
+            .update(|tasks| tasks.iter().filter(|t| t.key == key).cloned().collect())
+            .unwrap_or_default();
         candidates
             .into_iter()
             .find_map(|task| self.claim(key, &task.task_id).map(|claim| (task, claim)))
@@ -218,6 +266,12 @@ impl TaskStore {
     /// Forgets the record of `task_id` for `key`.
     pub(crate) fn forget(&self, key: &str, task_id: &str) {
         self.update(|tasks| tasks.retain(|t| !(t.key == key && t.task_id == task_id)));
+    }
+
+    /// Records written through this store's file, for tests that inspect the whole file.
+    #[cfg(test)]
+    fn all(&self) -> Option<Vec<StoredTask>> {
+        self.update(|tasks| tasks.clone())
     }
 }
 
@@ -313,5 +367,170 @@ mod tests {
         assert!(store.find("gone").is_none(), "a zero TTL expires at once");
         let raw = std::fs::read_to_string(dir.path().join("state").join("mcp-tasks.json")).unwrap();
         assert!(!raw.contains("\"arguments\""), "no arguments are stored");
+    }
+
+    // Two Cowork server processes share one store file. These tests run the halves below in
+    // child processes (this test binary), because the in-process gate would serialize threads
+    // of one process even without an interprocess lock.
+
+    const CHILD_STORE_ENV: &str = "COWORK_TASK_STORE_CHILD_PATH";
+    const CHILD_TAG_ENV: &str = "COWORK_TASK_STORE_CHILD_TAG";
+    const CHILD_MODE_ENV: &str = "COWORK_TASK_STORE_CHILD_MODE";
+    const CHILD_WROTE: i32 = 10;
+    const CHILD_LOCKED_OUT: i32 = 11;
+    const THREADS_PER_CHILD: usize = 3;
+    const TASKS_PER_THREAD: usize = 20;
+
+    /// Child-process half of the cross-process tests; does nothing unless run by them.
+    #[test]
+    #[ignore = "run in a child process by the cross-process task store tests"]
+    fn cross_process_child() {
+        let (Ok(path), Ok(tag), Ok(mode)) = (
+            std::env::var(CHILD_STORE_ENV),
+            std::env::var(CHILD_TAG_ENV),
+            std::env::var(CHILD_MODE_ENV),
+        ) else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        if mode == "once" {
+            // One remember with a short lock wait; reports whether the lock was taken.
+            let store =
+                TaskStore::new(path, Arc::default()).with_lock_timeout(Duration::from_millis(200));
+            let wrote = store
+                .update(|tasks| {
+                    tasks.push(StoredTask {
+                        key: tag.clone(),
+                        server: "srv".into(),
+                        tool: "build".into(),
+                        task_id: tag.clone(),
+                        era: "modern".into(),
+                        created_at_ms: now_ms(),
+                        expires_at_ms: now_ms() + 60_000,
+                    });
+                })
+                .is_some();
+            std::process::exit(if wrote { CHILD_WROTE } else { CHILD_LOCKED_OUT });
+        }
+        // Stress: two stores on the same file (as two caches would be), each driven by threads
+        // that remember every task and forget every odd one.
+        let stores = [
+            TaskStore::new(path.clone(), Arc::default()).with_lock_timeout(Duration::from_secs(60)),
+            TaskStore::new(path, Arc::default()).with_lock_timeout(Duration::from_secs(60)),
+        ];
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS_PER_CHILD {
+                let store = &stores[thread % stores.len()];
+                let tag = &tag;
+                scope.spawn(move || {
+                    for i in 0..TASKS_PER_THREAD {
+                        let id = format!("{tag}-{thread}-{i}");
+                        store.remember(&id, "srv", "build", &id, "modern", None);
+                        if i % 2 == 1 {
+                            store.forget(&id, &id);
+                        }
+                    }
+                });
+            }
+        });
+        std::process::exit(CHILD_WROTE);
+    }
+
+    fn spawn_child(path: &Path, tag: &str, mode: &str) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "task_store::tests::cross_process_child",
+                "--test-threads=1",
+            ])
+            .env(CHILD_STORE_ENV, path)
+            .env(CHILD_TAG_ENV, tag)
+            .env(CHILD_MODE_ENV, mode)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn another_process_cannot_write_while_a_transaction_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state").join("mcp-tasks.json");
+        let store = TaskStore::new(path.clone(), Arc::default());
+
+        // Inside this process's read-modify-write, another process is locked out (it gives up
+        // after its wait and writes nothing), so the record added here is not overwritten.
+        let child_status = store
+            .update(|tasks| {
+                let status = spawn_child(&path, "other", "once").wait().unwrap();
+                tasks.push(StoredTask {
+                    key: "mine".into(),
+                    server: "srv".into(),
+                    tool: "build".into(),
+                    task_id: "mine".into(),
+                    era: "modern".into(),
+                    created_at_ms: now_ms(),
+                    expires_at_ms: now_ms() + 60_000,
+                });
+                status
+            })
+            .unwrap();
+        assert_eq!(child_status.code(), Some(CHILD_LOCKED_OUT));
+        assert!(store.find("other").is_none());
+
+        // Once the transaction ends, the other process writes, keeping this one's record.
+        let status = spawn_child(&path, "other", "once").wait().unwrap();
+        assert_eq!(status.code(), Some(CHILD_WROTE));
+        assert!(store.find("mine").is_some());
+        assert!(store.find("other").is_some());
+    }
+
+    #[test]
+    fn concurrent_processes_keep_every_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let path = state.join("mcp-tasks.json");
+        let tags = ["a", "b", "c"];
+        let children: Vec<_> = tags
+            .iter()
+            .map(|tag| spawn_child(&path, tag, "stress"))
+            .collect();
+        for mut child in children {
+            assert_eq!(child.wait().unwrap().code(), Some(CHILD_WROTE));
+        }
+
+        let store = TaskStore::new(path, Arc::default());
+        let mut kept: Vec<String> = store
+            .all()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.task_id)
+            .collect();
+        kept.sort();
+        let mut expected: Vec<String> = tags
+            .iter()
+            .flat_map(|tag| {
+                (0..THREADS_PER_CHILD).flat_map(move |thread| {
+                    (0..TASKS_PER_THREAD)
+                        .filter(|i| i % 2 == 0)
+                        .map(move |i| format!("{tag}-{thread}-{i}"))
+                })
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(
+            kept, expected,
+            "every remembered, unforgotten record survives"
+        );
+
+        // Every writer used (and renamed away) a temporary file of its own.
+        let leftovers: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
     }
 }

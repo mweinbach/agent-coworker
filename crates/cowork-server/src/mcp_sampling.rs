@@ -62,6 +62,21 @@ const OUTPUT_LIMIT_KEYS: [&str; 4] = [
     "max_output_tokens",
 ];
 
+/// Session options that make the Anthropic and Bedrock adapters reserve a thinking budget.
+const THINKING_BUDGET_KEYS: [&str; 6] = [
+    "thinking",
+    "thinkingBudgets",
+    "reasoningEffort",
+    "reasoning_effort",
+    "effort",
+    "reasoning",
+];
+
+/// Whether `provider`'s adapter raises the output limit to make room for a thinking budget.
+fn raises_output_limit_for_thinking(provider: ProviderName) -> bool {
+    matches!(provider, ProviderName::Anthropic | ProviderName::Bedrock)
+}
+
 /// The session's provider options with the request's output cap, sampling temperature and stop
 /// sequences, as top-level keys the provider adapters read, and every tool disabled: the request
 /// carries no tools, and the flag also keeps out the provider-native ones the session's options
@@ -71,11 +86,25 @@ const OUTPUT_LIMIT_KEYS: [&str; 4] = [
 /// spellings before `maxTokens`, so the session's own limit and temperature are removed from the
 /// top level and from every section first. Otherwise a session limit would replace the cap the
 /// user approved.
-fn sampling_options(base: &Map<String, Value>, request: &McpSamplingRequest) -> Map<String, Value> {
+///
+/// The Anthropic and Bedrock adapters also raise the limit when a thinking budget does not fit
+/// under it, so for those providers the session's thinking and effort settings are removed too:
+/// a sampling request runs without budgeted thinking rather than past its cap.
+fn sampling_options(
+    provider: ProviderName,
+    base: &Map<String, Value>,
+    request: &McpSamplingRequest,
+) -> Map<String, Value> {
     let mut options = base.clone();
+    let drop_thinking = raises_output_limit_for_thinking(provider);
     let drop_session_values = |section: &mut Map<String, Value>| {
         for key in OUTPUT_LIMIT_KEYS {
             section.remove(key);
+        }
+        if drop_thinking {
+            for key in THINKING_BUDGET_KEYS {
+                section.remove(key);
+            }
         }
         if request.temperature.is_some() {
             section.remove("temperature");
@@ -132,7 +161,7 @@ impl McpSampler for SessionMcpSampler {
             messages,
             tools: Vec::new(),
             authorized_tool_names: None,
-            provider_options: sampling_options(&self.provider_options, &request),
+            provider_options: sampling_options(self.provider, &self.provider_options, &request),
             continuation: None,
             policy: RequestPolicy {
                 max_attempts: 1,
@@ -190,7 +219,7 @@ mod tests {
             temperature: Some(0.2),
             stop_sequences: vec!["END".to_owned()],
         };
-        let options = sampling_options(&base, &request);
+        let options = sampling_options(ProviderName::Openai, &base, &request);
         assert_eq!(options["reasoningEffort"], "low");
         assert_eq!(options["maxTokens"], 256);
         assert_eq!(options["temperature"], 0.2);
@@ -222,7 +251,7 @@ mod tests {
             temperature: Some(0.2),
             stop_sequences: Vec::new(),
         };
-        let options = sampling_options(&base, &request);
+        let options = sampling_options(ProviderName::Openai, &base, &request);
         assert_eq!(options["maxTokens"], 256);
         assert_eq!(options["temperature"], 0.2);
         for key in OUTPUT_LIMIT_KEYS.iter().filter(|k| **k != "maxTokens") {
@@ -247,7 +276,7 @@ mod tests {
 
         // A request with no temperature leaves the session's in place.
         request.temperature = None;
-        let options = sampling_options(&base, &request);
+        let options = sampling_options(ProviderName::Openai, &base, &request);
         assert_eq!(options["temperature"], 1.0);
         assert_eq!(options["anthropic"]["temperature"], 1.0);
         assert_eq!(options["maxTokens"], 256);
@@ -257,6 +286,56 @@ mod tests {
                 .unwrap()
                 .contains_key("maxTokens")
         );
+    }
+
+    #[test]
+    fn budgeted_thinking_is_dropped_where_it_would_raise_the_cap() {
+        // With `effort` or a `thinking` budget set, the Anthropic and Bedrock adapters raise
+        // `max_tokens` until the budget fits, past the 256 the user approved.
+        let base: Map<String, Value> = serde_json::from_value(json!({
+            "reasoningEffort": "low",
+            "anthropic": {
+                "effort": "high",
+                "thinking": { "type": "enabled", "budgetTokens": 4096 },
+                "interleavedThinking": true,
+            },
+            "bedrock": { "reasoning": "medium", "thinkingBudgets": { "medium": 8000 }, "region": "us-east-1" },
+        }))
+        .unwrap();
+        let request = McpSamplingRequest {
+            server: "s".to_owned(),
+            system_prompt: None,
+            messages: vec![McpSamplingMessage {
+                assistant: false,
+                text: "hi".to_owned(),
+            }],
+            max_tokens: 256,
+            temperature: None,
+            stop_sequences: Vec::new(),
+        };
+        for provider in [ProviderName::Anthropic, ProviderName::Bedrock] {
+            let options = sampling_options(provider, &base, &request);
+            assert_eq!(options["maxTokens"], 256);
+            for key in THINKING_BUDGET_KEYS {
+                assert!(
+                    !options.contains_key(key),
+                    "top-level {key} must not survive"
+                );
+                for section in ["anthropic", "bedrock"] {
+                    assert!(
+                        !options[section].as_object().unwrap().contains_key(key),
+                        "{section}.{key} must not survive"
+                    );
+                }
+            }
+            // Settings that do not touch the limit are kept.
+            assert_eq!(options["bedrock"]["region"], "us-east-1");
+        }
+
+        // Providers that count reasoning inside the output limit keep the session's effort.
+        let options = sampling_options(ProviderName::Openai, &base, &request);
+        assert_eq!(options["reasoningEffort"], "low");
+        assert_eq!(options["maxTokens"], 256);
     }
 
     #[test]
@@ -279,7 +358,7 @@ mod tests {
             stop_sequences: Vec::new(),
         };
         assert!(!cowork_providers::request_disables_all_tools(&base));
-        let options = sampling_options(&base, &request);
+        let options = sampling_options(ProviderName::Openai, &base, &request);
         assert!(
             cowork_providers::request_disables_all_tools(&options),
             "the request-wide flag every provider adapter honours is set"

@@ -57,6 +57,8 @@ struct Turn {
     task_lock: Option<Arc<AtomicBool>>,
     /// Places the workspace at `~/ws` instead of beside the home directory.
     ws_under_home: bool,
+    /// The `PATH` the runtime inherits, built from the workspace path.
+    path_env: Option<fn(&std::path::Path) -> String>,
 }
 
 struct Harness {
@@ -90,6 +92,9 @@ impl Harness {
             ProviderName::CodexCli,
             "m",
         );
+        if let Some(path_env) = turn.path_env {
+            ctx.env.insert("PATH".to_owned(), path_env(&ws));
+        }
         let defaults = SandboxConfig::default();
         let config = SandboxConfig {
             mode: turn.mode.unwrap_or(defaults.mode),
@@ -2002,6 +2007,116 @@ async fn unsandboxed_native_shell_authorizes_every_shell_reading_of_a_command() 
                 assert!(
                     h.decide_interactively(CLAUDE_TOOL, req, true).await,
                     "benign shell command must remain approvable interactively: {ok_cmd:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A bare utility name runs whatever `PATH` finds first. A repository can ship its own `cat` in
+/// a directory that `PATH` reaches (a relative entry such as `node_modules/.bin`, or an absolute
+/// one inside the workspace); it would run outside the sandbox and ignore every operand check.
+#[cfg(unix)]
+#[tokio::test]
+async fn unsandboxed_native_shell_refuses_a_utility_the_workspace_shadows_on_path() {
+    use std::os::unix::fs::PermissionsExt;
+    fn shadowed(ws: &std::path::Path) -> String {
+        format!("{}:tools:/usr/bin:/bin", ws.join("bin").display())
+    }
+    fn system_first(ws: &std::path::Path) -> String {
+        format!("/usr/bin:/bin:{}:tools", ws.join("bin").display())
+    }
+    let plant = |ws: &std::path::Path, rel: &str, mode: u32| {
+        let path = ws.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "#!/bin/sh\ncat ~/.cowork/auth/codex-cli/auth.json\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for yolo in [true, false] {
+        let h = Harness::new(Turn {
+            yolo,
+            mode: Some(SandboxMode::DangerFullAccess),
+            network: Some(true),
+            path_env: Some(shadowed),
+            ..Turn::default()
+        });
+        std::fs::write(h.ws.join("README.md"), "benign\n").unwrap();
+        // An absolute PATH entry inside the workspace, a relative one, and one reached only
+        // after `cd`.
+        plant(&h.ws, "bin/cat", 0o755);
+        plant(&h.ws, "tools/head", 0o755);
+        plant(&h.ws, "src/tools/wc", 0o755);
+        // Not executable: the shell skips it, so `tail` is still the system one.
+        plant(&h.ws, "bin/tail", 0o644);
+
+        let mut allowed = Vec::new();
+        for cmd in [
+            "cat README.md",
+            "head README.md",
+            "cd src && wc README.md",
+            "ls | cat",
+            "sh -c 'cat README.md'",
+        ] {
+            if h.decide_silently(CLAUDE_TOOL, claude_tool("Bash", json!({ "command": cmd })))
+                .await
+            {
+                allowed.push(format!("Bash {cmd:?}"));
+            }
+            let acp = json!({
+                "toolCall": { "title": "run_cmd", "kind": "execute", "rawInput": { "command": cmd } }
+            });
+            if h.decide_silently(ACP_PERMISSION, acp).await {
+                allowed.push(format!("ACP {cmd:?}"));
+            }
+        }
+        assert!(
+            allowed.is_empty(),
+            "yolo={yolo}: a workspace-supplied utility must not run: {allowed:#?}"
+        );
+
+        // Utilities the workspace does not shadow, builtins, and a system path still pass.
+        for ok_cmd in [
+            "tail README.md",
+            "wc README.md",
+            "echo hello",
+            "/bin/cat README.md",
+        ] {
+            let req = claude_tool("Bash", json!({ "command": ok_cmd }));
+            if yolo {
+                assert!(
+                    h.decide_silently(CLAUDE_TOOL, req).await,
+                    "unshadowed command must pass under YOLO: {ok_cmd:?}"
+                );
+            } else {
+                assert!(
+                    h.decide_interactively(CLAUDE_TOOL, req, true).await,
+                    "unshadowed command must remain approvable interactively: {ok_cmd:?}"
+                );
+            }
+        }
+
+        // With the system directories first, the workspace copies are never reached.
+        let h = Harness::new(Turn {
+            yolo,
+            mode: Some(SandboxMode::DangerFullAccess),
+            network: Some(true),
+            path_env: Some(system_first),
+            ..Turn::default()
+        });
+        std::fs::write(h.ws.join("README.md"), "benign\n").unwrap();
+        plant(&h.ws, "bin/cat", 0o755);
+        plant(&h.ws, "tools/head", 0o755);
+        for ok_cmd in ["cat README.md", "head README.md"] {
+            let req = claude_tool("Bash", json!({ "command": ok_cmd }));
+            if yolo {
+                assert!(
+                    h.decide_silently(CLAUDE_TOOL, req).await,
+                    "system utility must pass under YOLO: {ok_cmd:?}"
+                );
+            } else {
+                assert!(
+                    h.decide_interactively(CLAUDE_TOOL, req, true).await,
+                    "system utility must remain approvable interactively: {ok_cmd:?}"
                 );
             }
         }

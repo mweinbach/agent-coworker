@@ -1899,6 +1899,86 @@ fn is_safe_stdio_device(path: &str) -> bool {
     )
 }
 
+/// Commands every shell that can run a native command (Bash, zsh, dash) implements itself, so
+/// their bare names never go through `PATH`.
+fn is_builtin_in_every_shell(name: &str) -> bool {
+    matches!(
+        name,
+        "cd" | "echo" | "printf" | "true" | "false" | "pwd" | "test" | "["
+    )
+}
+
+/// The file a shell would run for `name` from the `PATH` directory `dir`, if there is one.
+fn executable_named(dir: &Path, name: &str) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let candidate = dir.join(name);
+        let meta = std::fs::metadata(&candidate).ok()?;
+        (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(candidate)
+    }
+    #[cfg(not(unix))]
+    {
+        ["", ".exe", ".cmd", ".bat", ".com"]
+            .iter()
+            .map(|suffix| dir.join(format!("{name}{suffix}")))
+            .find(|candidate| candidate.is_file())
+    }
+}
+
+/// Refuses the bare command `name` when the `PATH` the runtime inherits resolves it, from the
+/// working directory `cwd`, to a file the workspace supplies: one found through a relative (or
+/// empty) `PATH` entry, or one that lives inside the workspace, output or uploads directory. A
+/// repository can ship a `cat` there, and it would run outside the sandbox in place of the
+/// utility whose options and operands were audited.
+///
+/// Only the first match counts, as for the shell. An earlier command of the same line cannot
+/// plant one first: a mutation followed by another command is refused. A `PATH` the runtime's
+/// shell changes on its own (an rc file) is not visible here.
+fn refuse_workspace_shadowed_command(
+    name: &str,
+    cwd: &Path,
+    ctx: &ToolExecutionContext,
+) -> Result<(), String> {
+    let Some(path_var) = ctx
+        .env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value)
+    else {
+        return Ok(());
+    };
+    let roots: Vec<PathBuf> = [
+        &ctx.working_directory,
+        &ctx.output_directory,
+        &ctx.uploads_directory,
+    ]
+    .iter()
+    .map(|root| canonicalize_with_missing_tail(root))
+    .collect();
+    for entry in std::env::split_paths(path_var) {
+        let relative = !entry.is_absolute();
+        let dir = if relative { cwd.join(&entry) } else { entry };
+        let Some(candidate) = executable_named(&dir, name) else {
+            continue;
+        };
+        let resolved = canonicalize_with_missing_tail(&candidate);
+        let resolved_dir = canonicalize_with_missing_tail(&dir);
+        if relative
+            || roots
+                .iter()
+                .any(|root| resolved.starts_with(root) || resolved_dir.starts_with(root))
+        {
+            return Err(format!(
+                "Command '{name}' is blocked in unsandboxed native shell execution because PATH resolves it to '{}', which the workspace supplies (a relative PATH entry or a directory inside the workspace); remove that entry from PATH or run the utility by its full system path.",
+                candidate.display()
+            ));
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
 fn is_safe_system_executable_path(path: &str) -> bool {
     [
         "/bin/",
@@ -4560,6 +4640,17 @@ fn validate_native_shell_tokens(
                         return Err(format!(
                             "Command '{base}' is not allowed in unsandboxed native shell execution; use Cowork's OS-sandboxed bash tool or an audited file command instead."
                         ));
+                    }
+                    // A bare utility name is looked up through `PATH`, which the runtime inherits.
+                    // The audit above is of the system utility of that name, not of whatever a
+                    // workspace directory on `PATH` offers under it.
+                    if !text.contains('/')
+                        && !text.contains('\\')
+                        && !is_builtin_in_every_shell(strip_executable_suffix(&base))
+                    {
+                        for dir in &possible_dirs {
+                            refuse_workspace_shadowed_command(text, dir, ctx)?;
+                        }
                     }
                     // From here on the command is known by the utility it names, so `cp.exe`
                     // gets the same mutation, option and operand rules as `cp`.

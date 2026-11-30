@@ -1236,7 +1236,162 @@ enum ShellToken {
         /// The word begins with an unquoted `~` that is the whole word or is followed by an
         /// unquoted `/`, i.e. a tilde-prefix the shell expands to `$HOME`.
         tilde_expandable: bool,
+        /// One of several words a single brace expression expanded to.
+        from_brace_expansion: bool,
     },
+}
+
+/// What the shell does with an unquoted `{...}` group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellBraceMode {
+    /// Bash, zsh and ksh: `{a,b}` lists expand; a group without a comma stays literal.
+    Lists,
+    /// zsh `BRACE_CCL`: lists expand, and any other non-empty group expands to its characters
+    /// (`{ab}` is `a b`, `{a-c}` is `a b c`).
+    CharacterClasses,
+    /// POSIX `sh` (dash), Bash `set +B` and zsh `IGNORE_BRACES`: braces are ordinary characters.
+    Literal,
+}
+
+/// One way a shell that may run the command can read it. The runtime inherits the user's
+/// `$SHELL` (normally zsh on macOS, possibly dash as `sh`) and whatever options the user's rc
+/// files turn on, so the validator cannot know which reading applies; a command is approved only
+/// if every reading in [`SHELL_DIALECTS`] is authorized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShellDialect {
+    braces: ShellBraceMode,
+    /// zsh `RC_QUOTES`: `''` inside a single-quoted string is a literal `'`.
+    rc_quotes: bool,
+    /// zsh `EXTENDED_GLOB`: unquoted `^`, `#` and a non-leading `~` are pattern operators.
+    zsh_extended_glob: bool,
+}
+
+const fn shell_dialect(
+    braces: ShellBraceMode,
+    rc_quotes: bool,
+    zsh_extended_glob: bool,
+) -> ShellDialect {
+    ShellDialect {
+        braces,
+        rc_quotes,
+        zsh_extended_glob,
+    }
+}
+
+/// Bash first (its refusal messages are the most familiar), then dash, then every combination of
+/// the zsh options that change how a word is read.
+const SHELL_DIALECTS: [ShellDialect; 12] = [
+    shell_dialect(ShellBraceMode::Lists, false, false),
+    shell_dialect(ShellBraceMode::Literal, false, false),
+    shell_dialect(ShellBraceMode::CharacterClasses, false, false),
+    shell_dialect(ShellBraceMode::Lists, true, false),
+    shell_dialect(ShellBraceMode::Literal, true, false),
+    shell_dialect(ShellBraceMode::CharacterClasses, true, false),
+    shell_dialect(ShellBraceMode::Lists, false, true),
+    shell_dialect(ShellBraceMode::Literal, false, true),
+    shell_dialect(ShellBraceMode::CharacterClasses, false, true),
+    shell_dialect(ShellBraceMode::Lists, true, true),
+    shell_dialect(ShellBraceMode::Literal, true, true),
+    shell_dialect(ShellBraceMode::CharacterClasses, true, true),
+];
+
+/// A pattern covering every name zsh `EXTENDED_GLOB` can match with one path segment: `X^Y`
+/// (`X` then anything but `Y`) becomes `X*`, and `X#` / `X##` (zero or more / one or more of the
+/// character or bracket class `X`) becomes `*`.
+fn zsh_extended_glob_segment(segment: &[ShellWordChar]) -> Vec<ShellWordChar> {
+    let segment = match segment.iter().position(|c| *c == ('^', false)) {
+        Some(pos) => &segment[..pos],
+        None => segment,
+    };
+    let mut out: Vec<ShellWordChar> = Vec::with_capacity(segment.len() + 1);
+    for &c in segment {
+        if c != ('#', false) {
+            out.push(c);
+            continue;
+        }
+        match out.last().copied() {
+            Some((']', false)) => {
+                if let Some(open) = out.iter().rposition(|c| *c == ('[', false)) {
+                    out.truncate(open);
+                } else {
+                    out.pop();
+                }
+            }
+            Some(_) => {
+                out.pop();
+            }
+            None => {}
+        }
+        if out.last() != Some(&('*', false)) {
+            out.push(('*', false));
+        }
+    }
+    out
+}
+
+/// zsh `EXTENDED_GLOB` reading of a word: everything from the first unquoted non-leading `~`
+/// on may be an exclusion (it can only remove matches, so it is dropped; zsh leaves a word whose
+/// only operator is `~` literal, which this over-approximates), and each path segment with
+/// an unquoted `^` (negation) or `#` (repetition) becomes a pattern covering every name it can
+/// match. Returns whether the word changed (and so became a pattern).
+fn zsh_extended_glob_reading(chars: &[ShellWordChar]) -> (Vec<ShellWordChar>, bool) {
+    let mut changed = false;
+    let cut = chars
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, c)| **c == ('~', false))
+        .map_or(chars.len(), |(idx, _)| idx);
+    if cut < chars.len() {
+        changed = true;
+    }
+    let mut out: Vec<ShellWordChar> = Vec::with_capacity(cut);
+    for (idx, segment) in chars[..cut].split(|(c, _)| *c == '/').enumerate() {
+        if idx > 0 {
+            out.push(('/', true));
+        }
+        if segment
+            .iter()
+            .any(|c| *c == ('^', false) || *c == ('#', false))
+        {
+            let mut pattern = zsh_extended_glob_segment(segment);
+            if segment.contains(&('^', false)) {
+                pattern.push(('*', false));
+            }
+            out.extend(pattern);
+            changed = true;
+        } else {
+            out.extend_from_slice(segment);
+        }
+    }
+    (out, changed)
+}
+
+/// zsh `EQUALS` (on by default) replaces a word that starts with an unquoted `=` by the path of
+/// the command it names, and zsh `MAGIC_EQUAL_SUBST` (like Bash for assignment-shaped words)
+/// expands an unquoted `~` or `=` that follows an `=`, or a `~` that follows a `:` after an `=`.
+/// None of these can be resolved statically.
+fn check_shell_word_equals_and_tilde(chars: &[ShellWordChar], text: &str) -> Result<(), String> {
+    if chars.len() > 1 && chars[0] == ('=', false) {
+        return Err(format!(
+            "Word '{text}' is blocked in unsandboxed native shell execution because zsh replaces a leading '=' with the path of a command."
+        ));
+    }
+    let mut saw_unquoted_equals = false;
+    for pair in chars.windows(2) {
+        let (prev, next) = (pair[0], pair[1]);
+        if prev == ('=', false) {
+            saw_unquoted_equals = true;
+        }
+        let expands = (prev == ('=', false) && (next == ('~', false) || next == ('=', false)))
+            || (saw_unquoted_equals && prev == (':', false) && next == ('~', false));
+        if expands {
+            return Err(format!(
+                "Word '{text}' is blocked in unsandboxed native shell execution because shells may expand a '~' or '=' that follows '=' in it."
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1250,49 +1405,84 @@ fn push_shell_word_token(
     has_unquoted_dollar: bool,
     has_unquoted_backtick: bool,
     tilde_expandable: bool,
+    dialect: ShellDialect,
 ) -> Result<(), String> {
-    if has_unquoted_brace && word.contains('{') && word.contains('}') {
-        let chars: Vec<char> = word.chars().collect();
-        if chars.len() != literal.len() {
-            return Err(
-                "Native shell brace expansion could not determine which characters are quoted."
-                    .to_owned(),
-            );
-        }
-        let marked: Vec<ShellWordChar> = chars.into_iter().zip(literal.iter().copied()).collect();
-        let mut expanded = Vec::new();
-        expand_shell_braces_inner(&marked, &mut expanded)?;
-        if expanded.len() > 1 || expanded.first().map(String::as_str) != Some(word.as_str()) {
-            for variant in expanded {
-                if variant.is_empty() && !quoted {
-                    continue;
-                }
-                tokens.push(ShellToken::Word {
-                    has_unquoted_glob: has_unquoted_glob || segment_has_glob_meta(&variant),
-                    text: variant,
-                    quoted,
-                    has_unquoted_brace: false,
-                    has_unquoted_dollar,
-                    has_unquoted_backtick,
-                    // Brace expansion precedes tilde expansion, so variants keep the original
-                    // word's unquoted leading `~/` (a word that starts with `{` has none).
-                    tilde_expandable,
-                });
-            }
-            return Ok(());
-        }
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() != literal.len() {
+        return Err(
+            "Native shell word expansion could not determine which characters are quoted."
+                .to_owned(),
+        );
     }
+    let marked: Vec<ShellWordChar> = chars.into_iter().zip(literal.iter().copied()).collect();
 
-    tokens.push(ShellToken::Word {
-        text: word,
-        quoted,
-        has_unquoted_glob,
-        has_unquoted_brace,
-        has_unquoted_dollar,
-        has_unquoted_backtick,
-        tilde_expandable,
-    });
+    let mut variants = Vec::new();
+    if has_unquoted_brace
+        && word.contains('{')
+        && word.contains('}')
+        && dialect.braces != ShellBraceMode::Literal
+    {
+        expand_shell_braces_inner(&marked, dialect.braces, &mut variants)?;
+    } else {
+        variants.push(marked.clone());
+    }
+    let expanded = variants.len() > 1 || variants.first() != Some(&marked);
+
+    for variant in variants {
+        let (variant, became_pattern) = if dialect.zsh_extended_glob {
+            zsh_extended_glob_reading(&variant)
+        } else {
+            (variant, false)
+        };
+        let text: String = variant.iter().map(|&(c, _)| c).collect();
+        check_shell_word_equals_and_tilde(&variant, &text)?;
+        if !expanded && !became_pattern {
+            tokens.push(ShellToken::Word {
+                text,
+                quoted,
+                has_unquoted_glob,
+                has_unquoted_brace,
+                has_unquoted_dollar,
+                has_unquoted_backtick,
+                tilde_expandable,
+                from_brace_expansion: false,
+            });
+            continue;
+        }
+        if text.is_empty() && !quoted {
+            continue;
+        }
+        tokens.push(ShellToken::Word {
+            has_unquoted_glob: has_unquoted_glob || became_pattern || segment_has_glob_meta(&text),
+            text,
+            quoted,
+            has_unquoted_brace: has_unquoted_brace && !expanded,
+            has_unquoted_dollar,
+            has_unquoted_backtick,
+            // Brace expansion precedes tilde expansion, so variants keep the original
+            // word's unquoted leading `~/` (a word that starts with `{` has none).
+            tilde_expandable,
+            from_brace_expansion: expanded,
+        });
+    }
     Ok(())
+}
+
+/// zsh reads an unquoted `<digits-digits>` (`<1-9>`, `<->`) as a numeric glob, not a
+/// redirection, so `cat x<1-3>y` opens `x2y` in zsh but redirects in Bash.
+fn starts_zsh_numeric_glob(rest: &[char]) -> bool {
+    let mut i = 0;
+    while i < rest.len() && rest[i].is_ascii_digit() {
+        i += 1;
+    }
+    if rest.get(i) != Some(&'-') {
+        return false;
+    }
+    i += 1;
+    while i < rest.len() && rest[i].is_ascii_digit() {
+        i += 1;
+    }
+    rest.get(i) == Some(&'>')
 }
 
 /// POSIX shells separate words only on blanks (space and tab) and newline; other Unicode
@@ -1308,13 +1498,30 @@ fn unsupported_shell_whitespace(ch: char) -> String {
     )
 }
 
-fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
+/// zsh reads `>!` / `>>!` (and `&>!`, `>&!`) as a clobbering redirection to the next word, while
+/// Bash and dash redirect to a file named `!` and pass the next word to the command.
+fn check_zsh_clobber_redirect(op: &str, next: Option<&char>) -> Result<(), String> {
+    if op.ends_with(['>', '&']) && next == Some(&'!') {
+        return Err(format!(
+            "Redirection '{op}!' is blocked in unsandboxed native shell execution because zsh reads it as a clobbering redirection to the next word."
+        ));
+    }
+    Ok(())
+}
+
+fn tokenize_shell_command(command: &str, dialect: ShellDialect) -> Result<Vec<ShellToken>, String> {
     let mut tokens = Vec::new();
     let chars: Vec<char> = command.chars().collect();
     let mut i = 0;
 
     while i < chars.len() {
         let ch = chars[i];
+        if ch == '<' && starts_zsh_numeric_glob(&chars[i + 1..]) {
+            return Err(
+                "zsh numeric glob '<N-M>' syntax is blocked in unsandboxed native shell execution because Bash reads it as redirections."
+                    .to_owned(),
+            );
+        }
         // POSIX shell line-continuation removal (`\<LF>`) outside single quotes.
         if ch == '\\' && i + 1 < chars.len() && chars[i + 1] == '\n' {
             i += 2;
@@ -1348,6 +1555,12 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
             while j < chars.len() && chars[j].is_ascii_digit() {
                 j += 1;
             }
+            if j < chars.len() && chars[j] == '<' && starts_zsh_numeric_glob(&chars[j + 1..]) {
+                return Err(
+                    "zsh numeric glob '<N-M>' syntax is blocked in unsandboxed native shell execution because Bash reads it as redirections."
+                        .to_owned(),
+                );
+            }
             if j < chars.len() && matches!(chars[j], '>' | '<') {
                 let mut op: String = chars[i..=j].iter().collect();
                 let redir = chars[j];
@@ -1364,6 +1577,9 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
                             i += 1;
                         }
                     }
+                }
+                if redir == '>' {
+                    check_zsh_clobber_redirect(&op, chars.get(i))?;
                 }
                 tokens.push(ShellToken::Operator(op));
                 continue;
@@ -1392,6 +1608,9 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
                     }
                 }
             }
+            if op.contains('>') {
+                check_zsh_clobber_redirect(&op, chars.get(i))?;
+            }
             tokens.push(ShellToken::Operator(op));
             continue;
         }
@@ -1415,6 +1634,12 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
                 let mut closed = false;
                 while i < chars.len() {
                     if chars[i] == '\'' {
+                        if dialect.rc_quotes && chars.get(i + 1) == Some(&'\'') {
+                            word.push('\'');
+                            literal.push(true);
+                            i += 2;
+                            continue;
+                        }
                         i += 1;
                         closed = true;
                         break;
@@ -1522,6 +1747,7 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
                 has_unquoted_dollar,
                 has_unquoted_backtick,
                 tilde_expandable,
+                dialect,
             )?;
         }
     }
@@ -1846,6 +2072,8 @@ fn utf8_char_len_at(bytes: &[u8], at: usize) -> usize {
 /// A shell matches `?` and a bracket class against one character in a UTF-8 locale and against
 /// one byte in the C locale (`LC_ALL=C`), and the validator cannot know which one the runtime
 /// uses. Both readings are explored: a wildcard may consume a single byte or a whole UTF-8
+/// character. Bash `nocaseglob` and zsh `NO_CASE_GLOB` match letters regardless of case, so
+/// ASCII letters match case-insensitively and a non-ASCII pattern character matches any one
 /// character.
 fn glob_name_matches(pattern: &str, name: &[u8]) -> bool {
     let p = pattern.as_bytes();
@@ -1902,7 +2130,12 @@ fn glob_name_matches(pattern: &str, name: &[u8]) -> bool {
         }
         if p[pi] == b'?' {
             push_wildcard(pi + 1, &mut stack);
-        } else if p[pi] == s[si] {
+        } else if p[pi] >= 0x80 {
+            push_wildcard(pi + utf8_char_len_at(p, pi), &mut stack);
+            if p[pi] == s[si] {
+                stack.push((pi + 1, si + 1));
+            }
+        } else if p[pi].eq_ignore_ascii_case(&s[si]) {
             stack.push((pi + 1, si + 1));
         }
     }
@@ -1926,10 +2159,54 @@ fn has_unquoted_brace_range(inner: &[ShellWordChar]) -> bool {
         .any(|pair| pair[0] == ('.', false) && pair[1] == ('.', false))
 }
 
+/// The characters a zsh `BRACE_CCL` group such as `{ab}` or `{a-c}` expands to, in order and
+/// without repeats: an unquoted `-` between two characters is a range.
+fn brace_character_class_members(inner: &[ShellWordChar]) -> Result<Vec<ShellWordChar>, String> {
+    let mut members: Vec<ShellWordChar> = Vec::new();
+    let mut i = 0;
+    while i < inner.len() {
+        if i + 2 < inner.len() && inner[i + 1] == ('-', false) {
+            let (lo, hi) = (inner[i].0 as u32, inner[i + 2].0 as u32);
+            if hi >= lo && hi - lo > MAX_BRACE_EXPANSIONS as u32 {
+                return Err("Native shell brace expansion exceeded safety limit.".to_owned());
+            }
+            let quoted = inner[i].1 && inner[i + 2].1;
+            for code in lo.min(hi)..=lo.max(hi) {
+                if let Some(c) = char::from_u32(code) {
+                    members.push((c, quoted));
+                }
+            }
+            i += 3;
+        } else {
+            members.push(inner[i]);
+            i += 1;
+        }
+        if members.len() > MAX_BRACE_EXPANSIONS {
+            return Err("Native shell brace expansion exceeded safety limit.".to_owned());
+        }
+    }
+    // A character counts as quoted only if every occurrence of it was.
+    members.sort_unstable_by_key(|&(c, _)| c);
+    members.dedup_by(|later, kept| {
+        if later.0 == kept.0 {
+            kept.1 &= later.1;
+            true
+        } else {
+            false
+        }
+    });
+    Ok(members)
+}
+
 /// Expands the brace expressions of a word the way the shell does. Brace expansion runs before
 /// quote removal, so only unquoted `{`, `,`, `}` and `..` are brace syntax: in
-/// `{a,"b,c"}` the quoted comma is part of the single operand `b,c`.
-fn expand_shell_braces_inner(raw: &[ShellWordChar], out: &mut Vec<String>) -> Result<(), String> {
+/// `{a,"b,c"}` the quoted comma is part of the single operand `b,c`. Each result keeps which of
+/// its characters were quoted.
+fn expand_shell_braces_inner(
+    raw: &[ShellWordChar],
+    mode: ShellBraceMode,
+    out: &mut Vec<Vec<ShellWordChar>>,
+) -> Result<(), String> {
     if out.len() >= MAX_BRACE_EXPANSIONS {
         return Err("Native shell brace expansion exceeded safety limit.".to_owned());
     }
@@ -1957,7 +2234,10 @@ fn expand_shell_braces_inner(raw: &[ShellWordChar], out: &mut Vec<String>) -> Re
                 if depth == 0 {
                     if let Some(start) = open_idx {
                         let inner = &raw[start + 1..i];
-                        if !comma_positions.is_empty() || has_unquoted_brace_range(inner) {
+                        if !comma_positions.is_empty()
+                            || has_unquoted_brace_range(inner)
+                            || (mode == ShellBraceMode::CharacterClasses && !inner.is_empty())
+                        {
                             close_idx = Some(i);
                             break;
                         }
@@ -1971,30 +2251,41 @@ fn expand_shell_braces_inner(raw: &[ShellWordChar], out: &mut Vec<String>) -> Re
     }
 
     let (Some(start), Some(end)) = (open_idx, close_idx) else {
-        out.push(raw.iter().map(|&(c, _)| c).collect());
+        out.push(raw.to_vec());
         return Ok(());
     };
 
     let prefix = &raw[..start];
     let suffix = &raw[end + 1..];
-    if comma_positions.is_empty() {
+    let inner = &raw[start + 1..end];
+    let mut parts: Vec<Vec<ShellWordChar>> = Vec::new();
+    if !comma_positions.is_empty() {
+        let mut seg_start = start + 1;
+        for pos in comma_positions {
+            parts.push(raw[seg_start..pos].to_vec());
+            seg_start = pos + 1;
+        }
+        parts.push(raw[seg_start..end].to_vec());
+    } else if has_unquoted_brace_range(inner) {
         return Err(
             "Native shell range brace expansion is blocked; use explicit paths instead.".to_owned(),
         );
+    } else {
+        parts.extend(
+            brace_character_class_members(inner)?
+                .into_iter()
+                .map(|member| vec![member]),
+        );
     }
-
-    let mut parts = Vec::with_capacity(comma_positions.len() + 1);
-    let mut seg_start = start + 1;
-    for pos in comma_positions {
-        parts.push(&raw[seg_start..pos]);
-        seg_start = pos + 1;
-    }
-    parts.push(&raw[seg_start..end]);
 
     for part in parts {
-        let candidate: Vec<ShellWordChar> =
-            prefix.iter().chain(part).chain(suffix).copied().collect();
-        expand_shell_braces_inner(&candidate, out)?;
+        let candidate: Vec<ShellWordChar> = prefix
+            .iter()
+            .chain(part.iter())
+            .chain(suffix)
+            .copied()
+            .collect();
+        expand_shell_braces_inner(&candidate, mode, out)?;
         if out.len() > MAX_BRACE_EXPANSIONS {
             return Err("Native shell brace expansion exceeded safety limit.".to_owned());
         }
@@ -2124,10 +2415,25 @@ fn validate_shell_glob_operand(
 
     let first_component_can_inject_option =
         glob_first_component_can_inject_option(normalized, cwd_relative_expansion);
-    let segments: Vec<&str> = rest_segments
+    // zsh walks directories recursively for a segment of two or more `*` (`***` also follows
+    // symlinks), and with `GLOB_STAR_SHORT` reads a segment that starts with `**` (`**.rs`) as
+    // `**/*.rs`. The recursive reading covers the one-level one Bash uses.
+    let mut owned_segments: Vec<String> = Vec::new();
+    for seg in rest_segments
         .into_iter()
         .filter(|seg| !seg.is_empty() && *seg != ".")
-        .collect();
+    {
+        if seg.starts_with("**") {
+            owned_segments.push("**".to_owned());
+            let tail = seg.trim_start_matches('*');
+            if !tail.is_empty() {
+                owned_segments.push(format!("*{tail}"));
+            }
+        } else {
+            owned_segments.push(seg.to_owned());
+        }
+    }
+    let segments: Vec<&str> = owned_segments.iter().map(String::as_str).collect();
     if segments.is_empty() {
         authorize_glob_target(&prefix_dir, ctx, current_cmd, require_write)?;
         return Ok(());
@@ -2212,6 +2518,7 @@ fn validate_shell_glob_operand(
                     }
                     continue;
                 };
+                let mut candidates: Vec<(PathBuf, String)> = Vec::new();
                 for entry in entries {
                     let entry = entry.map_err(|err| {
                         format!(
@@ -2220,10 +2527,23 @@ fn validate_shell_glob_operand(
                         )
                     })?;
                     let file_name = entry.file_name();
-                    let name_str = file_name.to_string_lossy();
-                    if !glob_name_matches(seg, file_name.as_encoded_bytes()) {
-                        continue;
+                    if glob_name_matches(seg, file_name.as_encoded_bytes()) {
+                        candidates.push((entry.path(), file_name.to_string_lossy().into_owned()));
                     }
+                }
+                // Bash before 5.2 (or with `globskipdots` off) and dash also match `.` and `..`
+                // against a pattern that starts with a dot, so `.*/x` can read `../x`.
+                if seg.starts_with('.') {
+                    for dot in [".", ".."] {
+                        if glob_name_matches(seg, dot.as_bytes()) {
+                            candidates.push((
+                                normalize_lexical_path(&canonical_dir.join(dot)),
+                                dot.to_owned(),
+                            ));
+                        }
+                    }
+                }
+                for (entry_path, name_str) in candidates {
                     if idx == 0 && first_component_can_inject_option && name_str.starts_with('-') {
                         return Err(format!(
                             "Native shell glob '{raw}' can expand to option-like argument '{name_str}'; prefix the pattern with './' or use an explicit '--' operand."
@@ -2235,7 +2555,6 @@ fn validate_shell_glob_operand(
                             "Native shell glob '{raw}' exceeded expansion safety limit; narrow the pattern."
                         ));
                     }
-                    let entry_path = entry.path();
                     if is_last {
                         authorize_glob_target(&entry_path, ctx, current_cmd, require_write)?;
                     } else {
@@ -2275,16 +2594,31 @@ fn validate_shell_glob_operand(
                 }
                 continue;
             }
-            let exists = std::fs::symlink_metadata(&child).is_ok();
-            if is_last {
-                if exists || require_write || looks_like_filesystem_path(seg) {
-                    authorize_glob_target(&child, ctx, current_cmd, require_write)?;
+            // With `nocaseglob` a literal component of a pattern matches entries that differ
+            // from it only in case, which a case-sensitive filesystem keeps apart.
+            let mut children = vec![child];
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.as_encoded_bytes() != seg.as_bytes()
+                        && name.as_encoded_bytes().eq_ignore_ascii_case(seg.as_bytes())
+                    {
+                        children.push(entry.path());
+                    }
                 }
-            } else if exists {
-                let canonical_child =
-                    assert_read_path_allowed(&child, ctx).map_err(|e| e.to_string())?;
-                if std::fs::metadata(&canonical_child).is_ok_and(|m| m.is_dir()) {
-                    next_dirs.push(canonical_child);
+            }
+            for child in children {
+                let exists = std::fs::symlink_metadata(&child).is_ok();
+                if is_last {
+                    if exists || require_write || looks_like_filesystem_path(seg) {
+                        authorize_glob_target(&child, ctx, current_cmd, require_write)?;
+                    }
+                } else if exists {
+                    let canonical_child =
+                        assert_read_path_allowed(&child, ctx).map_err(|e| e.to_string())?;
+                    if std::fs::metadata(&canonical_child).is_ok_and(|m| m.is_dir()) {
+                        next_dirs.push(canonical_child);
+                    }
                 }
             }
         }
@@ -3327,6 +3661,9 @@ struct SimpleCommandOptionState {
     saw_pattern_flag: bool,
     is_recursive_grep: bool,
     positional_args: usize,
+    /// Positional operands that are patterns: with `nullglob` (Bash) or `NULL_GLOB` (zsh) an
+    /// unmatched pattern disappears, so they may not be there at all.
+    glob_positional_args: usize,
     find_saw_expr: bool,
     find_saw_root: bool,
 }
@@ -3341,6 +3678,7 @@ impl SimpleCommandOptionState {
         cmd: &str,
         arg: &str,
         lower_arg: &str,
+        is_glob: bool,
     ) -> Result<ArgValidationOutcome, String> {
         if self.expect_option_value {
             let force_write = self.expect_write_option_value;
@@ -3372,7 +3710,7 @@ impl SimpleCommandOptionState {
                 if arg.starts_with('-') || matches!(arg, "!" | "(" | ")" | ",") {
                     self.find_saw_expr = true;
                 } else {
-                    self.find_saw_root = true;
+                    self.find_saw_root |= !is_glob;
                     return Ok(ArgValidationOutcome::default());
                 }
             }
@@ -3614,26 +3952,46 @@ impl SimpleCommandOptionState {
         }
 
         self.positional_args += 1;
+        if is_glob {
+            self.glob_positional_args += 1;
+        }
         Ok(ArgValidationOutcome::default())
     }
 
     fn uses_implicit_cwd_root(&self, cmd: &str) -> bool {
+        let positional_args = self.positional_args - self.glob_positional_args;
         match cmd {
             "grep" | "egrep" | "fgrep" => {
                 self.is_recursive_grep
-                    && ((self.saw_pattern_flag && self.positional_args == 0)
-                        || (!self.saw_pattern_flag && self.positional_args < 2))
+                    && ((self.saw_pattern_flag && positional_args == 0)
+                        || (!self.saw_pattern_flag && positional_args < 2))
             }
             "rg" | "ag" | "ack" => {
-                (self.saw_pattern_flag && self.positional_args == 0)
-                    || (!self.saw_pattern_flag && self.positional_args < 2)
+                (self.saw_pattern_flag && positional_args == 0)
+                    || (!self.saw_pattern_flag && positional_args < 2)
             }
-            "fd" => self.positional_args < 2,
+            "fd" => positional_args < 2,
             "find" => !self.find_saw_root,
-            "ls" | "dir" | "tree" | "du" => self.positional_args == 0,
+            "ls" | "dir" | "tree" | "du" => positional_args == 0,
             _ => false,
         }
     }
+}
+
+/// Authorizes a redirection target. Bash and zsh glob it, while dash and POSIX-mode shells open
+/// the word literally, so a pattern is checked both ways.
+fn validate_shell_redirect_target(
+    text: &str,
+    has_unquoted_glob: bool,
+    dir: &Path,
+    ctx: &ToolExecutionContext,
+    require_write: bool,
+) -> Result<(), String> {
+    if has_unquoted_glob && segment_has_glob_meta(text) {
+        validate_shell_glob_operand(text, dir, ctx, "", require_write)?;
+    }
+    validate_shell_path_token(text, dir, ctx, require_write, false)?;
+    Ok(())
 }
 
 /// Whether `cd` into `path` can succeed: it must be a directory the current user may search.
@@ -3699,7 +4057,27 @@ fn validate_native_shell_command_text(
         return Err(reason);
     }
 
-    let tokens = tokenize_shell_command(command)?;
+    // Every shell that could run the command must be confined, so each distinct reading of it
+    // is validated on its own (with its own word count, operands and redirections).
+    let mut readings: Vec<Vec<ShellToken>> = Vec::new();
+    let mut mutated = false;
+    for dialect in SHELL_DIALECTS {
+        let tokens = tokenize_shell_command(command, dialect)?;
+        if readings.contains(&tokens) {
+            continue;
+        }
+        mutated |= validate_native_shell_tokens(&tokens, base_dir, ctx, depth)?;
+        readings.push(tokens);
+    }
+    Ok(mutated)
+}
+
+fn validate_native_shell_tokens(
+    tokens: &[ShellToken],
+    base_dir: &Path,
+    ctx: &ToolExecutionContext,
+    depth: usize,
+) -> Result<bool, String> {
     // Track the set of all working directories that could be active at this point in the command
     // (restored on `)` subshell exit, preserved across pipelines/background jobs, and unioned
     // across conditional or potentially failing `cd` branches).
@@ -3788,7 +4166,7 @@ fn validate_native_shell_command_text(
         Ok(())
     };
 
-    for token in &tokens {
+    for token in tokens {
         match token {
             ShellToken::Operator(op) => {
                 let op_body = op.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -4003,6 +4381,7 @@ fn validate_native_shell_command_text(
                 has_unquoted_dollar,
                 has_unquoted_backtick,
                 tilde_expandable,
+                from_brace_expansion,
             } => {
                 if prior_cmd_mutated {
                     return Err(POST_MUTATION_ERR.to_owned());
@@ -4031,6 +4410,13 @@ fn validate_native_shell_command_text(
                 // The shell opens a command's redirections before running it, so their targets
                 // resolve in the directory the command starts in (`segment_start_dirs`), not
                 // one a `cd` operand earlier on the same command has already moved to.
+                if (expect_fd_dup_or_write || expect_write_target || expect_read_target)
+                    && *from_brace_expansion
+                {
+                    return Err(format!(
+                        "Brace expansion in redirection target '{text}' is blocked in unsandboxed native shell execution because zsh opens every word it expands to."
+                    ));
+                }
                 if expect_fd_dup_or_write {
                     expect_fd_dup_or_write = false;
                     if !is_fd_dup_spec(text) {
@@ -4041,11 +4427,13 @@ fn validate_native_shell_command_text(
                             }
                         }
                         for dir in &segment_start_dirs {
-                            if *has_unquoted_glob && segment_has_glob_meta(text) {
-                                validate_shell_glob_operand(text, dir, ctx, "", true)?;
-                            } else {
-                                validate_shell_path_token(text, dir, ctx, true, false)?;
-                            }
+                            validate_shell_redirect_target(
+                                text,
+                                *has_unquoted_glob,
+                                dir,
+                                ctx,
+                                true,
+                            )?;
                         }
                     }
                     continue;
@@ -4068,22 +4456,14 @@ fn validate_native_shell_command_text(
                         }
                     }
                     for dir in &segment_start_dirs {
-                        if *has_unquoted_glob && segment_has_glob_meta(text) {
-                            validate_shell_glob_operand(text, dir, ctx, "", true)?;
-                        } else {
-                            validate_shell_path_token(text, dir, ctx, true, false)?;
-                        }
+                        validate_shell_redirect_target(text, *has_unquoted_glob, dir, ctx, true)?;
                     }
                     continue;
                 }
                 if expect_read_target {
                     expect_read_target = false;
                     for dir in &segment_start_dirs {
-                        if *has_unquoted_glob && segment_has_glob_meta(text) {
-                            validate_shell_glob_operand(text, dir, ctx, "", false)?;
-                        } else {
-                            validate_shell_path_token(text, dir, ctx, false, false)?;
-                        }
+                        validate_shell_redirect_target(text, *has_unquoted_glob, dir, ctx, false)?;
                     }
                     continue;
                 }
@@ -4242,6 +4622,18 @@ fn validate_native_shell_command_text(
                             "Dynamic glob/brace 'cd' target '{text}' is blocked in unsandboxed native shell execution."
                         ));
                     }
+                    // Bash `cdable_vars` and zsh `CDABLE_VARS` read a relative operand that is not
+                    // a directory as the name of a variable or named directory (`cd HOME`).
+                    if !text.starts_with('/') && !*tilde_expandable {
+                        for dir in &possible_dirs {
+                            let target = exact_lexical_path(text, dir)?;
+                            if !std::fs::metadata(&target).is_ok_and(|m| m.is_dir()) {
+                                return Err(format!(
+                                    "'cd {text}' is blocked in unsandboxed native shell execution because '{text}' is not an existing directory and shells with cdable_vars change into the value of a variable or named directory of that name instead."
+                                ));
+                            }
+                        }
+                    }
                     let mut next_dirs = Vec::new();
                     if in_conditional_chain {
                         merge_possible_dirs(&mut next_dirs, &possible_dirs)?;
@@ -4270,10 +4662,46 @@ fn validate_native_shell_command_text(
                 // implicit-cwd search tracking in lockstep.
                 let lower_arg = text.to_ascii_lowercase();
                 let options_ended = option_state.saw_end_of_options;
-                let arg_outcome =
-                    option_state.validate_and_observe(&current_cmd, text, &lower_arg)?;
+                let operand_seen = option_state.positional_args > 0;
+                let arg_outcome = option_state.validate_and_observe(
+                    &current_cmd,
+                    text,
+                    &lower_arg,
+                    *has_unquoted_glob && segment_has_glob_meta(text),
+                )?;
 
                 let is_mut = is_mutating_shell_command(&current_cmd);
+
+                // GNU utilities read options anywhere, but BSD/macOS ones (and GNU ones under
+                // `POSIXLY_CORRECT`) stop at the first operand: there `cp a -tdir` copies to a file
+                // named `-tdir`. After an operand an option-looking word is authorized both ways.
+                let maybe_operand = operand_seen && !options_ended && text.starts_with('-');
+                if maybe_operand
+                    && (arg_outcome.treat_as_option_eq
+                        || arg_outcome.attached_short_value.is_some())
+                {
+                    for dir in &possible_dirs {
+                        validate_shell_operand_candidate(
+                            text,
+                            *has_unquoted_glob,
+                            *has_unquoted_brace,
+                            dir,
+                            ctx,
+                            &current_cmd,
+                            is_mut,
+                            arg_outcome.force_write_operand,
+                        )?;
+                    }
+                    record_placed_operand(
+                        &mut placed_operands,
+                        &current_cmd,
+                        text,
+                        *has_unquoted_glob,
+                        *has_unquoted_brace,
+                        &possible_dirs,
+                        ctx,
+                    )?;
+                }
 
                 // Inspect `key=value` arguments (e.g. `--target-directory=.git/hooks`, `of=/dev/sda`).
                 if arg_outcome.treat_as_option_eq
@@ -4362,7 +4790,7 @@ fn validate_native_shell_command_text(
                         arg_outcome.force_write_operand,
                     )?;
                 }
-                if options_ended || !text.starts_with('-') {
+                if options_ended || maybe_operand || !text.starts_with('-') {
                     record_placed_operand(
                         &mut placed_operands,
                         &current_cmd,

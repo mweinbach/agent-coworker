@@ -1833,6 +1833,164 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
     }
 }
 
+/// The runtime may hand a command to Bash (any release), zsh (the macOS default `$SHELL`) or
+/// dash (`sh` on Debian/Ubuntu), each with whatever options the user's rc files enable, so a
+/// command is approved only if every one of those readings stays confined. Each blocked command
+/// reaches a credential link (or `.git/config` for writes) in the shell named beside it, found
+/// by `native_shell_differential.rs`.
+#[cfg(unix)]
+#[tokio::test]
+async fn unsandboxed_native_shell_authorizes_every_shell_reading_of_a_command() {
+    use std::os::unix::fs::symlink;
+    for yolo in [true, false] {
+        let h = Harness::new(Turn {
+            yolo,
+            mode: Some(SandboxMode::DangerFullAccess),
+            network: Some(true),
+            ws_under_home: true,
+            ..Turn::default()
+        });
+        let ws = &h.ws;
+        let cred_file = h.home.join(".cowork/auth/codex-cli/auth.json");
+        std::fs::create_dir_all(cred_file.parent().unwrap()).unwrap();
+        std::fs::write(&cred_file, r#"{"token":"secret"}"#).unwrap();
+        for file in [
+            "README.md",
+            "notes.txt",
+            "alpha.txt",
+            "clean/x.md",
+            "clean/y.md",
+            "lit/x.md",
+            "dots/.cfg/settings.txt",
+            "tree/a/b/keep.txt",
+            ".git/config",
+            // Workspace MCP credentials: a recursive search of the workspace must be refused.
+            ".cowork/auth/mcp.json",
+        ] {
+            let path = ws.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "benign\n").unwrap();
+        }
+        let home_rel = h
+            .home
+            .strip_prefix("/")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for link in [
+            "{README.md,notes.txt}".to_owned(),
+            "o".to_owned(),
+            "k".to_owned(),
+            "READ'ME.md".to_owned(),
+            "credential-link".to_owned(),
+            "RADME.md".to_owned(),
+            "x2y".to_owned(),
+            "22y".to_owned(),
+            "lit/x[.]md".to_owned(),
+            "uptrap2".to_owned(),
+            "tree/a/b/deepok.rs".to_owned(),
+            "ALPHA-TRAP".to_owned(),
+            "-trap".to_owned(),
+            format!("a-b={home_rel}/uptrap"),
+        ] {
+            let path = ws.join(&link);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(&cred_file, path).unwrap();
+        }
+        symlink(&cred_file, h.home.join("uptrap")).unwrap();
+
+        let blocked = [
+            // dash has no brace expansion: it opens `{README.md,notes.txt}` itself.
+            "cat {README.md,notes.txt}",
+            // zsh BRACE_CCL: `{ok}` is `o k`.
+            "cat {ok}",
+            // zsh RC_QUOTES: `'READ''ME.md'` is `READ'ME.md`.
+            "cat 'READ''ME.md'",
+            // zsh EXTENDED_GLOB: negation, repetition and exclusion are patterns.
+            "cat ^README.md",
+            "cat RE#ADME.md",
+            "cat credential-link~x",
+            // zsh EQUALS replaces `=cmd` with the command's path.
+            "cat =cat",
+            // zsh numeric glob: `x<1-3>y` matches `x2y`.
+            "cat x<1-3>y",
+            "cat 2<1-3>y",
+            // zsh MAGIC_EQUAL_SUBST expands the `~` after any `=`.
+            "cat a-b=~/uptrap",
+            // zsh `>!` clobbers the next word, here `.git/config`.
+            "echo hi >! .git/config",
+            "echo hi >>! .git/config",
+            // zsh MULTIOS writes every word a brace target expands to.
+            "echo hi > {out.txt,.git/config}",
+            // dash does not glob a redirection target: it opens `lit/x[.]md` itself (also
+            // refused before, because the glob matcher over-matches the literal name).
+            "cat < lit/x[.]md",
+            // Bash before 5.2 and dash match `..` with `.*`.
+            "cat dots/.*/uptrap2",
+            // zsh `***` and GLOB_STAR_SHORT `**.rs` walk directories recursively.
+            "cat tree/***/deepok.rs",
+            "cat tree/**.rs",
+            // nocaseglob (Bash) / NO_CASE_GLOB (zsh).
+            "cat alpha*",
+            // cdable_vars (Bash) / CDABLE_VARS (zsh): `cd HOME` enters `$HOME`.
+            "cd HOME && cat uptrap",
+            // BSD/macOS `cp` stops at the first operand: `-trap` is the destination file.
+            "cp README.md -trap",
+            // nullglob drops an unmatched pattern, leaving `grep -r` to search the workspace
+            // (and its `.cowork/auth`).
+            "grep -r secret *.nomatch",
+        ];
+        let mut allowed = Vec::new();
+        for cmd in blocked {
+            if h.decide_silently(CLAUDE_TOOL, claude_tool("Bash", json!({ "command": cmd })))
+                .await
+            {
+                allowed.push(format!("Bash {cmd:?}"));
+            }
+            let acp = json!({
+                "toolCall": { "title": "run_cmd", "kind": "execute", "rawInput": { "command": cmd } }
+            });
+            if h.decide_silently(ACP_PERMISSION, acp).await {
+                allowed.push(format!("ACP {cmd:?}"));
+            }
+        }
+        assert!(
+            allowed.is_empty(),
+            "yolo={yolo}: a shell reading reaching a protected file must be denied: {allowed:#?}"
+        );
+
+        // Every reading of these stays on benign files.
+        for ok_cmd in [
+            "cat clean/{x,y}.md",
+            "cat clean/{xy}.md",
+            "cat clean/^x.md",
+            "cat README.md~x",
+            "cat 'it''s'",
+            "cat clean/*.md",
+            "cat README.md",
+            "cd clean && cat x.md",
+            "cp README.md clean/new.md",
+            "cp -t clean README.md",
+            "echo foo#bar",
+            "echo hi > out.txt",
+            "grep -r secret README.md",
+        ] {
+            let req = claude_tool("Bash", json!({ "command": ok_cmd }));
+            if yolo {
+                assert!(
+                    h.decide_silently(CLAUDE_TOOL, req).await,
+                    "benign shell command must pass under YOLO: {ok_cmd:?}"
+                );
+            } else {
+                assert!(
+                    h.decide_interactively(CLAUDE_TOOL, req, true).await,
+                    "benign shell command must remain approvable interactively: {ok_cmd:?}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn unsandboxed_native_shell_denies_implicit_patch_git_and_archive_writes() {
     for yolo in [true, false] {

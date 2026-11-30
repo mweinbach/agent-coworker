@@ -1096,11 +1096,14 @@ Changes in `7.49`:
 
 Changes in `7.48`:
 - `cowork/provider/runtime/status` for `antigravity-acp` reports `source: "system"` when a
-  compatible installed `agy` (>= 1.5.0) is used, and `pinnedVersion` is the latest release known
-  from the official update manifest rather than a repo-side pin. `checkLatest: true` refreshes
-  that manifest. Managed installs resolve version, URL, and SHA-512 from the manifest and verify
-  the archive before extraction or execution. `COWORK_ANTIGRAVITY_ACP_RUNTIME=auto|system|managed`
-  selects the source and `COWORK_ANTIGRAVITY_ACP_VERSION` pins an exact managed release.
+  compatible installed `agy` (>= 1.5.0) is used, and `pinnedVersion` is the Antigravity CLI
+  release pinned in this build. Managed installs take that release's version, archive URL, and
+  SHA-512 from the repository, never from the live update manifest, and verify the archive before
+  extraction or execution; a managed install newer than the pin is kept, never downgraded.
+  `COWORK_ANTIGRAVITY_ACP_RUNTIME=auto|system|managed` selects the source, and
+  `COWORK_ANTIGRAVITY_ACP_VERSION` may only name the pinned release (install the CLI yourself for
+  any other version). An operator-set `COWORK_ANTIGRAVITY_MANIFEST_BASE_URL` switches managed
+  installs to that manifest, which `checkLatest: true` then refreshes.
 - Antigravity ACP authenticates with a Gemini API key or Google Cloud Application Default
   Credentials (`AGY_ADC_AUTH=true`). Cowork never selects Antigravity personal OAuth and runs
   `agy` with an isolated `--gemini-dir`, per Google's Antigravity Additional Terms section 6.

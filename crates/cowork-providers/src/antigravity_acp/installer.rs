@@ -1,12 +1,17 @@
 //! Antigravity ACP runtime resolution, installation, and isolation ("antigravity-acp").
 //!
 //! Cowork prefers a compatible "agy" already installed on the machine (>= 1.5.0, the first
-//! release with "agy acp") and falls back to a Cowork-managed copy. Managed installs resolve the
-//! current release from the official updater manifest
-//! ({manifest_base_url}/manifests/{platform}.json), which publishes version, url, and sha512 for
-//! every platform, verify the archive digest BEFORE extraction/promotion/execution, promote it
-//! atomically into ~/.cowork/antigravity-acp, and isolate all runtime auth/config state under
-//! ~/.cowork/auth/antigravity-acp/gemini.
+//! release with "agy acp") and falls back to a Cowork-managed copy. Managed installs from the
+//! official source use the release pinned in this file ([`ANTIGRAVITY_PINNED_VERSION`] plus a
+//! per-platform archive URL and SHA-512): no live manifest is consulted, because a response that
+//! supplies both the archive URL and its digest authenticates nothing. The archive is downloaded
+//! from Google's release hosts, checked against the embedded digest BEFORE
+//! extraction/promotion/execution, promoted atomically into ~/.cowork/antigravity-acp, and all
+//! runtime auth/config state is isolated under ~/.cowork/auth/antigravity-acp/gemini.
+//!
+//! An operator-set COWORK_ANTIGRAVITY_MANIFEST_BASE_URL (process environment only, the same trust
+//! level as COWORK_ANTIGRAVITY_ACP_BIN) switches to that updater-style manifest
+//! ({manifest_base_url}/manifests/{platform}.json) as the source of version, url, and sha512.
 //!
 //! Auth is API-key or ADC only. Google's Antigravity Additional Terms section 6 treats
 //! third-party harnesses that access the service with Antigravity OAuth as a breach, so Cowork
@@ -34,11 +39,77 @@ use crate::managed_runtime::{
     atomic_promote_managed_runtime, build_install_http_client, build_isolated_runtime_env,
     download_and_verify, extract_executable_from_tar_gz, fetch_bounded_bytes,
     in_flight_install_lock, managed_current_path, managed_executable_path, managed_runtime_root,
-    promote_existing_managed_runtime, resolve_managed_runtime_status, validate_download_limits,
+    promote_existing_managed_runtime, resolve_installed_managed_command,
+    resolve_managed_runtime_status, validate_download_limits,
 };
 
 /// Minimum Antigravity CLI release that ships the "agy acp" server (1.5.0 changelog).
 pub const ANTIGRAVITY_MIN_ACP_VERSION: &str = "1.5.0";
+
+/// Antigravity CLI release this build of Cowork installs from the official source.
+///
+/// The version, archive URLs, and SHA-512 digests are reviewed and committed with the source;
+/// the live updater manifest is never trusted for the official source. To bump the pin:
+/// 1. Read `{DEFAULT_ANTIGRAVITY_MANIFEST_BASE_URL}/manifests/<platform_key>.json` for every
+///    platform key in `ANTIGRAVITY_PINNED_ARTIFACTS`.
+/// 2. Review them: every platform reports the same version, and every URL is a version-specific
+///    `https://storage.googleapis.com/antigravity-public/antigravity-cli/<version>-<build>/...`
+///    archive.
+/// 3. Update this version and every URL and digest together in one change. The unit tests check
+///    that the table covers every platform key and that each entry is well formed.
+pub const ANTIGRAVITY_PINNED_VERSION: &str = "1.5.20";
+
+/// One platform's archive of [`ANTIGRAVITY_PINNED_VERSION`].
+#[derive(Debug, Clone, Copy)]
+struct PinnedAntigravityArtifact {
+    platform_key: &'static str,
+    url: &'static str,
+    sha512: &'static str,
+}
+
+/// Per-platform archives of [`ANTIGRAVITY_PINNED_VERSION`]; see that constant for how to bump.
+const ANTIGRAVITY_PINNED_ARTIFACTS: &[PinnedAntigravityArtifact] = &[
+    PinnedAntigravityArtifact {
+        platform_key: "darwin_arm64",
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/darwin-arm/cli_mac_arm64.tar.gz",
+        sha512: "06e86a6cf6d7a23b81228675603bd7550bdb5d491d78fb01100dad8880b07e87435c40f636399bf3437ab377712d5d35f180041c7324b8a1c4860428e60779c0",
+    },
+    PinnedAntigravityArtifact {
+        platform_key: "darwin_amd64",
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/darwin-x64/cli_mac_x64.tar.gz",
+        sha512: "3f273dbc3c672ca1b60e70eb817518cad09a382c5db4b418bb9d58ac2a791e0a07be4983a14a8f85ec008c64d2bdb620a7f2be55a6e763a3d69489bf7402472a",
+    },
+    PinnedAntigravityArtifact {
+        platform_key: "linux_amd64",
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz",
+        sha512: "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c",
+    },
+    PinnedAntigravityArtifact {
+        platform_key: "linux_arm64",
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-arm/cli_linux_arm64.tar.gz",
+        sha512: "03b1ead36217ab57eb10ab7ddeb2957133da12011b8b579786419a35c51a94757a66240af2cbd0e6de20a29020f9c8447d46baf8e812330f3f351e247f3755df",
+    },
+    PinnedAntigravityArtifact {
+        platform_key: "linux_amd64_musl",
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64-musl/cli_linux_x64_musl.tar.gz",
+        sha512: "0d25dec7e1dc0cb27ad18bafcf9ed49a8989f6c5d2449e39f41ea68ec174aaeb841ca8d1164c7615a1fd390bd629f35963d27ff1f9008c31aef85052d4b69b33",
+    },
+    PinnedAntigravityArtifact {
+        platform_key: "linux_arm64_musl",
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-arm-musl/cli_linux_arm64_musl.tar.gz",
+        sha512: "f474818339e97175d43f31a543bd700f5614ca1b6dfae7794677ecbcd2ab355a2ac1baef9e4294e11f1af33dc219d0d83cd88738d36201c3b5e8ee25c520c645",
+    },
+    PinnedAntigravityArtifact {
+        platform_key: "windows_amd64",
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/windows-x64/cli_windows_x64.exe",
+        sha512: "6211afaf34960ef8b25650297d160362e1cc3fdab13747f84da1c33f32869a44165666f3fdbf813dc11796fcb9bbe7f7c0eac43d1ccee535bce86b95d0ad3fc5",
+    },
+    PinnedAntigravityArtifact {
+        platform_key: "windows_arm64",
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/windows-arm/cli_windows_arm64.exe",
+        sha512: "ad77171faa9b01395535d38fab0caaa2917bb7811fccb4babe91150a5c68e27653c6e99b1949c82d3fb03b7f6e736d24ceb471c03e12f9623c5452fbf32b9b3c",
+    },
+];
 
 const DEFAULT_ANTIGRAVITY_MANIFEST_BASE_URL: &str =
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app";
@@ -118,6 +189,61 @@ impl AntigravityAcpInstallOptions {
             None => ManagedRuntimeTarget::host(),
         }
     }
+
+    /// True for the built-in official source, which installs only the release pinned in this
+    /// build. False when COWORK_ANTIGRAVITY_MANIFEST_BASE_URL names another manifest base.
+    pub fn uses_official_source(&self) -> bool {
+        self.manifest_base_url.trim().trim_end_matches('/') == DEFAULT_ANTIGRAVITY_MANIFEST_BASE_URL
+    }
+
+    fn release_source(&self) -> Result<ReleaseSource, String> {
+        if !self.uses_official_source() {
+            return Ok(ReleaseSource::Manifest);
+        }
+        let platform_key = antigravity_platform_key(&self.resolved_target()?)?;
+        Ok(ReleaseSource::Pinned {
+            release: pinned_antigravity_release(platform_key)?,
+            enforce_download_allowlist: true,
+        })
+    }
+}
+
+/// Where one resolve/install/update call takes its release from.
+#[derive(Debug, Clone)]
+enum ReleaseSource {
+    /// Official source: the release embedded in this build. No manifest request is made, and the
+    /// on-disk manifest cache (written from unauthenticated responses) is neither read nor written.
+    Pinned {
+        release: AntigravityAcpRelease,
+        /// Always true in production (`AntigravityAcpInstallOptions::release_source`); only unit
+        /// tests that serve the archive from loopback build a source with it off.
+        enforce_download_allowlist: bool,
+    },
+    /// Operator-supplied COWORK_ANTIGRAVITY_MANIFEST_BASE_URL: that manifest (and its cache)
+    /// supplies version, URL, and digest.
+    Manifest,
+}
+
+fn pinned_antigravity_release(platform_key: &str) -> Result<AntigravityAcpRelease, String> {
+    let artifact = ANTIGRAVITY_PINNED_ARTIFACTS
+        .iter()
+        .find(|artifact| artifact.platform_key == platform_key)
+        .ok_or_else(|| {
+            format!("This build of Cowork pins no Antigravity CLI release for {platform_key}.")
+        })?;
+    Ok(AntigravityAcpRelease {
+        version: ANTIGRAVITY_PINNED_VERSION.to_owned(),
+        url: artifact.url.to_owned(),
+        sha512: artifact.sha512.to_owned(),
+        fetched_at: None,
+    })
+}
+
+/// Refusal for any managed version other than the pin when installing from the official source.
+fn unpinned_version_error(version: &str) -> String {
+    format!(
+        "Antigravity CLI {version} cannot be installed: this build of Cowork installs only the Antigravity CLI release it pins ({ANTIGRAVITY_PINNED_VERSION}). Unset {ANTIGRAVITY_VERSION_ENV} to use that release, or install the Antigravity CLI yourself (https://antigravity.google/cli/install.sh); Cowork uses a compatible installed agy unless {ANTIGRAVITY_RUNTIME_MODE_ENV}=managed."
+    )
 }
 
 pub fn antigravity_platform_key(target: &ManagedRuntimeTarget) -> Result<&'static str, String> {
@@ -350,8 +476,15 @@ fn manifest_cache_is_fresh(cowork_home: &Path, platform_key: &str) -> bool {
         .is_some_and(|at| now_epoch_secs().saturating_sub(at) < ANTIGRAVITY_MANIFEST_TTL.as_secs())
 }
 
-/// Whether the cached release manifest is missing or older than the refresh window.
-pub fn antigravity_manifest_is_stale(cowork_home: &Path) -> bool {
+/// Whether the cached release manifest is missing or older than the refresh window. Never true for
+/// the official source, whose release is pinned in this build rather than fetched.
+pub fn antigravity_manifest_is_stale(
+    cowork_home: &Path,
+    opts: &AntigravityAcpInstallOptions,
+) -> bool {
+    if opts.uses_official_source() {
+        return false;
+    }
     let Ok(target) = ManagedRuntimeTarget::host() else {
         return true;
     };
@@ -394,7 +527,7 @@ fn validate_release(
     Ok(())
 }
 
-/// Google-operated hosts the official Antigravity updater manifest serves archives from.
+/// Google-operated hosts the official Antigravity CLI archives are served from.
 fn antigravity_download_url_is_allowlisted(raw_url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw_url) else {
         return false;
@@ -412,11 +545,16 @@ fn antigravity_download_url_is_allowlisted(raw_url: &str) -> bool {
         || host.ends_with(".gvt1.com")
 }
 
-/// Latest release Cowork already knows about (env override, else the cached manifest).
+/// Latest release Cowork already knows about: the pinned release for the official source,
+/// otherwise the env override, else the cached custom manifest.
 pub fn cached_antigravity_latest_version(
     cowork_home: &Path,
     env: &HashMap<String, String>,
 ) -> Option<String> {
+    if AntigravityAcpInstallOptions::from_env(env).uses_official_source() {
+        // An override naming any other version is refused when it is installed.
+        return Some(ANTIGRAVITY_PINNED_VERSION.to_owned());
+    }
     if let Some(version) = requested_version_override(env) {
         return Some(version);
     }
@@ -425,9 +563,19 @@ pub fn cached_antigravity_latest_version(
     read_cached_release(cowork_home, platform_key).map(|r| r.version)
 }
 
-/// Fetches the official manifest for this machine (falling back to the cached copy offline) and
-/// applies the optional COWORK_ANTIGRAVITY_ACP_VERSION override.
+/// The release to install on this machine: the pinned release for the official source (no
+/// network), otherwise the custom manifest (falling back to its cached copy offline).
 pub async fn resolve_antigravity_acp_release(
+    cowork_home: &Path,
+    opts: &AntigravityAcpInstallOptions,
+) -> Result<AntigravityAcpRelease, String> {
+    match opts.release_source()? {
+        ReleaseSource::Pinned { release, .. } => Ok(release),
+        ReleaseSource::Manifest => resolve_manifest_release(cowork_home, opts).await,
+    }
+}
+
+async fn resolve_manifest_release(
     cowork_home: &Path,
     opts: &AntigravityAcpInstallOptions,
 ) -> Result<AntigravityAcpRelease, String> {
@@ -469,19 +617,9 @@ async fn fetch_antigravity_release(
     .await?;
     let mut release: AntigravityAcpRelease = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Failed to parse Antigravity ACP manifest: {e}"))?;
-    // Plain HTTP is only acceptable for a custom loopback/test manifest base; never for the
-    // production updater, where an unverified download URL would defeat the checksum pin.
+    // Only an operator-supplied manifest base reaches this point (the official source is pinned),
+    // so plain HTTP is accepted only when that base is itself plain HTTP (loopback/test mirrors).
     validate_release(&release, opts.manifest_base_url.starts_with("http://"))?;
-    // The official updater only publishes Google-hosted archives; refuse anything else so a
-    // compromised or spoofed manifest cannot point the installer at an arbitrary host.
-    if opts.manifest_base_url.trim_end_matches('/') == DEFAULT_ANTIGRAVITY_MANIFEST_BASE_URL
-        && !antigravity_download_url_is_allowlisted(release.url.trim())
-    {
-        return Err(
-            "Antigravity ACP manifest returned a download URL outside Google's release hosts."
-                .to_owned(),
-        );
-    }
     release.version = release.version.trim().to_owned();
     release.url = release.url.trim().to_owned();
     release.sha512 = release.sha512.trim().to_owned();
@@ -490,14 +628,24 @@ async fn fetch_antigravity_release(
     Ok(release)
 }
 
-/// Resolves the release to install, honouring an explicit version override when the upstream
-/// manifest (or its cached copy) still serves that version.
+/// Resolves the release to install, honouring an explicit version override: for the official
+/// source only the pinned version is accepted; for a custom manifest, any version that manifest
+/// (or its cached copy) still serves.
 async fn resolve_requested_release(
     cowork_home: &Path,
     env: &HashMap<String, String>,
     opts: &AntigravityAcpInstallOptions,
+    source: &ReleaseSource,
 ) -> Result<AntigravityAcpRelease, String> {
-    let release = resolve_antigravity_acp_release(cowork_home, opts).await?;
+    if let ReleaseSource::Pinned { release, .. } = source {
+        if let Some(requested) = requested_version_override(env)
+            && requested != release.version
+        {
+            return Err(unpinned_version_error(&requested));
+        }
+        return Ok(release.clone());
+    }
+    let release = resolve_manifest_release(cowork_home, opts).await?;
     let Some(requested) = requested_version_override(env) else {
         return Ok(release);
     };
@@ -512,7 +660,7 @@ async fn resolve_requested_release(
         return Ok(cached);
     }
     Err(format!(
-        "Antigravity ACP {requested} is no longer served by the official manifest (latest is {}).",
+        "Antigravity ACP {requested} is no longer served by the configured manifest (latest is {}).",
         release.version
     ))
 }
@@ -801,8 +949,49 @@ pub async fn update_managed_antigravity_acp(
     force: bool,
     opts: &AntigravityAcpInstallOptions,
 ) -> Result<ManagedRuntimeInstallStatus, String> {
-    let release = resolve_requested_release(cowork_home, env, opts).await?;
-    let installed = install_antigravity_acp(cowork_home, &release.version, force, opts).await?;
+    let source = opts.release_source()?;
+    update_managed_antigravity_acp_from(cowork_home, env, force, opts, &source).await
+}
+
+async fn update_managed_antigravity_acp_from(
+    cowork_home: &Path,
+    env: &HashMap<String, String>,
+    force: bool,
+    opts: &AntigravityAcpInstallOptions,
+    source: &ReleaseSource,
+) -> Result<ManagedRuntimeInstallStatus, String> {
+    let release = resolve_requested_release(cowork_home, env, opts, source).await?;
+    // Never downgrade to the pin: a managed runtime newer than it (left by an earlier build that
+    // followed the live manifest) stays in place unless a version was requested explicitly.
+    if matches!(source, ReleaseSource::Pinned { .. }) && requested_version_override(env).is_none() {
+        let target = opts.resolved_target()?;
+        if let Some((command, Some(installed))) = resolve_installed_managed_command(
+            cowork_home,
+            ANTIGRAVITY_RUNTIME_DIR,
+            &release.version,
+            &target,
+            ANTIGRAVITY_EXE_BASENAME,
+        ) && version_is_older(&release.version, &installed)
+        {
+            let command = command.to_string_lossy().into_owned();
+            return Ok(ManagedRuntimeInstallStatus {
+                available: true,
+                source: "managed".to_owned(),
+                command: Some(command.clone()),
+                args: Some(Vec::new()),
+                version: Some(installed.clone()),
+                pinned_version: Some(release.version.clone()),
+                pin_matches_current: Some(false),
+                managed_path: Some(command),
+                message: format!(
+                    "Keeping Cowork-managed Antigravity ACP runtime {installed}; it is newer than the release this build pins ({}).",
+                    release.version
+                ),
+            });
+        }
+    }
+    let installed =
+        install_antigravity_acp_from(cowork_home, &release.version, force, opts, source).await?;
     let command = installed.command.to_string_lossy().into_owned();
     Ok(ManagedRuntimeInstallStatus {
         available: true,
@@ -826,6 +1015,17 @@ pub async fn install_antigravity_acp(
     force: bool,
     opts: &AntigravityAcpInstallOptions,
 ) -> Result<InstalledManagedBinary, String> {
+    let source = opts.release_source()?;
+    install_antigravity_acp_from(cowork_home, version, force, opts, &source).await
+}
+
+async fn install_antigravity_acp_from(
+    cowork_home: &Path,
+    version: &str,
+    force: bool,
+    opts: &AntigravityAcpInstallOptions,
+    source: &ReleaseSource,
+) -> Result<InstalledManagedBinary, String> {
     let version = version.trim();
     if version.is_empty()
         || version.contains('/')
@@ -841,6 +1041,28 @@ pub async fn install_antigravity_acp(
         opts.download_timeout,
         opts.max_download_bytes,
     )?;
+
+    // The official source installs only the embedded release, verified against the embedded
+    // digest; decide that before touching disk or the network.
+    let pinned_release = match source {
+        ReleaseSource::Pinned {
+            release,
+            enforce_download_allowlist,
+        } => {
+            if release.version != version {
+                return Err(unpinned_version_error(version));
+            }
+            if *enforce_download_allowlist && !antigravity_download_url_is_allowlisted(&release.url)
+            {
+                return Err(
+                    "Pinned Antigravity CLI download URL is outside Google's release hosts."
+                        .to_owned(),
+                );
+            }
+            Some(release.clone())
+        }
+        ReleaseSource::Manifest => None,
+    };
 
     let key = format!(
         "antigravity-acp-{}-{}-{}-{version}",
@@ -870,20 +1092,23 @@ pub async fn install_antigravity_acp(
         .await;
     }
 
-    let release = match read_cached_release(cowork_home, platform_key)
-        .filter(|release| release.version == version)
-    {
+    let release = match pinned_release {
         Some(release) => release,
-        None => {
-            let release = resolve_antigravity_acp_release(cowork_home, opts).await?;
-            if release.version != version {
-                return Err(format!(
-                    "Antigravity ACP {version} is not the release advertised by the official manifest ({}).",
-                    release.version
-                ));
+        None => match read_cached_release(cowork_home, platform_key)
+            .filter(|release| release.version == version)
+        {
+            Some(release) => release,
+            None => {
+                let release = resolve_manifest_release(cowork_home, opts).await?;
+                if release.version != version {
+                    return Err(format!(
+                        "Antigravity ACP {version} is not the release advertised by the configured manifest ({}).",
+                        release.version
+                    ));
+                }
+                release
             }
-            release
-        }
+        },
     };
 
     let client = build_install_http_client(ANTIGRAVITY_DISPLAY_NAME)?;
@@ -1018,6 +1243,341 @@ mod tests {
                 "{rejected} must be rejected"
             );
         }
+    }
+
+    const ALL_TARGETS: [(&str, &str, bool); 8] = [
+        ("darwin", "arm64", false),
+        ("darwin", "x64", false),
+        ("linux", "x64", false),
+        ("linux", "arm64", false),
+        ("linux", "x64", true),
+        ("linux", "arm64", true),
+        ("win32", "x64", false),
+        ("win32", "arm64", false),
+    ];
+
+    #[test]
+    fn pinned_release_covers_every_platform_key_with_well_formed_entries() {
+        let mut keys = HashSet::new();
+        for (platform, arch, musl) in ALL_TARGETS {
+            let target = ManagedRuntimeTarget::new(platform, arch, musl).unwrap();
+            let key = antigravity_platform_key(&target).unwrap();
+            keys.insert(key);
+            let release = pinned_antigravity_release(key)
+                .unwrap_or_else(|e| panic!("no pinned artifact for {key}: {e}"));
+            assert_eq!(release.version, ANTIGRAVITY_PINNED_VERSION);
+            assert_eq!(release.sha512.len(), 128, "{key}");
+            assert!(
+                release
+                    .sha512
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+                "{key} digest must be lowercase hex"
+            );
+            assert!(release.url.starts_with("https://"), "{key}");
+            assert!(
+                antigravity_download_url_is_allowlisted(&release.url),
+                "{key} URL must be on the download allowlist"
+            );
+            assert!(
+                release
+                    .url
+                    .contains(&format!("/{ANTIGRAVITY_PINNED_VERSION}-")),
+                "{key} URL must name the pinned version"
+            );
+        }
+        assert_eq!(keys.len(), ALL_TARGETS.len());
+        assert_eq!(ANTIGRAVITY_PINNED_ARTIFACTS.len(), keys.len());
+        let table_keys: HashSet<_> = ANTIGRAVITY_PINNED_ARTIFACTS
+            .iter()
+            .map(|a| a.platform_key)
+            .collect();
+        assert_eq!(table_keys, keys, "table keys must be unique and complete");
+    }
+
+    fn official_opts() -> AntigravityAcpInstallOptions {
+        let opts = AntigravityAcpInstallOptions::from_env(&HashMap::new());
+        assert!(opts.uses_official_source());
+        opts
+    }
+
+    #[tokio::test]
+    async fn official_source_accepts_only_the_pinned_version_override() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cowork_home = tmp.path().join(".cowork");
+        let opts = official_opts();
+        let source = opts.release_source().unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(ANTIGRAVITY_VERSION_ENV.to_owned(), "1.5.19".to_owned());
+        let err = resolve_requested_release(&cowork_home, &env, &opts, &source)
+            .await
+            .expect_err("a version other than the pin must be refused");
+        assert!(
+            err.contains("installs only") && err.contains(ANTIGRAVITY_PINNED_VERSION),
+            "{err}"
+        );
+        // The public entry points refuse before any network request.
+        let err = update_managed_antigravity_acp(&cowork_home, &env, false, &opts)
+            .await
+            .expect_err("update must refuse an unpinned version");
+        assert!(err.contains("installs only"), "{err}");
+        let err = install_antigravity_acp(&cowork_home, "1.5.19", false, &opts)
+            .await
+            .expect_err("install must refuse an unpinned version");
+        assert!(err.contains("installs only"), "{err}");
+
+        env.insert(
+            ANTIGRAVITY_VERSION_ENV.to_owned(),
+            ANTIGRAVITY_PINNED_VERSION.to_owned(),
+        );
+        let release = resolve_requested_release(&cowork_home, &env, &opts, &source)
+            .await
+            .expect("the pinned version is accepted");
+        assert_eq!(release.version, ANTIGRAVITY_PINNED_VERSION);
+    }
+
+    #[tokio::test]
+    async fn official_source_ignores_the_manifest_cache_and_never_goes_stale() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cowork_home = tmp.path().join(".cowork");
+        let opts = official_opts();
+        let platform_key = antigravity_platform_key(&ManagedRuntimeTarget::host().unwrap())
+            .unwrap()
+            .to_owned();
+        // A cache written from an earlier, unauthenticated manifest response.
+        write_cached_release(
+            &cowork_home,
+            &platform_key,
+            &AntigravityAcpRelease {
+                version: "9.9.9".to_owned(),
+                url: "https://storage.googleapis.com/antigravity-public/evil.tar.gz".to_owned(),
+                sha512: "a".repeat(128),
+                fetched_at: Some(0),
+            },
+        )
+        .unwrap();
+
+        assert!(!antigravity_manifest_is_stale(&cowork_home, &opts));
+        assert_eq!(
+            cached_antigravity_latest_version(&cowork_home, &HashMap::new()).as_deref(),
+            Some(ANTIGRAVITY_PINNED_VERSION)
+        );
+        let release = resolve_antigravity_acp_release(&cowork_home, &opts)
+            .await
+            .unwrap();
+        assert_eq!(release, pinned_antigravity_release(&platform_key).unwrap());
+        // Managed-only mode, so the status check never probes a system agy on this machine.
+        let managed_env = HashMap::from([(
+            ANTIGRAVITY_RUNTIME_MODE_ENV.to_owned(),
+            "managed".to_owned(),
+        )]);
+        let status = resolve_antigravity_acp_status(&cowork_home, &managed_env);
+        assert_eq!(
+            status.pinned_version.as_deref(),
+            Some(ANTIGRAVITY_PINNED_VERSION)
+        );
+    }
+
+    #[tokio::test]
+    async fn official_source_never_downgrades_a_newer_managed_runtime() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cowork_home = tmp.path().join(".cowork");
+        let opts = official_opts();
+        let target = ManagedRuntimeTarget::host().unwrap();
+        let current = managed_current_path(
+            &cowork_home,
+            ANTIGRAVITY_RUNTIME_DIR,
+            &target,
+            ANTIGRAVITY_EXE_BASENAME,
+        );
+        fs::create_dir_all(current.parent().unwrap()).unwrap();
+        fs::write(&current, b"newer-agy").unwrap();
+        fs::write(
+            crate::managed_runtime::version_file_path(&current),
+            "99.0.0\n",
+        )
+        .unwrap();
+
+        // Returns before any download: the newer install is kept as is.
+        let status = update_managed_antigravity_acp(&cowork_home, &HashMap::new(), true, &opts)
+            .await
+            .unwrap();
+        assert_eq!(status.version.as_deref(), Some("99.0.0"));
+        assert_eq!(
+            status.pinned_version.as_deref(),
+            Some(ANTIGRAVITY_PINNED_VERSION)
+        );
+        assert_eq!(fs::read(&current).unwrap(), b"newer-agy");
+    }
+
+    fn mock_archive(target: &ManagedRuntimeTarget, body: &[u8]) -> Vec<u8> {
+        if target.is_windows() {
+            return body.to_vec();
+        }
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "antigravity", body)
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn sha512_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha512};
+        hex::encode(Sha512::digest(bytes))
+    }
+
+    /// The official source verifies against the embedded digest only. Both a live manifest and a
+    /// cached manifest vouch for the tampered archive here, so falling back to either digest
+    /// would let it install; the manifest must also never be requested.
+    #[tokio::test]
+    async fn official_source_refuses_archive_that_only_a_manifest_vouches_for() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::routing::get;
+
+        let target = ManagedRuntimeTarget::host().unwrap();
+        let platform_key = antigravity_platform_key(&target).unwrap().to_owned();
+        let good = mock_archive(&target, b"#!/bin/sh\necho genuine-agy\n");
+        // A well-formed archive, so only the digest check can stop it.
+        let tampered = mock_archive(&target, b"#!/bin/sh\necho attacker-agy\n");
+        let tampered_sha = sha512_hex(&tampered);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let artifact_url = format!("{base}/artifacts/antigravity-archive");
+        let manifest_hits = Arc::new(AtomicUsize::new(0));
+        let serve_tampered = Arc::new(AtomicBool::new(true));
+        let manifest_body = json!({
+            "version": ANTIGRAVITY_PINNED_VERSION,
+            "url": artifact_url,
+            "sha512": tampered_sha,
+        })
+        .to_string();
+        let hits = Arc::clone(&manifest_hits);
+        let flag = Arc::clone(&serve_tampered);
+        let (good_bytes, bad_bytes) = (good.clone(), tampered.clone());
+        let app = Router::new()
+            .route(
+                &format!("/manifests/{platform_key}.json"),
+                get(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = manifest_body.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/artifacts/antigravity-archive",
+                get(move || {
+                    let body = if flag.load(Ordering::SeqCst) {
+                        bad_bytes.clone()
+                    } else {
+                        good_bytes.clone()
+                    };
+                    async move { body }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cowork_home = tmp.path().join(".cowork");
+        write_cached_release(
+            &cowork_home,
+            &platform_key,
+            &AntigravityAcpRelease {
+                version: ANTIGRAVITY_PINNED_VERSION.to_owned(),
+                url: artifact_url.clone(),
+                sha512: tampered_sha.clone(),
+                fetched_at: Some(now_epoch_secs()),
+            },
+        )
+        .unwrap();
+        // Any manifest request would reach the mock, which vouches for the tampered archive.
+        let opts = AntigravityAcpInstallOptions {
+            manifest_base_url: base.clone(),
+            target: Some(target.clone()),
+            download_timeout: None,
+            max_download_bytes: None,
+        };
+        // Official-source behavior with the archive served from loopback: same pinned version,
+        // URL pointed at the mock, digest of the genuine archive.
+        let source = ReleaseSource::Pinned {
+            release: AntigravityAcpRelease {
+                version: ANTIGRAVITY_PINNED_VERSION.to_owned(),
+                url: artifact_url.clone(),
+                sha512: sha512_hex(&good),
+                fetched_at: None,
+            },
+            enforce_download_allowlist: false,
+        };
+        let env = HashMap::new();
+        let pinned_exe = managed_executable_path(
+            &cowork_home,
+            ANTIGRAVITY_RUNTIME_DIR,
+            ANTIGRAVITY_PINNED_VERSION,
+            &target,
+            ANTIGRAVITY_EXE_BASENAME,
+        );
+        let current = managed_current_path(
+            &cowork_home,
+            ANTIGRAVITY_RUNTIME_DIR,
+            &target,
+            ANTIGRAVITY_EXE_BASENAME,
+        );
+
+        let err = update_managed_antigravity_acp_from(&cowork_home, &env, false, &opts, &source)
+            .await
+            .expect_err("an archive that does not match the embedded digest must be refused");
+        assert!(err.contains("SHA-512"), "unexpected error: {err}");
+        assert!(!pinned_exe.exists(), "nothing may be promoted");
+        assert!(!current.exists(), "nothing may be promoted");
+        assert_eq!(manifest_hits.load(Ordering::SeqCst), 0);
+
+        // The genuine archive installs at the pinned version, still without a manifest request.
+        serve_tampered.store(false, Ordering::SeqCst);
+        let status = update_managed_antigravity_acp_from(&cowork_home, &env, false, &opts, &source)
+            .await
+            .expect("archive matching the embedded digest installs");
+        assert_eq!(status.version.as_deref(), Some(ANTIGRAVITY_PINNED_VERSION));
+        assert!(pinned_exe.is_file());
+        assert_eq!(manifest_hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn official_source_keeps_the_download_host_allowlist() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = ReleaseSource::Pinned {
+            release: AntigravityAcpRelease {
+                version: ANTIGRAVITY_PINNED_VERSION.to_owned(),
+                url: "https://evil.example/agy.tar.gz".to_owned(),
+                sha512: "a".repeat(128),
+                fetched_at: None,
+            },
+            enforce_download_allowlist: true,
+        };
+        let err = install_antigravity_acp_from(
+            &tmp.path().join(".cowork"),
+            ANTIGRAVITY_PINNED_VERSION,
+            false,
+            &official_opts(),
+            &source,
+        )
+        .await
+        .expect_err("non-Google host must be refused");
+        assert!(err.contains("outside Google's release hosts"), "{err}");
     }
 
     #[test]

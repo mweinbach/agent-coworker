@@ -42,11 +42,11 @@ use crate::transport::{
 };
 
 pub use installer::{
-    ANTIGRAVITY_MIN_ACP_VERSION, AntigravityAcpInstallOptions, AntigravityProxyAuth,
-    AntigravityRuntimeMode, antigravity_acp_override_configured, antigravity_adc_requested,
-    antigravity_runtime_mode, build_antigravity_acp_spawn_env, discover_system_antigravity_acp,
-    install_antigravity_acp, prepare_antigravity_gemini_dir, resolve_antigravity_acp_home,
-    resolve_antigravity_acp_release, resolve_antigravity_acp_status,
+    ANTIGRAVITY_MIN_ACP_VERSION, ANTIGRAVITY_PINNED_VERSION, AntigravityAcpInstallOptions,
+    AntigravityProxyAuth, AntigravityRuntimeMode, antigravity_acp_override_configured,
+    antigravity_adc_requested, antigravity_runtime_mode, build_antigravity_acp_spawn_env,
+    discover_system_antigravity_acp, install_antigravity_acp, prepare_antigravity_gemini_dir,
+    resolve_antigravity_acp_home, resolve_antigravity_acp_release, resolve_antigravity_acp_status,
     resolve_antigravity_gemini_dir, update_managed_antigravity_acp, version_is_older,
 };
 
@@ -144,12 +144,13 @@ pub(crate) async fn ensure_antigravity_acp_runtime_command(
     if status.available {
         let installed = status.version.clone().unwrap_or_default();
         let mut target = status.pinned_version.clone();
-        // Refresh the official manifest when the cached copy has aged out so a long-lived
-        // install still tracks upstream instead of freezing at the last check.
+        // Resolve the target release when it is unknown or differs from the install. The official
+        // source answers from the release pinned in this build; a custom manifest is re-read once
+        // its cached copy ages out so a long-lived install still tracks it.
         if !installer::antigravity_version_pinned(env)
             && (target.is_none()
                 || status.pin_matches_current == Some(false)
-                || installer::antigravity_manifest_is_stale(cowork_home_dir))
+                || installer::antigravity_manifest_is_stale(cowork_home_dir, opts))
         {
             match resolve_antigravity_acp_release(cowork_home_dir, opts).await {
                 Ok(release) => target = Some(release.version),

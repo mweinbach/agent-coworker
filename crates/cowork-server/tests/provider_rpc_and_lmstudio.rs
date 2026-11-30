@@ -793,10 +793,10 @@ async fn serves_all_17_provider_rpc_routes_and_3_openai_native_connector_routes(
     .await;
     assert_eq!(agy_rt_st["result"]["provider"], "antigravity-acp");
     assert_eq!(agy_rt_st["result"]["status"]["source"], "missing");
-    // Antigravity follows the latest release in the official manifest rather than a pinned
-    // version; with no manifest cached yet there is nothing to report.
-    assert!(
-        agy_rt_st["result"]["status"]["pinnedVersion"].is_null(),
+    // The official source installs only the release pinned in this build.
+    assert_eq!(
+        agy_rt_st["result"]["status"]["pinnedVersion"],
+        cowork_providers::antigravity_acp::ANTIGRAVITY_PINNED_VERSION,
         "{agy_rt_st}"
     );
 

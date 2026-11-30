@@ -242,7 +242,8 @@ async fn antigravity_acp_installer_verifies_sha512_extracts_and_fails_closed() {
     };
     let artifact_url = format!("http://127.0.0.1:{port}{artifact_path}");
     let manifest_path = format!("/manifests/{platform_key}.json");
-    // The manifest is the single source of truth for version, URL, and digest: no repo-side pin.
+    // A custom manifest base (operator override) is the source of version, URL, and digest; the
+    // official source uses the release pinned in the installer instead (see its unit tests).
     let release_version = "1.5.19";
     let manifest_body = json!({
         "version": release_version,
@@ -301,6 +302,11 @@ async fn antigravity_acp_installer_verifies_sha512_extracts_and_fails_closed() {
     status_env.insert(
         "PATH".to_owned(),
         tmp.path().join("empty-path").display().to_string(),
+    );
+    // Status follows the same custom source the installs below use.
+    status_env.insert(
+        "COWORK_ANTIGRAVITY_MANIFEST_BASE_URL".to_owned(),
+        format!("http://127.0.0.1:{port}"),
     );
 
     let opts = AntigravityAcpInstallOptions {

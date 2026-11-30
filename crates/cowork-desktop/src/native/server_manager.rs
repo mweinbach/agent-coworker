@@ -1209,6 +1209,44 @@ impl ServerManager {
         Ok(())
     }
 
+    /// Shuts down `workspace_id`'s server if it is still serving the mobile H3 endpoint.
+    ///
+    /// Turning Remote Access off normally restarts the server without the endpoint, but a
+    /// restart checks the workspace directory before it touches the running server, so it
+    /// fails while that directory is moved, deleted or unreachable. This never looks at the
+    /// directory: closing the endpoint must not depend on it.
+    ///
+    /// Returns `Ok(true)` when it shut a server down, `Ok(false)` when no live server for the
+    /// workspace serves the endpoint, and an error when the server is still running after the
+    /// shutdown attempt. A server that did not exit stays registered so a retry can find it.
+    pub async fn shut_down_mobile_h3_server(&self, workspace_id: &str) -> Result<bool, String> {
+        assert_safe_id(workspace_id, "workspaceId").map_err(|e| e.to_string())?;
+        let op_lock = self.workspace_lock(workspace_id);
+        let _op_guard = op_lock.lock().await;
+
+        let handle = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.servers.get(workspace_id) {
+                Some(h) if h.has_mobile_h3 && !h.exited.load(Ordering::Acquire) => h.clone(),
+                _ => return Ok(false),
+            }
+        };
+        handle.suppressed_exit.store(true, Ordering::Release);
+        Self::graceful_kill_handle(&handle).await;
+        if !handle.exited.load(Ordering::Acquire) {
+            return Err("The workspace server serving Remote Access did not stop.".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .servers
+            .get(workspace_id)
+            .is_some_and(|h| h.instance_id == handle.instance_id)
+        {
+            state.servers.remove(workspace_id);
+        }
+        Ok(true)
+    }
+
     /// Stops all active and pending workspace servers during application shutdown.
     pub async fn stop_all(&self) {
         let locks: Vec<Arc<tokio::sync::Mutex<()>>> = {
@@ -1345,6 +1383,15 @@ impl ServerManager {
             .collect();
 
         ServerManagerDiagnostics { workspaces }
+    }
+
+    /// Whether a live server for `workspace_id` is serving the Remote Access endpoint.
+    pub fn has_live_mobile_h3_server(&self, workspace_id: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .servers
+            .get(workspace_id)
+            .is_some_and(|h| h.has_mobile_h3 && !h.exited.load(Ordering::Acquire))
     }
 
     /// Returns a currently running workspace target `(workspace_id, workspace_path, yolo)`,
@@ -1722,6 +1769,68 @@ impl ServerManager {
         state.servers.insert(workspace_id.to_string(), handle);
     }
 
+    /// Registers a fake running server for `workspace_id` without spawning a process. Its
+    /// stdin is a real pipe, so the cooperative EOF shutdown reaches it; it exits on EOF only
+    /// when `exits_on_stdin_eof` is set, and never on the forced-kill signal.
+    #[cfg(test)]
+    pub(crate) fn insert_test_server_process(
+        &self,
+        workspace_id: &str,
+        workspace_path: PathBuf,
+        mobile_h3: Option<Value>,
+        exits_on_stdin_eof: bool,
+    ) -> TestServerProcess {
+        use std::io::Read;
+
+        let (mut reader, writer) = std::io::pipe().expect("create fake server stdin pipe");
+        #[cfg(unix)]
+        let std_stdin = std::process::ChildStdin::from(std::os::fd::OwnedFd::from(writer));
+        #[cfg(windows)]
+        let std_stdin =
+            std::process::ChildStdin::from(std::os::windows::io::OwnedHandle::from(writer));
+        let stdin = ChildStdin::from_std(std_stdin).expect("wrap fake server stdin");
+
+        let process = TestServerProcess {
+            exited: Arc::new(AtomicBool::new(false)),
+            exited_notify: Arc::new(Notify::new()),
+            saw_stdin_eof: Arc::new(AtomicBool::new(false)),
+        };
+        {
+            let process = process.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+                process.saw_stdin_eof.store(true, Ordering::Release);
+                if exits_on_stdin_eof {
+                    process.exit_now();
+                }
+            });
+        }
+
+        let (kill_tx, _kill_rx) = tokio::sync::oneshot::channel();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let instance_id = state.next_instance_id;
+        state.next_instance_id += 1;
+        let handle = Arc::new(RunningServerHandle {
+            instance_id,
+            workspace_path,
+            stdin: Mutex::new(Some(stdin)),
+            kill_tx: Mutex::new(Some(kill_tx)),
+            ws_url: "ws://127.0.0.1:9/ws?coworkBrowserToken=tok-ws".into(),
+            port: 9,
+            browser_access_token: Some("tok-ws".into()),
+            yolo: false,
+            has_mobile_h3: mobile_h3.is_some(),
+            mobile_h3: Mutex::new(mobile_h3),
+            feature_flag_fingerprint: WorkspaceServerFeatureFlags::default().fingerprint(),
+            suppressed_exit: Arc::new(AtomicBool::new(false)),
+            exited: process.exited.clone(),
+            exited_notify: process.exited_notify.clone(),
+        });
+        state.servers.insert(workspace_id.to_string(), handle);
+        process
+    }
+
     async fn graceful_kill_handle(handle: &RunningServerHandle) {
         // Close private stdin pipe first so cowork-server shuts down cooperatively on EOF.
         {
@@ -1796,6 +1905,33 @@ impl ServerManager {
     }
 }
 
+/// Control side of a fake server registered with
+/// [`ServerManager::insert_test_server_process`].
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestServerProcess {
+    exited: Arc<AtomicBool>,
+    exited_notify: Arc<Notify>,
+    saw_stdin_eof: Arc<AtomicBool>,
+}
+
+#[cfg(test)]
+impl TestServerProcess {
+    pub(crate) fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn saw_stdin_eof(&self) -> bool {
+        self.saw_stdin_eof.load(Ordering::Acquire)
+    }
+
+    /// Makes the fake process exit now, as a stuck process that finally dies would.
+    pub(crate) fn exit_now(&self) {
+        self.exited.store(true, Ordering::Release);
+        self.exited_notify.notify_waiters();
+    }
+}
+
 fn with_recent_output(message: String, recent_lines: &[String]) -> String {
     if recent_lines.is_empty() {
         message
@@ -1807,6 +1943,49 @@ fn with_recent_output(message: String, recent_lines: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutting_down_mobile_h3_server_ignores_workspace_directory_and_plain_servers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = ServerManager::new(
+            ServerManagerRuntime {
+                user_data_dir: tmp.path().to_path_buf(),
+                resources_dir: None,
+                current_exe_dir: None,
+                repo_root: None,
+                is_packaged: false,
+            },
+            None,
+            None,
+        );
+        let missing_dir = tmp.path().join("deleted");
+        let plain = manager.insert_test_server_process("ws-plain", missing_dir.clone(), None, true);
+        let h3 = manager.insert_test_server_process(
+            "ws-h3",
+            missing_dir,
+            Some(json!({ "url": "https://relay.example" })),
+            true,
+        );
+
+        assert_eq!(
+            manager.shut_down_mobile_h3_server("ws-plain").await,
+            Ok(false)
+        );
+        assert!(
+            !plain.saw_stdin_eof(),
+            "a server without the endpoint is left alone"
+        );
+        assert!(manager.running_workspace_target("ws-plain").is_some());
+
+        assert_eq!(manager.shut_down_mobile_h3_server("ws-h3").await, Ok(true));
+        assert!(h3.has_exited());
+        assert!(manager.running_workspace_target("ws-h3").is_none());
+        assert_eq!(manager.shut_down_mobile_h3_server("ws-h3").await, Ok(false));
+        assert_eq!(
+            manager.shut_down_mobile_h3_server("missing").await,
+            Ok(false)
+        );
+    }
 
     #[test]
     fn parses_listening_and_bootstrap_stdout_events() {

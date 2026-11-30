@@ -373,6 +373,12 @@ impl RemoteAccessBridge {
     }
 
     pub fn on_server_exited(&self, workspace_id: &str) {
+        // Callers also report a start or stop that failed, which can leave the previous server
+        // running with its endpoint open. Ownership follows the endpoint, not the report: while
+        // a live server still serves it, Remote Access stays on and Stop can still find it.
+        if self.server_manager.has_live_mobile_h3_server(workspace_id) {
+            return;
+        }
         let next_emit = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.active_workspace_id.as_deref() == Some(workspace_id) {
@@ -439,26 +445,26 @@ impl RemoteAccessBridge {
         }
 
         if !enabled {
-            let active_ws = {
+            let active_ws = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_workspace_id
+                .clone();
+            if let Some(ws_id) = active_ws {
+                if let Err(err) = self
+                    .close_endpoint(&ws_id, feature_flags, privacy_telemetry)
+                    .await
+                {
+                    // The endpoint may still be live: keep the owner so another Stop can
+                    // reach it, and keep reporting it as running alongside the error.
+                    self.emit_error(true, &err);
+                    return;
+                }
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.active_workspace_id.take()
-            };
-            if let Some(ws_id) = active_ws
-                && let Some((_, path, yolo)) = self.server_manager.running_workspace_target(&ws_id)
-            {
-                let _ = self
-                    .server_manager
-                    .start_workspace_server(StartWorkspaceServerOptions {
-                        workspace_id: ws_id,
-                        workspace_path: path,
-                        yolo,
-                        force_restart: false,
-                        mobile_h3: Some(false),
-                        rotate_mobile_h3_tls: false,
-                        feature_flags,
-                        privacy_telemetry,
-                    })
-                    .await;
+                if guard.active_workspace_id.as_deref() == Some(ws_id.as_str()) {
+                    guard.active_workspace_id = None;
+                }
             }
             self.publish_state(RemoteAccessState {
                 available: true,
@@ -481,6 +487,74 @@ impl RemoteAccessBridge {
 
         self.start_or_rotate(ws_id, path, yolo, false, feature_flags, privacy_telemetry)
             .await;
+    }
+
+    /// Closes the mobile H3 endpoint of `workspace_id`'s server. It restarts the server
+    /// without the endpoint and, when that restart cannot run (for example because the
+    /// workspace directory was moved or deleted), shuts the server down instead. Returns an
+    /// error only while a server serving the endpoint is still running.
+    async fn close_endpoint(
+        &self,
+        workspace_id: &str,
+        feature_flags: WorkspaceServerFeatureFlags,
+        privacy_telemetry: Option<PrivacyTelemetrySettings>,
+    ) -> Result<(), String> {
+        let restart_error = match self.server_manager.running_workspace_target(workspace_id) {
+            Some((_, path, yolo)) => self
+                .server_manager
+                .start_workspace_server(StartWorkspaceServerOptions {
+                    workspace_id: workspace_id.to_string(),
+                    workspace_path: path,
+                    yolo,
+                    force_restart: false,
+                    mobile_h3: Some(false),
+                    rotate_mobile_h3_tls: false,
+                    feature_flags,
+                    privacy_telemetry,
+                })
+                .await
+                .err(),
+            None => None,
+        };
+        if let Some(err) = &restart_error
+            && let Some(logger) = &self.logger
+        {
+            let meta = json!({ "workspaceId": workspace_id, "error": err });
+            logger.write(
+                LocalLogFileName::Server,
+                LocalLogLevel::Warn,
+                "remote-access",
+                "failed to restart workspace server without mobile H3",
+                Some(&meta),
+            );
+        }
+
+        if let Err(err) = self
+            .server_manager
+            .shut_down_mobile_h3_server(workspace_id)
+            .await
+        {
+            let detail = restart_error.map(|e| format!(" {e}")).unwrap_or_default();
+            return Err(format!(
+                "Remote Access could not be turned off: {err}{detail}"
+            ));
+        }
+
+        // The restart failed and no server is left for the workspace: say so, as a failed
+        // start does, so the workspace does not keep showing a server that is gone.
+        if let Some(message) = restart_error
+            && self
+                .server_manager
+                .running_workspace_target(workspace_id)
+                .is_none()
+        {
+            (self.emit)(StoreEvent::ServerExited {
+                workspace_id: workspace_id.to_string(),
+                code: None,
+                message: Some(message),
+            });
+        }
+        Ok(())
     }
 
     pub async fn rotate_session(
@@ -1091,6 +1165,241 @@ mod tests {
 
         bridge.stop_polling();
         server_task.abort();
+    }
+
+    fn test_server_manager(user_data_dir: &std::path::Path) -> ServerManager {
+        ServerManager::new(
+            crate::native::server_manager::ServerManagerRuntime {
+                user_data_dir: user_data_dir.to_path_buf(),
+                resources_dir: None,
+                current_exe_dir: None,
+                repo_root: None,
+                is_packaged: false,
+            },
+            None,
+            None,
+        )
+    }
+
+    fn test_mobile_h3() -> Value {
+        json!({
+            "url": "https://relay.example",
+            "ticket": "cowork://pair/xyz",
+            "adminToken": "adm-stop",
+            "trustedDevices": [],
+        })
+    }
+
+    /// A bridge that records every event it emits and owns Remote Access for `ws-1`.
+    fn running_test_bridge(
+        manager: ServerManager,
+    ) -> (RemoteAccessBridge, Arc<Mutex<Vec<StoreEvent>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let bridge = RemoteAccessBridge::new(
+            manager,
+            None,
+            Arc::new(move |ev| sink.lock().unwrap().push(ev)),
+            true,
+        )
+        .with_poll_interval(Duration::from_secs(600));
+        bridge.on_server_started("ws-1", Some(&test_mobile_h3()));
+        assert!(bridge.current_state().running);
+        (bridge, events)
+    }
+
+    fn remote_access_owner(bridge: &RemoteAccessBridge) -> Option<String> {
+        bridge.state.lock().unwrap().active_workspace_id.clone()
+    }
+
+    #[tokio::test]
+    async fn stop_shuts_down_remote_access_server_when_workspace_directory_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("moved-away");
+        let manager = test_server_manager(tmp.path());
+        let server = manager.insert_test_server_process(
+            "ws-1",
+            workspace.clone(),
+            Some(test_mobile_h3()),
+            true,
+        );
+        let (bridge, events) = running_test_bridge(manager.clone());
+        assert!(!workspace.exists());
+
+        bridge
+            .set_enabled(false, WorkspaceServerFeatureFlags::default(), None)
+            .await;
+
+        assert!(
+            server.saw_stdin_eof() && server.has_exited(),
+            "the server serving the endpoint must be shut down"
+        );
+        assert!(manager.running_workspace_target("ws-1").is_none());
+        let state = bridge.current_state();
+        assert!(!state.running);
+        assert_eq!(state.error, None);
+        assert_eq!(remote_access_owner(&bridge), None);
+        let exited = events.lock().unwrap().iter().find_map(|ev| match ev {
+            StoreEvent::ServerExited {
+                workspace_id,
+                message,
+                ..
+            } if workspace_id == "ws-1" => message.clone(),
+            _ => None,
+        });
+        assert!(
+            exited.is_some_and(|m| m.contains("unavailable")),
+            "the workspace must learn its server is gone and why"
+        );
+    }
+
+    /// A failed start or stop is reported through `on_server_exited` even though the previous
+    /// server, and its endpoint, may still be running.
+    #[tokio::test]
+    async fn a_failed_start_or_stop_keeps_ownership_while_the_endpoint_is_still_served() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = test_server_manager(tmp.path());
+        let server = manager.insert_test_server_process(
+            "ws-1",
+            tmp.path().join("moved-away"),
+            Some(test_mobile_h3()),
+            true,
+        );
+        let (bridge, _events) = running_test_bridge(manager.clone());
+
+        bridge.on_server_exited("ws-1");
+        assert!(
+            bridge.current_state().running,
+            "the endpoint is still open, so Remote Access is still on"
+        );
+        assert_eq!(remote_access_owner(&bridge).as_deref(), Some("ws-1"));
+
+        // Stop can still find the endpoint and close it.
+        bridge
+            .set_enabled(false, WorkspaceServerFeatureFlags::default(), None)
+            .await;
+        assert!(server.has_exited());
+        assert!(!bridge.current_state().running);
+        assert_eq!(remote_access_owner(&bridge), None);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_really_exited_releases_remote_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = test_server_manager(tmp.path());
+        let server = manager.insert_test_server_process(
+            "ws-1",
+            tmp.path().join("ws"),
+            Some(test_mobile_h3()),
+            true,
+        );
+        let (bridge, _events) = running_test_bridge(manager.clone());
+
+        server.exit_now();
+        bridge.on_server_exited("ws-1");
+        assert!(!bridge.current_state().running);
+        assert_eq!(remote_access_owner(&bridge), None);
+    }
+
+    #[tokio::test]
+    async fn stop_keeps_remote_access_running_with_error_when_server_does_not_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = test_server_manager(tmp.path());
+        // A server that ignores both stdin EOF and the forced kill.
+        let server = manager.insert_test_server_process(
+            "ws-1",
+            tmp.path().join("moved-away"),
+            Some(test_mobile_h3()),
+            false,
+        );
+        let (bridge, _events) = running_test_bridge(manager.clone());
+
+        bridge
+            .set_enabled(false, WorkspaceServerFeatureFlags::default(), None)
+            .await;
+
+        assert!(server.saw_stdin_eof() && !server.has_exited());
+        let state = bridge.current_state();
+        assert!(
+            state.running,
+            "must not report stopped while the endpoint is live"
+        );
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("could not be turned off")),
+            "unexpected error: {:?}",
+            state.error
+        );
+        assert_eq!(remote_access_owner(&bridge).as_deref(), Some("ws-1"));
+        assert!(manager.running_workspace_target("ws-1").is_some());
+
+        // Once the server is finally gone, a second Stop still finds it and finishes.
+        server.exit_now();
+        bridge
+            .set_enabled(false, WorkspaceServerFeatureFlags::default(), None)
+            .await;
+        let state = bridge.current_state();
+        assert!(!state.running);
+        assert_eq!(state.error, None);
+        assert_eq!(remote_access_owner(&bridge), None);
+    }
+
+    #[tokio::test]
+    async fn stop_with_workspace_directory_present_restarts_without_remote_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let manager = test_server_manager(tmp.path());
+        let server =
+            manager.insert_test_server_process("ws-1", workspace, Some(test_mobile_h3()), true);
+        let (bridge, _events) = running_test_bridge(manager.clone());
+
+        bridge
+            .set_enabled(false, WorkspaceServerFeatureFlags::default(), None)
+            .await;
+
+        // The restart replaces the server; whether a new one could spawn here or not, the
+        // one serving the endpoint is gone and Remote Access reports stopped.
+        assert!(server.has_exited());
+        let state = bridge.current_state();
+        assert!(!state.running);
+        assert_eq!(state.error, None);
+        assert_eq!(remote_access_owner(&bridge), None);
+    }
+
+    #[tokio::test]
+    async fn start_enables_remote_access_on_the_running_workspace_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let manager = test_server_manager(tmp.path());
+        let server = manager.insert_test_server_process(
+            "ws-1",
+            workspace.clone(),
+            Some(test_mobile_h3()),
+            true,
+        );
+        let bridge = RemoteAccessBridge::new(manager, None, Arc::new(|_| {}), true)
+            .with_poll_interval(Duration::from_secs(600));
+        bridge.sync_catalog(
+            true,
+            Some("ws-1"),
+            &[("ws-1".to_string(), workspace, false)],
+        );
+
+        bridge
+            .set_enabled(true, WorkspaceServerFeatureFlags::default(), None)
+            .await;
+
+        let state = bridge.current_state();
+        assert!(state.running);
+        assert_eq!(state.pairing_url.as_deref(), Some("cowork://pair/xyz"));
+        assert_eq!(state.error, None);
+        assert_eq!(remote_access_owner(&bridge).as_deref(), Some("ws-1"));
+        assert!(!server.saw_stdin_eof(), "the running server is reused");
+        bridge.stop_polling();
     }
 
     #[test]

@@ -47,6 +47,8 @@ const CALL_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 const CALL_HARD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// The longest a task-backed call is followed before it is given up (and cancelled).
 const TASK_HARD_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long a `tasks/cancel` may take before the cancel counts as unconfirmed.
+const TASK_CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Poll interval for a task that suggests none, and the bounds applied to its suggestion.
 const DEFAULT_TASK_POLL: Duration = Duration::from_secs(1);
 const MIN_TASK_POLL: Duration = Duration::from_millis(100);
@@ -1157,6 +1159,12 @@ impl McpConnection {
         } else {
             self.follow_modern_task(created, ctx, cancel).await
         };
+        // The record stays in `cancel` while an overdue task is cancelled, so a call dropped
+        // meanwhile still cancels it on drop (and keeps the record unless that is confirmed).
+        let outcome = match outcome {
+            Err(TaskError::Overdue(task_id)) => Err(self.cancel_overdue_task(&task_id, ctx).await),
+            other => other,
+        };
         let record = cancel.record.take();
         match outcome {
             Ok(result) => {
@@ -1172,6 +1180,51 @@ impl McpConnection {
                 Err(message)
             }
             Err(TaskError::Interrupted(message)) => Err(message),
+            // Resolved by the cancel above; were one left, its record would be kept.
+            Err(TaskError::Overdue(task_id)) => Err(task_overdue(&self.server_name, &task_id)),
+        }
+    }
+
+    /// Asks the server to cancel a task; `Ok` only when it confirms the task is over.
+    async fn cancel_task(&self, task_id: &str, ctx: &McpCallContext) -> Result<(), String> {
+        let answer = tokio::time::timeout(
+            TASK_CANCEL_TIMEOUT,
+            self.send(
+                "tasks/cancel",
+                Some(json!({ "taskId": task_id })),
+                ctx,
+                &RequestOptions::default(),
+            ),
+        )
+        .await;
+        match answer {
+            Ok(Ok(answer)) => match TaskState::parse(&answer).map(|state| state.status) {
+                // An answer that is not a task (an empty result), or a task that is over.
+                None | Some(TaskStatus::Cancelled | TaskStatus::Failed) => Ok(()),
+                // Finished first: its result is still there for a repeated call to fetch.
+                Some(TaskStatus::Completed) => Err("it completed first".to_owned()),
+                Some(TaskStatus::Working | TaskStatus::InputRequired) => {
+                    Err("the server reports it still running".to_owned())
+                }
+            },
+            Ok(Err(err)) => Err(describe_error(&self.server_name, &err)),
+            Err(_) => Err(format!(
+                "no answer within {}s",
+                TASK_CANCEL_TIMEOUT.as_secs()
+            )),
+        }
+    }
+
+    /// A task still running at [`TASK_HARD_TIMEOUT`] is cancelled. Only a cancel the server
+    /// confirms ends it (and drops its record); otherwise the task may go on running, so the
+    /// record stays and repeating the call resumes the task instead of starting the work again.
+    async fn cancel_overdue_task(&self, task_id: &str, ctx: &McpCallContext) -> TaskError {
+        let overdue = task_overdue(&self.server_name, task_id);
+        match self.cancel_task(task_id, ctx).await {
+            Ok(()) => TaskError::Ended(format!("{overdue}; it was cancelled.")),
+            Err(reason) => TaskError::Interrupted(format!(
+                "{overdue}, and could not be cancelled ({reason}). The task may still be running; it was kept, so repeating this call resumes it instead of starting the work again."
+            )),
         }
     }
 
@@ -1237,7 +1290,7 @@ impl McpConnection {
             )
         })?;
         cancel.task_id = Some(state.task_id.clone());
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         loop {
             match state.status {
                 TaskStatus::Completed => {
@@ -1283,7 +1336,7 @@ impl McpConnection {
                 TaskStatus::Working => self.wait_for_task(&state).await,
             }
             if started.elapsed() > TASK_HARD_TIMEOUT {
-                return Err(task_overdue(&self.server_name, &state.task_id).into());
+                return Err(TaskError::Overdue(state.task_id));
             }
             let polled = self
                 .task_poll(
@@ -1312,7 +1365,7 @@ impl McpConnection {
             )
         })?;
         cancel.task_id = Some(state.task_id.clone());
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         loop {
             match state.status {
                 TaskStatus::Working => self.wait_for_task(&state).await,
@@ -1346,7 +1399,7 @@ impl McpConnection {
                 }
             }
             if started.elapsed() > TASK_HARD_TIMEOUT {
-                return Err(task_overdue(&self.server_name, &state.task_id).into());
+                return Err(TaskError::Overdue(state.task_id));
             }
             let polled = self
                 .task_poll(
@@ -1433,22 +1486,11 @@ impl Drop for CancelOnDrop {
             .filter(|id| *id != 0);
         let ctx = self.ctx.clone();
         runtime.spawn(async move {
-            if let Some(task_id) = task_id {
-                let cancelled = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    conn.send(
-                        "tasks/cancel",
-                        Some(json!({ "taskId": task_id })),
-                        &ctx,
-                        &RequestOptions::default(),
-                    ),
-                )
-                .await;
-                if matches!(cancelled, Ok(Ok(_)))
-                    && let Some(record) = record
-                {
-                    record.store.forget(&record.key, &record.task_id);
-                }
+            if let Some(task_id) = task_id
+                && conn.cancel_task(&task_id, &ctx).await.is_ok()
+                && let Some(record) = record
+            {
+                record.store.forget(&record.key, &record.task_id);
             }
             if let Some(id) = request_id
                 && conn.transport.sends_cancel_notifications()
@@ -1475,11 +1517,14 @@ struct TaskRecord {
 
 /// Why following a task stopped short of its result.
 enum TaskError {
-    /// The task is over (failed, cancelled, given up, unknown to its server): drop its record.
+    /// The task is over (failed, cancelled, unknown to its server): drop its record.
     Ended(String),
     /// The server could not be asked (unreachable, failing, a malformed answer): the task may
     /// still be running, so its record stays for the call to resume.
     Interrupted(String),
+    /// The task (this id) was still running at [`TASK_HARD_TIMEOUT`]: it is cancelled, and
+    /// becomes `Ended` only if the server confirms that, else `Interrupted`.
+    Overdue(String),
 }
 
 impl From<String> for TaskError {
@@ -2351,5 +2396,230 @@ mod host_registry_tests {
             .unwrap()
             .unwrap();
         assert_eq!(seen, Some("b".to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod overdue_task_tests {
+    use super::*;
+
+    /// What the server answers to `tasks/cancel`.
+    #[derive(Clone, Copy)]
+    enum CancelAnswer {
+        Confirmed,
+        Fails,
+    }
+
+    /// An in-process server with one tool, `build`, that always runs as task `t1`. `tasks/get`
+    /// reports whatever `status` is set to.
+    struct TaskServer {
+        legacy: bool,
+        cancel: CancelAnswer,
+        status: Mutex<&'static str>,
+        methods: Mutex<Vec<String>>,
+    }
+
+    impl TaskServer {
+        fn task(&self, status: &str) -> Value {
+            let mut task = json!({ "taskId": "t1", "status": status, "createdAt": "x",
+                                   "lastUpdatedAt": "x" });
+            if self.legacy {
+                task["ttl"] = json!(86_400_000);
+                task["pollInterval"] = json!(60_000);
+            } else {
+                task["ttlMs"] = json!(86_400_000);
+                task["pollIntervalMs"] = json!(60_000);
+                task["resultType"] = json!("complete");
+                if status == "completed" {
+                    task["result"] = json!({ "resultType": "complete",
+                                             "content": [{ "type": "text", "text": "built" }] });
+                }
+            }
+            task
+        }
+
+        fn count(&self, method: &str) -> usize {
+            self.methods.lock().iter().filter(|m| *m == method).count()
+        }
+    }
+
+    #[async_trait]
+    impl RpcTransport for TaskServer {
+        async fn request_raw(
+            &self,
+            method: &str,
+            _params: Option<Value>,
+            _opts: &RequestOptions,
+        ) -> Result<Value, TransportError> {
+            self.methods.lock().push(method.to_owned());
+            let rpc_error = |code, message: &str| {
+                Err(TransportError::Rpc(RpcError {
+                    code,
+                    message: message.to_owned(),
+                    data: None,
+                }))
+            };
+            match method {
+                "server/discover" => Ok(json!({
+                    "resultType": "complete",
+                    "supportedVersions": [LATEST_PROTOCOL_VERSION],
+                    "capabilities": { "tools": {},
+                                      "extensions": { "io.modelcontextprotocol/tasks": {} } },
+                })),
+                "initialize" => Ok(json!({
+                    "protocolVersion": LEGACY_PROTOCOL_VERSIONS[0],
+                    "capabilities": { "tools": {},
+                                      "tasks": { "requests": { "tools": { "call": {} } } } },
+                })),
+                "tools/list" => Ok(json!({
+                    "resultType": "complete",
+                    "tools": [{ "name": "build", "inputSchema": { "type": "object" },
+                                "execution": { "taskSupport": "optional" } }],
+                })),
+                "tools/call" if self.legacy => Ok(json!({ "task": self.task("working") })),
+                "tools/call" => {
+                    let mut created = self.task("working");
+                    created["resultType"] = json!("task");
+                    Ok(created)
+                }
+                "tasks/get" => Ok(self.task(*self.status.lock())),
+                "tasks/result" => Ok(json!({ "content": [{ "type": "text", "text": "built" }] })),
+                "tasks/cancel" => match self.cancel {
+                    CancelAnswer::Confirmed => Ok(self.task("cancelled")),
+                    CancelAnswer::Fails => {
+                        rpc_error(protocol::INTERNAL_ERROR, "cancel unavailable")
+                    }
+                },
+                _ => rpc_error(protocol::METHOD_NOT_FOUND, "Method not found"),
+            }
+        }
+
+        async fn notify(&self, _method: &str, _params: Option<Value>) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn close(&self) {}
+    }
+
+    struct Session;
+
+    #[async_trait]
+    impl McpClientHost for Session {
+        fn session_id(&self) -> Option<String> {
+            Some("conversation".to_owned())
+        }
+    }
+
+    const IDENTITY: &str = "builder\u{0}{}";
+
+    /// Connects to a [`TaskServer`] and calls `build` until the task is overdue.
+    async fn overdue_call(
+        legacy: bool,
+        cancel: CancelAnswer,
+    ) -> (
+        Arc<McpConnection>,
+        Arc<TaskServer>,
+        TaskStore,
+        String,
+        tempfile::TempDir,
+        Result<Value, String>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("mcp-tasks.json"), Arc::default());
+        let server = Arc::new(TaskServer {
+            legacy,
+            cancel,
+            status: Mutex::new("working"),
+            methods: Mutex::new(Vec::new()),
+        });
+        let (conn, _) = McpConnection::connect(
+            "builder",
+            IDENTITY.to_owned(),
+            Arc::clone(&server) as Arc<dyn RpcTransport>,
+            ClientHandler::new("builder", &ConnectOptions::default()),
+            legacy,
+            false,
+            Some(store.clone()),
+        )
+        .await
+        .unwrap();
+        let key = task_key("conversation", IDENTITY, "build", &json!({}));
+        let started = tokio::time::Instant::now();
+        let outcome = conn.call_tool_with("build", json!({}), &ctx()).await;
+        assert!(
+            started.elapsed() > TASK_HARD_TIMEOUT,
+            "followed until the deadline"
+        );
+        // Anything a dropped guard would still send has gone out by now.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        (conn, server, store, key, dir, outcome)
+    }
+
+    fn ctx() -> McpCallContext {
+        McpCallContext {
+            host: Some(Arc::new(Session)),
+        }
+    }
+
+    async fn a_confirmed_cancel_ends_the_overdue_task(legacy: bool) {
+        let (_conn, server, store, key, _dir, outcome) =
+            overdue_call(legacy, CancelAnswer::Confirmed).await;
+        let err = outcome.unwrap_err();
+        assert!(err.contains("did not finish within 2 hours"), "{err}");
+        assert!(err.contains("it was cancelled"), "{err}");
+        assert_eq!(
+            server.count("tasks/cancel"),
+            1,
+            "the task was cancelled once"
+        );
+        assert!(store.find(&key).is_none(), "its record is gone");
+    }
+
+    async fn an_unconfirmed_cancel_keeps_the_overdue_task_to_resume(legacy: bool) {
+        let (conn, server, store, key, _dir, outcome) =
+            overdue_call(legacy, CancelAnswer::Fails).await;
+        let err = outcome.unwrap_err();
+        assert!(err.contains("could not be cancelled"), "{err}");
+        assert!(err.contains("may still be running"), "{err}");
+        assert_eq!(server.count("tasks/cancel"), 1, "a cancel was attempted");
+        assert_eq!(
+            store.find(&key).map(|t| t.task_id).as_deref(),
+            Some("t1"),
+            "the record is kept"
+        );
+
+        // The task finishes later; repeating the call fetches its result instead of starting
+        // the work again.
+        *server.status.lock() = "completed";
+        let result = conn
+            .call_tool_with("build", json!({}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "built");
+        assert_eq!(server.count("tools/call"), 1, "the work was started once");
+        assert!(
+            store.find(&key).is_none(),
+            "the finished task's record is gone"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmed_cancel_ends_an_overdue_task() {
+        a_confirmed_cancel_ends_the_overdue_task(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmed_cancel_ends_an_overdue_legacy_task() {
+        a_confirmed_cancel_ends_the_overdue_task(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_cancel_keeps_an_overdue_task_to_resume() {
+        an_unconfirmed_cancel_keeps_the_overdue_task_to_resume(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_cancel_keeps_an_overdue_legacy_task_to_resume() {
+        an_unconfirmed_cancel_keeps_the_overdue_task_to_resume(true).await;
     }
 }

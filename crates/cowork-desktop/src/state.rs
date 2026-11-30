@@ -262,7 +262,34 @@ pub(crate) struct PendingCanvasRpc {
     pub edit_revision: u64,
     pub target_path: Option<String>,
     pub submitted_content: Option<String>,
-    pub preserved_draft: Option<String>,
+    pub preserved_draft: Option<PreservedCanvasDraft>,
+}
+
+/// An unsaved Canvas draft carried across a replacement `document/open` (rename reopen or a
+/// retry after a failed open). The new server session adopts whatever revision is on disk,
+/// so the client must decide whether the content it reads back is safe to save over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreservedCanvasDraft {
+    pub draft: String,
+    /// Disk content the draft was edited from.
+    pub baseline: String,
+    /// Content of our own saves that were still in flight when the session was replaced;
+    /// reading one of them back is not an external edit.
+    pub in_flight_saves: Vec<String>,
+    /// Set when the draft was already in conflict with an external edit.
+    pub conflict_message: Option<String>,
+}
+
+impl PreservedCanvasDraft {
+    /// Whether reopened `content` holds changes the draft was not based on, so saving the
+    /// draft would silently discard them.
+    fn conflicts_with(&self, content: &str) -> bool {
+        if self.draft == content {
+            return false;
+        }
+        self.conflict_message.is_some()
+            || (content != self.baseline && !self.in_flight_saves.iter().any(|s| s == content))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3924,11 +3951,35 @@ impl AppState {
         }
     }
 
+    /// Captures `prev`'s unsaved draft together with what it needs to detect, after a
+    /// replacement open, that the file changed underneath it. Call before dropping `prev`'s
+    /// pending RPCs.
+    fn preserve_canvas_draft(&self, prev: &CanvasDocumentSession) -> PreservedCanvasDraft {
+        let in_flight_saves = self
+            .pending_canvas_rpcs
+            .values()
+            .filter(|pending| {
+                pending.generation == prev.generation && pending.document_id == prev.document_id
+            })
+            .filter_map(|pending| pending.submitted_content.clone())
+            .collect();
+        let conflict_message = match &prev.status {
+            CanvasDocumentStatus::Conflict { message, .. } => Some(message.clone()),
+            _ => None,
+        };
+        PreservedCanvasDraft {
+            draft: prev.draft_content.clone(),
+            baseline: prev.disk_content.clone(),
+            in_flight_saves,
+            conflict_message,
+        }
+    }
+
     fn reopen_canvas_document_after_rename(&mut self, new_path: String) {
         let Some(prev) = self.canvas_document.take() else {
             return;
         };
-        let preserved_draft = prev.dirty().then(|| prev.draft_content.clone());
+        let preserved_draft = prev.dirty().then(|| self.preserve_canvas_draft(&prev));
         let preserved_edit_revision = if preserved_draft.is_some() {
             prev.edit_revision.max(1)
         } else {
@@ -3961,7 +4012,10 @@ impl AppState {
             generation,
             path: resolved_path.clone(),
             disk_content: prev.disk_content,
-            draft_content: preserved_draft.clone().unwrap_or_default(),
+            draft_content: preserved_draft
+                .as_ref()
+                .map(|p| p.draft.clone())
+                .unwrap_or_default(),
             edit_revision: preserved_edit_revision,
             last_saved_edit_revision: 0,
             truncated: false,
@@ -4002,7 +4056,7 @@ impl AppState {
         };
         let preserve_failed_open_draft =
             matches!(prev.status, CanvasDocumentStatus::LoadError { .. }) && prev.dirty();
-        let preserved_draft = preserve_failed_open_draft.then(|| prev.draft_content.clone());
+        let preserved_draft = preserve_failed_open_draft.then(|| self.preserve_canvas_draft(&prev));
         let preserved_edit_revision = if preserved_draft.is_some() {
             prev.edit_revision.max(1)
         } else {
@@ -4035,7 +4089,10 @@ impl AppState {
             generation,
             path: path.clone(),
             disk_content: preserved_disk_content.unwrap_or_default(),
-            draft_content: preserved_draft.clone().unwrap_or_default(),
+            draft_content: preserved_draft
+                .as_ref()
+                .map(|p| p.draft.clone())
+                .unwrap_or_default(),
             edit_revision: preserved_edit_revision,
             last_saved_edit_revision: 0,
             truncated: false,
@@ -4188,12 +4245,16 @@ impl AppState {
         let Some(doc) = self.canvas_document.as_mut() else {
             return;
         };
+        // A conflict is resolved by Reload or Save As, never by saving over the file: after a
+        // rename reopen the server session already holds the external revision and would
+        // accept the overwrite.
         if doc.truncated
             || matches!(
                 doc.status,
                 CanvasDocumentStatus::Loading
                     | CanvasDocumentStatus::Saving
                     | CanvasDocumentStatus::LoadError { .. }
+                    | CanvasDocumentStatus::Conflict { .. }
             )
         {
             return;
@@ -4368,11 +4429,34 @@ impl AppState {
                         serde_json::from_value::<CanvasDocumentRevision>(r.clone()).ok()
                     });
                     doc.path = path;
-                    doc.disk_content = content.clone();
                     doc.truncated = truncated;
-                    doc.revision = revision;
-                    if let Some(preserved) = pending.and_then(|p| p.preserved_draft) {
-                        doc.draft_content = preserved;
+                    doc.revision = revision.clone();
+                    doc.last_poll_secs = self.now_secs;
+                    let preserved = pending.and_then(|p| p.preserved_draft);
+                    if let Some(preserved) =
+                        preserved.as_ref().filter(|p| p.conflicts_with(&content))
+                    {
+                        // The file changed under the unsaved draft. Hold the same conflict state an
+                        // ordinary revision poll produces: keep the draft's baseline so it stays
+                        // dirty, stop autosave, and let the user Reload or Save As.
+                        doc.disk_content = preserved.baseline.clone();
+                        doc.draft_content = preserved.draft.clone();
+                        doc.dirty_since_secs = None;
+                        doc.status = CanvasDocumentStatus::Conflict {
+                            message: preserved.conflict_message.clone().unwrap_or_else(|| {
+                                "The file changed on disk while you have unsaved edits.".to_string()
+                            }),
+                            current_revision: revision,
+                        };
+                        if let Some(transition) = self.pending_canvas_transition.take() {
+                            self.canvas_discard_confirm = Some(transition);
+                        }
+                        self.fail_pending_canvas_prompt();
+                        return true;
+                    }
+                    doc.disk_content = content.clone();
+                    if let Some(preserved) = preserved {
+                        doc.draft_content = preserved.draft;
                         if doc.dirty() {
                             doc.dirty_since_secs = doc.dirty_since_secs.or(Some(self.now_secs));
                         } else {
@@ -4384,7 +4468,6 @@ impl AppState {
                         doc.last_saved_edit_revision = doc.edit_revision;
                         doc.dirty_since_secs = None;
                     }
-                    doc.last_poll_secs = self.now_secs;
                     doc.status = CanvasDocumentStatus::Ready;
                     let still_dirty = doc.dirty();
                     if self.pending_canvas_transition.is_some() {
@@ -28938,6 +29021,263 @@ mod tests {
         }));
     }
 
+    /// Opens `/tmp/demo/notes.md` holding `content` at revision `fp-1` and returns the state.
+    fn canvas_rename_fixture(content: &str) -> AppState {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.now_secs = 100.0;
+        state.open_canvas_document("ws-1".to_string(), "/tmp/demo/notes.md".to_string());
+        let open_req = last_canvas_request(&state, "cowork/workspace/document/open")
+            .expect("open request")
+            .0;
+        let (document_id, generation) = {
+            let doc = state.canvas_document.as_ref().unwrap();
+            (doc.document_id.clone(), doc.generation)
+        };
+        state.apply_canvas_rpc_response(
+            open_req,
+            "cowork/workspace/document/open",
+            &json!({
+                "ok": true,
+                "document": {
+                    "documentId": document_id,
+                    "generation": generation,
+                    "path": "/tmp/demo/notes.md",
+                    "content": content,
+                    "truncated": false,
+                    "revision": { "modifiedAtMs": 1000.0, "changeTimeMs": 1000.0, "size": 8, "fingerprint": "fp-1" }
+                }
+            }),
+        );
+        assert_eq!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Ready
+        );
+        state
+    }
+
+    fn last_canvas_request(state: &AppState, wanted: &str) -> Option<(u64, Value)> {
+        state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == wanted => Some((*request_id, params.clone())),
+                _ => None,
+            })
+    }
+
+    fn edit_canvas_draft(state: &mut AppState, content: &str) {
+        let (document_id, generation) = {
+            let doc = state.canvas_document.as_ref().unwrap();
+            (doc.document_id.clone(), doc.generation)
+        };
+        state.dispatch(Action::Chat(ChatAction::UpdateCanvasDraft {
+            document_id,
+            generation,
+            content: content.to_string(),
+        }));
+    }
+
+    /// Renames the open document and answers the reopen with `disk_content` at revision `fp-2`.
+    fn rename_and_reopen_canvas(state: &mut AppState, disk_content: &str) {
+        state.apply_store_event(StoreEvent::WorkspaceEntryRenamed {
+            workspace_id: "ws-1".to_string(),
+            old_path: "/tmp/demo/notes.md".to_string(),
+            new_path: "/tmp/demo/renamed.md".to_string(),
+        });
+        let (reopen_req, params) = last_canvas_request(state, "cowork/workspace/document/open")
+            .filter(|(_, params)| params["path"] == json!("/tmp/demo/renamed.md"))
+            .expect("rename must reopen the canvas session at the new path");
+        state.apply_canvas_rpc_response(
+            reopen_req,
+            "cowork/workspace/document/open",
+            &json!({
+                "ok": true,
+                "document": {
+                    "documentId": params["documentId"],
+                    "generation": params["generation"],
+                    "path": "/tmp/demo/renamed.md",
+                    "content": disk_content,
+                    "truncated": false,
+                    "revision": { "modifiedAtMs": 2000.0, "changeTimeMs": 2000.0, "size": 14, "fingerprint": "fp-2" }
+                }
+            }),
+        );
+    }
+
+    fn canvas_save_count(state: &AppState) -> usize {
+        state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .filter(|c| {
+                matches!(c, WsCommand::SendRequest { method, .. }
+                    if method == "cowork/workspace/document/save")
+            })
+            .count()
+    }
+
+    #[test]
+    fn canvas_rename_reopen_keeps_known_conflict_and_never_autosaves_over_external_edits() {
+        let mut state = canvas_rename_fixture("original");
+        edit_canvas_draft(&mut state, "my edits");
+        // A revision poll reports an external edit while the draft is unsaved.
+        let (document_id, generation) = {
+            let doc = state.canvas_document.as_ref().unwrap();
+            (doc.document_id.clone(), doc.generation)
+        };
+        state.apply_canvas_rpc_response(
+            900,
+            "cowork/workspace/document/revision",
+            &json!({
+                "ok": true,
+                "documentId": document_id,
+                "generation": generation,
+                "revision": { "modifiedAtMs": 2000.0, "changeTimeMs": 2000.0, "size": 14, "fingerprint": "fp-2" }
+            }),
+        );
+        assert!(matches!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Conflict { .. }
+        ));
+        let saves_before = canvas_save_count(&state);
+
+        rename_and_reopen_canvas(&mut state, "external edits");
+
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.path, "/tmp/demo/renamed.md");
+        assert_eq!(doc.draft_content, "my edits");
+        assert!(doc.dirty());
+        assert!(
+            matches!(doc.status, CanvasDocumentStatus::Conflict { .. }),
+            "a conflicted draft must stay in conflict after the rename reopen, got {:?}",
+            doc.status
+        );
+        state.now_secs += 60.0;
+        state.drain_events();
+        // An explicit save (Cmd+S) must not slip past the conflict either: the reopened server
+        // session already holds the external revision, so it would accept the overwrite.
+        state.dispatch(Action::Chat(ChatAction::SaveCanvasDocument));
+        assert_eq!(
+            canvas_save_count(&state),
+            saves_before,
+            "no save may overwrite the external edits"
+        );
+        // The ordinary conflict choices still apply: Reload from disk discards the draft.
+        state.dispatch(Action::Chat(ChatAction::ReloadCanvasDocument));
+        let (reload_req, params) =
+            last_canvas_request(&state, "cowork/workspace/document/open").unwrap();
+        state.apply_canvas_rpc_response(
+            reload_req,
+            "cowork/workspace/document/open",
+            &json!({
+                "ok": true,
+                "document": {
+                    "documentId": params["documentId"],
+                    "generation": params["generation"],
+                    "path": "/tmp/demo/renamed.md",
+                    "content": "external edits",
+                    "truncated": false
+                }
+            }),
+        );
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
+        assert_eq!(doc.draft_content, "external edits");
+        assert!(!doc.dirty());
+    }
+
+    #[test]
+    fn canvas_rename_reopen_flags_external_edit_the_dirty_draft_was_not_based_on() {
+        let mut state = canvas_rename_fixture("original");
+        edit_canvas_draft(&mut state, "my edits");
+        // No poll has seen the external edit yet; the reopen is the first read of it.
+        assert_eq!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Ready
+        );
+        let saves_before = canvas_save_count(&state);
+
+        rename_and_reopen_canvas(&mut state, "external edits");
+
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.draft_content, "my edits");
+        assert!(
+            matches!(doc.status, CanvasDocumentStatus::Conflict { .. }),
+            "reopened content that differs from the draft's baseline is a conflict, got {:?}",
+            doc.status
+        );
+        state.now_secs += 60.0;
+        state.drain_events();
+        assert_eq!(
+            canvas_save_count(&state),
+            saves_before,
+            "autosave must not overwrite the external edits"
+        );
+    }
+
+    #[test]
+    fn canvas_rename_reopen_with_unchanged_disk_autosaves_the_dirty_draft() {
+        let mut state = canvas_rename_fixture("original");
+        edit_canvas_draft(&mut state, "my edits");
+
+        rename_and_reopen_canvas(&mut state, "original");
+
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
+        assert_eq!(doc.draft_content, "my edits");
+        assert!(doc.dirty());
+        let reopen_gen = doc.generation;
+        state.now_secs += 60.0;
+        state.drain_events();
+        let (_, params) = last_canvas_request(&state, "cowork/workspace/document/save")
+            .expect("the preserved draft autosaves to the renamed file");
+        assert_eq!(params["generation"], json!(reopen_gen));
+        assert_eq!(params["content"], json!("my edits"));
+    }
+
+    #[test]
+    fn canvas_rename_reopen_reading_back_an_in_flight_save_is_not_a_conflict() {
+        let mut state = canvas_rename_fixture("original");
+        edit_canvas_draft(&mut state, "my edits v1");
+        state.dispatch(Action::Chat(ChatAction::SaveCanvasDocument));
+        assert_eq!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Saving
+        );
+        edit_canvas_draft(&mut state, "my edits v2");
+
+        // The rename lands before the save's response; the file now holds our own save.
+        rename_and_reopen_canvas(&mut state, "my edits v1");
+
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
+        assert_eq!(doc.draft_content, "my edits v2");
+        assert!(doc.dirty());
+    }
+
+    #[test]
+    fn canvas_rename_reopen_of_clean_document_loads_new_content_as_ready() {
+        let mut state = canvas_rename_fixture("original");
+
+        rename_and_reopen_canvas(&mut state, "external edits");
+
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
+        assert_eq!(doc.disk_content, "external edits");
+        assert_eq!(doc.draft_content, "external edits");
+        assert!(!doc.dirty());
+    }
+
     #[test]
     fn canonical_idless_todo_entries_deserialize_in_live_events_and_snapshots() {
         let mut state = AppState::default();
@@ -31779,7 +32119,8 @@ mod tests {
             state
                 .pending_canvas_rpcs
                 .get(&retry_open_id)
-                .and_then(|pending| pending.preserved_draft.as_deref()),
+                .and_then(|pending| pending.preserved_draft.as_ref())
+                .map(|preserved| preserved.draft.as_str()),
             Some("initial + precious draft")
         );
 

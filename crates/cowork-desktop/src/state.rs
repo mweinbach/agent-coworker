@@ -817,6 +817,13 @@ pub enum ComposerSubmissionStatus {
     Failed(String),
 }
 
+impl ComposerSubmissionStatus {
+    /// Still sending, or a steer the harness accepted and may yet consume or reject.
+    fn is_unsettled(&self) -> bool {
+        matches!(self, Self::Sending(_) | Self::AcceptedSteer { .. })
+    }
+}
+
 /// Optional read-only notice banner shown inside task-owned or read-only threads.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -843,8 +850,16 @@ pub struct ThreadRuntime {
     pub active_turn_id: Option<String>,
     pub pending_turn_count: usize,
     pub pending_steer: Option<PendingSteerState>,
+    /// The newest composer submission: in flight, an accepted steer, or a retryable failure.
     #[serde(skip)]
     pub composer_submission: Option<ComposerSubmissionState>,
+    /// Earlier submissions a newer send displaced from `composer_submission` before they were
+    /// settled (still sending, or a steer the server accepted but has not yet consumed), oldest
+    /// first. A sent steer has already left the composer and has no feed item, so each entry
+    /// stays here, keyed by its client message id, until its projected user item consumes it or
+    /// a correlated rejection fails it. See [`ThreadRuntime::settle_composer_submissions`].
+    #[serde(skip)]
+    pub displaced_submissions: Vec<ComposerSubmissionState>,
     pub attachment_ingesting: bool,
     pub feed: Vec<FeedItem>,
     #[serde(skip)]
@@ -884,6 +899,7 @@ impl PartialEq for ThreadRuntime {
             && self.pending_turn_count == other.pending_turn_count
             && self.pending_steer == other.pending_steer
             && self.composer_submission == other.composer_submission
+            && self.displaced_submissions == other.displaced_submissions
             && self.attachment_ingesting == other.attachment_ingesting
             && self.feed == other.feed
             && self.pending_interactions == other.pending_interactions
@@ -911,6 +927,95 @@ impl ThreadRuntime {
             self.composer_submission.as_ref().map(|s| &s.status),
             Some(ComposerSubmissionStatus::Sending(_))
         )
+    }
+
+    /// Makes `submission` the newest composer submission. A predecessor that has not settled
+    /// (still sending, or a steer the harness accepted but has not consumed) is retained in
+    /// `displaced_submissions` until it is consumed or rejected. A failed predecessor is
+    /// retained only for an automatic send (`keep_failure`), such as the queued follow-up
+    /// flushed at turn end; the user's own send supersedes the failure banner they were
+    /// shown. A predecessor with the same client message id is the same message, resent.
+    fn claim_composer_submission(
+        &mut self,
+        submission: ComposerSubmissionState,
+        keep_failure: bool,
+    ) {
+        if let Some(prev) = self.composer_submission.take()
+            && (prev.message.client_message_id.is_none()
+                || prev.message.client_message_id != submission.message.client_message_id)
+            && (prev.status.is_unsettled() || keep_failure)
+        {
+            self.displaced_submissions.push(prev);
+        }
+        self.composer_submission = Some(submission);
+    }
+
+    /// Every tracked composer submission, oldest first (the displaced ones, then the newest).
+    fn tracked_submissions(&self) -> impl Iterator<Item = &ComposerSubmissionState> {
+        self.displaced_submissions
+            .iter()
+            .chain(self.composer_submission.as_ref())
+    }
+
+    fn tracked_submissions_mut(&mut self) -> impl Iterator<Item = &mut ComposerSubmissionState> {
+        self.displaced_submissions
+            .iter_mut()
+            .chain(self.composer_submission.as_mut())
+    }
+
+    /// Removes the oldest tracked submission matching `pred`.
+    fn remove_submission_where(
+        &mut self,
+        pred: impl Fn(&ComposerSubmissionState) -> bool,
+    ) -> Option<ComposerSubmissionState> {
+        if let Some(index) = self.displaced_submissions.iter().position(&pred) {
+            return Some(self.displaced_submissions.remove(index));
+        }
+        self.composer_submission.take_if(|sub| pred(sub))
+    }
+
+    /// Removes the tracked submission carrying `client_message_id` (its user item reached the
+    /// transcript), whatever its status.
+    fn remove_submission_by_client_id(
+        &mut self,
+        client_message_id: &str,
+    ) -> Option<ComposerSubmissionState> {
+        self.remove_submission_where(|sub| {
+            sub.message.client_message_id.as_deref() == Some(client_message_id)
+        })
+    }
+
+    /// Surfaces failed submissions in the composer's retry banner once nothing is in flight.
+    ///
+    /// While any submission is still sending or an accepted steer is unconsumed, failures wait
+    /// where they are (an interrupt rejects every queued steer before `turn/completed`, so they
+    /// all settle together). Then every failure moves into `composer_submission`; several are
+    /// joined into one message in send order (texts separated by a blank line, all attachments,
+    /// references de-duplicated) under a fresh client message id, so "Retry" resends all of
+    /// them at once and nothing typed or attached is dropped.
+    fn settle_composer_submissions(&mut self) {
+        if self.displaced_submissions.is_empty()
+            || self
+                .displaced_submissions
+                .iter()
+                .chain(self.composer_submission.as_ref())
+                .any(|sub| sub.status.is_unsettled())
+        {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let failed: Vec<ComposerSubmissionState> = self
+            .displaced_submissions
+            .drain(..)
+            .chain(self.composer_submission.take())
+            .filter(|sub| {
+                sub.message
+                    .client_message_id
+                    .as_ref()
+                    .is_none_or(|cid| seen.insert(cid.clone()))
+            })
+            .collect();
+        self.composer_submission = merge_failed_submissions(failed);
     }
 
     fn next_feed_rev(&mut self) -> u64 {
@@ -3396,6 +3501,7 @@ impl AppState {
                 || rt.active_turn_id.is_some()
                 || rt.pending_turn_count > 0
                 || rt.composer_submission.is_some()
+                || !rt.displaced_submissions.is_empty()
                 || !rt.pending_interactions.is_empty()
         }) {
             return true;
@@ -8743,10 +8849,15 @@ impl AppState {
                             text: trimmed,
                             client_message_id,
                         });
-                        rt.composer_submission = Some(ComposerSubmissionState {
-                            message: pending_msg,
-                            status: ComposerSubmissionStatus::Sending(request_id),
-                        });
+                        // An earlier accepted steer stays retained until it is consumed or
+                        // rejected: the composer is cleared and no feed item holds it.
+                        rt.claim_composer_submission(
+                            ComposerSubmissionState {
+                                message: pending_msg,
+                                status: ComposerSubmissionStatus::Sending(request_id),
+                            },
+                            false,
+                        );
                         if let Some(draft) = self.composer_drafts.get_mut(&tid) {
                             draft.text.clear();
                             draft.attachments.clear();
@@ -9368,14 +9479,26 @@ impl AppState {
         let Some(pending) = self.shift_pending_thread_message(thread_id) else {
             return;
         };
-        self.send_composer_turn(workspace_id, thread_id, pending);
+        // An automatic send: a steer that just failed at turn end stays retryable behind it.
+        self.send_composer_turn_keeping(workspace_id, thread_id, pending, true);
     }
 
     fn send_composer_turn(
         &mut self,
         workspace_id: &str,
         thread_id: &str,
+        pending: PendingThreadMessage,
+    ) {
+        self.send_composer_turn_keeping(workspace_id, thread_id, pending, false);
+    }
+
+    /// `keep_failure`: see [`ThreadRuntime::claim_composer_submission`].
+    fn send_composer_turn_keeping(
+        &mut self,
+        workspace_id: &str,
+        thread_id: &str,
         mut pending: PendingThreadMessage,
+        keep_failure: bool,
     ) {
         let client_id = pending
             .client_message_id
@@ -9445,37 +9568,49 @@ impl AppState {
                 timestamp_ms,
             });
         }
-        rt.composer_submission = Some(ComposerSubmissionState {
-            message: pending,
-            status: ComposerSubmissionStatus::Sending(request_id),
-        });
+        rt.claim_composer_submission(
+            ComposerSubmissionState {
+                message: pending,
+                status: ComposerSubmissionStatus::Sending(request_id),
+            },
+            keep_failure,
+        );
     }
 
     fn finish_composer_turn(&mut self, request_id: u64, result: &Result<Value, WsRpcError>) {
-        let Some((thread_id, rt, mut submission)) =
-            self.thread_runtime_by_id.iter_mut().find_map(|(id, rt)| {
-                let submission = rt
-                    .composer_submission
-                    .take_if(|sub| sub.status == ComposerSubmissionStatus::Sending(request_id))?;
-                Some((id, rt, submission))
-            })
+        let is_request = |sub: &ComposerSubmissionState| {
+            sub.status == ComposerSubmissionStatus::Sending(request_id)
+        };
+        let Some((thread_id, rt)) = self
+            .thread_runtime_by_id
+            .iter_mut()
+            .find(|(_, rt)| rt.tracked_submissions().any(is_request))
         else {
             return;
         };
-        let cid = submission.message.client_message_id.as_deref();
-        let optimistic_id = format!("optimistic-{}", cid.unwrap_or_default());
+        let Some(submission) = rt.tracked_submissions_mut().find(|sub| is_request(sub)) else {
+            return;
+        };
+        if let Err(error) = result {
+            // A failure stays where it is tracked, keeping send order for the retry banner.
+            submission.status = ComposerSubmissionStatus::Failed(error.message.clone());
+        }
+        let cid = submission.message.client_message_id.clone();
+        let text = submission.message.text.clone();
+        let optimistic_id = format!("optimistic-{}", cid.as_deref().unwrap_or_default());
         let optimistic_index = rt
             .feed
             .iter()
             .rposition(|item| feed_item_id(item) == optimistic_id);
-        if let Err(error) = result {
+        if result.is_err() {
             if let Some(index) = optimistic_index {
                 rt.remove_feed_item(index);
             }
             rt.pending_turn_count = rt.pending_turn_count.saturating_sub(1);
-            submission.status = ComposerSubmissionStatus::Failed(error.message.clone());
-            rt.composer_submission = Some(submission);
+            rt.settle_composer_submissions();
         } else {
+            rt.remove_submission_where(is_request);
+            rt.settle_composer_submissions();
             let replayed = result.as_ref().is_ok_and(|v| v["replayed"] == true);
             if replayed {
                 // An idempotent replay returns a receipt without broadcasting another turn.
@@ -9483,7 +9618,7 @@ impl AppState {
             }
             let thread_id = thread_id.clone();
             if optimistic_index.is_some() {
-                self.emit_client_transcript_user_message(&thread_id, &submission.message.text, cid);
+                self.emit_client_transcript_user_message(&thread_id, &text, cid.as_deref());
             }
             if replayed {
                 self.dispatch(Action::Chat(ChatAction::HydrateThread(thread_id)));
@@ -9492,27 +9627,30 @@ impl AppState {
     }
 
     fn finish_composer_steer(&mut self, request_id: u64, result: &Result<Value, WsRpcError>) {
-        let Some((_thread_id, rt, mut submission)) =
-            self.thread_runtime_by_id.iter_mut().find_map(|(id, rt)| {
-                let submission = rt
-                    .composer_submission
-                    .take_if(|sub| sub.status == ComposerSubmissionStatus::Sending(request_id))?;
-                Some((id, rt, submission))
-            })
+        let is_request = |sub: &ComposerSubmissionState| {
+            sub.status == ComposerSubmissionStatus::Sending(request_id)
+        };
+        let Some(rt) = self
+            .thread_runtime_by_id
+            .values_mut()
+            .find(|rt| rt.tracked_submissions().any(is_request))
         else {
             return;
         };
+        let Some(submission) = rt.tracked_submissions_mut().find(|sub| is_request(sub)) else {
+            return;
+        };
         if let Err(error) = result {
+            submission.status = ComposerSubmissionStatus::Failed(error.message.clone());
+            let failed_cid = submission.message.client_message_id.clone();
             if rt
                 .pending_steer
                 .as_ref()
                 .map(|s| s.client_message_id.as_str())
-                == submission.message.client_message_id.as_deref()
+                == failed_cid.as_deref()
             {
                 rt.pending_steer = None;
             }
-            submission.status = ComposerSubmissionStatus::Failed(error.message.clone());
-            rt.composer_submission = Some(submission);
         } else {
             let steer_request_id = result
                 .as_ref()
@@ -9523,8 +9661,8 @@ impl AppState {
             // Retain accepted steers until a projected `userMessage` confirms harness consumption
             // or a correlated `error` item transitions them to a retryable failure.
             submission.status = ComposerSubmissionStatus::AcceptedSteer { steer_request_id };
-            rt.composer_submission = Some(submission);
         }
+        rt.settle_composer_submissions();
     }
 
     fn resolve_workspace_settings_target_ids(&self, workspace_id: &str) -> Vec<String> {
@@ -12124,15 +12262,15 @@ impl AppState {
         rt.streaming = false;
         rt.pending_turn_count = 0;
         rt.pending_steer = None;
-        if let Some(sub) = rt.composer_submission.as_mut()
-            && matches!(sub.status, ComposerSubmissionStatus::AcceptedSteer { .. })
-        {
-            sub.status = ComposerSubmissionStatus::Failed(
-                err_msg
-                    .clone()
-                    .unwrap_or_else(|| "Steer was not applied before the turn ended.".to_string()),
-            );
+        for sub in rt.tracked_submissions_mut() {
+            if matches!(sub.status, ComposerSubmissionStatus::AcceptedSteer { .. }) {
+                sub.status =
+                    ComposerSubmissionStatus::Failed(err_msg.clone().unwrap_or_else(|| {
+                        "Steer was not applied before the turn ended.".to_string()
+                    }));
+            }
         }
+        rt.settle_composer_submissions();
         for idx in 0..rt.feed.len() {
             let flipped = match &mut rt.feed[idx] {
                 FeedItem::Message { streaming, .. }
@@ -12197,14 +12335,13 @@ impl AppState {
                         {
                             rt.pending_steer = None;
                         }
-                        if let Some(sub) = rt
-                            .composer_submission
-                            .take_if(|sub| sub.message.client_message_id.as_deref() == Some(cid))
+                        if let Some(sub) = rt.remove_submission_by_client_id(cid)
                             && matches!(sub.status, ComposerSubmissionStatus::AcceptedSteer { .. })
                         {
                             consumed_accepted_steer =
                                 Some((sub.message.text, sub.message.client_message_id));
                         }
+                        rt.settle_composer_submissions();
                     } else if !text.trim().is_empty()
                         && rt
                             .pending_steer
@@ -12212,13 +12349,14 @@ impl AppState {
                             .is_some_and(|s| s.text.trim() == text.trim())
                     {
                         rt.pending_steer = None;
-                        if let Some(sub) = rt.composer_submission.take_if(|sub| {
+                        if let Some(sub) = rt.remove_submission_where(|sub| {
                             matches!(sub.status, ComposerSubmissionStatus::AcceptedSteer { .. })
                                 && sub.message.text.trim() == text.trim()
                         }) {
                             consumed_accepted_steer =
                                 Some((sub.message.text, sub.message.client_message_id));
                         }
+                        rt.settle_composer_submissions();
                     }
                     let matched_existing_idx = if let Some(ref cid) = client_message_id {
                         rt.feed.iter().rposition(|f| {
@@ -12246,7 +12384,7 @@ impl AppState {
                         })
                     };
                     if let Some(idx) = matched_existing_idx {
-                        let mut clear_submission = false;
+                        let mut clear_submission: Option<String> = None;
                         if let FeedItem::Message {
                             id,
                             content,
@@ -12259,18 +12397,15 @@ impl AppState {
                             if !text.is_empty() {
                                 *content = text;
                             }
-                            if client_message_id.is_none()
-                                && let Some(submission) = &rt.composer_submission
-                                && submission.message.client_message_id.as_ref()
-                                    == existing_cid.as_ref()
-                            {
-                                clear_submission = true;
+                            let optimistic_cid = existing_cid.take();
+                            if client_message_id.is_none() {
+                                clear_submission = optimistic_cid;
                             }
-                            *existing_cid = None;
                             *streaming = false;
                         }
-                        if clear_submission {
-                            rt.composer_submission = None;
+                        if let Some(cid) = clear_submission {
+                            rt.remove_submission_by_client_id(&cid);
+                            rt.settle_composer_submissions();
                         }
                         rt.bump_feed_item(idx);
                     } else if !rt.feed.iter().rev().any(|f| feed_item_id(f) == item_id) {
@@ -12546,14 +12681,13 @@ impl AppState {
                 {
                     rt.pending_steer = None;
                 }
-                if let Some(sub) = rt
-                    .composer_submission
-                    .take_if(|sub| sub.message.client_message_id.as_deref() == Some(cid))
+                if let Some(sub) = rt.remove_submission_by_client_id(cid)
                     && matches!(sub.status, ComposerSubmissionStatus::AcceptedSteer { .. })
                 {
                     consumed_accepted_steer =
                         Some((sub.message.text, sub.message.client_message_id));
                 }
+                rt.settle_composer_submissions();
             } else if item_type == "error" {
                 let message = item
                     .get("message")
@@ -12979,10 +13113,13 @@ impl AppState {
                         .get("steerRequestId")
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    if let Some(sub) = rt.composer_submission.as_mut()
-                        && (accepted_cid.is_none()
-                            || sub.message.client_message_id.as_deref() == accepted_cid)
-                    {
+                    let target = match accepted_cid {
+                        Some(cid) => rt
+                            .tracked_submissions_mut()
+                            .find(|sub| sub.message.client_message_id.as_deref() == Some(cid)),
+                        None => rt.composer_submission.as_mut(),
+                    };
+                    if let Some(sub) = target {
                         match &mut sub.status {
                             ComposerSubmissionStatus::Sending(_) => {
                                 sub.status = ComposerSubmissionStatus::AcceptedSteer {
@@ -14888,35 +15025,40 @@ impl AppState {
                     _ => None,
                 })
                 .collect();
-            // A user item carrying the submission's client id proves the server accepted it,
+            // A user item carrying a submission's client id proves the server accepted it,
             // even when the ack and projected `userMessage` were lost (a consumed steer has no
             // durable receipt, so Retry would run it again as a new `turn/start`).
-            if let Some(cid) = rt
-                .composer_submission
-                .as_ref()
-                .and_then(|sub| sub.message.client_message_id.as_deref())
-                .filter(|cid| {
-                    next_feed.iter().any(|item| {
-                        matches!(
-                            item,
-                            FeedItem::Message {
-                                role: FeedMessageRole::User,
-                                client_message_id: Some(c),
-                                ..
-                            } if c == cid
-                        )
-                    })
+            let snapshot_user_cids: HashSet<&str> = next_feed
+                .iter()
+                .filter_map(|item| match item {
+                    FeedItem::Message {
+                        role: FeedMessageRole::User,
+                        client_message_id: Some(c),
+                        ..
+                    } => Some(c.as_str()),
+                    _ => None,
                 })
-                .map(str::to_string)
-            {
-                rt.composer_submission = None;
+                .collect();
+            let in_snapshot = |sub: &ComposerSubmissionState| {
+                sub.message
+                    .client_message_id
+                    .as_deref()
+                    .is_some_and(|cid| snapshot_user_cids.contains(cid))
+            };
+            let mut reconciled = false;
+            while let Some(sub) = rt.remove_submission_where(in_snapshot) {
+                reconciled = true;
                 if rt
                     .pending_steer
                     .as_ref()
-                    .is_some_and(|s| s.client_message_id == cid)
+                    .map(|s| s.client_message_id.as_str())
+                    == sub.message.client_message_id.as_deref()
                 {
                     rt.pending_steer = None;
                 }
+            }
+            if reconciled {
+                rt.settle_composer_submissions();
             }
             let mut snapshot_user_counts: HashMap<String, usize> = HashMap::new();
             for item in &next_feed {
@@ -19225,18 +19367,44 @@ fn catalog_entry_to_subagent_profile(entry: &AgentProfileCatalogEntry) -> Subage
     }
 }
 
+/// Joins failed submissions (oldest first) into the one the composer offers to retry.
+fn merge_failed_submissions(
+    mut failed: Vec<ComposerSubmissionState>,
+) -> Option<ComposerSubmissionState> {
+    if failed.len() <= 1 {
+        return failed.pop();
+    }
+    let status = failed.last()?.status.clone();
+    let mut texts = Vec::with_capacity(failed.len());
+    let mut message = PendingThreadMessage {
+        client_message_id: Some(uuid::Uuid::new_v4().to_string()),
+        ..PendingThreadMessage::default()
+    };
+    for sub in failed {
+        let text = sub.message.text.trim();
+        if !text.is_empty() {
+            texts.push(text.to_string());
+        }
+        message.attachments.extend(sub.message.attachments);
+        for reference in sub.message.references {
+            if !message.references.contains(&reference) {
+                message.references.push(reference);
+            }
+        }
+    }
+    message.text = texts.join("\n\n");
+    Some(ComposerSubmissionState { message, status })
+}
+
+/// Fails the tracked steer a correlated `error` item names, wherever it is retained.
 fn reconcile_steer_error(
     rt: &mut ThreadRuntime,
     message: &str,
     steer_request_id: Option<&str>,
     client_message_id: Option<&str>,
 ) -> bool {
-    let matches_sub = rt.composer_submission.as_ref().is_some_and(|sub| {
-        let is_pending_or_accepted = matches!(
-            sub.status,
-            ComposerSubmissionStatus::Sending(_) | ComposerSubmissionStatus::AcceptedSteer { .. }
-        );
-        if !is_pending_or_accepted {
+    let Some(sub) = rt.tracked_submissions_mut().find(|sub| {
+        if !sub.status.is_unsettled() {
             return false;
         }
         let cid_match = client_message_id
@@ -19250,21 +19418,20 @@ fn reconcile_steer_error(
             )
         });
         cid_match || sid_match
-    });
-    if !matches_sub {
+    }) else {
         return false;
-    }
-    if client_message_id.is_none()
+    };
+    sub.status = ComposerSubmissionStatus::Failed(message.to_string());
+    let failed_cid = sub.message.client_message_id.clone();
+    if failed_cid.is_none()
         || rt
             .pending_steer
             .as_ref()
-            .is_some_and(|s| Some(s.client_message_id.as_str()) == client_message_id)
+            .is_some_and(|s| Some(&s.client_message_id) == failed_cid.as_ref())
     {
         rt.pending_steer = None;
     }
-    if let Some(sub) = rt.composer_submission.as_mut() {
-        sub.status = ComposerSubmissionStatus::Failed(message.to_string());
-    }
+    rt.settle_composer_submissions();
     true
 }
 
@@ -31238,6 +31405,383 @@ mod tests {
         let rt = &state.thread_runtime_by_id["th-1"];
         assert!(rt.pending_steer.is_none());
         assert!(rt.composer_submission.is_none());
+    }
+
+    fn streaming_steer_state() -> AppState {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Repo", "/tmp/repo", 1));
+        state.active_workspace_id = Some("ws-1".to_string());
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "Steer thread".to_string(),
+            ..ThreadRecord::default()
+        });
+        let rt = state
+            .thread_runtime_by_id
+            .entry("th-1".to_string())
+            .or_default();
+        rt.streaming = true;
+        rt.active_turn_id = Some("turn-1".to_string());
+        state
+    }
+
+    fn uploaded(name: &str) -> TurnAttachmentInputPart {
+        TurnAttachmentInputPart::UploadedFile {
+            filename: name.to_string(),
+            path: format!("/tmp/repo/uploads/{name}"),
+            mime_type: "text/markdown".to_string(),
+        }
+    }
+
+    /// Sends a steer from the composer and returns its `(rpc id, client message id)`.
+    fn send_steer(
+        state: &mut AppState,
+        text: &str,
+        attachments: Vec<TurnAttachmentInputPart>,
+    ) -> (u64, String) {
+        state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some("th-1".to_string()),
+            text: text.to_string(),
+            busy_policy: ThreadBusyPolicy::Steer,
+            attachments,
+            references: vec![TurnReference {
+                kind: "plugin".to_string(),
+                name: "plug-a".to_string(),
+            }],
+        }));
+        state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == "turn/steer" && params["input"].to_string().contains(text) => {
+                    Some((
+                        *request_id,
+                        params["clientMessageId"].as_str().unwrap().to_string(),
+                    ))
+                }
+                _ => None,
+            })
+            .expect("turn/steer rpc")
+    }
+
+    fn ack_steer(state: &mut AppState, rpc_id: u64, steer_request_id: &str) {
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: rpc_id,
+            method: "turn/steer".to_string(),
+            result: Ok(json!({ "accepted": true, "steerRequestId": steer_request_id })),
+        });
+    }
+
+    /// The harness rejects an unconsumed steer with its originating ids (both lifecycle
+    /// notifications carry the same error item).
+    fn reject_steer(state: &mut AppState, steer_request_id: &str, client_message_id: &str) {
+        for method in ["item/started", "item/completed"] {
+            state.apply_ws_notification(
+                "ws-1",
+                method,
+                json!({
+                    "threadId": "th-1",
+                    "item": {
+                        "id": format!("err-{steer_request_id}"),
+                        "type": "error",
+                        "message": "Steer was not applied because the turn was interrupted.",
+                        "code": "validation_failed",
+                        "steerRequestId": steer_request_id,
+                        "clientMessageId": client_message_id,
+                    }
+                }),
+            );
+        }
+    }
+
+    fn consume_steer(state: &mut AppState, text: &str, client_message_id: &str) {
+        state.apply_ws_notification(
+            "ws-1",
+            "item/started",
+            json!({
+                "threadId": "th-1",
+                "item": {
+                    "id": format!("um-{client_message_id}"),
+                    "type": "userMessage",
+                    "text": text,
+                    "clientMessageId": client_message_id,
+                }
+            }),
+        );
+    }
+
+    #[test]
+    fn every_accepted_steer_rejected_by_an_interrupt_comes_back_in_send_order() {
+        let mut state = streaming_steer_state();
+        let (rpc_a, cid_a) = send_steer(&mut state, "First steer", vec![uploaded("a.md")]);
+        ack_steer(&mut state, rpc_a, "steer-a");
+        // The first acknowledgement re-enables sending, so a second steer goes out.
+        assert!(!state.thread_runtime_by_id["th-1"].sending_composer_message());
+        let (rpc_b, cid_b) = send_steer(&mut state, "Second steer", vec![uploaded("b.md")]);
+        ack_steer(&mut state, rpc_b, "steer-b");
+
+        // Interrupt: the harness rejects both unconsumed steers, then completes the turn.
+        reject_steer(&mut state, "steer-a", &cid_a);
+        reject_steer(&mut state, "steer-b", &cid_b);
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({ "threadId": "th-1", "turnId": "turn-1", "status": "interrupted" }),
+        );
+
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(rt.pending_steer.is_none());
+        let sub = rt
+            .composer_submission
+            .as_ref()
+            .expect("rejected steers stay retryable");
+        assert_eq!(
+            sub.status,
+            ComposerSubmissionStatus::Failed(
+                "Steer was not applied because the turn was interrupted.".to_string()
+            )
+        );
+        assert_eq!(sub.message.text, "First steer\n\nSecond steer");
+        assert_eq!(
+            sub.message.attachments,
+            vec![uploaded("a.md"), uploaded("b.md")]
+        );
+        assert_eq!(
+            sub.message.references,
+            vec![TurnReference {
+                kind: "plugin".to_string(),
+                name: "plug-a".to_string(),
+            }]
+        );
+
+        // Retrying sends both messages, and their attachments, exactly once.
+        state.services.emitted_ws_commands.clear();
+        state.dispatch(Action::Chat(ChatAction::RetryComposerSubmission(
+            "th-1".to_string(),
+        )));
+        let starts: Vec<&Value> = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .filter_map(|c| match c {
+                WsCommand::SendRequest { method, params, .. } if method == "turn/start" => {
+                    Some(params)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts.len(), 1);
+        let input = starts[0]["input"].to_string();
+        assert_eq!(input.matches("First steer").count(), 1);
+        assert_eq!(input.matches("Second steer").count(), 1);
+        assert!(input.contains("a.md") && input.contains("b.md"));
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(rt.sending_composer_message());
+        let optimistic: Vec<&FeedItem> = rt
+            .feed
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f,
+                    FeedItem::Message {
+                        role: FeedMessageRole::User,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(
+            optimistic.len(),
+            1,
+            "one retried user message, no duplicates"
+        );
+    }
+
+    #[test]
+    fn a_consumed_steer_is_not_restored_when_a_later_steer_is_rejected() {
+        let mut state = streaming_steer_state();
+        let (rpc_a, cid_a) = send_steer(&mut state, "First steer", vec![uploaded("a.md")]);
+        ack_steer(&mut state, rpc_a, "steer-a");
+        let (rpc_b, cid_b) = send_steer(&mut state, "Second steer", vec![uploaded("b.md")]);
+        ack_steer(&mut state, rpc_b, "steer-b");
+
+        consume_steer(&mut state, "First steer", &cid_a);
+        {
+            let rt = &state.thread_runtime_by_id["th-1"];
+            assert_eq!(
+                rt.composer_submission.as_ref().map(|s| &s.status),
+                Some(&ComposerSubmissionStatus::AcceptedSteer {
+                    steer_request_id: Some("steer-b".to_string()),
+                })
+            );
+            assert_eq!(
+                rt.pending_steer
+                    .as_ref()
+                    .map(|s| s.client_message_id.as_str()),
+                Some(cid_b.as_str())
+            );
+        }
+        reject_steer(&mut state, "steer-b", &cid_b);
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({ "threadId": "th-1", "turnId": "turn-1", "status": "interrupted" }),
+        );
+
+        let rt = &state.thread_runtime_by_id["th-1"];
+        let sub = rt.composer_submission.as_ref().expect("second steer kept");
+        assert!(matches!(sub.status, ComposerSubmissionStatus::Failed(_)));
+        assert_eq!(sub.message.text, "Second steer");
+        assert_eq!(
+            sub.message.client_message_id.as_deref(),
+            Some(cid_b.as_str())
+        );
+        assert_eq!(sub.message.attachments, vec![uploaded("b.md")]);
+    }
+
+    #[test]
+    fn a_steer_rejected_while_a_newer_one_is_still_sending_is_kept() {
+        let mut state = streaming_steer_state();
+        let (rpc_a, cid_a) = send_steer(&mut state, "First steer", vec![uploaded("a.md")]);
+        ack_steer(&mut state, rpc_a, "steer-a");
+        let (rpc_b, cid_b) = send_steer(&mut state, "Second steer", vec![uploaded("b.md")]);
+
+        // The first steer is rejected before the second one's acknowledgement arrives.
+        reject_steer(&mut state, "steer-a", &cid_a);
+        {
+            let rt = &state.thread_runtime_by_id["th-1"];
+            assert!(
+                rt.sending_composer_message(),
+                "the newer steer is still sending"
+            );
+            assert_eq!(
+                rt.pending_steer
+                    .as_ref()
+                    .map(|s| s.client_message_id.as_str()),
+                Some(cid_b.as_str())
+            );
+        }
+
+        ack_steer(&mut state, rpc_b, "steer-b");
+        consume_steer(&mut state, "Second steer", &cid_b);
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(rt.pending_steer.is_none());
+        let sub = rt
+            .composer_submission
+            .as_ref()
+            .expect("the rejected first steer surfaces once the newer one settles");
+        assert!(matches!(sub.status, ComposerSubmissionStatus::Failed(_)));
+        assert_eq!(sub.message.text, "First steer");
+        assert_eq!(
+            sub.message.client_message_id.as_deref(),
+            Some(cid_a.as_str())
+        );
+        assert_eq!(sub.message.attachments, vec![uploaded("a.md")]);
+    }
+
+    #[test]
+    fn a_snapshot_showing_a_displaced_steer_consumed_stops_tracking_only_that_steer() {
+        let mut state = streaming_steer_state();
+        let (rpc_a, cid_a) = send_steer(&mut state, "First steer", vec![uploaded("a.md")]);
+        ack_steer(&mut state, rpc_a, "steer-a");
+        let (rpc_b, cid_b) = send_steer(&mut state, "Second steer", vec![uploaded("b.md")]);
+        ack_steer(&mut state, rpc_b, "steer-b");
+
+        // The live `userMessage` for the first steer was lost; a snapshot carries it.
+        state
+            .pending_hydrate_threads_by_rpc_id
+            .insert(900, "th-1".to_string());
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: 900,
+            method: "thread/hydrate".to_string(),
+            result: Ok(json!({
+                "thread": { "id": "th-1" },
+                "coworkSnapshot": {
+                    "sessionId": "th-1",
+                    "lastEventSeq": 12,
+                    "feed": [{
+                        "id": "u-srv-a",
+                        "kind": "message",
+                        "role": "user",
+                        "ts": "2026-11-15T12:00:05Z",
+                        "text": "First steer",
+                        "clientMessageId": cid_a,
+                    }]
+                }
+            })),
+        });
+        reject_steer(&mut state, "steer-b", &cid_b);
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({ "threadId": "th-1", "turnId": "turn-1", "status": "interrupted" }),
+        );
+
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(rt.displaced_submissions.is_empty());
+        let sub = rt.composer_submission.as_ref().expect("second steer kept");
+        assert!(matches!(sub.status, ComposerSubmissionStatus::Failed(_)));
+        assert_eq!(sub.message.text, "Second steer");
+        assert_eq!(sub.message.attachments, vec![uploaded("b.md")]);
+    }
+
+    #[test]
+    fn a_steer_failed_at_turn_end_survives_the_queued_follow_up_flush() {
+        let mut state = streaming_steer_state();
+        let (rpc_a, _cid_a) = send_steer(&mut state, "Steer text", vec![uploaded("a.md")]);
+        ack_steer(&mut state, rpc_a, "steer-a");
+        state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some("th-1".to_string()),
+            text: "Queued follow-up".to_string(),
+            busy_policy: ThreadBusyPolicy::Queue,
+            attachments: Vec::new(),
+            references: Vec::new(),
+        }));
+        state.services.emitted_ws_commands.clear();
+        // The turn ends without consuming the steer; the queued follow-up is sent next.
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({ "threadId": "th-1", "turnId": "turn-1", "status": "completed" }),
+        );
+        let start_rpc = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "turn/start" => Some(*request_id),
+                _ => None,
+            })
+            .expect("queued follow-up sent");
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: start_rpc,
+            method: "turn/start".to_string(),
+            result: Ok(json!({})),
+        });
+
+        let rt = &state.thread_runtime_by_id["th-1"];
+        let sub = rt
+            .composer_submission
+            .as_ref()
+            .expect("the unapplied steer stays retryable");
+        assert!(matches!(sub.status, ComposerSubmissionStatus::Failed(_)));
+        assert_eq!(sub.message.text, "Steer text");
+        assert_eq!(sub.message.attachments, vec![uploaded("a.md")]);
     }
 
     #[test]

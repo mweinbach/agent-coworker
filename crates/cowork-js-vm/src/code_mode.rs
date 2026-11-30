@@ -332,11 +332,20 @@ impl HostState {
         let _inflight = InflightGuard::enter(&self.inflight);
         let (reply_tx, reply_rx) = oneshot::channel();
         let task_state = Arc::clone(&self);
-        let task = self.tokio.spawn(async move {
-            let reply = task_state.run_catalog_call(operation, payload).await;
-            let _ = reply_tx.send(reply);
-        });
-        self.tasks.lock().push(task);
+        {
+            // Started and registered under the lock the end of the run drains with. A call is
+            // then either in the list the run waits on, or, once the run has ended, never
+            // started: none can be running unobserved when the run returns.
+            let mut tasks = self.tasks.lock();
+            if self.cancel.is_cancelled() {
+                return Err(program_error("code mode cancelled"));
+            }
+            let task = self.tokio.spawn(async move {
+                let reply = task_state.run_catalog_call(operation, payload).await;
+                let _ = reply_tx.send(reply);
+            });
+            tasks.push(task);
+        }
 
         match reply_rx.await {
             Ok(CallReply::Value(value)) => Ok(HostValue::from_json(&value)),

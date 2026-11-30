@@ -816,6 +816,8 @@ fn code_mode_options(timeout_ms: u64, cancel_token: Option<CancellationToken>) -
 }
 
 /// A catalog whose tools never return until cancelled; records that cancellation reached them.
+/// A catalog whose calls hang until cancelled, then take a moment to wind down before recording
+/// that they saw the cancel: a run that returns without waiting for its calls to settle is caught.
 struct HungCatalog {
     saw_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// Signalled when a call starts, so a test can cancel a call that is really in flight
@@ -828,6 +830,7 @@ impl CodeModeCatalog for HungCatalog {
     async fn search(&self, _query: &str, cancel: CancellationToken) -> Result<Value, String> {
         self.entered.notify_one();
         cancel.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         self.saw_cancel.store(true, Ordering::SeqCst);
         Err("cancelled".to_owned())
     }
@@ -840,6 +843,7 @@ impl CodeModeCatalog for HungCatalog {
     ) -> Result<Value, String> {
         self.entered.notify_one();
         cancel.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         self.saw_cancel.store(true, Ordering::SeqCst);
         Err("cancelled".to_owned())
     }

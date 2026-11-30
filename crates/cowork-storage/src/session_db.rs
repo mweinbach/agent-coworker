@@ -324,6 +324,9 @@ impl SessionDb {
             .unwrap_or_else(now_iso);
         let serialized = serde_json::to_string(snapshot)?;
         let sid = session_id.to_string();
+        // SQLite integers are signed 64-bit; `last_event_seq` never exceeds that, so a larger
+        // revision simply matches no row.
+        let revision_param = revision.map(|r| i64::try_from(r).unwrap_or(i64::MAX));
 
         self.write_coordinator
             .run_exclusive("persist_session_snapshot", || async move {
@@ -336,7 +339,7 @@ impl SessionDb {
                          ON CONFLICT(session_id) DO UPDATE SET
                            updated_at = excluded.updated_at,
                            snapshot_json = excluded.snapshot_json",
-                        params![sid, updated_at, serialized, revision],
+                        params![sid, updated_at, serialized, revision_param],
                     )?;
                     Ok(())
                 })
@@ -530,9 +533,10 @@ impl SessionDb {
                 .query_row(
                     "SELECT last_event_seq FROM sessions WHERE session_id = ?1",
                     params![session_id],
-                    |row| row.get::<_, u64>(0),
+                    |row| row.get::<_, i64>(0),
                 )
-                .optional()?;
+                .optional()?
+                .map(|seq| seq.max(0) as u64);
             match revision {
                 Some(current) if current != known_revision => {
                     read_session_record_from_conn(conn, session_id)?

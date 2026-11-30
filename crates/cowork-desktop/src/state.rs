@@ -8120,9 +8120,11 @@ impl AppState {
                         self.reconcile_deleted_thread(&ws_id, &thread_id);
                     } else {
                         let cwd = self.workspace_path(&ws_id);
+                        // The user asked for this delete: it is unconditional.
                         let params = SessionDeleteParams {
                             cwd,
                             target_session_id: thread_id.clone(),
+                            if_archived_at: None,
                         };
                         if let Some(req_id) =
                             self.send_ws_typed(&ws_id, "cowork/session/delete", &params, false)
@@ -16625,6 +16627,7 @@ impl AppState {
             let params = SessionDeleteParams {
                 cwd: cwd.clone(),
                 target_session_id: target_session_id.clone(),
+                if_archived_at: None,
             };
             if let Some(req_id) =
                 self.send_ws_typed(workspace_id, "cowork/session/delete", &params, false)
@@ -16712,6 +16715,7 @@ impl AppState {
                     let params = SessionDeleteParams {
                         cwd: self.workspace_path(&ws_id),
                         target_session_id: target_session_id.clone(),
+                        if_archived_at: None,
                     };
                     if let Some(req_id) =
                         self.send_ws_typed(&ws_id, "cowork/session/delete", &params, false)

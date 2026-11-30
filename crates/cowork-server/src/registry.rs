@@ -3208,7 +3208,7 @@ impl ServerRuntimeState {
         }
         let mut effective_tc = cfg.tool_calling.clone();
         if let Some(overrides) = overrides {
-            crate::turn_runner::apply_session_tool_calling_overrides(&mut effective_tc, overrides);
+            crate::jsonrpc_turn::apply_session_tool_calling_overrides(&mut effective_tc, overrides);
         }
         config_obj["toolCalling"] = json!(effective_tc);
         // The effective profile: the session's stored `userProfile` fields layered over the

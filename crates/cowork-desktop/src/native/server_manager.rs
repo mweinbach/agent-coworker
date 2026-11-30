@@ -1082,10 +1082,25 @@ impl ServerManager {
                         &recent_lines,
                     ));
                 }
-                _ = self.stop_notify.notified() => {
+                _ = self.startup_cancelled(cancel_flag) => {
                     return Err("Workspace server startup was cancelled.".into());
                 }
             }
+        }
+    }
+
+    /// Resolves once this startup's own `cancel_flag` is set. `stop_notify` is shared by every
+    /// workspace, so a wake for another workspace is rechecked and waited out rather than
+    /// ending this startup.
+    async fn startup_cancelled(&self, cancel_flag: &AtomicBool) {
+        loop {
+            // A `Notified` receives `notify_waiters` from the moment it is created, so a stop
+            // that sets the flag after the check below still wakes it.
+            let notified = self.stop_notify.notified();
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -2382,5 +2397,171 @@ mod tests {
         assert!(!killed.contains_key("COWORK_SENTRY_DSN"));
         assert!(!killed.contains_key("COWORK_POSTHOG_KEY"));
         assert!(!killed.contains_key("COWORK_PRODUCT_ANALYTICS_INSTALLATION_ID"));
+    }
+
+    fn startup_test_manager(user_data_dir: &Path) -> ServerManager {
+        ServerManager::new(
+            ServerManagerRuntime {
+                user_data_dir: user_data_dir.to_path_buf(),
+                resources_dir: None,
+                current_exe_dir: None,
+                repo_root: None,
+                is_packaged: false,
+            },
+            None,
+            None,
+        )
+    }
+
+    /// Registers a startup's cancellation flag the way `start_workspace_server` does.
+    fn register_test_startup(manager: &ServerManager, workspace_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        manager
+            .state
+            .lock()
+            .unwrap()
+            .pending_cancels
+            .entry(workspace_id.to_string())
+            .or_default()
+            .push(flag.clone());
+        flag
+    }
+
+    /// A child that echoes stdin to stdout, so the test decides when it "prints" its
+    /// startup JSON. Returns the child, its stdin and its stdout.
+    #[cfg(unix)]
+    fn spawn_echo_child() -> (Child, ChildStdin, tokio::process::ChildStdout) {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn cat");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        (child, stdin, stdout)
+    }
+
+    const LONG_STARTUP: Duration = Duration::from_secs(120);
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_one_workspace_leaves_another_workspaces_startup_running() {
+        use futures_util::FutureExt;
+        use tokio::io::AsyncWriteExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = startup_test_manager(tmp.path());
+        let _flag_a = register_test_startup(&manager, "ws-a");
+        let flag_b = register_test_startup(&manager, "ws-b");
+        let (mut child_b, mut stdin_b, stdout_b) = spawn_echo_child();
+
+        let wait_b = manager.wait_for_server_listening(
+            "ws-b",
+            stdout_b,
+            &mut child_b,
+            LONG_STARTUP,
+            LONG_STARTUP,
+            &flag_b,
+        );
+        tokio::pin!(wait_b);
+        assert!(
+            wait_b.as_mut().now_or_never().is_none(),
+            "B waits for its startup JSON"
+        );
+
+        manager.stop_workspace_server("ws-a").await.unwrap();
+        assert!(!flag_b.load(Ordering::Acquire));
+        if let Some(result) = wait_b.as_mut().now_or_never() {
+            panic!("stopping workspace A ended workspace B's startup: {result:?}");
+        }
+
+        stdin_b
+            .write_all(
+                b"{\"type\":\"server_listening\",\"url\":\"ws://127.0.0.1:41234/ws\",\"port\":41234,\"cwd\":\"/tmp/ws\"}\n",
+            )
+            .await
+            .unwrap();
+        let ready = tokio::time::timeout(Duration::from_secs(30), wait_b)
+            .await
+            .expect("B's startup completes")
+            .expect("B's startup succeeds");
+        assert_eq!(ready.1, 41234);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_workspace_cancels_its_own_startup() {
+        use futures_util::FutureExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = startup_test_manager(tmp.path());
+        let flag_b = register_test_startup(&manager, "ws-b");
+        let (mut child_b, _stdin_b, stdout_b) = spawn_echo_child();
+
+        let wait_b = manager.wait_for_server_listening(
+            "ws-b",
+            stdout_b,
+            &mut child_b,
+            LONG_STARTUP,
+            LONG_STARTUP,
+            &flag_b,
+        );
+        tokio::pin!(wait_b);
+        assert!(wait_b.as_mut().now_or_never().is_none());
+
+        manager.stop_workspace_server("ws-b").await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(30), wait_b)
+            .await
+            .expect("B's startup ends")
+            .expect_err("B's startup is cancelled");
+        assert!(err.contains("cancelled"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_the_manager_cancels_every_startup() {
+        use futures_util::FutureExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = startup_test_manager(tmp.path());
+        let flag_a = register_test_startup(&manager, "ws-a");
+        let flag_b = register_test_startup(&manager, "ws-b");
+        let (mut child_a, _stdin_a, stdout_a) = spawn_echo_child();
+        let (mut child_b, _stdin_b, stdout_b) = spawn_echo_child();
+
+        let wait_a = manager.wait_for_server_listening(
+            "ws-a",
+            stdout_a,
+            &mut child_a,
+            LONG_STARTUP,
+            LONG_STARTUP,
+            &flag_a,
+        );
+        let wait_b = manager.wait_for_server_listening(
+            "ws-b",
+            stdout_b,
+            &mut child_b,
+            LONG_STARTUP,
+            LONG_STARTUP,
+            &flag_b,
+        );
+        tokio::pin!(wait_a);
+        tokio::pin!(wait_b);
+        assert!(wait_a.as_mut().now_or_never().is_none());
+        assert!(wait_b.as_mut().now_or_never().is_none());
+
+        manager.stop_all().await;
+        let err_a = tokio::time::timeout(Duration::from_secs(30), wait_a)
+            .await
+            .expect("A's startup ends")
+            .expect_err("A's startup is cancelled");
+        assert!(err_a.contains("cancelled"), "{err_a}");
+        let err_b = tokio::time::timeout(Duration::from_secs(30), wait_b)
+            .await
+            .expect("B's startup ends")
+            .expect_err("B's startup is cancelled");
+        assert!(err_b.contains("cancelled"), "{err_b}");
     }
 }

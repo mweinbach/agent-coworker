@@ -23,6 +23,10 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
 
 const WATCH_DEADLINE: Duration = Duration::from_secs(15);
+/// How long to wait for the OS watch to arm. The monitor arms it on its worker thread, and the
+/// platform's file-event service can take a long time to register a watch while the machine is
+/// busy (a parallel test run is exactly that), so this is far more generous than the event wait.
+const ARM_DEADLINE: Duration = Duration::from_secs(120);
 
 fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -40,7 +44,7 @@ fn start_monitor(root: &Path, debounce: Duration) -> (WorkspaceFileChangeMonitor
     })
     .expect("start workspace monitor");
     assert!(
-        monitor.wait_until_ready(WATCH_DEADLINE),
+        monitor.wait_until_ready(ARM_DEADLINE),
         "monitor never armed"
     );
     // Let backends that deliver asynchronously (FSEvents) flush anything from before arming.
@@ -419,7 +423,7 @@ async fn server_broadcasts_watcher_and_fs_route_file_changes() {
         .workspace_file_monitor()
         .expect("server watches its workspace");
     assert_eq!(monitor.cwd(), workspace);
-    assert!(monitor.wait_until_ready(WATCH_DEADLINE));
+    assert!(monitor.wait_until_ready(ARM_DEADLINE));
     let cwd = workspace.to_string_lossy().into_owned();
 
     let mut ws = connect_initialized(handle.ws_url()).await;
@@ -540,7 +544,7 @@ async fn health_listening_and_file_changed_report_working_directory_as_given() {
 
     let monitor = handle.workspace_file_monitor().expect("monitor");
     assert_eq!(monitor.cwd(), canonical);
-    assert!(monitor.wait_until_ready(WATCH_DEADLINE));
+    assert!(monitor.wait_until_ready(ARM_DEADLINE));
     let mut ws = connect_initialized(handle.ws_url()).await;
     let mut seen = Vec::new();
     let file = canonical.join("given.md");

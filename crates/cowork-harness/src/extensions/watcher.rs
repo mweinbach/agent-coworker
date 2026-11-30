@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 
 use chrono::Utc;
 use cowork_config::{
@@ -10,18 +10,25 @@ use cowork_config::{
     write_text_file_atomic,
 };
 use notify::event::{AccessKind, AccessMode};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, PathOp, RecommendedWatcher, Watcher};
 use parking_lot::Mutex;
 
 use crate::extensions::types::SkillMutationSignal;
 
+/// Watches the skill, plugin and marketplace directories and reports each mutation as a revision.
+///
+/// The OS watcher lives on a dedicated registrar thread. Adding a watch is a synchronous call
+/// into the platform's file-event service (`fseventsd` on macOS) that can take many seconds when
+/// that service is busy, and [`SkillMutationBus::watch_dir`] is reached from request handlers, so
+/// it only queues the directory and returns.
 pub struct SkillMutationBus {
     user_cowork_dir: PathBuf,
     revision: Arc<AtomicU64>,
     last_token: Arc<Mutex<Option<String>>>,
     stopped: Arc<AtomicBool>,
     watched_dirs: Mutex<BTreeSet<PathBuf>>,
-    watcher: Mutex<Option<RecommendedWatcher>>,
+    /// Feeds the registrar thread, which owns the OS watcher. `None` once stopped.
+    watch_requests: Mutex<Option<mpsc::Sender<PathOp>>>,
     callback: Arc<dyn Fn(u64) + Send + Sync>,
 }
 
@@ -120,13 +127,20 @@ impl SkillMutationBus {
         })
         .map_err(|e| format!("failed starting skill notify watcher: {e}"))?;
 
+        let (watch_tx, watch_rx) = mpsc::channel::<PathOp>();
+        let stopped_for_registrar = Arc::clone(&stopped);
+        std::thread::Builder::new()
+            .name("cowork-skill-watcher".to_owned())
+            .spawn(move || run_watch_registrar(watcher, &watch_rx, &stopped_for_registrar))
+            .map_err(|e| format!("failed starting skill watcher thread: {e}"))?;
+
         let bus = Arc::new(Self {
             user_cowork_dir: user_cowork_dir.to_path_buf(),
             revision,
             last_token,
             stopped,
             watched_dirs: Mutex::new(BTreeSet::new()),
-            watcher: Mutex::new(Some(watcher)),
+            watch_requests: Mutex::new(Some(watch_tx)),
             callback,
         });
 
@@ -150,6 +164,8 @@ impl SkillMutationBus {
         self.watch_dir(&workspace_dir.join(".claude/skills"));
     }
 
+    /// Queues `dir` (or its parent, when `dir` does not exist yet) to be watched. Returns at once;
+    /// the registrar thread arms the watch.
     pub fn watch_dir(&self, dir: &Path) {
         let target = if dir.exists() {
             dir.to_path_buf()
@@ -162,13 +178,13 @@ impl SkillMutationBus {
         if !set.insert(target.clone()) {
             return;
         }
-        if let Some(ref mut watcher) = *self.watcher.lock() {
-            let mode = if target == self.user_cowork_dir {
-                RecursiveMode::NonRecursive
+        if let Some(requests) = self.watch_requests.lock().as_ref() {
+            let op = if target == self.user_cowork_dir {
+                PathOp::watch_non_recursive(target)
             } else {
-                RecursiveMode::Recursive
+                PathOp::watch_recursive(target)
             };
-            let _ = watcher.watch(&target, mode);
+            let _ = requests.send(op);
         }
     }
 
@@ -223,9 +239,35 @@ impl SkillMutationBus {
         self.revision.load(Ordering::SeqCst)
     }
 
+    /// Stops reporting mutations. The registrar thread sees its channel close, releases the OS
+    /// watcher and exits; this does not wait for it.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        *self.watcher.lock() = None;
+        *self.watch_requests.lock() = None;
+    }
+}
+
+/// Owns the OS watcher and applies queued watch requests until the bus is stopped or dropped.
+///
+/// Everything queued is applied as one batch, so the FSEvents backend rebuilds its stream once
+/// rather than once per directory. A directory that cannot be watched is skipped, as before.
+fn run_watch_registrar(
+    mut watcher: RecommendedWatcher,
+    requests: &mpsc::Receiver<PathOp>,
+    stopped: &AtomicBool,
+) {
+    while let Ok(first) = requests.recv() {
+        let mut batch = vec![first];
+        batch.extend(requests.try_iter());
+        while !batch.is_empty() && !stopped.load(Ordering::SeqCst) {
+            let attempted = batch.len();
+            match watcher.update_paths(batch) {
+                Ok(()) => break,
+                // Carry on with what was not attempted, unless the failure made no progress.
+                Err(err) if err.remaining.len() < attempted => batch = err.remaining,
+                Err(_) => break,
+            }
+        }
     }
 }
 

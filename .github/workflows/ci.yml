@@ -247,6 +247,72 @@ jobs:
           test/rust-server.http-and-rpc.integration.test.ts
           test/rust-server.jsonrpc-turns-and-tools.integration.test.ts
 
+  shell-differential:
+    name: Native shell approval vs real shells
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # The runner has Bash and dash; zsh is what a default macOS account runs commands with.
+      - name: Install zsh
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends zsh
+
+      - name: Setup Rust cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          cache-scope: linux-dev
+          save-cache: "false"
+
+      # Replays every command the validator approves through the runner's own bash, dash, sh
+      # and zsh, and writes the replay kit and fixture for the release-line run below.
+      - name: Approved commands in the runner's shells
+        env:
+          COWORK_SHELL_DIFFERENTIAL_EXPORT: ${{ runner.temp }}/shell-kit
+          COWORK_SHELL_DIFFERENTIAL_FIXTURE_DIR: ${{ runner.temp }}/shell-fixture
+        run: cargo test -p cowork-harness --test native_shell_differential -- --nocapture
+
+      # The official images carry every upstream patch for their release line. Each one replays
+      # the same approved commands on its own copy of the fixture, mounted at the path the
+      # commands were validated against.
+      - name: Approved commands in every Bash release line
+        env:
+          KIT: ${{ runner.temp }}/shell-kit
+          FIXTURE: ${{ runner.temp }}/shell-fixture
+          BASH_RELEASES: "3.2 4.0 4.1 4.2 4.3 4.4 5.0 5.1 5.2 5.3"
+        run: |
+          set -u
+          for release in $BASH_RELEASES; do
+            copy="$RUNNER_TEMP/shell-fixture-$release"
+            cp -a "$FIXTURE" "$copy"
+            (
+              docker run --rm --user "$(id -u):$(id -g)" \
+                -v "$KIT:$KIT:ro" -v "$copy:$FIXTURE" \
+                "bash:$release" \
+                sh "$KIT/run-shell-differential.sh" /usr/local/bin/bash "$FIXTURE" \
+                > "$RUNNER_TEMP/shell-differential-$release.log" 2>&1
+              echo "$?" > "$RUNNER_TEMP/shell-differential-$release.status"
+            ) &
+          done
+          wait
+          failed=""
+          for release in $BASH_RELEASES; do
+            status=$(cat "$RUNNER_TEMP/shell-differential-$release.status" 2>/dev/null || echo missing)
+            echo "::group::bash $release (exit $status)"
+            cat "$RUNNER_TEMP/shell-differential-$release.log"
+            echo "::endgroup::"
+            if [ "$status" != 0 ]; then
+              failed="$failed $release"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Approved native shell commands reached a protected file, or the replay could not run, in Bash:$failed"
+            exit 1
+          fi
+
   windows-smoke:
     name: Windows smoke (${{ matrix.arch }})
     strategy:

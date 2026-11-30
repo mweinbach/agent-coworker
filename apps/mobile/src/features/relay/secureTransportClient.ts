@@ -23,6 +23,8 @@ const SUPERSEDED_CONNECTION_ERROR =
 
 function desktopPermissionLabel(permission: string): string {
   switch (permission) {
+    case "backups":
+      return "Backups";
     case "conversations":
       return "Conversations";
     case "turns":
@@ -468,11 +470,7 @@ export class SecureTransportClient {
         if (body && permission) {
           const serverError = readString(body, "error");
           const guidance = `Enable ${desktopPermissionLabel(permission)} for this phone in Cowork Desktop > Settings > Remote Access.`;
-          const message = serverError ? `${serverError} ${guidance}` : guidance;
-          this.lastError = message;
-          this.emitSecureError(message);
-          this.setConnectionStatus("error");
-          throw new Error(message);
+          throw new Error(serverError ? `${serverError} ${guidance}` : guidance);
         }
       }
       throw new Error(`Desktop request failed with HTTP ${response.status}.`);

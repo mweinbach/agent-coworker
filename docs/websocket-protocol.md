@@ -722,7 +722,7 @@ One-off chat thread workspaces must live under the global `~/.cowork/chats` dire
 
 The optional `provider` and `model` fields in `cowork/session/defaults/apply` must be supplied together. The response contains the final `session_config` after the composite operation finishes; validation or persistence errors are returned as errors rather than an earlier intermediate success. Workspace control mutations likewise wait for their awaited catalog and configuration refresh work before acknowledging success.
 
-`cowork/session/delete` is workspace-scoped. The control session may delete sessions in the active workspace, but attempts to delete a live or persisted session from another workspace fail with a JSON-RPC error.
+`cowork/session/delete` is workspace-scoped. The control session may delete sessions in the active workspace, but attempts to delete a live or persisted session from another workspace fail with a JSON-RPC error. For retention cleanup, pass `ifArchivedAt` with the exact non-empty `archivedAt` string from the thread. Deletion requires the thread to still exist and be archived with that timestamp when the database deletes it. A restored, re-archived (different timestamp), or missing thread yields `INVALID_REQUEST` without deleting or interrupting it. Omit `ifArchivedAt` for an unconditional delete; `null` is invalid. Success returns `{ event: { type: "session_deleted", sessionId, targetSessionId } }`.
 
 `cowork/session/file/upload` writes a file into the workspace uploads directory and returns a `file_uploaded` session event envelope. JSON-RPC clients can then reference that saved file from `turn/start` or `turn/steer` with an `uploadedFile` input part when the file is too large to send inline.
 

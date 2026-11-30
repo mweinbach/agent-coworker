@@ -466,6 +466,26 @@ impl LiveSession {
         self.stored_seq = stored.last_event_seq;
     }
 
+    /// Adopt another process's committed root session without replacing this runtime's
+    /// subscription and session-only settings. Called when idle or to discard a rejected turn.
+    fn refresh_root(&mut self, mut fresh: Self) {
+        fresh.subscribers = std::mem::take(&mut self.subscribers);
+        fresh.idle_since = self.idle_since;
+        for (key, value) in std::mem::take(&mut self.config_overrides) {
+            if !matches!(
+                key.as_str(),
+                "providerOptions"
+                    | "backupsEnabled"
+                    | "toolCalling"
+                    | "codeMode"
+                    | "deferredToolSearch"
+            ) {
+                fresh.config_overrides.insert(key, value);
+            }
+        }
+        *self = fresh;
+    }
+
     pub(crate) fn from_persisted(record: PersistedSessionRecord) -> Self {
         let warn_at_usd = record
             .cost_tracker
@@ -701,7 +721,7 @@ pub struct ServerRuntimeState {
     /// Sessions deleted (or being deleted) by `cowork/session/delete`. Session ids are never
     /// reused, so a tombstone makes late writers (a cancelled turn's final persist, title or
     /// memory jobs) no-ops instead of resurrecting the deleted rows.
-    pub(crate) deleted_sessions: DashMap<String, ()>,
+    deleted_sessions: RwLock<HashSet<String>>,
     /// Per-thread advanced-memory generation queue (TS `AgentSession.memoryGenerationQueue`).
     /// An entry exists only while a generation holds or waits on it; the last guard to release
     /// removes it (see `MemoryGenerationGuard`).
@@ -897,7 +917,7 @@ impl ServerRuntimeState {
             codex_pool: Arc::new(cowork_providers::codex_app_server::CodexAppServerPool::new()),
             pending_codex_logins: DashMap::new(),
             active_turns: DashMap::new(),
-            deleted_sessions: DashMap::new(),
+            deleted_sessions: RwLock::new(HashSet::new()),
             memory_generation_locks: DashMap::new(),
             interaction_managers: DashMap::new(),
             retired_interaction_managers: DashMap::new(),
@@ -1702,6 +1722,38 @@ impl ServerRuntimeState {
         })
     }
 
+    /// At admission, refresh idle root chats shared with another CLI/server. Keep the
+    /// canonical history paired with its revision; a subsequent commit still needs the CAS.
+    pub(crate) async fn refresh_idle_root(
+        &self,
+        live_arc: &Arc<Mutex<LiveSession>>,
+    ) -> anyhow::Result<()> {
+        let thread_id = {
+            let live = live_arc.lock();
+            if live.session_kind != SessionKind::Root {
+                return Ok(());
+            }
+            live.id.clone()
+        };
+        let persist_lock = Arc::clone(
+            self.session_persist_locks
+                .entry(thread_id.clone())
+                .or_default()
+                .value(),
+        );
+        let _persisting = persist_lock.lock().await;
+        let mut live = live_arc.lock();
+        if !live.busy
+            && !self.active_turns.contains_key(&thread_id)
+            && let Some(record) = self
+                .session_db
+                .get_newer_session_record(&thread_id, live.stored_seq)?
+        {
+            live.refresh_root(self.hydrate_session(record));
+        }
+        Ok(())
+    }
+
     /// Writes the session's full snapshot from its live state.
     ///
     /// For a child agent session that this server is not running a turn on, the transcript and
@@ -1747,13 +1799,14 @@ impl ServerRuntimeState {
                 .value(),
         );
         let _persisting = persist_lock.lock().await;
-        let (session_id, snapshot_data, child_budget) = {
+        let (session_id, snapshot_data, root_revision, child_budget) = {
             let live = live_arc.lock();
             let reconcile_child =
                 !live_is_authoritative && live.session_kind != SessionKind::Root && !live.busy;
             (
                 live.id.clone(),
                 live.to_snapshot_data(),
+                (live.session_kind == SessionKind::Root).then_some(live.stored_seq),
                 reconcile_child.then_some((live.stored_seq, live.warn_at_usd, live.stop_at_usd)),
             )
         };
@@ -1770,7 +1823,25 @@ impl ServerRuntimeState {
             snapshot: snapshot_data,
         };
         let seq = match child_budget {
-            None => self.session_db.persist_session_mutation(mutation).await?,
+            None => match self
+                .session_db
+                .persist_session_mutation_at_revision(mutation, root_revision)
+                .await
+            {
+                Ok(seq) => seq,
+                Err(err @ cowork_storage::StorageError::Conflict(_)) => {
+                    if let Some(record) = self.session_db.get_session_record(&session_id)? {
+                        let mut live = live_arc.lock();
+                        if live_is_authoritative
+                            || (!live.busy && !self.active_turns.contains_key(&session_id))
+                        {
+                            live.refresh_root(self.hydrate_session(record));
+                        }
+                    }
+                    return Err(err.into());
+                }
+                Err(err) => return Err(err.into()),
+            },
             Some((known_seq, warn_at_usd, stop_at_usd)) => {
                 let mut stored_usage = None;
                 let (seq, written) = self
@@ -1802,7 +1873,7 @@ impl ServerRuntimeState {
             self.build_session_snapshot_for_live(&live)
         };
         self.session_db
-            .persist_session_snapshot(&session_id, &snapshot_json)
+            .persist_session_snapshot_at_revision(&session_id, &snapshot_json, Some(seq))
             .await?;
         // A delete may have committed between the check above and these writes; undo them so
         // the deleted session cannot reappear.
@@ -1844,7 +1915,23 @@ impl ServerRuntimeState {
     }
 
     pub(crate) fn is_session_deleted(&self, session_id: &str) -> bool {
-        self.deleted_sessions.contains_key(session_id)
+        self.deleted_sessions.read().contains(session_id)
+    }
+
+    /// Hold across publication of a setup reservation or active runner. A delete that wins
+    /// first excludes both; one that follows publication can see and cancel the turn.
+    pub(crate) fn turn_admission_guard(
+        &self,
+        thread_id: &str,
+    ) -> Result<parking_lot::RwLockReadGuard<'_, HashSet<String>>, JsonRpcLiteError> {
+        let deleted = self.deleted_sessions.read();
+        if deleted.contains(thread_id) {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                format!("Unknown thread: {thread_id}"),
+            ));
+        }
+        Ok(deleted)
     }
 
     /// Starts a new thread or returns the existing thread bound to `(cwd, clientThreadId)`.
@@ -2055,7 +2142,7 @@ impl ServerRuntimeState {
             self.build_session_snapshot_for_live(&live)
         };
         self.session_db
-            .persist_session_snapshot(&session_id, &snapshot_json)
+            .persist_session_snapshot_at_revision(&session_id, &snapshot_json, Some(seq))
             .await?;
         // A delete may have committed meanwhile; undo the write so it cannot reappear.
         if self.is_session_deleted(&session_id) {
@@ -2114,16 +2201,7 @@ impl ServerRuntimeState {
         else {
             return Ok(None);
         };
-        let mut live = LiveSession::from_persisted(record);
-        if let Some(snap) = self
-            .session_db
-            .get_session_snapshot(thread_id)
-            .ok()
-            .flatten()
-            && let Some(runs) = snap.get("workflowRuns").and_then(Value::as_array)
-        {
-            live.workflow_runs = runs.clone();
-        }
+        let live = self.hydrate_session(record);
         let hydrated = Arc::new(Mutex::new(live));
         // Requests run concurrently, so another caller may have hydrated (or created) this
         // thread since the miss above. Keep whichever instance was installed first so every
@@ -2165,6 +2243,20 @@ impl ServerRuntimeState {
                 format!("Unknown thread: {thread_id}"),
             )
         })
+    }
+
+    fn hydrate_session(&self, record: PersistedSessionRecord) -> LiveSession {
+        let mut live = LiveSession::from_persisted(record);
+        if let Some(snap) = self
+            .session_db
+            .get_session_snapshot(&live.id)
+            .ok()
+            .flatten()
+            && let Some(runs) = snap.get("workflowRuns").and_then(Value::as_array)
+        {
+            live.workflow_runs = runs.clone();
+        }
+        live
     }
 
     pub fn subscribe(
@@ -2709,6 +2801,9 @@ impl ServerRuntimeState {
         let Some(live_arc) = self.try_load_thread(thread_id)? else {
             return Err("cowork/session/title/set requires threadId and title".to_owned());
         };
+        self.refresh_idle_root(&live_arc)
+            .await
+            .map_err(|e| e.to_string())?;
         let trimmed = title.trim();
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let (event, changed) = {
@@ -3112,49 +3207,10 @@ impl ServerRuntimeState {
             config_obj["providerOptions"] = Value::Object(po);
         }
         let mut effective_tc = cfg.tool_calling.clone();
-        if let Some(po) = session_po {
-            if let Some(b) = po.get("codeMode").and_then(Value::as_bool) {
-                effective_tc.code_mode = b;
-            }
-            if let Some(b) = po.get("deferredToolSearch").and_then(Value::as_bool) {
-                effective_tc.deferred_tool_search = b;
-            }
-            if let Some(s) = po
-                .get("toolCallingStrategy")
-                .and_then(Value::as_str)
-                .and_then(ToolCallingStrategy::parse)
-            {
-                effective_tc.strategy = s;
-            }
+        if let Some(overrides) = overrides {
+            crate::turn_runner::apply_session_tool_calling_overrides(&mut effective_tc, overrides);
         }
-        if let Some(ovr) = overrides {
-            if let Some(b) = ovr.get("codeMode").and_then(Value::as_bool) {
-                effective_tc.code_mode = b;
-            }
-            if let Some(b) = ovr.get("deferredToolSearch").and_then(Value::as_bool) {
-                effective_tc.deferred_tool_search = b;
-            }
-            if let Some(tc_obj) = ovr.get("toolCalling").and_then(Value::as_object) {
-                if let Some(b) = tc_obj.get("codeMode").and_then(Value::as_bool) {
-                    effective_tc.code_mode = b;
-                }
-                if let Some(b) = tc_obj.get("deferredToolSearch").and_then(Value::as_bool) {
-                    effective_tc.deferred_tool_search = b;
-                }
-                if let Some(s) = tc_obj
-                    .get("strategy")
-                    .and_then(Value::as_str)
-                    .and_then(ToolCallingStrategy::parse)
-                {
-                    effective_tc.strategy = s;
-                }
-            }
-        }
-        config_obj["toolCalling"] = json!({
-            "codeMode": effective_tc.code_mode,
-            "deferredToolSearch": effective_tc.deferred_tool_search,
-            "strategy": effective_tc.strategy,
-        });
+        config_obj["toolCalling"] = json!(effective_tc);
         // The effective profile: the session's stored `userProfile` fields layered over the
         // workspace profile one field at a time (TS `buildNextConfig` spread the patch over
         // `effectiveUserProfile`, and `getSessionConfigEvent` emitted all three fields). The
@@ -3690,6 +3746,16 @@ impl ServerRuntimeState {
         cwd: &Path,
         target_session_id: &str,
     ) -> Result<Value, String> {
+        self.delete_session_with_condition(cwd, target_session_id, None)
+            .await
+    }
+
+    pub(crate) async fn delete_session_with_condition(
+        &self,
+        cwd: &Path,
+        target_session_id: &str,
+        if_archived_at: Option<&str>,
+    ) -> Result<Value, String> {
         if self.task_coordinator.is_task_thread(target_session_id) {
             return Err("Task threads must be managed through the task lifecycle".to_owned());
         }
@@ -3714,9 +3780,18 @@ impl ServerRuntimeState {
         {
             return Err("Target session is outside the active workspace".to_owned());
         }
-        // Tombstone first: no new turn can load the thread and no late persist can recreate it.
-        self.deleted_sessions
-            .insert(target_session_id.to_owned(), ());
+        // On a conditional delete, atomically check the archive token and delete the tree
+        // before touching any live turns. Keep the IDs: their parent links are now gone.
+        let mut tree = vec![target_session_id.to_owned()];
+        if let Some(expected) = if_archived_at {
+            let removed = self
+                .session_db
+                .delete_session_tree(target_session_id, Some(expected))
+                .await
+                .map_err(|e| e.to_string())?;
+            tree.extend(removed.into_iter().filter(|id| id != target_session_id));
+        }
+        self.deleted_sessions.write().extend(tree.iter().cloned());
         // Signal the children now; they are awaited below once the root turn has settled.
         if let Some(ctrl) = self
             .agent_controls
@@ -3735,7 +3810,7 @@ impl ServerRuntimeState {
         // cancel and await every descendant so their final persists land before the tree's rows
         // are removed. `SessionDb` also drops late writes for deleted ids if a wait times out.
         let tree_ids = self
-            .quiesce_session_tree_for_delete(target_session_id)
+            .quiesce_session_tree_for_delete(target_session_id, tree)
             .await;
         for id in &tree_ids {
             self.journal.wait_for_idle(id).await;
@@ -3744,13 +3819,19 @@ impl ServerRuntimeState {
             self.thread_emit_gates.remove(id);
             self.session_persist_locks.remove(id);
             self.retired_interaction_managers.remove(id);
-            self.turn_setup_interrupts.remove(id);
         }
         self.creation_keys
             .retain(|_, bound_id| !tree_ids.contains(bound_id));
-        if let Err(e) = self.session_db.delete_session(target_session_id).await {
+        // Normally this is the first durable delete. For retention, sweep any final writes
+        // against the captured IDs after the turns and journal have drained.
+        if if_archived_at.is_some() {
+            self.session_db
+                .sweep_deleted_session_rows(&tree_ids)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else if let Err(e) = self.session_db.delete_session(target_session_id).await {
             for id in &tree_ids {
-                self.deleted_sessions.remove(id);
+                self.deleted_sessions.write().remove(id);
             }
             return Err(e.to_string());
         }
@@ -3766,10 +3847,12 @@ impl ServerRuntimeState {
     async fn wait_for_turns_to_settle(&self, session_ids: &[String], deadline: Instant) {
         loop {
             let notified = self.turn_settled_notify.notified();
-            let Some(busy) = session_ids
-                .iter()
-                .find(|id| self.active_turns.contains_key(id.as_str()))
-            else {
+            // In the handoff the runner is installed before its setup flag is removed.
+            // Look at setup first so we cannot miss a turn that activates between the reads.
+            let Some(busy) = session_ids.iter().find(|id| {
+                self.turn_setup_interrupts.contains_key(id.as_str())
+                    || self.active_turns.contains_key(id.as_str())
+            }) else {
                 return;
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3787,15 +3870,18 @@ impl ServerRuntimeState {
     /// Tombstones `root` and all its live and persisted descendants, cancels their child agents
     /// and turns, and waits (bounded) until each child's loop has stored its final state.
     /// Returns the whole tree, `root` first.
-    async fn quiesce_session_tree_for_delete(&self, root: &str) -> Vec<String> {
+    async fn quiesce_session_tree_for_delete(
+        &self,
+        root: &str,
+        mut tree: Vec<String>,
+    ) -> Vec<String> {
         let deadline = Instant::now() + DELETE_SESSION_SETTLE_TIMEOUT;
-        let mut tree = vec![root.to_owned()];
         let mut seen: HashSet<String> = tree.iter().cloned().collect();
         let mut next = 0;
         while next < tree.len() {
             let session_id = tree[next].clone();
             next += 1;
-            self.deleted_sessions.insert(session_id.clone(), ());
+            self.deleted_sessions.write().insert(session_id.clone());
             if session_id != root {
                 self.interrupt_session_for_quiesce(&session_id, "Chat deleted");
             }

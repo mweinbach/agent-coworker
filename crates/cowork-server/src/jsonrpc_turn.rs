@@ -201,6 +201,45 @@ impl ServerHarnessEventSink {
         }
     }
 
+    /// Do not advertise a successful turn, including on replay, until its transcript commits.
+    async fn journal_turn_completed(&self, persist_error: Option<&str>) {
+        if let Some(error) = persist_error {
+            self.send_notification(
+                "error",
+                json!({
+                    "type": "error", "sessionId": self.thread_id, "message": error,
+                    "code": "internal_error", "source": "session",
+                }),
+            );
+        }
+        let params = {
+            let mut deferred = self.deferred_turn_completed.lock();
+            let Some(params) = deferred.as_mut() else {
+                return;
+            };
+            if persist_error.is_some() {
+                params["turn"]["status"] = json!("failed");
+            }
+            params.clone()
+        };
+        let _ = self
+            .runtime
+            .journal
+            .enqueue(ThreadJournalEventInput {
+                thread_id: self.thread_id.clone(),
+                ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                event_type: "turn/completed".to_owned(),
+                turn_id: params
+                    .pointer("/turn/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                item_id: None,
+                request_id: None,
+                payload: params,
+            })
+            .await;
+    }
+
     fn flush_deferred_turn_completed(&self) {
         if let Some(params) = self.deferred_turn_completed.lock().take() {
             let fallback = self.fallback_conn_id.lock().clone();
@@ -342,6 +381,11 @@ impl HarnessEventSink for ServerHarnessEventSink {
             .map(str::to_owned)
             .or_else(|| self.turn_id.lock().clone());
 
+        if method == "turn/completed" {
+            *self.deferred_turn_completed.lock() = Some(params);
+            return;
+        }
+
         let mut gate = self.emit_gate.lock();
         if method == "serverRequest/resolved"
             && let Some(request_id) = req_id.as_deref()
@@ -357,11 +401,6 @@ impl HarnessEventSink for ServerHarnessEventSink {
             request_id: req_id,
             payload: params.clone(),
         });
-
-        if method == "turn/completed" {
-            *self.deferred_turn_completed.lock() = Some(params);
-            return;
-        }
 
         let fallback = self.fallback_conn_id.lock().clone();
         let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
@@ -1116,40 +1155,35 @@ pub(crate) fn apply_session_config_overrides(
             cfg.user_profile.details = v;
         }
     }
+    apply_session_tool_calling_overrides(&mut cfg.tool_calling, overrides);
+}
+
+pub(crate) fn apply_session_tool_calling_overrides(
+    tool_calling: &mut ToolCallingConfig,
+    overrides: &Map<String, Value>,
+) {
     if let Some(po) = overrides.get("providerOptions").and_then(Value::as_object) {
-        if let Some(b) = po.get("codeMode").and_then(Value::as_bool) {
-            cfg.tool_calling.code_mode = b;
-        }
-        if let Some(b) = po.get("deferredToolSearch").and_then(Value::as_bool) {
-            cfg.tool_calling.deferred_tool_search = b;
-        }
-        if let Some(s) = po
-            .get("toolCallingStrategy")
-            .and_then(Value::as_str)
-            .and_then(ToolCallingStrategy::parse)
-        {
-            cfg.tool_calling.strategy = s;
-        }
+        tool_calling.apply_session_provider_options(po);
     }
     if let Some(b) = overrides.get("codeMode").and_then(Value::as_bool) {
-        cfg.tool_calling.code_mode = b;
+        tool_calling.code_mode = b;
     }
     if let Some(b) = overrides.get("deferredToolSearch").and_then(Value::as_bool) {
-        cfg.tool_calling.deferred_tool_search = b;
+        tool_calling.deferred_tool_search = b;
     }
     if let Some(tc) = overrides.get("toolCalling").and_then(Value::as_object) {
         if let Some(b) = tc.get("codeMode").and_then(Value::as_bool) {
-            cfg.tool_calling.code_mode = b;
+            tool_calling.code_mode = b;
         }
         if let Some(b) = tc.get("deferredToolSearch").and_then(Value::as_bool) {
-            cfg.tool_calling.deferred_tool_search = b;
+            tool_calling.deferred_tool_search = b;
         }
         if let Some(s) = tc
             .get("strategy")
             .and_then(Value::as_str)
             .and_then(ToolCallingStrategy::parse)
         {
-            cfg.tool_calling.strategy = s;
+            tool_calling.strategy = s;
         }
     }
 }
@@ -1536,6 +1570,13 @@ impl ServerRuntimeState {
             None => Vec::new(),
         };
 
+        self.refresh_idle_root(&live_arc).await.map_err(|e| {
+            JsonRpcLiteError::new(
+                error_codes::INTERNAL_ERROR,
+                format!("Cannot refresh session: {e}"),
+            )
+        })?;
+
         // A child agent's row may be newer than this cache (see `refresh_child_run_state`);
         // read it before taking the session lock.
         let stored_child_row = (live_arc.lock().session_kind != cowork_storage::SessionKind::Root)
@@ -1564,6 +1605,7 @@ impl ServerRuntimeState {
             session_yolo_override,
             prev_idle_since,
         ) = {
+            let _admission = self.turn_admission_guard(&params.thread_id)?;
             let mut live = live_arc.lock();
             if live.busy || self.active_turns.contains_key(&params.thread_id) {
                 return Err(JsonRpcLiteError::new(
@@ -1795,6 +1837,14 @@ impl ServerRuntimeState {
             }
         }
 
+        // A preflight can outlive the deletion wait. Stop before creating attachments or
+        // committing idempotency; activation also rechecks after the remaining async setup.
+        if self.is_session_deleted(&params.thread_id) {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                format!("Unknown thread: {}", params.thread_id),
+            ));
+        }
         // Re-check task locks after async preflight before committing idempotency (`routes/turn.ts` parity).
         if let Some(lock) = self.get_session_task_lock(&params.thread_id) {
             return Err(JsonRpcLiteError::with_data(
@@ -1902,36 +1952,14 @@ impl ServerRuntimeState {
             Value::String(canonical_cwd.to_string_lossy().into_owned()),
         );
 
-        let deferred_tool_search = merged_provider_opts
-            .get("deferredToolSearch")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| {
-                workspace_cfg
-                    .as_ref()
-                    .is_some_and(|c| c.tool_calling.deferred_tool_search)
-            });
-        let code_mode_enabled = merged_provider_opts
-            .get("codeMode")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| {
-                workspace_cfg
-                    .as_ref()
-                    .is_some_and(|c| c.tool_calling.code_mode)
-            });
-        let tool_calling_strategy = merged_provider_opts
-            .get("toolCallingStrategy")
-            .and_then(Value::as_str)
-            .and_then(ToolCallingStrategy::parse)
-            .unwrap_or_else(|| {
-                workspace_cfg
-                    .as_ref()
-                    .map_or(ToolCallingStrategy::Auto, |c| c.tool_calling.strategy)
-            });
-        let effective_tool_calling = ToolCallingConfig {
-            code_mode: code_mode_enabled && !tools_disabled,
-            deferred_tool_search: deferred_tool_search && !tools_disabled,
-            strategy: tool_calling_strategy,
-        };
+        let mut effective_tool_calling = workspace_cfg
+            .as_ref()
+            .map(|cfg| cfg.tool_calling.clone())
+            .unwrap_or_default();
+        if tools_disabled {
+            effective_tool_calling.code_mode = false;
+            effective_tool_calling.deferred_tool_search = false;
+        }
         // A loaded config already resolved absent -> default and null -> None (spilling off);
         // when the workspace config could not be loaded, keep the default threshold rather than
         // silently disabling spilling.
@@ -1977,13 +2005,6 @@ impl ServerRuntimeState {
                 .with_yolo(effective_yolo)
                 .with_file_change_approval(require_file_approval),
         );
-        if let Some(previous) = self
-            .interaction_managers
-            .insert(params.thread_id.clone(), Arc::clone(&interactions))
-        {
-            self.retire_interaction_manager(&params.thread_id, previous);
-        }
-
         let steer = Arc::new(SteerCoordinator::new(
             &params.thread_id,
             &turn_id,
@@ -2126,9 +2147,8 @@ impl ServerRuntimeState {
                 })
         });
 
-        if !tools_disabled
-            && tool_calling_strategy == ToolCallingStrategy::Auto
-            && (deferred_tool_search || code_mode_enabled)
+        if effective_tool_calling.strategy == ToolCallingStrategy::Auto
+            && (effective_tool_calling.deferred_tool_search || effective_tool_calling.code_mode)
             && matches!(provider, ProviderName::Openai | ProviderName::Anthropic)
             && !cowork_providers::has_cached_endpoint_check(
                 provider,
@@ -2150,7 +2170,7 @@ impl ServerRuntimeState {
             provider,
             base_url.as_deref(),
             &model_id,
-            tool_calling_strategy,
+            effective_tool_calling.strategy,
         );
 
         let available_skills_for_usage = available_skills.clone();
@@ -2177,8 +2197,8 @@ impl ServerRuntimeState {
             harness_context: harness_context_val,
             task_context_section,
             referenced_plugins: mentions.referenced_plugins,
-            deferred_tool_search_enabled: deferred_tool_search && !tools_disabled,
-            code_mode_enabled: code_mode_enabled && !tools_disabled,
+            deferred_tool_search_enabled: effective_tool_calling.deferred_tool_search,
+            code_mode_enabled: effective_tool_calling.code_mode,
             template_context: PromptTemplateContext {
                 model_display_name: session_model.map(|m| m.display_name.clone()),
                 knowledge_cutoff: session_model.map(|m| m.knowledge_cutoff.clone()),
@@ -2197,11 +2217,9 @@ impl ServerRuntimeState {
                         .await,
                     ),
                 ),
-                native_tool_search_enabled: !tools_disabled
-                    && deferred_tool_search
+                native_tool_search_enabled: effective_tool_calling.deferred_tool_search
                     && endpoint_caps.native_tool_search.is_some(),
-                native_code_execution_enabled: !tools_disabled
-                    && code_mode_enabled
+                native_code_execution_enabled: effective_tool_calling.code_mode
                     && endpoint_caps.native_programmatic_tool_calling.is_some(),
                 ..effective_agent_cfg
                     .as_ref()
@@ -2231,7 +2249,7 @@ impl ServerRuntimeState {
             extra_headers: HashMap::new(),
             system_prompt,
             provider_options: merged_provider_opts.clone(),
-            deferred_tool_search: deferred_tool_search && !tools_disabled,
+            deferred_tool_search: effective_tool_calling.deferred_tool_search,
             max_steps,
             step_timeout_ms: STEP_TIMEOUT_MS,
             overflow_threshold_chars: overflow_threshold,
@@ -2247,16 +2265,27 @@ impl ServerRuntimeState {
         .with_tool_calling(effective_tool_calling);
         let cancel_handle = runner.cancellation_handle();
 
-        self.active_turns.insert(
-            params.thread_id.clone(),
-            ActiveTurnControl {
-                turn_id: turn_id.clone(),
-                cancel: cancel_handle,
-                steer: Arc::clone(&steer),
-                interactions: Arc::clone(&interactions),
-                mention_context,
-            },
-        );
+        {
+            let _activation = self
+                .turn_admission_guard(&params.thread_id)
+                .inspect_err(|_| materialized.rollback())?;
+            if let Some(previous) = self
+                .interaction_managers
+                .insert(params.thread_id.clone(), Arc::clone(&interactions))
+            {
+                self.retire_interaction_manager(&params.thread_id, previous);
+            }
+            self.active_turns.insert(
+                params.thread_id.clone(),
+                ActiveTurnControl {
+                    turn_id: turn_id.clone(),
+                    cancel: cancel_handle,
+                    steer: Arc::clone(&steer),
+                    interactions: Arc::clone(&interactions),
+                    mention_context,
+                },
+            );
+        }
         if reservation.commit() {
             // Interrupted during setup: the runner sees the cancellation before its first step,
             // so the turn ends `interrupted` without dispatching to the provider.
@@ -2622,7 +2651,7 @@ impl ServerRuntimeState {
                         live.active_cost_tracker = Some(shared.clone());
                         shared
                     };
-                    let outcome = runner
+                    let mut outcome = runner
                         .run_turn_with_shared_cost(
                             Arc::clone(&transport),
                             history,
@@ -2696,12 +2725,17 @@ impl ServerRuntimeState {
                     }
                     sink_impl.clear_turn_journal_tx();
                     let _ = journal_writer.await;
-                    let _ = runtime
+                    let persist_error = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
+                        .await
+                        .err()
+                        .map(|e| format!("Failed to save this turn: {e}"));
+                    if persist_error.is_some() {
+                        outcome.status = "failed".to_owned();
+                    }
+                    sink_impl
+                        .journal_turn_completed(persist_error.as_deref())
                         .await;
-                    // Release the turn only once its history is persisted: a parent-driven
-                    // child run (`reserve_child_thread`) and settle waiters key off
-                    // `active_turns`, so none of them can read the stored row before it lands.
                     runtime.active_turns.remove(&thread_id);
                     runtime.turn_settled_notify.notify_waiters();
                     sink_impl.flush_deferred_turn_completed();
@@ -2992,9 +3026,13 @@ impl ServerRuntimeState {
                                         "model": l.model,
                                     })
                                 };
-                                let _ = rt_title
+                                if let Err(error) = rt_title
                                     .persist_live_session(&live_title, "session_info")
-                                    .await;
+                                    .await
+                                {
+                                    tracing::warn!(%error, "Could not save the generated session title");
+                                    return;
+                                }
                                 rt_title.broadcast_to_thread(
                                     &tid_title,
                                     Some(&cid_title),
@@ -3060,8 +3098,13 @@ impl ServerRuntimeState {
                     }
                     sink_impl.clear_turn_journal_tx();
                     let _ = journal_writer.await;
-                    let _ = runtime
+                    let persist_error = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
+                        .await
+                        .err()
+                        .map(|e| format!("Failed to save this turn: {e}"));
+                    sink_impl
+                        .journal_turn_completed(persist_error.as_deref())
                         .await;
                     // Release the turn only once its history is persisted: a parent-driven
                     // child run (`reserve_child_thread`) and settle waiters key off
@@ -3296,6 +3339,15 @@ impl ServerRuntimeState {
         result
     }
 
+    /// Flag setup before checking `active_turns`: activation installs the runner before
+    /// removing and reading this flag, so one phase always receives the interrupt.
+    pub(crate) fn interrupt_turn_setup(&self, thread_id: &str) -> bool {
+        self.turn_setup_interrupts
+            .get(thread_id)
+            .map(|flag| flag.store(true, std::sync::atomic::Ordering::SeqCst))
+            .is_some()
+    }
+
     pub fn handle_turn_interrupt(
         &self,
         params: &TurnInterruptParams,
@@ -3308,14 +3360,7 @@ impl ServerRuntimeState {
         {
             interrupted_children = agent_ctrl.interrupt_running_children();
         }
-        // A reserved turn still in setup has no `active_turns` entry yet: flag it so it ends
-        // before its first step. Flag first, then check `active_turns`: `turn/start` installs
-        // `active_turns` before it reads the flag, so one of the two always sees this interrupt.
-        let interrupted_in_setup = self
-            .turn_setup_interrupts
-            .get(&params.thread_id)
-            .map(|flag| flag.store(true, std::sync::atomic::Ordering::SeqCst))
-            .is_some();
+        let interrupted_in_setup = self.interrupt_turn_setup(&params.thread_id);
         if let Some(ctrl) = self.active_turns.get(&params.thread_id) {
             ctrl.cancel.interrupt("Turn interrupted by user");
             ctrl.steer.interrupt_codex_if_bound();

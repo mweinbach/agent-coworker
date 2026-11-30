@@ -1367,6 +1367,14 @@ for line in sys.stdin:
 #[tokio::test]
 async fn websocket_subagents_agent_profiles_routing_confinement_and_cascading_interrupt_e2e() {
     let mut iso = IsolatedServerEnv::new("cowork-srv-agents-e2e-");
+    fs::create_dir_all(iso.workspace.join(".cowork")).unwrap();
+    fs::write(
+        iso.workspace.join(".cowork/config.json"),
+        json!({ "providerOptions": { "deferredToolSearch": true } }).to_string(),
+    )
+    .unwrap();
+    iso.env
+        .insert("COWORK_DEFERRED_TOOL_SEARCH".into(), "0".into());
     fs::create_dir_all(iso.workspace.join("allowed_sub")).unwrap();
     fs::create_dir_all(iso.workspace.join("forbidden_sub")).unwrap();
 
@@ -1657,6 +1665,10 @@ async fn websocket_subagents_agent_profiles_routing_confinement_and_cascading_in
     );
     let tools_first_step = child_tools_seen.lock().unwrap()[0].clone();
     assert!(
+        tools_first_step.iter().any(|n| n == "write"),
+        "the environment disables deferred search despite the legacy workspace alias: {tools_first_step:?}"
+    );
+    assert!(
         !tools_first_step.iter().any(|n| n == "bash"),
         "child with narrow targetPaths MUST have bash withheld: {tools_first_step:?}"
     );
@@ -1727,6 +1739,16 @@ async fn websocket_subagents_agent_profiles_routing_confinement_and_cascading_in
     assert_eq!(insp_res["result"]["event"]["agent"]["agentId"], child_id);
     assert!(insp_res["result"]["event"].get("sessionUsage").is_some());
 
+    // A true per-child override takes precedence over the parent's environment setting.
+    let set_child = ws_call(
+        &mut ws,
+        "child-tools",
+        "cowork/session/config/set",
+        json!({"threadId": child_id, "config": {"toolCalling": {"deferredToolSearch": true}}}),
+    )
+    .await;
+    assert!(set_child.get("error").is_none(), "{set_child}");
+
     // `cowork/session/agent/input/send`, `close`, and `resume`
     let send_res = ws_call_collecting(
         &mut ws,
@@ -1753,6 +1775,16 @@ async fn websocket_subagents_agent_profiles_routing_confinement_and_cascading_in
         &mut agent_notifs,
     )
     .await;
+
+    let followup_tools = child_tools_seen.lock().unwrap().last().unwrap().clone();
+    assert!(
+        followup_tools.iter().any(|n| n == "toolCall"),
+        "{followup_tools:?}"
+    );
+    assert!(
+        !followup_tools.iter().any(|n| n == "write"),
+        "{followup_tools:?}"
+    );
 
     let close_res = ws_call(
         &mut ws,

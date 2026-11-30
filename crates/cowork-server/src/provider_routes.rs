@@ -298,9 +298,10 @@ impl ServerRuntimeState {
             .and_then(|cfg| cfg.provider_options.clone())
             .unwrap_or_default();
         if let Some((_, _, _, _, Some(ref session_po))) = thread_snapshot {
-            for (k, v) in session_po {
-                merged_provider_opts.insert(k.clone(), v.clone());
-            }
+            crate::registry::overlay_session_provider_options(
+                &mut merged_provider_opts,
+                session_po.clone(),
+            );
         }
 
         let provider = if let Some(raw) = params
@@ -345,12 +346,6 @@ impl ServerRuntimeState {
                     format!("Invalid toolCalling strategy: {raw}"),
                 )
             })?
-        } else if let Some(raw) = merged_provider_opts
-            .get("toolCallingStrategy")
-            .and_then(Value::as_str)
-            .and_then(ToolCallingStrategy::parse)
-        {
-            raw
         } else {
             workspace_cfg
                 .as_ref()
@@ -366,7 +361,7 @@ impl ServerRuntimeState {
                 provider,
                 &merged_provider_opts,
                 &self.env,
-                true,
+                false,
             ),
         };
         let requested_base_url = params

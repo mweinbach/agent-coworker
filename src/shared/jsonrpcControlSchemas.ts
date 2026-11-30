@@ -2324,6 +2324,13 @@ export const jsonRpcControlRequestSchemas = {
   "cowork/skills/improvement/status": skillImprovementStatusRequestSchema,
   "cowork/skills/improvement/run": skillImprovementRunRequestSchema,
   "cowork/skills/improvement/restore": skillImprovementRestoreRequestSchema,
+  "cowork/session/delete": z
+    .object({
+      cwd: optionalNonEmptyTrimmedStringSchema,
+      targetSessionId: nonEmptyTrimmedStringSchema,
+      ifArchivedAt: z.string().min(1).optional(),
+    })
+    .strict(),
   "cowork/session/state/read": sessionStateReadRequestSchema,
   "cowork/session/defaults/apply": sessionDefaultsApplyRequestSchema,
 } as const;
@@ -2430,6 +2437,13 @@ export const jsonRpcControlResultSchemas = {
   "cowork/skills/improvement/status": sessionEventEnvelope(skillImprovementStatusEventSchema),
   "cowork/skills/improvement/run": sessionEventEnvelope(skillImprovementStatusEventSchema),
   "cowork/skills/improvement/restore": sessionEventEnvelope(skillImprovementStatusEventSchema),
+  "cowork/session/delete": sessionEventEnvelope(
+    z.object({
+      type: z.literal("session_deleted"),
+      sessionId: nonEmptyTrimmedStringSchema,
+      targetSessionId: nonEmptyTrimmedStringSchema,
+    }),
+  ),
   "cowork/session/state/read": sessionEventsEnvelope(
     z.union([configUpdatedEventSchema, sessionSettingsEventSchema, sessionConfigEventSchema]),
   ),

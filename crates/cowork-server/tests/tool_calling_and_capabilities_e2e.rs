@@ -117,6 +117,7 @@ async fn handle_model_probe(
 ) -> Response {
     let auth = headers
         .get(header::AUTHORIZATION)
+        .or_else(|| headers.get("x-api-key"))
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     state
@@ -298,6 +299,51 @@ fn sse_frame(data: Value) -> String {
 }
 
 #[tokio::test]
+async fn capability_probes_keep_credentials_on_the_owning_providers_endpoint() {
+    let (openai_url, openai) = spawn_mock_endpoint(Vec::new()).await;
+    let (anthropic_url, anthropic) = spawn_mock_endpoint(Vec::new()).await;
+    let mut iso = IsolatedEnv::new(&openai_url, "openai-test-key");
+    iso.env.remove("OPENAI_BASE_URL");
+    iso.env.insert("ANTHROPIC_BASE_URL".into(), anthropic_url);
+    iso.env
+        .insert("ANTHROPIC_API_KEY".into(), "anthropic-test-key".into());
+    let config = iso.home_dir.join(".cowork/config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.json"),
+        json!({ "provider": "openai", "providerOptions": { "baseUrl": openai_url } }).to_string(),
+    )
+    .unwrap();
+    let server = start_server(iso.server_options()).await.unwrap();
+    let mut ws = connect_initialized_ws(&format!("ws://127.0.0.1:{}/ws", server.port())).await;
+    for (provider, model) in [("openai", "gpt-5.4"), ("anthropic", "claude-sonnet-4-6")] {
+        let response = send_rpc(
+            &mut ws,
+            provider,
+            "cowork/provider/capabilities/check",
+            json!({ "provider": provider, "model": model, "refresh": true }),
+        )
+        .await;
+        assert_eq!(
+            response["result"]["capabilities"]["source"], "endpointCheck",
+            "{response}"
+        );
+    }
+    assert_eq!(
+        openai.probe_auth_headers.lock().unwrap().as_slice(),
+        &[("gpt-5.4".into(), Some("Bearer openai-test-key".into()))]
+    );
+    assert_eq!(
+        anthropic.probe_auth_headers.lock().unwrap().as_slice(),
+        &[(
+            "claude-sonnet-4-6".into(),
+            Some("anthropic-test-key".into())
+        )]
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn server_e2e_capabilities_check_security_config_persistence_native_ptc_turn_and_tools_none()
 {
     let turn1_step1_sse = [
@@ -433,6 +479,18 @@ async fn server_e2e_capabilities_check_security_config_persistence_native_ptc_tu
     let (untrusted_override_url, untrusted_state) = spawn_mock_endpoint(Vec::new()).await;
 
     let iso = IsolatedEnv::new(&configured_base_url, "sk-secret-configured-key");
+    // A migrated workspace can still contain the old aliases. The toolCalling patch below
+    // must take precedence for the capability probe and the tools actually sent to the model.
+    let config_dir = iso.workspace_dir.join(".cowork");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.json"),
+        json!({"providerOptions": {
+            "codeMode": false, "deferredToolSearch": false, "toolCallingStrategy": "harness"
+        }})
+        .to_string(),
+    )
+    .unwrap();
     let server = start_server(iso.server_options()).await.unwrap();
     let ws_url = format!("ws://127.0.0.1:{}/ws", server.port());
     let mut ws = connect_initialized_ws(&ws_url).await;

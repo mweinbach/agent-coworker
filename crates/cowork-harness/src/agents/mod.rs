@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use cowork_config::{AgentConfig, ProviderName, SandboxConfig, SandboxMode, UserProfile};
+use cowork_config::{
+    AgentConfig, ProviderName, SandboxConfig, SandboxMode, ToolCallingConfig, UserProfile,
+};
 use cowork_inference::{
     CanonicalMessage, MessageRole, SessionCostTracker, SessionUsageSnapshot, TurnUsage,
     migrate_stored_message,
@@ -161,6 +163,7 @@ pub struct AgentSpawnRequest {
 #[derive(Debug, Clone)]
 pub struct ChildTurnInput {
     pub agent_id: String,
+    pub tool_calling: ToolCallingConfig,
     pub parent_session_id: String,
     pub prompt: String,
     pub role: String,
@@ -944,8 +947,17 @@ impl AgentControl {
                     if let Some(stored) = &stored {
                         refresh_child_from_stored_row(entry, stored);
                     }
+                    let mut tool_calling = agent_cfg.tool_calling.clone();
+                    if let Some(po) = stored
+                        .as_ref()
+                        .and_then(|row| row.provider_options.as_ref())
+                        .and_then(Value::as_object)
+                    {
+                        tool_calling.apply_session_provider_options(po);
+                    }
                     ChildTurnInput {
                         agent_id: agent_id.clone(),
+                        tool_calling,
                         parent_session_id: parent_id.clone(),
                         prompt,
                         role: entry.summary.role.clone(),

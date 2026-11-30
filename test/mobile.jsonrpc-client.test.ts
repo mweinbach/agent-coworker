@@ -32,7 +32,7 @@ function createDeferred<T>() {
 }
 
 describe("mobile cowork jsonrpc client", () => {
-  test("accepts authoritative pending interaction flags in strict canonical thread summaries", () => {
+  test("accepts pin, archive, and pending interaction metadata in server thread summaries", () => {
     const thread = coworkThreadSchema.parse({
       id: "unsubscribed-thread",
       title: "Needs attention",
@@ -47,6 +47,10 @@ describe("mobile cowork jsonrpc client", () => {
       status: { type: "running" },
       hasPendingAsk: false,
       hasPendingApproval: true,
+      pinned: true,
+      pinnedAt: "2026-08-02T00:00:00.000Z",
+      archived: false,
+      archivedAt: null,
     });
 
     expect(thread).toMatchObject({
@@ -54,6 +58,10 @@ describe("mobile cowork jsonrpc client", () => {
       model: "claude-sonnet-4",
       hasPendingAsk: false,
       hasPendingApproval: true,
+      pinned: true,
+      pinnedAt: "2026-08-02T00:00:00.000Z",
+      archived: false,
+      archivedAt: null,
     });
   });
 

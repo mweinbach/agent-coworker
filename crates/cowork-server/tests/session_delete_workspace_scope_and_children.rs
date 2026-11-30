@@ -19,8 +19,8 @@ use cowork_config::ProviderName;
 use cowork_protocol::WEBSOCKET_SUBPROTOCOL;
 use cowork_server::{ServerOptions, start_server};
 use cowork_storage::{
-    PersistedSessionMutation, PersistedSessionSnapshotData, SessionDb, SessionDbOptions,
-    SessionKind, SessionPersistenceStatus, SessionTitleSource,
+    PersistedSessionMutation, PersistedSessionSnapshotData, PersistedThreadMetadataPatch,
+    SessionDb, SessionDbOptions, SessionKind, SessionPersistenceStatus, SessionTitleSource,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -393,6 +393,119 @@ async fn session_delete_rejects_a_live_or_persisted_target_from_another_workspac
     let res = delete(&mut ws, "del-owner", &iso.workspace, &thread_id).await;
     assert_eq!(res["result"]["event"]["type"], "session_deleted", "{res}");
     assert_eq!(session_rows(&iso.db_path(), &thread_id).0, 0);
+    drop(ws);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conditional_delete_requires_the_exact_archive_and_retires_cached_descendants() {
+    let iso = Iso::new();
+    let server = start_server(iso.options(0)).await.unwrap();
+    let mut ws = connect_ready_ws(server.ws_url()).await;
+    let root = start_thread(&mut ws, &iso.workspace).await;
+    let rt = server.runtime();
+    rt.session_db
+        .persist_session_mutation(mutation(
+            "child",
+            Some(&root),
+            &iso.workspace.to_string_lossy(),
+        ))
+        .await
+        .unwrap();
+    let child = rt.load_thread("child").unwrap();
+    let archived = ws_call(
+        &mut ws,
+        "archive",
+        "thread/archived/set",
+        json!({ "threadId": root, "archived": true }),
+    )
+    .await;
+    let token = archived["result"]["thread"]["archivedAt"]
+        .as_str()
+        .expect("archive timestamp");
+
+    // An explicit null is never an unconditional delete. Even an archived target must match.
+    for (id, condition, code) in [
+        ("null", Value::Null, -32602),
+        ("stale", json!("2000-01-01T00:00:00.000Z"), -32600),
+    ] {
+        let res = ws_call(
+            &mut ws,
+            id,
+            "cowork/session/delete",
+            json!({ "targetSessionId": root, "ifArchivedAt": condition }),
+        )
+        .await;
+        assert_eq!(res["error"]["code"], code, "{res}");
+        assert!(Arc::ptr_eq(&rt.load_thread("child").unwrap(), &child));
+        assert_eq!(session_rows(&iso.db_path(), &root), (1, 1));
+    }
+    let params = json!({ "targetSessionId": root, "ifArchivedAt": token });
+    let res = ws_call(&mut ws, "matching", "cowork/session/delete", params.clone()).await;
+    assert_eq!(res["result"]["event"]["targetSessionId"], root, "{res}");
+    assert_eq!(session_rows(&iso.db_path(), &root), (0, 0));
+    // The child was cached independently of the parent's agent control; capture its ID in
+    // the transaction or the runtime can no longer discover it after the links disappear.
+    assert!(rt.load_thread("child").is_none());
+    assert!(rt.get_live_thread("child").is_none());
+    let res = ws_call(&mut ws, "already-deleted", "cowork/session/delete", params).await;
+    assert_eq!(res["error"]["code"], -32600, "{res}");
+    drop(ws);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conditional_delete_waiting_on_a_restore_preserves_the_session() {
+    let iso = Iso::new();
+    let server = start_server(iso.options(0)).await.unwrap();
+    let mut ws = connect_ready_ws(server.ws_url()).await;
+    let root = start_thread(&mut ws, &iso.workspace).await;
+    let rt = server.runtime();
+    let token = rt
+        .set_thread_archived(&root, true)
+        .await
+        .unwrap()
+        .archived_at
+        .unwrap();
+    let db = Arc::clone(&rt.session_db);
+    let id = root.clone();
+    let (locked, wait_locked) = tokio::sync::oneshot::channel();
+    let (restore, wait_restore) = tokio::sync::oneshot::channel();
+    let writer = tokio::spawn(async move {
+        db.write_coordinator()
+            .run_exclusive("restore", || async {
+                locked.send(()).unwrap();
+                wait_restore.await.unwrap();
+                db.upsert_thread_metadata(PersistedThreadMetadataPatch {
+                    thread_id: id,
+                    archived: Some(false),
+                    archived_at: Some(None),
+                    ..Default::default()
+                })
+                .await
+            })
+            .await
+            .unwrap()
+    });
+    wait_locked.await.unwrap();
+    {
+        let deleting = rt.session_db.delete_session_tree(&root, Some(&token));
+        tokio::pin!(deleting);
+        assert!(futures_util::poll!(&mut deleting).is_pending());
+        restore.send(()).unwrap();
+        assert!(!writer.await.unwrap().archived);
+        assert!(deleting.await.is_err());
+    }
+    let res = ws_call(
+        &mut ws,
+        "restored",
+        "cowork/session/delete",
+        json!({ "targetSessionId": root, "ifArchivedAt": token }),
+    )
+    .await;
+    assert_eq!(res["error"]["code"], -32600, "{res}");
+    assert!(rt.load_thread(&root).is_some());
+    assert_eq!(session_rows(&iso.db_path(), &root).0, 1);
     drop(ws);
     server.shutdown().await;
 }

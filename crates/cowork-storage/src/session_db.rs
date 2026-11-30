@@ -232,13 +232,30 @@ impl SessionDb {
         &self,
         mutation: PersistedSessionMutation,
     ) -> Result<u64> {
+        self.persist_session_mutation_at_revision(mutation, None)
+            .await
+    }
+
+    /// Compare-and-swap for writers holding a cached full session. Revision zero denotes
+    /// creation. Do not let a serialized but stale writer replace a newer canonical transcript.
+    pub async fn persist_session_mutation_at_revision(
+        &self,
+        mutation: PersistedSessionMutation,
+        expected_revision: Option<u64>,
+    ) -> Result<u64> {
         self.write_coordinator
             .run_exclusive("persist_session_mutation", || async {
                 // Checked under the write lock so it is ordered against `delete_session`.
                 if self.is_deleted_session_or_child(&mutation) {
                     return Ok(0);
                 }
-                self.with_rw_conn_mut(|conn| persist_session_mutation_sync(conn, &mutation))
+                self.with_rw_conn_mut(|conn| {
+                    let tx = conn.transaction()?;
+                    let seq =
+                        persist_session_mutation_in_tx(&tx, &mutation, None, expected_revision)?;
+                    tx.commit()?;
+                    Ok(seq)
+                })
             })
             .await
     }
@@ -269,7 +286,7 @@ impl SessionDb {
                     let tx = conn.transaction()?;
                     let stored = read_session_record_from_conn(&tx, &mutation.session_id)?;
                     reconcile(stored.as_ref(), &mut mutation.snapshot);
-                    let next_seq = persist_session_mutation_in_tx(&tx, &mutation, None)?;
+                    let next_seq = persist_session_mutation_in_tx(&tx, &mutation, None, None)?;
                     tx.commit()?;
                     Ok((next_seq, mutation.snapshot))
                 })
@@ -288,6 +305,18 @@ impl SessionDb {
     }
 
     pub async fn persist_session_snapshot(&self, session_id: &str, snapshot: &Value) -> Result<()> {
+        self.persist_session_snapshot_at_revision(session_id, snapshot, None)
+            .await
+    }
+
+    /// A concurrent session commit owns the newer projection; never replace it with a
+    /// snapshot built for an earlier revision.
+    pub async fn persist_session_snapshot_at_revision(
+        &self,
+        session_id: &str,
+        snapshot: &Value,
+        revision: Option<u64>,
+    ) -> Result<()> {
         let updated_at = snapshot
             .get("updatedAt")
             .and_then(|v| v.as_str())
@@ -301,11 +330,13 @@ impl SessionDb {
                 self.with_rw_conn_mut(|conn| {
                     conn.execute(
                         "INSERT INTO session_snapshots (session_id, updated_at, snapshot_json)
-                         VALUES (?1, ?2, ?3)
+                         SELECT ?1, ?2, ?3 WHERE ?4 IS NULL OR EXISTS (
+                             SELECT 1 FROM sessions WHERE session_id = ?1 AND last_event_seq = ?4
+                         )
                          ON CONFLICT(session_id) DO UPDATE SET
                            updated_at = excluded.updated_at,
                            snapshot_json = excluded.snapshot_json",
-                        params![sid, updated_at, serialized],
+                        params![sid, updated_at, serialized, revision],
                     )?;
                     Ok(())
                 })
@@ -487,6 +518,33 @@ impl SessionDb {
         self.with_read_conn(|conn| read_session_record_from_conn(conn, session_id))
     }
 
+    /// Avoid decoding the canonical messages on every cache hit. The caller's subsequent
+    /// write still has to check the revision in its transaction.
+    pub fn get_newer_session_record(
+        &self,
+        session_id: &str,
+        known_revision: u64,
+    ) -> Result<Option<PersistedSessionRecord>> {
+        self.with_read_conn(|conn| {
+            let revision = conn
+                .query_row(
+                    "SELECT last_event_seq FROM sessions WHERE session_id = ?1",
+                    params![session_id],
+                    |row| row.get::<_, u64>(0),
+                )
+                .optional()?;
+            match revision {
+                Some(current) if current != known_revision => {
+                    read_session_record_from_conn(conn, session_id)?
+                        .map(Some)
+                        .ok_or_else(|| StorageError::NotFound(session_id.to_owned()))
+                }
+                None if known_revision > 0 => Err(StorageError::NotFound(session_id.to_owned())),
+                _ => Ok(None),
+            }
+        })
+    }
+
     pub fn get_session_working_directory(&self, session_id: &str) -> Result<Option<String>> {
         self.with_read_conn(|conn| {
             Ok(conn
@@ -632,11 +690,34 @@ impl SessionDb {
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<()> {
-        let sid = session_id.to_string();
+        self.delete_session_tree(session_id, None).await.map(drop)
+    }
+
+    /// Checks the archive token (when supplied) and removes the tree in one transaction.
+    /// Returns its IDs so callers can still retire cached descendants after the links are gone.
+    pub async fn delete_session_tree(
+        &self,
+        session_id: &str,
+        if_archived_at: Option<&str>,
+    ) -> Result<Vec<String>> {
         self.write_coordinator
-            .run_exclusive("delete_session", || async move {
+            .run_exclusive("delete_session", || async {
                 self.with_rw_conn_mut(|conn| {
                     let tx = conn.transaction()?;
+                    if let Some(expected) = if_archived_at {
+                        let matches: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sessions s
+                             JOIN thread_metadata m ON m.thread_id = s.session_id
+                             WHERE s.session_id = ?1 AND m.archived = 1 AND m.archived_at = ?2)",
+                            params![session_id, expected],
+                            |row| row.get(0),
+                        )?;
+                        if !matches {
+                            return Err(StorageError::Conflict(
+                                "Session is no longer archived at ifArchivedAt".to_owned(),
+                            ));
+                        }
+                    }
                     let tree_ids: Vec<String> = {
                         let mut stmt = tx.prepare(
                             "WITH RECURSIVE session_tree(session_id) AS (
@@ -647,38 +728,56 @@ impl SessionDb {
                              )
                              SELECT session_id FROM session_tree",
                         )?;
-                        let mapped = stmt.query_map(params![sid], |r| r.get::<_, String>(0))?;
-                        let mut v = Vec::new();
-                        for item in mapped {
-                            v.push(item?);
-                        }
-                        v
+                        let mapped = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+                        mapped.collect::<rusqlite::Result<_>>()?
                     };
-                    for id in &tree_ids {
-                        tx.execute(
-                            "DELETE FROM thread_journal_events WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM thread_journal_failures WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM thread_metadata WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM thread_creation_keys WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute("DELETE FROM sessions WHERE session_id = ?1", params![id])?;
-                    }
-                    tx.commit()?;
-                    self.deleted_session_ids.lock().extend(tree_ids);
-                    Ok(())
+                    self.delete_session_rows(tx, &tree_ids)?;
+                    Ok(tree_ids)
                 })
             })
             .await
+    }
+
+    /// Drains any late writes for a retired tree; never discovers extra targets on this pass.
+    pub async fn sweep_deleted_session_rows(&self, tree_ids: &[String]) -> Result<()> {
+        self.write_coordinator
+            .run_exclusive("sweep_deleted_session_rows", || async {
+                self.with_rw_conn_mut(|conn| {
+                    self.delete_session_rows(conn.transaction()?, tree_ids)
+                })
+            })
+            .await
+    }
+
+    fn delete_session_rows(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        tree_ids: &[String],
+    ) -> Result<()> {
+        for id in tree_ids {
+            tx.execute(
+                "DELETE FROM thread_journal_events WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM thread_journal_failures WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM thread_metadata WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM thread_creation_keys WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute("DELETE FROM sessions WHERE session_id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        self.deleted_session_ids
+            .lock()
+            .extend(tree_ids.iter().cloned());
+        Ok(())
     }
 
     pub fn get_messages(
@@ -993,10 +1092,11 @@ impl SessionDb {
                     };
                     let updated_at = patch.updated_at.unwrap_or_else(now_iso);
 
-                    conn.execute(
+                    let changed = conn.execute(
                         "INSERT INTO thread_metadata (
                            thread_id, pinned, pinned_at, archived, archived_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ) SELECT ?1, ?2, ?3, ?4, ?5, ?6
+                           WHERE EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1)
                          ON CONFLICT(thread_id) DO UPDATE SET
                            pinned = excluded.pinned,
                            pinned_at = excluded.pinned_at,
@@ -1013,6 +1113,11 @@ impl SessionDb {
                         ],
                     )?;
 
+                    // A restore queued behind a successful delete cannot recreate metadata or
+                    // report success against a stale live session in another server process.
+                    if changed == 0 {
+                        return Err(StorageError::NotFound(patch.thread_id));
+                    }
                     Ok(PersistedThreadMetadata {
                         thread_id: patch.thread_id,
                         pinned: next_pinned,
@@ -1130,7 +1235,7 @@ impl SessionDb {
                             params![key, initial.session_id, now],
                         )?;
                     }
-                    let seq = persist_session_mutation_in_tx(&tx, &initial, None)?;
+                    let seq = persist_session_mutation_in_tx(&tx, &initial, None, None)?;
                     tx.commit()?;
                     Ok((initial.session_id.clone(), Some(seq)))
                 })
@@ -1221,6 +1326,7 @@ impl SessionDb {
                         &tx,
                         &input.mutation,
                         override_msg_count,
+                        None,
                     )?;
 
                     let mut full_snapshot = input.snapshot.clone();
@@ -1565,20 +1671,11 @@ fn read_external_conversation_import_from_conn(
     }))
 }
 
-fn persist_session_mutation_sync(
-    conn: &mut Connection,
-    input: &PersistedSessionMutation,
-) -> Result<u64> {
-    let tx = conn.transaction()?;
-    let next_seq = persist_session_mutation_in_tx(&tx, input, None)?;
-    tx.commit()?;
-    Ok(next_seq)
-}
-
 fn persist_session_mutation_in_tx(
     tx: &Connection,
     input: &PersistedSessionMutation,
     override_message_count: Option<usize>,
+    expected_revision: Option<u64>,
 ) -> Result<u64> {
     let existing_seq: Option<i64> = tx
         .query_row(
@@ -1587,7 +1684,14 @@ fn persist_session_mutation_in_tx(
             |r| r.get(0),
         )
         .optional()?;
-    let next_seq = (existing_seq.unwrap_or(0).max(0) as u64) + 1;
+    let current_revision = existing_seq.unwrap_or(0).max(0) as u64;
+    if expected_revision.is_some_and(|expected| expected != current_revision) {
+        return Err(StorageError::Conflict(format!(
+            "Session {} changed in another writer. Reload the thread and retry.",
+            input.session_id
+        )));
+    }
+    let next_seq = current_revision + 1;
 
     let snap = &input.snapshot;
     let target_paths_json = snap

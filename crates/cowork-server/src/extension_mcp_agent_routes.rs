@@ -423,25 +423,12 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             }
         };
 
-        let deferred_tool_search = merged_provider_opts
-            .get("deferredToolSearch")
-            .and_then(Value::as_bool)
-            .unwrap_or(agent_cfg.tool_calling.deferred_tool_search);
-        let code_mode_enabled = merged_provider_opts
-            .get("codeMode")
-            .and_then(Value::as_bool)
-            .unwrap_or(agent_cfg.tool_calling.code_mode);
-        let tool_calling_strategy = merged_provider_opts
-            .get("toolCallingStrategy")
-            .and_then(Value::as_str)
-            .and_then(ToolCallingStrategy::parse)
-            .unwrap_or(agent_cfg.tool_calling.strategy);
-        let child_tool_calling = ToolCallingConfig {
+        agent_cfg.tool_calling = input.tool_calling;
+        let ToolCallingConfig {
             code_mode: code_mode_enabled,
             deferred_tool_search,
             strategy: tool_calling_strategy,
-        };
-        agent_cfg.tool_calling = child_tool_calling.clone();
+        } = agent_cfg.tool_calling;
         let overflow_threshold = agent_cfg.tool_output_overflow_chars.map(|n| n as usize);
 
         if tool_calling_strategy == ToolCallingStrategy::Auto
@@ -526,7 +513,7 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
                 .as_ref()
                 .and_then(|m| m.max_retries),
         })
-        .with_tool_calling(child_tool_calling);
+        .with_tool_calling(agent_cfg.tool_calling.clone());
 
         let cancel_handle = runner.cancellation_handle();
         let (done_tx, done_rx) = oneshot::channel::<()>();

@@ -632,7 +632,11 @@ async fn route_ready_request(
                 .resolve_workspace_path(p.cwd.as_deref(), method)
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             let event = runtime
-                .delete_session(&cwd, &p.target_session_id)
+                .delete_session_with_condition(
+                    &cwd,
+                    &p.target_session_id,
+                    p.if_archived_at.as_deref(),
+                )
                 .await
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
             Ok(json!({ "event": event }))

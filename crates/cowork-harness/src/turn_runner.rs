@@ -332,7 +332,7 @@ impl TurnStepRunner {
             false
         };
 
-        let mut effective_tool_calling = self
+        let effective_tool_calling = self
             .tool_calling_override
             .clone()
             .or_else(|| {
@@ -341,19 +341,17 @@ impl TurnStepRunner {
                     .as_ref()
                     .map(|c| c.tool_calling.clone())
             })
-            .unwrap_or_default();
-        if self.cfg.deferred_tool_search {
-            effective_tool_calling.deferred_tool_search = true;
-        }
-        if let Some(raw_strategy) = self
-            .cfg
-            .provider_options
-            .get("toolCallingStrategy")
-            .and_then(Value::as_str)
-            && let Some(parsed) = ToolCallingStrategy::parse(raw_strategy)
-        {
-            effective_tool_calling.strategy = parsed;
-        }
+            .unwrap_or_else(|| ToolCallingConfig {
+                deferred_tool_search: self.cfg.deferred_tool_search,
+                strategy: self
+                    .cfg
+                    .provider_options
+                    .get("toolCallingStrategy")
+                    .and_then(Value::as_str)
+                    .and_then(ToolCallingStrategy::parse)
+                    .unwrap_or_default(),
+                ..Default::default()
+            });
 
         let shared_activated = Arc::new(Mutex::new(BTreeSet::<String>::new()));
         let (

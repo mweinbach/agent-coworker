@@ -183,6 +183,8 @@ Load its instructions into this conversation?",
             return Err("Sampling is not available for this request".to_owned());
         };
         let request = sampling_request(server, params)?;
+        // Not worth asking the user to approve a request the budget will refuse anyway.
+        self.sampling_budget_allows()?;
         let question = StructuredUserQuestion {
             id: "sampling".to_owned(),
             header: Some(format!("MCP: {server}")),
@@ -204,6 +206,9 @@ Load its instructions into this conversation?",
             Ok(answers) if answers.get("sampling").map(String::as_str) == Some(ALLOW_SAMPLING) => {}
             _ => return Err("User rejected sampling request".to_owned()),
         }
+        // Checked again right before the paid call: the session may have spent past its budget
+        // (another sample, a parallel tool call) while the prompt was open.
+        self.sampling_budget_allows()?;
         let response = sampler.create_message(request).await?;
         // Sampling is paid inference on the session's model, so it counts toward the session's
         // usage and budget like the turn's own steps. A tracker error does not undo the call.
@@ -319,6 +324,24 @@ fn sampling_preview(request: &McpSamplingRequest) -> String {
 }
 
 impl SessionMcpHost {
+    /// Sampling runs inside a tool call, where the turn's own budget check before each model step
+    /// cannot reach it, so it refuses once the session has reached its hard budget (`stopAtUsd`),
+    /// the same stop that check enforces. A session without a hard budget is never refused.
+    fn sampling_budget_allows(&self) -> Result<(), String> {
+        let Some(cost) = &self.cost else {
+            return Ok(());
+        };
+        let status = cost.get_budget_status();
+        if !status.stop_triggered {
+            return Ok(());
+        }
+        Err(format!(
+            "Sampling refused: session cost budget exceeded (${:.4} >= ${:.4} stopAtUsd)",
+            status.current_cost_usd.unwrap_or_default(),
+            status.stop_at_usd.unwrap_or_default(),
+        ))
+    }
+
     /// URL mode: show the full URL and its domain, open it only on the user's consent, and
     /// never fetch it ourselves.
     async fn elicit_url(&self, ask: &dyn ApprovalHandler, server: &str, params: &Value) -> Value {
@@ -741,6 +764,7 @@ fn mcp_result_to_output(result: Value, images_ok: bool) -> ToolOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::CostTrackerBridge as _;
     use parking_lot::Mutex;
 
     struct ScriptedAsk {
@@ -902,16 +926,45 @@ mod tests {
         );
     }
 
-    /// Records what the host charges to the session.
-    #[derive(Default)]
-    struct RecordingCost(Mutex<Vec<(cowork_config::ProviderName, String, u64)>>);
+    /// Records what the host charges to the session, on a real session tracker so its budget
+    /// status is the tracker's own. Each recorded sample costs `sample_usd`.
+    struct RecordingCost {
+        recorded: Mutex<Vec<(cowork_config::ProviderName, String, u64)>>,
+        tracker: Mutex<cowork_inference::SessionCostTracker>,
+        sample_usd: f64,
+    }
+
+    impl Default for RecordingCost {
+        fn default() -> Self {
+            Self::with_budget(None, 0.0)
+        }
+    }
+
+    impl RecordingCost {
+        fn with_budget(stop_at_usd: Option<f64>, sample_usd: f64) -> Self {
+            Self {
+                recorded: Mutex::new(Vec::new()),
+                tracker: Mutex::new(cowork_inference::SessionCostTracker::new(
+                    "test",
+                    Some(cowork_inference::BudgetThresholds {
+                        warn_at_usd: None,
+                        stop_at_usd,
+                    }),
+                )),
+                sample_usd,
+            }
+        }
+    }
 
     impl crate::context::CostTrackerBridge for RecordingCost {
         fn get_budget_status(&self) -> cowork_inference::BudgetStatus {
-            cowork_inference::SessionCostTracker::new("test", None).get_budget_status()
+            self.tracker.lock().get_budget_status()
         }
-        fn record_unattributed_cost(&self, _usd_cost: f64) -> Result<(), String> {
-            Ok(())
+        fn record_unattributed_cost(&self, usd_cost: f64) -> Result<(), String> {
+            self.tracker
+                .lock()
+                .record_unattributed_cost(usd_cost)
+                .map_err(|e| e.to_string())
         }
         fn record_model_usage(
             &self,
@@ -919,11 +972,139 @@ mod tests {
             model: &str,
             usage: cowork_inference::TurnUsage,
         ) -> Result<(), String> {
-            self.0
+            self.recorded
                 .lock()
                 .push((provider, model.to_owned(), usage.total_tokens));
-            Ok(())
+            self.record_unattributed_cost(self.sample_usd)
         }
+    }
+
+    /// Allows every sampling request, spending `usd` of the session's budget while the prompt
+    /// is open (as a parallel tool call would).
+    struct SpendingAsk {
+        cost: Arc<RecordingCost>,
+        usd: f64,
+    }
+
+    #[async_trait]
+    impl ApprovalHandler for SpendingAsk {
+        async fn approve_command(
+            &self,
+            _req: crate::context::ApprovalDecisionRequest,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+        async fn ask_user(&self, _q: &str, _o: Option<Vec<String>>) -> Result<String, String> {
+            Err("unused".to_owned())
+        }
+        async fn ask_user_structured(
+            &self,
+            _questions: Vec<StructuredUserQuestion>,
+        ) -> Result<BTreeMap<String, String>, String> {
+            self.cost.record_unattributed_cost(self.usd)?;
+            Ok(BTreeMap::from([(
+                "sampling".to_owned(),
+                ALLOW_SAMPLING.to_owned(),
+            )]))
+        }
+    }
+
+    fn sampling_params() -> Value {
+        json!({ "messages": [{ "role": "user", "content": { "type": "text", "text": "Go" } }] })
+    }
+
+    /// A host that allows every sampling request, with an echo sampler and `cost` attached.
+    fn budgeted_host(
+        cost: &Arc<RecordingCost>,
+    ) -> (SessionMcpHost, Arc<EchoSampler>, Arc<ScriptedAsk>) {
+        let sampler = Arc::new(EchoSampler(Mutex::new(Vec::new())));
+        let (mut host, ask, _) = scripted_host(&[("sampling", ALLOW_SAMPLING)]);
+        host.sampler = Some(sampler.clone());
+        host.cost = Some(cost.clone());
+        (host, sampler, ask)
+    }
+
+    #[tokio::test]
+    async fn sampling_stops_once_an_earlier_sample_reaches_the_stop_budget() {
+        // Two samples in one tool call; the first costs $1 and reaches the $1 hard budget.
+        let cost = Arc::new(RecordingCost::with_budget(Some(1.0), 1.0));
+        let (host, sampler, ask) = budgeted_host(&cost);
+        host.create_message("s", &sampling_params()).await.unwrap();
+        assert!(cost.get_budget_status().stop_triggered);
+
+        let err = host
+            .create_message("s", &sampling_params())
+            .await
+            .unwrap_err();
+        assert!(
+            err.starts_with("Sampling refused: session cost budget exceeded")
+                && err.contains("stopAtUsd"),
+            "{err}"
+        );
+        assert_ne!(err, "User rejected sampling request");
+        assert_eq!(
+            sampler.0.lock().len(),
+            1,
+            "the second sample ran no inference"
+        );
+        assert_eq!(cost.recorded.lock().len(), 1, "and charged nothing");
+        assert_eq!(
+            ask.asked.lock().len(),
+            1,
+            "nor asked the user to approve it"
+        );
+    }
+
+    #[tokio::test]
+    async fn sampling_without_a_stop_budget_is_never_refused() {
+        let cost = Arc::new(RecordingCost::with_budget(None, 1.0));
+        let (host, sampler, _) = budgeted_host(&cost);
+        host.create_message("s", &sampling_params()).await.unwrap();
+        host.create_message("s", &sampling_params()).await.unwrap();
+        assert_eq!(sampler.0.lock().len(), 2);
+        assert_eq!(cost.recorded.lock().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sampling_is_refused_without_inference_when_already_over_budget() {
+        let cost = Arc::new(RecordingCost::with_budget(Some(1.0), 0.0));
+        cost.record_unattributed_cost(1.5).unwrap();
+        let (host, sampler, ask) = budgeted_host(&cost);
+        let err = host
+            .create_message("s", &sampling_params())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "Sampling refused: session cost budget exceeded ($1.5000 >= $1.0000 stopAtUsd)"
+        );
+        assert!(sampler.0.lock().is_empty());
+        assert!(
+            ask.asked.lock().is_empty(),
+            "no approval prompt for a refused request"
+        );
+    }
+
+    #[tokio::test]
+    async fn sampling_rechecks_the_budget_after_the_approval_prompt() {
+        // The session spends past its budget while the user is looking at the prompt.
+        let cost = Arc::new(RecordingCost::with_budget(Some(1.0), 0.0));
+        let sampler = Arc::new(EchoSampler(Mutex::new(Vec::new())));
+        let mut host = SessionMcpHost::for_tests(
+            Some(Arc::new(SpendingAsk {
+                cost: cost.clone(),
+                usd: 2.0,
+            })),
+            Arc::new(RecordingOpener(Mutex::new(vec![]))),
+        );
+        host.sampler = Some(sampler.clone());
+        host.cost = Some(cost.clone());
+        let err = host
+            .create_message("s", &sampling_params())
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("Sampling refused"), "{err}");
+        assert!(sampler.0.lock().is_empty());
     }
 
     struct EchoSampler(Mutex<Vec<McpSamplingRequest>>);
@@ -973,7 +1154,7 @@ mod tests {
         assert!(host.can_sample());
         let result = host.create_message("summarizer", &params).await.unwrap();
         assert_eq!(
-            *cost.0.lock(),
+            *cost.recorded.lock(),
             vec![(
                 cowork_config::ProviderName::Anthropic,
                 "test-model".to_owned(),
@@ -1005,7 +1186,10 @@ mod tests {
             host.create_message("s", &params).await.unwrap_err(),
             "User rejected sampling request"
         );
-        assert!(cost.0.lock().is_empty(), "a rejected request costs nothing");
+        assert!(
+            cost.recorded.lock().is_empty(),
+            "a rejected request costs nothing"
+        );
 
         let (host, _, _) = scripted_host(&[]);
         assert!(!host.can_sample(), "no model to lend");

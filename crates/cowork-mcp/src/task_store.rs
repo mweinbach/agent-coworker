@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::types::McpServerConfig;
+
 /// The longest a task record is kept, whatever the task's own TTL.
 const MAX_RECORD_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Most records kept (oldest dropped first).
@@ -61,32 +63,26 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// JSON with object keys sorted, so equal arguments hash equally whatever their key order.
-fn canonical(value: &Value) -> String {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let fields: Vec<String> = keys
-                .into_iter()
-                .map(|k| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap_or_default(),
-                        canonical(&map[k])
-                    )
-                })
-                .collect();
-            format!("{{{}}}", fields.join(","))
+/// Compact JSON of `value` with every object's keys sorted, so equal values give equal text
+/// whatever order their maps were built or iterated in. Configuration maps (transport headers,
+/// stdio environment variables) are `HashMap`s, which iterate in a different order in every
+/// process, so anything compared across loads or restarts goes through this.
+pub(crate) fn canonical_json<T: Serialize + ?Sized>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(mut value) => {
+            value.sort_all_objects();
+            value.to_string()
         }
-        Value::Array(items) => {
-            format!(
-                "[{}]",
-                items.iter().map(canonical).collect::<Vec<_>>().join(",")
-            )
-        }
-        other => other.to_string(),
+        Err(_) => String::new(),
     }
+}
+
+/// What task records (and skill approvals) are bound to on a server: its name and its transport
+/// (command, arguments, environment, URL, headers), canonically. The same configuration loaded
+/// again, in this process or after a restart, has the same identity; a renamed or repointed
+/// server, or one with any other header or environment value, has another.
+pub(crate) fn server_identity(config: &McpServerConfig) -> String {
+    format!("{}\u{0}{}", config.name, canonical_json(&config.transport))
 }
 
 /// The record key for one call: the conversation that made it, the server, the tool and the
@@ -109,7 +105,7 @@ pub(crate) fn task_key(
     hasher.update([0]);
     hasher.update(tool.as_bytes());
     hasher.update([0]);
-    hasher.update(canonical(arguments).as_bytes());
+    hasher.update(canonical_json(arguments).as_bytes());
     HEXLOWER.encode(&hasher.finalize())
 }
 
@@ -296,7 +292,9 @@ impl Drop for TaskClaim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::McpServerTransport;
     use serde_json::json;
+    use std::collections::HashMap;
 
     #[test]
     fn keys_ignore_argument_order_but_not_values() {
@@ -309,6 +307,11 @@ mod tests {
             &json!({ "y": { "a": [1, 2], "b": 2 }, "x": 1 }),
         );
         assert_eq!(a, b);
+        assert_eq!(
+            canonical_json(&args),
+            r#"{"x":1,"y":{"a":[1,2],"b":2}}"#,
+            "compact JSON, keys sorted at every level"
+        );
         assert_ne!(a, task_key("s1", "srv", "build", &json!({ "x": 2 })));
         assert_ne!(a, task_key("s1", "other", "build", &args));
         assert_ne!(
@@ -316,6 +319,99 @@ mod tests {
             task_key("s2", "srv", "build", &args),
             "another conversation's identical call has another key"
         );
+    }
+
+    /// The same entries as two maps whose own serialization lists them in different orders, as
+    /// the same configuration loaded in two processes would (each `HashMap` iterates in its own
+    /// random order). Built until the orders really differ, so the tests below never pass by luck.
+    fn reordered_maps(
+        pairs: &[(String, String)],
+    ) -> (HashMap<String, String>, HashMap<String, String>) {
+        let first: HashMap<String, String> = pairs.iter().cloned().collect();
+        for _ in 0..1000 {
+            let second: HashMap<String, String> = pairs.iter().rev().cloned().collect();
+            if serde_json::to_string(&first).unwrap() != serde_json::to_string(&second).unwrap() {
+                return (first, second);
+            }
+        }
+        panic!("could not build two differently ordered maps");
+    }
+
+    fn numbered(prefix: &str) -> Vec<(String, String)> {
+        (0..16)
+            .map(|i| (format!("{prefix}{i}"), format!("value-{i}")))
+            .collect()
+    }
+
+    fn server(name: &str, transport: McpServerTransport) -> McpServerConfig {
+        McpServerConfig {
+            name: name.to_owned(),
+            transport,
+            enabled: None,
+            required: None,
+            retries: None,
+            auth: None,
+            icon: None,
+        }
+    }
+
+    fn http(url: &str, headers: HashMap<String, String>) -> McpServerConfig {
+        server(
+            "srv",
+            McpServerTransport::Http {
+                url: url.to_owned(),
+                headers: Some(headers),
+            },
+        )
+    }
+
+    fn stdio(command: &str, env: HashMap<String, String>) -> McpServerConfig {
+        server(
+            "srv",
+            McpServerTransport::Stdio {
+                command: command.to_owned(),
+                args: Some(vec!["--serve".to_owned()]),
+                env: Some(env),
+                cwd: None,
+            },
+        )
+    }
+
+    #[test]
+    fn server_identity_ignores_map_order_but_not_values() {
+        let args = json!({ "target": "app" });
+        let key =
+            |config: &McpServerConfig| task_key("s1", &server_identity(config), "build", &args);
+
+        // HTTP headers in another order: the same server, so the same task key.
+        let (headers, reordered) = reordered_maps(&numbered("X-Header-"));
+        let a = http("https://mcp.example/mcp", headers.clone());
+        let b = http("https://mcp.example/mcp", reordered);
+        assert_eq!(server_identity(&a), server_identity(&b));
+        assert_eq!(key(&a), key(&b), "a reloaded config resumes its tasks");
+
+        // Stdio environment variables in another order: likewise.
+        let (env, reordered_env) = reordered_maps(&numbered("VAR_"));
+        let s1 = stdio("node", env.clone());
+        assert_eq!(key(&s1), key(&stdio("node", reordered_env)));
+
+        // Any other header or environment value, URL, command or name is another server.
+        let mut changed = headers.clone();
+        changed.insert("X-Header-3".to_owned(), "other".to_owned());
+        assert_ne!(key(&a), key(&http("https://mcp.example/mcp", changed)));
+        let mut added = headers.clone();
+        added.insert("X-Extra".to_owned(), "1".to_owned());
+        assert_ne!(key(&a), key(&http("https://mcp.example/mcp", added)));
+        assert_ne!(
+            key(&a),
+            key(&http("https://other.example/mcp", headers.clone()))
+        );
+        let mut changed_env = env.clone();
+        changed_env.insert("VAR_0".to_owned(), "other".to_owned());
+        assert_ne!(key(&s1), key(&stdio("node", changed_env)));
+        assert_ne!(key(&s1), key(&stdio("python", env)));
+        let renamed = server("other", a.transport.clone());
+        assert_ne!(key(&a), key(&renamed));
     }
 
     #[test]

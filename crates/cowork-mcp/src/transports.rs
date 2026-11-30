@@ -22,7 +22,7 @@ use crate::oauth::refresh_oauth_access_token;
 use crate::protocol::{METHOD_NOT_FOUND, RpcError};
 use crate::registry::resolve_target_mcp_server;
 use crate::schema::{build_mcp_tool_name, normalize_mcp_json_schema, truncate_mcp_description};
-use crate::task_store::TaskStore;
+use crate::task_store::{TaskStore, server_identity};
 use crate::types::{
     HydratedMcpServer, LoadedMcpTool, McpAuthMode, McpAuthScope, McpConfigSource, McpIcon,
     McpOAuthRuntimeContext, McpServerAuthConfig, McpServerTransport, McpToolErrorEntry,
@@ -1599,12 +1599,8 @@ async fn connect_and_list_once(
         };
 
     // Task records are keyed by the server's name and transport, so a renamed or repointed
-    // server never resumes another's tasks.
-    let identity = format!(
-        "{}\u{0}{}",
-        server.config.name,
-        serde_json::to_string(&server.config.transport).unwrap_or_default()
-    );
+    // server never resumes another's tasks, while the same server does after a restart.
+    let identity = server_identity(&server.config);
     let task_store = opts
         .task_store_path
         .clone()

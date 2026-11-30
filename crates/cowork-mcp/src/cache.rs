@@ -11,7 +11,7 @@ use dashmap::DashMap;
 use crate::client::ConnectOptions;
 use crate::credentials::now_epoch_ms;
 use crate::registry::load_mcp_servers;
-use crate::task_store::TaskClaims;
+use crate::task_store::{TaskClaims, canonical_json};
 use crate::transports::{
     ServerConnectionBundle, assign_collision_safe_tool_names, connect_single_server_with_retries,
 };
@@ -293,9 +293,7 @@ impl WorkspaceMcpToolCache {
     fn server_fingerprint(srv: &HydratedMcpServer) -> String {
         // Transport headers and stdio environment variables are HashMaps. Their iteration
         // order can change on each load even when the effective configuration is identical.
-        let mut value = serde_json::json!([srv.config, srv.source, srv.auth_scope]);
-        value.sort_all_objects();
-        value.to_string()
+        canonical_json(&(&srv.config, &srv.source, &srv.auth_scope))
     }
 
     fn desired_generation_fingerprint(servers: &[HydratedMcpServer]) -> String {

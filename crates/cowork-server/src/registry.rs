@@ -729,7 +729,6 @@ pub struct ServerRuntimeState {
     pub(crate) connection_access: DashMap<String, ConnectionAccessFlags>,
     pub(crate) workspace_state_ids: DashMap<String, String>,
     pub(crate) workspace_subscribers: DashMap<String, HashSet<String>>,
-    model_registry: OnceLock<ModelRegistry>,
 }
 
 impl ServerRuntimeState {
@@ -912,7 +911,6 @@ impl ServerRuntimeState {
             connection_access: DashMap::new(),
             workspace_state_ids: DashMap::new(),
             workspace_subscribers: DashMap::new(),
-            model_registry: OnceLock::new(),
         }
     }
 
@@ -920,9 +918,10 @@ impl ServerRuntimeState {
         self.sessions.len()
     }
 
-    pub fn model_registry(&self) -> &ModelRegistry {
-        self.model_registry
-            .get_or_init(|| ModelRegistry::load_from_builtin_dir(&self.built_in_dir))
+    /// The model registry for this runtime's built-in dir. It follows the active models.dev
+    /// catalog, so a background catalog refresh reaches turn validation as well as the picker.
+    pub fn model_registry(&self) -> Arc<ModelRegistry> {
+        ModelRegistry::shared(&self.built_in_dir)
     }
 
     pub fn load_workspace_config(&self, cwd: &Path) -> anyhow::Result<AgentConfig> {
@@ -5872,5 +5871,100 @@ mod tests {
             apply_session_config_to_project_patch(&combined, &mut ProjectConfigPatch::default())
                 .expect_err("combining providerOptions with clearProviderOptions must fail");
         assert!(err.contains("clearProviderOptions"));
+    }
+
+    /// A models.dev refresh installed after the registry was first used must reach turn
+    /// validation, not only the model picker.
+    #[tokio::test]
+    async fn installed_catalog_refresh_updates_turn_validation_metadata() {
+        use cowork_config::models_dev::{
+            ModelsDevReasoningOption, bundled_models_dev_catalog, install_models_dev_catalog,
+            reset_models_dev_catalog,
+        };
+        use cowork_storage::{SessionDb, SessionDbOptions};
+
+        struct ResetCatalog;
+        impl Drop for ResetCatalog {
+            fn drop(&mut self) {
+                reset_models_dev_catalog();
+            }
+        }
+
+        const MODEL: &str = "gpt-6.1-sol-healthcare";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let session_db = Arc::new(
+            SessionDb::open(SessionDbOptions {
+                root_dir: root.to_path_buf(),
+                db_path: Some(root.join("sessions.db")),
+                sessions_dir: root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .expect("open session db"),
+        );
+        let journal = Arc::new(ThreadJournal::new(Arc::clone(&session_db)));
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let runtime = ServerRuntimeState::new(
+            root.join("workspace"),
+            root.join("home"),
+            repo_root,
+            HashMap::new(),
+            false,
+            session_db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            16,
+        );
+
+        // Initialize the registry against the catalog in effect: the model has no `none` effort.
+        let before = runtime.model_registry();
+        let declared = |registry: &ModelRegistry| {
+            registry
+                .get(ProviderName::Openai, MODEL)
+                .and_then(|m| m.supported_reasoning_efforts.clone())
+                .expect("catalog model declares an effort ladder")
+        };
+        assert!(!declared(&before).iter().any(|e| e == "none"));
+        let defaults = runtime.model_provider_option_defaults(ProviderName::Openai, MODEL);
+        assert!(!runtime.model_accepts_reasoning_effort(
+            ProviderName::Openai,
+            MODEL,
+            "none",
+            &defaults
+        ));
+
+        // A refresh adds `none` to the model's ladder.
+        let mut refreshed = (*bundled_models_dev_catalog()).clone();
+        refreshed.fetched_at = Some("2999-01-01T00:00:00Z".into());
+        let model = refreshed
+            .providers
+            .get_mut("openai")
+            .and_then(|p| p.models.get_mut(MODEL))
+            .expect("bundled catalog lists the model");
+        model.reasoning_options = vec![ModelsDevReasoningOption::Effort {
+            values: ["none", "low", "medium", "high", "xhigh", "max"]
+                .map(str::to_owned)
+                .to_vec(),
+        }];
+        let _reset = ResetCatalog;
+        install_models_dev_catalog(refreshed).expect("refreshed catalog installs");
+
+        let after = runtime.model_registry();
+        assert!(declared(&after).iter().any(|e| e == "none"));
+        let defaults = runtime.model_provider_option_defaults(ProviderName::Openai, MODEL);
+        assert!(runtime.model_accepts_reasoning_effort(
+            ProviderName::Openai,
+            MODEL,
+            "none",
+            &defaults
+        ));
+        // A caller still holding the earlier registry keeps the metadata it started with.
+        assert!(!declared(&before).iter().any(|e| e == "none"));
+        // Reads between installs reuse one registry.
+        assert!(Arc::ptr_eq(&after, &runtime.model_registry()));
     }
 }

@@ -1808,7 +1808,7 @@ impl ServerRuntimeState {
         let canonical_cwd = canonicalize_sync(&cwd_path);
         let (output_dir, uploads_dir) = workspace_io_dirs(workspace_cfg.as_ref(), &canonical_cwd);
         let attachment_caps = AttachmentModelCapabilities::resolve(
-            self.model_registry(),
+            &self.model_registry(),
             provider,
             &model_id,
             &self.homedir,
@@ -2098,7 +2098,8 @@ impl ServerRuntimeState {
             .map(|ctx| cowork_harness::tasks::render_task_context_section(Some(ctx)))
             .filter(|s| !s.is_empty());
 
-        let session_model = self.model_registry().get(provider, &model_id);
+        let model_registry = self.model_registry();
+        let session_model = model_registry.get(provider, &model_id);
         // A child agent runs with its own saved prompt (TS used `state.system`, which only root
         // sessions regenerate), as the child executor does with `role_prompt`; a legacy child
         // saved without one gets its role/profile prompt rebuilt as `AgentControl` restores it.
@@ -2566,7 +2567,8 @@ impl ServerRuntimeState {
                     base_url: base_url.clone(),
                     api_key: api_key.clone(),
                     provider_options: merged_provider_opts.clone(),
-                })),
+                }
+                .lend(),
             };
 
             let initial_continuation = stored_provider_state
@@ -3255,7 +3257,7 @@ impl ServerRuntimeState {
             });
         let (_, uploads_dir) = workspace_io_dirs(steer_cfg.as_ref(), &canonical_cwd);
         let attachment_caps = AttachmentModelCapabilities::resolve(
-            self.model_registry(),
+            &self.model_registry(),
             provider,
             &model_id,
             &self.homedir,

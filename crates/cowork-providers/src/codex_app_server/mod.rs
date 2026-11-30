@@ -10,7 +10,7 @@ pub mod turn_output;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -1774,17 +1774,7 @@ fn codex_model_declares_reasoning_summary(
     built_in_dir: Option<&Path>,
     model_id: &str,
 ) -> Option<bool> {
-    static REGISTRIES: OnceLock<Mutex<HashMap<PathBuf, Arc<ModelRegistry>>>> = OnceLock::new();
-    let dir = built_in_dir?;
-    let registry = {
-        let cache = REGISTRIES.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-        Arc::clone(
-            guard
-                .entry(dir.to_path_buf())
-                .or_insert_with(|| Arc::new(ModelRegistry::load_from_builtin_dir(dir))),
-        )
-    };
+    let registry = ModelRegistry::shared(built_in_dir?);
     registry.get(ProviderName::CodexCli, model_id).map(|model| {
         model
             .provider_options_defaults

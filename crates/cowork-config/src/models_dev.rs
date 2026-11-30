@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::RwLock;
@@ -498,6 +499,14 @@ static BUNDLED: LazyLock<Arc<ModelsDevSnapshot>> =
     LazyLock::new(|| Arc::new(parse_bundled_snapshot()));
 static ACTIVE: LazyLock<RwLock<Arc<ModelsDevSnapshot>>> =
     LazyLock::new(|| RwLock::new(Arc::clone(&BUNDLED)));
+/// Bumped (under the `ACTIVE` write lock) whenever the active catalog is replaced.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Changes every time a catalog is installed or reset. Caches of data derived from
+/// [`models_dev_catalog`] read it *before* deriving and rebuild when it moves.
+pub fn models_dev_catalog_generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 /// The embedded `config/models-dev.json` snapshot.
 pub fn bundled_models_dev_catalog() -> Arc<ModelsDevSnapshot> {
@@ -576,12 +585,15 @@ pub fn install_models_dev_catalog(snapshot: ModelsDevSnapshot) -> Result<(), Mod
         return Err(ModelsDevRejection::NotNewer);
     }
     *active = Arc::new(snapshot);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
     Ok(())
 }
 
 /// Restores the bundled snapshot (tests).
 pub fn reset_models_dev_catalog() {
-    *ACTIVE.write() = Arc::clone(&BUNDLED);
+    let mut active = ACTIVE.write();
+    *active = Arc::clone(&BUNDLED);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Trims a raw `https://models.dev/api.json` payload to the mapped providers and catalog fields.

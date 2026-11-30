@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::lmstudio::resolve_lmstudio_discovery_endpoint;
 use crate::models_dev::{
     ModelCapabilities, ModelsDevSnapshot, is_listable_catalog_model, models_dev_catalog,
+    models_dev_catalog_generation,
 };
 use crate::paths::{AiCoworkerPaths, get_ai_coworker_paths};
 use crate::providers::{ChildModelRoutingMode, ProviderName};
@@ -458,6 +459,32 @@ impl ModelRegistry {
     /// `built_in_dir`; see [`load_bundled_models`].
     pub fn load_from_builtin_dir(built_in_dir: &Path) -> Self {
         Self::from_models(load_bundled_models(built_in_dir))
+    }
+
+    /// [`Self::load_from_builtin_dir`], cached per `built_in_dir` and rebuilt once after each
+    /// models.dev catalog install, so long-lived callers see refreshed capabilities. Holders of
+    /// an earlier `Arc` keep the registry they started with.
+    pub fn shared(built_in_dir: &Path) -> std::sync::Arc<Self> {
+        type SharedRegistries = HashMap<PathBuf, (u64, std::sync::Arc<ModelRegistry>)>;
+        static SHARED: std::sync::LazyLock<parking_lot::RwLock<SharedRegistries>> =
+            std::sync::LazyLock::new(Default::default);
+        // Read before building: an install racing the build then costs one extra rebuild
+        // instead of tagging a stale registry as current.
+        let generation = models_dev_catalog_generation();
+        if let Some((built_at, registry)) = SHARED.read().get(built_in_dir)
+            && *built_at == generation
+        {
+            return std::sync::Arc::clone(registry);
+        }
+        let registry = std::sync::Arc::new(Self::load_from_builtin_dir(built_in_dir));
+        let mut shared = SHARED.write();
+        let slot = shared
+            .entry(built_in_dir.to_path_buf())
+            .or_insert_with(|| (generation, std::sync::Arc::clone(&registry)));
+        if slot.0 < generation {
+            *slot = (generation, std::sync::Arc::clone(&registry));
+        }
+        registry
     }
 
     /// Indexes resolved models; the first curated `isDefault` model of a provider is its default.

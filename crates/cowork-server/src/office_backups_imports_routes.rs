@@ -1361,7 +1361,7 @@ impl ServerRuntimeState {
         ConversationImportService::new(
             Arc::clone(&self.session_db),
             self.homedir.clone(),
-            Some(self.model_registry().clone()),
+            Some(cowork_config::ModelRegistry::clone(&self.model_registry())),
         )
     }
 

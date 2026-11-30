@@ -1214,7 +1214,8 @@ impl ServerRuntimeState {
         {
             return Some(efforts);
         }
-        let supported = self.model_registry().get(provider, model.trim())?;
+        let registry = self.model_registry();
+        let supported = registry.get(provider, model.trim())?;
         if supported.provider == ProviderName::Google {
             return Some(google_reasoning_efforts_for_model(&supported.id));
         }

@@ -1,8 +1,7 @@
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use cowork_config::ModelRegistry;
@@ -96,22 +95,13 @@ fn binary_media_guard_message(file_name: &str, mime: &str) -> String {
 /// TS `modelSupportsImageInputSync`: resolves the session model through the bundled
 /// registry, the provider discovery cache and the custom-model store.
 pub(crate) fn model_supports_image_input(ctx: &ToolExecutionContext) -> bool {
-    static REGISTRIES: OnceLock<Mutex<HashMap<PathBuf, Arc<ModelRegistry>>>> = OnceLock::new();
     let built_in_dir = ctx.built_in_dir.clone().or_else(|| {
         ctx.agent_config
             .as_ref()
             .map(|config| config.built_in_dir.clone())
     });
     let registry = match built_in_dir {
-        Some(dir) => {
-            let cache = REGISTRIES.get_or_init(|| Mutex::new(HashMap::new()));
-            let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-            Arc::clone(
-                guard
-                    .entry(dir.clone())
-                    .or_insert_with(|| Arc::new(ModelRegistry::load_from_builtin_dir(&dir))),
-            )
-        }
+        Some(dir) => ModelRegistry::shared(&dir),
         None => Arc::new(ModelRegistry::default()),
     };
     registry

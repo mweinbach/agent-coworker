@@ -618,6 +618,36 @@ pub struct AttachmentPreviewMeta {
     pub height: Option<u32>,
 }
 
+impl AttachmentPreviewMeta {
+    /// Whether this preview was made for `part`. Previews exist only for inline images, not for
+    /// every attachment, so they are matched by the attachment's own content, never by position.
+    pub(crate) fn belongs_to(&self, part: &TurnAttachmentInputPart) -> bool {
+        let TurnAttachmentInputPart::InlineFile {
+            filename,
+            content_base64,
+            mime_type,
+        } = part
+        else {
+            return false;
+        };
+        self.filename == *filename
+            && self.mime_type == *mime_type
+            && self
+                .data_url
+                .as_deref()
+                .and_then(|url| url.split_once(','))
+                .is_some_and(|(_, payload)| payload == content_base64)
+    }
+}
+
+/// The stored preview of the composer attachment `part`, if it has one.
+pub(crate) fn draft_attachment_preview<'a>(
+    previews: Option<&'a [AttachmentPreviewMeta]>,
+    part: &TurnAttachmentInputPart,
+) -> Option<&'a AttachmentPreviewMeta> {
+    previews?.iter().find(|meta| meta.belongs_to(part))
+}
+
 /// One item in a projected thread feed (matches `SessionFeedItem` in `src/shared/sessionSnapshot.ts`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -3097,10 +3127,26 @@ impl AppState {
 
     fn resolve_composer_draft_key(&self, key: &str) -> String {
         if key == "__new__" {
-            self.landing_composer_key()
-        } else {
-            key.to_string()
+            return self.landing_composer_key();
         }
+        // A provisional draft thread's composer moves to the server thread id once
+        // `thread/start` answers; work started under the old key (an attachment read, an open
+        // file picker) follows it there.
+        self.resolve_rekeyed_thread_id(key)
+            .unwrap_or_else(|| key.to_string())
+    }
+
+    /// Settles one in-flight attachment read or stage for the composer `key` and returns that
+    /// composer's current key. `None` when the composer was discarded meanwhile (its in-flight
+    /// count went with it), so the completion must not recreate it.
+    fn settle_composer_attachment_completion(&mut self, key: &str) -> Option<String> {
+        let key = self.resolve_composer_draft_key(key);
+        let count = self.pending_upload_stages_by_key.get_mut(&key)?;
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.pending_upload_stages_by_key.remove(&key);
+        }
+        Some(key)
     }
 
     fn is_new_chat_composer_key(key: &str) -> bool {
@@ -5275,6 +5321,12 @@ impl AppState {
                 .entry(new_id.to_string())
                 .or_insert(old_previews);
         }
+        if let Some(in_flight) = self.pending_upload_stages_by_key.remove(old_id) {
+            *self
+                .pending_upload_stages_by_key
+                .entry(new_id.to_string())
+                .or_insert(0) += in_flight;
+        }
         if let Some(usage) = self.usage_by_thread.remove(old_id) {
             self.usage_by_thread
                 .entry(new_id.to_string())
@@ -5857,13 +5909,9 @@ impl AppState {
                 mime_type,
                 result,
             } => {
-                let key = self.resolve_composer_draft_key(&key);
-                if let Some(count) = self.pending_upload_stages_by_key.get_mut(&key) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.pending_upload_stages_by_key.remove(&key);
-                    }
-                }
+                let Some(key) = self.settle_composer_attachment_completion(&key) else {
+                    return false;
+                };
                 match result {
                     Ok(staged_path) => {
                         let draft = self.composer_drafts.entry(key).or_default();
@@ -5890,13 +5938,9 @@ impl AppState {
                 mime_type,
                 result,
             } => {
-                let key = self.resolve_composer_draft_key(&key);
-                if let Some(count) = self.pending_upload_stages_by_key.get_mut(&key) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.pending_upload_stages_by_key.remove(&key);
-                    }
-                }
+                let Some(key) = self.settle_composer_attachment_completion(&key) else {
+                    return false;
+                };
                 match result {
                     Ok(ComposerInlineReadOutcome::Inline(payload)) => {
                         if let Some(data_url) = payload.data_url {
@@ -7871,21 +7915,23 @@ impl AppState {
             }
             ChatAction::RemoveComposerAttachment { key, index } => {
                 let key = self.resolve_composer_draft_key(&key);
-                if let Some(draft) = self.composer_drafts.get_mut(&key)
-                    && index < draft.attachments.len()
+                let removed = self
+                    .composer_drafts
+                    .get_mut(&key)
+                    .filter(|draft| index < draft.attachments.len())
+                    .map(|draft| draft.attachments.remove(index));
+                if let Some(removed) = removed
+                    && let Some(previews) = self.attachment_previews_by_key.get_mut(&key)
+                    && let Some(pos) = previews.iter().position(|m| m.belongs_to(&removed))
                 {
-                    draft.attachments.remove(index);
-                }
-                if let Some(previews) = self.attachment_previews_by_key.get_mut(&key)
-                    && index < previews.len()
-                {
-                    previews.remove(index);
+                    previews.remove(pos);
                 }
             }
             ChatAction::ClearComposerDraft(key) => {
                 let key = self.resolve_composer_draft_key(&key);
                 self.composer_drafts.remove(&key);
                 self.attachment_previews_by_key.remove(&key);
+                self.pending_upload_stages_by_key.remove(&key);
                 if key == self.composer_key() {
                     self.composer_edit = TextEdit::new("");
                 }
@@ -11338,10 +11384,13 @@ impl AppState {
                     self.pending_thread_messages.remove(id);
                     self.usage_by_thread.remove(id);
                     self.attachment_previews_by_key.remove(id);
+                    self.pending_upload_stages_by_key.remove(id);
                 }
                 let removed_landing_key = format!("new:project:{workspace_id}");
                 self.composer_drafts.remove(&removed_landing_key);
                 self.attachment_previews_by_key.remove(&removed_landing_key);
+                self.pending_upload_stages_by_key
+                    .remove(&removed_landing_key);
                 self.explorer_entries_by_workspace
                     .retain(|(ws_id, _), _| ws_id != &workspace_id);
                 let expanded_prefix = format!("{workspace_id}::");
@@ -16410,6 +16459,8 @@ impl AppState {
         for id in &removed_ids {
             self.thread_runtime_by_id.remove(id);
             self.composer_drafts.remove(id);
+            self.attachment_previews_by_key.remove(id);
+            self.pending_upload_stages_by_key.remove(id);
             self.pending_thread_messages.remove(id);
             if let Some(subs) = self.subscribed_threads_by_workspace.get_mut(workspace_id) {
                 subs.remove(id);
@@ -26139,6 +26190,256 @@ mod tests {
             }
             other => panic!("expected UploadedFile, got {other:?}"),
         }
+    }
+
+    fn inline_image_loaded(key: &str, filename: &str, content_base64: &str) -> StoreEvent {
+        StoreEvent::ComposerInlineAttachmentLoaded {
+            key: key.to_string(),
+            filename: filename.to_string(),
+            mime_type: "image/png".to_string(),
+            result: Ok(ComposerInlineReadOutcome::Inline(
+                crate::actions::ComposerInlineAttachmentPayload {
+                    content_base64: content_base64.to_string(),
+                    data_url: Some(format!("data:image/png;base64,{content_base64}")),
+                    width: Some(4),
+                    height: Some(4),
+                },
+            )),
+        }
+    }
+
+    fn large_image_read(key: &str, filename: &str) -> StoreEvent {
+        StoreEvent::ComposerInlineAttachmentLoaded {
+            key: key.to_string(),
+            filename: filename.to_string(),
+            mime_type: "image/png".to_string(),
+            result: Ok(ComposerInlineReadOutcome::ExceedsInlineLimit {
+                source_path: PathBuf::from(format!("/tmp/demo/{filename}")),
+                upload_token: None,
+            }),
+        }
+    }
+
+    fn image_staged(key: &str, filename: &str) -> StoreEvent {
+        StoreEvent::ComposerUploadStaged {
+            key: key.to_string(),
+            filename: filename.to_string(),
+            mime_type: "image/png".to_string(),
+            result: Ok(PathBuf::from(format!("/tmp/demo/uploads/{filename}"))),
+        }
+    }
+
+    fn composer_attachment_names(state: &AppState, key: &str) -> Vec<String> {
+        state
+            .composer_drafts
+            .get(key)
+            .map_or_else(Vec::new, |draft| {
+                draft
+                    .attachments
+                    .iter()
+                    .map(|part| match part {
+                        TurnAttachmentInputPart::InlineFile { filename, .. }
+                        | TurnAttachmentInputPart::UploadedFile { filename, .. } => {
+                            filename.clone()
+                        }
+                    })
+                    .collect()
+            })
+    }
+
+    /// The filename of the preview the composer card at `idx` would show.
+    fn composer_preview_name(state: &AppState, key: &str, idx: usize) -> Option<String> {
+        let draft = state.composer_drafts.get(key)?;
+        let previews = state.attachment_previews_by_key.get(key).map(Vec::as_slice);
+        draft_attachment_preview(previews, draft.attachments.get(idx)?).map(|m| m.filename.clone())
+    }
+
+    /// Submits a first message from the landing so the composer is keyed by a provisional
+    /// draft thread, then starts reading attachments on it. Returns the draft thread id and
+    /// the `thread/start` request id.
+    fn draft_thread_with_attachments_in_flight(state: &mut AppState) -> (String, u64) {
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.active_workspace_id = Some("ws-1".to_string());
+        state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: None,
+            text: "First".to_string(),
+            busy_policy: ThreadBusyPolicy::Steer,
+            attachments: Vec::new(),
+            references: Vec::new(),
+        }));
+        let draft_id = state
+            .threads
+            .iter()
+            .find(|t| t.draft)
+            .map(|t| t.id.clone())
+            .expect("draft thread from landing submit");
+        assert_eq!(state.composer_key(), draft_id);
+        let rpc_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "thread/start" => Some(*request_id),
+                _ => None,
+            })
+            .expect("thread/start request");
+        let (native_tx, _native_rx) = mpsc::unbounded_channel();
+        state.services.native_tx = Some(native_tx);
+        state.dispatch(Action::Native(NativeAction::IngestDroppedFiles {
+            key: draft_id.clone(),
+            paths: vec![
+                PathBuf::from("/tmp/demo/small.png"),
+                PathBuf::from("/tmp/demo/big.png"),
+            ],
+        }));
+        // The large file's read comes back over the inline limit before the server answers, so
+        // its stage request is issued under the provisional key.
+        state.apply_store_event(large_image_read(&draft_id, "big.png"));
+        assert_eq!(state.pending_upload_stages_by_key.get(&draft_id), Some(&2));
+        (draft_id, rpc_id)
+    }
+
+    fn answer_thread_start(state: &mut AppState, rpc_id: u64, server_id: &str) {
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: rpc_id,
+            method: "thread/start".to_string(),
+            result: Ok(json!({ "thread": { "id": server_id, "title": "First" } })),
+        });
+    }
+
+    #[test]
+    fn attachment_completions_follow_a_draft_thread_rekey_to_the_live_composer() {
+        let mut state = AppState::default();
+        let (draft_id, rpc_id) = draft_thread_with_attachments_in_flight(&mut state);
+
+        answer_thread_start(&mut state, rpc_id, "th-server-1");
+        assert_eq!(state.composer_key(), "th-server-1");
+        // Sending stays blocked on the live composer while its uploads are still copying.
+        assert_eq!(
+            state.pending_upload_stages_by_key.get("th-server-1"),
+            Some(&2)
+        );
+        assert!(!state.pending_upload_stages_by_key.contains_key(&draft_id));
+
+        // Both completions still carry the provisional key they were started under.
+        state.apply_store_event(inline_image_loaded(&draft_id, "small.png", "c21hbGw="));
+        state.apply_store_event(image_staged(&draft_id, "big.png"));
+
+        assert_eq!(
+            composer_attachment_names(&state, "th-server-1"),
+            ["small.png", "big.png"]
+        );
+        assert_eq!(
+            composer_preview_name(&state, "th-server-1", 0).as_deref(),
+            Some("small.png")
+        );
+        assert_eq!(composer_preview_name(&state, "th-server-1", 1), None);
+        assert!(state.pending_upload_stages_by_key.is_empty());
+        assert!(!state.composer_drafts.contains_key(&draft_id));
+        assert!(!state.attachment_previews_by_key.contains_key(&draft_id));
+    }
+
+    #[test]
+    fn attachment_completions_for_a_discarded_composer_are_dropped() {
+        // The chat the provisional draft became is deleted before its attachments finish.
+        let mut state = AppState::default();
+        let (draft_id, rpc_id) = draft_thread_with_attachments_in_flight(&mut state);
+        answer_thread_start(&mut state, rpc_id, "th-server-1");
+        state.reconcile_deleted_thread("ws-1", "th-server-1");
+        state.apply_store_event(inline_image_loaded(&draft_id, "small.png", "c21hbGw="));
+        state.apply_store_event(image_staged(&draft_id, "big.png"));
+        for key in [draft_id.as_str(), "th-server-1"] {
+            assert!(!state.composer_drafts.contains_key(key), "{key}");
+            assert!(!state.attachment_previews_by_key.contains_key(key), "{key}");
+        }
+        assert!(state.pending_upload_stages_by_key.is_empty());
+
+        // The draft is cleared while a read is still in flight.
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            ..Default::default()
+        });
+        let (native_tx, _native_rx) = mpsc::unbounded_channel();
+        state.services.native_tx = Some(native_tx);
+        state.dispatch(Action::Native(NativeAction::IngestDroppedFiles {
+            key: "th-1".to_string(),
+            paths: vec![PathBuf::from("/tmp/demo/small.png")],
+        }));
+        state.dispatch(Action::Chat(ChatAction::ClearComposerDraft(
+            "th-1".to_string(),
+        )));
+        state.apply_store_event(inline_image_loaded("th-1", "small.png", "c21hbGw="));
+        assert!(!state.composer_drafts.contains_key("th-1"));
+        assert!(!state.attachment_previews_by_key.contains_key("th-1"));
+        assert!(state.pending_upload_stages_by_key.is_empty());
+    }
+
+    #[test]
+    fn composer_attachment_previews_stay_with_their_own_attachment() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            ..Default::default()
+        });
+        let (native_tx, _native_rx) = mpsc::unbounded_channel();
+        state.services.native_tx = Some(native_tx);
+        state.dispatch(Action::Native(NativeAction::IngestDroppedFiles {
+            key: "th-1".to_string(),
+            paths: vec![
+                PathBuf::from("/tmp/demo/big.png"),
+                PathBuf::from("/tmp/demo/small.png"),
+                PathBuf::from("/tmp/demo/other.png"),
+            ],
+        }));
+
+        // An image over the inline limit is staged and has no inline preview; a small image
+        // after it does.
+        state.apply_store_event(large_image_read("th-1", "big.png"));
+        state.apply_store_event(image_staged("th-1", "big.png"));
+        state.apply_store_event(inline_image_loaded("th-1", "small.png", "c21hbGw="));
+        assert_eq!(
+            composer_attachment_names(&state, "th-1"),
+            ["big.png", "small.png"]
+        );
+        assert_eq!(composer_preview_name(&state, "th-1", 0), None);
+        assert_eq!(
+            composer_preview_name(&state, "th-1", 1).as_deref(),
+            Some("small.png")
+        );
+
+        // Removing the staged image leaves each remaining image with its own preview.
+        state.apply_store_event(inline_image_loaded("th-1", "other.png", "b3RoZXI="));
+        state.dispatch(Action::Chat(ChatAction::RemoveComposerAttachment {
+            key: "th-1".to_string(),
+            index: 0,
+        }));
+        assert_eq!(
+            composer_attachment_names(&state, "th-1"),
+            ["small.png", "other.png"]
+        );
+        assert_eq!(
+            composer_preview_name(&state, "th-1", 0).as_deref(),
+            Some("small.png")
+        );
+        assert_eq!(
+            composer_preview_name(&state, "th-1", 1).as_deref(),
+            Some("other.png")
+        );
     }
 
     #[test]

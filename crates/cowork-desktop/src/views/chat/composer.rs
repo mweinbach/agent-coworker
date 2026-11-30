@@ -21,6 +21,7 @@ use crate::router::SettingsPageId;
 use crate::state::{
     AppState, ComposerDraft, ComposerSubmissionStatus, ProviderModelSummary, ProviderSummary,
     ReasoningEffortValue, ThreadBusyPolicy, ThreadRecord, ThreadRuntime, WorkspaceRecord,
+    draft_attachment_preview,
 };
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
@@ -774,12 +775,11 @@ fn build_draft_attachments_row(
     let ver = h.finish();
 
     Some(memo(strip_key.as_str(), ver, || {
-        let previews = s.attachment_previews_by_key.get(key);
+        let previews = s.attachment_previews_by_key.get(key).map(Vec::as_slice);
         let mut strip = row().w_full().flex_wrap().gap(8.0).px(14.0).pt(12.0);
         for (idx, part) in draft.attachments.iter().enumerate() {
-            let preview_data_url = previews
-                .and_then(|list| list.get(idx))
-                .and_then(|meta| meta.data_url.as_deref());
+            let preview_data_url =
+                draft_attachment_preview(previews, part).and_then(|meta| meta.data_url.as_deref());
             let remove_key = key.to_string();
             let remove_btn = IconButton::new(k.glyph.close)
                 .variant(IconButtonVariant::GhostMuted)

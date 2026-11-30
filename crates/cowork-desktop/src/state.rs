@@ -345,7 +345,8 @@ impl WorkspaceRecord {
             created_at: now_ms,
             last_opened_at: now_ms,
             default_enable_mcp: true,
-            default_backups_enabled: true,
+            // Backups are opt-in: a new workspace starts with them off, as the server does.
+            default_backups_enabled: false,
             defaults: Value::Object(Map::new()),
             ..Self::default()
         }
@@ -26634,6 +26635,29 @@ mod tests {
                 .any(|cmd| matches!(cmd, NativeCommand::SavePersistedState(_))),
             "expected persisted state update after thread deletion"
         );
+    }
+
+    #[test]
+    fn a_project_added_to_a_fresh_profile_does_not_turn_backups_on() {
+        // Nothing has enabled backups, and the first project's server has not reported its
+        // configuration yet, so a second project has no opt-in to inherit.
+        let mut state = AppState::default();
+        state.desktop_settings.per_workspace_settings = false;
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-first", "First", "/tmp/first", 1));
+        state.active_workspace_id = Some("ws-first".to_string());
+
+        state.dispatch(Action::Native(NativeAction::AddWorkspace {
+            path: std::path::PathBuf::from("/tmp/second"),
+            name: Some("Second".to_string()),
+        }));
+        let added = state
+            .workspaces
+            .iter()
+            .find(|w| w.path == "/tmp/second")
+            .expect("added workspace");
+        assert!(!added.default_backups_enabled);
     }
 
     #[test]

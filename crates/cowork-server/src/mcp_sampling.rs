@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use cowork_config::ProviderName;
@@ -125,12 +126,40 @@ fn sampling_options(
     options
 }
 
+/// Whether `provider`'s transport sends a sampling request's output cap to the model.
+///
+/// The HTTP adapters put `maxTokens` on the wire. The native runtimes (the Codex app server,
+/// Claude Code and Antigravity ACP) run the model themselves and take no output-token limit
+/// from Cowork, so a request on them could generate past the cap the user approved.
+fn enforces_sampling_output_cap(provider: ProviderName) -> bool {
+    !matches!(
+        provider,
+        ProviderName::CodexCli | ProviderName::ClaudeSdk | ProviderName::AntigravityAcp
+    )
+}
+
+impl SessionMcpSampler {
+    /// The sampler to lend the session's MCP servers, or none when the session's model cannot be
+    /// held to the output limit a sampling approval shows. Without one, sampling is not offered
+    /// to MCP servers and their requests are refused without asking the user.
+    pub(crate) fn lend(self) -> Option<Arc<dyn McpSampler>> {
+        enforces_sampling_output_cap(self.provider).then(|| Arc::new(self) as Arc<dyn McpSampler>)
+    }
+}
+
 #[async_trait]
 impl McpSampler for SessionMcpSampler {
     async fn create_message(
         &self,
         request: McpSamplingRequest,
     ) -> Result<McpSamplingResponse, String> {
+        if !enforces_sampling_output_cap(self.provider) {
+            return Err(format!(
+                "Sampling is not available on {}: it cannot keep a request under its approved \
+                 output limit",
+                self.provider.as_str()
+            ));
+        }
         let transport = select_provider_transport_for_turn(
             self.provider,
             self.bedrock_auth.clone(),
@@ -336,6 +365,142 @@ mod tests {
         let options = sampling_options(ProviderName::Openai, &base, &request);
         assert_eq!(options["reasoningEffort"], "low");
         assert_eq!(options["maxTokens"], 256);
+    }
+
+    fn sampler(provider: ProviderName, env: HashMap<String, String>) -> SessionMcpSampler {
+        let home = std::env::temp_dir();
+        SessionMcpSampler {
+            provider,
+            bedrock_auth: None,
+            homedir: home.clone(),
+            env,
+            built_in_dir: home,
+            model_id: "test-model".to_owned(),
+            base_url: None,
+            api_key: Some("sk-test".to_owned()),
+            provider_options: Map::new(),
+        }
+    }
+
+    fn request(max_tokens: u64) -> McpSamplingRequest {
+        McpSamplingRequest {
+            server: "s".to_owned(),
+            system_prompt: None,
+            messages: vec![McpSamplingMessage {
+                assistant: false,
+                text: "hi".to_owned(),
+            }],
+            max_tokens,
+            temperature: None,
+            stop_sequences: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sampling_is_lent_only_where_the_output_cap_reaches_the_model() {
+        for provider in ProviderName::ALL {
+            let native = matches!(
+                provider,
+                ProviderName::CodexCli | ProviderName::ClaudeSdk | ProviderName::AntigravityAcp
+            );
+            assert_eq!(
+                sampler(provider, HashMap::new()).lend().is_some(),
+                !native,
+                "{}",
+                provider.as_str()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_native_runtime_is_never_started_for_a_sampling_request() {
+        // Claude Code takes no output-token limit from Cowork, so running the request there would
+        // let it generate past the cap the user approved. The runtime must not even start.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let bin = dir.path().join("claude");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = HashMap::new();
+        env.insert("HOME".to_owned(), dir.path().display().to_string());
+        env.insert(
+            "COWORK_HOME".to_owned(),
+            dir.path().join(".cowork").display().to_string(),
+        );
+        env.insert(
+            "COWORK_CLAUDE_SDK_BIN".to_owned(),
+            bin.display().to_string(),
+        );
+        env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
+
+        let mut native = sampler(ProviderName::ClaudeSdk, env);
+        native.homedir = dir.path().to_path_buf();
+        let err = native.create_message(request(256)).await.unwrap_err();
+        assert!(!marker.exists(), "the Claude Code runtime was started");
+        assert!(err.contains("output limit"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn an_http_provider_sends_the_approved_cap_to_the_model() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let sse = [
+            json!({ "type": "response.created", "response": { "id": "r", "status": "in_progress" } }),
+            json!({ "type": "response.output_item.added", "item": { "id": "m", "type": "message", "content": [] } }),
+            json!({ "type": "response.content_part.added", "part": { "type": "output_text", "text": "" } }),
+            json!({ "type": "response.output_text.delta", "delta": "partial" }),
+            json!({ "type": "response.output_text.done", "text": "partial" }),
+            json!({ "type": "response.output_item.done", "item": {
+                "id": "m", "type": "message", "content": [{ "type": "output_text", "text": "partial" }]
+            } }),
+            json!({ "type": "response.incomplete", "response": {
+                "id": "r", "status": "incomplete",
+                "incomplete_details": { "reason": "max_output_tokens" },
+                "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 }
+            } }),
+        ]
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect::<String>();
+        let app = Router::new()
+            .route(
+                "/v1/responses",
+                post(
+                    |State((bodies, sse)): State<(Arc<Mutex<Vec<Value>>>, String)>,
+                     Json(body): Json<Value>| async move {
+                        bodies.lock().unwrap().push(body);
+                        ([("content-type", "text/event-stream")], sse)
+                    },
+                ),
+            )
+            .with_state((Arc::clone(&bodies), sse));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut http = sampler(ProviderName::Openai, HashMap::new());
+        http.base_url = Some(format!("http://{addr}/v1"));
+        http.provider_options =
+            serde_json::from_value(json!({ "openai": { "maxOutputTokens": 8192 } })).unwrap();
+        let response = http.create_message(request(256)).await.unwrap();
+        assert_eq!(response.text, "partial");
+        assert_eq!(response.stop_reason, "maxTokens");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0]["max_output_tokens"], 256,
+            "the approved cap is sent"
+        );
     }
 
     #[test]

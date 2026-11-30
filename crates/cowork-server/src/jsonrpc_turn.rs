@@ -2554,8 +2554,9 @@ impl ServerRuntimeState {
                 cancel_rx: None,
                 dns_override_for_tests: None,
                 // Lent to MCP servers for sampling; each request still needs the user's
-                // approval, so sessions without a user never sample.
-                mcp_sampler: Some(Arc::new(crate::mcp_sampling::SessionMcpSampler {
+                // approval, so sessions without a user never sample. Not lent where the
+                // approved output limit cannot be enforced.
+                mcp_sampler: crate::mcp_sampling::SessionMcpSampler {
                     provider,
                     bedrock_auth: bedrock_auth.clone(),
                     homedir: runtime.homedir.clone(),

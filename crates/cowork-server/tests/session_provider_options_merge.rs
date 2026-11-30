@@ -490,6 +490,18 @@ async fn google_thinking_config_merges_nested_and_empty_object_clears_level() {
             }
         }))
     );
+
+    // `xhigh` is advertised for the Gemini models that support it, so it must be storable.
+    set_provider_options(
+        &mut ws,
+        &thread_id,
+        json!({ "google": { "thinkingConfig": { "thinkingLevel": "xhigh" } } }),
+    )
+    .await;
+    assert_eq!(
+        stored_provider_options(&server, &thread_id).unwrap()["google"]["thinkingConfig"],
+        json!({ "includeThoughts": true, "thinkingLevel": "xhigh" })
+    );
 }
 
 #[tokio::test]

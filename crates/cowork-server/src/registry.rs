@@ -4748,7 +4748,10 @@ const EDITABLE_CODEX_WEB_SEARCH_BACKEND_VALUES: [&str; 3] = ["native", "exa", "p
 const EDITABLE_LOCAL_WEB_SEARCH_PROVIDER_VALUES: [&str; 2] = ["exa", "parallel"];
 const EDITABLE_CODEX_WEB_SEARCH_MODE_VALUES: [&str; 3] = ["disabled", "cached", "live"];
 const EDITABLE_CODEX_WEB_SEARCH_CONTEXT_SIZE_VALUES: [&str; 3] = ["low", "medium", "high"];
-const EDITABLE_GOOGLE_THINKING_LEVEL_VALUES: [&str; 4] = ["minimal", "low", "medium", "high"];
+/// `GOOGLE_THINKING_LEVEL_VALUES` (`src/shared/googleThinking.ts`): every level some Gemini model
+/// advertises. The request builder narrows a stored level to what the session's model accepts.
+const EDITABLE_GOOGLE_THINKING_LEVEL_VALUES: [&str; 5] =
+    ["minimal", "low", "medium", "high", "xhigh"];
 
 /// Copies `obj[key]` into `dst` when it is exactly one of `allowed` (TS `is*` enum guards).
 fn pick_enum_into(

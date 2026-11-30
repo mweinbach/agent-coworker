@@ -7,20 +7,31 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use rune::{Align, Side};
 use rune::{El, Key, ScrollSpec, Transition, col, el, memo, row, spacer, text, text_input};
-use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
-    IconButtonVariant, Kit, Menu, MenuItem, Placement, glyphs,
-};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, glyphs};
 
 use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
 use crate::router::ViewId;
 use crate::state::{AppState, ThreadRuntime, WorkflowRunView};
-use crate::theme::ThemeTokens;
-use crate::views::chat::components::{status_pill_for, status_presentation, status_tone_color};
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    EmptyState, ListRow, MenuRow, PaneHeader, ToolbarButton, Trailing, anchored_menu,
+    context_menu_at, danger_button, hairline, menu_separator, quiet_button, soft_badge,
+};
+use crate::views::chat::components::{status_badge_for, status_presentation};
 use crate::views::shell::helpers::{format_bytes, format_cost_usd, format_tokens};
 use crate::views::shell::icons;
 use crate::views::shell::state::ExplorerContextMenu;
+
+/// Height of a file tree row (a compact nav row).
+const EXPLORER_ROW_H: f32 = 28.0;
+/// Left padding of a top-level file tree row.
+const EXPLORER_PL: f32 = layout::SPACE_XS;
+/// Extra indent per tree level.
+const EXPLORER_INDENT: f32 = layout::NAV_INDENT;
+/// Size of the disclosure chevron (and of the blank slot files keep in its place).
+const EXPLORER_CHEVRON: f32 = 14.0;
 
 /// Closes the inline right context sidebar and any narrow-viewport overlay drawer.
 fn close_context_inspector(s: &mut AppState) {
@@ -37,7 +48,8 @@ fn open_agent_run_from_context(s: &mut AppState, agent_id: String, title: String
     }));
 }
 
-/// Renders a flat inspector section without a left accent stripe or drop shadow.
+/// Renders a flat inspector section: a muted icon and medium heading over its body, no box.
+/// Sections are separated by hairlines in the rail (as in the Claude side panes), not boxed.
 fn context_section_unkeyed(
     title: impl Into<String>,
     glyph: &'static rune::Icon,
@@ -48,14 +60,16 @@ fn context_section_unkeyed(
 ) -> El {
     let mut header = row()
         .w_full()
+        .min_h(24.0)
         .items_center()
-        .gap(6.0)
-        .child(rune::icon(glyph, 13.0).color(t.text_muted))
+        .gap(layout::SPACE_SM)
+        .child(rune::icon(glyph, layout::ICON_SM).color(t.text_muted))
         .child(
             text(title)
-                .font(k.ty.small_medium)
-                .color(k.c.text_base)
-                .truncate(),
+                .font(k.ty.ui_medium)
+                .color(t.text_base)
+                .truncate()
+                .role("heading"),
         )
         .child(spacer());
     if let Some(action) = trailing {
@@ -64,14 +78,16 @@ fn context_section_unkeyed(
     col()
         .role("group")
         .w_full()
-        .gap(8.0)
-        .px(12.0)
-        .py(10.0)
-        .radius(10.0)
-        .fill(t.card_bg)
-        .border(1.0, t.border_muted)
+        .gap(layout::SPACE_SM)
+        .px(layout::SPACE_LG)
+        .py(layout::SPACE_MD)
         .child(header)
         .child(body)
+}
+
+/// A quiet one-line note inside a section ("No workspace selected.").
+fn section_note(t: &ThemeTokens, note: impl Into<String>) -> El {
+    text(note.into()).font(t.body).color(t.text_muted).wrap()
 }
 
 fn context_section(
@@ -343,25 +359,22 @@ fn build_context_sidebar_inner(
     layer: &mut Vec<El>,
     files_memo_ver: Option<u64>,
 ) -> El {
-    let header = row()
-        .key("context-sidebar-header")
-        .w_full()
-        .h(crate::theme::layout::SHELL_TOOLBAR_HEIGHT)
-        .px(12.0)
-        .items_center()
-        .justify_between()
-        .child(text("Context").font(k.ty.ui_medium).color(k.c.text_base))
-        .child(
-            IconButton::new(k.glyph.close)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
+    // The pane band: title, ghost close button, hairline under it. It keeps the toolbar's
+    // height so it lines up with the main pane's title bar.
+    let header = PaneHeader::new("Context")
+        .action(
+            ToolbarButton::new(k.glyph.close, "Close context sidebar")
+                .muted(true)
                 .help("Close context sidebar")
-                .on_press_tx(|s: &mut AppState, _| {
+                .on_click(|s: &mut AppState| {
                     close_context_inspector(s);
                 })
-                .build(k)
+                .build(k, t)
                 .key("context-sidebar-close"),
-        );
+        )
+        .build(k, t)
+        .key("context-sidebar-header")
+        .h(layout::SHELL_TOOLBAR_HEIGHT);
 
     let mut sections = Vec::new();
     if let Some(rt) = s.active_thread_runtime() {
@@ -398,41 +411,37 @@ fn build_context_sidebar_inner(
     sections.push(files_card);
 
     if sections.is_empty() {
-        sections.push(context_section(
-            "context-empty",
-            "No active context",
-            &icons::INFO,
-            None,
-            text("Select a workspace or start a thread to inspect plans, subagents, workflow runs, and workspace files.")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-            k,
-            t,
-        ));
+        sections.push(
+            EmptyState::new("No active context")
+                .icon(&icons::INFO)
+                .subtitle("Select a workspace or start a thread to inspect plans, subagents, workflow runs, and workspace files.")
+                .build(k, t)
+                .key("context-empty"),
+        );
     }
 
-    col()
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(header)
-        .child(Divider::horizontal().build(k))
-        .child(
-            col()
-                .key("context-sidebar-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_edge_fade(12.0)
-                .padding(12.0)
-                .gap(12.0)
-                .children(sections),
-        )
+    // Hairlines between sections; none above the first or below the last.
+    let mut stacked = Vec::with_capacity(sections.len() * 2);
+    for (idx, section) in sections.into_iter().enumerate() {
+        if idx > 0 {
+            stacked.push(hairline(t).key(format!("context-divider-{idx}")));
+        }
+        stacked.push(section);
+    }
+
+    col().w_full().h_full().min_h(0.0).child(header).child(
+        col()
+            .key("context-sidebar-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_edge_fade(12.0)
+            .pb(layout::SPACE_MD)
+            .children(stacked),
+    )
 }
 
 fn build_usage_card(s: &AppState, rt: &ThreadRuntime, k: &Kit, t: &ThemeTokens) -> Option<El> {
@@ -442,15 +451,11 @@ fn build_usage_card(s: &AppState, rt: &ThreadRuntime, k: &Kit, t: &ThemeTokens) 
             .grow(1.0)
             .min_w(0.0)
             .gap(2.0)
-            .child(
-                text(label.to_owned())
-                    .font(k.ty.text_xsmall)
-                    .color(t.text_faint),
-            )
+            .child(text(label.to_owned()).font(t.ui_small).color(t.text_muted))
             .child(
                 text(value)
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base)
+                    .font(k.ty.ui_medium)
+                    .color(t.text_base)
                     .truncate(),
             )
     };
@@ -465,23 +470,21 @@ fn build_usage_card(s: &AppState, rt: &ThreadRuntime, k: &Kit, t: &ThemeTokens) 
         format_cost_usd(usage.estimated_cost_usd)
     };
 
-    let mut card_body = col().w_full().gap(8.0).child(
+    let mut card_body = col().w_full().gap(layout::SPACE_SM).child(
         row()
             .w_full()
             .justify_between()
             .items_center()
+            .child(text("Estimated cost").font(t.body).color(t.text_muted))
             .child(
-                text("Estimated cost")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
-            )
-            .child(text(cost_summary).font(k.ty.small_medium).color(
-                if rt.usage_hard_cap_reached {
-                    t.danger
-                } else {
-                    k.c.text_base
-                },
-            )),
+                text(cost_summary)
+                    .font(t.body)
+                    .color(if rt.usage_hard_cap_reached {
+                        t.danger
+                    } else {
+                        t.text_base
+                    }),
+            ),
     );
 
     if let Some(cap) = rt.usage_hard_cap
@@ -498,13 +501,18 @@ fn build_usage_card(s: &AppState, rt: &ThreadRuntime, k: &Kit, t: &ThemeTokens) 
         let mut track = row()
             .w_full()
             .h(5.0)
-            .radius(9999.0)
-            .fill(t.hover)
-            .clip_rounded(9999.0);
+            .radius(layout::RADIUS_PILL)
+            .fill(t.fill_soft)
+            .clip_rounded(layout::RADIUS_PILL);
         if ratio > 0.0 {
             let filled = ratio.max(0.02);
             track = track
-                .child(el().h(5.0).grow(filled).radius(9999.0).fill(fill_color))
+                .child(
+                    el().h(5.0)
+                        .grow(filled)
+                        .radius(layout::RADIUS_PILL)
+                        .fill(fill_color),
+                )
                 .child(el().h(5.0).grow((1.0 - filled).max(0.0)));
         }
         card_body = card_body.child(track);
@@ -529,14 +537,9 @@ fn build_usage_card(s: &AppState, rt: &ThreadRuntime, k: &Kit, t: &ThemeTokens) 
                 .pt(2.0)
                 .justify_between()
                 .items_center()
+                .child(text("Hard cap reached").font(t.body).color(t.danger))
                 .child(
-                    text("Hard cap reached")
-                        .font(k.ty.small_medium)
-                        .color(t.danger),
-                )
-                .child(
-                    Button::new("Clear cap")
-                        .variant(ButtonVariant::Danger)
+                    danger_button("Clear cap")
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut AppState, _| {
                             s.dispatch(Action::Chat(ChatAction::ClearThreadUsageHardCap(
@@ -567,38 +570,30 @@ fn build_plan_card(rt: &ThreadRuntime, k: &Kit, t: &ThemeTokens) -> El {
         .count();
     let total = rt.todos.len();
 
-    let mut list = col().w_full().gap(6.0);
+    let mut list = col().w_full().gap(layout::SPACE_SM - 2.0);
     list = list.child(
         row()
             .w_full()
             .justify_between()
             .items_center()
-            .child(
-                text("Steps completed")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
-            )
-            .child(
-                Badge::new(format!("{done}/{total}"))
-                    .variant(BadgeVariant::Subtle)
-                    .build(k),
-            ),
+            .child(text("Steps completed").font(t.body).color(t.text_muted))
+            .child(soft_badge(k, t, format!("{done}/{total}"))),
     );
     for todo in &rt.todos {
         let status = status_presentation(&todo.status);
         let icon_ref = status.icon;
-        let ink = status_tone_color(status.tone, t);
+        let ink = status.tone.ink(t);
         list = list.child(
             row()
                 .key(format!("todo-{}", todo.id))
                 .w_full()
-                .gap(8.0)
+                .gap(layout::SPACE_SM)
                 .items_start()
-                .child(rune::icon(icon_ref, 14.0).color(ink))
+                .child(rune::icon(icon_ref, layout::ICON_SM).color(ink))
                 .child(
                     text(todo.content.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_base)
+                        .font(t.body)
+                        .color(t.text_base)
                         .wrap()
                         .grow(1.0)
                         .shrink(),
@@ -618,42 +613,22 @@ fn build_plan_card(rt: &ThreadRuntime, k: &Kit, t: &ThemeTokens) -> El {
 }
 
 fn build_subagents_card(rt: &ThreadRuntime, k: &Kit, t: &ThemeTokens) -> El {
-    let mut list = col().w_full().gap(6.0);
+    let mut list = col().w_full().gap(1.0);
     for agent in &rt.agents {
         let aid = agent.agent_id.clone();
         let name = agent.name.clone();
+        let mut r = ListRow::new(agent.name.clone())
+            .trailing(Trailing::El(status_badge_for(k, t, &agent.status)))
+            .on_click(move |s: &mut AppState| {
+                open_agent_run_from_context(s, aid.clone(), name.clone());
+            });
+        if let Some(role) = &agent.role {
+            r = r.subtitle(role.clone());
+        }
         list = list.child(
-            row()
-                .key(format!("subagent-{}", agent.agent_id))
-                .w_full()
-                .padding(8.0)
-                .radius(k.radius.md)
-                .fill(k.c.layer_02)
-                .hover(k.c.hover)
-                .justify_between()
-                .items_center()
-                .on_press_tx(move |s: &mut AppState, _| {
-                    open_agent_run_from_context(s, aid.clone(), name.clone());
-                })
-                .child(
-                    col()
-                        .gap(2.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .child(
-                            text(agent.name.clone())
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .truncate(),
-                        )
-                        .children(agent.role.as_ref().map(|r| {
-                            text(r.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .truncate()
-                        })),
-                )
-                .child(status_pill_for(k, t, &agent.status)),
+            r.build(k, t)
+                .py(layout::SPACE_SM - 2.0)
+                .key(format!("subagent-{}", agent.agent_id)),
         );
     }
 
@@ -675,38 +650,21 @@ fn build_workflow_runs_card(
 ) -> El {
     runs.sort_by_key(|b| std::cmp::Reverse(b.started_at));
 
-    let mut list = col().w_full().gap(6.0);
+    let mut list = col().w_full().gap(1.0);
     for run in runs.into_iter().take(6) {
         let run_id = run.id.clone();
+        let mut r = ListRow::new(run.workflow_name)
+            .trailing(Trailing::El(status_badge_for(k, t, &run.status)))
+            .on_click(move |s: &mut AppState| {
+                s.shell_ui.selected_workflow_run_id = Some(run_id.clone());
+            });
+        if let Some(summary) = run.summary {
+            r = r.subtitle(summary);
+        }
         list = list.child(
-            col()
-                .key(format!("workflow-run-{}", run.id))
-                .w_full()
-                .padding(8.0)
-                .radius(k.radius.md)
-                .fill(k.c.layer_02)
-                .hover(k.c.hover)
-                .gap(4.0)
-                .on_press_tx(move |s: &mut AppState, _| {
-                    s.shell_ui.selected_workflow_run_id = Some(run_id.clone());
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            text(run.workflow_name)
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .truncate(),
-                        )
-                        .child(status_pill_for(k, t, &run.status)),
-                )
-                .children(
-                    run.summary
-                        .map(|summary| text(summary).font(k.ty.small).color(k.c.text_muted).wrap()),
-                ),
+            r.build(k, t)
+                .py(layout::SPACE_SM - 2.0)
+                .key(format!("workflow-run-{}", run.id)),
         );
     }
 
@@ -841,18 +799,24 @@ fn build_explorer_rename_row(
     let name_save = entry.name.clone();
     let has_err = s.shell_ui.renaming_file_error.is_some();
 
+    // Filled field chrome (the rename input always has focus): input fill, focus ring, danger
+    // ring while the name is invalid.
     let input_box = el()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(22.0)
-        .px(6.0)
-        .radius(k.radius.sm)
+        .h(24.0)
+        .px(layout::SPACE_SM - 2.0)
+        .radius(layout::RADIUS_SM)
         .fill(t.input_bg)
-        .border(1.0, if has_err { t.danger } else { t.border_strong })
+        .outline(
+            layout::FOCUS_RING_WIDTH,
+            -layout::FOCUS_RING_WIDTH,
+            if has_err { t.danger } else { t.focus_ring },
+        )
         .center_y()
         .child(
-            text_input(&s.shell_ui.renaming_file_edit, k.ty.small)
+            text_input(&s.shell_ui.renaming_file_edit, t.body)
                 .single_line()
                 .key(format!("ws-file-rename-input-{}", entry.path))
                 .label(format!("Rename {}", entry.name))
@@ -900,15 +864,15 @@ fn build_explorer_rename_row(
     let edit_row = row()
         .key(format!("ws-file-rename-{}", entry.path))
         .w_full()
-        .h(28.0)
+        .h(EXPLORER_ROW_H)
         .pl(indent)
-        .pr(4.0)
-        .gap(4.0)
-        .radius(k.radius.sm)
+        .pr(layout::SPACE_XS)
+        .gap(layout::SPACE_XS)
+        .radius(layout::RADIUS_MD)
         .center_y()
-        .fill(k.c.hover)
+        .fill(t.hover)
         .child(leading)
-        .child(rune::icon(file_glyph, 14.0).color(k.c.icon_muted))
+        .child(rune::icon(file_glyph, layout::ICON_SM).color(t.text_muted))
         .child(input_box)
         .child(save_btn)
         .child(cancel_btn);
@@ -918,7 +882,7 @@ fn build_explorer_rename_row(
             el().w_full().pl(indent + 32.0).pr(6.0).child(
                 text(err.to_owned())
                     .key(format!("ws-file-rename-error-{}", entry.path))
-                    .font(k.ty.small)
+                    .font(t.ui_small)
                     .color(t.danger)
                     .wrap(),
             ),
@@ -982,14 +946,16 @@ pub(crate) fn explorer_parent_dir(s: &AppState, workspace_id: &str, raw: &str) -
         .unwrap_or_default()
 }
 
-fn build_explorer_context_menu(
+/// Pushes the file actions menu (a base menu card of [`MenuRow`]s): at the pointer for a
+/// secondary press, or under the row's "…" button.
+fn push_explorer_context_menu(
     s: &AppState,
     menu: &super::state::ExplorerContextMenu,
     expanded: bool,
-    trigger: Option<El>,
     k: &Kit,
+    t: &ThemeTokens,
     layer: &mut Vec<El>,
-) -> Option<El> {
+) {
     let ws_open = menu.workspace_id.clone();
     let path_open = menu.path.clone();
     let is_dir = menu.is_dir;
@@ -1016,73 +982,81 @@ fn build_explorer_context_menu(
         "Open file"
     };
 
-    let mut builder = Menu::new(format!("ws-file-ctx-{}", menu.path))
-        .standard()
-        .min_width(220.0)
-        .open(true)
-        .on_close(|s: &mut AppState| {
-            s.shell_ui.file_context_menu = None;
-        });
+    let close = |s: &mut AppState| {
+        s.shell_ui.file_context_menu = None;
+    };
+    let rows = vec![
+        MenuRow::new(open_label)
+            .icon(if is_dir {
+                &glyphs::FOLDER
+            } else {
+                &glyphs::FILE
+            })
+            .on_click(move |s: &mut AppState| {
+                close(s);
+                open_or_toggle_explorer_entry(s, &ws_open, &path_open, is_dir);
+            })
+            .build(k, t),
+        MenuRow::new("Rename")
+            .icon(&icons::PENCIL)
+            .on_click(move |s: &mut AppState| {
+                start_explorer_rename(
+                    s,
+                    ws_rename.clone(),
+                    path_rename.clone(),
+                    name_rename.clone(),
+                );
+            })
+            .build(k, t),
+        menu_separator(t),
+        MenuRow::new("Reveal in File Manager")
+            .inset()
+            .on_click(move |s: &mut AppState| {
+                close(s);
+                let full_path = resolve_explorer_fs_path(s, &ws_reveal, &path_reveal);
+                s.dispatch(Action::Native(NativeAction::RevealInOs(full_path)));
+            })
+            .build(k, t),
+        MenuRow::new("Copy Full Path")
+            .icon(&glyphs::COPY)
+            .on_click(move |s: &mut AppState| {
+                close(s);
+                let full_path = resolve_explorer_fs_path(s, &ws_copy, &path_copy);
+                s.dispatch(Action::Native(NativeAction::CopyText(full_path)));
+            })
+            .build(k, t),
+        menu_separator(t),
+        MenuRow::new("Move to Trash")
+            .inset()
+            .danger(true)
+            .on_click(move |s: &mut AppState| {
+                close(s);
+                s.shell_ui.pending_trash_entry = Some(super::state::PendingTrashEntry {
+                    workspace_id: ws_trash.clone(),
+                    path: path_trash.clone(),
+                    name: name_trash.clone(),
+                    is_dir,
+                });
+            })
+            .build(k, t),
+    ];
 
-    if let Some(trig) = trigger {
-        builder = builder.placement(Placement::BottomEnd).trigger(trig);
-    } else if let Some(pt) = menu.point {
-        builder = builder.at(pt.x, pt.y);
-    }
-
-    let menu_el =
-        builder
-            .item(
-                MenuItem::new(open_label).on_select(move |s: &mut AppState| {
-                    s.shell_ui.file_context_menu = None;
-                    open_or_toggle_explorer_entry(s, &ws_open, &path_open, is_dir);
-                }),
-            )
-            .item(MenuItem::new("Rename").icon(&icons::PENCIL).on_select(
-                move |s: &mut AppState| {
-                    start_explorer_rename(
-                        s,
-                        ws_rename.clone(),
-                        path_rename.clone(),
-                        name_rename.clone(),
-                    );
-                },
-            ))
-            .separator()
-            .item(
-                MenuItem::new("Reveal in File Manager").on_select(move |s: &mut AppState| {
-                    s.shell_ui.file_context_menu = None;
-                    let full_path = resolve_explorer_fs_path(s, &ws_reveal, &path_reveal);
-                    s.dispatch(Action::Native(NativeAction::RevealInOs(full_path)));
-                }),
-            )
-            .item(
-                MenuItem::new("Copy Full Path")
-                    .icon(&glyphs::COPY)
-                    .on_select(move |s: &mut AppState| {
-                        s.shell_ui.file_context_menu = None;
-                        let full_path = resolve_explorer_fs_path(s, &ws_copy, &path_copy);
-                        s.dispatch(Action::Native(NativeAction::CopyText(full_path)));
-                    }),
-            )
-            .separator()
-            .item(
-                MenuItem::new("Move to Trash")
-                    .danger(true)
-                    .on_select(move |s: &mut AppState| {
-                        s.shell_ui.file_context_menu = None;
-                        s.shell_ui.pending_trash_entry = Some(super::state::PendingTrashEntry {
-                            workspace_id: ws_trash.clone(),
-                            path: path_trash.clone(),
-                            name: name_trash.clone(),
-                            is_dir,
-                        });
-                    }),
-            )
-            .build(k, layer);
+    let key = format!("ws-file-ctx-{}", menu.path);
+    layer.push(match menu.point {
+        Some(pt) => context_menu_at(key, pt.x, pt.y, rows, close, k, t),
+        None => anchored_menu(
+            key,
+            format!("ws-file-actions-{}", menu.path),
+            Side::Bottom,
+            Align::End,
+            layout::SPACE_XS,
+            rows,
+            close,
+            k,
+            t,
+        ),
+    });
     s.motion_tokens().polish_pushed_popover(layer, false);
-
-    menu.point.is_none().then_some(menu_el)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1111,7 +1085,7 @@ fn push_explorer_tree(
         }
         *budget -= 1;
 
-        let indent = 6.0 + (depth as f32) * 14.0;
+        let indent = EXPLORER_PL + (depth as f32) * EXPLORER_INDENT;
         let ws_id_owned = ws_id.to_owned();
         let path = entry.path.clone();
         let is_dir = entry.is_dir;
@@ -1134,12 +1108,12 @@ fn push_explorer_tree(
             crate::views::disclosure_chevron(
                 &icons::CHEVRON_RIGHT,
                 expanded,
-                12.0,
+                EXPLORER_CHEVRON,
                 k.motion.disclosure,
             )
-            .color(k.c.icon_muted)
+            .color(t.text_muted)
         } else {
-            el().w(12.0).h(12.0)
+            el().w(EXPLORER_CHEVRON).h(EXPLORER_CHEVRON)
         };
 
         let is_renaming = s
@@ -1161,14 +1135,15 @@ fn push_explorer_tree(
             let mut item = row()
                 .key(format!("ws-file-{}", entry.path))
                 .w_full()
-                .h(26.0)
+                .h(EXPLORER_ROW_H)
                 .pl(indent)
-                .pr(4.0)
-                .gap(6.0)
-                .radius(k.radius.sm)
+                .pr(layout::SPACE_XS)
+                .gap(layout::SPACE_SM - 2.0)
+                .radius(layout::RADIUS_MD)
                 .center_y()
+                .hover_group()
                 .motion(k.motion.disclosure)
-                .hover(k.c.hover)
+                .hover(t.hover)
                 .on_press_tx(move |s: &mut AppState, _| {
                     open_or_toggle_explorer_entry(s, &ws_id_owned, &path, is_dir);
                 })
@@ -1182,24 +1157,24 @@ fn push_explorer_tree(
                     });
                 })
                 .child(leading)
-                .child(rune::icon(file_glyph, 14.0).color(k.c.icon_muted))
+                .child(rune::icon(file_glyph, layout::ICON_SM).color(t.text_muted))
                 .child(
                     text(entry.name.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_base)
+                        .font(t.body)
+                        .color(t.text_base)
                         .truncate()
                         .grow(1.0)
                         .shrink(),
                 );
             if let Some(git_st) = &entry.git_status {
-                item = item.child(text(git_st.clone()).font(k.ty.small_medium).color(t.accent));
+                item = item.child(text(git_st.clone()).font(t.ui_small).color(t.accent));
             } else if let Some(size) = entry.size_bytes
                 && !entry.is_dir
             {
                 item = item.child(
                     text(format_bytes(size))
-                        .font(k.ty.small)
-                        .color(k.c.text_faint),
+                        .font(t.ui_small)
+                        .color(t.text_faint),
                 );
             }
 
@@ -1224,24 +1199,17 @@ fn push_explorer_tree(
                 .file_context_menu
                 .as_ref()
                 .filter(|m| m.workspace_id == ws_id && m.path == entry.path);
-            let trailing_control = if let Some(menu) = active_menu {
-                if menu.point.is_none() {
-                    build_explorer_context_menu(
-                        s,
-                        menu,
-                        expanded,
-                        Some(actions_btn.clone()),
-                        k,
-                        layer,
-                    )
-                    .unwrap_or(actions_btn)
-                } else {
-                    let _ = build_explorer_context_menu(s, menu, expanded, None, k, layer);
-                    actions_btn
-                }
-            } else {
+            // The actions button shows under the pointer, or while its menu is open.
+            let menu_open_here = active_menu.is_some_and(|m| m.point.is_none());
+            let actions_btn = if menu_open_here {
                 actions_btn
+            } else {
+                actions_btn.group_opacity(0.0, 1.0)
             };
+            if let Some(menu) = active_menu {
+                push_explorer_context_menu(s, menu, expanded, k, t, layer);
+            }
+            let trailing_control = actions_btn;
 
             item.child(trailing_control)
         };
@@ -1261,7 +1229,8 @@ fn push_explorer_tree(
             .child(row_el);
 
         if expanded {
-            let child_indent = 20.0 + (depth as f32) * 14.0;
+            let child_indent = EXPLORER_PL + EXPLORER_CHEVRON + layout::SPACE_SM - 2.0
+                + (depth as f32) * EXPLORER_INDENT;
             let mut child_rows = Vec::new();
             match lookup_explorer_entries(s, &entry.path) {
                 Some([]) => {
@@ -1271,10 +1240,10 @@ fn push_explorer_tree(
                             row()
                                 .key(format!("ws-dir-empty-{}", entry.path))
                                 .w_full()
-                                .h(22.0)
+                                .h(EXPLORER_ROW_H)
                                 .pl(child_indent)
                                 .center_y()
-                                .child(text("Empty folder").font(k.ty.small).color(k.c.text_faint)),
+                                .child(text("Empty folder").font(t.body).color(t.text_faint)),
                         );
                     }
                 }
@@ -1299,10 +1268,10 @@ fn push_explorer_tree(
                             row()
                                 .key(format!("ws-dir-loading-{}", entry.path))
                                 .w_full()
-                                .h(22.0)
+                                .h(EXPLORER_ROW_H)
                                 .pl(child_indent)
                                 .center_y()
-                                .child(text("Loading…").font(k.ty.small).color(k.c.text_faint)),
+                                .child(text("Loading…").font(t.body).color(t.text_faint)),
                         );
                     }
                 }
@@ -1335,9 +1304,7 @@ fn build_workspace_files_card(
             "Workspace files",
             &icons::FOLDER,
             None,
-            text("No workspace selected.")
-                .font(k.ty.small)
-                .color(k.c.text_muted),
+            section_note(t, "No workspace selected."),
             k,
             t,
         );
@@ -1349,8 +1316,7 @@ fn build_workspace_files_card(
     };
 
     let ws_id_refresh = ws.id.clone();
-    let refresh_btn = Button::new("Refresh")
-        .variant(ButtonVariant::GhostMuted)
+    let refresh_btn = quiet_button("Refresh")
         .control_size(ControlSize::Small)
         .icon(&icons::REFRESH)
         .on_press_tx(move |s: &mut AppState, _| {
@@ -1376,12 +1342,8 @@ fn build_workspace_files_card(
 
     let root_entries = lookup_explorer_entries(s, ".");
     let body = match root_entries {
-        None => text("Click refresh to browse workspace files.")
-            .font(k.ty.small)
-            .color(k.c.text_muted),
-        Some([]) => text("Workspace folder is empty.")
-            .font(k.ty.small)
-            .color(k.c.text_muted),
+        None => section_note(t, "Click refresh to browse workspace files."),
+        Some([]) => section_note(t, "Workspace folder is empty."),
         Some(_) => {
             let mut rows = Vec::new();
             let mut budget = 120usize;
@@ -1402,7 +1364,7 @@ fn build_workspace_files_card(
             col()
                 .key("ws-files-fold-stack")
                 .w_full()
-                .gap(2.0)
+                .gap(1.0)
                 .growth(motion.fold_growth_spec())
                 .children(rows)
         }
@@ -1634,7 +1596,7 @@ mod tests {
         );
         rt.frame(0.0);
         let (menu_rect, _) = rt
-            .presented("ws-file-ctx-budget.csv-menu")
+            .presented("ws-file-ctx-budget.csv")
             .expect("explorer context menu should be mounted");
         assert!(
             menu_rect[2] >= 220.0,

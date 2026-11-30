@@ -177,7 +177,6 @@ impl Hash for GroupFp<'_, '_> {
         for node in &g.nodes {
             match node {
                 ActivityNode::Reasoning(item) => (0u8, item_id(item)).hash(h),
-                ActivityNode::ProgressMessage(item) => (1u8, item_id(item)).hash(h),
                 ActivityNode::ToolCluster {
                     cluster_id,
                     title,
@@ -217,9 +216,7 @@ pub fn row_copied_key<'a>(copied_key: Option<&'a str>, item: &FeedItem) -> Optio
 fn item_matches_copied_key(key: &str, item: &FeedItem) -> bool {
     match item {
         FeedItem::Reasoning { id, .. } => key_matches_prefixed_id(key, "reason:", id),
-        FeedItem::Message { id, .. } => {
-            key_matches_prefixed_id(key, "prog:", id) || key_matches_prefixed_id(key, "msg:", id)
-        }
+        FeedItem::Message { id, .. } => key_matches_prefixed_id(key, "msg:", id),
         FeedItem::Tool { id, .. } => key_matches_prefixed_id(key, "tool:", id),
         _ => false,
     }
@@ -245,9 +242,7 @@ pub fn node_copied_key<'a>(
 ) -> Option<&'a str> {
     let key = copied_key?;
     let matches = match node {
-        ActivityNode::Reasoning(item) | ActivityNode::ProgressMessage(item) => {
-            item_matches_copied_key(key, item)
-        }
+        ActivityNode::Reasoning(item) => item_matches_copied_key(key, item),
         ActivityNode::ToolCluster { items, .. } => {
             items.iter().any(|item| item_matches_copied_key(key, item))
         }
@@ -277,11 +272,6 @@ pub fn activity_ui_signature(ui: &ChatUiState) -> u64 {
     (
         ui.expanded_reasoning_sections.len(),
         set_signature(ui.expanded_reasoning_sections.iter()),
-    )
-        .hash(&mut h);
-    (
-        ui.expanded_tool_clusters.len(),
-        set_signature(ui.expanded_tool_clusters.iter()),
     )
         .hash(&mut h);
     (
@@ -342,21 +332,12 @@ pub fn group_ui_signature(ui: &ChatUiState, group: &ActivityGroup<'_>) -> u64 {
         .get(&group.id)
         .copied()
         .hash(&mut h);
-    let has_clusters = !ui.expanded_tool_clusters.is_empty();
     for node in &group.nodes {
         match node {
             ActivityNode::Reasoning(FeedItem::Reasoning { id, .. }) => {
                 hash_reasoning_ui(ui, id, &mut h);
             }
-            ActivityNode::ToolCluster {
-                cluster_id, items, ..
-            } => {
-                if has_clusters {
-                    let key = format!("{}:{cluster_id}", group.id);
-                    ui.expanded_tool_clusters.contains(&key).hash(&mut h);
-                } else {
-                    false.hash(&mut h);
-                }
+            ActivityNode::ToolCluster { items, .. } => {
                 for item in items {
                     if let FeedItem::Tool { id, .. } = item {
                         hash_tool_ui(ui, id, &mut h);
@@ -370,21 +351,13 @@ pub fn group_ui_signature(ui: &ChatUiState, group: &ActivityGroup<'_>) -> u64 {
 }
 
 /// Scoped disclosure signature for a single child `ActivityNode` inside a live group.
-pub fn node_ui_signature(ui: &ChatUiState, group_id: &str, node: &ActivityNode<'_>) -> u64 {
+pub fn node_ui_signature(ui: &ChatUiState, node: &ActivityNode<'_>) -> u64 {
     let mut h = DefaultHasher::new();
     match node {
         ActivityNode::Reasoning(FeedItem::Reasoning { id, .. }) => {
             hash_reasoning_ui(ui, id, &mut h);
         }
-        ActivityNode::ToolCluster {
-            cluster_id, items, ..
-        } => {
-            if !ui.expanded_tool_clusters.is_empty() {
-                let key = format!("{group_id}:{cluster_id}");
-                ui.expanded_tool_clusters.contains(&key).hash(&mut h);
-            } else {
-                false.hash(&mut h);
-            }
+        ActivityNode::ToolCluster { items, .. } => {
             for item in items {
                 if let FeedItem::Tool { id, .. } = item {
                     hash_tool_ui(ui, id, &mut h);
@@ -577,22 +550,44 @@ pub fn group_has_math(group: &ActivityGroup<'_>) -> bool {
 }
 
 pub fn group_has_images(group: &ActivityGroup<'_>) -> bool {
-    group.items.iter().copied().any(item_has_images)
+    group
+        .items
+        .iter()
+        .copied()
+        .any(|item| item_has_images(item) || tool_has_images(item))
+}
+
+/// Whether a tool step's opened detail may show a decoded image: images in its output, or the
+/// image file a read step opened.
+fn tool_has_images(item: &FeedItem) -> bool {
+    let FeedItem::Tool {
+        tool_name,
+        input,
+        output,
+        ..
+    } = item
+    else {
+        return false;
+    };
+    output
+        .as_ref()
+        .and_then(|o| o.get("images"))
+        .and_then(Value::as_array)
+        .is_some_and(|images| !images.is_empty())
+        || super::model::image_read_path(tool_name, input).is_some()
 }
 
 pub fn node_has_math(node: &ActivityNode<'_>) -> bool {
     match node {
-        ActivityNode::Reasoning(item) | ActivityNode::ProgressMessage(item) => item_has_math(item),
+        ActivityNode::Reasoning(item) => item_has_math(item),
         ActivityNode::ToolCluster { .. } => false,
     }
 }
 
 pub fn node_has_images(node: &ActivityNode<'_>) -> bool {
     match node {
-        ActivityNode::Reasoning(item) | ActivityNode::ProgressMessage(item) => {
-            item_has_images(item)
-        }
-        ActivityNode::ToolCluster { .. } => false,
+        ActivityNode::Reasoning(item) => item_has_images(item),
+        ActivityNode::ToolCluster { items, .. } => items.iter().copied().any(tool_has_images),
     }
 }
 
@@ -822,7 +817,6 @@ pub fn hash_group_or_rev<H: Hasher>(
     for node in &group.nodes {
         match node {
             ActivityNode::Reasoning(item) => (0u8, item_id(item)).hash(h),
-            ActivityNode::ProgressMessage(item) => (1u8, item_id(item)).hash(h),
             ActivityNode::ToolCluster {
                 cluster_id,
                 title,

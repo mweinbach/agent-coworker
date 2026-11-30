@@ -265,7 +265,7 @@ fn push_left_drawer_overlay(
                         el().key("adaptive-left-drawer-divider")
                             .pin(None, Some(0.0), Some(0.0), Some(0.0))
                             .w(1.0)
-                            .fill(t.border_strong)
+                            .fill(t.border_muted)
                             .a11y_hidden(),
                     ),
             ),
@@ -622,7 +622,7 @@ fn build_workspace_split_frame(
             )
             .sidebar_settled_closed(sidebar_settled_closed)
             .sidebar_padding(4.0, 4.0)
-            .sidebar_nav(top_bar::build_nav_buttons(s, k))
+            .sidebar_nav(top_bar::build_nav_buttons(s, k, t))
             .unread(helpers::any_background_unread(s))
             .toggle_shortcut(crate::shortcut_label("Cmd+Shift+B"));
     }
@@ -667,7 +667,7 @@ fn build_workspace_split_frame(
                                     el().key("adaptive-right-drawer-divider")
                                         .pin(Some(0.0), Some(0.0), None, Some(0.0))
                                         .w(1.0)
-                                        .fill(t.border_strong)
+                                        .fill(t.border_muted)
                                         .a11y_hidden(),
                                 ),
                         ),

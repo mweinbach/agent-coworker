@@ -25,7 +25,8 @@ use super::icons;
 
 use crate::router::ViewId;
 use crate::state::{AppState, WindowMode};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{menu_separator, popover_surface};
 use crate::{ApplicationMenu, ApplicationMenuEntry, ApplicationMenuItem, build_application_menu};
 
 use super::helpers::NARROW_BREAKPOINT;
@@ -789,27 +790,16 @@ pub fn build_menu_bar_strip(
             .role("button")
             .label("Application menu")
             .help("Application menu")
-            .size(28.0, 28.0)
+            .size(layout::TOOLBAR_BUTTON_SIZE, layout::TOOLBAR_BUTTON_SIZE)
             .center()
-            .radius(6.0)
+            .radius(layout::RADIUS_MD)
             .cursor(Cursor::Pointer)
             .keeps_text_selection()
             .transition(motion.bar_reveal_transition(rune::Edge::Leading))
             .motion_intent(motion.overshoot_intent())
-            .fill(if open {
-                t.glass_active
-            } else {
-                Color::TRANSPARENT
-            })
-            .hover(if open { t.glass_active } else { t.glass_hover })
-            .border(
-                1.0,
-                if open {
-                    t.border_muted
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
+            // A toolbar button: clear at rest, the pressed wash while its menu is open.
+            .fill(crate::views::base::ghost_trigger_fill(t, open))
+            .hover(if open { t.pressed } else { t.hover })
             .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
                 if s.shell_ui.menu_bar.narrow_menu_open
                     || s.shell_ui.menu_bar.open_menu_idx.is_some()
@@ -835,7 +825,7 @@ pub fn build_menu_bar_strip(
     let show_mnemonics = s.shell_ui.menu_bar.show_mnemonics || s.shell_ui.menu_bar.alt_held;
     let open_idx = s.shell_ui.menu_bar.open_menu_idx;
     let focused_idx = s.shell_ui.menu_bar.focused_top_idx;
-    let label_style = TextStyle::new(12.5, 500.0);
+    let label_style = t.label;
 
     let mut strip = row()
         .key(MENU_STRIP_KEY)
@@ -854,15 +844,11 @@ pub fn build_menu_bar_strip(
         } else {
             t.text_muted
         };
+        // Neutral washes, no outline: pressed while open, hover while keyboard-focused.
         let bg = if is_open {
-            t.glass_active
+            t.pressed
         } else if is_bar_focused {
-            t.glass_hover
-        } else {
-            Color::TRANSPARENT
-        };
-        let border_color = if is_open {
-            t.border_muted
+            t.hover
         } else {
             Color::TRANSPARENT
         };
@@ -875,17 +861,12 @@ pub fn build_menu_bar_strip(
             .focusable(is_bar_focused)
             .keeps_text_selection()
             .h(26.0)
-            .px(8.0)
+            .px(layout::SPACE_SM)
             .center()
-            .radius(6.0)
+            .radius(layout::RADIUS_MD)
             .cursor(Cursor::Pointer)
             .fill(bg)
-            .hover(if is_open {
-                t.glass_active
-            } else {
-                t.glass_hover
-            })
-            .border(1.0, border_color)
+            .hover(if is_open { t.pressed } else { t.hover })
             .on_layout_tx(move |s: &mut AppState, rect, tx| {
                 let changed = s.shell_ui.menu_bar.set_button_rect(idx, rect);
                 if !changed
@@ -933,32 +914,28 @@ fn build_menu_entry_row(
     show_mnemonics: bool,
 ) -> El {
     match entry {
-        ApplicationMenuEntry::Separator => el()
-            .key(format!("menu-bar-sep-{entry_idx}"))
-            .w_full()
-            .h(1.0)
-            .my(4.0)
-            .fill(t.border_muted)
-            .a11y_hidden(),
+        ApplicationMenuEntry::Separator => {
+            menu_separator(t).key(format!("menu-bar-sep-{entry_idx}"))
+        }
         ApplicationMenuEntry::Item(item) => {
             let enabled = item.enabled;
             let command_id = item.command_id;
             let fg = if !enabled { t.text_faint } else { t.text_base };
-            let shortcut_fg = if !enabled { t.text_faint } else { t.text_muted };
+            let shortcut_fg = t.text_faint;
             let bg = if enabled && active {
                 t.hover
             } else {
                 Color::TRANSPARENT
             };
-            let check_cell = el()
-                .w(16.0)
-                .h(16.0)
-                .center()
-                .child(if item.checked == Some(true) {
-                    icon(k.glyph.check, 12.0).color(t.accent)
+            // The check sits in a leading slot (an application menu lists toggles beside plain
+            // commands, so every row keeps the slot), in the row's ink like a base menu check.
+            let check_cell = el().w(layout::ICON_SM).h(layout::ICON_SM).center().child(
+                if item.checked == Some(true) {
+                    icon(k.glyph.check, layout::ICON_SM - 2.0).color(fg)
                 } else {
-                    el().size(12.0, 12.0)
-                });
+                    el().size(layout::ICON_SM - 2.0, layout::ICON_SM - 2.0)
+                },
+            );
 
             let mut row_el = row()
                 .key(format!("menu-bar-dropdown-item-{entry_idx}"))
@@ -969,11 +946,11 @@ fn build_menu_entry_row(
                 })
                 .label(item.label)
                 .w_full()
-                .h(28.0)
-                .px(8.0)
-                .gap(8.0)
+                .h(layout::NAV_ROW_HEIGHT)
+                .px(layout::ROW_PX)
+                .gap(layout::SPACE_SM)
                 .center_y()
-                .radius(5.0)
+                .radius(layout::RADIUS_MD)
                 .fill(bg)
                 .keeps_text_selection()
                 .child(check_cell)
@@ -981,14 +958,16 @@ fn build_menu_entry_row(
                     item.label,
                     item.mnemonic,
                     show_mnemonics,
-                    TextStyle::new(13.0, 400.0),
+                    t.body,
                     fg,
                 )));
 
             if !item.shortcut_label.is_empty() {
+                // Faint shortcut text, as `Trailing::Shortcut` draws it (the label is already
+                // formatted for the platform).
                 row_el = row_el.child(
                     text(item.shortcut_label.clone())
-                        .font(TextStyle::new(11.5, 400.0))
+                        .font(t.body)
                         .color(shortcut_fg),
                 );
             }
@@ -1116,18 +1095,18 @@ pub fn push_menu_bar_overlay(
         } else {
             menu_btn_key(idx)
         };
-        let mut items_col = col().w_full().items_stretch().padding(4.0);
+        let mut items_col = col().w_full().items_stretch().padding(layout::MENU_PADDING);
         if compact {
             let back_row = row()
                 .key("menu-bar-narrow-back")
                 .role("menuitem")
                 .label("Back to menus")
                 .w_full()
-                .h(28.0)
-                .px(8.0)
-                .gap(6.0)
+                .h(layout::NAV_ROW_HEIGHT)
+                .px(layout::ROW_PX)
+                .gap(layout::SPACE_SM)
                 .center_y()
-                .radius(5.0)
+                .radius(layout::RADIUS_MD)
                 .cursor(Cursor::Pointer)
                 .hover(t.hover)
                 .keeps_text_selection()
@@ -1137,19 +1116,9 @@ pub fn push_menu_bar_overlay(
                     s.shell_ui.menu_bar.active_item_idx = None;
                     s.shell_ui.menu_bar.narrow_root_idx = idx;
                 })
-                .child(icon(&icons::ARROW_LEFT, 13.0).color(t.text_muted))
-                .child(
-                    text(menu.title)
-                        .font(TextStyle::new(12.5, 600.0))
-                        .color(t.text_base),
-                );
-            items_col = items_col.child(back_row).child(
-                el().w_full()
-                    .h(1.0)
-                    .my(4.0)
-                    .fill(t.border_muted)
-                    .a11y_hidden(),
-            );
+                .child(icon(&icons::ARROW_LEFT, layout::ICON_SM).color(t.text_muted))
+                .child(text(menu.title).font(t.label).color(t.text_base));
+            items_col = items_col.child(back_row).child(menu_separator(t));
         }
         for (entry_idx, entry) in menu.items.iter().enumerate() {
             let active = s.shell_ui.menu_bar.active_item_idx == Some(entry_idx);
@@ -1162,10 +1131,10 @@ pub fn push_menu_bar_overlay(
                 show_mnemonics,
             ));
         }
-        (anchor, 256.0, items_col)
+        (anchor, 256.0_f32.max(layout::MENU_MIN_WIDTH), items_col)
     } else {
         // Narrow root menu selector (`"☰"` -> File, Edit, View, Window, Help).
-        let mut root_col = col().w_full().items_stretch().padding(4.0);
+        let mut root_col = col().w_full().items_stretch().padding(layout::MENU_PADDING);
         let active_root = s
             .shell_ui
             .menu_bar
@@ -1178,11 +1147,11 @@ pub fn push_menu_bar_overlay(
                 .role("menuitem")
                 .label(menu.title)
                 .w_full()
-                .h(30.0)
-                .px(10.0)
-                .gap(8.0)
+                .h(layout::NAV_ROW_HEIGHT)
+                .px(layout::ROW_PX)
+                .gap(layout::SPACE_SM)
                 .center_y()
-                .radius(5.0)
+                .radius(layout::RADIUS_MD)
                 .cursor(Cursor::Pointer)
                 .fill(if active { t.hover } else { Color::TRANSPARENT })
                 .hover(t.hover)
@@ -1199,35 +1168,41 @@ pub fn push_menu_bar_overlay(
                     menu.label,
                     Some(menu.mnemonic),
                     show_mnemonics,
-                    TextStyle::new(13.0, 500.0),
+                    t.body,
                     t.text_base,
                 )))
-                .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(t.text_muted));
+                .child(icon(&icons::CHEVRON_RIGHT, layout::ICON_SM).color(t.text_muted));
             root_col = root_col.child(item_row);
         }
-        (MENU_HAMBURGER_KEY.to_string(), 220.0, root_col)
+        (
+            MENU_HAMBURGER_KEY.to_string(),
+            layout::MENU_MIN_WIDTH,
+            root_col,
+        )
     };
 
     let motion = s.motion_tokens();
-    let dropdown = col()
-        .key(MENU_DROPDOWN_MODAL_KEY)
-        .role("menu")
-        .focusable(true)
-        .autofocus()
-        .focus_ring(0.0, 0.0, Color::TRANSPARENT)
-        .w(card_width)
-        .radius(8.0)
-        .fill(t.popover_bg)
-        .border(1.0, t.border_strong)
-        .shadow(6.0, 18.0, t.scrim)
-        .transition(motion.popover_menu_transition())
-        .motion_intent(motion.overshoot_intent())
-        .anchored_fit(&anchor_key, Side::Bottom, Align::Start, 4.0)
-        .on_key(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
-            let menus = build_application_menu(s);
-            handle_dropdown_key(s, ev, tx, &menus)
-        })
-        .child(list);
+    // The base menu card surface (popover fill, popover radius, floating shadow + hairline
+    // ring); the rows stay bespoke for mnemonics and hover-tracked keyboard state.
+    let dropdown = popover_surface(
+        k,
+        t,
+        col()
+            .key(MENU_DROPDOWN_MODAL_KEY)
+            .role("menu")
+            .focusable(true)
+            .autofocus()
+            .focus_ring(0.0, 0.0, Color::TRANSPARENT)
+            .w(card_width),
+    )
+    .transition(motion.popover_menu_transition())
+    .motion_intent(motion.overshoot_intent())
+    .anchored_fit(&anchor_key, Side::Bottom, Align::Start, 4.0)
+    .on_key(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+        let menus = build_application_menu(s);
+        handle_dropdown_key(s, ev, tx, &menus)
+    })
+    .child(list);
 
     // Rune's modal scope lets input reach only the open modal's own subtree, the popovers
     // anchored inside it and the window's caption buttons; every other node is inert. The

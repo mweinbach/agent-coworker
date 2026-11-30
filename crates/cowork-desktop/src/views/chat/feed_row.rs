@@ -8,17 +8,15 @@ use std::sync::Arc;
 
 use cowork_protocol::TurnAttachmentInputPart;
 use rune::{Cursor, El, ImageCache, TextStyle, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, popover,
-    scrim,
-};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Placement, scrim};
 
 use crate::actions::{Action, ShellAction};
 use crate::state::{AppState, FeedItem, FeedMessageRole, TodoItemView};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{self, Tone, status_badge};
 
 use super::attachments::user_attachment_group;
-use super::components::{StatusPillTone, canvas_request_pill, mention_rich_text, status_pill};
+use super::components::{canvas_request_pill, mention_rich_text};
 use super::icons;
 use super::markdown::{
     MarkdownHooks, citation_sources_carousel, desktop_markdown, is_allowed_external_url,
@@ -40,6 +38,9 @@ pub struct FeedRowContext<'a> {
     pub external_cache: Option<Arc<ImageCache>>,
     pub is_agent_viewer: bool,
     pub copied_key: Option<&'a str>,
+    /// An assistant note with an activity group right after it. It reads as a line of prose
+    /// between trace groups, so it carries no copy bar and reserves no space for one.
+    pub interim_note: bool,
 }
 
 /// Converts protocol citation sources into the compact format consumed by `markdown.rs`.
@@ -139,12 +140,8 @@ fn build_user_message_row(
         .gap(8.0)
         .px(14.0)
         .py(9.0)
-        .radius(16.0)
-        .fill(if t.dark {
-            k.c.layer_02
-        } else {
-            k.alpha(t.text_base, 0.05)
-        });
+        .radius(layout::RADIUS_XL)
+        .fill(t.fill_soft);
 
     if let Some(title) = visible.canvas_title {
         let spreadsheet = content.contains("<spreadsheet_canvas_request>");
@@ -196,11 +193,10 @@ fn build_user_message_row(
                     .key(format!("msg:{id}:attname:{idx}"))
                     .items_center()
                     .gap(5.0)
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(8.0)
-                    .fill(k.c.layer_02)
-                    .border(1.0, t.border_muted)
+                    .h(layout::BADGE_HEIGHT + 4.0)
+                    .px(layout::BADGE_PX)
+                    .radius(layout::RADIUS_SM)
+                    .fill(t.fill_soft)
                     .child(icon(&icons::PAPERCLIP, 12.0).color(t.text_muted))
                     .child(
                         text(name.clone())
@@ -341,7 +337,7 @@ fn build_assistant_message_row(
         container = container.child(carousel);
     }
 
-    if !body_text.trim().is_empty() {
+    if !body_text.trim().is_empty() && !ctx.interim_note {
         if !streaming {
             container = container.child(
                 row()
@@ -390,23 +386,22 @@ fn build_error_row(
         .w_full()
         .items_center()
         .gap(8.0)
-        .child(icon(&icons::ALERT, 15.0).color(t.danger))
+        .child(icon(&icons::ALERT, layout::ICON_SM).color(t.danger))
         .child(
             text("Turn error")
-                .font(k.ty.small_medium)
+                .font(k.ty.ui_medium)
                 .color(t.danger)
                 .grow(1.0),
         );
     if let Some(code_str) = code.filter(|c| !c.trim().is_empty()) {
-        header = header.child(status_pill(k, t, code_str, StatusPillTone::Danger));
+        header = header.child(status_badge(k, t, code_str, Tone::Danger));
     }
 
     let mut actions = row().items_center().gap(6.0);
     if is_long {
         let toggle_id = id.to_string();
         actions = actions.child(
-            Button::new(if expanded { "Show less" } else { "Show more" })
-                .variant(ButtonVariant::Ghost)
+            base::ghost_button(if expanded { "Show less" } else { "Show more" })
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     if !s.chat_ui.expanded_errors.remove(&toggle_id) {
@@ -430,12 +425,11 @@ fn build_error_row(
         .key(format!("row:{id}"))
         .w_full()
         .max_w(768.0)
-        .gap(8.0)
-        .px(14.0)
-        .py(12.0)
-        .radius(12.0)
-        .fill(k.alpha(t.danger, 0.10))
-        .border(1.0, k.alpha(t.danger, 0.25))
+        .gap(layout::SPACE_SM)
+        .px(layout::SPACE_LG)
+        .py(layout::SPACE_MD)
+        .radius(layout::RADIUS_LG)
+        .fill(Tone::Danger.fill(k, t))
         .child(header)
         .child(
             text(shown_text)
@@ -457,24 +451,23 @@ fn build_diagnostic_row(
     mono: bool,
 ) -> El {
     let tone = match badge {
-        "error" | "fatal" => StatusPillTone::Danger,
-        "warn" | "warning" => StatusPillTone::Warning,
-        _ => StatusPillTone::Neutral,
+        "error" | "fatal" => Tone::Danger,
+        "warn" | "warning" => Tone::Warning,
+        _ => Tone::Neutral,
     };
-    let text_font = if mono { k.ty.mono } else { k.ty.text_xsmall };
+    let text_font = if mono { k.ty.mono } else { t.ui_small };
 
     row()
         .key(format!("row:{id}"))
         .w_full()
         .max_w(768.0)
         .items_start()
-        .gap(8.0)
-        .px(12.0)
-        .py(8.0)
-        .radius(10.0)
-        .fill(k.alpha(t.elevated_bg, 0.45))
-        .border(1.0, t.border_muted)
-        .child(status_pill(k, t, badge, tone))
+        .gap(layout::SPACE_SM)
+        .px(layout::SPACE_MD)
+        .py(layout::SPACE_SM)
+        .radius(layout::RADIUS_MD)
+        .fill(t.fill_soft)
+        .child(status_badge(k, t, badge, tone))
         .child(
             text(message.to_string())
                 .font(text_font)
@@ -491,20 +484,17 @@ fn build_todos_row(k: &Kit, t: &ThemeTokens, id: &str, items: &[TodoItemView]) -
         .key(format!("row:{id}"))
         .w_full()
         .max_w(768.0)
-        .gap(8.0)
-        .px(14.0)
-        .py(12.0)
-        .radius(12.0)
-        .fill(t.card_bg)
-        .border(1.0, t.border_muted)
+        .gap(layout::SPACE_SM)
+        .px(layout::SPACE_LG)
+        .py(layout::SPACE_MD)
         .child(
             row()
                 .items_center()
-                .gap(8.0)
-                .child(icon(&icons::CHECKLIST, 14.0).color(t.text_muted))
+                .gap(layout::SPACE_SM)
+                .child(icon(&icons::CHECKLIST, layout::ICON_SM).color(t.text_muted))
                 .child(
                     text(format!("Plan ({} items)", items.len()))
-                        .font(k.ty.small_medium)
+                        .font(k.ty.ui_medium)
                         .color(t.text_base),
                 ),
         );
@@ -528,7 +518,7 @@ fn build_todos_row(k: &Kit, t: &ThemeTokens, id: &str, items: &[TodoItemView]) -
                 .child(icon(glyph, 14.0).color(fg).mt(2.0))
                 .child(
                     text(item.content.clone())
-                        .font(k.ty.ui)
+                        .font(t.body)
                         .color(if completed { t.text_muted } else { t.text_base })
                         .wrap()
                         .grow(1.0)
@@ -537,7 +527,7 @@ fn build_todos_row(k: &Kit, t: &ThemeTokens, id: &str, items: &[TodoItemView]) -
         );
     }
 
-    card
+    base::content_card(t, card)
 }
 
 fn build_copy_chip_button(
@@ -563,7 +553,7 @@ fn build_copy_chip_button(
             .gap(4.0)
             .px(6.0)
             .py(3.0)
-            .radius(6.0)
+            .radius(layout::RADIUS_SM)
             .focusable(true)
             .cursor(Cursor::Pointer)
             .role("button")
@@ -573,7 +563,7 @@ fn build_copy_chip_button(
                 tx.copy(&payload);
                 s.chat_ui.mark_copied(&copy_key, s.now_secs);
             }),
-        t.elevated_bg,
+        t.hover,
         t.pressed,
     )
     .child(icon(glyph, 12.0).color(fg))
@@ -602,8 +592,8 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
         let card = col()
             .key("mention-popover-card")
             .w(280.0)
-            .padding(12.0)
-            .gap(8.0)
+            .padding(layout::SPACE_MD)
+            .gap(layout::SPACE_SM)
             .child(
                 row()
                     .w_full()
@@ -611,21 +601,16 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
                     .gap(8.0)
                     .child(
                         text(title)
-                            .font(k.ty.body_medium)
+                            .font(k.ty.ui_medium)
                             .color(t.text_base)
                             .truncate(),
                     )
-                    .child(status_pill(
-                        k,
-                        t,
-                        pop.item.badge.clone(),
-                        StatusPillTone::Neutral,
-                    ))
+                    .child(base::soft_badge(k, t, pop.item.badge.clone()))
                     .child(spacer())
                     .child(close_btn),
             )
-            .child(text(desc).font(k.ty.ui).color(t.text_muted).wrap().w_full());
-        let surface = popover::raised(k, card, k.radius.md);
+            .child(text(desc).font(t.body).color(t.text_muted).wrap().w_full());
+        let surface = base::popover_surface(k, t, card);
         overlays.push(s.motion_tokens().anchored_popover(
             surface,
             &pop.anchor_key,
@@ -665,10 +650,10 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
             .w_full()
             .items_center()
             .gap(6.0)
-            .child(icon(&icons::GLOBE, 13.0).color(t.text_muted))
+            .child(icon(&icons::GLOBE, layout::ICON_SM).color(t.text_muted))
             .child(
                 text(format!("Source {} of {total}", active_idx + 1))
-                    .font(k.ty.small_medium)
+                    .font(t.body)
                     .color(t.text_muted),
             )
             .child(spacer());
@@ -676,8 +661,7 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
         if total > 1 {
             header = header
                 .child(
-                    Button::new("Prev")
-                        .variant(ButtonVariant::Ghost)
+                    base::ghost_button("Prev")
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
                             if let Some(c) = &mut s.chat_ui.active_citation_popover {
@@ -692,8 +676,7 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
                         .key("citation-prev"),
                 )
                 .child(
-                    Button::new("Next")
-                        .variant(ButtonVariant::Ghost)
+                    base::ghost_button("Next")
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
                             if let Some(c) = &mut s.chat_ui.active_citation_popover {
@@ -709,10 +692,9 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
         let mut body = col()
             .w_full()
             .gap(4.0)
-            .padding(10.0)
-            .radius(8.0)
-            .fill(t.card_bg)
-            .border(1.0, t.border_muted)
+            .padding(layout::ROW_PX)
+            .radius(layout::RADIUS_MD)
+            .fill(t.fill_soft)
             .child(
                 row()
                     .w_full()
@@ -728,21 +710,21 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
             )
             .child(
                 text(title_text)
-                    .font(k.ty.body_medium)
+                    .font(k.ty.ui_medium)
                     .color(t.text_base)
                     .wrap()
                     .w_full(),
             )
             .child(
                 text(source.url.clone())
-                    .font(k.ty.text_xsmall)
+                    .font(t.ui_small)
                     .color(t.text_faint)
                     .truncate()
                     .w_full(),
             );
         if is_allowed_external_url(&url_open) {
             body = k
-                .interactive_with(body.focusable(true), t.elevated_bg, t.pressed)
+                .interactive_with(body.focusable(true), t.hover, t.pressed)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut AppState| {
                     s.chat_ui.active_citation_popover = None;
@@ -755,11 +737,11 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
         let card = col()
             .key("citation-popover-card")
             .w(316.0)
-            .padding(12.0)
-            .gap(8.0)
+            .padding(layout::SPACE_MD)
+            .gap(layout::SPACE_SM)
             .child(header)
             .child(body);
-        let surface = popover::raised(k, card, k.radius.md);
+        let surface = base::popover_surface(k, t, card);
         overlays.push(s.motion_tokens().anchored_popover(
             surface,
             &pop.anchor_key,

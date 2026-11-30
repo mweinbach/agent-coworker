@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use rune::{El, ScrollSpec, col, el, memo, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, TextInput,
+    ControlSize, Dialog, IconButton, IconButtonVariant, Kit, SegmentedControl, TextInput,
 };
 use serde_json::Value;
 
@@ -15,13 +15,17 @@ use crate::actions::{Action, SettingsAction, ShellAction};
 use crate::state::{
     AppState, ProviderModelSummary, ProviderStatusSummary, ProviderSummary, WorkspaceRecord,
 };
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    Banner, EmptyState, FilledField, FilledInput, ListRow, Tone, Trailing, danger_button,
+    ghost_button, primary_button, search_field, secondary_button, segmented_control, setting_group,
+    settings_switch, status_badge,
+};
 use crate::views::settings::icons;
 use crate::views::settings::manage_models_dialog;
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, EmptyState, EntityIconSize, Section, StatusTone, callout_banner,
-    confirm_dialog, entity_icon, find_management_target, management_targets, mini_switch,
-    search_input, settings_page, status_pill, theme_memo_sig,
+    ConfirmDialogSpec, EntityIconSize, Section, confirm_dialog, entity_icon,
+    find_management_target, management_targets, settings_page, theme_memo_sig,
 };
 use crate::views::settings::providers_utils::{
     extract_rate_limit_hint, format_auth_method_label, model_display_name, provider_status_badge,
@@ -266,29 +270,25 @@ fn managed_runtime_section(
                 .w_full()
                 .justify_between()
                 .items_center()
-                .child(
-                    text(runtime_title)
-                        .font(k.ty.small_medium)
-                        .color(t.text_muted),
-                )
-                .child(status_pill(source_label, StatusTone::Neutral, k, t)),
+                .child(text(runtime_title).font(t.ui_small).color(t.text_muted))
+                .child(status_badge(k, t, source_label, Tone::Neutral)),
         );
 
     if let Some(ver) = version {
         card = card.child(
             text(format!("Installed version: {ver}"))
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_base),
         );
     }
     if let Some(req) = pinned {
         card = card.child(
             text(format!("Latest version: {req}"))
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_muted),
         );
     }
-    card = card.child(text(msg).font(k.ty.small).color(t.text_muted).wrap());
+    card = card.child(text(msg).font(t.body).color(t.text_muted).wrap());
 
     if let Some(ws_id) = active_ws_id {
         let ws_check = ws_id.to_string();
@@ -300,8 +300,7 @@ fn managed_runtime_section(
                 .gap(8.0)
                 .flex_wrap()
                 .child(
-                    Button::new("Check runtime")
-                        .variant(ButtonVariant::Outline)
+                    secondary_button("Check runtime")
                         .icon(&icons::REFRESH_CCW)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
@@ -313,8 +312,7 @@ fn managed_runtime_section(
                         .build(k),
                 )
                 .child(
-                    Button::new("Download / update runtime")
-                        .variant(ButtonVariant::Outline)
+                    secondary_button("Download / update runtime")
                         .icon(&icons::DOWNLOAD)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
@@ -363,32 +361,29 @@ fn lmstudio_section(
                         .gap(2.0)
                         .child(
                             text("Enable LM Studio integration")
-                                .font(k.ty.ui_medium)
+                                .font(t.body)
                                 .color(t.text_base),
                         )
                         .child(
                             text("Connect local LM Studio models into the chat model picker.")
-                                .font(k.ty.small)
+                                .font(t.body)
                                 .color(t.text_muted)
                                 .wrap(),
                         ),
                 )
                 .child({
                     let ws_toggle = active_ws.map(|w| w.id.clone());
-                    mini_switch(
-                        lm_enabled,
-                        "Enable LM Studio",
-                        !can_mutate,
-                        move |s: &mut AppState| {
+                    settings_switch(lm_enabled, "Enable LM Studio")
+                        .disabled(!can_mutate)
+                        .on_toggle(move |s: &mut AppState| {
                             if let Some(ws_id) = &ws_toggle {
                                 s.dispatch(Action::Settings(SettingsAction::SetLmStudioEnabled {
                                     workspace_id: ws_id.clone(),
                                     enabled: !lm_enabled,
                                 }));
                             }
-                        },
-                        k,
-                    )
+                        })
+                        .build(k)
                 }),
         );
 
@@ -401,17 +396,15 @@ fn lmstudio_section(
             .flex_wrap()
             .gap(8.0)
             .child(
-                TextInput::new(&s.settings_ui.provider_lmstudio_url_edit)
+                FilledField::new(&s.settings_ui.provider_lmstudio_url_edit)
                     .label("LM Studio base URL")
                     .placeholder("http://127.0.0.1:1234")
-                    .width(Some(260.0))
+                    .width(260.0)
                     .on_edit(|s: &mut AppState| &mut s.settings_ui.provider_lmstudio_url_edit)
-                    .build(k),
+                    .build(k, t),
             )
             .child(
-                Button::new("Check server")
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
+                secondary_button("Check server")
                     .disabled(!can_mutate)
                     .on_press(move |s: &mut AppState| {
                         if let Some(ws_id) = &ws_check {
@@ -430,9 +423,7 @@ fn lmstudio_section(
                     .build(k),
             )
             .child(
-                Button::new("Start server")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Regular)
+                primary_button("Start server")
                     .disabled(!can_mutate)
                     .on_press(move |s: &mut AppState| {
                         if let Some(ws_id) = &ws_start {
@@ -474,7 +465,7 @@ fn lmstudio_section(
         let (pill_label, pill_tone, fallback_msg) = if running {
             (
                 "Reachable",
-                StatusTone::Success,
+                Tone::Success,
                 match base_url {
                     Some(url) => format!("LM Studio server is reachable at {url}."),
                     None => "LM Studio server is reachable.".to_string(),
@@ -483,13 +474,13 @@ fn lmstudio_section(
         } else if !installed {
             (
                 "Not installed",
-                StatusTone::Warning,
+                Tone::Warning,
                 "LM Studio CLI was not found on this machine.".to_string(),
             )
         } else {
             (
                 "Offline",
-                StatusTone::Danger,
+                Tone::Danger,
                 match base_url {
                     Some(url) => format!("LM Studio server is not reachable at {url}."),
                     None => "LM Studio server is not reachable.".to_string(),
@@ -506,12 +497,12 @@ fn lmstudio_section(
                 .gap(8.0)
                 .px(10.0)
                 .py(8.0)
-                .radius(k.radius.md)
-                .fill(t.elevated_bg)
-                .child(status_pill(pill_label, pill_tone, k, t))
+                .radius(layout::RADIUS_MD)
+                .fill(t.fill_soft)
+                .child(status_badge(k, t, pill_label, pill_tone))
                 .child(
                     text(detail_text)
-                        .font(k.ty.small)
+                        .font(t.body)
                         .color(if running { t.text_base } else { t.text_muted })
                         .wrap(),
                 ),
@@ -527,20 +518,21 @@ fn lmstudio_section(
             .flex_wrap()
             .gap(8.0)
             .child(
-                TextInput::new(&s.settings_ui.api_key_edit)
-                    .label("API token (optional)")
-                    .placeholder("Optional Bearer token...")
-                    .secure()
-                    .revealed(s.settings_ui.api_key_revealed)
-                    .width(Some(260.0))
-                    .on_edit(|s: &mut AppState| &mut s.settings_ui.api_key_edit)
-                    .build(k),
+                FilledInput::new(
+                    TextInput::new(&s.settings_ui.api_key_edit)
+                        .label("API token (optional)")
+                        .placeholder("Optional Bearer token...")
+                        .secure()
+                        .revealed(s.settings_ui.api_key_revealed)
+                        .on_edit(|s: &mut AppState| &mut s.settings_ui.api_key_edit),
+                    &s.settings_ui.api_key_edit,
+                )
+                .width(260.0)
+                .build(k, t),
             )
             .child(
-                Button::new("Save token")
-                    .variant(ButtonVariant::Outline)
+                secondary_button("Save token")
                     .icon(&icons::KEY)
-                    .control_size(ControlSize::Regular)
                     .disabled(!can_mutate || token_empty)
                     .on_press(move |s: &mut AppState| {
                         if let Some(ws_id) = &ws_token {
@@ -566,7 +558,7 @@ fn lmstudio_section(
         let mut models_list = col().w_full().gap(6.0);
         models_list = models_list.child(
             text("Discovered local models")
-                .font(k.ty.small_medium)
+                .font(t.ui_small)
                 .color(t.text_muted),
         );
         for model in &summary.models {
@@ -578,15 +570,15 @@ fn lmstudio_section(
                     .gap(10.0)
                     .px(10.0)
                     .py(6.0)
-                    .radius(k.radius.md)
-                    .fill(t.elevated_bg)
+                    .radius(layout::RADIUS_MD)
+                    .fill(t.fill_soft)
                     .child(
                         col()
                             .grow(1.0)
                             .min_w(0.0)
                             .child(
                                 text(model_display_name(model))
-                                    .font(k.ty.ui)
+                                    .font(t.body)
                                     .color(t.text_base)
                                     .truncate(),
                             )
@@ -638,7 +630,7 @@ fn expanded_provider_body(
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted);
 
     if let Some(hint) = status.and_then(|st| extract_rate_limit_hint(st.rate_limits.as_ref())) {
-        body = body.child(callout_banner(StatusTone::Neutral, hint, k, t));
+        body = body.child(Banner::new(Tone::Neutral, hint).build(k, t));
     }
 
     if summary.id == "lmstudio" {
@@ -670,59 +662,57 @@ fn expanded_provider_body(
 
             let mut key_col = col().w_full().gap(6.0);
             if plain_api_methods.len() > 1 {
-                let mut method_row = row().w_full().flex_wrap().gap(6.0);
-                for method in &plain_api_methods {
-                    let is_active = method.id == active_method.id;
-                    let mid = method.id.clone();
-                    method_row = method_row.child(
-                        Button::new(method.label.as_str())
-                            .variant(if is_active {
-                                ButtonVariant::Submit
-                            } else {
-                                ButtonVariant::Outline
-                            })
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut AppState| {
+                let labels: Vec<&str> =
+                    plain_api_methods.iter().map(|m| m.label.as_str()).collect();
+                let ids: Vec<String> = plain_api_methods.iter().map(|m| m.id.clone()).collect();
+                let active_idx = plain_api_methods
+                    .iter()
+                    .position(|m| m.id == active_method.id);
+                let method_row = segmented_control(
+                    SegmentedControl::new(&labels, active_idx)
+                        .label("Authentication method")
+                        .fit()
+                        .on_pick(move |s: &mut AppState, idx, _tx| {
+                            if let Some(mid) = ids.get(idx) {
                                 s.settings_ui.selected_auth_method_id = Some(mid.clone());
                                 s.settings_ui.api_key_edit = rune::TextEdit::new("");
-                            })
-                            .build(k),
-                    );
-                }
+                            }
+                        }),
+                    k,
+                );
                 key_col = key_col.child(method_row);
             }
 
             let mut label_row = row().w_full().justify_between().items_center().child(
                 text(active_method.label.as_str())
-                    .font(k.ty.small_medium)
+                    .font(t.ui_small)
                     .color(t.text_muted),
             );
             if let Some(mask) = saved_mask {
-                label_row = label_row.child(status_pill(
-                    format!("Saved ({mask})"),
-                    StatusTone::Success,
-                    k,
-                    t,
-                ));
+                label_row =
+                    label_row.child(status_badge(k, t, format!("Saved ({mask})"), Tone::Success));
             }
             key_col = key_col.child(label_row);
 
-            let key_input = TextInput::new(&s.settings_ui.api_key_edit)
-                .label(format!(
-                    "{} {}",
-                    provider_display_title(summary),
-                    active_method.label
-                ))
-                .placeholder(if saved_mask.is_some() {
-                    "Enter replacement API key..."
-                } else {
-                    "Paste your API key..."
-                })
-                .secure()
-                .revealed(s.settings_ui.api_key_revealed)
-                .width(Some(320.0))
-                .on_edit(|s: &mut AppState| &mut s.settings_ui.api_key_edit)
-                .build(k);
+            let key_input = FilledInput::new(
+                TextInput::new(&s.settings_ui.api_key_edit)
+                    .label(format!(
+                        "{} {}",
+                        provider_display_title(summary),
+                        active_method.label
+                    ))
+                    .placeholder(if saved_mask.is_some() {
+                        "Enter replacement API key..."
+                    } else {
+                        "Paste your API key..."
+                    })
+                    .secure()
+                    .revealed(s.settings_ui.api_key_revealed)
+                    .on_edit(|s: &mut AppState| &mut s.settings_ui.api_key_edit),
+                &s.settings_ui.api_key_edit,
+            )
+            .width(320.0)
+            .build(k, t);
 
             let reveal_btn = IconButton::new(if s.settings_ui.api_key_revealed {
                 &icons::EYE_OFF
@@ -754,10 +744,8 @@ fn expanded_provider_body(
                     .child(key_input)
                     .child(reveal_btn)
                     .child(
-                        Button::new("Save key")
-                            .variant(ButtonVariant::Submit)
+                        primary_button("Save key")
                             .icon(&icons::KEY)
-                            .control_size(ControlSize::Regular)
                             .disabled(!can_mutate || key_empty)
                             .on_press(move |s: &mut AppState| {
                                 if let Some(ws_id) = &ws_key {
@@ -796,24 +784,25 @@ fn expanded_provider_body(
                 .unwrap_or(structured_methods[0]);
 
             let mut cfg_col = col().w_full().gap(8.0);
-            let mut method_row = row().w_full().flex_wrap().gap(6.0);
-            for method in &structured_methods {
-                let is_active = method.id == active_method.id;
-                let mid = method.id.clone();
-                method_row = method_row.child(
-                    Button::new(method.label.as_str())
-                        .variant(if is_active {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| {
+            let labels: Vec<&str> = structured_methods
+                .iter()
+                .map(|m| m.label.as_str())
+                .collect();
+            let ids: Vec<String> = structured_methods.iter().map(|m| m.id.clone()).collect();
+            let active_idx = structured_methods
+                .iter()
+                .position(|m| m.id == active_method.id);
+            let method_row = segmented_control(
+                SegmentedControl::new(&labels, active_idx)
+                    .label("Credential method")
+                    .fit()
+                    .on_pick(move |s: &mut AppState, idx, _tx| {
+                        if let Some(mid) = ids.get(idx) {
                             s.settings_ui.selected_auth_method_id = Some(mid.clone());
-                        })
-                        .build(k),
-                );
-            }
+                        }
+                    }),
+                k,
+            );
             cfg_col = cfg_col.child(method_row);
 
             let empty_edit = rune::TextEdit::new("");
@@ -840,20 +829,22 @@ fn expanded_provider_body(
                 let key_for_edit = state_key.clone();
                 let mut input = TextInput::new(current_edit)
                     .label(field.label.as_str())
-                    .placeholder(placeholder)
-                    .width(Some(320.0));
+                    .placeholder(placeholder);
                 if is_secret {
                     input = input.secure().revealed(s.settings_ui.api_key_revealed);
                 }
                 cfg_col = cfg_col.child(
-                    input
-                        .on_edit(move |s: &mut AppState| {
+                    FilledInput::new(
+                        input.on_edit(move |s: &mut AppState| {
                             s.settings_ui
                                 .provider_config_field_edits
                                 .entry(key_for_edit.clone())
                                 .or_insert_with(|| rune::TextEdit::new(""))
-                        })
-                        .build(k),
+                        }),
+                        current_edit,
+                    )
+                    .width(320.0)
+                    .build(k, t),
                 );
             }
 
@@ -863,10 +854,8 @@ fn expanded_provider_body(
             let field_ids: Vec<String> = fields.iter().map(|f| f.id.clone()).collect();
             cfg_col = cfg_col.child(
                 row().items_center().gap(8.0).child(
-                    Button::new("Save credentials")
-                        .variant(ButtonVariant::Submit)
+                    primary_button("Save credentials")
                         .icon(&icons::KEY)
-                        .control_size(ControlSize::Regular)
                         .disabled(!can_mutate || missing_required)
                         .on_press(move |s: &mut AppState| {
                             if let Some(ws_id) = &ws_cfg {
@@ -910,9 +899,7 @@ fn expanded_provider_body(
             let code_empty = s.settings_ui.oauth_code_edit.text.trim().is_empty();
 
             let mut oauth_actions = row().w_full().items_center().flex_wrap().gap(8.0).child(
-                Button::new(oauth_method.label.as_str())
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
+                secondary_button(oauth_method.label.as_str())
                     .disabled(!can_mutate)
                     .on_press(move |s: &mut AppState| {
                         if let Some(ws_id) = &ws_oauth {
@@ -928,17 +915,15 @@ fn expanded_provider_body(
             if !is_auto {
                 oauth_actions = oauth_actions
                     .child(
-                        TextInput::new(&s.settings_ui.oauth_code_edit)
+                        FilledField::new(&s.settings_ui.oauth_code_edit)
                             .label("OAuth authorization code")
                             .placeholder("Code or callback URL...")
-                            .width(Some(240.0))
+                            .width(240.0)
                             .on_edit(|s: &mut AppState| &mut s.settings_ui.oauth_code_edit)
-                            .build(k),
+                            .build(k, t),
                     )
                     .child(
-                        Button::new("Submit code")
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Regular)
+                        secondary_button("Submit code")
                             .disabled(!can_mutate || code_empty)
                             .on_press(move |s: &mut AppState| {
                                 if let Some(ws_id) = &ws_cb {
@@ -966,11 +951,7 @@ fn expanded_provider_body(
                 .gap(8.0)
                 .pt(10.0)
                 .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
-                .child(
-                    text("OAuth sign-in")
-                        .font(k.ty.small_medium)
-                        .color(t.text_muted),
-                )
+                .child(text("OAuth sign-in").font(t.ui_small).color(t.text_muted))
                 .child(oauth_actions);
 
             if let Some(ch) = extract_challenge(s, &summary.id) {
@@ -984,8 +965,7 @@ fn expanded_provider_body(
                     } else {
                         "Complete authorization in your browser, then paste the code above."
                     });
-                oauth_col =
-                    oauth_col.child(text(instr).font(k.ty.small).color(t.text_muted).wrap());
+                oauth_col = oauth_col.child(text(instr).font(t.body).color(t.text_muted).wrap());
                 if let Some(safe_url) = ch
                     .get("challenge")
                     .unwrap_or(ch)
@@ -995,8 +975,7 @@ fn expanded_provider_body(
                 {
                     oauth_col = oauth_col.child(
                         row().child(
-                            Button::new("Open verification link")
-                                .variant(ButtonVariant::Ghost)
+                            ghost_button("Open verification link")
                                 .icon(&icons::EXTERNAL_LINK)
                                 .control_size(ControlSize::Small)
                                 .on_press(move |s: &mut AppState| {
@@ -1038,7 +1017,7 @@ fn expanded_provider_body(
                     .gap(8.0)
                     .child(
                         text("Available models")
-                            .font(k.ty.small_medium)
+                            .font(t.ui_small)
                             .color(t.text_muted),
                     )
                     .child(
@@ -1051,12 +1030,11 @@ fn expanded_provider_body(
                                 } else {
                                     format!("{enabled_count} of {} enabled", summary.models.len())
                                 })
-                                .font(k.ty.small)
+                                .font(t.body)
                                 .color(t.text_muted),
                             )
                             .child(
-                                Button::new("Manage models")
-                                    .variant(ButtonVariant::Outline)
+                                secondary_button("Manage models")
                                     .icon(&icons::SLIDERS_HORIZONTAL)
                                     .control_size(ControlSize::Small)
                                     .on_press(move |s: &mut AppState| {
@@ -1083,14 +1061,14 @@ fn expanded_provider_body(
         if !preview.is_empty() {
             let mut pills = row().w_full().flex_wrap().gap(6.0);
             for label in preview {
-                pills = pills.child(status_pill(label, StatusTone::Neutral, k, t));
+                pills = pills.child(status_badge(k, t, label, Tone::Neutral));
             }
             if hidden_count > 0 {
-                pills = pills.child(status_pill(
-                    format!("+{hidden_count} more"),
-                    StatusTone::Neutral,
+                pills = pills.child(status_badge(
                     k,
                     t,
+                    format!("+{hidden_count} more"),
+                    Tone::Neutral,
                 ));
             }
             models_block = models_block.child(pills);
@@ -1107,8 +1085,7 @@ fn expanded_provider_body(
                 .pt(8.0)
                 .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
                 .child(
-                    Button::new("Disconnect provider")
-                        .variant(ButtonVariant::Danger)
+                    danger_button("Disconnect provider")
                         .control_size(ControlSize::Small)
                         .disabled(!can_mutate)
                         .on_press(move |s: &mut AppState| {
@@ -1145,9 +1122,10 @@ fn provider_card(
             .w_full()
             .justify_between()
             .items_center()
-            .gap(12.0)
-            .px(16.0)
-            .py(12.0)
+            .gap(layout::SPACE_MD)
+            .px(layout::SPACE_SM)
+            .py(layout::LIST_ROW_PY)
+            .radius(layout::RADIUS_MD)
             .focusable(true)
             .role("button")
             .expanded(expanded)
@@ -1184,15 +1162,10 @@ fn provider_card(
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(2.0)
-                            .child(
-                                text(title)
-                                    .font(k.ty.ui_medium)
-                                    .color(t.text_base)
-                                    .truncate(),
-                            )
+                            .child(text(title).font(t.body).color(t.text_base).truncate())
                             .child(
                                 text(subtitle.as_str())
-                                    .font(k.ty.small)
+                                    .font(t.body)
                                     .color(t.text_muted)
                                     .truncate(),
                             ),
@@ -1203,7 +1176,7 @@ fn provider_card(
                     .shrink()
                     .items_center()
                     .gap(8.0)
-                    .child(status_pill(badge_label, badge_tone, k, t))
+                    .child(status_badge(k, t, badge_label, badge_tone))
                     .child(
                         disclosure_chevron(expanded, 16.0, k.motion.disclosure).color(t.text_muted),
                     ),
@@ -1231,7 +1204,8 @@ fn provider_card(
     col()
         .key(format!("provider-card-{}", summary.id))
         .w_full()
-        .fill(t.elevated_bg)
+        .radius(layout::RADIUS_MD)
+        .fill(t.fill_soft)
         .child(build_header_row())
         .child(expanded_provider_body(s, summary, status, active_ws, k, t))
 }
@@ -1298,10 +1272,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     if let Some(ws_id) = active_ws_id {
         let ws_refresh = ws_id.to_string();
         header_actions.push(
-            Button::new("Refresh status")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Refresh status")
                 .icon(&icons::REFRESH_CCW)
-                .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
                         workspace_id: ws_refresh.clone(),
@@ -1316,10 +1288,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
     if !disconnected_all.is_empty() {
         header_actions.push(
-            Button::new("New provider")
-                .variant(ButtonVariant::Submit)
+            primary_button("New provider")
                 .icon(&icons::PLUS)
-                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut AppState| {
                     s.settings_ui.provider_new_dialog_open = true;
                 })
@@ -1329,15 +1299,16 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
     let mut blocks: Vec<El> = Vec::new();
     if active_ws.is_none() {
-        blocks.push(callout_banner(
-            StatusTone::Warning,
-            "Open or add a workspace first to connect AI providers and manage API keys.",
-            k,
-            t,
-        ));
+        blocks.push(
+            Banner::new(
+                Tone::Warning,
+                "Open or add a workspace first to connect AI providers and manage API keys.",
+            )
+            .build(k, t),
+        );
     }
     if let Some(err) = s.settings_mutation_error.as_deref() {
-        blocks.push(callout_banner(StatusTone::Danger, err, k, t));
+        blocks.push(Banner::new(Tone::Danger, err).build(k, t));
     }
 
     let search_bar = row()
@@ -1346,31 +1317,33 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .justify_between()
         .flex_wrap()
         .gap(10.0)
-        .px(16.0)
         .py(12.0)
-        .child(search_input(
-            &s.settings_ui.provider_search_edit,
-            "Filter providers and models",
-            "Search providers or model IDs...",
-            Some(320.0),
-            |s: &mut AppState| &mut s.settings_ui.provider_search_edit,
-            |s: &mut AppState, _tx| {
-                s.settings_ui.provider_search_edit = rune::TextEdit::new("");
-            },
+        .child(
+            el().grow(1.0).min_w(160.0).max_w(320.0).child(
+                search_field(
+                    &s.settings_ui.provider_search_edit,
+                    "Search providers or model IDs...",
+                )
+                .label("Filter providers and models")
+                .on_edit(|s: &mut AppState| &mut s.settings_ui.provider_search_edit)
+                .on_clear(|s: &mut AppState, _tx| {
+                    s.settings_ui.provider_search_edit = rune::TextEdit::new("");
+                })
+                .build(k, t),
+            ),
+        )
+        .child(status_badge(
             k,
-        ))
-        .child(status_pill(
+            t,
             format!(
                 "{connected_total_count} of {} connected",
                 visible_catalog.len()
             ),
             if connected_total_count == 0 {
-                StatusTone::Neutral
+                Tone::Neutral
             } else {
-                StatusTone::Success
+                Tone::Success
             },
-            k,
-            t,
         ));
 
     let mut connected_section = Section::new()
@@ -1387,17 +1360,15 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             "No matching connected providers"
         })
         .icon(&icons::BOT)
-        .description(if query_empty {
+        .subtitle(if query_empty {
             "Connect a provider below or choose New provider to configure credentials."
         } else {
             "Try another provider or model search query."
         });
         if query_empty && !disconnected_all.is_empty() {
             empty = empty.action(
-                Button::new("New provider")
-                    .variant(ButtonVariant::Submit)
+                secondary_button("New provider")
                     .icon(&icons::PLUS)
-                    .control_size(ControlSize::Regular)
                     .on_press(|s: &mut AppState| {
                         s.settings_ui.provider_new_dialog_open = true;
                     })
@@ -1427,59 +1398,39 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let mut overlays = Vec::new();
 
     if s.settings_ui.provider_new_dialog_open {
-        let mut picker_list = col().w_full().gap(6.0);
-        if disconnected_all.is_empty() {
-            picker_list = picker_list.child(
-                text("All providers in the catalog are already connected.")
-                    .font(k.ty.ui)
-                    .color(t.text_muted),
-            );
+        let picker_list = if disconnected_all.is_empty() {
+            text("All providers in the catalog are already connected.")
+                .font(t.body)
+                .color(t.text_muted)
         } else {
+            let mut rows = Vec::with_capacity(disconnected_all.len());
             for entry in &disconnected_all {
                 let title = provider_display_title(entry).to_string();
                 let pid = entry.id.clone();
                 let init_base = existing_base_url(entry);
-                picker_list = picker_list.child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap(10.0)
-                        .px(12.0)
-                        .py(8.0)
-                        .radius(k.radius.lg)
-                        .fill(t.panel_bg)
-                        .border(1.0, t.border_muted)
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(10.0)
-                                .child(entity_icon(s, None, &title, EntityIconSize::Sm, k, t))
-                                .child(text(&title).font(k.ty.ui_medium).color(t.text_base)),
-                        )
-                        .child(
-                            Button::new("Configure")
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |s: &mut AppState| {
-                                    s.settings_ui.provider_new_dialog_open = false;
-                                    s.settings_ui.expanded_provider_id = Some(pid.clone());
-                                    if s.settings_ui.provider_draft_for.as_deref()
-                                        != Some(pid.as_str())
-                                    {
-                                        s.settings_ui.provider_draft_for = Some(pid.clone());
-                                        s.settings_ui.api_key_edit = rune::TextEdit::new("");
-                                        s.settings_ui.api_key_revealed = false;
-                                        s.settings_ui.base_url_edit =
-                                            rune::TextEdit::new(init_base.as_str());
-                                        s.settings_ui.oauth_code_edit = rune::TextEdit::new("");
-                                    }
-                                })
-                                .build(k),
-                        ),
+                let configure = secondary_button("Configure")
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| {
+                        s.settings_ui.provider_new_dialog_open = false;
+                        s.settings_ui.expanded_provider_id = Some(pid.clone());
+                        if s.settings_ui.provider_draft_for.as_deref() != Some(pid.as_str()) {
+                            s.settings_ui.provider_draft_for = Some(pid.clone());
+                            s.settings_ui.api_key_edit = rune::TextEdit::new("");
+                            s.settings_ui.api_key_revealed = false;
+                            s.settings_ui.base_url_edit = rune::TextEdit::new(init_base.as_str());
+                            s.settings_ui.oauth_code_edit = rune::TextEdit::new("");
+                        }
+                    })
+                    .build(k);
+                rows.push(
+                    ListRow::new(title.clone())
+                        .leading(entity_icon(s, None, &title, EntityIconSize::Sm, k, t))
+                        .trailing(Trailing::El(configure))
+                        .build(k, t),
                 );
             }
-        }
+            setting_group(t, rows)
+        };
 
         let scroll_picker = k.scroll_bar(
             col()
@@ -1508,7 +1459,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .gap(12.0)
                     .child(
                         text("Choose a provider to expand and configure credentials or OAuth sign-in.")
-                            .font(k.ty.ui)
+                            .font(t.body)
                             .color(t.text_muted)
                             .wrap(),
                     )

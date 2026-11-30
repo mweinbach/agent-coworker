@@ -1,4 +1,11 @@
-//! Shared layout primitives ported from `apps/desktop/src/ui/settings/SettingsPrimitives.tsx`.
+//! Settings layer over [`crate::views::base`]: the page column, titled sections, stat tiles, the
+//! operation banner, entity icons, confirmation dialogs, and the non-visual formatting and
+//! targeting helpers shared by the settings pages.
+//!
+//! Rows, fields, selects, notices, empty states, switches, segmented controls, badges and
+//! buttons come straight from the base (`SettingRow`, `FilledInput`, `filled_text_area`,
+//! `filled_select`, `Banner`, `disclosure_button`, `settings_switch`, `status_badge`, ...); this
+//! module only composes them.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -9,31 +16,36 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::Engine;
-use rune::{Color, El, Icon, ImageCache, Pixels, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl, Switch, TextInput,
-};
+use rune::{Color, El, ImageCache, Pixels, col, el, row, text};
+use rune_kit::{Dialog, Kit};
 
 use crate::actions::{Action, SettingsAction};
 use crate::state::{AppState, DesktopSettings};
-use crate::theme::ThemeTokens;
-use crate::views::settings::icons;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    Banner, SectionHeader, Tone, content_card, danger_button, monogram_tile, primary_button,
+    secondary_button, setting_group,
+};
 
-/// Maximum inner width matching Settings content column layout.
+/// Maximum inner width of the Settings content column.
 const SETTINGS_PAGE_MAX_WIDTH: f32 = 1040.0;
 
-/// Centered vertical settings container (`gap: 20pt`, `max_w: 1040pt`).
+/// Vertical gap between the sections of a settings page.
+const SETTINGS_SECTION_GAP: f32 = 28.0;
+
+/// Centered vertical settings container (`max_w: 1040pt`).
 pub fn settings_page(children: Vec<El>) -> El {
     col().w_full().items_center().child(
         col()
             .w_full()
             .max_w(SETTINGS_PAGE_MAX_WIDTH)
-            .gap(20.0)
+            .gap(SETTINGS_SECTION_GAP)
             .children(children),
     )
 }
 
-/// Builder for a titled card section with hairline row dividers.
+/// A titled group of settings rows: a [`SectionHeader`] (when titled) over a flat
+/// [`setting_group`], so rows sit on the page divided by hairlines as in Claude's settings.
 pub struct Section {
     title: Option<String>,
     description: Option<String>,
@@ -64,383 +76,100 @@ impl Section {
         self
     }
 
-    /// Sets secondary guidance text under the heading.
+    /// Sets muted guidance under the heading.
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
         self
     }
 
-    /// Sets an optional trailing header control (e.g., Add button).
+    /// Sets an optional trailing header control (a secondary button, a count badge).
     pub fn action(mut self, action: El) -> Self {
         self.action = Some(action);
         self
     }
 
-    /// Appends a single row/item inside the rounded section card.
+    /// Appends a single row/item to the group.
     pub fn child(mut self, row_el: El) -> Self {
         self.rows.push(row_el);
         self
     }
 
-    /// Appends multiple rows/items inside the rounded section card.
+    /// Appends multiple rows/items to the group.
     pub fn children(mut self, items: impl IntoIterator<Item = El>) -> Self {
         self.rows.extend(items);
         self
     }
 
-    /// Builds the `SettingsSection` container with 1px row hairlines.
+    /// Builds the header and the hairline-separated row group.
     pub fn build(self, k: &Kit, t: &ThemeTokens) -> El {
-        let mut children = Vec::new();
-        if self.title.is_some() || self.description.is_some() || self.action.is_some() {
-            let mut title_col = col().grow(1.0).min_w(0.0).gap(2.0);
-            if let Some(title) = self.title {
-                title_col = title_col.child(text(title).font(t.title_sm).color(t.text_base).wrap());
-            }
+        let mut out = col().w_full().min_w(0.0).gap(layout::SPACE_XS);
+        if let Some(title) = self.title {
+            let mut header = SectionHeader::new(title);
             if let Some(desc) = self.description {
-                title_col = title_col.child(
+                header = header.description(desc);
+            }
+            if let Some(action) = self.action {
+                header = header.action(action);
+            }
+            out = out.child(header.build(k, t));
+        } else if self.description.is_some() || self.action.is_some() {
+            // Untitled group: the muted lead-in line (and action) without an empty heading.
+            let mut header = row().w_full().min_w(0.0).items_end().gap(layout::SPACE_MD);
+            if let Some(desc) = self.description {
+                header = header.child(
                     text(desc)
-                        .font(k.ty.small)
+                        .key("description")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(t.body)
                         .color(t.text_muted)
-                        .max_w(560.0)
+                        .max_w(layout::SETTING_DESC_MAX_WIDTH)
                         .wrap(),
                 );
-            }
-            let mut header = row()
-                .w_full()
-                .justify_between()
-                .items_end()
-                .gap(12.0)
-                .child(title_col);
-            if let Some(action) = self.action {
-                header = header.child(row().shrink().items_center().gap(8.0).child(action));
-            }
-            children.push(header);
-        }
-
-        let mut card_children = Vec::with_capacity(self.rows.len());
-        for (idx, item) in self.rows.into_iter().enumerate() {
-            let styled = if idx > 0 {
-                item.border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
             } else {
-                item
-            };
-            card_children.push(styled);
+                header = header.child(el().grow(1.0));
+            }
+            if let Some(action) = self.action {
+                header = header.child(row().key("action").shrink().center_y().child(action));
+            }
+            out = out.child(header);
         }
-
-        // Rows sit flat on the page, divided by hairlines, with a hairline above the first row
-        // closing off the section header (Claude's settings layout). No card, no outline.
-        let list = col()
-            .w_full()
-            .min_w(0.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
-            .children(card_children);
-
-        children.push(list);
-        col().w_full().gap(8.0).children(children)
+        out.child(setting_group(t, self.rows))
     }
 }
 
-/// Builder for a single horizontal setting row inside a `Section`.
-pub struct SettingsRow {
-    title: String,
-    description: Option<String>,
-    meta: Option<String>,
-    control: Option<El>,
-    body: Option<El>,
-    danger: bool,
-    leading: Option<El>,
-}
-
-impl SettingsRow {
-    /// Creates a `SettingsRow` with a required title.
-    pub fn new(title: impl Into<String>) -> Self {
-        Self {
-            title: title.into(),
-            description: None,
-            meta: None,
-            control: None,
-            body: None,
-            danger: false,
-            leading: None,
-        }
-    }
-
-    /// Sets secondary helper text under the row title.
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
-
-    /// Sets secondary metadata under the description.
-    pub fn meta(mut self, meta: impl Into<String>) -> Self {
-        self.meta = Some(meta.into());
-        self
-    }
-
-    /// Sets an optional leading icon or avatar before the title stack.
-    pub fn leading(mut self, leading: El) -> Self {
-        self.leading = Some(leading);
-        self
-    }
-
-    /// Sets the right-aligned control slot (Switch, Button, Select, Pill, etc.).
-    pub fn control(mut self, control: El) -> Self {
-        self.control = Some(control);
-        self
-    }
-
-    /// Sets nested body content rendered under the title/description stack.
-    pub fn body(mut self, body: El) -> Self {
-        self.body = Some(body);
-        self
-    }
-
-    /// Styles the row with destructive tint and danger title color.
-    pub fn danger(mut self, danger: bool) -> Self {
-        self.danger = danger;
-        self
-    }
-
-    /// Builds the `SettingsRow` element.
-    pub fn build(self, k: &Kit, t: &ThemeTokens) -> El {
-        let mut text_col = col().grow(1.0).min_w(0.0).gap(4.0);
-        text_col = text_col.child(
-            text(self.title)
-                .font(k.ty.ui)
-                .color(if self.danger { t.danger } else { t.text_base })
-                .wrap(),
-        );
-        if let Some(desc) = self.description {
-            text_col = text_col.child(
-                text(desc)
-                    .font(k.ty.small)
-                    .color(t.text_muted)
-                    .max_w(580.0)
-                    .wrap(),
-            );
-        }
-        if let Some(meta) = self.meta {
-            text_col = text_col.child(
-                text(meta)
-                    .pt(2.0)
-                    .font(k.ty.small)
-                    .color(t.text_faint)
-                    .wrap(),
-            );
-        }
-        if let Some(body) = self.body {
-            text_col = text_col.child(el().pt(6.0).w_full().min_w(0.0).child(body));
-        }
-
-        let mut line = row().w_full().min_w(0.0).items_center().gap(12.0);
-        if let Some(leading) = self.leading {
-            line = line.child(el().shrink().child(leading));
-        }
-        line = line.child(text_col);
-        if let Some(control) = self.control {
-            line = line.child(row().shrink().items_center().gap(8.0).child(control));
-        }
-
-        el().w_full().min_w(0.0).py(16.0).child(line)
-    }
-}
-
-/// Builder for a centered empty-state placeholder inside a section card.
-pub struct EmptyState {
-    icon_glyph: Option<&'static Icon>,
-    title: String,
-    description: Option<String>,
-    action: Option<El>,
-}
-
-impl EmptyState {
-    /// Creates an empty state placeholder.
-    pub fn new(title: impl Into<String>) -> Self {
-        Self {
-            icon_glyph: None,
-            title: title.into(),
-            description: None,
-            action: None,
-        }
-    }
-
-    /// Sets the centered 32pt icon above the title.
-    pub fn icon(mut self, glyph: &'static Icon) -> Self {
-        self.icon_glyph = Some(glyph);
-        self
-    }
-
-    /// Sets secondary descriptive copy.
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
-
-    /// Sets a primary action button below the text.
-    pub fn action(mut self, action: El) -> Self {
-        self.action = Some(action);
-        self
-    }
-
-    /// Builds the centered empty state element.
-    pub fn build(self, k: &Kit, t: &ThemeTokens) -> El {
-        let mut stack = col()
-            .w_full()
-            .min_h(160.0)
-            .px(24.0)
-            .py(32.0)
-            .items_center()
-            .justify_center()
-            .gap(12.0);
-
-        if let Some(glyph) = self.icon_glyph {
-            stack = stack.child(
-                el().size(40.0, 40.0)
-                    .radius(10.0)
-                    .fill(k.c.layer_02)
-                    .border(1.0, t.border_muted)
-                    .center()
-                    .child(icon(glyph, 18.0).color(t.text_muted)),
-            );
-        }
-
-        let mut copy = col().items_center().gap(4.0);
-        copy = copy.child(
-            text(self.title)
-                .font(k.ty.ui_medium)
-                .color(t.text_base)
-                .center(),
-        );
-        if let Some(desc) = self.description {
-            copy = copy.child(
-                text(desc)
-                    .font(k.ty.small)
-                    .color(t.text_muted)
-                    .max_w(420.0)
-                    .wrap()
-                    .center(),
-            );
-        }
-        stack = stack.child(copy);
-
-        if let Some(action) = self.action {
-            stack = stack.child(el().pt(4.0).child(action));
-        }
-        stack
-    }
-}
-
-/// Compact summary stat tile used on Usage, Providers, and Backups pages.
+/// Compact summary stat tile used on Usage, Providers, and Backups pages: an outlined content
+/// card with a muted label over the value.
 pub fn stat_tile(
     label: impl Into<String>,
     value: impl Into<String>,
     hint: Option<&str>,
-    k: &Kit,
+    _k: &Kit,
     t: &ThemeTokens,
 ) -> El {
     let mut tile = col()
         .grow(1.0)
         .min_w(0.0)
-        .radius(k.radius.lg)
-        .fill(t.card_bg)
-        .border(1.0, t.border_muted)
-        .px(16.0)
-        .py(12.0)
-        .gap(4.0)
-        .child(
-            text(label.into())
-                .font(k.ty.small_medium)
-                .color(t.text_muted),
-        )
+        .px(layout::SPACE_LG)
+        .py(layout::SPACE_MD)
+        .gap(layout::SPACE_XS)
+        .child(text(label.into()).font(t.body).color(t.text_muted))
         .child(text(value.into()).font(t.title).color(t.text_base));
 
     if let Some(hint_text) = hint {
-        tile = tile.child(text(hint_text).font(k.ty.small).color(t.text_muted));
+        tile = tile.child(text(hint_text).font(t.ui_small).color(t.text_muted));
     }
-    tile
-}
-
-/// Semantic tone for `status_pill`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatusTone {
-    Neutral,
-    Success,
-    Warning,
-    Danger,
-}
-
-/// Compact borderless status badge matching `views::chat::components::status_pill`.
-pub fn status_pill(label: impl Into<String>, tone: StatusTone, k: &Kit, t: &ThemeTokens) -> El {
-    use crate::views::base;
-    match tone {
-        StatusTone::Success => base::tinted_badge(k, label, k.alpha(t.success, 0.12), t.success),
-        StatusTone::Warning => base::tinted_badge(k, label, k.alpha(t.warning, 0.12), t.warning),
-        StatusTone::Danger => base::tinted_badge(k, label, k.alpha(t.danger, 0.12), t.danger),
-        StatusTone::Neutral => base::soft_badge(k, t, label),
-    }
-}
-
-/// Informational or warning callout banner matching `Settings` inline alerts.
-pub fn callout_banner(
-    tone: StatusTone,
-    message: impl Into<String>,
-    k: &Kit,
-    t: &ThemeTokens,
-) -> El {
-    let (bg, border, icon_glyph, icon_color) = match tone {
-        StatusTone::Danger => (
-            k.alpha(t.danger, 0.08),
-            k.alpha(t.danger, 0.28),
-            &icons::ALERT_TRIANGLE,
-            t.danger,
-        ),
-        StatusTone::Warning => (
-            k.alpha(t.warning, 0.10),
-            k.alpha(t.warning, 0.32),
-            &icons::ALERT_TRIANGLE,
-            t.warning,
-        ),
-        StatusTone::Success => (
-            k.alpha(t.success, 0.08),
-            k.alpha(t.success, 0.28),
-            &icons::CHECK_CIRCLE,
-            t.success,
-        ),
-        StatusTone::Neutral => (
-            k.alpha(t.elevated_bg, 0.55),
-            t.border_muted,
-            &icons::INFO,
-            t.text_muted,
-        ),
-    };
-    row()
-        .w_full()
-        .radius(k.radius.lg)
-        .fill(bg)
-        .border(1.0, border)
-        .px(14.0)
-        .py(10.0)
-        .gap(10.0)
-        .items_center()
-        .child(icon(icon_glyph, 16.0).color(icon_color))
-        .child(
-            text(message.into())
-                .grow(1.0)
-                .min_w(0.0)
-                .font(k.ty.small)
-                .color(t.text_base)
-                .wrap(),
-        )
+    content_card(t, tile)
 }
 
 /// Renders an inline spinner/error notice if `s.operations_by_key` tracks `op_key`.
 pub fn operation_banner(s: &AppState, op_key: &str, k: &Kit, t: &ThemeTokens) -> Option<El> {
     let op = s.operations_by_key.get(op_key)?;
     if let Some(err) = op.error.as_deref().filter(|msg| !msg.trim().is_empty()) {
-        return Some(callout_banner(StatusTone::Danger, err, k, t));
+        return Some(Banner::new(Tone::Danger, err).build(k, t));
     }
     if op.busy {
-        return Some(callout_banner(StatusTone::Neutral, op.label.clone(), k, t));
+        return Some(Banner::new(Tone::Neutral, op.label.clone()).build(k, t));
     }
     None
 }
@@ -457,7 +186,7 @@ impl EntityIconSize {
     const fn points(self) -> f32 {
         match self {
             EntityIconSize::Sm => 24.0,
-            EntityIconSize::Md => 32.0,
+            EntityIconSize::Md => layout::LIST_TILE,
             EntityIconSize::Lg => 40.0,
         }
     }
@@ -713,8 +442,8 @@ pub fn entity_icon(
     {
         return el()
             .size(dim, dim)
-            .radius(k.radius.md)
-            .clip_rounded(k.radius.md)
+            .radius(layout::RADIUS_MD)
+            .clip_rounded(layout::RADIUS_MD)
             .fill(t.panel_bg)
             .border(1.0, t.border_muted)
             .pixels(&px)
@@ -730,8 +459,8 @@ pub fn entity_icon(
     {
         return el()
             .size(dim, dim)
-            .radius(k.radius.md)
-            .clip_rounded(k.radius.md)
+            .radius(layout::RADIUS_MD)
+            .clip_rounded(layout::RADIUS_MD)
             .fill(t.panel_bg)
             .border(1.0, t.border_muted)
             .pixels(&px)
@@ -746,39 +475,27 @@ pub fn entity_icon(
         };
         return el()
             .size(dim, dim)
-            .radius(k.radius.md)
+            .radius(layout::RADIUS_MD)
             .center()
             .shrink()
             .child(text(trimmed).font(emoji_style).color(t.text_base));
     }
 
-    let (bg, border, fg): (Color, Color, Color) = match entity_palette_index(name) {
-        0 => (k.c.layer_02, t.border_muted, t.text_muted),
-        1 => (k.alpha(t.accent, 0.12), k.alpha(t.accent, 0.25), t.accent),
-        2 => (k.alpha(t.info, 0.12), k.alpha(t.info, 0.25), t.info),
-        3 => (
-            k.alpha(t.warning, 0.12),
-            k.alpha(t.warning, 0.26),
-            t.warning,
-        ),
-        _ => (
-            k.alpha(t.search_badges[0], 0.12),
-            k.alpha(t.search_badges[0], 0.25),
-            t.search_badges[0],
-        ),
+    // Borderless soft tiles (the base `ListRow` look): the neutral wash, or a light wash of a
+    // hash-picked tone so neighbouring providers stay distinguishable.
+    let (bg, fg): (Color, Color) = match entity_palette_index(name) {
+        0 => (t.fill_soft, t.text_muted),
+        1 => (k.alpha(t.accent, 0.12), t.accent),
+        2 => (k.alpha(t.info, 0.12), t.info),
+        3 => (k.alpha(t.warning, 0.12), t.warning),
+        _ => (k.alpha(t.search_badges[0], 0.12), t.search_badges[0]),
     };
     let font = match size {
         EntityIconSize::Lg => k.ty.ui_medium,
-        _ => k.ty.small_medium,
+        _ => t.ui_small,
     };
 
-    el().size(dim, dim)
-        .radius(k.radius.md)
-        .fill(bg)
-        .border(1.0, border)
-        .center()
-        .shrink()
-        .child(text(name_initials(name)).font(font).color(fg))
+    monogram_tile(t, dim, text(name_initials(name)).font(font).color(fg)).fill(bg)
 }
 
 /// Normalized workspace management target with `one_off_chat` folders collapsed
@@ -890,7 +607,8 @@ pub fn update_desktop_settings(s: &mut AppState, mutate: impl FnOnce(&mut Deskto
     )));
 }
 
-/// Configuration for a confirmation modal rendered via `rune_kit::Dialog`.
+/// Configuration for a confirmation modal rendered via `rune_kit::Dialog` (themed as the base
+/// dialog sheet: `RADIUS_XL`, overlay elevation).
 pub struct ConfirmDialogSpec {
     pub key: &'static str,
     pub open: bool,
@@ -900,7 +618,8 @@ pub struct ConfirmDialogSpec {
     pub danger: bool,
 }
 
-/// Mounts a modal confirmation dialog into `overlays` when `spec.open` is true.
+/// Mounts a modal confirmation dialog into `overlays` when `spec.open` is true: muted body copy,
+/// then a secondary "Cancel" and the confirm action (danger or primary).
 pub fn confirm_dialog(
     spec: ConfirmDialogSpec,
     on_cancel: impl Fn(&mut AppState) + 'static,
@@ -915,28 +634,25 @@ pub fn confirm_dialog(
     let cancel_for_btn = cancel_cb.clone();
     let confirm_cb = Rc::new(on_confirm);
 
+    let confirm = if spec.danger {
+        danger_button(spec.confirm_label)
+    } else {
+        primary_button(spec.confirm_label)
+    };
     let footer = row()
         .w_full()
         .justify_end()
-        .gap(8.0)
-        .pt(8.0)
+        .gap(layout::SPACE_SM)
+        .pt(layout::SPACE_SM)
         .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+            secondary_button("Cancel")
                 .on_press(move |s: &mut AppState| {
                     cancel_for_btn(s);
                 })
                 .build(k),
         )
         .child(
-            Button::new(spec.confirm_label)
-                .variant(if spec.danger {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Submit
-                })
-                .control_size(ControlSize::Regular)
+            confirm
                 .on_press(move |s: &mut AppState| {
                     confirm_cb(s);
                 })
@@ -955,9 +671,9 @@ pub fn confirm_dialog(
             col()
                 .w_full()
                 .min_w(0.0)
-                .px(16.0)
-                .pb(16.0)
-                .gap(12.0)
+                .px(20.0)
+                .pb(20.0)
+                .gap(layout::SPACE_MD)
                 .child(
                     text(spec.description)
                         .font(k.ty.ui)
@@ -967,72 +683,6 @@ pub fn confirm_dialog(
                 .child(footer),
         )
         .build(k, overlays);
-}
-
-/// Shared Settings search input with consistent search icon, clear button, and sizing.
-pub fn search_input(
-    edit: &TextEdit,
-    label: impl Into<String>,
-    placeholder: impl Into<String>,
-    width: Option<f32>,
-    on_edit: impl Fn(&mut AppState) -> &mut TextEdit + 'static,
-    on_clear: impl Fn(&mut AppState, &mut Tx) + 'static,
-    k: &Kit,
-) -> El {
-    let input = TextInput::new(edit)
-        .label(label.into())
-        .placeholder(placeholder.into())
-        .leading_icon(&icons::SEARCH)
-        .clear_button()
-        .width(None)
-        .on_edit(on_edit)
-        .on_action(on_clear)
-        .build(k);
-
-    match width {
-        Some(max_width) => el()
-            .grow(1.0)
-            .min_w(max_width.min(160.0))
-            .max_w(max_width)
-            .child(input),
-        None => input,
-    }
-}
-
-/// Shared compact toggle switch matching all boolean Settings controls.
-pub fn mini_switch(
-    checked: bool,
-    label: impl Into<String>,
-    disabled: bool,
-    on_toggle: impl Fn(&mut AppState) + 'static,
-    k: &Kit,
-) -> El {
-    Switch::new(checked)
-        .label(label.into())
-        .hide_label()
-        .control_size(ControlSize::Mini)
-        .disabled(disabled)
-        .on_toggle(on_toggle)
-        .build(k)
-}
-
-/// Wraps a `SegmentedControl` in a shrink-wrapped row so column stretch cannot distort it.
-pub fn compact_tabs(
-    labels: &[&str],
-    active: usize,
-    a11y_label: &'static str,
-    on_pick: impl Fn(&mut AppState, usize, &mut Tx) + 'static,
-    k: &Kit,
-) -> El {
-    let cb = Rc::new(on_pick);
-    let seg = SegmentedControl::new(labels, Some(active))
-        .label(a11y_label)
-        .fit()
-        .on_pick(move |s: &mut AppState, idx, tx| cb(s, idx, tx))
-        .build(k);
-    row()
-        .w_full()
-        .child(crate::views::base::segmented_groove(k, seg))
 }
 
 /// Formats a byte count into human-friendly units (`B`, `KB`, `MB`, `GB`).

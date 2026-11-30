@@ -1,11 +1,12 @@
 //! Chat-scoped modals and recovery prompts (`CancelSubagentsDialog`, `TranscriptDeliveryRecovery`).
 
 use rune::{El, col, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit};
+use rune_kit::{ControlSize, Dialog, Kit};
 
 use crate::actions::{Action, ChatAction};
 use crate::state::{AppState, TranscriptDeliveryFailure};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base;
 
 use super::icons;
 use super::model::count_active_child_agents;
@@ -73,16 +74,14 @@ pub fn build_cancel_subagents_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<E
                         .pt(4.0)
                         .child(spacer())
                         .child(
-                            Button::new("Cancel")
-                                .variant(ButtonVariant::Ghost)
+                            base::ghost_button("Cancel")
                                 .control_size(ControlSize::Regular)
                                 .on_press(close_cancel_subagents_dialog)
                                 .build(k)
                                 .key("cancel-subagents-cancel"),
                         )
                         .child(
-                            Button::new("Keep subagents")
-                                .variant(ButtonVariant::Outline)
+                            base::secondary_button("Keep subagents")
                                 .control_size(ControlSize::Regular)
                                 .on_press(move |s: &mut AppState| {
                                     close_cancel_subagents_dialog(s);
@@ -95,8 +94,7 @@ pub fn build_cancel_subagents_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<E
                                 .key("cancel-subagents-keep"),
                         )
                         .child(
-                            Button::new("Stop all")
-                                .variant(ButtonVariant::Danger)
+                            base::danger_button("Stop all")
                                 .control_size(ControlSize::Regular)
                                 .on_press(move |s: &mut AppState| {
                                     close_cancel_subagents_dialog(s);
@@ -133,13 +131,10 @@ pub fn build_transcript_recovery_banner(
         .w_full()
         .max_w(720.0)
         .items_center()
-        .gap(12.0)
-        .px(12.0)
-        .py(10.0)
-        .radius(12.0)
-        .fill(t.popover_bg)
-        .border(1.0, k.alpha(t.danger, 0.35))
-        .child(icon(&icons::ALERT, 15.0).color(t.danger))
+        .gap(layout::SPACE_MD)
+        .px(layout::SPACE_MD)
+        .py(layout::ROW_GAP)
+        .child(icon(&icons::ALERT, layout::ICON_SM).color(t.danger))
         .child(
             col()
                 .grow(1.0)
@@ -147,12 +142,12 @@ pub fn build_transcript_recovery_banner(
                 .gap(2.0)
                 .child(
                     text("Transcript sync issue")
-                        .font(k.ty.small_medium)
+                        .font(k.ty.ui_medium)
                         .color(t.text_base),
                 )
                 .child(
                     text(failure.message.clone())
-                        .font(k.ty.text_xsmall)
+                        .font(t.body)
                         .color(t.text_muted)
                         .wrap()
                         .w_full(),
@@ -163,8 +158,7 @@ pub fn build_transcript_recovery_banner(
                 .items_center()
                 .gap(6.0)
                 .child(
-                    Button::new("Dismiss")
-                        .variant(ButtonVariant::Ghost)
+                    base::ghost_button("Dismiss")
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
                             s.dispatch(Action::Chat(
@@ -177,8 +171,7 @@ pub fn build_transcript_recovery_banner(
                         .key("recovery-dismiss"),
                 )
                 .children(failure.recoverable.then(|| {
-                    Button::new("Retry sync")
-                        .variant(ButtonVariant::Outline)
+                    base::secondary_button("Retry sync")
                         .control_size(ControlSize::Small)
                         .icon(&icons::ROTATE_CCW)
                         .on_press(move |s: &mut AppState| {
@@ -197,5 +190,5 @@ pub fn build_transcript_recovery_banner(
         .justify_center()
         .px(20.0)
         .pt(6.0)
-        .child(card)
+        .child(base::popover_surface(k, t, card).radius(layout::RADIUS_LG))
 }

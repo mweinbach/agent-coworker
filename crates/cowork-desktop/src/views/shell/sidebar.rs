@@ -6,25 +6,48 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use rune::{El, col, el, memo, row, text};
+use rune::{El, col, memo, row};
 use rune_kit::shell::{RowStatus, Sidebar, SidebarRow};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 use crate::actions::{Action, ChatAction, NativeAction, NavAction, ShellAction, SidebarSectionKey};
 use crate::router::{SettingsPageId, ViewId};
 use crate::state::{AppState, ThreadRecord, WorkspaceRecord};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    MenuRow, NavHeader, NavRow, Trailing, context_menu_at, menu_separator, nav_empty_hint,
+    nav_footer, nav_kit,
+};
 use crate::views::shell::helpers::{
     contains_case_insensitive, filtered_threads, pending_input_count, split_workspaces,
-    thread_row_status, warm_row, warm_selected,
+    thread_row_status,
 };
 use crate::views::shell::icons;
 
 const MAX_THREADS_PER_WORKSPACE: usize = 5;
-/// Row height for every sidebar row: one quiet line of text.
-const ROW_H: f32 = 28.0;
+/// Row height for every sidebar row: the shared navigation row metric.
+const ROW_H: f32 = layout::NAV_ROW_HEIGHT;
 /// Space between sections, so each reads as its own group without dividers.
 const SECTION_GAP: f32 = 10.0;
+/// Where a nested chat's title starts: past its project's folder button, level with the
+/// project's name (and with a [`NavRow`]'s label after its icon slot).
+const NESTED_LABEL_X: f32 = layout::ROW_PX + layout::ROW_ICON + layout::ROW_GAP;
+/// Left padding of a project's header row, so its 24 pt folder button centres its glyph where a
+/// [`NavRow`] centres its 18 pt icon.
+const PROJECT_HEADER_PL: f32 = layout::ROW_PX + (layout::ROW_ICON - 24.0) / 2.0;
+
+/// Gives a built kit `SidebarRow` (kept for drag reorder, inline rename and the hover close
+/// button) the [`NavRow`] geometry and selected fill, so both kinds of rows line up.
+fn finish_kit_row(row_el: El, selected: bool, t: &ThemeTokens) -> El {
+    crate::views::base::nav_selected_fill(
+        row_el
+            .pl(layout::ROW_PX)
+            .pr(layout::ROW_PX)
+            .gap(layout::ROW_GAP),
+        selected,
+        t,
+    )
+}
 
 /// Renders the left application sidebar with quick actions and ordered sections.
 ///
@@ -46,7 +69,7 @@ pub(crate) fn build_sidebar_with_visibility(
 ) -> El {
     // Push any active thread context menu outside `memo` so menu popups stay live even when
     // the sidebar rows themselves are reused from cache.
-    push_thread_context_menu(s, k, layer);
+    push_thread_context_menu(s, k, t, layer);
 
     if s.shell_ui.renaming_thread_id.is_some() {
         return build_sidebar_inner(s, k, t, allow_spinners).key("sidebar");
@@ -216,6 +239,11 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
         .header_padding(0.0, SECTION_GAP)
         .row_gap(1.0);
 
+    // Kit rows (reorder, rename, hover close) take base ink at rest, like `NavRow`. Built once
+    // per (memoised) sidebar build, not per row.
+    let nk = nav_kit(k, t);
+    let nk = &nk;
+
     let pending_count = pending_input_count(s);
     for item in build_header_items(s, k, t, pending_count) {
         sb = sb.header(item);
@@ -239,14 +267,14 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
         match section_key {
             SidebarSectionKey::Pinned => {
                 if let Some(sec) =
-                    build_pinned_section(s, k, t, &threads, active_thread_id, allow_spinners)
+                    build_pinned_section(s, k, nk, t, &threads, active_thread_id, allow_spinners)
                 {
                     sections_stack = sections_stack.child(sec);
                 }
             }
             SidebarSectionKey::Tasks => {
                 if let Some(sec) =
-                    build_tasks_section(s, k, t, query, active_task_id, allow_spinners)
+                    build_tasks_section(s, k, nk, t, query, active_task_id, allow_spinners)
                 {
                     sections_stack = sections_stack.child(sec);
                 }
@@ -255,6 +283,7 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
                 sections_stack = sections_stack.child(build_chats_section(
                     s,
                     k,
+                    nk,
                     t,
                     &threads,
                     &one_off_ids,
@@ -267,6 +296,7 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
                 sections_stack = sections_stack.child(build_workspaces_section(
                     s,
                     k,
+                    nk,
                     t,
                     &projects,
                     &threads,
@@ -279,27 +309,21 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
     sb = sb.child(sections_stack);
 
     let settings_selected = s.route().view == ViewId::Settings;
-    let footer = col()
+    let settings_row = NavRow::new("Settings")
+        .icon(&icons::SETTINGS)
+        .selected(settings_selected)
+        .on_click_tx(|s: &mut AppState, tx| {
+            s.dispatch_tx(Action::Navigate(NavAction::OpenSettings(None)), tx);
+        })
+        .build(k, t)
+        .key("sidebar-settings");
+    // The footer bar's hairline runs the sidebar's width; its row lines up with the rows above
+    // (the sidebar already insets its footer).
+    let footer = nav_footer(t, settings_row)
         .key("sidebar-footer-actions")
-        .w_full()
-        .child(warm_selected(
-            warm_row(
-                SidebarRow::new("Settings"),
-                Some(&icons::SETTINGS),
-                settings_selected,
-                k,
-                t,
-            )
-            .height(ROW_H)
-            .selected(settings_selected)
-            .on_select(|s: &mut AppState, tx| {
-                s.dispatch_tx(Action::Navigate(NavAction::OpenSettings(None)), tx);
-            })
-            .build(k)
-            .key("sidebar-settings"),
-            settings_selected,
-            t,
-        ));
+        .px(0.0)
+        .pt(layout::SPACE_XS)
+        .pb(0.0);
 
     sb.footer(footer)
         .build(k)
@@ -307,95 +331,77 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
 }
 
 fn build_header_items(s: &AppState, k: &Kit, t: &ThemeTokens, pending: usize) -> Vec<El> {
-    let new_chat = SidebarRow::new("New chat")
+    let new_chat = NavRow::new("New chat")
         .icon(&icons::PLUS)
-        .detail(crate::shortcut_label("Cmd+N"))
-        .height(ROW_H)
-        .on_select(|s: &mut AppState, tx| {
+        .trailing(Trailing::Shortcut("Cmd+N".into()))
+        .on_click_tx(|s: &mut AppState, tx| {
             let ws = s.active_workspace_id.clone();
             s.dispatch_tx(
                 Action::Navigate(NavAction::OpenNewChat { workspace_id: ws }),
                 tx,
             );
         })
-        .build(k)
+        .build(k, t)
         // The primary action keeps a resting fill, like the Claude apps' "New" row.
         .fill(t.nav_selected)
         .hover(t.nav_selected_hover)
         .key("sidebar-new-chat");
 
-    let search = SidebarRow::new("Search")
+    let search = NavRow::new("Search")
         .icon(&icons::SEARCH)
-        .height(ROW_H)
-        .on_select(|s: &mut AppState, _| {
+        .on_click(|s: &mut AppState| {
             super::palette::open_command_palette(s);
         })
-        .build(k)
+        .build(k, t)
         .key("sidebar-command-palette");
 
     let mut items = vec![new_chat, search];
 
     if pending > 0 {
         let filtering = s.shell_ui.needs_input_only;
-        items.push(warm_selected(
-            warm_row(
-                SidebarRow::new(if filtering {
-                    "Showing needs input"
-                } else {
-                    "Needs input"
-                }),
-                Some(&icons::ALERT_TRIANGLE),
-                filtering,
-                k,
-                t,
-            )
-            .detail(pending.to_string())
-            .status(RowStatus::Attention)
+        items.push(
+            NavRow::new(if filtering {
+                "Showing needs input"
+            } else {
+                "Needs input"
+            })
+            .icon(&icons::ALERT_TRIANGLE)
             .selected(filtering)
-            .height(ROW_H)
-            .on_select(|s: &mut AppState, _| {
+            .trailing(Trailing::Detail(pending.to_string()))
+            .trailing(Trailing::Dot(t.warning))
+            .help("Needs attention")
+            .on_click(|s: &mut AppState| {
                 s.shell_ui.needs_input_only = !s.shell_ui.needs_input_only;
             })
-            .build(k)
+            .build(k, t)
             .key("sidebar-needs-input"),
-            filtering,
-            t,
-        ));
+        );
     }
 
     if super::helpers::tasks_feature_enabled(s) {
         let tasks_selected = s.route().view == ViewId::Task;
-        items.push(warm_selected(
-            warm_row(
-                SidebarRow::new("Tasks"),
-                Some(&icons::CHECK_SQUARE),
-                tasks_selected,
-                k,
-                t,
-            )
-            .height(ROW_H)
-            .selected(tasks_selected)
-            .on_select(|s: &mut AppState, tx| {
-                s.dispatch_tx(Action::Navigate(NavAction::OpenView(ViewId::Task)), tx);
-            })
-            .build(k)
-            .key("sidebar-tasks-link"),
-            tasks_selected,
-            t,
-        ));
+        items.push(
+            NavRow::new("Tasks")
+                .icon(&icons::CHECK_SQUARE)
+                .selected(tasks_selected)
+                .on_click_tx(|s: &mut AppState, tx| {
+                    s.dispatch_tx(Action::Navigate(NavAction::OpenView(ViewId::Task)), tx);
+                })
+                .build(k, t)
+                .key("sidebar-tasks-link"),
+        );
     }
 
     items.push(
-        SidebarRow::new("Plugins & tools")
+        NavRow::new("Plugins & tools")
             .icon(&icons::PLUGINS)
-            .height(ROW_H)
-            .on_select(|s: &mut AppState, tx| {
+            .on_click_tx(|s: &mut AppState, tx| {
                 s.dispatch_tx(
                     Action::Navigate(NavAction::OpenSettings(Some(SettingsPageId::ToolAccess))),
                     tx,
                 );
             })
-            .build(k)
+            .build(k, t)
             .key("sidebar-plugins-link"),
     );
 
@@ -428,38 +434,34 @@ enum ThreadIndent {
     UnderProject,
 }
 
-fn toggle_section(key: SidebarSectionKey) -> impl Fn(&mut AppState, &mut rune::Tx) + 'static {
-    move |s: &mut AppState, _| {
-        s.dispatch(Action::Shell(ShellAction::ToggleSidebarSectionCollapsed(
-            key,
-        )));
-    }
-}
-
-/// A faint "Show N more" / "Show less" row under a list.
+/// A quiet "Show N more" / "Show less" row under a list.
 fn show_more_row(
     k: &Kit,
+    t: &ThemeTokens,
     label: String,
     indent: ThreadIndent,
     key: String,
-    on_select: impl Fn(&mut AppState, &mut rune::Tx) + 'static,
+    on_select: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let mut r = SidebarRow::new(label)
-        .title_style(k.ty.small)
-        .height(24.0)
-        .on_select(on_select);
-    if indent == ThreadIndent::UnderProject {
-        r = r.avatar(el().size(16.0, 16.0));
+    let r = NavRow::new(label)
+        .muted(true)
+        .on_click(on_select)
+        .build(k, t);
+    match indent {
+        ThreadIndent::TopLevel => r,
+        ThreadIndent::UnderProject => r.pl(NESTED_LABEL_X),
     }
-    r.build(k).key(key)
+    .key(key)
 }
 
 /// Collapsible sidebar section with a spring-rotated disclosure chevron and physical height-folding
 /// (`fold_glide` + `fold_feather` inside `sidebar-sections-stack`'s `fold_growth_spec()`) so
 /// opening and closing physically fold the container height at full opacity without fading.
+#[allow(clippy::too_many_arguments)]
 fn build_collapsible_section(
     s: &AppState,
     k: &Kit,
+    t: &ThemeTokens,
     section_key: &'static str,
     title: &'static str,
     toggle_key: SidebarSectionKey,
@@ -468,58 +470,27 @@ fn build_collapsible_section(
 ) -> El {
     let collapsed = s.collapsed_sidebar_sections.contains(&toggle_key);
     let motion = s.motion_tokens();
-    let title_row = row()
-        .key("section-title")
-        .gap(4.0)
-        .center_y()
-        .shrink()
-        .child(
-            text(title)
-                .font(k.ty.text_xsmall_medium)
-                .color(k.c.text_muted)
-                .truncate()
-                .shrink(),
-        )
-        .child(
-            crate::views::disclosure_chevron(
-                &icons::CHEVRON_RIGHT,
-                !collapsed,
-                12.0,
-                k.motion.disclosure,
-            )
-            .key("disclosure")
-            .color(k.c.icon_faint),
-        );
-
-    let mut header = row()
-        .key("section-header")
-        .label(title)
-        .w_full()
-        .h(ROW_H)
-        .pt(4.0)
-        .px(8.0)
-        .center_y()
-        .radius(k.radius.md)
-        .child(title_row.a11y_hidden())
-        .child(el().key("spacer").grow(1.0).a11y_hidden());
+    let mut header =
+        NavHeader::new(title)
+            .collapsed(collapsed)
+            .on_toggle(move |s: &mut AppState| {
+                s.dispatch(Action::Shell(ShellAction::ToggleSidebarSectionCollapsed(
+                    toggle_key,
+                )));
+            });
     if let Some(act) = action {
-        header = header.child(act);
+        header = header.action(act);
     }
-    let header = k
-        .interactive(header.on_press_tx(toggle_section(toggle_key)))
-        .role("button")
-        .expanded(!collapsed)
-        .focusable(false);
 
     let mut sec = col()
         .key(section_key)
         .role("group")
         .label(title)
         .w_full()
-        .gap(2.0)
+        .gap(1.0)
         .fold_glide(motion.fold_spring())
         .fold_feather(14.0)
-        .child(header);
+        .child(header.build(k, t));
     if !collapsed {
         sec = sec.child(
             col()
@@ -536,6 +507,7 @@ fn build_collapsible_section(
 fn build_pinned_section(
     s: &AppState,
     k: &Kit,
+    nk: &Kit,
     t: &ThemeTokens,
     threads: &[&ThreadRecord],
     active_thread_id: Option<&str>,
@@ -556,7 +528,7 @@ fn build_pinned_section(
             .map(|tr| {
                 build_thread_row(
                     s,
-                    k,
+                    nk,
                     t,
                     tr,
                     active_thread_id == Some(tr.id.as_str()),
@@ -569,6 +541,7 @@ fn build_pinned_section(
     Some(build_collapsible_section(
         s,
         k,
+        t,
         "section-pinned",
         "Pinned",
         SidebarSectionKey::Pinned,
@@ -580,6 +553,7 @@ fn build_pinned_section(
 fn build_tasks_section(
     s: &AppState,
     k: &Kit,
+    nk: &Kit,
     t: &ThemeTokens,
     query: &str,
     active_task_id: Option<&str>,
@@ -619,7 +593,7 @@ fn build_tasks_section(
             };
             let selected =
                 s.route().view == ViewId::Task && active_task_id == Some(task.id.as_str());
-            let mut r = warm_row(SidebarRow::new(task.title.clone()), None, selected, k, t)
+            let mut r = SidebarRow::new(task.title.clone())
                 .height(ROW_H)
                 .selected(selected)
                 .on_select(move |s: &mut AppState, tx| {
@@ -630,8 +604,7 @@ fn build_tasks_section(
                     if !allow_spinners {
                         // Collapsed/closing pane: omit animated busy spinners.
                     } else if reduce_motion {
-                        r = r
-                            .trailing(el().size(6.0, 6.0).radius(3.0).fill(t.accent).a11y_hidden());
+                        r = r.trailing(crate::views::base::status_dot(t.accent));
                     } else {
                         r = r.status(RowStatus::Busy);
                     }
@@ -641,12 +614,13 @@ fn build_tasks_section(
                 }
                 None => {}
             }
-            rows.push(warm_selected(r.build(k), selected, t).key(format!("task-{}", task.id)));
+            rows.push(finish_kit_row(r.build(nk), selected, t).key(format!("task-{}", task.id)));
         }
     }
     Some(build_collapsible_section(
         s,
         k,
+        t,
         "section-tasks",
         "Tasks",
         SidebarSectionKey::Tasks,
@@ -659,6 +633,7 @@ fn build_tasks_section(
 fn build_chats_section(
     s: &AppState,
     k: &Kit,
+    nk: &Kit,
     t: &ThemeTokens,
     threads: &[&ThreadRecord],
     one_off_ids: &HashSet<&str>,
@@ -688,14 +663,7 @@ fn build_chats_section(
     let mut rows = Vec::new();
     if !collapsed {
         if chat_threads.is_empty() {
-            rows.push(
-                row()
-                    .key("chats-empty")
-                    .px(8.0)
-                    .h(ROW_H)
-                    .center_y()
-                    .child(text("No chats yet").font(k.ty.small).color(k.c.text_faint)),
-            );
+            rows.push(nav_empty_hint(t, "No chats yet").key("chats-empty"));
         } else {
             let search_active = !s.sidebar_search.trim().is_empty();
             let show_count = if search_active || s.shell_ui.chats_expanded {
@@ -707,7 +675,7 @@ fn build_chats_section(
             for tr in chat_threads.iter().take(show_count) {
                 rows.push(build_thread_row(
                     s,
-                    k,
+                    nk,
                     t,
                     tr,
                     active_thread_id == Some(tr.id.as_str()),
@@ -727,10 +695,11 @@ fn build_chats_section(
                 };
                 rows.push(show_more_row(
                     k,
+                    t,
                     label,
                     ThreadIndent::TopLevel,
                     "chats-show-more".into(),
-                    |s: &mut AppState, _| {
+                    |s: &mut AppState| {
                         s.shell_ui.chats_expanded = !s.shell_ui.chats_expanded;
                     },
                 ));
@@ -741,6 +710,7 @@ fn build_chats_section(
     build_collapsible_section(
         s,
         k,
+        t,
         "section-chats",
         "Chats",
         SidebarSectionKey::Chats,
@@ -749,8 +719,8 @@ fn build_chats_section(
     )
 }
 
-/// A small "+" on a section header. Section headers don't track hover, so it stays visible,
-/// but faint and mini-sized so it doesn't compete with the rows.
+/// A small "+" on a section header. It shows while the pointer is on the header (the header is
+/// a hover group), as in the Claude sidebar.
 fn section_add_button(
     k: &Kit,
     help: &'static str,
@@ -764,12 +734,14 @@ fn section_add_button(
         .on_press_tx(move |s: &mut AppState, tx| on_press(s, tx))
         .build(k)
         .key(key)
+        .group_opacity(0.0, 1.0)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_workspaces_section(
     s: &AppState,
     k: &Kit,
+    nk: &Kit,
     t: &ThemeTokens,
     projects: &[&WorkspaceRecord],
     threads: &[&ThreadRecord],
@@ -787,6 +759,7 @@ fn build_workspaces_section(
         return build_collapsible_section(
             s,
             k,
+            t,
             "section-projects",
             "Projects",
             SidebarSectionKey::Workspaces,
@@ -796,17 +769,18 @@ fn build_workspaces_section(
     }
 
     if projects.is_empty() {
-        let empty_row = SidebarRow::new("Add a project folder…")
+        let empty_row = NavRow::new("Add a project folder…")
             .icon(&icons::FOLDER_PLUS)
-            .height(ROW_H)
-            .on_select(|s: &mut AppState, _| {
+            .muted(true)
+            .on_click(|s: &mut AppState| {
                 s.dispatch(Action::Native(NativeAction::PickWorkspaceFolder));
             })
-            .build(k)
+            .build(k, t)
             .key("projects-empty-add");
         return build_collapsible_section(
             s,
             k,
+            t,
             "section-projects",
             "Projects",
             SidebarSectionKey::Workspaces,
@@ -867,8 +841,8 @@ fn build_workspaces_section(
         .key(format!("ws-toggle-{}", ws.id));
 
         let ws_selected = is_active_ws && active_thread_id.is_none();
-        let ws_row = warm_selected(
-            warm_row(SidebarRow::new(ws.name.clone()), None, ws_selected, k, t)
+        let ws_row = finish_kit_row(
+            SidebarRow::new(ws.name.clone())
                 .height(ROW_H)
                 .selected(ws_selected)
                 .trailing(hover_add_button(
@@ -906,14 +880,16 @@ fn build_workspaces_section(
                         tx,
                     );
                 })
-                .build(k),
+                .build(nk),
             ws_selected,
             t,
         )
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .pl(2.0)
+        // The folder button stands in for the icon slot; this lands the name where a nav row's
+        // label starts.
+        .pl(NESTED_LABEL_X - PROJECT_HEADER_PL - 24.0)
         .key(format!("ws-{}", ws.id));
 
         let mut ws_group = col()
@@ -926,7 +902,7 @@ fn build_workspaces_section(
                 row()
                     .key(format!("ws-header-{}", ws.id))
                     .w_full()
-                    .pl(4.0)
+                    .pl(PROJECT_HEADER_PL)
                     .center_y()
                     .child(disclosure)
                     .child(ws_row),
@@ -943,7 +919,7 @@ fn build_workspaces_section(
             for tr in ws_threads.iter().take(show_count) {
                 ws_rows.push(build_thread_row(
                     s,
-                    k,
+                    nk,
                     t,
                     tr,
                     active_thread_id == Some(tr.id.as_str()),
@@ -960,10 +936,11 @@ fn build_workspaces_section(
                 };
                 ws_rows.push(show_more_row(
                     k,
+                    t,
                     label,
                     ThreadIndent::UnderProject,
                     format!("ws-more-{}", ws.id),
-                    move |s: &mut AppState, _| {
+                    move |s: &mut AppState| {
                         if !s.shell_ui.expanded_thread_workspaces.remove(&ws_toggle) {
                             s.shell_ui
                                 .expanded_thread_workspaces
@@ -989,6 +966,7 @@ fn build_workspaces_section(
     build_collapsible_section(
         s,
         k,
+        t,
         "section-projects",
         "Projects",
         SidebarSectionKey::Workspaces,
@@ -1015,7 +993,11 @@ pub(crate) fn reorder_project_workspaces(s: &AppState, from: usize, to: usize) -
     project_ids
 }
 
-fn push_thread_context_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+fn push_thread_context_menu(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
+    if let Some((tr, x, y)) = scene_thread_menu(s) {
+        push_thread_context_menu_at(s, k, t, layer, tr, x, y);
+        return;
+    }
     let Some(tid) = s.shell_ui.context_menu_thread_id.as_deref() else {
         return;
     };
@@ -1025,6 +1007,30 @@ fn push_thread_context_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(tr) = s.threads.iter().find(|tr| tr.id == tid) else {
         return;
     };
+    push_thread_context_menu_at(s, k, t, layer, tr, pt.x, pt.y);
+}
+
+/// Headless snapshots only (`scene_mode`): `COWORK_SCENE_SHELL_OVERLAY=thread-menu` opens the
+/// first chat's context menu beside the sidebar so the menu can be rendered without a pointer.
+fn scene_thread_menu(s: &AppState) -> Option<(&ThreadRecord, f32, f32)> {
+    if super::overlays::scene_shell_overlay(s).as_deref() != Some("thread-menu") {
+        return None;
+    }
+    let tr = s.threads.iter().find(|tr| tr.is_standard_chat())?;
+    Some((tr, 200.0, 330.0))
+}
+
+/// Mounts the context menu for `tr` at window point (`x`, `y`): a base menu card of
+/// [`MenuRow`]s (text-only rows inset to line up with the icon rows).
+fn push_thread_context_menu_at(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    layer: &mut Vec<El>,
+    tr: &ThreadRecord,
+    x: f32,
+    y: f32,
+) {
     let current_title = if tr.title.trim().is_empty() {
         "Untitled chat".to_string()
     } else {
@@ -1037,69 +1043,70 @@ fn push_thread_context_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let tid_arch = tr.id.clone();
     let tid_del = tr.id.clone();
 
-    Menu::new(format!("thread-ctx-{}", tr.id))
-        .standard()
-        .at(pt.x, pt.y)
-        .open(true)
-        .on_close(|s: &mut AppState| {
-            s.shell_ui.context_menu_thread_id = None;
-            s.shell_ui.context_menu_point = None;
-        })
-        .item(
-            MenuItem::new("Rename")
-                .icon(&icons::FILE_TEXT)
-                .on_select(move |s: &mut AppState| {
-                    s.shell_ui.context_menu_thread_id = None;
-                    s.shell_ui.context_menu_point = None;
-                    s.shell_ui.renaming_thread_id = Some(tid_rename.clone());
-                    s.shell_ui.rename_edit.replace_text(&current_title);
-                    s.shell_ui.rename_edit.focused = true;
-                }),
-        )
-        .item(
-            MenuItem::new(if tr.pinned { "Unpin chat" } else { "Pin chat" })
-                .icon(&icons::PIN)
-                .on_select(move |s: &mut AppState| {
-                    s.shell_ui.context_menu_thread_id = None;
-                    s.shell_ui.context_menu_point = None;
-                    s.dispatch(Action::Chat(ChatAction::SetThreadPinned {
-                        thread_id: tid_pin.clone(),
-                        pinned: next_pin,
-                    }));
-                }),
-        )
-        .item(
-            MenuItem::new("New branch from here")
-                .icon(&icons::SPARKLES)
-                .on_select(move |s: &mut AppState| {
-                    s.shell_ui.context_menu_thread_id = None;
-                    s.shell_ui.context_menu_point = None;
-                    s.dispatch(Action::Chat(ChatAction::ForkThread {
-                        thread_id: tid_fork.clone(),
-                        turn_id: None,
-                    }));
-                }),
-        )
-        .item(MenuItem::new("Archive").on_select(move |s: &mut AppState| {
-            s.shell_ui.context_menu_thread_id = None;
-            s.shell_ui.context_menu_point = None;
-            s.dispatch(Action::Chat(ChatAction::ArchiveThread(tid_arch.clone())));
-        }))
-        .separator()
-        .item(
-            MenuItem::new("Delete permanently...")
-                .danger(true)
-                .on_select(move |s: &mut AppState| {
-                    s.shell_ui.context_menu_thread_id = None;
-                    s.shell_ui.context_menu_point = None;
-                    s.shell_ui.pending_delete_thread_id = Some(tid_del.clone());
-                }),
-        )
-        .build(k, layer);
+    let close = |s: &mut AppState| {
+        s.shell_ui.context_menu_thread_id = None;
+        s.shell_ui.context_menu_point = None;
+    };
+    let rows = vec![
+        MenuRow::new("Rename")
+            .icon(&icons::FILE_TEXT)
+            .on_click(move |s: &mut AppState| {
+                close(s);
+                s.shell_ui.renaming_thread_id = Some(tid_rename.clone());
+                s.shell_ui.rename_edit.replace_text(&current_title);
+                s.shell_ui.rename_edit.focused = true;
+            })
+            .build(k, t),
+        MenuRow::new(if tr.pinned { "Unpin chat" } else { "Pin chat" })
+            .icon(&icons::PIN)
+            .on_click(move |s: &mut AppState| {
+                close(s);
+                s.dispatch(Action::Chat(ChatAction::SetThreadPinned {
+                    thread_id: tid_pin.clone(),
+                    pinned: next_pin,
+                }));
+            })
+            .build(k, t),
+        MenuRow::new("New branch from here")
+            .icon(&icons::SPARKLES)
+            .on_click(move |s: &mut AppState| {
+                close(s);
+                s.dispatch(Action::Chat(ChatAction::ForkThread {
+                    thread_id: tid_fork.clone(),
+                    turn_id: None,
+                }));
+            })
+            .build(k, t),
+        MenuRow::new("Archive")
+            .inset()
+            .on_click(move |s: &mut AppState| {
+                close(s);
+                s.dispatch(Action::Chat(ChatAction::ArchiveThread(tid_arch.clone())));
+            })
+            .build(k, t),
+        menu_separator(t),
+        MenuRow::new("Delete permanently...")
+            .inset()
+            .danger(true)
+            .on_click(move |s: &mut AppState| {
+                close(s);
+                s.shell_ui.pending_delete_thread_id = Some(tid_del.clone());
+            })
+            .build(k, t),
+    ];
+    layer.push(context_menu_at(
+        format!("thread-ctx-{}", tr.id),
+        x,
+        y,
+        rows,
+        close,
+        k,
+        t,
+    ));
     s.motion_tokens().polish_pushed_popover(layer, false);
 }
 
-/// One chat: its title, plus a status mark only while it is working, waiting on the user or
+/// One chat (built with the sidebar's [`nav_kit`] as `k`): its title, plus a status mark only while it is working, waiting on the user or
 /// unread. Archive appears under the pointer; everything else is on the context menu.
 fn build_thread_row(
     s: &AppState,
@@ -1119,7 +1126,7 @@ fn build_thread_row(
     let tid_archive = tr.id.clone();
     let tid_ctx = tr.id.clone();
 
-    let mut r = warm_row(SidebarRow::new(title), None, selected, k, t)
+    let mut r = SidebarRow::new(title)
         .height(ROW_H)
         .selected(selected)
         .on_select(move |s: &mut AppState, tx| {
@@ -1131,10 +1138,6 @@ fn build_thread_row(
         .on_close(move |s: &mut AppState, _| {
             s.dispatch(Action::Chat(ChatAction::ArchiveThread(tid_archive.clone())));
         });
-    if indent == ThreadIndent::UnderProject {
-        // An empty lead slot lines the title up with the project name above it.
-        r = r.avatar(el().size(16.0, 16.0));
-    }
 
     if s.shell_ui.renaming_thread_id.as_deref() == Some(tr.id.as_str()) {
         let tid_commit = tr.id.clone();
@@ -1163,7 +1166,7 @@ fn build_thread_row(
                 // Collapsed/closing pane: omit animated busy spinners so invisible rows never
                 // keep the animation loop running.
             } else if s.effective_reduce_motion() {
-                r = r.trailing(el().size(6.0, 6.0).radius(3.0).fill(t.accent).a11y_hidden());
+                r = r.trailing(crate::views::base::status_dot(t.accent));
             } else {
                 r = r.status(RowStatus::Busy);
             }
@@ -1174,7 +1177,13 @@ fn build_thread_row(
         None => {}
     }
 
-    warm_selected(r.build(k), selected, t)
+    let built = finish_kit_row(r.build(k), selected, t);
+    // Nested chats line their title up with the project name above them.
+    let built = match indent {
+        ThreadIndent::TopLevel => built,
+        ThreadIndent::UnderProject => built.pl(NESTED_LABEL_X),
+    };
+    built
         .key(format!("thread-{}", tr.id))
         .on_secondary_press(move |s: &mut AppState, pt, _| {
             s.shell_ui.context_menu_thread_id = Some(tid_ctx.clone());

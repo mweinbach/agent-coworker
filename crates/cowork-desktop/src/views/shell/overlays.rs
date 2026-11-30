@@ -6,20 +6,19 @@ use std::collections::HashMap;
 
 use cowork_protocol::CreationRepairAction;
 use rune::{El, Icon, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, TextInput, Toast,
-    ToastRegion,
-};
+use rune_kit::{ControlSize, Dialog, Kit, TextInput, Toast, ToastRegion};
 
 use crate::actions::{Action, ChatAction, NativeAction, NavAction, ShellAction};
 use crate::router::SettingsPageId;
 use crate::state::{
     AppState, ConfirmDialogRequest, NotificationTone, WorkflowRunView, dismiss_toast,
 };
-use crate::theme::ThemeTokens;
-use crate::views::chat::components::{
-    StatusPillTone, status_pill_for, status_presentation, status_tone_color,
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    EmptyState, FilledInput, MenuRow, Tone, Trailing, danger_button, dialog_sheet, ghost_button,
+    hairline, menu_section_label, primary_button, secondary_button,
 };
+use crate::views::chat::components::{status_badge_for, status_presentation};
 
 pub(crate) use super::onboarding::is_onboarding_visible;
 use super::{helpers, icons, onboarding, palette};
@@ -30,8 +29,21 @@ pub(crate) struct SearchOverlayItem {
     pub(crate) title: String,
     pub(crate) subtitle: String,
     pub(crate) icon_glyph: &'static Icon,
-    pub(crate) status_tone: Option<StatusPillTone>,
+    pub(crate) status_tone: Option<Tone>,
     pub(crate) action: Action,
+}
+
+/// Which shell overlay a headless snapshot forces open: `COWORK_SCENE_SHELL_OVERLAY`
+/// (`palette`, `search`, `thread-menu`, `confirm`, `delete`), read only in `scene_mode` so it
+/// never affects a real window. Lets `--snap` render surfaces that otherwise need a pointer or
+/// a shortcut.
+pub(crate) fn scene_shell_overlay(s: &AppState) -> Option<String> {
+    if !s.scene_mode {
+        return None;
+    }
+    std::env::var("COWORK_SCENE_SHELL_OVERLAY")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
 }
 
 /// Collect all shell-managed overlays plus subview overlays for `rune_kit::root`.
@@ -41,12 +53,24 @@ pub fn build_overlays(
     t: &ThemeTokens,
     mut subview_overlays: Vec<El>,
 ) -> Vec<El> {
-    if let Some(pal) = palette::build_command_palette(s, k, t) {
+    let scene = scene_shell_overlay(s);
+    let scene = scene.as_deref();
+    if let Some(pal) = palette::build_command_palette(s, k, t, scene == Some("palette")) {
         subview_overlays.push(pal);
     }
 
-    if let Some(search) = build_sidebar_search_overlay(s, k, t) {
+    if let Some(search) = build_sidebar_search_overlay(s, k, t, scene == Some("search")) {
         subview_overlays.push(search);
+    }
+    match scene {
+        Some("confirm") => push_external_url_dialog(
+            Some("https://example.com/docs?ref=cowork"),
+            k,
+            t,
+            &mut subview_overlays,
+        ),
+        Some("delete") => push_scene_delete_dialog(k, t, &mut subview_overlays),
+        _ => {}
     }
 
     onboarding::push_onboarding_overlays(s, k, t, &mut subview_overlays);
@@ -102,8 +126,10 @@ fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
             NotificationTone::Error => (&icons::ALERT_TRIANGLE, t.danger),
             NotificationTone::Info => (&icons::INFO, t.info),
         };
+        // Tone shows in the glyph's ink; the card keeps the theme's floating look (no coloured
+        // outline).
         let mut built = Toast::new(toast.key.clone(), toast.title.clone())
-            .icon(k, glyph)
+            .lead(icon(glyph, layout::ICON_SM).color(tint).a11y_hidden())
             .on_close(move |s: &mut AppState| {
                 dismiss_toast(s, key_for_close.clone());
             });
@@ -129,7 +155,7 @@ fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
                     s.dispatch(Action::Native(NativeAction::CopyText(copy_link.clone())));
                 });
         }
-        let el_toast = built.build(k).border(1.0, tint);
+        let el_toast = built.build(k);
         region = region.toast(el_toast);
     }
 
@@ -150,11 +176,51 @@ pub(crate) fn extract_external_url_domain(raw_url: &str) -> String {
 /// Wraps modal content (and optional description) with padding matching `Dialog`'s header
 /// so wrapped descriptions and footers never clip or sit flush against modal borders.
 fn padded_dialog_body(desc: Option<&str>, content: El, t: &ThemeTokens) -> El {
-    let mut wrap = col().w_full().px(16.0).pb(16.0).gap(12.0);
+    let mut wrap = col()
+        .w_full()
+        .px(layout::SPACE_LG)
+        .pb(layout::SPACE_LG)
+        .gap(layout::SPACE_MD);
     if let Some(text_str) = desc.filter(|d| !d.trim().is_empty()) {
         wrap = wrap.child(text(text_str).font(t.body).color(t.text_muted).wrap());
     }
     wrap.child(content)
+}
+
+/// A filled, borderless well for a path or URL a dialog asks about (the soft ink wash, as base
+/// fields use).
+fn code_well(t: &ThemeTokens, body: impl Into<String>) -> El {
+    el().w_full()
+        .px(layout::FIELD_PX)
+        .py(layout::SPACE_SM)
+        .radius(layout::RADIUS_MD)
+        .fill(t.fill_soft)
+        .child(text(body.into()).font(t.code).color(t.text_base).wrap())
+}
+
+/// An inline error note: danger ink on the danger tone's soft wash, no outline.
+fn error_note(k: &Kit, t: &ThemeTokens, body: impl Into<String>) -> El {
+    el().w_full()
+        .px(layout::FIELD_PX)
+        .py(layout::SPACE_SM)
+        .radius(layout::RADIUS_MD)
+        .fill(Tone::Danger.fill(k, t))
+        .child(
+            text(body.into())
+                .font(t.caption)
+                .color(Tone::Danger.ink(t))
+                .wrap(),
+        )
+}
+
+/// The trailing button row of a dialog: actions pushed to the end.
+fn dialog_footer(actions: impl IntoIterator<Item = El>) -> El {
+    row()
+        .w_full()
+        .pt(layout::SPACE_XS)
+        .gap(layout::SPACE_SM)
+        .child(spacer())
+        .children(actions)
 }
 
 fn push_external_url_dialog(url: Option<&str>, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
@@ -176,39 +242,21 @@ fn push_external_url_dialog(url: Option<&str>, k: &Kit, t: &ThemeTokens, layer: 
             Some(&desc),
             col()
                 .w_full()
-                .gap(12.0)
-                .child(
-                    el().w_full()
-                        .px(10.0)
-                        .py(8.0)
-                        .radius(6.0)
-                        .fill(t.elevated_bg)
-                        .border(1.0, t.border_muted)
-                        .child(text(url).font(t.code).color(t.text_base).wrap()),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(spacer())
-                        .child(
-                            Button::new("Cancel")
-                                .variant(ButtonVariant::Ghost)
-                                .on_press_tx(|s: &mut AppState, _| {
-                                    s.dispatch(Action::Shell(ShellAction::DismissExternalUrl));
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            Button::new("Open link")
-                                .variant(ButtonVariant::Submit)
-                                .icon(&icons::EXTERNAL_LINK)
-                                .on_press_tx(|s: &mut AppState, _| {
-                                    s.dispatch(Action::Shell(ShellAction::ConfirmExternalUrl));
-                                })
-                                .build(k),
-                        ),
-                ),
+                .gap(layout::SPACE_MD)
+                .child(code_well(t, url))
+                .child(dialog_footer([
+                    secondary_button("Cancel")
+                        .on_press_tx(|s: &mut AppState, _| {
+                            s.dispatch(Action::Shell(ShellAction::DismissExternalUrl));
+                        })
+                        .build(k),
+                    primary_button("Open link")
+                        .icon(&icons::EXTERNAL_LINK)
+                        .on_press_tx(|s: &mut AppState, _| {
+                            s.dispatch(Action::Shell(ShellAction::ConfirmExternalUrl));
+                        })
+                        .build(k),
+                ])),
             t,
         ))
         .build(k, layer);
@@ -222,11 +270,6 @@ fn push_confirm_dialog(
 ) {
     let Some(pending) = pending else {
         return;
-    };
-    let confirm_variant = if pending.destructive {
-        ButtonVariant::Danger
-    } else {
-        ButtonVariant::Submit
     };
     let confirm_label = if pending.confirm_label.is_empty() {
         "Confirm".to_owned()
@@ -257,33 +300,28 @@ fn push_confirm_dialog(
         })
         .child(padded_dialog_body(
             msg,
-            row()
-                .w_full()
-                .pt(4.0)
-                .gap(8.0)
-                .child(spacer())
-                .child(
-                    Button::new(cancel_label)
-                        .variant(ButtonVariant::Ghost)
-                        .on_press_tx(move |s: &mut AppState, _| {
-                            s.dispatch(Action::Shell(ShellAction::ResolveConfirmDialog {
-                                id: id_cancel.clone(),
-                                confirmed: false,
-                            }));
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(confirm_label)
-                        .variant(confirm_variant)
-                        .on_press_tx(move |s: &mut AppState, _| {
-                            s.dispatch(Action::Shell(ShellAction::ResolveConfirmDialog {
-                                id: id_confirm.clone(),
-                                confirmed: true,
-                            }));
-                        })
-                        .build(k),
-                ),
+            dialog_footer([
+                secondary_button(cancel_label)
+                    .on_press_tx(move |s: &mut AppState, _| {
+                        s.dispatch(Action::Shell(ShellAction::ResolveConfirmDialog {
+                            id: id_cancel.clone(),
+                            confirmed: false,
+                        }));
+                    })
+                    .build(k),
+                if pending.destructive {
+                    danger_button(confirm_label)
+                } else {
+                    primary_button(confirm_label)
+                }
+                .on_press_tx(move |s: &mut AppState, _| {
+                    s.dispatch(Action::Shell(ShellAction::ResolveConfirmDialog {
+                        id: id_confirm.clone(),
+                        confirmed: true,
+                    }));
+                })
+                .build(k),
+            ]),
             t,
         ))
         .build(k, layer);
@@ -300,16 +338,9 @@ fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
         _ => "LM Studio local inference is configured, but the local server does not appear to be running.".to_owned(),
     };
 
-    let mut body = col().gap(12.0);
+    let mut body = col().gap(layout::SPACE_MD);
     if let Some(err) = modal.error.as_deref() {
-        body = body.child(
-            el().w_full()
-                .padding(10.0)
-                .radius(6.0)
-                .fill(t.elevated_bg)
-                .border(1.0, t.danger)
-                .child(text(err).font(t.caption).color(t.danger).wrap()),
-        );
+        body = body.child(error_note(k, t, err));
     }
 
     let ws_for_start = Some(modal.workspace_id.clone());
@@ -321,10 +352,9 @@ fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
     body = body.child(
         row()
             .w_full()
-            .gap(8.0)
+            .gap(layout::SPACE_SM)
             .child(
-                Button::new("Provider settings")
-                    .variant(ButtonVariant::Ghost)
+                ghost_button("Provider settings")
                     .control_size(ControlSize::Small)
                     .on_press_tx(|s: &mut AppState, tx| {
                         s.dispatch(Action::Shell(ShellAction::DismissLmStudioStartModal));
@@ -342,20 +372,18 @@ fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
             )
             .child(spacer())
             .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
+                secondary_button("Cancel")
                     .on_press_tx(|s: &mut AppState, _| {
                         s.dispatch(Action::Shell(ShellAction::DismissLmStudioStartModal));
                     })
                     .build(k),
             )
             .child(
-                Button::new(if modal.starting {
+                primary_button(if modal.starting {
                     "Starting..."
                 } else {
                     "Start LM Studio"
                 })
-                .variant(ButtonVariant::Submit)
                 .disabled(modal.starting)
                 .on_press_tx(move |s: &mut AppState, _| {
                     s.dispatch(Action::Shell(ShellAction::RepairCreationReadiness {
@@ -525,8 +553,13 @@ pub(crate) fn collect_search_overlay_items(s: &AppState) -> Vec<SearchOverlayIte
     items
 }
 
-fn build_sidebar_search_overlay(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
-    if !s.shell_ui.search_overlay_open {
+fn build_sidebar_search_overlay(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    force_open: bool,
+) -> Option<El> {
+    if !s.shell_ui.search_overlay_open && !force_open {
         return None;
     }
 
@@ -536,99 +569,103 @@ fn build_sidebar_search_overlay(s: &AppState, k: &Kit, t: &ThemeTokens) -> Optio
         .search_selected
         .min(items.len().saturating_sub(1));
 
-    let search_input = TextInput::new(&s.shell_ui.search_edit)
-        .placeholder("Search chats, projects, and tasks...")
-        .label("Search conversations and workspaces")
-        .leading_icon(&icons::SEARCH)
-        .width(None)
-        .clear_button()
-        .on_edit(|s: &mut AppState| &mut s.shell_ui.search_edit)
-        .on_change(|s: &mut AppState, _| {
-            s.shell_ui.search_selected = 0;
-        })
-        .on_key(|s: &mut AppState, ev, tx| {
-            let quick_slot = if !ev.mods.alt && !ev.mods.shift {
-                ['1', '2', '3', '4', '5', '6', '7', '8', '9']
-                    .into_iter()
-                    .position(|digit| ev.is_command(digit))
-            } else {
-                None
-            };
-            if let Some(slot) = quick_slot {
-                let items = collect_search_overlay_items(s);
-                if let Some(item) = items.get(slot) {
-                    s.shell_ui.search_overlay_open = false;
-                    s.shell_ui.search_selected = 0;
-                    s.dispatch_tx(item.action.clone(), tx);
-                    return true;
-                }
-            }
-            match ev.key {
-                rune::Key::Up => {
-                    s.shell_ui.search_selected = s.shell_ui.search_selected.saturating_sub(1);
-                    true
-                }
-                rune::Key::Down => {
-                    let items = collect_search_overlay_items(s);
-                    if !items.is_empty() {
-                        let max_idx = items.len().saturating_sub(1);
-                        s.shell_ui.search_selected = (s.shell_ui.search_selected + 1).min(max_idx);
-                    }
-                    true
-                }
-                rune::Key::Escape => {
-                    s.shell_ui.search_overlay_open = false;
-                    s.shell_ui.search_selected = 0;
-                    true
-                }
-                _ => false,
-            }
-        })
-        .on_action(|s: &mut AppState, tx| {
-            let items = collect_search_overlay_items(s);
-            let max_idx = items.len().saturating_sub(1);
-            if let Some(item) = items.get(s.shell_ui.search_selected.min(max_idx)) {
-                let act = item.action.clone();
-                s.shell_ui.search_overlay_open = false;
+    let search_input = FilledInput::new(
+        TextInput::new(&s.shell_ui.search_edit)
+            .placeholder("Search chats, projects, and tasks...")
+            .label("Search conversations and workspaces")
+            .leading_icon(&icons::SEARCH)
+            .clear_button()
+            .on_edit(|s: &mut AppState| &mut s.shell_ui.search_edit)
+            .on_change(|s: &mut AppState, _| {
                 s.shell_ui.search_selected = 0;
-                s.dispatch_tx(act, tx);
-            }
-        })
-        .build(k);
+            })
+            .on_key(|s: &mut AppState, ev, tx| {
+                let quick_slot = if !ev.mods.alt && !ev.mods.shift {
+                    ['1', '2', '3', '4', '5', '6', '7', '8', '9']
+                        .into_iter()
+                        .position(|digit| ev.is_command(digit))
+                } else {
+                    None
+                };
+                if let Some(slot) = quick_slot {
+                    let items = collect_search_overlay_items(s);
+                    if let Some(item) = items.get(slot) {
+                        s.shell_ui.search_overlay_open = false;
+                        s.shell_ui.search_selected = 0;
+                        s.dispatch_tx(item.action.clone(), tx);
+                        return true;
+                    }
+                }
+                match ev.key {
+                    rune::Key::Up => {
+                        s.shell_ui.search_selected = s.shell_ui.search_selected.saturating_sub(1);
+                        true
+                    }
+                    rune::Key::Down => {
+                        let items = collect_search_overlay_items(s);
+                        if !items.is_empty() {
+                            let max_idx = items.len().saturating_sub(1);
+                            s.shell_ui.search_selected =
+                                (s.shell_ui.search_selected + 1).min(max_idx);
+                        }
+                        true
+                    }
+                    rune::Key::Escape => {
+                        s.shell_ui.search_overlay_open = false;
+                        s.shell_ui.search_selected = 0;
+                        true
+                    }
+                    _ => false,
+                }
+            })
+            .on_action(|s: &mut AppState, tx| {
+                let items = collect_search_overlay_items(s);
+                let max_idx = items.len().saturating_sub(1);
+                if let Some(item) = items.get(s.shell_ui.search_selected.min(max_idx)) {
+                    let act = item.action.clone();
+                    s.shell_ui.search_overlay_open = false;
+                    s.shell_ui.search_selected = 0;
+                    s.dispatch_tx(act, tx);
+                }
+            }),
+        &s.shell_ui.search_edit,
+    )
+    .build(k, t);
 
+    // Project filters: the active one takes the soft filled look, the rest stay ghost (a
+    // neutral selection, never the accent).
+    let filter_chip = |label: String, active: bool| {
+        if active {
+            secondary_button(label)
+        } else {
+            ghost_button(label)
+        }
+        .control_size(ControlSize::Small)
+    };
     let mut chips = row()
         .key("search-overlay-workspace-filters")
         .w_full()
-        .px(12.0)
-        .py(6.0)
-        .gap(6.0)
+        .px(layout::SPACE_MD)
+        .py(layout::SPACE_SM - 2.0)
+        .gap(layout::SPACE_XS)
         .center_y()
         .child(
-            Button::new("All projects")
-                .variant(if s.shell_ui.search_workspace_filter.is_none() {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut AppState, _| {
-                    s.shell_ui.search_workspace_filter = None;
-                    s.shell_ui.search_selected = 0;
-                })
-                .build(k),
+            filter_chip(
+                "All projects".to_owned(),
+                s.shell_ui.search_workspace_filter.is_none(),
+            )
+            .on_press_tx(|s: &mut AppState, _| {
+                s.shell_ui.search_workspace_filter = None;
+                s.shell_ui.search_selected = 0;
+            })
+            .build(k),
         );
 
     for ws in s.workspaces.iter().take(5) {
         let wid = ws.id.clone();
         let active = s.shell_ui.search_workspace_filter.as_deref() == Some(ws.id.as_str());
         chips = chips.child(
-            Button::new(ws.name.clone())
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
+            filter_chip(ws.name.clone(), active)
                 .on_press_tx(move |s: &mut AppState, _| {
                     if s.shell_ui.search_workspace_filter.as_deref() == Some(wid.as_str()) {
                         s.shell_ui.search_workspace_filter = None;
@@ -644,11 +681,9 @@ fn build_sidebar_search_overlay(s: &AppState, k: &Kit, t: &ThemeTokens) -> Optio
     let mut list_children: Vec<El> = Vec::new();
     if items.is_empty() {
         list_children.push(
-            el().w_full().px(16.0).py(28.0).center().child(
-                text("No chats, projects, or tasks match your search.")
-                    .font(t.body)
-                    .color(t.text_muted),
-            ),
+            EmptyState::new("No chats, projects, or tasks match your search.")
+                .icon(&icons::SEARCH)
+                .build(k, t),
         );
     } else {
         let mut last_section: Option<&'static str> = None;
@@ -656,60 +691,28 @@ fn build_sidebar_search_overlay(s: &AppState, k: &Kit, t: &ThemeTokens) -> Optio
             if last_section != Some(item.section) {
                 last_section = Some(item.section);
                 list_children.push(
-                    el().key(format!("sr-sec-{}", item.section))
-                        .w_full()
-                        .pt(8.0)
-                        .pb(4.0)
-                        .px(10.0)
-                        .child(text(item.section).font(t.caption).color(t.text_faint)),
+                    menu_section_label(k, t, item.section).key(format!("sr-sec-{}", item.section)),
                 );
             }
             let selected = idx == selected_idx;
             let action = item.action;
-            let icon_color = item.status_tone.map_or_else(
-                || if selected { t.accent } else { t.text_muted },
-                |tone| status_tone_color(tone, t),
-            );
-            let shortcut_badge = (idx < 9).then(|| {
-                Badge::new(crate::shortcut_label(&format!("Cmd+{}", idx + 1)))
-                    .variant(BadgeVariant::Neutral)
-                    .build(k)
-            });
-            let mut row_el = row()
-                .key(item.key)
-                .w_full()
-                .px(10.0)
-                .py(7.0)
-                .radius(8.0)
-                .gap(10.0)
-                .center_y()
-                .focusable(true)
-                .on_press_tx(move |s: &mut AppState, tx| {
+            // Task rows keep their status tone on the glyph; the rest use the row's ink.
+            let lead = icon(item.icon_glyph, layout::ROW_ICON)
+                .color(item.status_tone.map_or(t.text_base, |tone| tone.ink(t)));
+            let mut menu_row = MenuRow::new(item.title)
+                .leading(lead)
+                .sublabel(item.subtitle)
+                // The keyboard selection holds the pressed wash, as an open submenu row does.
+                .active(selected)
+                .on_click_tx(move |s: &mut AppState, tx| {
                     s.shell_ui.search_overlay_open = false;
                     s.shell_ui.search_selected = 0;
                     s.dispatch_tx(action.clone(), tx);
-                })
-                .child(icon(item.icon_glyph, 15.0).color(icon_color))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(1.0)
-                        .child(text(item.title).font(t.label).color(t.text_base).truncate())
-                        .child(
-                            text(item.subtitle)
-                                .font(t.caption)
-                                .color(t.text_faint)
-                                .truncate(),
-                        ),
-                )
-                .children(shortcut_badge);
-
-            if selected {
-                row_el = row_el.fill(t.hover).border(1.0, t.border_muted);
+                });
+            if idx < 9 {
+                menu_row = menu_row.trailing(Trailing::Shortcut(format!("Cmd+{}", idx + 1)));
             }
-            row_el = k.interactive_with(row_el, t.hover, t.pressed);
-            list_children.push(row_el);
+            list_children.push(menu_row.build(k, t).key(item.key));
         }
     }
 
@@ -717,13 +720,10 @@ fn build_sidebar_search_overlay(s: &AppState, k: &Kit, t: &ThemeTokens) -> Optio
     let inner = col()
         .w_full()
         .max_h(518.0)
-        .radius(11.0)
-        .continuous_corners()
-        .clip_rounded(11.0)
-        .child(el().w_full().padding(12.0).child(search_input))
-        .child(el().w_full().h(1.0).fill(t.border_muted))
+        .child(el().w_full().padding(layout::SPACE_MD).child(search_input))
+        .child(hairline(t))
         .child(chips)
-        .child(el().w_full().h(1.0).fill(t.border_muted))
+        .child(hairline(t))
         .child(
             k.scroll_bar(
                 col()
@@ -734,23 +734,21 @@ fn build_sidebar_search_overlay(s: &AppState, k: &Kit, t: &ThemeTokens) -> Optio
                         stick_bottom: false,
                     })
                     .scroll_edge_fade(12.0)
-                    .padding(6.0)
-                    .gap(2.0)
+                    .padding(layout::MENU_PADDING)
+                    .gap(1.0)
                     .children(list_children),
             ),
         )
-        .child(el().w_full().h(1.0).fill(t.border_muted))
+        .child(hairline(t))
         .child(
             row()
                 .key("search-overlay-footer")
                 .w_full()
-                .h(34.0)
-                .px(14.0)
-                .gap(12.0)
+                .h(layout::PANE_HEADER_HEIGHT)
+                .pl(layout::SPACE_LG)
+                .pr(layout::SPACE_SM)
+                .gap(layout::SPACE_MD)
                 .center_y()
-                .corners([0.0, 0.0, 11.0, 11.0])
-                .continuous_corners()
-                .fill(t.panel_bg)
                 .child(
                     text(format!(
                         "↑↓ navigate · Enter open · {} quick jump · Esc close",
@@ -761,8 +759,7 @@ fn build_sidebar_search_overlay(s: &AppState, k: &Kit, t: &ThemeTokens) -> Optio
                 )
                 .child(spacer())
                 .child(
-                    Button::new("Close")
-                        .variant(ButtonVariant::Ghost)
+                    ghost_button("Close")
                         .control_size(ControlSize::Small)
                         .on_press_tx(|s: &mut AppState, _| {
                             s.shell_ui.search_overlay_open = false;
@@ -772,21 +769,22 @@ fn build_sidebar_search_overlay(s: &AppState, k: &Kit, t: &ThemeTokens) -> Optio
                 ),
         );
 
-    let card = k.elevate(
+    let card = dialog_sheet(
+        k,
+        t,
         col()
             .key("sidebar-search-overlay-card")
+            .role("dialog")
+            .label("Search")
             .w(600.0)
             .max_w(600.0)
             .max_h(520.0)
-            .padding(1.0)
-            .radius(crate::theme::layout::RADIUS_XL)
             .continuous_corners()
-            .fill(t.popover_bg)
-            .transition(motion.overlay_card_transition())
-            .motion_intent(motion.overshoot_intent())
             .child(inner),
-        &k.elevation.overlay,
-    );
+    )
+    .fill(t.popover_bg)
+    .transition(motion.overlay_card_transition())
+    .motion_intent(motion.overshoot_intent());
 
     Some(
         col()
@@ -795,7 +793,7 @@ fn build_sidebar_search_overlay(s: &AppState, k: &Kit, t: &ThemeTokens) -> Optio
             .fill(t.scrim)
             .items_center()
             .pt(72.0)
-            .px(16.0)
+            .px(layout::SPACE_LG)
             .transition(motion.scrim_transition())
             .modal(true, |s: &mut AppState| {
                 s.shell_ui.search_overlay_open = false;
@@ -803,6 +801,25 @@ fn build_sidebar_search_overlay(s: &AppState, k: &Kit, t: &ThemeTokens) -> Optio
             })
             .child(card),
     )
+}
+
+/// Headless snapshots only: the delete-chat confirmation for a sample title, so the dialog
+/// footer (secondary + danger buttons) can be rendered.
+fn push_scene_delete_dialog(k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
+    let footer = dialog_footer([
+        secondary_button("Cancel").build(k),
+        danger_button("Delete").build(k),
+    ]);
+    Dialog::new("delete-thread-dialog", "Delete chat permanently?")
+        .open(true)
+        .width(420.0)
+        .fit()
+        .child(padded_dialog_body(
+            Some("Delete \"Rune UI parity audit\"? All messages and artifacts in this chat will be removed."),
+            footer,
+            t,
+        ))
+        .build(k, layer);
 }
 
 fn push_delete_thread_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
@@ -820,30 +837,21 @@ fn push_delete_thread_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, lay
     let desc =
         format!("Delete \"{title}\"? All messages and artifacts in this chat will be removed.");
 
-    let footer = row()
-        .w_full()
-        .pt(4.0)
-        .gap(8.0)
-        .child(spacer())
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Ghost)
-                .on_press_tx(|s: &mut AppState, _| {
-                    s.shell_ui.pending_delete_thread_id = None;
-                })
-                .build(k),
-        )
-        .child(
-            Button::new("Delete")
-                .variant(ButtonVariant::Danger)
-                .on_press_tx(move |s: &mut AppState, _| {
-                    s.shell_ui.pending_delete_thread_id = None;
-                    s.dispatch(Action::Chat(ChatAction::DeleteThread(
-                        tid_for_confirm.clone(),
-                    )));
-                })
-                .build(k),
-        );
+    let footer = dialog_footer([
+        secondary_button("Cancel")
+            .on_press_tx(|s: &mut AppState, _| {
+                s.shell_ui.pending_delete_thread_id = None;
+            })
+            .build(k),
+        danger_button("Delete")
+            .on_press_tx(move |s: &mut AppState, _| {
+                s.shell_ui.pending_delete_thread_id = None;
+                s.dispatch(Action::Chat(ChatAction::DeleteThread(
+                    tid_for_confirm.clone(),
+                )));
+            })
+            .build(k),
+    ]);
 
     Dialog::new("delete-thread-dialog", "Delete chat permanently?")
         .open(true)
@@ -871,50 +879,26 @@ fn push_trash_entry_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
 
     let body = col()
         .w_full()
-        .gap(12.0)
-        .child(
-            el().w_full()
-                .px(10.0)
-                .py(8.0)
-                .radius(6.0)
-                .fill(t.elevated_bg)
-                .border(1.0, t.border_muted)
-                .child(
-                    text(full_path.clone())
-                        .font(t.code)
-                        .color(t.text_base)
-                        .wrap(),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .pt(4.0)
-                .gap(8.0)
-                .child(spacer())
-                .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press_tx(|s: &mut AppState, _| {
-                            s.shell_ui.pending_trash_entry = None;
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new("Move to Trash")
-                        .variant(ButtonVariant::Danger)
-                        .on_press_tx(move |s: &mut AppState, _| {
-                            s.shell_ui.pending_trash_entry = None;
-                            s.dispatch(Action::Native(NativeAction::TrashPath(full_path.clone())));
-                            s.dispatch(Action::Native(NativeAction::ListWorkspaceFiles {
-                                workspace_id: ws_confirm.clone(),
-                                dir: parent_dir.clone(),
-                            }));
-                        })
-                        .build(k)
-                        .key("trash-entry-confirm-btn"),
-                ),
-        );
+        .gap(layout::SPACE_MD)
+        .child(code_well(t, full_path.clone()))
+        .child(dialog_footer([
+            secondary_button("Cancel")
+                .on_press_tx(|s: &mut AppState, _| {
+                    s.shell_ui.pending_trash_entry = None;
+                })
+                .build(k),
+            danger_button("Move to Trash")
+                .on_press_tx(move |s: &mut AppState, _| {
+                    s.shell_ui.pending_trash_entry = None;
+                    s.dispatch(Action::Native(NativeAction::TrashPath(full_path.clone())));
+                    s.dispatch(Action::Native(NativeAction::ListWorkspaceFiles {
+                        workspace_id: ws_confirm.clone(),
+                        dir: parent_dir.clone(),
+                    }));
+                })
+                .build(k)
+                .key("trash-entry-confirm-btn"),
+        ]));
 
     Dialog::new("trash-entry-dialog", "Move to Trash")
         .open(true)
@@ -970,7 +954,7 @@ fn push_workflow_run_detail_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(status_pill_for(k, t, &run.status));
+        .child(status_badge_for(k, t, &run.status));
     if !started_rel.is_empty() {
         meta = meta.child(
             text(format!("Started {started_rel} ago"))
@@ -991,7 +975,7 @@ fn push_workflow_run_detail_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
 
     let body = col()
         .w_full()
-        .gap(12.0)
+        .gap(layout::SPACE_MD)
         .child(meta)
         .child(
             text(format!("Run ID: {}", run.id))
@@ -1006,22 +990,16 @@ fn push_workflow_run_detail_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
                     stick_bottom: false,
                 })
                 .scroll_edge_fade(12.0)
-                .padding(10.0)
-                .radius(8.0)
-                .fill(t.elevated_bg)
-                .border(1.0, t.border_muted)
+                .padding(layout::FIELD_PX)
+                .radius(layout::RADIUS_MD)
+                .fill(t.fill_soft)
                 .child(text(summary_text).font(t.body).color(t.text_base).wrap()),
         )
-        .child(
-            row().w_full().pt(4.0).child(spacer()).child(
-                Button::new("Close")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press_tx(|s: &mut AppState, _| {
-                        s.shell_ui.selected_workflow_run_id = None;
-                    })
-                    .build(k),
-            ),
-        );
+        .child(dialog_footer([secondary_button("Close")
+            .on_press_tx(|s: &mut AppState, _| {
+                s.shell_ui.selected_workflow_run_id = None;
+            })
+            .build(k)]));
 
     Dialog::new("workflow-run-detail-dialog", run.workflow_name.as_str())
         .open(true)

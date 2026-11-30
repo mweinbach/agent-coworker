@@ -10,10 +10,8 @@ use rune_kit::Kit;
 use crate::actions::{Action, SettingsAction};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
-use crate::views::settings::primitives::{
-    Section, SettingsRow, StatusTone, callout_banner, mini_switch, settings_page, status_pill,
-    theme_memo_sig,
-};
+use crate::views::base::{Banner, SettingRow, Tone, settings_switch, status_badge};
+use crate::views::settings::primitives::{Section, settings_page, theme_memo_sig};
 use crate::views::settings::shell::PageContent;
 
 /// Metadata for a known desktop feature flag.
@@ -134,35 +132,32 @@ struct FlagRowSpec<'a> {
 fn render_flag_row(spec: FlagRowSpec<'_>, k: &Kit, t: &ThemeTokens) -> El {
     let mut meta_parts: Vec<El> = Vec::new();
     if spec.packaged_forced_off {
-        meta_parts.push(status_pill(
-            "Disabled in packaged builds",
-            StatusTone::Neutral,
+        meta_parts.push(status_badge(
             k,
             t,
+            "Disabled in packaged builds",
+            Tone::Neutral,
         ));
     }
     if spec.restart_required {
-        meta_parts.push(status_pill("Restart required", StatusTone::Warning, k, t));
+        meta_parts.push(status_badge(k, t, "Restart required", Tone::Warning));
     }
     if spec.overridden {
-        meta_parts.push(status_pill("Override active", StatusTone::Neutral, k, t));
+        meta_parts.push(status_badge(k, t, "Override active", Tone::Neutral));
     }
 
     let enabled = spec.enabled;
     let toggle_id = spec.id.clone();
-    let toggle = mini_switch(
-        enabled,
-        spec.label,
-        spec.disabled,
-        move |s: &mut AppState| {
+    let toggle = settings_switch(enabled, spec.label)
+        .disabled(spec.disabled)
+        .on_toggle(move |s: &mut AppState| {
             let next = !enabled;
             s.dispatch(Action::Settings(SettingsAction::SetFeatureFlag {
                 flag_id: toggle_id.clone(),
                 enabled: next,
             }));
-        },
-        k,
-    );
+        })
+        .build(k);
 
     let control = row()
         .items_center()
@@ -170,7 +165,7 @@ fn render_flag_row(spec: FlagRowSpec<'_>, k: &Kit, t: &ThemeTokens) -> El {
         .children(meta_parts)
         .child(toggle);
 
-    SettingsRow::new(spec.label)
+    SettingRow::new(spec.label)
         .description(spec.description)
         .meta(format!("Flag key: {}", spec.id))
         .control(control)
@@ -202,12 +197,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .hash(&mut h);
 
     let body = memo("settings-experiments-body", h.finish(), || {
-        let banner = callout_banner(
-            StatusTone::Neutral,
-            "Experimental flags change desktop surface availability. Flags marked Restart required take full effect after relaunch.",
-            k,
-            t,
-        );
+        let banner = Banner::new(Tone::Neutral, "Experimental flags change desktop surface availability. Flags marked Restart required take full effect after relaunch.").build(k, t);
 
         let known_rows: Vec<El> = KNOWN_FEATURE_FLAGS
             .iter()
@@ -284,7 +274,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                         "{} experimental flags configured",
                         KNOWN_FEATURE_FLAGS.len()
                     ))
-                    .font(k.ty.small)
+                    .font(t.body)
                     .color(t.text_faint),
                 ),
             );

@@ -1,26 +1,39 @@
-//! Read-only side drawer inspecting a spawned child subagent's live or historical run feed.
+//! The subagent detail view: a read-only side drawer for one spawned child agent. A back chevron
+//! and the agent's title head it; then the prompt it was started with (a soft card of markdown,
+//! clamped to a few lines with a fade and "Show more"), a quiet "Model …" metadata line, and the
+//! agent's own transcript with its trace in the same style as the main feed.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
 
-use rune::{El, col, icon, memo, row, spacer, text};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
+use rune::{Cursor, El, col, icon, memo, row, spacer, text};
+use rune_kit::Kit;
 
 use crate::actions::{Action, ChatAction};
-use crate::state::{AppState, FeedItem, ThreadAgentSummary};
-use crate::theme::ThemeTokens;
+use crate::state::{AppState, FeedItem, FeedMessageRole, ThreadAgentSummary};
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::ToolbarButton;
+use crate::views::base::trace::BACK_CHEVRON;
 
+use super::activity::extract_child_agent_ref;
 use super::attachments::shared_waker_image_cache;
-use super::components::{StatusPresentation, status_pill_from, status_presentation};
+use super::components::{StatusPresentation, status_presentation};
 use super::feed::{ChatFeedProps, FeedSource, build_chat_feed, compute_feed_surface_version};
 use super::icons;
-use super::model::is_active_child_agent;
+use super::markdown::{MarkdownHooks, desktop_markdown};
+use super::model::{StepKind, agent_prompt, is_active_child_agent, step_kind};
 
 static EMPTY_ERRORS: LazyLock<HashMap<String, String>> = LazyLock::new(HashMap::new);
 
-/// Builds the subagent transcript drawer when `AppState::agent_viewer` is active.
+/// Height the prompt card's text is clamped to until "Show more".
+const PROMPT_CLAMP_HEIGHT: f32 = 160.0;
+/// Prompts longer than this (characters or lines) clamp; shorter ones show whole.
+const PROMPT_CLAMP_CHARS: usize = 320;
+const PROMPT_CLAMP_LINES: usize = 5;
+
+/// Builds the subagent detail drawer when `AppState::agent_viewer` is active.
 pub fn build_agent_run_drawer(
     s: &AppState,
     k: &Kit,
@@ -49,6 +62,13 @@ pub fn build_agent_run_drawer(
     let is_active = agent.is_some_and(is_active_child_agent)
         || child_rt.is_some_and(|r| r.streaming || r.active_turn_id.is_some());
     let is_hydrating = child_rt.is_some_and(|r| r.hydrating) || (is_active && raw_feed.is_empty());
+    let prompt = rt
+        .and_then(|r| find_agent_prompt(&r.feed, &r.agents, &viewer.agent_id))
+        .or_else(|| first_user_message(raw_feed));
+    let prompt_open = s.chat_ui.expanded_agent_prompts.contains(&viewer.agent_id);
+    let model_name = agent
+        .and_then(|a| a.model.as_deref())
+        .map(|id| model_display_name(s, id));
     let overlay_w = chat_view_width
         .filter(|&w| w < 820.0)
         .map(|w| (w - 32.0).clamp(280.0, 432.0));
@@ -76,72 +96,73 @@ pub fn build_agent_run_drawer(
 
     let build_drawer = || {
         let status = resolve_agent_status(agent, is_active);
-        let subtitle = format_agent_metadata(agent);
-
-        let close_btn = IconButton::new(k.glyph.close)
-            .variant(IconButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .label("Close subagent viewer")
-            .on_press(|s: &mut AppState| {
+        let back = ToolbarButton::new(&BACK_CHEVRON, "Close subagent viewer")
+            .on_click(|s: &mut AppState| {
                 s.dispatch(Action::Chat(ChatAction::CloseAgentViewer));
             })
-            .build(k)
+            .build(k, t)
             .key("agent-viewer-close");
-
-        let mut header = col()
+        let header = row()
             .key("agent-viewer-header")
             .w_full()
+            .min_w(0.0)
+            .center_y()
             .gap(6.0)
-            .px(16.0)
-            .py(12.0)
-            .border_sides([0.0, 0.0, 1.0, 0.0], t.border_muted)
+            .px(10.0)
+            .h(layout::PANE_HEADER_HEIGHT + 8.0)
+            .child(back)
             .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .child(icon(&icons::BOT, 15.0).color(t.accent))
-                    .child(
-                        text(title.clone())
-                            .font(k.ty.body_medium)
-                            .color(t.text_base)
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(status_pill_from(k, t, status))
-                    .child(close_btn),
-            );
-
-        if let Some(meta) = subtitle {
-            header = header.child(
-                text(meta)
-                    .font(k.ty.text_xsmall)
-                    .color(t.text_muted)
+                text(title.clone())
+                    .role("heading")
+                    .font(t.body_lg)
+                    .color(t.text_base)
                     .truncate()
-                    .w_full(),
+                    .grow(1.0)
+                    .min_w(0.0),
             );
-        }
 
+        let mut intro = col()
+            .key("agent-viewer-intro")
+            .w_full()
+            .min_w(0.0)
+            .gap(layout::SPACE_MD)
+            .px(layout::SPACE_LG)
+            .pt(layout::SPACE_XS)
+            .pb(layout::SPACE_SM);
+        if let Some(prompt) = prompt {
+            intro = intro.child(build_prompt_card(
+                s,
+                k,
+                t,
+                &viewer.agent_id,
+                prompt,
+                prompt_open,
+                workspace_id,
+                workspace_path,
+            ));
+        }
+        intro = intro.child(
+            text(format_agent_metadata(agent, &status, model_name.as_deref()))
+                .key("agent-viewer-meta")
+                .font(t.body)
+                .color(t.text_muted)
+                .truncate()
+                .w_full(),
+        );
         if let Some(err) = agent
             .and_then(|a| a.error.as_deref())
             .map(str::trim)
             .filter(|e| !e.is_empty())
         {
-            header = header.child(
+            intro = intro.child(
                 row()
                     .w_full()
                     .items_start()
-                    .gap(8.0)
-                    .px(10.0)
-                    .py(8.0)
-                    .radius(8.0)
-                    .fill(k.alpha(t.danger, 0.10))
-                    .border(1.0, k.alpha(t.danger, 0.28))
-                    .child(icon(&icons::ALERT, 13.0).color(t.danger).mt(2.0))
+                    .gap(layout::SPACE_SM)
+                    .child(icon(&icons::ALERT, 14.0).color(t.danger).mt(3.0))
                     .child(
                         text(err.to_string())
-                            .font(k.ty.text_xsmall)
+                            .font(t.body)
                             .color(t.danger)
                             .wrap()
                             .grow(1.0)
@@ -150,22 +171,18 @@ pub fn build_agent_run_drawer(
             );
         }
 
-        let body = if raw_feed.is_empty() && !is_active && !is_hydrating {
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .items_center()
-                .justify_center()
-                .padding(24.0)
-                .gap(8.0)
-                .child(icon(&icons::BOT, 22.0).color(t.text_faint))
-                .child(
-                    text("No messages recorded for this subagent yet.")
-                        .font(k.ty.ui)
-                        .color(t.text_muted),
-                )
-                .child(spacer())
+        let body = if raw_feed.is_empty() {
+            intro = intro.child(
+                text(if is_hydrating && !is_active {
+                    "Loading activity…"
+                } else {
+                    "No activity yet"
+                })
+                .key("agent-viewer-empty")
+                .font(t.body)
+                .color(t.text_muted),
+            );
+            spacer()
         } else {
             build_chat_feed(s, k, t, &feed_props)
         };
@@ -180,6 +197,7 @@ pub fn build_agent_run_drawer(
             })
             .border_sides([0.0, 0.0, 0.0, 1.0], t.border_muted)
             .child(header)
+            .child(intro)
             .child(body);
         drawer = if let Some(w) = overlay_w {
             drawer.w(w).border(1.0, t.border_strong)
@@ -204,11 +222,119 @@ pub fn build_agent_run_drawer(
                 overlay_w.map(f32::to_bits),
             )
                 .hash(&mut h);
+            (prompt, prompt_open, &model_name).hash(&mut h);
             memo("agent-run-viewer", h.finish(), build_drawer)
         }
         None => build_drawer().key("agent-run-viewer"),
     };
     Some(drawer)
+}
+
+/// The prompt card: soft gray, rounded, markdown; a long prompt is clamped to a few lines that
+/// fade out above a "Show more" toggle.
+#[allow(clippy::too_many_arguments)]
+fn build_prompt_card(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    agent_id: &str,
+    prompt: &str,
+    open: bool,
+    workspace_id: Option<&str>,
+    workspace_path: Option<&str>,
+) -> El {
+    let long =
+        prompt.chars().count() > PROMPT_CLAMP_CHARS || prompt.lines().count() > PROMPT_CLAMP_LINES;
+    let md = desktop_markdown(
+        k,
+        t,
+        prompt,
+        &format!("agent-prompt:{agent_id}"),
+        false,
+        false,
+        s.effective_reduce_motion(),
+        workspace_id,
+        workspace_path,
+        &[],
+        None,
+        MarkdownHooks::default(),
+    );
+    let mut text_box = col().key("prompt-text").w_full().min_w(0.0).child(md);
+    if long && !open {
+        text_box = text_box
+            .max_h(PROMPT_CLAMP_HEIGHT)
+            .clip_fade(0.0, 0.0, 0.0, 40.0);
+    }
+    let mut card = col()
+        .key("agent-viewer-prompt")
+        .w_full()
+        .min_w(0.0)
+        .gap(layout::SPACE_SM)
+        .px(layout::SPACE_LG)
+        .py(14.0)
+        .radius(layout::RADIUS_LG)
+        .fill(t.fill_soft)
+        .child(text_box);
+    if long {
+        let toggle_id = agent_id.to_string();
+        let toggle = text(if open { "Show less" } else { "Show more" })
+            .key("prompt-toggle")
+            .font(k.ty.ui_medium)
+            .color(t.text_base)
+            .role("button")
+            .expanded(open)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut AppState| {
+                if !s.chat_ui.expanded_agent_prompts.remove(&toggle_id) {
+                    s.chat_ui.expanded_agent_prompts.insert(toggle_id.clone());
+                }
+            });
+        card = card.child(toggle);
+    }
+    card
+}
+
+/// The prompt the parent thread started `agent_id` with, from its spawning tool call.
+fn find_agent_prompt<'a>(
+    feed: &'a [FeedItem],
+    agents: &[ThreadAgentSummary],
+    agent_id: &str,
+) -> Option<&'a str> {
+    feed.iter().rev().find_map(|item| match item {
+        FeedItem::Tool {
+            tool_name,
+            input,
+            output,
+            ..
+        } if step_kind(tool_name) == StepKind::Subagent => {
+            let (id, _) = extract_child_agent_ref(tool_name, input, output.as_ref(), agents)?;
+            (id == agent_id).then(|| agent_prompt(input)).flatten()
+        }
+        _ => None,
+    })
+}
+
+/// The first user message of the agent's own transcript: its prompt when no spawning call
+/// recorded one.
+fn first_user_message(feed: &[FeedItem]) -> Option<&str> {
+    feed.iter().find_map(|item| match item {
+        FeedItem::Message {
+            role: FeedMessageRole::User,
+            content,
+            ..
+        } if !content.trim().is_empty() => Some(content.as_str()),
+        _ => None,
+    })
+}
+
+/// A model's catalog name ("Claude Sonnet 4.5"), or its id when the catalog doesn't list it.
+fn model_display_name(s: &AppState, model_id: &str) -> String {
+    s.provider_catalog
+        .iter()
+        .flat_map(|p| p.models.iter())
+        .find(|m| m.id == model_id)
+        .map_or_else(|| model_id.to_string(), |m| m.name.clone())
 }
 
 fn resolve_agent_title(viewer_title: &str, agent: Option<&ThreadAgentSummary>) -> String {
@@ -249,32 +375,40 @@ fn resolve_agent_status(agent: Option<&ThreadAgentSummary>, is_active: bool) -> 
     )
 }
 
-fn format_agent_metadata(agent: Option<&ThreadAgentSummary>) -> Option<String> {
-    let a = agent?;
-    let mut parts = Vec::new();
-    if let Some(role) = a.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(role.to_string());
+/// The quiet metadata line: status, "Model …", role, depth and usage.
+fn format_agent_metadata(
+    agent: Option<&ThreadAgentSummary>,
+    status: &StatusPresentation,
+    model_name: Option<&str>,
+) -> String {
+    let mut parts = vec![status.label.clone()];
+    if let Some(model) = model_name.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("Model {model}"));
     }
-    if a.depth > 0 {
-        parts.push(format!("depth {}", a.depth));
+    if let Some(a) = agent {
+        if let Some(role) = a.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(role.to_string());
+        }
+        if a.depth > 0 {
+            parts.push(format!("depth {}", a.depth));
+        }
+        if let Some(usage) = a
+            .usage_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(usage.to_string());
+        }
     }
-    if let Some(model) = a.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(model.to_string());
-    }
-    if let Some(usage) = a
-        .usage_label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        parts.push(usage.to_string());
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    parts.join(" · ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::ToolRunStatus;
+    use serde_json::json;
 
     #[test]
     fn resolve_agent_metadata_and_status_handles_running_and_completed() {
@@ -288,10 +422,11 @@ mod tests {
             usage_label: Some("4.2k tok".into()),
             ..Default::default()
         };
-        assert_eq!(resolve_agent_status(Some(&running), true).label, "Running");
+        let status = resolve_agent_status(Some(&running), true);
+        assert_eq!(status.label, "Running");
         assert_eq!(
-            format_agent_metadata(Some(&running)).as_deref(),
-            Some("explorer · depth 1 · gpt-5 · 4.2k tok")
+            format_agent_metadata(Some(&running), &status, Some("GPT-5")),
+            "Running · Model GPT-5 · explorer · depth 1 · 4.2k tok"
         );
 
         let done = ThreadAgentSummary {
@@ -300,5 +435,29 @@ mod tests {
             ..running
         };
         assert_eq!(resolve_agent_status(Some(&done), false).label, "Completed");
+    }
+
+    #[test]
+    fn agent_prompt_comes_from_the_spawning_tool_call() {
+        let feed = vec![FeedItem::Tool {
+            id: "t1".into(),
+            tool_name: "spawn_agent".into(),
+            title: None,
+            call_id: None,
+            status: ToolRunStatus::Completed,
+            input: json!({ "prompt": "Migrate the shell views." }),
+            output: Some(json!({ "agentId": "sub-1" })),
+            error: None,
+            diff: None,
+            streaming: false,
+            timestamp_ms: 1,
+            completed_at_ms: None,
+            output_truncated: false,
+        }];
+        assert_eq!(
+            find_agent_prompt(&feed, &[], "sub-1"),
+            Some("Migrate the shell views.")
+        );
+        assert_eq!(find_agent_prompt(&feed, &[], "sub-2"), None);
     }
 }

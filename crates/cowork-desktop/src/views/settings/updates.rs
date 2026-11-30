@@ -4,14 +4,16 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use rune::{El, col, memo, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, Progress};
+use rune_kit::{Kit, Markdown, Progress};
 
 use crate::actions::{Action, SettingsAction, ShellAction};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
+use crate::views::base::{
+    Banner, SettingRow, Tone, primary_button, secondary_button, status_badge,
+};
 use crate::views::settings::primitives::{
-    Section, SettingsRow, StatusTone, callout_banner, format_byte_size, settings_page, status_pill,
-    theme_memo_sig,
+    Section, format_byte_size, settings_page, theme_memo_sig,
 };
 use crate::views::settings::shell::PageContent;
 
@@ -22,24 +24,24 @@ pub fn is_allowed_release_link(raw_url: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn updater_status_meta(status: &str, is_packaged: bool) -> (&'static str, StatusTone) {
+pub(super) fn updater_status_meta(status: &str, is_packaged: bool) -> (&'static str, Tone) {
     match status {
-        "checking" => ("Checking", StatusTone::Neutral),
-        "available" => ("Update available", StatusTone::Warning),
-        "downloading" => ("Downloading", StatusTone::Neutral),
-        "downloaded" => ("Ready to install", StatusTone::Success),
-        "up-to-date" | "not-available" => ("Up to date", StatusTone::Success),
+        "checking" => ("Checking", Tone::Neutral),
+        "available" => ("Update available", Tone::Warning),
+        "downloading" => ("Downloading", Tone::Neutral),
+        "downloaded" => ("Ready to install", Tone::Success),
+        "up-to-date" | "not-available" => ("Up to date", Tone::Success),
         "disabled" => (
             if is_packaged {
                 "Unavailable"
             } else {
                 "Not available in dev mode"
             },
-            StatusTone::Neutral,
+            Tone::Neutral,
         ),
-        "unavailable" => ("Unavailable", StatusTone::Neutral),
-        "error" => ("Error", StatusTone::Danger),
-        _ => ("Idle", StatusTone::Neutral),
+        "unavailable" => ("Unavailable", Tone::Neutral),
+        "error" => ("Error", Tone::Danger),
+        _ => ("Idle", Tone::Neutral),
     }
 }
 
@@ -52,13 +54,11 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let is_disabled = status == "disabled" || status == "unavailable";
     let (status_label, status_tone) = updater_status_meta(status, is_packaged);
 
-    let check_btn = Button::new(if status == "checking" {
+    let check_btn = secondary_button(if status == "checking" {
         "Checking..."
     } else {
         "Check for updates"
     })
-    .variant(ButtonVariant::Outline)
-    .control_size(ControlSize::Regular)
     .disabled(is_busy || is_disabled)
     .on_press(|s: &mut AppState| {
         s.dispatch(Action::Settings(SettingsAction::CheckUpdates));
@@ -69,9 +69,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let mut header_actions = Vec::new();
     if status == "available" {
         header_actions.push(
-            Button::new("Download update")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
+            primary_button("Download update")
                 .on_press(|s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::DownloadUpdate));
                 })
@@ -79,9 +77,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         );
     } else if status == "downloaded" {
         header_actions.push(
-            Button::new("Restart to update")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
+            primary_button("Restart to update")
                 .on_press(|s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::QuitAndInstallUpdate));
                 })
@@ -116,7 +112,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .as_deref()
             .filter(|msg| !msg.trim().is_empty())
         {
-            blocks.push(callout_banner(StatusTone::Danger, err, k, t));
+            blocks.push(Banner::new(Tone::Danger, err).build(k, t));
         }
 
         let current_version = if updater.current_version.trim().is_empty() {
@@ -146,17 +142,15 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             None => "Automatic updates check release channels when packaged.".to_string(),
         };
 
-        let version_row = SettingsRow::new(format!("Cowork Desktop v{current_version}"))
+        let version_row = SettingRow::new(format!("Cowork Desktop v{current_version}"))
             .description(build_mode)
-            .control(status_pill(status_label, status_tone, k, t))
+            .control(status_badge(k, t, status_label, status_tone))
             .build(k, t);
 
         let mut install_control = row().items_center().gap(8.0);
         if status == "available" {
             install_control = install_control.child(
-                Button::new("Download update")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Regular)
+                secondary_button("Download update")
                     .on_press(|s: &mut AppState| {
                         s.dispatch(Action::Settings(SettingsAction::DownloadUpdate));
                     })
@@ -164,9 +158,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             );
         } else if status == "downloaded" {
             install_control = install_control.child(
-                Button::new("Restart & Install")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Regular)
+                secondary_button("Restart & Install")
                     .on_press(|s: &mut AppState| {
                         s.dispatch(Action::Settings(SettingsAction::QuitAndInstallUpdate));
                     })
@@ -181,12 +173,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 } else {
                     "No pending restart"
                 })
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_muted),
             );
         }
 
-        let mut channel_row = SettingsRow::new("Release status")
+        let mut channel_row = SettingRow::new("Release status")
             .description(available_detail)
             .control(install_control);
 
@@ -246,7 +238,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let mut md_h = DefaultHasher::new();
             (theme_sig, notes).hash(&mut md_h);
             let notes_md = memo("updates-release-notes-md", md_h.finish(), || {
-                rune::el().w_full().px(16.0).py(14.0).child(
+                rune::el().w_full().py(14.0).child(
                     Markdown::new(notes)
                         .selectable(true)
                         .on_link(|s: &mut AppState, url| {

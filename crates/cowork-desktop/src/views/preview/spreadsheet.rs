@@ -8,15 +8,13 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rune::{Align, El, ScrollSpec, col, el, icon, memo, row, text};
-use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Cell, ControlSize, Kit, SegmentedControl, Table,
-    TableColumn, TableStyle,
-};
+use rune_kit::{Cell, ControlSize, Kit, SegmentedControl, Table, TableColumn, TableStyle};
 
 use super::decoder::looks_numeric_text;
 use super::state::{SpreadsheetCellAlign, SpreadsheetPreviewData, SpreadsheetSheetData};
 use crate::state::{AppState, FilePreviewState};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base;
 use crate::views::chat::icons;
 
 const ROW_INDEX_COL_ID: &str = "__row";
@@ -304,25 +302,23 @@ fn render_spreadsheet_preview_inner(
     let mut meta_bar = row()
         .key("spreadsheet-preview-meta")
         .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(8.0)
+        .min_h(layout::PANE_HEADER_HEIGHT)
+        .pl(layout::SPACE_LG)
+        .pr(layout::SPACE_SM)
+        .py(4.0)
+        .gap(layout::SPACE_SM)
         .center_y()
-        .child(icon(&icons::SPREADSHEET, 14.0).color(t.text_muted))
-        .child(
-            Badge::new(data.format.as_str())
-                .variant(BadgeVariant::Subtle)
-                .build(k),
-        )
+        .child(icon(&icons::SPREADSHEET, layout::ICON_SM).color(t.text_muted))
+        .child(base::soft_badge(k, t, data.format.as_str()))
         .child(
             text(dim_summary)
-                .font(t.caption)
+                .font(t.body)
                 .color(t.text_muted)
                 .truncate(),
         )
         .child(
             text(preview.path.as_str())
-                .font(t.caption)
+                .font(t.ui_small)
                 .color(t.text_faint)
                 .truncate()
                 .grow(1.0)
@@ -331,15 +327,15 @@ fn render_spreadsheet_preview_inner(
 
     if data.format == "CSV" && preview.content.is_some() {
         let mode_idx = usize::from(s.preview_ui.raw_csv_mode);
-        meta_bar = meta_bar.child(
+        meta_bar = meta_bar.child(base::segmented_control(
             SegmentedControl::new(&["Table", "Raw"], Some(mode_idx))
                 .label("CSV view mode")
                 .fit()
                 .on_pick(|s: &mut AppState, idx, _tx| {
                     s.preview_ui.raw_csv_mode = idx == 1;
-                })
-                .build(k),
-        );
+                }),
+            k,
+        ));
     }
 
     let mut root = col()
@@ -349,7 +345,7 @@ fn render_spreadsheet_preview_inner(
         .shrink()
         .min_h(0.0)
         .child(meta_bar)
-        .child(el().w_full().h(1.0).fill(t.border_muted));
+        .child(base::hairline(t));
 
     if let Some(warning_msg) = build_cap_notice(preview, data, active_sheet) {
         root = root
@@ -357,12 +353,12 @@ fn render_spreadsheet_preview_inner(
                 row()
                     .key("spreadsheet-preview-cap-banner")
                     .w_full()
-                    .px(12.0)
+                    .px(layout::SPACE_LG)
                     .py(6.0)
                     .gap(8.0)
                     .center_y()
-                    .fill(t.warning.alpha(if t.dark { 0.14 } else { 0.10 }))
-                    .child(icon(&icons::ALERT, 13.0).color(t.warning))
+                    .fill(base::Tone::Warning.fill(k, t))
+                    .child(icon(&icons::ALERT, layout::ICON_SM).color(t.warning))
                     .child(
                         text(warning_msg)
                             .font(t.caption)
@@ -372,7 +368,7 @@ fn render_spreadsheet_preview_inner(
                             .min_w(0.0),
                     ),
             )
-            .child(el().w_full().h(1.0).fill(t.border_muted));
+            .child(base::hairline(t));
     }
 
     if let Some(CachedCsvLines {
@@ -460,17 +456,16 @@ fn render_spreadsheet_preview_inner(
 
         for (idx, sheet) in data.sheets.iter().enumerate() {
             let selected = idx == active_idx;
-            let btn = Button::new(sheet.name.clone())
-                .variant(if selected {
-                    ButtonVariant::Outline
-                } else {
-                    ButtonVariant::GhostMuted
-                })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut AppState| {
-                    s.preview_ui.select_sheet(idx);
-                })
-                .build(k);
+            let btn = if selected {
+                base::secondary_button(sheet.name.clone())
+            } else {
+                base::quiet_button(sheet.name.clone())
+            }
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut AppState| {
+                s.preview_ui.select_sheet(idx);
+            })
+            .build(k);
             tabs_row = tabs_row.child(el().key(format!("sheet-tab-{idx}")).child(btn));
         }
 
@@ -486,9 +481,7 @@ fn render_spreadsheet_preview_inner(
             );
         }
 
-        root = root
-            .child(el().w_full().h(1.0).fill(t.border_muted))
-            .child(tabs_row);
+        root = root.child(base::hairline(t)).child(tabs_row);
     }
 
     root

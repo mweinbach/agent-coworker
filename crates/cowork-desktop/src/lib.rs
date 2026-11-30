@@ -168,6 +168,7 @@ static SCENES: &[SceneEntry] = &[
     ("quick-chat", scene_quick_chat),
     ("utility", scene_utility),
     ("tasks", scene_tasks),
+    ("primitives", scene_primitives),
 ];
 
 fn apply_scene_env_overrides(state: &mut AppState) {
@@ -209,9 +210,14 @@ fn scene_dark(state: &mut AppState) {
 
 /// The Settings surface. `COWORK_SCENE_SETTINGS_PAGE` names a page other than the default
 /// Models page by its route segment (for example `desktop` or `behavior`); an unknown or empty
-/// segment falls back to Models.
+/// segment falls back to Models. With `COWORK_SCENE_SEED` set (any value), the `chat-demo`
+/// workspace, threads and providers are seeded first, so workspace-gated pages (Models,
+/// Subagents, Tool Access) render populated lists instead of "open a workspace first".
 fn scene_settings(state: &mut AppState) {
     apply_scene_env_overrides(state);
+    if std::env::var("COWORK_SCENE_SEED").is_ok() {
+        scene_chat_demo(state);
+    }
     let requested = std::env::var("COWORK_SCENE_SETTINGS_PAGE").unwrap_or_default();
     state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
         SettingsPageId::from_route_segment(&requested),
@@ -225,11 +231,21 @@ fn scene_tasks(state: &mut AppState) {
     state.dispatch(Action::Navigate(NavAction::OpenView(ViewId::Task)));
 }
 
+/// The base primitive gallery (`views::base::gallery`): every primitive in its states, for
+/// comparing against the Claude reference screenshots. Only this scene routes there.
+fn scene_primitives(state: &mut AppState) {
+    apply_scene_env_overrides(state);
+    views::base::gallery::activate();
+}
+
 fn scene_chat(state: &mut AppState) {
     apply_scene_env_overrides(state);
     state.dispatch(Action::Navigate(NavAction::OpenView(ViewId::Chat)));
 }
 
+/// A populated chat: a user prompt, a long activity trace split by interim notes, a final
+/// reply, generative UI and a pending approval. `COWORK_SCENE_POPUP` opens a composer popover;
+/// `COWORK_SCENE_TRACE` sets the trace's state (see [`apply_scene_trace`]).
 fn scene_chat_demo(state: &mut AppState) {
     apply_scene_env_overrides(state);
     state.provider_catalog = vec![
@@ -340,69 +356,6 @@ fn scene_chat_demo(state: &mut AppState) {
             streaming: false,
             timestamp_ms: 1_700_000_005_000,
         },
-        state::FeedItem::Reasoning {
-            id: "reason-1".to_string(),
-            content: "**Evaluating the patch** The submit button still uses the older cool accent, while the surrounding composer tokens are warm.\n\n**Inspecting contrast** I'm checking the light and dark token pairs before deciding whether the CTA change is purely semantic.".to_string(),
-            mode: "summary".to_string(),
-            streaming: false,
-            timestamp_ms: 1_700_000_010_000,
-        },
-        state::FeedItem::Tool {
-            id: "tool-read-1".to_string(),
-            tool_name: "read_file".to_string(),
-            title: Some("Read theme.rs".to_string()),
-            call_id: Some("call-1".to_string()),
-            status: state::ToolRunStatus::Completed,
-            input: serde_json::json!({ "path": "crates/cowork-desktop/src/theme.rs" }),
-            output: Some(serde_json::json!({ "lines": 341 })),
-            error: None,
-            diff: None,
-            streaming: false,
-            timestamp_ms: 1_700_000_012_000,
-            completed_at_ms: Some(1_700_000_013_000),
-            output_truncated: false,
-        },
-        state::FeedItem::Tool {
-            id: "tool-agent-1".to_string(),
-            tool_name: "spawn_agent".to_string(),
-            title: Some("Run reviewer subagent".to_string()),
-            call_id: Some("call-agent-1".to_string()),
-            status: state::ToolRunStatus::Completed,
-            input: serde_json::json!({ "agentId": "sub-rev-1", "name": "reviewer" }),
-            output: Some(serde_json::json!({ "agentId": "sub-rev-1", "summary": "Tokens look consistent." })),
-            error: None,
-            diff: None,
-            streaming: false,
-            timestamp_ms: 1_700_000_014_000,
-            completed_at_ms: Some(1_700_000_016_000),
-            output_truncated: false,
-        },
-        state::FeedItem::Tool {
-            id: "tool-diff-1".to_string(),
-            tool_name: "apply_patch".to_string(),
-            title: Some("Update primary CTA color".to_string()),
-            call_id: Some("call-2".to_string()),
-            status: state::ToolRunStatus::Completed,
-            input: serde_json::json!({ "path": "crates/cowork-desktop/src/theme.rs" }),
-            output: None,
-            error: None,
-            diff: Some(
-                concat!(
-                    "--- a/crates/cowork-desktop/src/theme.rs\n",
-                    "+++ b/crates/cowork-desktop/src/theme.rs\n",
-                    "@@ -282,2 +282,4 @@\n",
-                    "     kit.c.bg_accent = tok.accent;\n",
-                    "+    kit.c.bg_contrast = tok.cta_bg;\n",
-                    "+    kit.c.bg_icon_button_contrast = tok.send_bg;\n",
-                    "     kit.c.submit_fg = tok.send_on;\n",
-                )
-                .to_string(),
-            ),
-            streaming: false,
-            timestamp_ms: 1_700_000_018_000,
-            completed_at_ms: Some(1_700_000_019_000),
-            output_truncated: false,
-        },
         state::FeedItem::Message {
             id: "msg-asst-1".to_string(),
             role: state::FeedMessageRole::Assistant,
@@ -434,6 +387,8 @@ fn scene_chat_demo(state: &mut AppState) {
         streaming: false,
         timestamp_ms: 1_700_000_028_000,
     });
+    // The turn's activity trace sits between the prompt and the final reply.
+    rt.feed.splice(1..1, trace_demo_steps());
     rt.sync_item_revs();
     rt.pending_interactions
         .push(state::ChatInteraction::CommandApproval {
@@ -477,6 +432,7 @@ fn scene_chat_demo(state: &mut AppState) {
     state.dispatch(Action::Navigate(NavAction::OpenThread(
         "th-demo".to_string(),
     )));
+    apply_scene_trace(state);
     if let Ok(popup) = std::env::var("COWORK_SCENE_POPUP") {
         state
             .workspace_socket_by_id
@@ -609,6 +565,393 @@ fn scene_chat_demo(state: &mut AppState) {
             }
             _ => {}
         }
+    }
+}
+
+/// A small teal PNG the trace fixture uses as a read image and a tool image.
+const DEMO_TEAL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAUAAAADICAIAAAAWZq/8AAABvUlEQVR42u3TQQkAAAgEwYtgXj9WN4QvYWASLGyqB3gqEoCBAQMDBgYDAwYGDAwYGAwMGBgwMBgYMDBgYMDAYGDAwICBAQODgQEDAwYGAwMGBgwMGBgMDBgYMDBgYDAwYGDAwGBgwMCAgQEDg4EBAwMGBgOrAAYGDAwYGAwMGBgwMGBgMDBgYMDAYGDAwICBAQODgQEDAwYGDAwGBgwMGBgMDBgYMDBgYDAwYGDAwICBwcCAgQEDg4EBAwMGBgwMBgYMDBgYDAwYGDAwYGAwMGBgwMCAgcHAgIEBA4OBAQMDBgYMDAYGDAwYGDAwGBgwMGBgMDBgYMDAgIHBwICBAQMDBgYDAwYGDAwGBgwMGBgwMBgYMDBgYDAwYGDAwICBwcCAgQEDAwYGAwMGBgwMBgYMDBgYMDAYGDAwYGDAwGBgwMCAgcHAgIEBAwMGBgMDBgYMDAZWAQwMGBgwMBgYMDBgYMDAYGDAwICBwcCAgQEDAwYGAwMGBgwMGBgMDBgYMDAYGDAwYGDAwGBgwMCAgQEDg4EBAwMGBgMDBgYMDBgYDAwYGDAwGBgwMGBgwMBgYMDAgIEBA4OBAQMDFwvs+NkfgrJRWAAAAABJRU5ErkJggg==";
+
+fn demo_tool(
+    id: &str,
+    tool_name: &str,
+    status: state::ToolRunStatus,
+    input: serde_json::Value,
+    output: Option<serde_json::Value>,
+    timestamp_ms: i64,
+) -> state::FeedItem {
+    state::FeedItem::Tool {
+        id: id.to_string(),
+        tool_name: tool_name.to_string(),
+        title: None,
+        call_id: Some(format!("call-{id}")),
+        status,
+        input,
+        output,
+        error: None,
+        diff: None,
+        streaming: false,
+        timestamp_ms,
+        completed_at_ms: Some(timestamp_ms + 900),
+        output_truncated: false,
+    }
+}
+
+fn demo_text(id: &str, role: state::FeedMessageRole, content: &str, ts: i64) -> state::FeedItem {
+    state::FeedItem::Message {
+        id: id.to_string(),
+        role,
+        content: content.to_string(),
+        client_message_id: None,
+        attachments: Vec::new(),
+        references: Vec::new(),
+        citations: Vec::new(),
+        streaming: false,
+        timestamp_ms: ts,
+    }
+}
+
+fn demo_reasoning(id: &str, content: &str, ts: i64) -> state::FeedItem {
+    state::FeedItem::Reasoning {
+        id: id.to_string(),
+        content: content.to_string(),
+        mode: "summary".to_string(),
+        streaming: false,
+        timestamp_ms: ts,
+    }
+}
+
+/// The `chat-demo` turn's activity: reasoning, reads (one of an image), a command with output,
+/// a failed plan update, edits and new files with diffs, and a subagent, split into trace groups
+/// by short interim assistant notes. Inserted between the user prompt and the final reply.
+fn trace_demo_steps() -> Vec<state::FeedItem> {
+    use serde_json::json;
+    use state::FeedMessageRole::Assistant;
+    use state::ToolRunStatus::{Completed, Failed};
+    const T: i64 = 1_700_000_005_000;
+    let scratch = "/tmp/cowork-demo/scratchpad";
+    let read = |id: &str, file: &str, ts: i64| {
+        demo_tool(
+            id,
+            "read_file",
+            Completed,
+            json!({ "path": format!("{scratch}/{file}") }),
+            Some(json!({ "lines": 120 })),
+            ts,
+        )
+    };
+    let run = |id: &str, cmd: &str, stdout: &str, ts: i64| {
+        demo_tool(
+            id,
+            "bash",
+            Completed,
+            json!({ "command": cmd }),
+            Some(json!({ "stdout": stdout, "exitCode": 0 })),
+            ts,
+        )
+    };
+    let mut plan = demo_tool(
+        "tool-plan",
+        "todo_write",
+        Failed,
+        json!({ "todos": [
+            { "content": "Read the reference images", "status": "in_progress" },
+            { "content": "Write views/base/trace.rs", "status": "pending" },
+            { "content": "Snapshot light and dark", "status": "pending" }
+        ] }),
+        None,
+        T + 4_000,
+    );
+    if let state::FeedItem::Tool { error, .. } = &mut plan {
+        *error = Some("The plan checklist is not available in this session.".to_string());
+    }
+    let mut patch = demo_tool(
+        "tool-diff-1",
+        "apply_patch",
+        Completed,
+        json!({ "path": "crates/cowork-desktop/src/theme.rs" }),
+        None,
+        T + 30_000,
+    );
+    if let state::FeedItem::Tool { diff, title, .. } = &mut patch {
+        *title = Some("Update primary CTA color".to_string());
+        *diff = Some(
+            concat!(
+                "--- a/crates/cowork-desktop/src/theme.rs\n",
+                "+++ b/crates/cowork-desktop/src/theme.rs\n",
+                "@@ -282,3 +282,4 @@\n",
+                "     kit.c.bg_accent = tok.accent;\n",
+                "-    kit.c.bg_contrast = tok.accent;\n",
+                "+    kit.c.bg_contrast = tok.cta_bg;\n",
+                "+    kit.c.bg_icon_button_contrast = tok.send_bg;\n",
+                "     kit.c.submit_fg = tok.send_on;\n",
+            )
+            .to_string(),
+        );
+    }
+    let surfaces: String = (1..=24)
+        .map(|n| format!("pub fn surface_{n}() {{}}\n"))
+        .collect();
+    vec![
+        demo_reasoning(
+            "reason-spec",
+            "I'm going to read the spec first.",
+            T + 1_000,
+        ),
+        read("tool-read-spec", "spec.md", T + 1_500),
+        run(
+            "tool-ls",
+            &format!(
+                "ls -R {scratch} | head -50; wc -l crates/cowork-desktop/src/theme.rs crates/cowork-desktop/src/lib.rs"
+            ),
+            &format!(
+                "before\nref\nspec.md\n\n{scratch}/before:\nchat-demo.png\ndefault.png\nsettings.png\n\n{scratch}/ref:\n1-landing-sidebar.webp\n2-environment-popover.png\n3-account-menu.png\n  1342 crates/cowork-desktop/src/theme.rs\n  2243 crates/cowork-desktop/src/lib.rs"
+            ),
+            T + 2_000,
+        ),
+        demo_reasoning(
+            "reason-plan",
+            "This is a large task, so I want a plan first. I need to read the reference images, the docs, `base.rs`, `theme.rs`, the settings primitives, the sidebar, the kit shell module, and the kit button components. I'll start with the reference images.",
+            T + 3_000,
+        ),
+        plan,
+        read("tool-read-ref-1", "ref/1-landing-sidebar.webp", T + 5_000),
+        read(
+            "tool-read-ref-2",
+            "ref/2-environment-popover.png",
+            T + 5_500,
+        ),
+        read("tool-read-ref-3", "ref/3-account-menu.png", T + 6_000),
+        read("tool-read-ref-4", "ref/4-settings-dialog.webp", T + 6_500),
+        demo_text(
+            "msg-interim-1",
+            Assistant,
+            "Now the before snapshots.",
+            T + 8_000,
+        ),
+        demo_tool(
+            "tool-read-1",
+            "read_file",
+            Completed,
+            json!({ "path": "crates/cowork-desktop/src/theme.rs" }),
+            Some(json!({ "lines": 341 })),
+            T + 9_000,
+        ),
+        run(
+            "tool-build",
+            "cargo build -p cowork-desktop --bin cowork-desktop",
+            "Finished `dev` profile in 41.2s",
+            T + 10_000,
+        ),
+        run(
+            "tool-snap-1",
+            "./target/debug/cowork-desktop --scene chat-demo --snap before/chat-demo.png",
+            "",
+            T + 12_000,
+        ),
+        run(
+            "tool-snap-2",
+            "./target/debug/cowork-desktop --scene settings --snap before/settings.png",
+            "",
+            T + 13_000,
+        ),
+        read("tool-read-doc", "../agent_docs/desktop-ui.md", T + 14_000),
+        demo_text(
+            "msg-interim-img",
+            Assistant,
+            "And the default window.",
+            T + 15_000,
+        ),
+        demo_tool(
+            "tool-read-img",
+            "read_file",
+            Completed,
+            json!({ "path": format!("{scratch}/before/default.png") }),
+            Some(json!({ "images": [{ "data": DEMO_TEAL_PNG, "mimeType": "image/png" }] })),
+            T + 16_000,
+        ),
+        demo_text(
+            "msg-interim-2",
+            Assistant,
+            "Now the token literals.",
+            T + 20_000,
+        ),
+        demo_reasoning(
+            "reason-1",
+            "**Evaluating the patch** The submit button still uses the older cool accent, while the surrounding composer tokens are warm.\n\n**Inspecting contrast** I'm checking the light and dark token pairs before deciding whether the CTA change is purely semantic, and whether the high-contrast palette needs its own pair or can reuse the dark one. The send button and the CTA share the same ink, so one token pair covers both.",
+            T + 25_000,
+        ),
+        patch,
+        run(
+            "tool-test-theme",
+            "cargo test -p cowork-desktop theme::",
+            "test result: ok. 14 passed; 0 failed",
+            T + 32_000,
+        ),
+        demo_text(
+            "msg-interim-3",
+            Assistant,
+            "Now writing the base module. First `mod.rs`.",
+            T + 40_000,
+        ),
+        demo_tool(
+            "tool-write-mod",
+            "write_file",
+            Completed,
+            json!({ "path": "crates/cowork-desktop/src/views/base/mod.rs", "content": "//! Base primitives.\n\npub mod surfaces;\npub mod trace;\n" }),
+            None,
+            T + 41_000,
+        ),
+        demo_tool(
+            "tool-write-surfaces",
+            "write_file",
+            Completed,
+            json!({ "path": "crates/cowork-desktop/src/views/base/surfaces.rs", "content": surfaces }),
+            None,
+            T + 42_000,
+        ),
+        run(
+            "tool-check",
+            "cargo check -p cowork-desktop --all-targets",
+            "Finished `dev` profile in 9.8s",
+            T + 43_000,
+        ),
+        demo_tool(
+            "tool-edit-lib",
+            "edit_file",
+            Completed,
+            json!({ "path": "crates/cowork-desktop/src/lib.rs", "old_string": "pub mod views;\n", "new_string": "pub mod views;\npub use views::base;\n" }),
+            None,
+            T + 44_000,
+        ),
+        demo_tool(
+            "tool-agent-1",
+            "spawn_agent",
+            Completed,
+            json!({ "agentId": "sub-rev-1", "name": "reviewer", "prompt": "Verify WCAG AA contrast for the CTA and send tokens in light, dark and high-contrast." }),
+            Some(json!({ "agentId": "sub-rev-1", "summary": "Tokens look consistent." })),
+            T + 45_000,
+        ),
+    ]
+}
+
+/// Puts the `chat-demo` trace in the state `COWORK_SCENE_TRACE` names, for headless snapshots:
+/// `collapsed` (every group shut), `expanded` (the first group open), `step` (its command
+/// open), `image` (the image read open), `edit` (the edit group and its diff open), `live`
+/// (a running group with subagents) or `agent` (`live` plus the subagent detail view).
+fn apply_scene_trace(state: &mut AppState) {
+    let Ok(raw) = std::env::var("COWORK_SCENE_TRACE") else {
+        return;
+    };
+    let mode = raw.trim().to_ascii_lowercase();
+    // The generative-UI reply is tall; drop it so the whole trace fits one snapshot.
+    if let Some(rt) = state.thread_runtime_by_id.get_mut("th-demo") {
+        rt.feed.retain(
+            |item| !matches!(item, state::FeedItem::Message { id, .. } if id == "msg-asst-genui"),
+        );
+        rt.sync_item_revs();
+    }
+    let groups = [
+        "activity-reason-spec",
+        "activity-tool-read-1",
+        "activity-tool-read-img",
+        "activity-reason-1",
+        "activity-tool-write-mod",
+    ];
+    let ui = &mut state.chat_ui;
+    for group in groups {
+        ui.expanded_activity_groups.insert(group.to_string(), false);
+    }
+    match mode.as_str() {
+        "expanded" => {
+            ui.expanded_activity_groups
+                .insert("activity-reason-spec".into(), true);
+            ui.expanded_tool_details.insert("tool-plan".into(), false);
+        }
+        "step" => {
+            ui.expanded_activity_groups
+                .insert("activity-reason-spec".into(), true);
+            ui.expanded_tool_details.insert("tool-ls".into(), true);
+            ui.expanded_tool_details.insert("tool-plan".into(), false);
+        }
+        "image" => {
+            ui.expanded_activity_groups
+                .insert("activity-tool-read-img".into(), true);
+            ui.expanded_tool_details
+                .insert("tool-read-img".into(), true);
+        }
+        "edit" => {
+            ui.expanded_activity_groups
+                .insert("activity-reason-1".into(), true);
+            ui.expanded_activity_groups
+                .insert("activity-tool-write-mod".into(), true);
+            ui.expanded_tool_details.insert("tool-diff-1".into(), true);
+        }
+        "live" | "agent" => start_demo_live_turn(state, mode == "agent"),
+        _ => {}
+    }
+}
+
+/// Ends the `chat-demo` transcript in a running group: two subagents started 33 s ago.
+fn start_demo_live_turn(state: &mut AppState, open_agent: bool) {
+    use serde_json::json;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    state.now_secs = now_ms as f64 / 1000.0;
+    let started = now_ms - 33_000;
+    let Some(rt) = state.thread_runtime_by_id.get_mut("th-demo") else {
+        return;
+    };
+    rt.feed
+        .retain(|item| !matches!(item, state::FeedItem::Message { id, .. } if id == "msg-asst-1" || id == "msg-asst-genui"));
+    rt.feed.push(demo_text(
+        "msg-interim-live",
+        state::FeedMessageRole::Assistant,
+        "Handing the shell and settings views to subagents.",
+        started - 1_000,
+    ));
+    let prompt = "You are migrating one area of a Rust desktop app (Rune + rune_kit) onto a new base primitive library so the UI reads like the Claude desktop app. Repo: `/Users/me/Projects/agent-coworker`, crate `crates/cowork-desktop`.\n\n**Read first, in full:**\n\n1. `scratchpad/spec.md` — goal, reference screenshots of the Claude app (read the images in `ref/`; they are the source of truth), visual language, hard constraints, how to render headless snapshots, and the final-report format.\n2. `scratchpad/base-api.md` — cheat-sheet for `crate::views::base`. Then skim `crates/cowork-desktop/src/views/base/*.rs`.";
+    for (idx, (agent_id, title)) in [
+        ("sub-shell-1", Some("Migrate shell views to primitives")),
+        ("sub-settings-1", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut tool = demo_tool(
+            &format!("tool-agent-live-{idx}"),
+            "spawn_agent",
+            state::ToolRunStatus::Running,
+            json!({ "agentId": agent_id, "prompt": prompt }),
+            Some(json!({ "agentId": agent_id })),
+            started + idx as i64 * 500,
+        );
+        if let state::FeedItem::Tool {
+            completed_at_ms, ..
+        } = &mut tool
+        {
+            *completed_at_ms = None;
+        }
+        rt.feed.push(tool);
+        rt.agents.push(state::ThreadAgentSummary {
+            agent_id: agent_id.to_string(),
+            name: "migrator".to_string(),
+            title: title.map(str::to_string),
+            role: Some("worker".to_string()),
+            depth: 1,
+            status: "running".to_string(),
+            model: Some("claude-sonnet-4-5".to_string()),
+            started_at: Some(started),
+            ..Default::default()
+        });
+    }
+    rt.streaming = true;
+    rt.sync_item_revs();
+    if open_agent {
+        state.dispatch(Action::Chat(actions::ChatAction::OpenAgentViewer {
+            agent_id: "sub-shell-1".to_string(),
+            title: Some("Migrate shell views to primitives".to_string()),
+        }));
     }
 }
 
@@ -1005,6 +1348,9 @@ fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             cx.foreground(tokens.text_base);
             cx.focus_ring(2.0, 2.5, tokens.focus_ring);
             cx.web_focus();
+            if state.scene_mode && views::base::gallery::is_active() {
+                return views::base::gallery::view(state, kit, tokens);
+            }
             views::shell::view(state, cx, kit, tokens)
         },
     )

@@ -12,14 +12,15 @@ use rune::{
     Cursor, Direction, El, Key, ScrollSpec, TextEdit, TextStyle, Tx, col, icon, row, spacer, text,
     text_input,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{ControlSize, Kit};
 use serde_json::Value;
 
 use crate::actions::{Action, ChatAction};
 use crate::state::{AppState, ChatInteraction};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base;
+use crate::views::base::{Tone, status_badge};
 
-use super::components::{StatusPillTone, status_pill};
 use super::icons;
 use super::model::{ASK_SKIP_TOKEN, approval_risk_label, truncate_text};
 use super::row_version::ValueFp;
@@ -334,19 +335,19 @@ fn command_approval_title_and_badge(
     sandbox: bool,
     dangerous: bool,
     risk_code: Option<&str>,
-) -> (String, String, StatusPillTone) {
+) -> (String, String, Tone) {
     if sandbox {
         return (
             "Re-run outside sandbox?".to_string(),
             "Full access".to_string(),
-            StatusPillTone::Danger,
+            Tone::Danger,
         );
     }
     if dangerous {
         return (
             "Run potentially dangerous command?".to_string(),
             "High risk".to_string(),
-            StatusPillTone::Danger,
+            Tone::Danger,
         );
     }
     if let Some(code) = risk_code.map(str::trim).filter(|c| !c.is_empty()) {
@@ -354,44 +355,64 @@ fn command_approval_title_and_badge(
             "low" => (
                 "Run command".to_string(),
                 "Low risk".to_string(),
-                StatusPillTone::Warning,
+                Tone::Warning,
             ),
             "medium" => (
                 "Run command".to_string(),
                 "Medium risk".to_string(),
-                StatusPillTone::Warning,
+                Tone::Warning,
             ),
             "high" | "critical" => (
                 "Run command".to_string(),
                 "High risk".to_string(),
-                StatusPillTone::Danger,
+                Tone::Danger,
             ),
             _ => (
                 approval_risk_label(code),
                 "Approval needed".to_string(),
-                StatusPillTone::Warning,
+                Tone::Warning,
             ),
         }
     } else {
         (
             "Run command".to_string(),
             "Approval needed".to_string(),
-            StatusPillTone::Warning,
+            Tone::Warning,
         )
     }
 }
 
+/// Max width of an approval / question card in the feed.
+const INTERACTION_CARD_MAX_WIDTH: f32 = 768.0;
+
+/// Frames an approval or question body as an outlined content card (hairline edge, `RADIUS_LG`).
 fn build_elevated_interaction_card(key: String, t: &ThemeTokens, body: El) -> El {
+    base::content_card(
+        t,
+        col()
+            .key(key)
+            .w_full()
+            .min_w(0.0)
+            .max_w(INTERACTION_CARD_MAX_WIDTH)
+            .child(body),
+    )
+}
+
+/// The padded body column inside an interaction card.
+fn interaction_body() -> El {
     col()
-        .key(key)
         .w_full()
         .min_w(0.0)
-        .max_w(768.0)
-        .radius(12.0)
-        .fill(if t.dark { t.card_bg } else { t.elevated_bg })
-        .border(1.0, t.border)
-        .clip_rounded(12.0)
-        .child(body)
+        .gap(layout::ROW_GAP)
+        .px(layout::SPACE_LG)
+        .py(layout::SPACE_MD + 1.0)
+}
+
+/// "2 of 3" when several requests are queued.
+fn position_label(t: &ThemeTokens, position: usize, total: usize) -> El {
+    text(format!("{position} of {total}"))
+        .font(t.ui_small)
+        .color(t.text_muted)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -419,17 +440,17 @@ fn build_command_approval_card(
         || reason.is_some_and(|r| r.to_ascii_lowercase().contains("dangerous"));
 
     let (heading, badge, tone) = command_approval_title_and_badge(sandbox, dangerous, risk_code);
-    let is_danger = matches!(tone, StatusPillTone::Danger);
+    let is_danger = matches!(tone, Tone::Danger);
     let icon_color = if is_danger { t.danger } else { t.text_muted };
 
-    let mut body = col().w_full().min_w(0.0).gap(10.0).px(16.0).py(13.0);
+    let mut body = interaction_body();
 
     let mut header = row()
         .w_full()
         .min_w(0.0)
         .items_center()
         .gap(7.0)
-        .child(icon(&icons::SHIELD_ALERT, 14.0).color(icon_color))
+        .child(icon(&icons::SHIELD_ALERT, layout::ICON_SM).color(icon_color))
         .child(
             text(heading)
                 .font(k.ty.ui_medium)
@@ -437,11 +458,11 @@ fn build_command_approval_card(
                 .truncate(),
         );
     if is_danger {
-        header = header.child(status_pill(k, t, badge, StatusPillTone::Danger));
+        header = header.child(status_badge(k, t, badge, Tone::Danger));
     } else {
         header = header
-            .child(text("·").font(k.ty.small).color(t.text_faint))
-            .child(text(badge).font(k.ty.small).color(t.text_muted));
+            .child(text("·").font(t.body).color(t.text_faint))
+            .child(text(badge).font(t.body).color(t.text_muted));
     }
     header = header.child(spacer());
 
@@ -455,11 +476,7 @@ fn build_command_approval_card(
         );
     }
     if total > 1 {
-        header = header.child(
-            text(format!("{position} of {total}"))
-                .font(k.ty.text_xsmall)
-                .color(t.text_muted),
-        );
+        header = header.child(position_label(t, position, total));
     }
     body = body.child(header);
 
@@ -490,7 +507,7 @@ fn build_command_approval_card(
     if let Some(r) = reason.filter(|v| !v.trim().is_empty()) {
         footer = footer.child(
             text(r.to_string())
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap()
                 .grow(1.0)
@@ -506,8 +523,7 @@ fn build_command_approval_card(
             .gap(6.0)
             .shrink()
             .child(
-                Button::new(if sandbox { "Keep blocked" } else { "Deny" })
-                    .variant(ButtonVariant::Ghost)
+                base::secondary_button(if sandbox { "Keep blocked" } else { "Deny" })
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut AppState| {
                         s.dispatch(Action::Chat(ChatAction::ResolveServerRequest {
@@ -521,16 +537,15 @@ fn build_command_approval_card(
                     .key(format!("deny:{req_key}")),
             )
             .child(
-                Button::new(if sandbox {
-                    "Run with full access"
+                if sandbox || dangerous {
+                    base::danger_button(if sandbox {
+                        "Run with full access"
+                    } else {
+                        "Approve"
+                    })
                 } else {
-                    "Approve"
-                })
-                .variant(if sandbox || dangerous {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Submit
-                })
+                    base::primary_button("Approve")
+                }
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Chat(ChatAction::ResolveServerRequest {
@@ -569,35 +584,21 @@ fn build_file_approval_card(
         .min_w(0.0)
         .items_center()
         .gap(7.0)
-        .child(icon(&icons::SHIELD_ALERT, 14.0).color(t.text_muted))
+        .child(icon(&icons::SHIELD_ALERT, layout::ICON_SM).color(t.text_muted))
         .child(
             text("Allow file access")
                 .font(k.ty.ui_medium)
                 .color(t.text_base)
                 .truncate(),
         )
-        .child(text("·").font(k.ty.small).color(t.text_faint))
-        .child(
-            text("Outside workspace")
-                .font(k.ty.small)
-                .color(t.text_muted),
-        )
+        .child(text("·").font(t.body).color(t.text_faint))
+        .child(text("Outside workspace").font(t.body).color(t.text_muted))
         .child(spacer());
     if total > 1 {
-        header = header.child(
-            text(format!("{position} of {total}"))
-                .font(k.ty.text_xsmall)
-                .color(t.text_muted),
-        );
+        header = header.child(position_label(t, position, total));
     }
 
-    let mut body = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
-        .px(16.0)
-        .py(13.0)
-        .child(header);
+    let mut body = interaction_body().child(header);
 
     if let Some(p) = path.filter(|v| !v.trim().is_empty()) {
         body = body.child(build_code_preview_box(
@@ -626,7 +627,7 @@ fn build_file_approval_card(
     if let Some(r) = reason.filter(|v| !v.trim().is_empty()) {
         footer = footer.child(
             text(approval_risk_label(r))
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap()
                 .grow(1.0)
@@ -642,8 +643,7 @@ fn build_file_approval_card(
             .gap(6.0)
             .shrink()
             .child(
-                Button::new("Deny")
-                    .variant(ButtonVariant::Ghost)
+                base::secondary_button("Deny")
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut AppState| {
                         s.dispatch(Action::Chat(ChatAction::ResolveServerRequest {
@@ -657,8 +657,7 @@ fn build_file_approval_card(
                     .key(format!("file-deny:{req_key}")),
             )
             .child(
-                Button::new("Approve")
-                    .variant(ButtonVariant::Submit)
+                base::primary_button("Approve")
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut AppState| {
                         s.dispatch(Action::Chat(ChatAction::ResolveServerRequest {
@@ -704,17 +703,8 @@ fn build_user_input_card(
     let q = &spec.questions[active_step];
     let q_state_key = format!("{req_key}:{}", q.id);
 
-    let mut card = col()
-        .key(card_key(&req_key, item_id))
-        .w_full()
-        .min_w(0.0)
-        .max_w(768.0)
-        .gap(10.0)
-        .px(16.0)
-        .py(13.0)
-        .radius(12.0)
-        .fill(if t.dark { t.card_bg } else { t.elevated_bg })
-        .border(1.0, t.border);
+    let card_el_key = card_key(&req_key, item_id);
+    let mut card = interaction_body();
 
     let badge_text = if step_count > 1 {
         format!("Question {} of {step_count}", active_step + 1)
@@ -725,14 +715,14 @@ fn build_user_input_card(
         k,
         t,
         &badge_text,
-        StatusPillTone::Accent,
+        Tone::Accent,
         &icons::MESSAGE_SQUARE,
         position,
         total,
     ));
 
     if let Some(h) = &q.header {
-        card = card.child(text(h.clone()).font(k.ty.small_medium).color(t.accent));
+        card = card.child(text(h.clone()).font(t.ui_small).color(t.text_muted));
     }
 
     card = card.child(
@@ -751,7 +741,7 @@ fn build_user_input_card(
         .unwrap_or(&[]);
 
     if !q.options.is_empty() {
-        let mut opts_col = col().w_full().gap(6.0);
+        let mut opts_col = col().w_full().gap(layout::SPACE_XS);
         for (o_idx, opt) in q.options.iter().enumerate() {
             let is_selected = selected.iter().any(|sel| sel == &opt.label);
             let opt_label = opt.label.clone();
@@ -769,23 +759,13 @@ fn build_user_input_card(
                 .key(format!("ask-opt:{q_state_key}:{o_idx}"))
                 .w_full()
                 .items_center()
-                .gap(8.0)
-                .px(12.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(if is_selected {
-                    k.alpha(t.accent, 0.12)
-                } else {
-                    t.panel_bg
-                })
-                .border(
-                    1.0,
-                    if is_selected {
-                        k.alpha(t.accent, 0.55)
-                    } else {
-                        rune::Color::TRANSPARENT
-                    },
-                )
+                .gap(layout::ROW_GAP)
+                .px(layout::ROW_PX + 2.0)
+                .py(layout::SPACE_SM)
+                .radius(layout::RADIUS_MD)
+                // Neutral washes, never the accent: soft fill at rest, pressed wash + check
+                // when picked.
+                .fill(if is_selected { t.pressed } else { t.fill_soft })
                 .cursor(Cursor::Pointer)
                 .role("button")
                 .label(opt_label.clone())
@@ -831,21 +811,25 @@ fn build_user_input_card(
                         .gap(2.0)
                         .child(
                             text(opt.label.clone())
-                                .font(k.ty.ui_medium)
+                                .font(t.body)
                                 .color(t.text_base)
                                 .wrap()
                                 .w_full(),
                         )
                         .children(opt.description.as_ref().map(|d| {
                             text(d.clone())
-                                .font(k.ty.text_xsmall)
+                                .font(t.ui_small)
                                 .color(t.text_muted)
                                 .wrap()
                                 .w_full()
                         })),
                 );
             if is_selected {
-                opt_row = opt_row.child(icon(k.glyph.check, 13.0).color(t.accent));
+                opt_row = opt_row.child(
+                    icon(&base::icons::CHECK, layout::ICON_SM)
+                        .color(t.text_base)
+                        .a11y_hidden(),
+                );
             }
             // Hover becomes a press while held, and the option is reachable with Tab and a focus ring.
             opt_row = k.interactive_with(opt_row.focusable(true), t.hover, t.pressed);
@@ -902,13 +886,23 @@ fn build_user_input_card(
         field = field.secure();
     }
 
+    // A filled field (soft wash, no border at rest, focus ring while focused).
     let input_box = row()
         .w_full()
-        .px(10.0)
-        .py(8.0)
-        .radius(10.0)
-        .fill(t.input_bg)
-        .border(1.0, t.border)
+        .min_h(layout::FIELD_HEIGHT)
+        .px(layout::FIELD_PX)
+        .py(6.0)
+        .center_y()
+        .radius(layout::RADIUS_MD)
+        .fill(t.fill_soft)
+        .border(
+            layout::FOCUS_RING_WIDTH,
+            if edit_ref.focused {
+                t.focus_ring
+            } else {
+                rune::Color::TRANSPARENT
+            },
+        )
         .child(field);
     card = card.child(input_box);
 
@@ -922,8 +916,7 @@ fn build_user_input_card(
     if spec.is_multi_structured && active_step > 0 {
         let req_prev = req_key.clone();
         footer = footer.child(
-            Button::new("Back")
-                .variant(ButtonVariant::Ghost)
+            base::ghost_button("Back")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     s.chat_ui
@@ -943,8 +936,7 @@ fn build_user_input_card(
     let tid_skip = thread_id.clone();
     let id_skip = request_id.clone();
     footer = footer.child(
-        Button::new("Skip")
-            .variant(ButtonVariant::Ghost)
+        base::secondary_button("Skip")
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut AppState| {
                 dispatch_ask_skip(s, &req_skip, &spec_skip, &ws_skip, &tid_skip, &id_skip);
@@ -956,8 +948,7 @@ fn build_user_input_card(
     if spec.is_multi_structured && active_step + 1 < step_count {
         let req_next = req_key.clone();
         footer = footer.child(
-            Button::new("Next")
-                .variant(ButtonVariant::Submit)
+            base::primary_button("Next")
                 .control_size(ControlSize::Small)
                 .disabled(!can_submit_current)
                 .on_press(move |s: &mut AppState| {
@@ -975,8 +966,7 @@ fn build_user_input_card(
         let tid_send = thread_id;
         let id_send = request_id.clone();
         footer = footer.child(
-            Button::new("Send")
-                .variant(ButtonVariant::Submit)
+            base::primary_button("Send")
                 .control_size(ControlSize::Small)
                 .disabled(!can_submit_current)
                 .on_press(move |s: &mut AppState| {
@@ -989,7 +979,7 @@ fn build_user_input_card(
         );
     }
 
-    card.child(footer)
+    build_elevated_interaction_card(card_el_key, t, card.child(footer))
 }
 
 fn dispatch_ask_skip(
@@ -1125,7 +1115,7 @@ fn build_card_header(
     k: &Kit,
     t: &ThemeTokens,
     badge: &str,
-    tone: StatusPillTone,
+    tone: Tone,
     badge_icon: &'static rune::Icon,
     position: usize,
     total: usize,
@@ -1134,19 +1124,15 @@ fn build_card_header(
         .w_full()
         .items_center()
         .gap(7.0)
-        .child(icon(badge_icon, 14.0).color(match tone {
-            StatusPillTone::Danger => t.danger,
+        .child(icon(badge_icon, layout::ICON_SM).color(match tone {
+            Tone::Danger => t.danger,
             _ => t.text_muted,
         }))
-        .child(text(badge).font(k.ty.small_medium).color(t.text_muted))
+        .child(text(badge).font(k.ty.ui_medium).color(t.text_muted))
         .child(spacer());
 
     if total > 1 {
-        hdr = hdr.child(
-            text(format!("{position} of {total}"))
-                .font(k.ty.text_xsmall)
-                .color(t.text_muted),
-        );
+        hdr = hdr.child(position_label(t, position, total));
     }
     hdr
 }
@@ -1198,9 +1184,9 @@ fn build_code_preview_box(
         .dir(Direction::Ltr)
         .w_full()
         .min_w(0.0)
-        .radius(8.0)
+        .radius(layout::RADIUS_MD)
         .fill(t.code_bg)
-        .clip_rounded(8.0)
+        .clip_rounded(layout::RADIUS_MD)
         .child(
             col()
                 .key(format!("{key}:scroll"))
@@ -1221,16 +1207,15 @@ fn build_error_strip(k: &Kit, t: &ThemeTokens, err: &str) -> El {
     row()
         .w_full()
         .items_start()
-        .gap(8.0)
-        .px(10.0)
-        .py(8.0)
-        .radius(8.0)
-        .fill(k.alpha(t.danger, 0.10))
-        .border(1.0, k.alpha(t.danger, 0.30))
-        .child(icon(&icons::ALERT, 13.0).color(t.danger).mt(2.0))
+        .gap(layout::SPACE_SM)
+        .px(layout::ROW_PX)
+        .py(layout::SPACE_SM)
+        .radius(layout::RADIUS_MD)
+        .fill(base::Tone::Danger.fill(k, t))
+        .child(icon(&icons::ALERT, layout::ICON_SM).color(t.danger).mt(2.0))
         .child(
             text(err.to_string())
-                .font(k.ty.text_xsmall)
+                .font(t.ui_small)
                 .color(t.danger)
                 .wrap_anywhere()
                 .grow(1.0)
@@ -1286,6 +1271,6 @@ mod tests {
         let (heading, badge, tone) = command_approval_title_and_badge(false, true, None);
         assert_eq!(heading, "Run potentially dangerous command?");
         assert_eq!(badge, "High risk");
-        assert!(matches!(tone, StatusPillTone::Danger));
+        assert!(matches!(tone, Tone::Danger));
     }
 }

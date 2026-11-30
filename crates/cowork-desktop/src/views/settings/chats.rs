@@ -6,15 +6,18 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{El, ScrollSpec, col, el, row};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance};
+use rune_kit::{ControlSize, Kit, Select};
 
 use crate::actions::{Action, ChatAction, SettingsAction};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
+use crate::views::base::{
+    Banner, EmptyState, SettingRow, Tone, filled_select, search_field, secondary_button,
+    status_badge,
+};
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, EmptyState, Section, SettingsRow, StatusTone, callout_banner,
-    confirm_dialog, contains_ascii_ci, format_timestamp_friendly, search_input, settings_page,
-    status_pill, update_desktop_settings,
+    ConfirmDialogSpec, Section, confirm_dialog, contains_ascii_ci, format_timestamp_friendly,
+    settings_page, update_desktop_settings,
 };
 use crate::views::settings::shell::PageContent;
 use crate::views::settings::{conversation_import, icons};
@@ -50,7 +53,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let mut blocks: Vec<El> = Vec::new();
 
     if let Some(err) = s.settings_mutation_error.as_deref() {
-        blocks.push(callout_banner(StatusTone::Danger, err, k, t));
+        blocks.push(Banner::new(Tone::Danger, err).build(k, t));
     }
 
     // 1. Conversation import section
@@ -58,12 +61,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .title("Import conversations")
         .description("Import transcripts from Codex, Claude Code, or Cowork backups.")
         .child(
-            SettingsRow::new("Conversation importer")
+            SettingRow::new("Conversation importer")
                 .description("Scan local archives, review matching conversations, and skip already-imported threads.")
                 .control(
-                    Button::new("Import conversations…")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
+                    secondary_button("Import conversations…")
                         .disabled(active_ws_id.is_none())
                         .on_press(conversation_import::open)
                         .build(k),
@@ -79,10 +80,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let current_retention = retention_label_for_days(retention_days);
     let select_open = s.settings_ui.open_select_key.as_deref() == Some("chats-retention-select");
 
-    let retention_select = s.motion_tokens().build_select(
+    let retention_select = filled_select(
+        s,
         Select::new("chats-retention-select", &retention_labels)
             .label("Auto-delete archived chats")
-            .appearance(SelectAppearance::Field)
             .width(210.0)
             .current(Some(current_retention.as_str()))
             .open(select_open)
@@ -108,6 +109,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 });
             }),
         k,
+        t,
         &mut overlays,
     );
 
@@ -115,7 +117,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .title("Retention")
         .description("Automatically clean up archived chats after a chosen period.")
         .child(
-            SettingsRow::new("Auto-delete archived chats")
+            SettingRow::new("Auto-delete archived chats")
                 .description(
                     "Applies locally across archived threads older than the selected threshold.",
                 )
@@ -155,10 +157,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let mut header_actions = Vec::new();
     if let Some(ws_id) = refresh_ws {
         header_actions.push(
-            Button::new("Refresh archived")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Refresh archived")
                 .icon(&icons::REFRESH_CCW)
-                .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::ListArchivedThreads {
                         workspace_id: ws_id.clone(),
@@ -174,24 +174,26 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .justify_between()
         .flex_wrap()
         .gap(10.0)
-        .px(16.0)
         .py(12.0)
-        .child(search_input(
-            &s.settings_ui.chats_search_edit,
-            "Filter archived chats",
-            "Search archived titles...",
-            Some(320.0),
-            |s: &mut AppState| &mut s.settings_ui.chats_search_edit,
-            |s: &mut AppState, _tx| {
-                s.settings_ui.chats_search_edit = rune::TextEdit::new("");
-            },
-            k,
-        ))
-        .child(status_pill(
-            format!("{} archived", filtered.len()),
-            StatusTone::Neutral,
+        .child(
+            el().grow(1.0).min_w(160.0).max_w(320.0).child(
+                search_field(
+                    &s.settings_ui.chats_search_edit,
+                    "Search archived titles...",
+                )
+                .label("Filter archived chats")
+                .on_edit(|s: &mut AppState| &mut s.settings_ui.chats_search_edit)
+                .on_clear(|s: &mut AppState, _tx| {
+                    s.settings_ui.chats_search_edit = rune::TextEdit::new("");
+                })
+                .build(k, t),
+            ),
+        )
+        .child(status_badge(
             k,
             t,
+            format!("{} archived", filtered.len()),
+            Tone::Neutral,
         ));
 
     let mut archived_section = Section::new()
@@ -207,7 +209,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 "No matching archived chats"
             })
             .icon(&icons::ARCHIVE_RESTORE)
-            .description(if query.is_empty() {
+            .subtitle(if query.is_empty() {
                 "Archive threads from the chat list to store them cleanly here."
             } else {
                 "Try a different search query or clear the workspace filter."
@@ -277,15 +279,14 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     };
                     let restore_id = thread_id.clone();
                     let delete_id = thread_id.clone();
-                    let row_el = SettingsRow::new(title.as_str())
+                    let row_el = SettingRow::new(title.as_str())
                         .description(desc.as_str())
                         .control(
                             row()
                                 .items_center()
                                 .gap(8.0)
                                 .child(
-                                    Button::new("Restore")
-                                        .variant(ButtonVariant::Outline)
+                                    secondary_button("Restore")
                                         .icon(&icons::REFRESH_CCW)
                                         .control_size(ControlSize::Small)
                                         .on_press(move |s: &mut AppState| {
@@ -296,8 +297,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                         .build(&kit_clone),
                                 )
                                 .child(
-                                    Button::new("Delete")
-                                        .variant(ButtonVariant::Outline)
+                                    secondary_button("Delete")
                                         .icon(&icons::TRASH)
                                         .control_size(ControlSize::Small)
                                         .on_press(move |s: &mut AppState| {

@@ -7,17 +7,17 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rune::{El, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{ControlSize, Kit};
 use serde_json::Value;
 
 use crate::actions::{Action, SettingsAction, ShellAction};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
-use crate::views::settings::icons;
-use crate::views::settings::primitives::{
-    EmptyState, EntityIconSize, Section, StatusTone, contains_ascii_ci, entity_icon, mini_switch,
-    search_input, status_pill,
+use crate::views::base::{
+    EmptyState, Tone, ghost_button, search_field, settings_switch, status_badge,
 };
+use crate::views::settings::icons;
+use crate::views::settings::primitives::{EntityIconSize, Section, contains_ascii_ci, entity_icon};
 
 const MAX_URL_CACHE: usize = 256;
 
@@ -219,33 +219,32 @@ pub fn view_tab(s: &AppState, workspace_id: Option<&str>, k: &Kit, t: &ThemeToke
         .w_full()
         .items_center()
         .gap(8.0)
-        .px(16.0)
         .py(12.0)
-        .child(status_pill(
+        .child(status_badge(
+            k,
+            t,
             if authenticated {
                 "Codex authenticated"
             } else {
                 "Codex sign-in required"
             },
             if authenticated {
-                StatusTone::Success
+                Tone::Success
             } else {
-                StatusTone::Warning
+                Tone::Warning
             },
+        ))
+        .child(status_badge(
             k,
             t,
-        ))
-        .child(status_pill(
             format!("{enabled_count} enabled"),
-            StatusTone::Neutral,
-            k,
-            t,
+            Tone::Neutral,
         ))
-        .child(status_pill(
-            format!("{accessible_count} connected"),
-            StatusTone::Neutral,
+        .child(status_badge(
             k,
             t,
+            format!("{accessible_count} connected"),
+            Tone::Neutral,
         ));
     section = section.child(status_bar);
 
@@ -255,7 +254,7 @@ pub fn view_tab(s: &AppState, workspace_id: Option<&str>, k: &Kit, t: &ThemeToke
                 el().px(16.0).py(16.0).child(
                     EmptyState::new("No workspace selected")
                         .icon(&icons::BOT)
-                        .description("Select a workspace to manage ChatGPT apps.")
+                        .subtitle("Select a workspace to manage ChatGPT apps.")
                         .build(k, t),
                 ),
             )
@@ -268,9 +267,7 @@ pub fn view_tab(s: &AppState, workspace_id: Option<&str>, k: &Kit, t: &ThemeToke
                 el().px(16.0).py(16.0).child(
                     EmptyState::new("No connectors loaded")
                         .icon(&icons::SEARCH)
-                        .description(
-                            "Refresh after signing in to Codex or connecting ChatGPT apps.",
-                        )
+                        .subtitle("Refresh after signing in to Codex or connecting ChatGPT apps.")
                         .build(k, t),
                 ),
             )
@@ -283,39 +280,38 @@ pub fn view_tab(s: &AppState, workspace_id: Option<&str>, k: &Kit, t: &ThemeToke
         .justify_between()
         .flex_wrap()
         .gap(12.0)
-        .px(16.0)
         .py(12.0)
-        .child(search_input(
-            &s.settings_ui.connectors_search_edit,
-            "Search connectors",
-            "Search connectors by name, id, or description",
-            Some(340.0),
-            |s: &mut AppState| &mut s.settings_ui.connectors_search_edit,
-            |s: &mut AppState, _tx| {
-                s.settings_ui.connectors_search_edit = rune::TextEdit::new("");
-            },
-            k,
-        ))
+        .child(
+            el().grow(1.0).min_w(160.0).max_w(340.0).child(
+                search_field(
+                    &s.settings_ui.connectors_search_edit,
+                    "Search connectors by name, id, or description",
+                )
+                .label("Search connectors")
+                .on_edit(|s: &mut AppState| &mut s.settings_ui.connectors_search_edit)
+                .on_clear(|s: &mut AppState, _tx| {
+                    s.settings_ui.connectors_search_edit = rune::TextEdit::new("");
+                })
+                .build(k, t),
+            ),
+        )
         .child(
             row()
                 .items_center()
                 .gap(8.0)
                 .shrink()
+                .child(text("Enabled only").font(t.ui_small).color(t.text_muted))
                 .child(
-                    text("Enabled only")
-                        .font(k.ty.small_medium)
-                        .color(t.text_muted),
-                )
-                .child(mini_switch(
-                    s.settings_ui.connectors_enabled_only,
-                    "Show enabled connectors only",
-                    false,
-                    |s: &mut AppState| {
+                    settings_switch(
+                        s.settings_ui.connectors_enabled_only,
+                        "Show enabled connectors only",
+                    )
+                    .on_toggle(|s: &mut AppState| {
                         s.settings_ui.connectors_enabled_only =
                             !s.settings_ui.connectors_enabled_only;
-                    },
-                    k,
-                )),
+                    })
+                    .build(k),
+                ),
         );
     section = section.child(filter_bar);
 
@@ -330,7 +326,7 @@ pub fn view_tab(s: &AppState, workspace_id: Option<&str>, k: &Kit, t: &ThemeToke
                 el().px(16.0).py(16.0).child(
                     EmptyState::new("No connectors match the current filters")
                         .icon(&icons::SEARCH)
-                        .description("Adjust the search query or turn off \"Enabled only\".")
+                        .subtitle("Adjust the search query or turn off \"Enabled only\".")
                         .build(k, t),
                 ),
             )
@@ -354,23 +350,23 @@ fn render_connector_row(
     let mut badges = row()
         .items_center()
         .gap(8.0)
-        .child(text(&item.name).font(k.ty.ui_medium).color(t.text_base));
+        .child(text(&item.name).font(t.body).color(t.text_base));
     if item.is_workspace_connector {
-        badges = badges.child(status_pill("Workspace", StatusTone::Neutral, k, t));
+        badges = badges.child(status_badge(k, t, "Workspace", Tone::Neutral));
     }
-    badges = badges.child(status_pill(
+    badges = badges.child(status_badge(
+        k,
+        t,
         if item.is_accessible {
             "Connected"
         } else {
             "Directory"
         },
         if item.is_accessible {
-            StatusTone::Success
+            Tone::Success
         } else {
-            StatusTone::Neutral
+            Tone::Neutral
         },
-        k,
-        t,
     ));
 
     let mut meta_col = col()
@@ -378,18 +374,17 @@ fn render_connector_row(
         .min_w(0.0)
         .gap(4.0)
         .child(badges)
-        .child(text(&item.id).font(k.ty.small).color(t.text_muted));
+        .child(text(&item.id).font(t.body).color(t.text_muted));
 
     if let Some(desc) = item.description.as_deref() {
-        meta_col = meta_col.child(text(desc).font(k.ty.small).color(t.text_muted).wrap());
+        meta_col = meta_col.child(text(desc).font(t.body).color(t.text_muted).wrap());
     }
 
     if let Some(url) = item.install_url.as_deref() {
         let external = url.to_string();
         meta_col = meta_col.child(
             el().pt(2.0).child(
-                Button::new("Manage in ChatGPT")
-                    .variant(ButtonVariant::Ghost)
+                ghost_button("Manage in ChatGPT")
                     .icon(&icons::EXTERNAL_LINK)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut AppState| {
@@ -405,11 +400,9 @@ fn render_connector_row(
     let ws_toggle = ws_id.to_string();
     let conn_id = item.id.clone();
     let next_enabled = !item.is_enabled;
-    let switch_el = mini_switch(
-        item.is_enabled,
-        format!("Enable {}", item.name),
-        !item.is_accessible,
-        move |s: &mut AppState| {
+    let switch_el = settings_switch(item.is_enabled, format!("Enable {}", item.name))
+        .disabled(!item.is_accessible)
+        .on_toggle(move |s: &mut AppState| {
             s.dispatch(Action::Settings(
                 SettingsAction::SetOpenAiNativeConnectorEnabled {
                     workspace_id: ws_toggle.clone(),
@@ -417,9 +410,8 @@ fn render_connector_row(
                     enabled: next_enabled,
                 },
             ));
-        },
-        k,
-    );
+        })
+        .build(k);
 
     row()
         .w_full()
@@ -427,7 +419,6 @@ fn render_connector_row(
         .items_start()
         .justify_between()
         .gap(12.0)
-        .px(16.0)
         .py(12.0)
         .child(
             row()

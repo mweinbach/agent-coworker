@@ -13,18 +13,26 @@ use rune::{
     spacer, text,
 };
 use rune_kit::shell::{TabItem, TabOrientation, TabStrip};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Card, ControlSize, Kit, TextInput};
+use rune_kit::{ControlSize, Kit};
 use serde_json::Value;
 
 use crate::actions::{Action, NativeAction, NavAction, TaskAction, TaskQuestionAnswerParam};
 use crate::router::ViewId;
 use crate::state::{AppState, TaskArtifactView, TaskRecordView, TaskSummaryView, WorkflowRunView};
-use crate::theme::ThemeTokens;
-use crate::views::chat::components::status_pill_for;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    Callout, EmptyState, FilledField, ListRow, SectionHeader, Tone, Trailing, card_heading,
+    content_card, count_badge, ghost_button, hairline, hairline_separated, primary_button,
+    secondary_button, soft_badge, soft_well, status_badge, vertical_hairline,
+};
+use crate::views::chat::components::status_badge_for;
 
 use super::{helpers, icons};
 
 static EMPTY_TASK_QUESTION_REPLY_EDIT: LazyLock<TextEdit> = LazyLock::new(TextEdit::default);
+
+/// Widest the landing page's column of cards grows.
+const LANDING_MAX_W: f32 = 860.0;
 
 struct CachedArtifactImage {
     url: String,
@@ -396,7 +404,7 @@ pub fn build_task_view(
                                 .key("task-conversation-tab-bar")
                                 .w_full()
                                 .h(36.0)
-                                .px(8.0)
+                                .px(layout::SPACE_SM)
                                 .center_y()
                                 .transition(motion.bar_reveal_transition(rune::Edge::Top))
                                 .motion_intent(motion.overshoot_intent())
@@ -434,12 +442,11 @@ fn build_new_task_landing(
         None => "Select or add a workspace folder to track multi-step deliverables, review artifacts, and automated workflow runs.".to_owned(),
     };
 
-    let new_task = Button::new(if s.shell_ui.task_create_open {
+    let new_task = primary_button(if s.shell_ui.task_create_open {
         "Hide task form"
     } else {
         "New task"
     })
-    .variant(ButtonVariant::Submit)
     .icon(&icons::CHECK_SQUARE)
     .on_press_tx(|s: &mut AppState, _| {
         s.shell_ui.task_create_open = !s.shell_ui.task_create_open;
@@ -447,12 +454,11 @@ fn build_new_task_landing(
     })
     .build(k);
 
-    let hero = Card::new()
-        .accent(t.accent)
-        .title("Tasks & Structured Workflows", Some(&icons::CHECK_SQUARE))
-        .description(description)
+    let hero = Callout::new("Tasks & Structured Workflows")
+        .icon(&icons::CHECK_SQUARE)
+        .description(&description)
         .action(new_task)
-        .build(k);
+        .build(k, t);
 
     let create_form = s
         .shell_ui
@@ -465,22 +471,25 @@ fn build_new_task_landing(
         .filter(|task| Some(task.workspace_id.as_str()) == active_ws_id)
         .peekable();
     let tasks_section = if tasks.peek().is_none() {
-        el().w_full()
-            .padding(14.0)
-            .radius(8.0)
-            .fill(t.card_bg)
-            .border(1.0, t.border_muted)
-            .child(
-                text("No tasks in this workspace yet. Create a task or start a workflow run.")
-                    .font(t.body)
-                    .color(t.text_muted),
-            )
+        content_card(
+            t,
+            EmptyState::new("No tasks in this workspace yet.")
+                .icon(&icons::CHECK_SQUARE)
+                .subtitle("Create a task or start a workflow run.")
+                .build(k, t),
+        )
     } else {
-        col()
-            .key("task-landing-list")
-            .w_full()
-            .gap(6.0)
-            .children(tasks.map(|task| task_list_row(s, task, k, t)))
+        content_card(
+            t,
+            col()
+                .key("task-landing-list")
+                .w_full()
+                .padding(layout::SPACE_XS)
+                .children(hairline_separated(
+                    t,
+                    tasks.map(|task| task_list_row(s, task, k, t)),
+                )),
+        )
     };
 
     let runs_section = build_workflow_runs_panel(s, k, t);
@@ -493,26 +502,19 @@ fn build_new_task_landing(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .padding(24.0)
-        .gap(18.0)
-        .child(
-            el().w_full()
-                .max_w(860.0)
-                .fill(t.card_bg)
-                .radius(10.0)
-                .border(1.0, t.border)
-                .child(hero),
-        )
-        .children(create_form.map(|form| el().w_full().max_w(860.0).child(form)))
+        .padding(layout::SPACE_XL)
+        .gap(layout::SPACE_XL)
+        .child(el().w_full().max_w(LANDING_MAX_W).child(hero))
+        .children(create_form.map(|form| el().w_full().max_w(LANDING_MAX_W).child(form)))
         .child(
             col()
                 .w_full()
-                .max_w(860.0)
-                .gap(8.0)
-                .child(text("Tasks").font(t.label).color(t.text_base))
+                .max_w(LANDING_MAX_W)
+                .gap(layout::SPACE_SM)
+                .child(SectionHeader::new("Tasks").build(k, t))
                 .child(tasks_section),
         )
-        .child(el().w_full().max_w(860.0).child(runs_section))
+        .child(el().w_full().max_w(LANDING_MAX_W).child(runs_section))
 }
 
 fn build_task_create_card(
@@ -526,36 +528,24 @@ fn build_task_create_card(
         && !s.shell_ui.task_create_title_edit.text.trim().is_empty()
         && !s.shell_ui.task_create_objective_edit.text.trim().is_empty();
 
-    let title_input = TextInput::new(&s.shell_ui.task_create_title_edit)
+    let title_input = FilledField::new(&s.shell_ui.task_create_title_edit)
         .placeholder("Task title (e.g. Audit dependency updates)")
         .label("Task title")
-        .width(None)
         .on_edit(|s: &mut AppState| &mut s.shell_ui.task_create_title_edit)
-        .build(k);
+        .build(k, t);
 
-    let obj_input = TextInput::new(&s.shell_ui.task_create_objective_edit)
+    let obj_input = FilledField::new(&s.shell_ui.task_create_objective_edit)
         .placeholder("Objective and acceptance criteria...")
         .label("Task objective")
-        .width(None)
         .on_edit(|s: &mut AppState| &mut s.shell_ui.task_create_objective_edit)
-        .build(k);
+        .build(k, t);
 
     let motion = s.motion_tokens();
     let mut form = col()
-        .key("task-create-card")
         .w_full()
-        .padding(16.0)
-        .radius(10.0)
-        .fill(t.card_bg)
-        .border(1.0, t.accent)
-        .gap(10.0)
-        .transition(motion.section_grow_transition())
-        .motion_intent(motion.overshoot_intent())
-        .child(
-            text("Create structured task")
-                .font(t.label)
-                .color(t.text_base),
-        )
+        .padding(layout::SPACE_LG)
+        .gap(layout::SPACE_SM + 2.0)
+        .child(card_heading(k, t, None, "Create structured task"))
         .child(title_input)
         .child(obj_input);
 
@@ -567,14 +557,13 @@ fn build_task_create_card(
         );
     }
 
-    form.child(
+    let form = form.child(
         row()
             .w_full()
-            .gap(8.0)
+            .gap(layout::SPACE_SM)
             .child(spacer())
             .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Outline)
+                secondary_button("Cancel")
                     .control_size(ControlSize::Small)
                     .on_press_tx(|s: &mut AppState, _| {
                         if s.shell_ui.task_create_submitting {
@@ -586,12 +575,11 @@ fn build_task_create_card(
                     .build(k),
             )
             .child(
-                Button::new(if s.shell_ui.task_create_submitting {
+                primary_button(if s.shell_ui.task_create_submitting {
                     "Creating..."
                 } else {
                     "Create task"
                 })
-                .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(!can_submit || s.shell_ui.task_create_submitting)
                 .on_press_tx(move |s: &mut AppState, _| {
@@ -625,7 +613,11 @@ fn build_task_create_card(
                 })
                 .build(k),
             ),
-    )
+    );
+    content_card(t, form)
+        .key("task-create-card")
+        .transition(motion.section_grow_transition())
+        .motion_intent(motion.overshoot_intent())
 }
 
 fn task_list_row(s: &AppState, task: &TaskSummaryView, k: &Kit, t: &ThemeTokens) -> El {
@@ -636,64 +628,39 @@ fn task_list_row(s: &AppState, task: &TaskSummaryView, k: &Kit, t: &ThemeTokens)
             .unwrap_or_default()
     });
 
-    let mut meta_col = col()
-        .grow(1.0)
-        .shrink()
-        .gap(2.0)
-        .child(text(&task.title).font(t.body).color(t.text_base).truncate());
+    let mut r = ListRow::new(task.title.clone())
+        .leading(icon(&icons::CHECK_SQUARE, layout::ROW_ICON).color(t.text_muted));
     if !schedule_or_age.is_empty() {
-        meta_col = meta_col.child(
-            text(schedule_or_age)
-                .font(t.caption)
-                .color(t.text_muted)
-                .truncate(),
-        );
+        r = r.subtitle(schedule_or_age);
     }
-
-    let mut row_el = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(icon(&icons::CHECK_SQUARE, 15.0).color(t.accent))
-        .child(meta_col);
-
     if task.pending_question_count > 0 {
-        row_el = row_el.child(
-            Badge::new(format!("{} Q", task.pending_question_count))
-                .variant(BadgeVariant::Accent)
-                .build(k),
-        );
+        r = r.trailing(Trailing::El(status_badge(
+            k,
+            t,
+            format!("{} Q", task.pending_question_count),
+            Tone::Accent,
+        )));
     }
     if task.active_blocker_count > 0 {
-        row_el = row_el.child(
-            Badge::new(format!("{} blocker", task.active_blocker_count))
-                .variant(BadgeVariant::Accent)
-                .high_contrast()
-                .build(k),
-        );
+        r = r.trailing(Trailing::El(status_badge(
+            k,
+            t,
+            format!("{} blocker", task.active_blocker_count),
+            Tone::Warning,
+        )));
     }
     if task.total_work_item_count > 0 {
-        row_el = row_el.child(
-            Badge::new(format!(
-                "{}/{}",
-                task.completed_work_item_count, task.total_work_item_count
-            ))
-            .variant(BadgeVariant::Neutral)
-            .build(k),
-        );
+        r = r.trailing(Trailing::Badge(format!(
+            "{}/{}",
+            task.completed_work_item_count, task.total_work_item_count
+        )));
     }
-
-    el().key(format!("task-card-{}", task.id))
-        .w_full()
-        .padding(12.0)
-        .radius(8.0)
-        .fill(t.card_bg)
-        .border(1.0, t.border)
-        .hover(t.hover)
-        .on_press_tx(move |s: &mut AppState, tx| {
+    r.trailing(Trailing::El(status_badge_for(k, t, &task.status)))
+        .on_click_tx(move |s: &mut AppState, tx| {
             s.dispatch_tx(Action::Navigate(NavAction::OpenTask(task_id.clone())), tx);
         })
-        .child(row_el.child(status_pill_for(k, t, &task.status)))
+        .build(k, t)
+        .key(format!("task-card-{}", task.id))
 }
 
 fn build_active_task_workspace(
@@ -747,17 +714,20 @@ fn build_active_task_workspace(
         .key("task-workspace-header")
         .w_full()
         .flex_wrap()
-        .px(20.0)
-        .py(12.0)
-        .gap(8.0)
+        .px(layout::SPACE_XL - 4.0)
+        .py(layout::SPACE_MD)
+        .gap(layout::SPACE_SM)
         .center_y()
         .fill(t.panel_bg)
-        .child(icon(&icons::CHECK_SQUARE, 16.0).color(t.accent))
-        .child(header_meta)
-        .child(status_pill_for(k, t, &task.summary.status))
         .child(
-            Button::new("Refresh")
-                .variant(ButtonVariant::Ghost)
+            icon(&icons::CHECK_SQUARE, layout::ROW_ICON)
+                .color(t.text_muted)
+                .a11y_hidden(),
+        )
+        .child(header_meta)
+        .child(status_badge_for(k, t, &task.summary.status))
+        .child(
+            ghost_button("Refresh")
                 .control_size(ControlSize::Small)
                 .icon(&icons::REFRESH)
                 .on_press_tx(move |s: &mut AppState, _| {
@@ -769,9 +739,8 @@ fn build_active_task_workspace(
                 .build(k),
         )
         .child(
-            Button::new("New chat")
+            ghost_button("New chat")
                 .disabled(is_terminal)
-                .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .icon(&icons::MESSAGE)
                 .on_press_tx(move |s: &mut AppState, _| {
@@ -791,8 +760,7 @@ fn build_active_task_workspace(
     if !is_terminal {
         header = header
             .child(
-                Button::new("Accept")
-                    .variant(ButtonVariant::Submit)
+                primary_button("Accept")
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut AppState, _| {
                         s.dispatch(Action::Task(TaskAction::AcceptTask {
@@ -806,8 +774,7 @@ fn build_active_task_workspace(
             .child({
                 let ws_fb_toggle = task.summary.workspace_id.clone();
                 let tid_fb_toggle = task.summary.id.clone();
-                Button::new("Request changes")
-                    .variant(ButtonVariant::Ghost)
+                ghost_button("Request changes")
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut AppState, _| {
                         s.shell_ui.task_conversation_open = false;
@@ -817,8 +784,7 @@ fn build_active_task_workspace(
                     .build(k)
             })
             .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
+                ghost_button("Cancel")
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut AppState, _| {
                         s.dispatch(Action::Task(TaskAction::CancelTask {
@@ -832,8 +798,7 @@ fn build_active_task_workspace(
             );
     } else if status_lower != "failed" {
         header = header.child(
-            Button::new("Reopen")
-                .variant(ButtonVariant::Ghost)
+            ghost_button("Reopen")
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut AppState, _| {
                     s.dispatch(Action::Task(TaskAction::ReopenTask {
@@ -849,8 +814,7 @@ fn build_active_task_workspace(
 
     if status_lower == "failed" {
         header = header.child(
-            Button::new("Retry")
-                .variant(ButtonVariant::Ghost)
+            ghost_button("Retry")
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut AppState, _| {
                     s.dispatch(Action::Task(TaskAction::RetryTask {
@@ -866,12 +830,11 @@ fn build_active_task_workspace(
     if !task.threads.is_empty() {
         let showing_thread = conversation.is_some();
         header = header.child(
-            Button::new(if showing_thread {
+            ghost_button(if showing_thread {
                 "Task details"
             } else {
                 "Conversation"
             })
-            .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press_tx(move |s: &mut AppState, _| {
                 s.shell_ui.task_conversation_open = !showing_thread;
@@ -882,8 +845,7 @@ fn build_active_task_workspace(
     }
 
     header = header.child(
-        Button::new("All tasks")
-            .variant(ButtonVariant::Ghost)
+        ghost_button("All tasks")
             .control_size(ControlSize::Small)
             .on_press_tx(|s: &mut AppState, tx| {
                 s.dispatch_tx(Action::Navigate(NavAction::OpenView(ViewId::Task)), tx);
@@ -904,7 +866,7 @@ fn build_active_task_workspace(
         .h_full()
         .min_h(0.0)
         .child(header)
-        .child(el().w_full().h(1.0).fill(t.border_muted))
+        .child(hairline(t))
         .child(body)
 }
 
@@ -920,8 +882,8 @@ fn build_task_details(s: &AppState, task: &TaskRecordView, k: &Kit, t: &ThemeTok
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .padding(20.0)
-        .gap(16.0);
+        .padding(layout::SPACE_XL - 4.0)
+        .gap(layout::SPACE_LG);
 
     if s.shell_ui
         .is_task_feedback_open(&task.summary.workspace_id, &task.summary.id)
@@ -938,34 +900,30 @@ fn build_task_details(s: &AppState, task: &TaskRecordView, k: &Kit, t: &ThemeTok
             .task_feedback_edit(&ws_fb, &tid_fb)
             .unwrap_or(&EMPTY_TASK_QUESTION_REPLY_EDIT);
         let fb_submitting = s.shell_ui.is_task_feedback_submitting(&ws_fb, &tid_fb);
-        main_pane = main_pane.child(
+        main_pane = main_pane.child(content_card(
+            t,
             row()
                 .key("task-feedback-bar")
                 .w_full()
-                .padding(12.0)
-                .radius(10.0)
-                .fill(t.card_bg)
-                .border(1.0, t.accent)
-                .gap(8.0)
+                .padding(layout::SPACE_MD)
+                .gap(layout::SPACE_SM)
                 .center_y()
                 .child(
                     el().key(format!("task-feedback-field-{ws_fb}-{tid_fb}"))
                         .grow(1.0)
                         .shrink()
                         .child(
-                            TextInput::new(fb_edit)
+                            FilledField::new(fb_edit)
                                 .placeholder("Describe the changes needed...")
                                 .label("Task review feedback")
-                                .width(None)
                                 .on_edit(move |s: &mut AppState| {
                                     s.shell_ui.task_feedback_edit_mut(&ws_edit, &tid_edit)
                                 })
-                                .build(k),
+                                .build(k, t),
                         ),
                 )
                 .child(
-                    Button::new("Send")
-                        .variant(ButtonVariant::Submit)
+                    primary_button("Send")
                         .control_size(ControlSize::Small)
                         .disabled(fb_edit.text.trim().is_empty() || fb_submitting)
                         .on_press_tx(move |s: &mut AppState, _| {
@@ -989,8 +947,7 @@ fn build_task_details(s: &AppState, task: &TaskRecordView, k: &Kit, t: &ThemeTok
                         .build(k),
                 )
                 .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Ghost)
+                    secondary_button("Cancel")
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut AppState, _| {
                             s.shell_ui
@@ -998,28 +955,20 @@ fn build_task_details(s: &AppState, task: &TaskRecordView, k: &Kit, t: &ThemeTok
                         })
                         .build(k),
                 ),
-        );
+        ));
     }
 
     main_pane = main_pane.child(
-        el().w_full()
-            .padding(14.0)
-            .radius(10.0)
-            .fill(t.card_bg)
-            .border(1.0, t.border)
-            .child(
-                Card::new()
-                    .accent(t.accent)
-                    .title("Task Prompt & Goal", Some(&icons::SPARKLES))
-                    .description(if !task.prompt.is_empty() {
-                        task.prompt.as_str()
-                    } else if !task.summary.objective.is_empty() {
-                        task.summary.objective.as_str()
-                    } else {
-                        "No prompt recorded for this task."
-                    })
-                    .build(k),
-            ),
+        Callout::new("Task Prompt & Goal")
+            .icon(&icons::SPARKLES)
+            .description(if !task.prompt.is_empty() {
+                task.prompt.as_str()
+            } else if !task.summary.objective.is_empty() {
+                task.summary.objective.as_str()
+            } else {
+                "No prompt recorded for this task."
+            })
+            .build(k, t),
     );
 
     let questions = cached_task_questions(task);
@@ -1042,7 +991,7 @@ fn build_task_details(s: &AppState, task: &TaskRecordView, k: &Kit, t: &ThemeTok
         .min_h(0.0)
         .w_full()
         .child(main_pane)
-        .child(el().w(1.0).h_full().fill(t.border_muted))
+        .child(vertical_hairline(t))
         .child(build_task_inspector_sidebar(s, task, k, t))
 }
 
@@ -1054,35 +1003,26 @@ fn build_task_questions_card(
     t: &ThemeTokens,
 ) -> El {
     let blocking_count = questions.iter().filter(|q| q.blocking).count();
-    let mut header = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(icon(&icons::INFO, 15.0).color(t.warning))
-        .child(text("Open Questions").font(t.label).color(t.text_base))
-        .child(
-            Badge::new(questions.len().to_string())
-                .variant(BadgeVariant::Accent)
-                .build(k),
-        );
+    let mut header = card_heading(k, t, Some(&icons::INFO), "Open Questions").child(count_badge(
+        k,
+        t,
+        questions.len().to_string(),
+    ));
     if blocking_count > 0 {
-        header = header.child(
-            Badge::new(format!("{blocking_count} blocking"))
-                .variant(BadgeVariant::Accent)
-                .high_contrast()
-                .build(k),
-        );
+        header = header.child(status_badge(
+            k,
+            t,
+            format!("{blocking_count} blocking"),
+            Tone::Warning,
+        ));
     }
 
     let task_id_ref = task.summary.id.as_str();
     let mut card = col()
         .key(format!("task-questions-card-{task_id_ref}"))
         .w_full()
-        .padding(14.0)
-        .radius(10.0)
-        .fill(t.card_bg)
-        .border(1.0, t.warning)
-        .gap(12.0)
+        .padding(layout::SPACE_LG)
+        .gap(layout::SPACE_MD)
         .child(header);
 
     for q in questions {
@@ -1095,23 +1035,19 @@ fn build_task_questions_card(
         let mut q_col = col()
             .key(format!("task-q-{task_id_ref}-{}", q.id))
             .w_full()
-            .padding(10.0)
-            .radius(8.0)
-            .fill(t.elevated_bg)
-            .border(1.0, t.border_muted)
-            .gap(6.0)
+            .pt(layout::SPACE_MD)
+            .gap(layout::SPACE_SM - 2.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
             .child(
                 row()
                     .w_full()
-                    .gap(6.0)
+                    .gap(layout::SPACE_SM - 2.0)
                     .center_y()
-                    .child(text(&q.header).font(t.label).color(t.text_base))
-                    .children(q.blocking.then(|| {
-                        Badge::new("Blocking")
-                            .variant(BadgeVariant::Accent)
-                            .high_contrast()
-                            .build(k)
-                    })),
+                    .child(text(&q.header).font(k.ty.ui_medium).color(t.text_base))
+                    .children(
+                        q.blocking
+                            .then(|| status_badge(k, t, "Blocking", Tone::Warning)),
+                    ),
             )
             .child(text(&q.question).font(t.body).color(t.text_muted).wrap());
 
@@ -1127,24 +1063,25 @@ fn build_task_questions_card(
                 } else {
                     opt.label.clone()
                 };
+                // The chosen option takes the soft filled look; the rest stay ghost (a neutral
+                // selection, never the accent).
                 opts_row = opts_row.child(
-                    Button::new(label)
-                        .variant(if is_sel {
-                            ButtonVariant::Submit
+                    if is_sel {
+                        secondary_button(label)
+                    } else {
+                        ghost_button(label)
+                    }
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut AppState, _| {
+                        if s.shell_ui.task_question_answers.get(&answer_key) == Some(&oid) {
+                            s.shell_ui.task_question_answers.remove(&answer_key);
                         } else {
-                            ButtonVariant::Ghost
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut AppState, _| {
-                            if s.shell_ui.task_question_answers.get(&answer_key) == Some(&oid) {
-                                s.shell_ui.task_question_answers.remove(&answer_key);
-                            } else {
-                                s.shell_ui
-                                    .task_question_answers
-                                    .insert(answer_key.clone(), oid.clone());
-                            }
-                        })
-                        .build(k),
+                            s.shell_ui
+                                .task_question_answers
+                                .insert(answer_key.clone(), oid.clone());
+                        }
+                    })
+                    .build(k),
                 );
             }
             q_col = q_col.child(opts_row);
@@ -1172,17 +1109,16 @@ fn build_task_questions_card(
             el().key(format!("task-q-reply-{task_id_ref}-{}", q.id))
                 .w_full()
                 .child(
-                    TextInput::new(reply_edit)
+                    FilledField::new(reply_edit)
                         .placeholder(placeholder)
                         .label(reply_label)
-                        .width(None)
                         .on_edit(move |s: &mut AppState| {
                             s.shell_ui
                                 .task_question_reply_edits
                                 .entry(reply_key.clone())
                                 .or_insert_with(|| TextEdit::new(""))
                         })
-                        .build(k),
+                        .build(k, t),
                 ),
         );
         card = card.child(q_col);
@@ -1205,14 +1141,13 @@ fn build_task_questions_card(
         )
         .is_empty();
 
-    card.child(
+    let card = card.child(
         row().w_full().child(spacer()).child(
-            Button::new(if submitting {
+            primary_button(if submitting {
                 "Submitting..."
             } else {
                 "Submit answers"
             })
-            .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .disabled(!can_submit)
             .on_press_tx(move |s: &mut AppState, _| {
@@ -1241,7 +1176,8 @@ fn build_task_questions_card(
             })
             .build(k),
         ),
-    )
+    );
+    content_card(t, card)
 }
 
 pub(crate) fn task_question_answer_key(task_id: &str, question_id: &str) -> (String, String) {
@@ -1371,24 +1307,21 @@ fn build_artifact_review_card(s: &AppState, task: &TaskRecordView, k: &Kit, t: &
 
         let mut card = col()
             .w_full()
-            .padding(14.0)
-            .radius(10.0)
-            .fill(t.card_bg)
-            .border(1.0, t.border)
-            .gap(8.0)
+            .padding(layout::SPACE_LG)
+            .gap(layout::SPACE_SM)
             .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(text("Artifacts").font(t.label).color(t.text_base))
-                    .child(Badge::new(task.artifacts.len().to_string()).build(k)),
+                card_heading(k, t, Some(&icons::FILE_TEXT), "Artifacts").child(count_badge(
+                    k,
+                    t,
+                    task.artifacts.len().to_string(),
+                )),
             );
 
-        for art in &task.artifacts {
+        let rows = task.artifacts.iter().map(|art| {
             let detail = task.artifact_details_by_id.get(&art.id);
-            card = card.child(artifact_row(art, detail, &ws_id, &task_id, rev, k, t));
-        }
+            artifact_row(art, detail, &ws_id, &task_id, rev, k, t)
+        });
+        card = card.children(hairline_separated(t, rows));
 
         if let Some(detail) = task.active_artifact_detail.as_ref() {
             card = card.child(build_active_artifact_detail(
@@ -1396,7 +1329,7 @@ fn build_artifact_review_card(s: &AppState, task: &TaskRecordView, k: &Kit, t: &
             ));
         }
 
-        card
+        content_card(t, card)
     })
 }
 
@@ -1434,50 +1367,20 @@ fn artifact_row(
     let tid_acc = task_id.to_owned();
     let aid_acc = art.id.clone();
 
-    let mut r = row()
-        .key(format!("task-art-{}", art.id))
-        .w_full()
-        .padding(8.0)
-        .radius(8.0)
-        .fill(t.elevated_bg)
-        .border(1.0, t.border_muted)
-        .gap(8.0)
-        .center_y()
-        .child(icon(&icons::FILE_TEXT, 14.0).color(t.text_muted))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(1.0)
-                .child(text(label).font(t.body).color(t.text_base).truncate())
-                .child(
-                    text(art.path.as_str())
-                        .font(t.caption)
-                        .color(t.text_faint)
-                        .truncate(),
-                ),
-        );
-
+    let mut r = ListRow::new(label)
+        .subtitle(art.path.as_str())
+        .leading(icon(&icons::FILE_TEXT, layout::ROW_ICON).color(t.text_muted));
     if !art.kind.is_empty() {
-        r = r.child(
-            Badge::new(art.kind.as_str())
-                .variant(BadgeVariant::Neutral)
-                .build(k),
-        );
+        r = r.trailing(Trailing::Badge(art.kind.clone()));
     }
     r = r
-        .child(
-            Badge::new(if accepted { "Accepted" } else { "Review" })
-                .variant(if accepted {
-                    BadgeVariant::Subtle
-                } else {
-                    BadgeVariant::Accent
-                })
-                .build(k),
-        )
-        .child(
-            Button::new("Inspect")
-                .variant(ButtonVariant::Ghost)
+        .trailing(Trailing::El(if accepted {
+            status_badge(k, t, "Accepted", Tone::Success)
+        } else {
+            status_badge(k, t, "Review", Tone::Accent)
+        }))
+        .trailing(Trailing::El(
+            ghost_button("Inspect")
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut AppState, _| {
                     s.dispatch(Action::Task(TaskAction::ReadArtifact {
@@ -1487,12 +1390,11 @@ fn artifact_row(
                     }));
                 })
                 .build(k),
-        );
+        ));
 
     if !accepted {
-        r = r.child(
-            Button::new("Accept")
-                .variant(ButtonVariant::Submit)
+        r = r.trailing(Trailing::El(
+            secondary_button("Accept")
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut AppState, _| {
                     s.dispatch(Action::Task(TaskAction::AcceptArtifactVersion {
@@ -1504,10 +1406,10 @@ fn artifact_row(
                     }));
                 })
                 .build(k),
-        );
+        ));
     }
 
-    r
+    r.build(k, t).key(format!("task-art-{}", art.id))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1945,8 +1847,7 @@ fn build_active_artifact_detail(
             "Open image"
         };
         Some(
-            Button::new(btn_label)
-                .variant(ButtonVariant::Outline)
+            secondary_button(btn_label)
                 .control_size(ControlSize::Small)
                 .icon(&icons::EXTERNAL_LINK)
                 .on_press_tx(move |s: &mut AppState, _| {
@@ -1964,8 +1865,7 @@ fn build_active_artifact_detail(
     {
         let path_owned = path.to_owned();
         Some(
-            Button::new("Open file")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Open file")
                 .control_size(ControlSize::Small)
                 .icon(&icons::EXTERNAL_LINK)
                 .on_press_tx(move |s: &mut AppState, _| {
@@ -1979,9 +1879,9 @@ fn build_active_artifact_detail(
         None
     };
 
-    let mut header_row = row().w_full().gap(8.0).center_y().child(
+    let mut header_row = row().w_full().gap(layout::SPACE_SM).center_y().child(
         text(title)
-            .font(t.label)
+            .font(k.ty.ui_medium)
             .color(t.text_base)
             .truncate()
             .grow(1.0),
@@ -1993,11 +1893,8 @@ fn build_active_artifact_detail(
     let mut box_col = col()
         .key("task-artifact-detail-box")
         .w_full()
-        .padding(10.0)
-        .radius(8.0)
-        .fill(t.panel_bg)
-        .border(1.0, t.border_muted)
-        .gap(6.0)
+        .padding(layout::FIELD_PX)
+        .gap(layout::SPACE_SM - 2.0)
         .child(header_row);
 
     let decoded_inline_image = resolved
@@ -2013,10 +1910,9 @@ fn build_active_artifact_detail(
             el().key("task-artifact-image-preview")
                 .w_full()
                 .h(preview_height)
-                .radius(6.0)
-                .clip_rounded(6.0)
-                .fill(t.card_bg)
-                .border(1.0, t.border_muted)
+                .radius(layout::RADIUS_SM)
+                .clip_rounded(layout::RADIUS_SM)
+                .fill(t.panel_bg)
                 .pixels_fit(&pixels, SurfaceFit::Fit),
         );
         if let Some(caption) = resolved.text_content {
@@ -2036,13 +1932,12 @@ fn build_active_artifact_detail(
             row()
                 .key("task-artifact-pdf-preview")
                 .w_full()
-                .padding(10.0)
-                .radius(6.0)
-                .fill(t.card_bg)
-                .border(1.0, t.border_muted)
-                .gap(10.0)
+                .padding(layout::FIELD_PX)
+                .radius(layout::RADIUS_SM)
+                .fill(t.panel_bg)
+                .gap(layout::ROW_GAP)
                 .center_y()
-                .child(icon(&icons::FILE_TEXT, 18.0).color(t.text_muted))
+                .child(icon(&icons::FILE_TEXT, layout::ROW_ICON).color(t.text_muted))
                 .child(
                     col()
                         .grow(1.0)
@@ -2057,8 +1952,7 @@ fn build_active_artifact_detail(
                         ),
                 )
                 .child(
-                    Button::new("Open PDF")
-                        .variant(ButtonVariant::Submit)
+                    secondary_button("Open PDF")
                         .control_size(ControlSize::Small)
                         .icon(&icons::EXTERNAL_LINK)
                         .on_press_tx(move |s: &mut AppState, _| {
@@ -2128,8 +2022,7 @@ fn build_active_artifact_detail(
                             .grow(1.0),
                     )
                     .children((!is_selected).then(|| {
-                        Button::new("Preview")
-                            .variant(ButtonVariant::Ghost)
+                        ghost_button("Preview")
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut AppState, _| {
                                 s.dispatch(Action::Task(TaskAction::PreviewArtifactVersion {
@@ -2142,8 +2035,7 @@ fn build_active_artifact_detail(
                             .build(k)
                     }))
                     .children((!is_current).then(|| {
-                        Button::new("Restore")
-                            .variant(ButtonVariant::Ghost)
+                        ghost_button("Restore")
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut AppState, _| {
                                 s.dispatch(Action::Task(TaskAction::RestoreArtifactVersion {
@@ -2162,7 +2054,8 @@ fn build_active_artifact_detail(
         box_col = box_col.child(vers_col);
     }
 
-    box_col
+    // The open artifact's preview sits in a soft well inside the Artifacts card.
+    soft_well(t, box_col)
 }
 
 fn build_work_graph_card(
@@ -2202,29 +2095,18 @@ fn build_work_graph_card(
     Some(memo("task-work-graph-card", ver, || {
         let mut card = col()
             .w_full()
-            .padding(14.0)
-            .radius(10.0)
-            .fill(t.card_bg)
-            .border(1.0, t.border)
-            .gap(8.0)
+            .padding(layout::SPACE_LG)
+            .gap(layout::SPACE_SM)
             .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(text("Work Items").font(t.label).color(t.text_base))
-                    .child(
-                        Badge::new(format!(
-                            "{}/{}",
-                            task.summary.completed_work_item_count,
-                            items.len()
-                        ))
-                        .build(k),
-                    )
+                card_heading(k, t, None, "Work Items")
+                    .child(soft_badge(
+                        k,
+                        t,
+                        format!("{}/{}", task.summary.completed_work_item_count, items.len()),
+                    ))
                     .child(spacer())
                     .child(
-                        Button::new(if collapsed { "Expand" } else { "Collapse" })
-                            .variant(ButtonVariant::Ghost)
+                        ghost_button(if collapsed { "Expand" } else { "Collapse" })
                             .control_size(ControlSize::Small)
                             .on_press_tx(|s: &mut AppState, _| {
                                 s.shell_ui.task_work_graph_collapsed =
@@ -2235,12 +2117,7 @@ fn build_work_graph_card(
             );
 
         if !collapsed {
-            let mut list = col()
-                .key("task-work-graph-body")
-                .w_full()
-                .gap(8.0)
-                .transition(motion.disclosure_body_transition())
-                .motion_intent(motion.overshoot_intent());
+            let mut rows = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
                 let title = item
                     .get("title")
@@ -2251,14 +2128,13 @@ fn build_work_graph_card(
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("pending");
-                list = list.child(
+                rows.push(
                     row()
                         .key(format!("task-wi-{idx}"))
                         .w_full()
-                        .padding(8.0)
-                        .radius(6.0)
-                        .fill(t.elevated_bg)
-                        .gap(8.0)
+                        .px(layout::SPACE_SM)
+                        .py(layout::SPACE_SM)
+                        .gap(layout::SPACE_SM)
                         .center_y()
                         .child(
                             text(title)
@@ -2267,13 +2143,20 @@ fn build_work_graph_card(
                                 .truncate()
                                 .grow(1.0),
                         )
-                        .child(status_pill_for(k, t, status)),
+                        .child(status_badge_for(k, t, status)),
                 );
             }
-            card = card.child(list);
+            card = card.child(
+                col()
+                    .key("task-work-graph-body")
+                    .w_full()
+                    .transition(motion.disclosure_body_transition())
+                    .motion_intent(motion.overshoot_intent())
+                    .children(hairline_separated(t, rows)),
+            );
         }
 
-        card
+        content_card(t, card)
     }))
 }
 
@@ -2292,22 +2175,19 @@ fn build_task_inspector_sidebar(
             stick_bottom: false,
         })
         .scroll_edge_fade(12.0)
-        .padding(14.0)
-        .gap(12.0)
+        .padding(layout::SPACE_LG)
+        .gap(layout::SPACE_MD)
         .fill(t.panel_bg);
     let mut summary_card = col()
         .w_full()
-        .padding(10.0)
-        .radius(8.0)
-        .fill(t.card_bg)
-        .border(1.0, t.border_muted)
-        .gap(4.0)
+        .padding(layout::SPACE_MD)
+        .gap(layout::SPACE_XS)
         .child(text("Status").font(t.caption).color(t.text_faint))
         .child(
             row()
                 .gap(8.0)
                 .center_y()
-                .child(status_pill_for(k, t, &task.summary.status))
+                .child(status_badge_for(k, t, &task.summary.status))
                 .child(
                     text(format!("rev {}", task.summary.revision))
                         .font(t.caption)
@@ -2328,18 +2208,22 @@ fn build_task_inspector_sidebar(
                     .color(t.text_muted),
             );
     }
-    side = side.child(summary_card);
+    side = side.child(content_card(t, summary_card));
 
     let active_blockers = extract_active_task_blockers(&task.blockers);
     if !active_blockers.is_empty() {
+        // Danger ink on the danger tone's soft wash, no outline (as base status badges).
         let mut b_card = col()
             .w_full()
-            .padding(10.0)
-            .radius(8.0)
-            .fill(t.card_bg)
-            .border(1.0, t.danger)
-            .gap(4.0)
-            .child(text("Active Blockers").font(t.label).color(t.danger));
+            .padding(layout::SPACE_MD)
+            .radius(layout::RADIUS_LG)
+            .fill(Tone::Danger.fill(k, t))
+            .gap(layout::SPACE_XS)
+            .child(
+                text("Active Blockers")
+                    .font(k.ty.ui_medium)
+                    .color(Tone::Danger.ink(t)),
+            );
         for b in active_blockers.into_iter().take(6) {
             let msg = task_blocker_label(b);
             b_card = b_card.child(text(msg).font(t.caption).color(t.text_base).wrap());
@@ -2359,31 +2243,35 @@ fn build_workflow_runs_panel(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
 }
 
 fn render_runs_list(s: &AppState, runs: &[WorkflowRunView], k: &Kit, t: &ThemeTokens) -> El {
-    let panel = col().key("workflow-runs-panel").w_full().gap(8.0).child(
-        row()
-            .w_full()
-            .center_y()
-            .child(text("Workflow Runs").font(t.label).color(t.text_base))
-            .child(spacer())
-            .child(Badge::new(runs.len().to_string()).build(k)),
-    );
+    let panel = col()
+        .key("workflow-runs-panel")
+        .w_full()
+        .gap(layout::SPACE_SM)
+        .child(
+            SectionHeader::new("Workflow Runs")
+                .action(count_badge(k, t, runs.len().to_string()))
+                .build(k, t),
+        );
 
     if runs.is_empty() {
-        return panel.child(
-            el().w_full()
-                .padding(14.0)
-                .radius(8.0)
-                .fill(t.card_bg)
-                .border(1.0, t.border_muted)
-                .child(
-                    text("No workflow runs recorded for this workspace.")
-                        .font(t.body)
-                        .color(t.text_muted),
-                ),
-        );
+        return panel.child(content_card(
+            t,
+            EmptyState::new("No workflow runs recorded for this workspace.")
+                .icon(&icons::CLOCK)
+                .build(k, t),
+        ));
     }
 
-    panel.children(runs.iter().map(|run| workflow_run_row(s, run, k, t)))
+    panel.child(content_card(
+        t,
+        col()
+            .w_full()
+            .padding(layout::SPACE_XS)
+            .children(hairline_separated(
+                t,
+                runs.iter().map(|run| workflow_run_row(s, run, k, t)),
+            )),
+    ))
 }
 
 fn workflow_run_row(s: &AppState, run: &WorkflowRunView, k: &Kit, t: &ThemeTokens) -> El {
@@ -2395,34 +2283,17 @@ fn workflow_run_row(s: &AppState, run: &WorkflowRunView, k: &Kit, t: &ThemeToken
     };
     let age = helpers::format_relative_age(run.started_at, s.now_secs);
 
-    let mut label_col = col()
-        .grow(1.0)
-        .shrink()
-        .gap(1.0)
-        .child(text(run_label).font(t.body).color(t.text_base).truncate());
+    let mut r =
+        ListRow::new(run_label).leading(icon(&icons::CLOCK, layout::ROW_ICON).color(t.text_muted));
     if !age.is_empty() {
-        label_col = label_col.child(text(age).font(t.caption).color(t.text_faint));
+        r = r.subtitle(age);
     }
-
-    el().key(format!("wf-panel-row-{}", run.id))
-        .w_full()
-        .padding(10.0)
-        .radius(8.0)
-        .fill(t.card_bg)
-        .border(1.0, t.border_muted)
-        .hover(t.hover)
-        .on_press_tx(move |s: &mut AppState, _| {
+    r.trailing(Trailing::El(status_badge_for(k, t, &run.status)))
+        .on_click(move |s: &mut AppState| {
             s.shell_ui.selected_workflow_run_id = Some(run_id.clone());
         })
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(icon(&icons::CLOCK, 14.0).color(t.text_muted))
-                .child(label_col)
-                .child(status_pill_for(k, t, &run.status)),
-        )
+        .build(k, t)
+        .key(format!("wf-panel-row-{}", run.id))
 }
 
 fn is_active_task_blocker(blocker: &Value) -> bool {

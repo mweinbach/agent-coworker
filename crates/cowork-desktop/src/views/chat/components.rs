@@ -2,34 +2,24 @@
 
 use std::rc::Rc;
 
-use rune::{
-    Cursor, El, Link, LinkPaint, Span, TextStyle, Tx, col, el, icon, rich, row, spacer, text,
-};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune::{Cursor, El, Link, LinkPaint, Span, TextStyle, Tx, col, el, icon, rich, row, text};
+use rune_kit::{ControlSize, Kit};
 
 use crate::actions::{Action, NavAction};
-use crate::state::{AppState, ToolRunStatus};
-use crate::theme::ThemeTokens;
+use crate::state::AppState;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{self, EmptyState, Tone};
 
 use super::icons;
 use super::model::{ComposerSegment, MentionCatalog, MentionItem, parse_composer_segments};
 
 pub type MentionClickHandler = Rc<dyn Fn(&mut AppState, usize, &mut Tx)>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatusPillTone {
-    Neutral,
-    Danger,
-    Warning,
-    Success,
-    Accent,
-}
-
 /// Canonical display metadata for task, subagent, and workflow-run statuses.
 #[derive(Debug)]
 pub struct StatusPresentation {
     pub label: String,
-    pub tone: StatusPillTone,
+    pub tone: Tone,
     pub icon: &'static rune::Icon,
 }
 
@@ -37,29 +27,21 @@ pub struct StatusPresentation {
 pub fn status_presentation(status: &str) -> StatusPresentation {
     let normalized = status.trim().to_ascii_lowercase();
     let (label, tone, icon) = match normalized.as_str() {
-        "running" | "in_progress" => ("Running", StatusPillTone::Accent, &icons::CIRCLE_DASHED),
-        "waiting_for_input" | "waiting" | "needs_input" => (
-            "Waiting for input",
-            StatusPillTone::Warning,
-            &icons::MESSAGE_SQUARE,
-        ),
-        "completed" | "done" | "closed" => {
-            ("Completed", StatusPillTone::Success, &icons::CHECK_CIRCLE)
+        "running" | "in_progress" => ("Running", Tone::Accent, &icons::CIRCLE_DASHED),
+        "waiting_for_input" | "waiting" | "needs_input" => {
+            ("Waiting for input", Tone::Warning, &icons::MESSAGE_SQUARE)
         }
-        "accepted" => ("Accepted", StatusPillTone::Success, &icons::CHECK_CIRCLE),
-        "failed" | "errored" | "error" => ("Failed", StatusPillTone::Danger, &icons::X_CIRCLE),
-        "cancelled" | "canceled" => ("Cancelled", StatusPillTone::Warning, &icons::STOP_SQUARE),
-        "queued" | "pending" => ("Queued", StatusPillTone::Neutral, &icons::CLOCK),
-        "" | "scheduled" => ("Scheduled", StatusPillTone::Neutral, &icons::CLOCK),
-        "draft" => (
-            "Draft",
-            StatusPillTone::Neutral,
-            &crate::views::shell::icons::INFO,
-        ),
+        "completed" | "done" | "closed" => ("Completed", Tone::Success, &icons::CHECK_CIRCLE),
+        "accepted" => ("Accepted", Tone::Success, &icons::CHECK_CIRCLE),
+        "failed" | "errored" | "error" => ("Failed", Tone::Danger, &icons::X_CIRCLE),
+        "cancelled" | "canceled" => ("Cancelled", Tone::Warning, &icons::STOP_SQUARE),
+        "queued" | "pending" => ("Queued", Tone::Neutral, &icons::CLOCK),
+        "" | "scheduled" => ("Scheduled", Tone::Neutral, &icons::CLOCK),
+        "draft" => ("Draft", Tone::Neutral, &crate::views::shell::icons::INFO),
         _ => {
             return StatusPresentation {
                 label: humanize_status(status),
-                tone: StatusPillTone::Neutral,
+                tone: Tone::Neutral,
                 icon: &crate::views::shell::icons::INFO,
             };
         }
@@ -88,16 +70,6 @@ fn humanize_status(status: &str) -> String {
         return "Unknown".to_owned();
     };
     first.to_uppercase().chain(chars).collect()
-}
-
-pub fn status_tone_color(tone: StatusPillTone, t: &ThemeTokens) -> rune::Color {
-    match tone {
-        StatusPillTone::Neutral => t.text_muted,
-        StatusPillTone::Danger => t.danger,
-        StatusPillTone::Warning => t.warning,
-        StatusPillTone::Success => t.success,
-        StatusPillTone::Accent => t.accent,
-    }
 }
 
 /// Builds inline background/foreground pill `Span`s for recognized `@`/`$`/`/` mentions inside `TextEdit`.
@@ -261,15 +233,15 @@ pub fn canvas_request_pill(k: &Kit, t: &ThemeTokens, filename: &str, spreadsheet
     } else {
         &icons::FILE_TEXT
     };
+    // A soft badge with a file glyph (borderless soft wash, badge metrics).
     row()
         .items_center()
         .gap(5.0)
-        .px(7.0)
-        .py(3.0)
-        .radius(6.0)
-        .fill(k.alpha(t.accent, 0.11))
-        .border(1.0, k.alpha(t.accent, 0.25))
-        .child(icon(glyph, 12.0).color(t.accent))
+        .h(layout::BADGE_HEIGHT + 4.0)
+        .px(layout::BADGE_PX)
+        .radius(layout::RADIUS_SM)
+        .fill(t.fill_soft)
+        .child(icon(glyph, 12.0).color(t.text_muted))
         .child(
             text(filename.to_owned())
                 .font(k.ty.small_medium)
@@ -279,46 +251,12 @@ pub fn canvas_request_pill(k: &Kit, t: &ThemeTokens, filename: &str, spreadsheet
         )
 }
 
-/// Renders a compact status badge (`REVIEW`, `RECOVERED`, `RUNNING`, etc.).
-pub fn status_pill(k: &Kit, t: &ThemeTokens, label: impl Into<String>, tone: StatusPillTone) -> El {
-    status_pill_inner(k, t, label.into(), tone, None)
-}
-
-/// Renders the canonical icon, label, and tone for a serialized task/agent/run status.
-pub fn status_pill_for(k: &Kit, t: &ThemeTokens, status: &str) -> El {
-    status_pill_from(k, t, status_presentation(status))
-}
-
-pub fn status_pill_from(k: &Kit, t: &ThemeTokens, status: StatusPresentation) -> El {
-    status_pill_inner(k, t, status.label, status.tone, Some(status.icon))
-}
-
-fn status_pill_inner(
-    k: &Kit,
-    t: &ThemeTokens,
-    label: String,
-    tone: StatusPillTone,
-    glyph: Option<&'static rune::Icon>,
-) -> El {
-    // Borderless soft badges: the tone shows as ink on a light wash of itself.
-    let (bg, fg) = match tone {
-        StatusPillTone::Neutral => (crate::views::base::soft_fill(k, t), t.text_muted),
-        StatusPillTone::Danger => (k.alpha(t.danger, 0.12), t.danger),
-        StatusPillTone::Warning => (k.alpha(t.warning, 0.12), t.warning),
-        StatusPillTone::Success => (k.alpha(t.success, 0.12), t.success),
-        StatusPillTone::Accent => (t.accent_soft, t.accent),
-    };
-
-    let mut pill = row()
-        .items_center()
-        .h(20.0)
-        .px(7.0)
-        .radius(crate::theme::layout::RADIUS_SM)
-        .fill(bg);
-    if let Some(glyph) = glyph {
-        pill = pill.gap(4.0).child(icon(glyph, 11.0).color(fg));
-    }
-    pill.child(text(label).font(k.ty.small_medium).color(fg))
+/// The status badge for a serialized task / subagent / workflow-run status: the canonical
+/// label, tone and glyph from [`status_presentation`] on a base
+/// [`status_badge_with_icon`](base::status_badge_with_icon).
+pub fn status_badge_for(k: &Kit, t: &ThemeTokens, status: &str) -> El {
+    let p = status_presentation(status);
+    base::status_badge_with_icon(k, t, p.label, p.tone, p.icon)
 }
 
 /// Renders a quiet centered day label when a conversation crosses calendar days.
@@ -332,83 +270,23 @@ pub fn day_separator_row(k: &Kit, t: &ThemeTokens, label: impl Into<String>) -> 
 }
 
 /// Renders the initial pending/working row displayed before the first tool/reasoning/reply item lands.
-pub fn working_placeholder_row(k: &Kit, t: &ThemeTokens) -> El {
-    row().w_full().max_w(768.0).child(
-        row()
-            .grow(1.0)
-            .min_w(0.0)
-            .items_center()
-            .gap(10.0)
-            .px(12.0)
-            .py(8.0)
-            .radius(12.0)
-            .fill(k.alpha(t.elevated_bg, 0.45))
-            .border(1.0, t.border_muted)
-            .child(
-                el().size(16.0, 16.0)
-                    .shrink()
-                    .center()
-                    .child(el().size(7.0, 7.0).radius(9999.0).fill(t.accent)),
-            )
-            .child(text("Working").font(k.ty.ui_medium).color(t.text_base))
-            .child(spacer())
-            .child(
-                row()
-                    .items_center()
-                    .gap(4.0)
-                    .child(el().size(4.0, 4.0).radius(9999.0).fill(t.text_muted))
-                    .child(
-                        el().size(4.0, 4.0)
-                            .radius(9999.0)
-                            .fill(k.alpha(t.text_muted, 0.7)),
-                    )
-                    .child(
-                        el().size(4.0, 4.0)
-                            .radius(9999.0)
-                            .fill(k.alpha(t.text_muted, 0.45)),
-                    ),
-            ),
-    )
-}
-
-/// Renders a single vertical timeline rail node (`TimelineNode`: compact 16px icon + vertical rail).
-pub fn timeline_node(_k: &Kit, t: &ThemeTokens, dot_icon: El, is_last: bool, content: El) -> El {
-    let mut rail = col()
-        .items_center()
-        .shrink()
-        .child(el().mt(4.0).size(16.0, 16.0).center().child(dot_icon));
-    if !is_last {
-        rail = rail.child(el().mt(3.0).w(1.0).grow(1.0).fill(t.border_muted));
-    }
-
+pub fn working_placeholder_row(_k: &Kit, t: &ThemeTokens) -> El {
+    // The trace's live line before any step lands: accent dots, then a muted "Working".
     row()
         .w_full()
-        .min_w(0.0)
-        .items_stretch()
-        .gap(8.0)
-        .child(rail)
-        .child(col().grow(1.0).min_w(0.0).pb(6.0).child(content))
-}
-
-/// Renders the tool status badge/dot on timeline rows (`Pending`, `Running`, `Failed`, `Declined`, approval).
-pub fn tool_state_indicator(
-    k: &Kit,
-    t: &ThemeTokens,
-    status: ToolRunStatus,
-    awaiting_approval: bool,
-) -> Option<El> {
-    if awaiting_approval {
-        return Some(status_pill(k, t, "Review", StatusPillTone::Danger));
-    }
-    match status {
-        ToolRunStatus::Completed => None,
-        ToolRunStatus::Failed | ToolRunStatus::Declined => {
-            Some(icon(&icons::X_CIRCLE, 12.0).color(t.danger))
-        }
-        ToolRunStatus::Pending | ToolRunStatus::Running => {
-            Some(icon(&icons::CIRCLE_DASHED, 12.0).color(t.accent))
-        }
-    }
+        .max_w(768.0)
+        .center_y()
+        .py(2.0)
+        .child(
+            row()
+                .w(crate::views::base::trace::WORKING_SLOT)
+                .child(crate::views::base::working_dots(t)),
+        )
+        .child(
+            text("Working")
+                .font(crate::views::base::trace::trace_font(t))
+                .color(t.text_muted),
+        )
 }
 
 /// Renders empty, hydrating, or disconnected transcript placeholder card (`Empty` in `ChatFeed`).
@@ -447,117 +325,42 @@ pub fn empty_feed_state(
         )
     };
 
-    col()
-        .w_full()
-        .min_h(288.0)
-        .radius(12.0)
-        .border(1.0, t.border_muted)
-        .fill(k.alpha(t.elevated_bg, 0.25))
-        .center()
-        .px(24.0)
-        .py(32.0)
-        .gap(12.0)
-        .child(
-            el().size(40.0, 40.0)
-                .radius(10.0)
-                .fill(k.c.layer_02)
-                .border(1.0, t.border_muted)
-                .center()
-                .child(icon(glyph, 20.0).color(t.text_muted)),
-        )
-        .child(text(title).font(k.ty.body_medium).color(t.text_base))
-        .child(
-            text(description)
-                .font(k.ty.text_small)
-                .color(t.text_muted)
-                .wrap(),
-        )
+    col().w_full().min_h(288.0).center().child(
+        EmptyState::new(title)
+            .icon(glyph)
+            .subtitle(description)
+            .build(k, t),
+    )
 }
 
 /// Renders the transcript-only notice shown above read-only imported/forked histories.
 pub fn transcript_only_banner(k: &Kit, t: &ThemeTokens) -> El {
-    row()
-        .w_full()
-        .items_start()
-        .gap(12.0)
-        .padding(12.0)
-        .radius(12.0)
-        .border(1.0, t.border_muted)
-        .fill(k.alpha(t.elevated_bg, 0.45))
-        .child(
-            el().mt(2.0)
-                .child(icon(&icons::ALERT, 16.0).color(t.accent)),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text("Transcript view")
-                        .font(k.ty.ui_medium)
-                        .color(t.text_base),
-                )
-                .child(
-                    text("Sending a message will continue in a new chat.")
-                        .font(k.ty.text_small)
-                        .color(t.text_muted)
-                        .wrap(),
-                ),
-        )
+    base::Callout::new("Transcript view")
+        .icon(&icons::ALERT)
+        .description("Sending a message will continue in a new chat.")
+        .inline()
+        .build(k, t)
 }
 
 /// Bottom replacement bar when a thread belongs to an active background task.
 pub fn locked_task_bar(k: &Kit, t: &ThemeTokens, task_id: String, task_title: String) -> El {
-    col()
-        .w_full()
-        .items_center()
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
-        .fill(t.panel_bg)
-        .px(16.0)
-        .py(12.0)
-        .child(
-            row()
-                .w_full()
-                .max_w(768.0)
-                .items_center()
-                .gap(12.0)
-                .px(16.0)
-                .py(12.0)
-                .radius(10.0)
-                .border(1.0, t.border)
-                .fill(k.alpha(t.elevated_bg, 0.35))
-                .child(icon(&icons::LOCK, 16.0).color(t.text_muted))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("This chat is locked while its task is active.")
-                                .font(k.ty.ui_medium)
-                                .color(t.text_base),
-                        )
-                        .child(
-                            text(task_title)
-                                .font(k.ty.text_xsmall)
-                                .color(t.text_muted)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    Button::new("Open task")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut AppState, tx| {
-                            s.dispatch_tx(
-                                Action::Navigate(NavAction::OpenTask(task_id.clone())),
-                                tx,
-                            );
-                        })
-                        .build(k),
-                ),
-        )
+    notice_bar(
+        t,
+        base::Callout::new("This chat is locked while its task is active.")
+            .icon(&icons::LOCK)
+            .description(task_title)
+            .action(
+                base::primary_button("Open task")
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut AppState, tx| {
+                        s.dispatch_tx(Action::Navigate(NavAction::OpenTask(task_id.clone())), tx);
+                    })
+                    .build(k),
+            )
+            .inline()
+            .soft()
+            .build(k, t),
+    )
 }
 
 /// Bottom read-only bar rendered when a thread is archived/locked for viewing only.
@@ -568,38 +371,20 @@ pub fn read_only_notice_bar(
     detail: &str,
     action_btn: Option<El>,
 ) -> El {
-    let mut inner = row()
-        .w_full()
-        .max_w(768.0)
-        .items_center()
-        .gap(12.0)
-        .px(16.0)
-        .py(12.0)
-        .radius(10.0)
-        .border(1.0, t.border)
-        .fill(k.alpha(t.elevated_bg, 0.35))
-        .child(icon(&icons::LOCK, 16.0).color(t.text_muted))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(title.to_owned())
-                        .font(k.ty.ui_medium)
-                        .color(t.text_base),
-                )
-                .child(
-                    text(detail.to_owned())
-                        .font(k.ty.text_xsmall)
-                        .color(t.text_muted)
-                        .wrap(),
-                ),
-        );
+    let mut callout = base::Callout::new(title)
+        .icon(&icons::LOCK)
+        .description(detail)
+        .inline()
+        .soft();
     if let Some(btn) = action_btn {
-        inner = inner.child(btn);
+        callout = callout.action(btn);
     }
+    notice_bar(t, callout.build(k, t))
+}
 
+/// The band under the feed that holds a bottom notice in place of the composer: panel fill, a
+/// hairline on top, the notice centred at the feed's reading width.
+fn notice_bar(t: &ThemeTokens, notice: El) -> El {
     col()
         .w_full()
         .items_center()
@@ -607,7 +392,7 @@ pub fn read_only_notice_bar(
         .fill(t.panel_bg)
         .px(16.0)
         .py(12.0)
-        .child(inner)
+        .child(el().w_full().max_w(768.0).child(notice))
 }
 
 /// Floating pill shown when the user scrolls away from the bottom of the transcript.
@@ -635,10 +420,10 @@ pub fn scroll_to_latest_pill(
         .gap(6.0)
         .px(12.0)
         .py(6.0)
-        .radius(9999.0)
+        .radius(layout::RADIUS_PILL)
         .fill(t.popover_bg)
         .hover(t.elevated_bg)
-        .border(1.0, t.border_strong)
+        .border(1.0, t.border)
         .cursor(Cursor::Pointer)
         .on_press_tx(on_press)
         .child(icon(&icons::ARROW_DOWN, 14.0).color(t.text_base))
@@ -659,32 +444,17 @@ mod tests {
     #[test]
     fn status_presentation_unifies_aliases_and_humanizes_unknown_statuses() {
         let cases = [
-            (
-                "in_progress",
-                "Running",
-                StatusPillTone::Accent,
-                "chat-circle-dashed",
-            ),
+            ("in_progress", "Running", Tone::Accent, "chat-circle-dashed"),
             (
                 "waiting_for_input",
                 "Waiting for input",
-                StatusPillTone::Warning,
+                Tone::Warning,
                 "chat-message-square",
             ),
-            (
-                "done",
-                "Completed",
-                StatusPillTone::Success,
-                "chat-check-circle",
-            ),
-            ("error", "Failed", StatusPillTone::Danger, "chat-x-circle"),
-            (
-                "canceled",
-                "Cancelled",
-                StatusPillTone::Warning,
-                "chat-stop-square",
-            ),
-            ("pending", "Queued", StatusPillTone::Neutral, "chat-clock"),
+            ("done", "Completed", Tone::Success, "chat-check-circle"),
+            ("error", "Failed", Tone::Danger, "chat-x-circle"),
+            ("canceled", "Cancelled", Tone::Warning, "chat-stop-square"),
+            ("pending", "Queued", Tone::Neutral, "chat-clock"),
         ];
         for (raw, label, tone, icon_name) in cases {
             let status = status_presentation(raw);
@@ -695,7 +465,7 @@ mod tests {
 
         let unknown = status_presentation("awaiting_final_review");
         assert_eq!(unknown.label, "Awaiting final review");
-        assert_eq!(unknown.tone, StatusPillTone::Neutral);
+        assert_eq!(unknown.tone, Tone::Neutral);
         assert_eq!(unknown.icon.name, "cowork-info");
     }
 

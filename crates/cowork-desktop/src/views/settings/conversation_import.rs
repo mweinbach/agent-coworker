@@ -3,15 +3,17 @@
 use std::collections::{HashMap, HashSet};
 
 use rune::{El, ScrollSpec, col, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, Kit, Menu, MenuItem, TextInput};
+use rune_kit::{Checkbox, Dialog, Kit, Menu, MenuItem, TextInput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::primitives::{StatusTone, callout_banner, status_pill};
 use crate::actions::{Action, NativeCommand, SettingsAction};
 use crate::router::{SettingsPageId, ViewId};
 use crate::state::{AppState, WorkspaceRecord};
 use crate::theme::ThemeTokens;
+use crate::views::base::{
+    Banner, FilledInput, Tone, ghost_button, primary_button, secondary_button, status_badge,
+};
 use crate::ws::WsRpcError;
 
 pub(crate) const PREVIEW: &str = "cowork/conversationImport/preview";
@@ -343,8 +345,7 @@ fn mapping_control(
     let mut menu = Menu::new(format!("import-destination-{fingerprint}"))
         .open(dialog.open_mapping.as_ref() == Some(&fingerprint))
         .trigger(
-            Button::new(label)
-                .variant(ButtonVariant::Outline)
+            secondary_button(label)
                 .disabled(dialog.importing())
                 .on_press(move |s: &mut AppState| {
                     if let Some(d) = s.settings_ui.conversation_import.as_mut() {
@@ -410,20 +411,22 @@ pub(crate) fn render(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<
     let mut controls = col().w_full().gap(8.0).child(sources);
     if s.settings_ui.import_selected_sources.contains("cowork") {
         controls = controls.child(
-            TextInput::new(&s.settings_ui.import_path_edit)
-                .label("Alternate .cowork folder")
-                .placeholder("Optional path to a Cowork backup")
-                .width(None)
-                .disabled(importing)
-                .on_edit(|s: &mut AppState| &mut s.settings_ui.import_path_edit)
-                .on_change(|s: &mut AppState, _| reset_preview(s))
-                .build(k),
+            FilledInput::new(
+                TextInput::new(&s.settings_ui.import_path_edit)
+                    .label("Alternate .cowork folder")
+                    .placeholder("Optional path to a Cowork backup")
+                    .on_edit(|s: &mut AppState| &mut s.settings_ui.import_path_edit)
+                    .on_change(|s: &mut AppState, _| reset_preview(s)),
+                &s.settings_ui.import_path_edit,
+            )
+            .disabled(importing)
+            .build(k, t),
         );
     }
     let mut body = col().w_full().gap(12.0);
     let mut menus = Vec::new();
     if let Some(error) = d.error.as_deref() {
-        body = body.child(callout_banner(StatusTone::Danger, error, k, t));
+        body = body.child(Banner::new(Tone::Danger, error).build(k, t));
     }
     if let Some(result) = &d.outcome {
         let summary = format!(
@@ -432,16 +435,17 @@ pub(crate) fn render(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<
             result.skipped.len(),
             result.failed.len()
         );
-        body = body.child(callout_banner(
-            if result.failed.is_empty() {
-                StatusTone::Success
-            } else {
-                StatusTone::Warning
-            },
-            summary,
-            k,
-            t,
-        ));
+        body = body.child(
+            Banner::new(
+                if result.failed.is_empty() {
+                    Tone::Success
+                } else {
+                    Tone::Warning
+                },
+                summary,
+            )
+            .build(k, t),
+        );
         for failure in &result.failed {
             let title = d
                 .preview
@@ -455,7 +459,7 @@ pub(crate) fn render(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<
                 .unwrap_or(&failure.fingerprint);
             body = body.child(
                 text(format!("{title} — {}", failure.message))
-                    .font(k.ty.small)
+                    .font(t.body)
                     .color(t.text_muted)
                     .wrap(),
             );
@@ -464,7 +468,7 @@ pub(crate) fn render(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<
         if preview.conversations.is_empty() {
             body = body.child(
                 text("No conversations found.")
-                    .font(k.ty.ui)
+                    .font(t.body)
                     .color(t.text_muted),
             );
         }
@@ -504,11 +508,11 @@ pub(crate) fn render(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<
                                 .grow(1.0)
                                 .min_w(0.0),
                         )
-                        .child(status_pill(
-                            if imported { "Imported" } else { source },
-                            StatusTone::Neutral,
+                        .child(status_badge(
                             k,
                             t,
+                            if imported { "Imported" } else { source },
+                            Tone::Neutral,
                         )),
                 );
             if checked && matches!(item.mapping, Mapping::Missing) {
@@ -519,7 +523,7 @@ pub(crate) fn render(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<
                         .gap(8.0)
                         .child(
                             text("Destination workspace")
-                                .font(k.ty.small)
+                                .font(t.body)
                                 .color(t.text_muted),
                         )
                         .child(mapping_control(s, d, item, k, &mut menus)),
@@ -533,11 +537,10 @@ pub(crate) fn render(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<
         } else {
             "Scan the selected sources to preview conversations."
         };
-        body = body.child(text(message).font(k.ty.ui).color(t.text_muted));
+        body = body.child(text(message).font(t.body).color(t.text_muted));
     }
     let mut actions = row().gap(8.0).child(
-        Button::new("Close")
-            .variant(ButtonVariant::Ghost)
+        ghost_button("Close")
             .disabled(importing)
             .on_press(close)
             .build(k),
@@ -549,8 +552,7 @@ pub(crate) fn render(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<
             format!("Import selected ({})", d.selected.len())
         };
         actions = actions.child(
-            Button::new(label)
-                .variant(ButtonVariant::Submit)
+            primary_button(label)
                 .disabled(!d.ready_to_import(&s.workspaces))
                 .on_press(|s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::ExecuteConversationImport))
@@ -564,8 +566,7 @@ pub(crate) fn render(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<
         .justify_between()
         .gap(8.0)
         .child(
-            Button::new("Scan & preview")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Scan & preview")
                 .disabled(s.settings_ui.import_selected_sources.is_empty() || d.pending.is_some())
                 .on_press(|s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::PreviewConversationImport))

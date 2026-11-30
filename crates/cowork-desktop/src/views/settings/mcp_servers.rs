@@ -3,47 +3,29 @@
 use std::cmp::Ordering;
 
 use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, TextArea, TextInput};
+use rune_kit::{ControlSize, Dialog, Kit, SegmentedControl, TextArea, TextInput};
 use serde_json::Value;
 
 use crate::actions::{Action, SettingsAction};
 use crate::state::{AppState, McpServerSummary};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    Banner, EmptyState, FilledField, FilledInput, Tone, danger_button, disclosure_button,
+    filled_text_area, ghost_button, primary_button, search_field, secondary_button,
+    segmented_control, settings_switch, status_badge,
+};
 use crate::views::settings::icons;
 use crate::views::settings::mcp_server_draft::{
     McpDraftInput, McpServerDraftExtras, build_mcp_server_config_with_extras,
     draft_extras_from_summary, draft_from_summary,
 };
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, EmptyState, EntityIconSize, Section, StatusTone, callout_banner,
-    cmp_ascii_ci, compact_tabs, confirm_dialog, contains_ascii_ci, entity_icon, mini_switch,
-    search_input, status_pill,
+    ConfirmDialogSpec, EntityIconSize, Section, cmp_ascii_ci, confirm_dialog, contains_ascii_ci,
+    entity_icon,
 };
 
 fn disclosure_chevron(open: bool, size: f32, motion: rune::Spring) -> El {
     crate::views::disclosure_chevron(&icons::CHEVRON_RIGHT, open, size, motion)
-}
-
-fn disclosure_button(
-    label: impl Into<String>,
-    open: bool,
-    variant: ButtonVariant,
-    k: &Kit,
-) -> Button {
-    let label = label.into();
-    let visible_label = label.clone();
-    let motion = k.motion.disclosure;
-    Button::new(label)
-        .variant(variant)
-        .control_size(ControlSize::Small)
-        .expanded(open)
-        .label_with(move |font, ink| {
-            row()
-                .items_center()
-                .gap(6.0)
-                .child(disclosure_chevron(open, 14.0, motion).color(ink))
-                .child(text(visible_label).font(font).color(ink))
-        })
 }
 
 fn source_rank(source: Option<&str>) -> u8 {
@@ -317,7 +299,7 @@ pub fn view_tab(
                 el().px(16.0).py(16.0).child(
                     EmptyState::new("No workspace selected")
                         .icon(&icons::WRENCH)
-                        .description("Select or add a workspace to manage custom connectors.")
+                        .subtitle("Select or add a workspace to manage custom connectors.")
                         .build(k, t),
                 ),
             )
@@ -355,8 +337,7 @@ pub fn view_tab(
 
     if !servers.is_empty() {
         section = section.action(
-            Button::new("Add connector")
-                .variant(ButtonVariant::Submit)
+            primary_button("Add connector")
                 .icon(&icons::PLUS)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| {
@@ -369,12 +350,10 @@ pub fn view_tab(
     if servers.is_empty() {
         let empty = EmptyState::new("No custom connectors configured")
             .icon(&icons::WRENCH)
-            .description("Add a hosted remote server URL or a local stdio command.")
+            .subtitle("Add a hosted remote server URL or a local stdio command.")
             .action(
-                Button::new("Add connector")
-                    .variant(ButtonVariant::Submit)
+                primary_button("Add connector")
                     .icon(&icons::PLUS)
-                    .control_size(ControlSize::Regular)
                     .on_press(|s: &mut AppState| {
                         open_create_editor(s);
                     })
@@ -388,25 +367,24 @@ pub fn view_tab(
             .items_center()
             .flex_wrap()
             .gap(12.0)
-            .px(16.0)
             .py(12.0)
-            .child(search_input(
-                &s.settings_ui.mcp_search_edit,
-                "Search connectors",
-                "Search connectors...",
-                Some(280.0),
-                |s: &mut AppState| &mut s.settings_ui.mcp_search_edit,
-                |s: &mut AppState, _tx| {
-                    s.settings_ui.mcp_search_edit = TextEdit::new("");
-                },
-                k,
-            ))
+            .child(
+                el().grow(1.0).min_w(160.0).max_w(280.0).child(
+                    search_field(&s.settings_ui.mcp_search_edit, "Search connectors...")
+                        .label("Search connectors")
+                        .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_search_edit)
+                        .on_clear(|s: &mut AppState, _tx| {
+                            s.settings_ui.mcp_search_edit = TextEdit::new("");
+                        })
+                        .build(k, t),
+                ),
+            )
             .child(el().grow(1.0))
-            .child(status_pill(
-                format!("{} of {}", visible.len(), servers.len()),
-                StatusTone::Neutral,
+            .child(status_badge(
                 k,
                 t,
+                format!("{} of {}", visible.len(), servers.len()),
+                Tone::Neutral,
             ));
         section = section.child(filter_bar);
 
@@ -415,7 +393,7 @@ pub fn view_tab(
                 el().px(16.0).py(16.0).child(
                     EmptyState::new("No matching connectors")
                         .icon(&icons::SEARCH)
-                        .description(format!(
+                        .subtitle(format!(
                             "No connectors matched \"{}\".",
                             s.settings_ui.mcp_search_edit.text.trim()
                         ))
@@ -454,7 +432,7 @@ fn render_server_row(
         .min_w(0.0)
         .items_center()
         .gap(10.0)
-        .radius(k.radius.md)
+        .radius(layout::RADIUS_MD)
         .px(4.0)
         .py(4.0)
         .focusable(true)
@@ -482,34 +460,28 @@ fn render_server_row(
             k,
             t,
         ))
-        .child(
-            text(&srv.name)
-                .font(k.ty.ui_medium)
-                .color(t.text_base)
-                .min_w(0.0),
-        )
-        .child(status_pill(
-            source_label(Some(&source_str)),
-            StatusTone::Neutral,
+        .child(text(&srv.name).font(t.body).color(t.text_base).min_w(0.0))
+        .child(status_badge(
             k,
             t,
+            source_label(Some(&source_str)),
+            Tone::Neutral,
         ));
 
     let expand_header = k.interactive_with(expand_header, t.hover, t.pressed);
     let mut badges_header = expand_header;
     if !srv.enabled {
-        badges_header = badges_header.child(status_pill("Disabled", StatusTone::Neutral, k, t));
+        badges_header = badges_header.child(status_badge(k, t, "Disabled", Tone::Neutral));
     } else if needs_oauth {
-        badges_header =
-            badges_header.child(status_pill("Sign-in required", StatusTone::Warning, k, t));
+        badges_header = badges_header.child(status_badge(k, t, "Sign-in required", Tone::Warning));
     } else if server_has_error(srv) {
-        badges_header = badges_header.child(status_pill("Error", StatusTone::Danger, k, t));
+        badges_header = badges_header.child(status_badge(k, t, "Error", Tone::Danger));
     } else if srv
         .status
         .as_deref()
         .is_some_and(|st| matches!(st, "connected" | "ok" | "ready"))
     {
-        badges_header = badges_header.child(status_pill("Connected", StatusTone::Success, k, t));
+        badges_header = badges_header.child(status_badge(k, t, "Connected", Tone::Success));
     }
 
     let ws_enable = ws_id.to_string();
@@ -524,8 +496,7 @@ fn render_server_row(
         let name_auth = srv.name.clone();
         let src_auth = source_str.clone();
         controls = controls.child(
-            Button::new("Authenticate")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Authenticate")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::AuthorizeMcpOAuth {
@@ -538,28 +509,25 @@ fn render_server_row(
         );
     }
 
-    controls = controls.child(mini_switch(
-        srv.enabled,
-        format!("Enable {}", srv.name),
-        false,
-        move |s: &mut AppState| {
-            s.dispatch(Action::Settings(SettingsAction::SetMcpServerEnabled {
-                workspace_id: ws_enable.clone(),
-                name: srv_name_enable.clone(),
-                source: srv_source_enable.clone(),
-                enabled: enabled_next,
-            }));
-        },
-        k,
-    ));
+    controls = controls.child(
+        settings_switch(srv.enabled, format!("Enable {}", srv.name))
+            .on_toggle(move |s: &mut AppState| {
+                s.dispatch(Action::Settings(SettingsAction::SetMcpServerEnabled {
+                    workspace_id: ws_enable.clone(),
+                    name: srv_name_enable.clone(),
+                    source: srv_source_enable.clone(),
+                    enabled: enabled_next,
+                }));
+            })
+            .build(k),
+    );
 
     if can_edit {
         let ws_edit = ws_id.to_string();
         let name_edit = srv.name.clone();
         let src_edit = source_str.clone();
         controls = controls.child(
-            Button::new("Edit")
-                .variant(ButtonVariant::Ghost)
+            ghost_button("Edit")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     let found = s
@@ -588,7 +556,6 @@ fn render_server_row(
         .items_center()
         .justify_between()
         .gap(12.0)
-        .px(16.0)
         .py(10.0)
         .child(badges_header)
         .child(controls);
@@ -608,15 +575,14 @@ fn render_server_row(
         .child(kv_line("Authentication", &auth_mode_label(srv), k, t));
 
     if let Some(err) = server_error_message(srv) {
-        details = details.child(callout_banner(StatusTone::Danger, err, k, t));
+        details = details.child(Banner::new(Tone::Danger, err).build(k, t));
     }
 
     let ws_val = ws_id.to_string();
     let name_val = srv.name.clone();
     let src_val = source_str.clone();
     let mut actions = row().items_center().gap(8.0).pt(4.0).child(
-        Button::new("Test connection")
-            .variant(ButtonVariant::Outline)
+        secondary_button("Test connection")
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut AppState| {
                 s.dispatch(Action::Settings(SettingsAction::ValidateMcpServer {
@@ -636,8 +602,7 @@ fn render_server_row(
         let id_oauth = identity.clone();
         actions = actions
             .child(
-                Button::new("Sign in")
-                    .variant(ButtonVariant::Submit)
+                secondary_button("Sign in")
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut AppState| {
                         s.dispatch(Action::Settings(SettingsAction::AuthorizeMcpOAuth {
@@ -649,8 +614,7 @@ fn render_server_row(
                     .build(k),
             )
             .child(
-                Button::new("Paste sign-in code")
-                    .variant(ButtonVariant::Ghost)
+                ghost_button("Paste sign-in code")
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut AppState| {
                         let same =
@@ -666,8 +630,7 @@ fn render_server_row(
         let del_name = srv.name.clone();
         let del_source = source_str.clone();
         actions = actions.child(
-            Button::new("Remove")
-                .variant(ButtonVariant::Danger)
+            danger_button("Remove")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     s.settings_ui.mcp_delete_confirm = Some((del_name.clone(), del_source.clone()));
@@ -689,15 +652,14 @@ fn render_server_row(
                 .gap(8.0)
                 .pt(4.0)
                 .child(
-                    TextInput::new(&s.settings_ui.mcp_oauth_code_edit)
+                    FilledField::new(&s.settings_ui.mcp_oauth_code_edit)
                         .placeholder("Paste OAuth callback URL or code...")
-                        .width(Some(280.0))
+                        .width(280.0)
                         .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_oauth_code_edit)
-                        .build(k),
+                        .build(k, t),
                 )
                 .child(
-                    Button::new("Continue")
-                        .variant(ButtonVariant::Outline)
+                    secondary_button("Continue")
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
                             let code = s.settings_ui.mcp_oauth_code_edit.text.trim().to_string();
@@ -745,21 +707,23 @@ fn render_server_row(
                 .gap(8.0)
                 .pt(4.0)
                 .child(
-                    TextInput::new(current_key_edit)
-                        .placeholder("Paste API key...")
-                        .secure()
-                        .width(Some(260.0))
-                        .on_edit(move |s: &mut AppState| {
-                            s.settings_ui
-                                .mcp_api_key_edits
-                                .entry(id_edit.clone())
-                                .or_insert_with(|| TextEdit::new(""))
-                        })
-                        .build(k),
+                    FilledInput::new(
+                        TextInput::new(current_key_edit)
+                            .placeholder("Paste API key...")
+                            .secure()
+                            .on_edit(move |s: &mut AppState| {
+                                s.settings_ui
+                                    .mcp_api_key_edits
+                                    .entry(id_edit.clone())
+                                    .or_insert_with(|| TextEdit::new(""))
+                            }),
+                        current_key_edit,
+                    )
+                    .width(260.0)
+                    .build(k, t),
                 )
                 .child(
-                    Button::new("Save key")
-                        .variant(ButtonVariant::Outline)
+                    secondary_button("Save key")
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
                             let key = s
@@ -787,7 +751,7 @@ fn render_server_row(
     container
 }
 
-fn kv_line(label: &str, value: &str, k: &Kit, t: &ThemeTokens) -> El {
+fn kv_line(label: &str, value: &str, _k: &Kit, t: &ThemeTokens) -> El {
     row()
         .w_full()
         .min_w(0.0)
@@ -795,14 +759,14 @@ fn kv_line(label: &str, value: &str, k: &Kit, t: &ThemeTokens) -> El {
         .gap(12.0)
         .child(
             text(label)
-                .font(k.ty.small_medium)
+                .font(t.ui_small)
                 .color(t.text_muted)
                 .w(110.0)
                 .shrink(),
         )
         .child(
             text(value)
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_base)
                 .grow(1.0)
                 .min_w(0.0)
@@ -810,12 +774,12 @@ fn kv_line(label: &str, value: &str, k: &Kit, t: &ThemeTokens) -> El {
         )
 }
 
-fn labeled_dialog_field(label: &str, child: El, k: &Kit, t: &ThemeTokens) -> El {
+fn labeled_dialog_field(label: &str, child: El, _k: &Kit, t: &ThemeTokens) -> El {
     col()
         .w_full()
         .min_w(0.0)
         .gap(4.0)
-        .child(text(label).font(k.ty.small_medium).color(t.text_muted))
+        .child(text(label).font(t.ui_small).color(t.text_muted))
         .child(child)
 }
 
@@ -838,19 +802,19 @@ fn append_editor_dialog(
     };
 
     let scope_idx = usize::from(s.settings_ui.mcp_editing_source.as_deref() == Some("workspace"));
-    let scope_seg = compact_tabs(
-        &["User (all workspaces)", "Workspace"],
-        scope_idx,
-        "Connector scope",
-        |s: &mut AppState, idx, _tx| {
-            if s.settings_ui.mcp_editing_name.is_none() {
-                s.settings_ui.mcp_editing_source = Some(if idx == 1 {
-                    "workspace".to_string()
-                } else {
-                    "user".to_string()
-                });
-            }
-        },
+    let scope_seg = segmented_control(
+        SegmentedControl::new(&["User (all workspaces)", "Workspace"], Some(scope_idx))
+            .label("Connector scope")
+            .fit()
+            .on_pick(|s: &mut AppState, idx, _tx| {
+                if s.settings_ui.mcp_editing_name.is_none() {
+                    s.settings_ui.mcp_editing_source = Some(if idx == 1 {
+                        "workspace".to_string()
+                    } else {
+                        "user".to_string()
+                    });
+                }
+            }),
         k,
     );
 
@@ -859,24 +823,27 @@ fn append_editor_dialog(
         "stdio" => 2,
         _ => 0,
     };
-    let transport_seg = compact_tabs(
-        &["Remote (HTTP)", "Legacy SSE", "Local (stdio)"],
-        transport_idx,
-        "Connector transport",
-        |s: &mut AppState, idx, _tx| {
+    let transport_seg = segmented_control(
+        SegmentedControl::new(
+            &["Remote (HTTP)", "Legacy SSE", "Local (stdio)"],
+            Some(transport_idx),
+        )
+        .label("Connector transport")
+        .fit()
+        .on_pick(|s: &mut AppState, idx, _tx| {
             s.settings_ui.mcp_transport = match idx {
                 1 => "sse".to_string(),
                 2 => "stdio".to_string(),
                 _ => "http".to_string(),
             };
             s.settings_ui.mcp_editor_error = None;
-        },
+        }),
         k,
     );
 
     let mut fields = col().w_full().min_w(0.0).gap(10.0).child(
         text("Configure a remote MCP endpoint or a local command-line connector.")
-            .font(k.ty.ui)
+            .font(t.body)
             .color(t.text_muted)
             .wrap(),
     );
@@ -887,12 +854,11 @@ fn append_editor_dialog(
         .child(labeled_dialog_field("Transport", transport_seg, k, t))
         .child(labeled_dialog_field(
             "Name",
-            TextInput::new(&s.settings_ui.mcp_name_edit)
+            FilledField::new(&s.settings_ui.mcp_name_edit)
                 .label("Name")
                 .placeholder("e.g. github-tools")
-                .width(None)
                 .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_name_edit)
-                .build(k),
+                .build(k, t),
             k,
             t,
         ));
@@ -901,35 +867,36 @@ fn append_editor_dialog(
         fields = fields
             .child(labeled_dialog_field(
                 "Command",
-                TextInput::new(&s.settings_ui.mcp_command_edit)
+                FilledField::new(&s.settings_ui.mcp_command_edit)
                     .label("Command")
                     .placeholder("e.g. npx")
-                    .width(None)
                     .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_command_edit)
-                    .build(k),
+                    .build(k, t),
                 k,
                 t,
             ))
             .child(labeled_dialog_field(
                 "Arguments",
-                TextInput::new(&s.settings_ui.mcp_args_edit)
+                FilledField::new(&s.settings_ui.mcp_args_edit)
                     .label("Arguments")
                     .placeholder("-y @modelcontextprotocol/server-filesystem .")
-                    .width(None)
                     .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_args_edit)
-                    .build(k),
+                    .build(k, t),
                 k,
                 t,
             ))
             .child(labeled_dialog_field(
                 "Environment variables (KEY=VALUE per line)",
-                TextArea::new(&s.settings_ui.mcp_env_edit)
-                    .label("Environment variables (KEY=VALUE per line)")
-                    .placeholder("API_TOKEN=secret")
-                    .width(None)
-                    .rows(3)
-                    .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_env_edit)
-                    .build(k),
+                filled_text_area(
+                    TextArea::new(&s.settings_ui.mcp_env_edit)
+                        .label("Environment variables (KEY=VALUE per line)")
+                        .placeholder("API_TOKEN=secret")
+                        .rows(3)
+                        .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_env_edit),
+                    &s.settings_ui.mcp_env_edit,
+                    k,
+                    t,
+                ),
                 k,
                 t,
             ));
@@ -937,12 +904,11 @@ fn append_editor_dialog(
         fields = fields
             .child(labeled_dialog_field(
                 "Server URL",
-                TextInput::new(&s.settings_ui.mcp_url_edit)
+                FilledField::new(&s.settings_ui.mcp_url_edit)
                     .label("Server URL")
                     .placeholder("https://example.com/mcp")
-                    .width(None)
                     .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_url_edit)
-                    .build(k),
+                    .build(k, t),
                 k,
                 t,
             ))
@@ -954,17 +920,17 @@ fn append_editor_dialog(
                         "oauth" => 2,
                         _ => 0,
                     };
-                    compact_tabs(
-                        &["None", "API key", "OAuth"],
-                        auth_idx,
-                        "Authentication",
-                        |s: &mut AppState, idx, _tx| {
-                            s.settings_ui.mcp_auth_type = match idx {
-                                1 => "api_key".to_string(),
-                                2 => "oauth".to_string(),
-                                _ => "none".to_string(),
-                            };
-                        },
+                    segmented_control(
+                        SegmentedControl::new(&["None", "API key", "OAuth"], Some(auth_idx))
+                            .label("Authentication")
+                            .fit()
+                            .on_pick(|s: &mut AppState, idx, _tx| {
+                                s.settings_ui.mcp_auth_type = match idx {
+                                    1 => "api_key".to_string(),
+                                    2 => "oauth".to_string(),
+                                    _ => "none".to_string(),
+                                };
+                            }),
                         k,
                     )
                 },
@@ -973,13 +939,16 @@ fn append_editor_dialog(
             ))
             .child(labeled_dialog_field(
                 "HTTP headers (Name: value per line)",
-                TextArea::new(&s.settings_ui.mcp_headers_edit)
-                    .label("HTTP headers (Name: value per line)")
-                    .placeholder("Authorization: Bearer ...")
-                    .width(None)
-                    .rows(3)
-                    .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_headers_edit)
-                    .build(k),
+                filled_text_area(
+                    TextArea::new(&s.settings_ui.mcp_headers_edit)
+                        .label("HTTP headers (Name: value per line)")
+                        .placeholder("Authorization: Bearer ...")
+                        .rows(3)
+                        .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_headers_edit),
+                    &s.settings_ui.mcp_headers_edit,
+                    k,
+                    t,
+                ),
                 k,
                 t,
             ));
@@ -995,7 +964,7 @@ fn append_editor_dialog(
                     "Advanced"
                 },
                 adv_open,
-                ButtonVariant::Ghost,
+                true,
                 k,
             )
             .on_press(|s: &mut AppState| {
@@ -1010,12 +979,11 @@ fn append_editor_dialog(
         if s.settings_ui.mcp_transport == "stdio" {
             adv = adv.child(labeled_dialog_field(
                 "Working directory (optional)",
-                TextInput::new(&s.settings_ui.mcp_cwd_edit)
+                FilledField::new(&s.settings_ui.mcp_cwd_edit)
                     .label("Working directory (optional)")
                     .placeholder("/path/to/directory")
-                    .width(None)
                     .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_cwd_edit)
-                    .build(k),
+                    .build(k, t),
                 k,
                 t,
             ));
@@ -1023,12 +991,11 @@ fn append_editor_dialog(
             adv = adv
                 .child(labeled_dialog_field(
                     "API key header name (optional)",
-                    TextInput::new(&s.settings_ui.mcp_auth_header_name_edit)
+                    FilledField::new(&s.settings_ui.mcp_auth_header_name_edit)
                         .label("API key header name (optional)")
                         .placeholder("Authorization")
-                        .width(None)
                         .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_auth_header_name_edit)
-                        .build(k),
+                        .build(k, t),
                     k,
                     t,
                 ))
@@ -1043,18 +1010,17 @@ fn append_editor_dialog(
                                 .gap(4.0)
                                 .child(
                                     text("Prefix (optional)")
-                                        .font(k.ty.small_medium)
+                                        .font(t.ui_small)
                                         .color(t.text_muted),
                                 )
                                 .child(
-                                    TextInput::new(&s.settings_ui.mcp_auth_prefix_edit)
+                                    FilledField::new(&s.settings_ui.mcp_auth_prefix_edit)
                                         .label("Prefix (optional)")
                                         .placeholder("Bearer")
-                                        .width(None)
                                         .on_edit(|s: &mut AppState| {
                                             &mut s.settings_ui.mcp_auth_prefix_edit
                                         })
-                                        .build(k),
+                                        .build(k, t),
                                 ),
                         )
                         .child(
@@ -1064,18 +1030,17 @@ fn append_editor_dialog(
                                 .gap(4.0)
                                 .child(
                                     text("Key ID (optional)")
-                                        .font(k.ty.small_medium)
+                                        .font(t.ui_small)
                                         .color(t.text_muted),
                                 )
                                 .child(
-                                    TextInput::new(&s.settings_ui.mcp_auth_key_id_edit)
+                                    FilledField::new(&s.settings_ui.mcp_auth_key_id_edit)
                                         .label("Key ID (optional)")
                                         .placeholder("default")
-                                        .width(None)
                                         .on_edit(|s: &mut AppState| {
                                             &mut s.settings_ui.mcp_auth_key_id_edit
                                         })
-                                        .build(k),
+                                        .build(k, t),
                                 ),
                         ),
                 );
@@ -1084,17 +1049,17 @@ fn append_editor_dialog(
             adv = adv
                 .child(labeled_dialog_field(
                     "OAuth flow mode",
-                    compact_tabs(
-                        &["Automatic", "Paste a code"],
-                        mode_idx,
-                        "OAuth flow mode",
-                        |s: &mut AppState, idx, _tx| {
-                            s.settings_ui.mcp_oauth_mode = if idx == 1 {
-                                "code".to_string()
-                            } else {
-                                "auto".to_string()
-                            };
-                        },
+                    segmented_control(
+                        SegmentedControl::new(&["Automatic", "Paste a code"], Some(mode_idx))
+                            .label("OAuth flow mode")
+                            .fit()
+                            .on_pick(|s: &mut AppState, idx, _tx| {
+                                s.settings_ui.mcp_oauth_mode = if idx == 1 {
+                                    "code".to_string()
+                                } else {
+                                    "auto".to_string()
+                                };
+                            }),
                         k,
                     ),
                     k,
@@ -1111,18 +1076,17 @@ fn append_editor_dialog(
                                 .gap(4.0)
                                 .child(
                                     text("OAuth scope (optional)")
-                                        .font(k.ty.small_medium)
+                                        .font(t.ui_small)
                                         .color(t.text_muted),
                                 )
                                 .child(
-                                    TextInput::new(&s.settings_ui.mcp_oauth_scope_edit)
+                                    FilledField::new(&s.settings_ui.mcp_oauth_scope_edit)
                                         .label("OAuth scope (optional)")
                                         .placeholder("read write")
-                                        .width(None)
                                         .on_edit(|s: &mut AppState| {
                                             &mut s.settings_ui.mcp_oauth_scope_edit
                                         })
-                                        .build(k),
+                                        .build(k, t),
                                 ),
                         )
                         .child(
@@ -1132,18 +1096,17 @@ fn append_editor_dialog(
                                 .gap(4.0)
                                 .child(
                                     text("OAuth resource (optional)")
-                                        .font(k.ty.small_medium)
+                                        .font(t.ui_small)
                                         .color(t.text_muted),
                                 )
                                 .child(
-                                    TextInput::new(&s.settings_ui.mcp_oauth_resource_edit)
+                                    FilledField::new(&s.settings_ui.mcp_oauth_resource_edit)
                                         .label("OAuth resource (optional)")
                                         .placeholder("https://api.example.com")
-                                        .width(None)
                                         .on_edit(|s: &mut AppState| {
                                             &mut s.settings_ui.mcp_oauth_resource_edit
                                         })
-                                        .build(k),
+                                        .build(k, t),
                                 ),
                         ),
                 );
@@ -1161,16 +1124,15 @@ fn append_editor_dialog(
                             .gap(4.0)
                             .child(
                                 text("Icon URL (optional)")
-                                    .font(k.ty.small_medium)
+                                    .font(t.ui_small)
                                     .color(t.text_muted),
                             )
                             .child(
-                                TextInput::new(&s.settings_ui.mcp_icon_edit)
+                                FilledField::new(&s.settings_ui.mcp_icon_edit)
                                     .label("Icon URL (optional)")
                                     .placeholder("https://example.com/icon.png")
-                                    .width(None)
                                     .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_icon_edit)
-                                    .build(k),
+                                    .build(k, t),
                             ),
                     )
                     .child(
@@ -1179,16 +1141,15 @@ fn append_editor_dialog(
                             .gap(4.0)
                             .child(
                                 text("Retries (optional)")
-                                    .font(k.ty.small_medium)
+                                    .font(t.ui_small)
                                     .color(t.text_muted),
                             )
                             .child(
-                                TextInput::new(&s.settings_ui.mcp_retries_edit)
+                                FilledField::new(&s.settings_ui.mcp_retries_edit)
                                     .label("Retries (optional)")
                                     .placeholder("3")
-                                    .width(None)
                                     .on_edit(|s: &mut AppState| &mut s.settings_ui.mcp_retries_edit)
-                                    .build(k),
+                                    .build(k, t),
                             ),
                     ),
             )
@@ -1202,25 +1163,23 @@ fn append_editor_dialog(
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(2.0)
-                            .child(text("Required").font(k.ty.ui_medium).color(t.text_base))
+                            .child(text("Required").font(t.body).color(t.text_base))
                             .child(
                                 text(
                                     "Treat sessions as broken when this connector fails to start.",
                                 )
-                                .font(k.ty.small)
+                                .font(t.body)
                                 .color(t.text_muted)
                                 .wrap(),
                             ),
                     )
-                    .child(mini_switch(
-                        s.settings_ui.mcp_required,
-                        "Required",
-                        false,
-                        |s: &mut AppState| {
-                            s.settings_ui.mcp_required = !s.settings_ui.mcp_required;
-                        },
-                        k,
-                    )),
+                    .child(
+                        settings_switch(s.settings_ui.mcp_required, "Required")
+                            .on_toggle(|s: &mut AppState| {
+                                s.settings_ui.mcp_required = !s.settings_ui.mcp_required;
+                            })
+                            .build(k),
+                    ),
             );
         fields = fields.child(adv);
     }
@@ -1232,22 +1191,20 @@ fn append_editor_dialog(
             .justify_between()
             .child(
                 text("Enable connector immediately")
-                    .font(k.ty.ui_medium)
+                    .font(t.body)
                     .color(t.text_base),
             )
-            .child(mini_switch(
-                s.settings_ui.mcp_enabled,
-                "Enabled",
-                false,
-                |s: &mut AppState| {
-                    s.settings_ui.mcp_enabled = !s.settings_ui.mcp_enabled;
-                },
-                k,
-            )),
+            .child(
+                settings_switch(s.settings_ui.mcp_enabled, "Enabled")
+                    .on_toggle(|s: &mut AppState| {
+                        s.settings_ui.mcp_enabled = !s.settings_ui.mcp_enabled;
+                    })
+                    .build(k),
+            ),
     );
 
     if let Some(err) = s.settings_ui.mcp_editor_error.as_deref() {
-        fields = fields.child(callout_banner(StatusTone::Danger, err, k, t));
+        fields = fields.child(Banner::new(Tone::Danger, err).build(k, t));
     }
 
     let ws_save = ws_id.to_string();
@@ -1257,9 +1214,7 @@ fn append_editor_dialog(
         .gap(8.0)
         .pt(6.0)
         .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+            ghost_button("Cancel")
                 .on_press(|s: &mut AppState| {
                     close_editor(s);
                 })
@@ -1267,15 +1222,13 @@ fn append_editor_dialog(
         )
         .child({
             let mcp_saving = s.settings_ui.mcp_editor_saving;
-            Button::new(if mcp_saving {
+            primary_button(if mcp_saving {
                 "Saving..."
             } else if is_edit {
                 "Save connector"
             } else {
                 "Add connector"
             })
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
             .disabled(mcp_saving)
             .on_press(move |s: &mut AppState| {
                 let draft = McpDraftInput {

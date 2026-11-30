@@ -759,6 +759,8 @@ fn quick_chat_landing_and_review_55_fixes_hold_in_runtime() {
     rt_landing.pointer_up(tx, ty);
     rt_landing.frame(0.0);
     rt_landing.frame(0.3);
+    let menu_rgba = render_offscreen_rgba(&mut rt_landing, false);
+    maybe_save_snap("chat-landing-target-menu-light", &menu_rgba, 2.0);
 
     let (qx, qy) = rt_landing
         .find("landing-target-menu-option-quick")

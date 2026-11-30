@@ -17,18 +17,17 @@ use rune::{
     el, icon, memo, row, spacer, text, text_input,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, Spinner, State,
+    ControlSize, Dialog, IconButton, IconButtonVariant, Kit, SegmentedControl, Spinner, State,
 };
 
 use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
 use crate::native::dialogs::build_save_canvas_dialog;
 use crate::state::{AppState, CanvasDocumentStatus, ServerLifecycleState, ThreadBusyPolicy};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
 use crate::views::SubviewOutput;
+use crate::views::base::{self, Tone, ToolbarButton, status_badge};
 
 use super::attachments::{image_decode_generation, shared_waker_image_cache};
-use super::components::{StatusPillTone, status_pill};
 use super::icons;
 use super::markdown::{MarkdownHooks, desktop_markdown, split_markdown_block_ranges};
 use super::math::raster_generation;
@@ -919,22 +918,20 @@ fn submit_canvas_prompt(s: &mut AppState, doc: &ResolvedCanvasDoc) {
     }));
 }
 
-fn save_badge_meta(doc: &ResolvedCanvasDoc, dirty: bool) -> (&'static str, StatusPillTone) {
+fn save_badge_meta(doc: &ResolvedCanvasDoc, dirty: bool) -> (&'static str, Tone) {
     if doc.truncated {
-        return ("Read-only", StatusPillTone::Warning);
+        return ("Read-only", Tone::Warning);
     }
     match doc.lifecycle {
-        CanvasLifecycleKind::Loading => ("Loading", StatusPillTone::Neutral),
-        CanvasLifecycleKind::Saving => ("Saving", StatusPillTone::Accent),
-        CanvasLifecycleKind::Conflict => ("Conflict", StatusPillTone::Danger),
-        CanvasLifecycleKind::LoadError | CanvasLifecycleKind::SaveError => {
-            ("Error", StatusPillTone::Danger)
-        }
+        CanvasLifecycleKind::Loading => ("Loading", Tone::Neutral),
+        CanvasLifecycleKind::Saving => ("Saving", Tone::Accent),
+        CanvasLifecycleKind::Conflict => ("Conflict", Tone::Danger),
+        CanvasLifecycleKind::LoadError | CanvasLifecycleKind::SaveError => ("Error", Tone::Danger),
         CanvasLifecycleKind::Ready => {
             if dirty {
-                ("Unsaved", StatusPillTone::Warning)
+                ("Unsaved", Tone::Warning)
             } else {
-                ("Saved", StatusPillTone::Success)
+                ("Saved", Tone::Success)
             }
         }
     }
@@ -1164,12 +1161,14 @@ fn build_header_row(
         .key("canvas-header")
         .w_full()
         .items_center()
-        .gap(8.0)
-        .px(12.0)
-        .py(8.0)
+        .gap(layout::SPACE_SM)
+        .min_h(layout::PANE_HEADER_HEIGHT + 8.0)
+        .pl(layout::SPACE_LG)
+        .pr(layout::SPACE_SM)
+        .py(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border_muted)
         .fill(t.panel_bg)
-        .child(icon(&icons::FILE_TEXT, 15.0).color(t.accent))
+        .child(icon(&icons::FILE_TEXT, layout::ICON_SM).color(t.text_muted))
         .child(
             col()
                 .grow(1.0)
@@ -1184,34 +1183,28 @@ fn build_header_row(
                 )
                 .child(
                     text(doc.path.clone())
-                        .font(k.ty.small)
+                        .font(t.ui_small)
                         .color(t.text_faint)
                         .truncate(),
                 ),
         )
-        .child(status_pill(k, t, badge_label, badge_tone).key("canvas-save-badge"))
+        .child(status_badge(k, t, badge_label, badge_tone).key("canvas-save-badge"))
         .child(
-            IconButton::new(max_glyph)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label(max_help)
+            ToolbarButton::new(max_glyph, max_help)
                 .help(max_help)
-                .on_press(|s: &mut AppState| {
+                .on_click(|s: &mut AppState| {
                     s.chat_ui.canvas.maximized = !s.chat_ui.canvas.maximized;
                 })
-                .build(k)
+                .build(k, t)
                 .key("canvas-maximize-btn"),
         )
         .child(
-            IconButton::new(k.glyph.close)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label("Close Canvas")
+            ToolbarButton::new(k.glyph.close, "Close Canvas")
                 .help("Close Canvas")
-                .on_press(|s: &mut AppState| {
+                .on_click(|s: &mut AppState| {
                     trigger_close(s);
                 })
-                .build(k)
+                .build(k, t)
                 .key("canvas-close-btn"),
         )
 }
@@ -1256,30 +1249,29 @@ fn build_toolbar_row(
         });
     }
 
-    let mut left_group = row()
-        .items_center()
-        .gap(6.0)
-        .child(el().key("canvas-view-tabs").child(seg.build(k)));
+    let mut left_group = row().items_center().gap(6.0).child(
+        el().key("canvas-view-tabs")
+            .child(base::segmented_control(seg, k)),
+    );
 
     if doc.kind == CanvasFileKind::Markdown && active_tab == CanvasTab::Source {
         let formatting_on = s.chat_ui.canvas.show_formatting_bar;
         let doc_fmt = Rc::clone(doc);
         left_group = left_group.child(
-            Button::new("Styling")
-                .variant(if formatting_on {
-                    ButtonVariant::Outline
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .disabled(disabled_tabs || doc.truncated)
-                .help("Toggle Markdown formatting toolbar")
-                .on_press(move |s: &mut AppState| {
-                    ensure_canvas_synced(&mut s.chat_ui.canvas, &doc_fmt, false);
-                    s.chat_ui.canvas.show_formatting_bar = !s.chat_ui.canvas.show_formatting_bar;
-                })
-                .build(k)
-                .key("canvas-styling-toggle"),
+            if formatting_on {
+                base::secondary_button("Styling")
+            } else {
+                base::ghost_button("Styling")
+            }
+            .control_size(ControlSize::Small)
+            .disabled(disabled_tabs || doc.truncated)
+            .help("Toggle Markdown formatting toolbar")
+            .on_press(move |s: &mut AppState| {
+                ensure_canvas_synced(&mut s.chat_ui.canvas, &doc_fmt, false);
+                s.chat_ui.canvas.show_formatting_bar = !s.chat_ui.canvas.show_formatting_bar;
+            })
+            .build(k)
+            .key("canvas-styling-toggle"),
         );
     }
 
@@ -1309,28 +1301,26 @@ fn build_toolbar_row(
         .items_center()
         .gap(6.0)
         .child(
-            Button::new(save_label)
-                .variant(if can_save {
-                    ButtonVariant::Neutral
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .icon(&icons::SAVE)
-                .disabled(!can_save)
-                .help(format!(
-                    "Save document ({})",
-                    crate::shortcut_label("Cmd+S")
-                ))
-                .on_press(move |s: &mut AppState| {
-                    trigger_save(s, &doc_save);
-                })
-                .build(k)
-                .key("canvas-save-btn"),
+            if can_save {
+                base::secondary_button(save_label)
+            } else {
+                base::ghost_button(save_label)
+            }
+            .control_size(ControlSize::Small)
+            .icon(&icons::SAVE)
+            .disabled(!can_save)
+            .help(format!(
+                "Save document ({})",
+                crate::shortcut_label("Cmd+S")
+            ))
+            .on_press(move |s: &mut AppState| {
+                trigger_save(s, &doc_save);
+            })
+            .build(k)
+            .key("canvas-save-btn"),
         )
         .child(
-            Button::new("Save As")
-                .variant(ButtonVariant::Outline)
+            crate::views::base::secondary_button("Save As")
                 .control_size(ControlSize::Small)
                 .icon(&icons::FILE_PLUS)
                 .disabled(!can_save_as)
@@ -1352,11 +1342,10 @@ fn build_toolbar_row(
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(8.0)
-        .px(12.0)
+        .gap(layout::SPACE_SM)
+        .px(layout::SPACE_MD)
         .py(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border_muted)
-        .fill(k.alpha(t.sidebar_bg, 0.55))
         .child(left_group)
         .child(right_group)
 }
@@ -1392,8 +1381,7 @@ fn format_text_btn(
     kind: MarkdownFormatKind,
 ) -> El {
     let doc_cb = Rc::clone(doc);
-    Button::new(label)
-        .variant(ButtonVariant::Ghost)
+    crate::views::base::ghost_button(label)
         .control_size(ControlSize::Mini)
         .help(help)
         .on_press_tx(move |s: &mut AppState, tx| {
@@ -1547,8 +1535,7 @@ fn build_banners(
                     .gap(6.0)
                     .pt(2.0)
                     .child(
-                        Button::new("Reload from disk")
-                            .variant(ButtonVariant::Danger)
+                        crate::views::base::danger_button("Reload from disk")
                             .control_size(ControlSize::Small)
                             .icon(&icons::ROTATE_CCW)
                             .on_press(move |s: &mut AppState| {
@@ -1562,8 +1549,7 @@ fn build_banners(
                             .key("canvas-conflict-reload-btn"),
                     )
                     .child(
-                        Button::new("Save As")
-                            .variant(ButtonVariant::Outline)
+                        crate::views::base::secondary_button("Save As")
                             .control_size(ControlSize::Small)
                             .icon(&icons::FILE_PLUS)
                             .disabled(doc.truncated)
@@ -1600,8 +1586,7 @@ fn build_banners(
                     .gap(6.0)
                     .pt(2.0)
                     .child(
-                        Button::new("Retry Save")
-                            .variant(ButtonVariant::Danger)
+                        crate::views::base::danger_button("Retry Save")
                             .control_size(ControlSize::Small)
                             .icon(&icons::ROTATE_CCW)
                             .on_press(move |s: &mut AppState| {
@@ -1611,8 +1596,7 @@ fn build_banners(
                             .key("canvas-retry-save-btn"),
                     )
                     .child(
-                        Button::new("Save As")
-                            .variant(ButtonVariant::Outline)
+                        crate::views::base::secondary_button("Save As")
                             .control_size(ControlSize::Small)
                             .icon(&icons::FILE_PLUS)
                             .disabled(doc.truncated)
@@ -1650,8 +1634,7 @@ fn build_banners(
             )
             .child(
                 row().w_full().justify_end().child(
-                    Button::new("Dismiss")
-                        .variant(ButtonVariant::Ghost)
+                    crate::views::base::ghost_button("Dismiss")
                         .control_size(ControlSize::Mini)
                         .on_press(|s: &mut AppState| {
                             s.chat_ui.canvas.local_error = None;
@@ -1673,30 +1656,30 @@ fn alert_banner(
     title: &str,
     message: &str,
 ) -> El {
+    // A tinted callout: the tone's light wash, no outline, base radius.
     col()
         .key(key)
         .w_full()
         .min_w(0.0)
         .gap(4.0)
-        .px(10.0)
-        .py(8.0)
-        .radius(8.0)
-        .fill(k.alpha(accent, 0.11))
-        .border(1.0, k.alpha(accent, 0.35))
+        .px(layout::SPACE_MD)
+        .py(layout::SPACE_SM)
+        .radius(layout::RADIUS_MD)
+        .fill(k.alpha(accent, 0.12))
         .child(
             row()
                 .items_center()
                 .gap(6.0)
-                .child(icon(&icons::ALERT, 14.0).color(accent))
+                .child(icon(&icons::ALERT, layout::ICON_SM).color(accent))
                 .child(
                     text(title.to_string())
-                        .font(k.ty.small_medium)
+                        .font(k.ty.ui_medium)
                         .color(t.text_base),
                 ),
         )
         .child(
             text(message.to_string())
-                .font(k.ty.text_xsmall)
+                .font(t.ui_small)
                 .color(t.text_muted)
                 .w_full()
                 .min_w(0.0)
@@ -1744,40 +1727,31 @@ fn build_body(
             .min_h(0.0)
             .center()
             .padding(20.0)
-            .child(
+            .child(base::content_card(
+                t,
                 col()
                     .w_full()
                     .max_w(360.0)
-                    .gap(10.0)
-                    .padding(16.0)
-                    .radius(10.0)
-                    .fill(t.elevated_bg)
-                    .border(1.0, k.alpha(t.danger, 0.35))
+                    .gap(layout::ROW_GAP)
+                    .padding(layout::SPACE_LG)
                     .child(
                         row()
                             .items_center()
                             .gap(8.0)
-                            .child(icon(&icons::ALERT, 16.0).color(t.danger))
+                            .child(icon(&icons::ALERT, layout::ICON_SM).color(t.danger))
                             .child(
                                 text("Failed to load document")
                                     .font(k.ty.ui_medium)
                                     .color(t.text_base),
                             ),
                     )
-                    .child(
-                        text(msg)
-                            .font(k.ty.text_small)
-                            .color(t.text_muted)
-                            .w_full()
-                            .wrap(),
-                    )
+                    .child(text(msg).font(t.body).color(t.text_muted).w_full().wrap())
                     .child(
                         row()
                             .gap(8.0)
                             .pt(4.0)
                             .child(
-                                Button::new("Retry")
-                                    .variant(ButtonVariant::Outline)
+                                crate::views::base::secondary_button("Retry")
                                     .control_size(ControlSize::Small)
                                     .icon(&icons::ROTATE_CCW)
                                     .on_press(move |s: &mut AppState| {
@@ -1787,8 +1761,7 @@ fn build_body(
                                     .key("canvas-load-retry-btn"),
                             )
                             .child(
-                                Button::new("Close")
-                                    .variant(ButtonVariant::Ghost)
+                                crate::views::base::ghost_button("Close")
                                     .control_size(ControlSize::Small)
                                     .on_press(|s: &mut AppState| {
                                         trigger_close(s);
@@ -1796,7 +1769,7 @@ fn build_body(
                                     .build(k),
                             ),
                     ),
-            );
+            ));
     }
 
     match active_tab {
@@ -2063,7 +2036,7 @@ fn build_document_tab(
                 .w_full()
                 .min_w(0.0)
                 .padding(14.0)
-                .radius(8.0)
+                .radius(layout::RADIUS_MD)
                 .fill(t.code_bg)
                 .border(1.0, t.border_muted)
                 .child(
@@ -2175,7 +2148,7 @@ fn build_source_tab(
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .radius(8.0)
+        .radius(layout::RADIUS_MD)
         .fill(t.input_bg)
         .border(1.0, border_col)
         .padding(12.0)
@@ -2334,7 +2307,7 @@ fn build_prompt_footer(
         })
         .build(k)
         .key("canvas-prompt-send")
-        .radius(9999.0);
+        .radius(layout::RADIUS_PILL);
 
     let mut container = col()
         .key("canvas-prompt-footer")
@@ -2356,12 +2329,11 @@ fn build_prompt_footer(
                 .key("canvas-selection-chip")
                 .items_center()
                 .gap(6.0)
-                .px(8.0)
+                .px(layout::BADGE_PX)
                 .py(3.0)
-                .radius(6.0)
-                .fill(k.alpha(t.accent, 0.12))
-                .border(1.0, k.alpha(t.accent, 0.25))
-                .child(icon(&icons::PENCIL, 12.0).color(t.accent))
+                .radius(layout::RADIUS_SM)
+                .fill(Tone::Neutral.fill(k, t))
+                .child(icon(&icons::PENCIL, 12.0).color(t.text_muted))
                 .child(
                     text(format!("Selection attached ({sel_len} chars)"))
                         .font(k.ty.small_medium)
@@ -2389,9 +2361,9 @@ fn build_prompt_footer(
             .w_full()
             .items_end()
             .gap(8.0)
-            .px(10.0)
+            .px(layout::FIELD_PX)
             .py(6.0)
-            .radius(10.0)
+            .radius(layout::RADIUS_BASE)
             .fill(t.input_bg)
             .border(
                 1.0,
@@ -2458,8 +2430,7 @@ fn build_reload_confirm_dialog(
                         .pt(4.0)
                         .child(spacer())
                         .child(
-                            Button::new("Cancel")
-                                .variant(ButtonVariant::Ghost)
+                            crate::views::base::ghost_button("Cancel")
                                 .control_size(ControlSize::Regular)
                                 .on_press(|state: &mut AppState| {
                                     state.chat_ui.canvas.reload_confirm_open = false;
@@ -2468,8 +2439,7 @@ fn build_reload_confirm_dialog(
                                 .key("canvas-reload-cancel-btn"),
                         )
                         .child(
-                            Button::new("Discard & Reload")
-                                .variant(ButtonVariant::Danger)
+                            crate::views::base::danger_button("Discard & Reload")
                                 .control_size(ControlSize::Regular)
                                 .on_press(move |state: &mut AppState| {
                                     trigger_reload(state, &doc_reload);
@@ -2514,8 +2484,7 @@ fn build_discard_confirm_dialog(
     let can_retry = doc.lifecycle == CanvasLifecycleKind::SaveError;
 
     let mut actions = row().w_full().gap(8.0).pt(4.0).child(spacer()).child(
-        Button::new("Keep editing")
-            .variant(ButtonVariant::Ghost)
+        crate::views::base::ghost_button("Keep editing")
             .control_size(ControlSize::Regular)
             .on_press(|state: &mut AppState| {
                 state.dispatch(Action::Chat(ChatAction::CancelCanvasTransition));
@@ -2525,8 +2494,7 @@ fn build_discard_confirm_dialog(
     );
     if can_retry {
         actions = actions.child(
-            Button::new("Retry save")
-                .variant(ButtonVariant::Outline)
+            crate::views::base::secondary_button("Retry save")
                 .control_size(ControlSize::Regular)
                 .on_press(|state: &mut AppState| {
                     if let Some(transition) = state.canvas_discard_confirm.take() {
@@ -2539,8 +2507,7 @@ fn build_discard_confirm_dialog(
         );
     }
     actions = actions.child(
-        Button::new(action_verb)
-            .variant(ButtonVariant::Danger)
+        crate::views::base::danger_button(action_verb)
             .control_size(ControlSize::Regular)
             .on_press(|state: &mut AppState| {
                 state.dispatch(Action::Chat(ChatAction::ConfirmDiscardCanvasTransition));

@@ -8,10 +8,7 @@
 //! 5. `firstThread` — Starter prompts or blank thread launch
 
 use rune::{El, Icon, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Select,
-    SelectAppearance, TextInput,
-};
+use rune_kit::{ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Select, TextInput};
 use serde_json::{Value, json};
 
 use crate::actions::{Action, ChatAction, NativeAction, NavAction, SettingsAction, ShellAction};
@@ -20,11 +17,14 @@ use crate::state::{
     AppState, ProviderStatusSummary, ProviderSummary, ServerLifecycleState, ThreadBusyPolicy,
     WindowMode, WorkspaceRecord,
 };
-use crate::theme::ThemeTokens;
-use crate::views::settings::icons as settings_icons;
-use crate::views::settings::primitives::{
-    EntityIconSize, StatusTone, entity_icon, mini_switch, status_pill,
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    FilledField, FilledInput, SettingRow, TileCard, Tone, content_card, filled_select,
+    ghost_button, hairline, primary_button, quiet_button, secondary_button, setting_group,
+    settings_switch, status_badge,
 };
+use crate::views::settings::icons as settings_icons;
+use crate::views::settings::primitives::{EntityIconSize, entity_icon};
 use crate::views::settings::providers::{fallback_providers, is_provider_connected};
 use crate::views::settings::providers_utils::sort_and_filter_providers;
 
@@ -249,9 +249,9 @@ pub(crate) fn push_onboarding_overlays(
         .label("Welcome to Cowork")
         .w_full()
         .max_w(520.0)
-        .padding(24.0)
+        .padding(layout::SPACE_XL)
         .gap(20.0)
-        .radius(14.0)
+        .radius(layout::RADIUS_XL)
         .continuous_corners()
         .fill(t.popover_bg)
         .token_motion(k.motion.overlay)
@@ -320,7 +320,7 @@ fn build_top_bar(s: &AppState, step_idx: usize, k: &Kit, t: &ThemeTokens) -> El 
             let dot = el()
                 .key(format!("ob-step-{i}"))
                 .size(pill_w, 6.0)
-                .radius(999.0)
+                .radius(layout::RADIUS_PILL)
                 .fill(pill_fill)
                 .motion(k.motion.control)
                 .motion_intent(s.motion_tokens().overshoot_intent())
@@ -392,10 +392,35 @@ fn step_header(
         .child(text(subtitle).font(t.body).color(t.text_muted).wrap())
 }
 
+/// The step footer: a quiet "Back" / "Not now" on the left, the step's one primary action on
+/// the right.
+fn step_footer(leading: El, primary: El) -> El {
+    row()
+        .w_full()
+        .pt(2.0)
+        .gap(layout::SPACE_SM)
+        .center_y()
+        .child(leading)
+        .child(spacer())
+        .child(primary)
+}
+
+/// The quiet "Back" button that returns to step `to`.
+fn back_button(to: usize, k: &Kit) -> El {
+    quiet_button("Back")
+        .on_press(move |s: &mut AppState| {
+            s.shell_ui.onboarding_step = to;
+            s.shell_ui.onboarding_open_select = None;
+            s.shell_ui.onboarding_confirm_discard = false;
+        })
+        .build(k)
+        .key("onboarding-back")
+}
+
 fn tinted_icon_badge(glyph: &'static Icon, size: f32, icon_px: f32, t: &ThemeTokens) -> El {
     el().size(size, size)
         .shrink()
-        .radius(8.0)
+        .radius(layout::RADIUS_MD)
         .continuous_corners()
         .fill(t.accent_soft)
         .center()
@@ -422,41 +447,30 @@ fn build_welcome_step(k: &Kit, t: &ThemeTokens) -> (El, El) {
         ),
     ];
 
-    let mut feature_card = col()
-        .w_full()
-        .radius(10.0)
-        .continuous_corners()
-        .clip_rounded(10.0)
-        .fill(t.card_bg)
-        .border(1.0, t.border_muted);
-
-    for (idx, (glyph, title, desc)) in items.into_iter().enumerate() {
-        let mut item_row = row()
+    let feature_rows = items.into_iter().map(|(glyph, title, desc)| {
+        row()
             .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(12.0)
+            .px(layout::SPACE_LG)
+            .py(layout::SPACE_MD)
+            .gap(layout::SPACE_MD)
             .center_y()
-            .child(tinted_icon_badge(glyph, 32.0, 15.0, t))
+            .child(tinted_icon_badge(glyph, 32.0, layout::ICON_SM, t))
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(2.0)
-                    .child(text(title).font(k.ty.ui_medium).color(t.text_base))
-                    .child(text(desc).font(t.caption).color(t.text_muted).wrap()),
-            );
-        if idx > 0 {
-            item_row = item_row.border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted);
-        }
-        feature_card = feature_card.child(item_row);
-    }
+                    .child(text(title).font(t.body).color(t.text_base))
+                    .child(text(desc).font(t.body).color(t.text_muted).wrap()),
+            )
+    });
+    let feature_card = content_card(t, setting_group(t, feature_rows));
 
     let safety_note = row()
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(icon(&icons::CHECK_CIRCLE, 14.0).color(t.accent))
+        .child(icon(&icons::CHECK_CIRCLE, layout::ICON_SM).color(t.accent))
         .child(
             text("Command approvals stay enabled by default — Cowork always asks before running commands.")
                 .font(t.caption)
@@ -478,36 +492,24 @@ fn build_welcome_step(k: &Kit, t: &ThemeTokens) -> (El, El) {
         .child(feature_card)
         .child(safety_note);
 
-    let footer = row()
-        .w_full()
-        .pt(2.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new("Not now")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut AppState| {
-                    request_dismiss_onboarding(s);
-                })
-                .build(k)
-                .key("onboarding-not-now"),
-        )
-        .child(spacer())
-        .child(
-            Button::new("Get started")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut AppState| {
-                    s.shell_ui.onboarding_step = 1;
-                    s.shell_ui.onboarding_confirm_discard = false;
-                    s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
-                        "step-1".to_owned(),
-                    )));
-                })
-                .build(k)
-                .key("onboarding-get-started"),
-        );
+    let footer = step_footer(
+        quiet_button("Not now")
+            .on_press(|s: &mut AppState| {
+                request_dismiss_onboarding(s);
+            })
+            .build(k)
+            .key("onboarding-not-now"),
+        primary_button("Get started")
+            .on_press(|s: &mut AppState| {
+                s.shell_ui.onboarding_step = 1;
+                s.shell_ui.onboarding_confirm_discard = false;
+                s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
+                    "step-1".to_owned(),
+                )));
+            })
+            .build(k)
+            .key("onboarding-get-started"),
+    );
 
     (body, footer)
 }
@@ -564,10 +566,10 @@ fn build_workspace_step(
         let is_open =
             s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-workspace-select");
 
-        let select_el = s.motion_tokens().build_select(
+        let select_el = filled_select(
+            s,
             Select::new("onboarding-workspace-select", &label_refs)
                 .label("Active workspace")
-                .appearance(SelectAppearance::Field)
                 .width(260.0)
                 .current(current_label.as_deref())
                 .open(is_open)
@@ -594,6 +596,7 @@ fn build_workspace_step(
                     }
                 }),
             k,
+            t,
             select_overlays,
         );
 
@@ -602,12 +605,8 @@ fn build_workspace_step(
                 .w_full()
                 .justify_between()
                 .center_y()
-                .gap(12.0)
-                .child(
-                    text("Active workspace")
-                        .font(k.ty.ui_medium)
-                        .color(t.text_base),
-                )
+                .gap(layout::SPACE_MD)
+                .child(text("Active workspace").font(t.body).color(t.text_base))
                 .child(select_el),
         );
     }
@@ -615,40 +614,33 @@ fn build_workspace_step(
     if let Some(ws) = active_ws {
         let rt = s.workspace_runtime_by_id.get(&ws.id);
         let (pill_label, pill_tone, detail_msg, is_error) = match rt.map(|r| &r.server_state) {
-            Some(ServerLifecycleState::Running { .. }) => {
-                ("Ready", StatusTone::Success, None, false)
-            }
+            Some(ServerLifecycleState::Running { .. }) => ("Ready", Tone::Success, None, false),
             Some(ServerLifecycleState::Starting { message, .. }) => (
                 "Starting…",
-                StatusTone::Neutral,
+                Tone::Neutral,
                 (!message.trim().is_empty()).then(|| message.clone()),
                 false,
             ),
             Some(ServerLifecycleState::Failed { message }) => (
                 "Error",
-                StatusTone::Danger,
+                Tone::Danger,
                 (!message.trim().is_empty()).then(|| message.clone()),
                 true,
             ),
-            _ => ("Ready", StatusTone::Success, None, false),
+            _ => ("Ready", Tone::Success, None, false),
         };
 
         let mut ws_card = col()
-            .key("onboarding-selected-workspace-card")
             .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(8.0)
-            .radius(10.0)
-            .continuous_corners()
-            .fill(t.card_bg)
-            .border(1.0, t.border_muted)
+            .px(layout::SPACE_LG)
+            .py(layout::SPACE_MD)
+            .gap(layout::SPACE_SM)
             .child(
                 row()
                     .w_full()
-                    .gap(12.0)
+                    .gap(layout::SPACE_MD)
                     .center_y()
-                    .child(tinted_icon_badge(&icons::FOLDER, 34.0, 16.0, t))
+                    .child(tinted_icon_badge(&icons::FOLDER, 32.0, layout::ICON_SM, t))
                     .child(
                         col()
                             .grow(1.0)
@@ -656,7 +648,7 @@ fn build_workspace_step(
                             .gap(2.0)
                             .child(
                                 text(workspace_display_name(ws))
-                                    .font(k.ty.ui_medium)
+                                    .font(t.body)
                                     .color(t.text_base)
                                     .truncate(),
                             )
@@ -667,7 +659,7 @@ fn build_workspace_step(
                                     .truncate(),
                             ),
                     )
-                    .child(status_pill(pill_label, pill_tone, k, t)),
+                    .child(status_badge(k, t, pill_label, pill_tone)),
             );
 
         if let Some(msg) = detail_msg {
@@ -679,14 +671,12 @@ fn build_workspace_step(
             );
         }
 
-        body = body.child(ws_card);
+        body = body.child(content_card(t, ws_card).key("onboarding-selected-workspace-card"));
 
         if lifecycle_enabled {
             body = body.child(
                 row().w_full().child(
-                    Button::new("Choose different folder")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
+                    secondary_button("Choose different folder")
                         .icon(&icons::FOLDER_PLUS)
                         .on_press(|s: &mut AppState| {
                             s.dispatch(Action::Native(NativeAction::PickWorkspaceFolder));
@@ -698,17 +688,17 @@ fn build_workspace_step(
         }
     } else {
         let mut empty_card = row()
-            .key("onboarding-empty-workspace-card")
             .w_full()
-            .px(16.0)
-            .py(16.0)
-            .gap(12.0)
+            .px(layout::SPACE_LG)
+            .py(layout::SPACE_LG)
+            .gap(layout::SPACE_MD)
             .center_y()
-            .radius(10.0)
-            .continuous_corners()
-            .fill(t.card_bg)
-            .border(1.0, t.border_muted)
-            .child(tinted_icon_badge(&icons::FOLDER_PLUS, 36.0, 16.0, t))
+            .child(tinted_icon_badge(
+                &icons::FOLDER_PLUS,
+                32.0,
+                layout::ICON_SM,
+                t,
+            ))
             .child(
                 col()
                     .grow(1.0)
@@ -716,12 +706,12 @@ fn build_workspace_step(
                     .gap(2.0)
                     .child(
                         text("No folder selected yet")
-                            .font(k.ty.ui_medium)
+                            .font(t.body)
                             .color(t.text_base),
                     )
                     .child(
                         text("Cowork launches an isolated workspace runtime for each folder.")
-                            .font(t.caption)
+                            .font(t.body)
                             .color(t.text_muted)
                             .wrap(),
                     ),
@@ -729,9 +719,7 @@ fn build_workspace_step(
 
         if lifecycle_enabled {
             empty_card = empty_card.child(
-                Button::new("Choose folder")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Large)
+                secondary_button("Choose folder")
                     .icon(&icons::FOLDER_PLUS)
                     .on_press(|s: &mut AppState| {
                         s.dispatch(Action::Native(NativeAction::PickWorkspaceFolder));
@@ -741,51 +729,32 @@ fn build_workspace_step(
             );
         }
 
-        body = body.child(empty_card);
+        body = body.child(content_card(t, empty_card).key("onboarding-empty-workspace-card"));
     }
 
     let ws_id_for_next = active_ws.map(|w| w.id.clone());
     let can_continue = ws_id_for_next.is_some();
 
-    let footer = row()
-        .w_full()
-        .pt(2.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new("Back")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut AppState| {
-                    s.shell_ui.onboarding_step = 0;
-                    s.shell_ui.onboarding_open_select = None;
-                    s.shell_ui.onboarding_confirm_discard = false;
-                })
-                .build(k)
-                .key("onboarding-back"),
-        )
-        .child(spacer())
-        .child(
-            Button::new("Continue")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Large)
-                .disabled(!can_continue)
-                .on_press(move |s: &mut AppState| {
-                    s.shell_ui.onboarding_step = 2;
-                    s.shell_ui.onboarding_open_select = None;
-                    s.shell_ui.onboarding_confirm_discard = false;
-                    s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
-                        "step-2".to_owned(),
-                    )));
-                    if let Some(ws_id) = &ws_id_for_next {
-                        s.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
-                            workspace_id: ws_id.clone(),
-                        }));
-                    }
-                })
-                .build(k)
-                .key("onboarding-continue"),
-        );
+    let footer = step_footer(
+        back_button(0, k),
+        primary_button("Continue")
+            .disabled(!can_continue)
+            .on_press(move |s: &mut AppState| {
+                s.shell_ui.onboarding_step = 2;
+                s.shell_ui.onboarding_open_select = None;
+                s.shell_ui.onboarding_confirm_discard = false;
+                s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
+                    "step-2".to_owned(),
+                )));
+                if let Some(ws_id) = &ws_id_for_next {
+                    s.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
+                        workspace_id: ws_id.clone(),
+                    }));
+                }
+            })
+            .build(k)
+            .key("onboarding-continue"),
+    );
 
     (body, footer)
 }
@@ -836,22 +805,22 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
     let sorted = sort_and_filter_providers(&providers, statuses, "");
     let connected_count = connected_provider_count(s, &providers, active_ws);
 
-    let count_badge = el().key("onboarding-provider-badge").child(status_pill(
+    let count_badge = el().key("onboarding-provider-badge").child(status_badge(
+        k,
+        t,
         if connected_count > 0 {
             format!("{connected_count} connected")
         } else {
             "None connected".to_owned()
         },
         if connected_count > 0 {
-            StatusTone::Success
+            Tone::Success
         } else {
-            StatusTone::Neutral
+            Tone::Neutral
         },
-        k,
-        t,
     ));
 
-    let mut list_col = col().w_full().gap(8.0).pr(2.0).pb(2.0);
+    let mut list_col = col().w_full().gap(layout::SPACE_SM).pr(2.0).pb(2.0);
     for prov in sorted {
         let status = statuses.iter().find(|st| st.provider == prov.id);
         let connected = is_provider_connected(prov, status, active_ws);
@@ -868,16 +837,16 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
                 .and_then(Value::as_bool)
                 .unwrap_or(prov.configured);
             if !lm_enabled {
-                ("Disabled", StatusTone::Neutral)
+                ("Disabled", Tone::Neutral)
             } else if connected {
-                ("Connected", StatusTone::Success)
+                ("Connected", Tone::Success)
             } else {
-                ("Offline", StatusTone::Warning)
+                ("Offline", Tone::Warning)
             }
         } else if connected {
-            ("Connected", StatusTone::Success)
+            ("Connected", Tone::Success)
         } else {
-            ("Not connected", StatusTone::Neutral)
+            ("Not connected", Tone::Neutral)
         };
 
         let pid_toggle = prov.id.clone();
@@ -885,21 +854,25 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
             .interactive(
                 row()
                     .key(format!("ob-prov-trigger-{}", prov.id))
+                    .role("button")
+                    .label(display_name)
+                    .expanded(expanded)
                     .w_full()
-                    .px(14.0)
-                    .py(11.0)
-                    .gap(10.0)
+                    .px(layout::SPACE_LG)
+                    .py(layout::SPACE_MD - 1.0)
+                    .gap(layout::ROW_GAP)
                     .center_y()
                     .child(entity_icon(s, None, display_name, EntityIconSize::Sm, k, t))
                     .child(
                         text(display_name)
-                            .font(k.ty.ui_medium)
+                            .font(t.body)
                             .color(t.text_base)
                             .grow(1.0)
                             .shrink()
-                            .truncate(),
+                            .truncate()
+                            .a11y_hidden(),
                     )
-                    .child(status_pill(badge_label, badge_tone, k, t))
+                    .child(status_badge(k, t, badge_label, badge_tone))
                     .child(
                         icon(
                             if expanded {
@@ -907,9 +880,10 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
                             } else {
                                 k.glyph.chevron_down
                             },
-                            14.0,
+                            layout::ICON_SM,
                         )
-                        .color(t.text_muted),
+                        .color(t.text_muted)
+                        .a11y_hidden(),
                     ),
             )
             .on_press_tx(move |s: &mut AppState, _| {
@@ -925,22 +899,8 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
                 }
             });
 
-        let mut prov_card = col()
-            .key(format!("ob-prov-card-{}", prov.id))
-            .w_full()
-            .radius(10.0)
-            .continuous_corners()
-            .clip_rounded(10.0)
-            .fill(t.card_bg)
-            .border(
-                1.0,
-                if expanded {
-                    t.accent.alpha(0.45)
-                } else {
-                    t.border_muted
-                },
-            )
-            .child(trigger);
+        // Open/closed reads from the chevron and the revealed controls; no accent outline.
+        let mut prov_card = col().w_full().child(trigger);
 
         if expanded {
             prov_card = prov_card.child(build_expanded_provider_controls(
@@ -955,7 +915,8 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
             ));
         }
 
-        list_col = list_col.child(prov_card);
+        list_col =
+            list_col.child(content_card(t, prov_card).key(format!("ob-prov-card-{}", prov.id)));
     }
 
     let scroll_list = k.scroll_bar(
@@ -982,41 +943,22 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
         .child(scroll_list);
 
     let can_continue = connected_count > 0;
-    let footer = row()
-        .w_full()
-        .pt(2.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new("Back")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut AppState| {
-                    s.shell_ui.onboarding_step = 1;
-                    s.shell_ui.onboarding_open_select = None;
-                    s.shell_ui.onboarding_confirm_discard = false;
-                })
-                .build(k)
-                .key("onboarding-back"),
-        )
-        .child(spacer())
-        .child(
-            Button::new("Continue")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Large)
-                .disabled(!can_continue)
-                .on_press(|s: &mut AppState| {
-                    sync_connected_workspace_defaults(s);
-                    s.shell_ui.onboarding_step = 3;
-                    s.shell_ui.onboarding_open_select = None;
-                    s.shell_ui.onboarding_confirm_discard = false;
-                    s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
-                        "step-3".to_owned(),
-                    )));
-                })
-                .build(k)
-                .key("onboarding-continue"),
-        );
+    let footer = step_footer(
+        back_button(1, k),
+        primary_button("Continue")
+            .disabled(!can_continue)
+            .on_press(|s: &mut AppState| {
+                sync_connected_workspace_defaults(s);
+                s.shell_ui.onboarding_step = 3;
+                s.shell_ui.onboarding_open_select = None;
+                s.shell_ui.onboarding_confirm_discard = false;
+                s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
+                    "step-3".to_owned(),
+                )));
+            })
+            .build(k)
+            .key("onboarding-continue"),
+    );
 
     (body, footer)
 }
@@ -1034,10 +976,10 @@ fn build_expanded_provider_controls(
 ) -> El {
     let mut detail = col()
         .w_full()
-        .px(14.0)
-        .pb(14.0)
-        .pt(12.0)
-        .gap(12.0)
+        .px(layout::SPACE_LG)
+        .pb(layout::SPACE_LG)
+        .pt(layout::SPACE_MD)
+        .gap(layout::SPACE_MD)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted);
 
     let Some(ws_id) = active_ws_id else {
@@ -1068,17 +1010,11 @@ fn build_expanded_provider_controls(
             .child(
                 row()
                     .w_full()
-                    .gap(8.0)
+                    .gap(layout::SPACE_SM)
                     .flex_wrap()
                     .center_y()
                     .child(
-                        Button::new(if lm_enabled { "Disable" } else { "Connect" })
-                            .variant(if lm_enabled {
-                                ButtonVariant::Outline
-                            } else {
-                                ButtonVariant::Submit
-                            })
-                            .control_size(ControlSize::Regular)
+                        secondary_button(if lm_enabled { "Disable" } else { "Connect" })
                             .on_press(move |s: &mut AppState| {
                                 s.dispatch(Action::Settings(SettingsAction::SetLmStudioEnabled {
                                     workspace_id: ws_toggle.clone(),
@@ -1088,9 +1024,7 @@ fn build_expanded_provider_controls(
                             .build(k),
                     )
                     .child(
-                        Button::new("Check server")
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Regular)
+                        secondary_button("Check server")
                             .on_press(move |s: &mut AppState| {
                                 s.dispatch(Action::Settings(SettingsAction::CheckLmStudioStatus {
                                     workspace_id: ws_check.clone(),
@@ -1100,9 +1034,7 @@ fn build_expanded_provider_controls(
                             .build(k),
                     )
                     .child(
-                        Button::new("Start server")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Regular)
+                        ghost_button("Start server")
                             .on_press(move |s: &mut AppState| {
                                 s.dispatch(Action::Settings(SettingsAction::StartLmStudio {
                                     workspace_id: ws_start.clone(),
@@ -1156,26 +1088,26 @@ fn build_expanded_provider_controls(
             .center_y()
             .child(text("API key").font(k.ty.small_medium).color(t.text_muted));
         if let Some(mask) = mask_non_empty {
-            label_row = label_row.child(status_pill(
-                format!("Saved ({mask})"),
-                StatusTone::Success,
-                k,
-                t,
-            ));
+            label_row =
+                label_row.child(status_badge(k, t, format!("Saved ({mask})"), Tone::Success));
         }
 
-        let input = TextInput::new(&s.shell_ui.onboarding_api_key_edit)
-            .label(format!("{display_name} API key"))
-            .placeholder(if mask_non_empty.is_some() {
-                "Enter replacement API key…"
-            } else {
-                "Paste your API key…"
-            })
-            .secure()
-            .revealed(s.shell_ui.onboarding_api_key_revealed)
-            .width(Some(316.0))
-            .on_edit(|s: &mut AppState| &mut s.shell_ui.onboarding_api_key_edit)
-            .build(k);
+        let input = el().w(316.0).shrink().child(
+            FilledInput::new(
+                TextInput::new(&s.shell_ui.onboarding_api_key_edit)
+                    .label(format!("{display_name} API key"))
+                    .placeholder(if mask_non_empty.is_some() {
+                        "Enter replacement API key…"
+                    } else {
+                        "Paste your API key…"
+                    })
+                    .secure()
+                    .revealed(s.shell_ui.onboarding_api_key_revealed)
+                    .on_edit(|s: &mut AppState| &mut s.shell_ui.onboarding_api_key_edit),
+                &s.shell_ui.onboarding_api_key_edit,
+            )
+            .build(k, t),
+        );
 
         let reveal_btn = IconButton::new(if s.shell_ui.onboarding_api_key_revealed {
             &settings_icons::EYE_OFF
@@ -1202,15 +1134,13 @@ fn build_expanded_provider_controls(
             col().w_full().gap(6.0).child(label_row).child(
                 row()
                     .w_full()
-                    .gap(8.0)
+                    .gap(layout::SPACE_SM)
                     .flex_wrap()
                     .center_y()
                     .child(input)
                     .child(reveal_btn)
                     .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Regular)
+                        secondary_button("Save")
                             .disabled(key_empty)
                             .on_press(move |s: &mut AppState| {
                                 let val = s.shell_ui.onboarding_api_key_edit.text.trim().to_owned();
@@ -1263,40 +1193,35 @@ fn build_expanded_provider_controls(
 
         let mut oauth_col = col().w_full().gap(6.0);
         if has_api {
-            oauth_col = oauth_col
-                .pt(10.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted);
+            oauth_col = oauth_col.child(hairline(t)).child(el().h(layout::SPACE_XS));
         }
-        let mut oauth_actions = row().w_full().gap(8.0).flex_wrap().center_y().child(
-            Button::new("Sign in")
-                .variant(if has_api {
-                    ButtonVariant::Outline
-                } else {
-                    ButtonVariant::Submit
-                })
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut AppState| {
-                    s.dispatch(Action::Settings(SettingsAction::StartProviderAuth {
-                        workspace_id: ws_oauth.clone(),
-                        provider: prov_oauth.clone(),
-                    }));
-                })
-                .build(k),
-        );
+        let mut oauth_actions = row()
+            .w_full()
+            .gap(layout::SPACE_SM)
+            .flex_wrap()
+            .center_y()
+            .child(
+                secondary_button("Sign in")
+                    .on_press(move |s: &mut AppState| {
+                        s.dispatch(Action::Settings(SettingsAction::StartProviderAuth {
+                            workspace_id: ws_oauth.clone(),
+                            provider: prov_oauth.clone(),
+                        }));
+                    })
+                    .build(k),
+            );
         if !is_auto {
             oauth_actions = oauth_actions
                 .child(
-                    TextInput::new(&s.shell_ui.onboarding_oauth_code_edit)
+                    FilledField::new(&s.shell_ui.onboarding_oauth_code_edit)
                         .label("OAuth authorization code")
                         .placeholder("Paste code if prompted…")
-                        .width(Some(272.0))
+                        .width(272.0)
                         .on_edit(|s: &mut AppState| &mut s.shell_ui.onboarding_oauth_code_edit)
-                        .build(k),
+                        .build(k, t),
                 )
                 .child(
-                    Button::new("Submit")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
+                    secondary_button("Submit")
                         .disabled(code_empty)
                         .on_press(move |s: &mut AppState| {
                             let code = s.shell_ui.onboarding_oauth_code_edit.text.trim().to_owned();
@@ -1339,8 +1264,7 @@ fn build_expanded_provider_controls(
             {
                 oauth_col = oauth_col.child(
                     row().child(
-                        Button::new("Open verification link")
-                            .variant(ButtonVariant::Ghost)
+                        ghost_button("Open verification link")
                             .control_size(ControlSize::Small)
                             .icon(&icons::EXTERNAL_LINK)
                             .on_press(move |s: &mut AppState| {
@@ -1443,10 +1367,10 @@ fn build_defaults_step(
     let prov_open =
         s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-provider");
     let ws_for_prov = active_ws.map(|w| w.id.clone());
-    let prov_select = s.motion_tokens().build_select(
+    let prov_select = filled_select(
+        s,
         Select::new("onboarding-default-provider", &prov_label_refs)
             .label("Default provider")
-            .appearance(SelectAppearance::Field)
             .width(196.0)
             .current(Some(effective_prov_name.as_str()))
             .disabled(ws_for_prov.is_none() || prov_label_refs.is_empty())
@@ -1501,6 +1425,7 @@ fn build_defaults_step(
                 }
             }),
         k,
+        t,
         select_overlays,
     );
 
@@ -1535,10 +1460,10 @@ fn build_defaults_step(
     let ws_for_mod = active_ws.map(|w| w.id.clone());
     let pid_for_mod = effective_prov_id.clone();
 
-    let model_select = s.motion_tokens().build_select(
+    let model_select = filled_select(
+        s,
         Select::new("onboarding-default-model", &model_refs)
             .label("Default model")
-            .appearance(SelectAppearance::Field)
             .width(196.0)
             .current((!saved_model.is_empty()).then_some(saved_model.as_str()))
             .disabled(ws_for_mod.is_none() || model_refs.is_empty())
@@ -1573,6 +1498,7 @@ fn build_defaults_step(
                 }));
             }),
         k,
+        t,
         select_overlays,
     );
 
@@ -1583,139 +1509,54 @@ fn build_defaults_step(
     let ws_mcp = active_ws.map(|w| w.id.clone());
     let ws_bkp = active_ws.map(|w| w.id.clone());
 
-    let defaults_card = col()
-        .key("onboarding-defaults-card")
-        .w_full()
-        .radius(10.0)
-        .continuous_corners()
-        .clip_rounded(10.0)
-        .fill(t.card_bg)
-        .border(1.0, t.border_muted)
-        .child(
-            row()
-                .w_full()
-                .px(14.0)
-                .py(12.0)
-                .gap(12.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("Default provider")
-                                .font(k.ty.ui_medium)
-                                .color(t.text_base),
-                        )
-                        .child(
-                            text("Provider used when starting new chats.")
-                                .font(t.caption)
-                                .color(t.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(prov_select),
-        )
-        .child(
-            row()
-                .w_full()
-                .px(14.0)
-                .py(12.0)
-                .gap(12.0)
-                .center_y()
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("Default model")
-                                .font(k.ty.ui_medium)
-                                .color(t.text_base),
-                        )
-                        .child(
-                            text("Can be switched per thread in the chat bar.")
-                                .font(t.caption)
-                                .color(t.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(model_select),
-        )
-        .child(
-            row()
-                .w_full()
-                .px(14.0)
-                .py(12.0)
-                .gap(12.0)
-                .center_y()
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(text("MCP servers").font(k.ty.ui_medium).color(t.text_base))
-                        .child(
-                            text("Allow external tool servers configured for this workspace.")
-                                .font(t.caption)
-                                .color(t.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(mini_switch(
-                    enable_mcp,
-                    "MCP servers",
-                    ws_mcp.is_none(),
-                    move |s: &mut AppState| {
-                        if let Some(ws_id) = &ws_mcp {
-                            s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                                workspace_id: ws_id.clone(),
-                                defaults: json!({ "defaultEnableMcp": !enable_mcp }),
-                            }));
-                        }
-                    },
-                    k,
-                )),
-        )
-        .child(
-            row()
-                .w_full()
-                .px(14.0)
-                .py(12.0)
-                .gap(12.0)
-                .center_y()
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(text("Backups").font(k.ty.ui_medium).color(t.text_base))
-                        .child(
-                            text("Opt-in recovery snapshots before workspace edits.")
-                                .font(t.caption)
-                                .color(t.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(mini_switch(
-                    enable_backups,
-                    "Backups",
-                    ws_bkp.is_none(),
-                    move |s: &mut AppState| {
-                        if let Some(ws_id) = &ws_bkp {
-                            s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                                workspace_id: ws_id.clone(),
-                                defaults: json!({ "defaultBackupsEnabled": !enable_backups }),
-                            }));
-                        }
-                    },
-                    k,
-                )),
-        );
+    let mcp_switch = settings_switch(enable_mcp, "MCP servers")
+        .disabled(ws_mcp.is_none())
+        .on_toggle(move |s: &mut AppState| {
+            if let Some(ws_id) = &ws_mcp {
+                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                    workspace_id: ws_id.clone(),
+                    defaults: json!({ "defaultEnableMcp": !enable_mcp }),
+                }));
+            }
+        })
+        .build(k);
+    let backups_switch = settings_switch(enable_backups, "Backups")
+        .disabled(ws_bkp.is_none())
+        .on_toggle(move |s: &mut AppState| {
+            if let Some(ws_id) = &ws_bkp {
+                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                    workspace_id: ws_id.clone(),
+                    defaults: json!({ "defaultBackupsEnabled": !enable_backups }),
+                }));
+            }
+        })
+        .build(k);
+
+    let defaults_card = content_card(
+        t,
+        col().w_full().px(layout::SPACE_LG).child(setting_group(
+            t,
+            [
+                SettingRow::new("Default provider")
+                    .description("Provider used when starting new chats.")
+                    .control(prov_select)
+                    .build(k, t),
+                SettingRow::new("Default model")
+                    .description("Can be switched per thread in the chat bar.")
+                    .control(model_select)
+                    .build(k, t),
+                SettingRow::new("MCP servers")
+                    .description("Allow external tool servers configured for this workspace.")
+                    .control(mcp_switch)
+                    .build(k, t),
+                SettingRow::new("Backups")
+                    .description("Opt-in recovery snapshots before workspace edits.")
+                    .control(backups_switch)
+                    .build(k, t),
+            ],
+        )),
+    )
+    .key("onboarding-defaults-card");
 
     let body = col()
         .w_full()
@@ -1728,40 +1569,21 @@ fn build_defaults_step(
         ))
         .child(defaults_card);
 
-    let footer = row()
-        .w_full()
-        .pt(2.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new("Back")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut AppState| {
-                    s.shell_ui.onboarding_step = 2;
-                    s.shell_ui.onboarding_open_select = None;
-                    s.shell_ui.onboarding_confirm_discard = false;
-                })
-                .build(k)
-                .key("onboarding-back"),
-        )
-        .child(spacer())
-        .child(
-            Button::new("Continue")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut AppState| {
-                    sync_connected_workspace_defaults(s);
-                    s.shell_ui.onboarding_step = 4;
-                    s.shell_ui.onboarding_open_select = None;
-                    s.shell_ui.onboarding_confirm_discard = false;
-                    s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
-                        "step-4".to_owned(),
-                    )));
-                })
-                .build(k)
-                .key("onboarding-continue"),
-        );
+    let footer = step_footer(
+        back_button(2, k),
+        primary_button("Continue")
+            .on_press(|s: &mut AppState| {
+                sync_connected_workspace_defaults(s);
+                s.shell_ui.onboarding_step = 4;
+                s.shell_ui.onboarding_open_select = None;
+                s.shell_ui.onboarding_confirm_discard = false;
+                s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
+                    "step-4".to_owned(),
+                )));
+            })
+            .build(k)
+            .key("onboarding-continue"),
+    );
 
     (body, footer)
 }
@@ -1771,38 +1593,20 @@ fn build_first_thread_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
     let active_ws = active_onboarding_workspace(s, &candidates);
     let active_ws_id = active_ws.map(|w| w.id.clone());
 
-    let mut prompts_col = col().w_full().gap(8.0);
+    let mut prompts_col = col().w_full().gap(layout::SPACE_SM);
     for (idx, (label, prompt)) in STARTER_PROMPTS.iter().copied().enumerate() {
         let prompt_msg = prompt.to_owned();
         let ws_target = active_ws_id.clone();
 
-        let prompt_card = k
-            .interactive(
-                row()
-                    .key(format!("onboarding-starter-{idx}"))
-                    .role("button")
-                    .label(label)
-                    .w_full()
-                    .px(14.0)
-                    .py(12.0)
-                    .gap(12.0)
-                    .center_y()
-                    .radius(10.0)
-                    .continuous_corners()
-                    .fill(t.card_bg)
-                    .border(1.0, t.border_muted)
-                    .child(tinted_icon_badge(&icons::MESSAGE, 30.0, 14.0, t))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(text(label).font(k.ty.ui_medium).color(t.text_base))
-                            .child(text(prompt).font(t.caption).color(t.text_muted).truncate()),
-                    )
-                    .child(icon(&icons::ARROW_RIGHT, 14.0).color(t.text_faint)),
+        let prompt_card = TileCard::new(label)
+            .icon(&icons::MESSAGE)
+            .subtitle(prompt)
+            .trailing(
+                icon(&icons::ARROW_RIGHT, layout::ICON_SM)
+                    .color(t.text_faint)
+                    .a11y_hidden(),
             )
-            .on_press_tx(move |s: &mut AppState, _| {
+            .on_click(move |s: &mut AppState| {
                 if let Some(ws_id) = &ws_target {
                     s.dispatch(Action::Navigate(NavAction::SelectWorkspace(ws_id.clone())));
                     s.dispatch(Action::Shell(ShellAction::SetLandingWorkspace(Some(
@@ -1820,7 +1624,9 @@ fn build_first_thread_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
                     attachments: Vec::new(),
                     references: Vec::new(),
                 }));
-            });
+            })
+            .build(k, t)
+            .key(format!("onboarding-starter-{idx}"));
 
         prompts_col = prompts_col.child(prompt_card);
     }
@@ -1835,12 +1641,11 @@ fn build_first_thread_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
     if let Some(err) = s.shell_ui.onboarding_completion_error.as_deref() {
         body = body.child(
             el().w_full()
-                .px(12.0)
-                .py(10.0)
-                .radius(8.0)
-                .fill(t.danger.alpha(0.10))
-                .border(1.0, t.danger.alpha(0.35))
-                .child(text(err).font(t.caption).color(t.danger).wrap()),
+                .px(layout::SPACE_MD)
+                .py(layout::FIELD_PX)
+                .radius(layout::RADIUS_MD)
+                .fill(Tone::Danger.fill(k, t))
+                .child(text(err).font(t.caption).color(Tone::Danger.ink(t)).wrap()),
         );
     }
 
@@ -1853,45 +1658,26 @@ fn build_first_thread_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
         "Finish setup"
     };
 
-    let footer = row()
-        .w_full()
-        .pt(2.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            Button::new("Back")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut AppState| {
-                    s.shell_ui.onboarding_step = 3;
-                    s.shell_ui.onboarding_open_select = None;
-                    s.shell_ui.onboarding_confirm_discard = false;
-                })
-                .build(k)
-                .key("onboarding-back"),
-        )
-        .child(spacer())
-        .child(
-            Button::new(finish_label)
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Large)
-                .on_press_tx(move |s: &mut AppState, tx| {
-                    s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
-                        "step-5".to_owned(),
-                    )));
-                    s.dispatch(Action::Shell(ShellAction::CompleteOnboarding));
-                    if let Some(ws_id) = &ws_blank {
-                        s.dispatch_tx(
-                            Action::Navigate(NavAction::OpenNewChat {
-                                workspace_id: Some(ws_id.clone()),
-                            }),
-                            tx,
-                        );
-                    }
-                })
-                .build(k)
-                .key("onboarding-finish-setup"),
-        );
+    let footer = step_footer(
+        back_button(3, k),
+        primary_button(finish_label)
+            .on_press_tx(move |s: &mut AppState, tx| {
+                s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
+                    "step-5".to_owned(),
+                )));
+                s.dispatch(Action::Shell(ShellAction::CompleteOnboarding));
+                if let Some(ws_id) = &ws_blank {
+                    s.dispatch_tx(
+                        Action::Navigate(NavAction::OpenNewChat {
+                            workspace_id: Some(ws_id.clone()),
+                        }),
+                        tx,
+                    );
+                }
+            })
+            .build(k)
+            .key("onboarding-finish-setup"),
+    );
 
     (body, footer)
 }
@@ -1901,27 +1687,25 @@ fn push_skip_confirm_dialog(k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
 
     let footer = row()
         .w_full()
-        .pt(4.0)
-        .gap(8.0)
+        .pt(layout::SPACE_XS)
+        .gap(layout::SPACE_SM)
         .child(spacer())
         .child(
-            Button::new("Continue setup")
-                .variant(ButtonVariant::Submit)
-                .on_press_tx(|s: &mut AppState, _| {
-                    s.shell_ui.onboarding_confirm_discard = false;
-                })
-                .build(k)
-                .key("onboarding-keep-setup"),
-        )
-        .child(
-            Button::new("Skip for now")
-                .variant(ButtonVariant::Ghost)
+            secondary_button("Skip for now")
                 .on_press_tx(|s: &mut AppState, _| {
                     s.shell_ui.onboarding_confirm_discard = false;
                     s.dispatch(Action::Shell(ShellAction::SkipOnboarding));
                 })
                 .build(k)
                 .key("onboarding-skip-anyway"),
+        )
+        .child(
+            primary_button("Continue setup")
+                .on_press_tx(|s: &mut AppState, _| {
+                    s.shell_ui.onboarding_confirm_discard = false;
+                })
+                .build(k)
+                .key("onboarding-keep-setup"),
         );
 
     Dialog::new("onboarding-skip-confirm", "Skip setup?")
@@ -1935,9 +1719,9 @@ fn push_skip_confirm_dialog(k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
         .child(
             col()
                 .w_full()
-                .px(16.0)
-                .pb(16.0)
-                .gap(12.0)
+                .px(layout::SPACE_LG)
+                .pb(layout::SPACE_LG)
+                .gap(layout::SPACE_MD)
                 .child(text(desc).font(t.body).color(t.text_muted).wrap())
                 .child(footer),
         )

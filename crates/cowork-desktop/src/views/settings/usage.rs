@@ -5,14 +5,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
 use rune::{El, col, memo, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl};
+use rune_kit::{Dialog, Kit, SegmentedControl};
 
 use crate::state::{AppState, ThreadRecord, WorkspaceRecord};
 use crate::theme::ThemeTokens;
+use crate::views::base::{
+    Banner, EmptyState, SettingRow, Tone, ghost_button, secondary_button, segmented_groove,
+    status_badge,
+};
 use crate::views::settings::icons;
 use crate::views::settings::primitives::{
-    EmptyState, EntityIconSize, Section, SettingsRow, StatusTone, callout_banner, entity_icon,
-    settings_page, stat_tile, status_pill, theme_memo_sig,
+    EntityIconSize, Section, entity_icon, settings_page, stat_tile, theme_memo_sig,
 };
 use crate::views::settings::shell::PageContent;
 use crate::views::settings::state::UsageViewTab;
@@ -419,9 +422,7 @@ fn usage_page_memo_version(s: &AppState, t: &ThemeTokens) -> u64 {
 
 /// Renders the Usage settings page.
 pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
-    let info_btn = Button::new("How estimates work")
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Regular)
+    let info_btn = secondary_button("How estimates work")
         .on_press(|s: &mut AppState| {
             s.settings_ui.usage_estimates_dialog_open = true;
         })
@@ -445,21 +446,19 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .gap(12.0)
                     .child(
                         text("Estimated cost is computed locally from provider-reported input, output, and cached prompt tokens multiplied by Cowork's model pricing catalog.")
-                            .font(k.ty.ui)
+                            .font(t.body)
                             .color(t.text_muted)
                             .wrap(),
                     )
                     .child(
                         text("Actual invoices may differ based on provider discounts, subscription tiers, cached-read pricing, or custom endpoints.")
-                            .font(k.ty.ui)
+                            .font(t.body)
                             .color(t.text_muted)
                             .wrap(),
                     )
                     .child(
                         row().w_full().justify_end().child(
-                            Button::new("Close")
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Regular)
+                            ghost_button("Close")
                                 .on_press(|s: &mut AppState| {
                                     s.settings_ui.usage_estimates_dialog_open = false;
                                 })
@@ -563,12 +562,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .child(sessions_tile)
             .child(providers_tile);
 
-        let estimate_notice = callout_banner(
-            StatusTone::Neutral,
-            "Numbers are estimates based on provider-reported token usage and Cowork's local pricing catalog. Billing and cached-token discounts vary by provider.",
-            k,
-            t,
-        );
+        let estimate_notice = Banner::new(Tone::Neutral, "Numbers are estimates based on provider-reported token usage and Cowork's local pricing catalog. Billing and cached-token discounts vary by provider.").build(k, t);
 
         let active_tab_idx = match s.settings_ui.usage_tab {
             UsageViewTab::Overview => 0,
@@ -591,7 +585,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             };
         })
         .build(k);
-        let tabs_control = crate::views::base::segmented_groove(k, tabs_control);
+        let tabs_control = segmented_groove(k, tabs_control);
 
         let breakdown_el: El = match s.settings_ui.usage_tab {
             UsageViewTab::Models => build_models_section(s, &agg, k, t),
@@ -621,7 +615,7 @@ fn build_overview_section(s: &AppState, agg: &AggregateUsage, k: &Kit, t: &Theme
             .child(
                 EmptyState::new("No usage data recorded yet")
                     .icon(&icons::BAR_CHART_3)
-                    .description("Usage will appear here as you use models across sessions.")
+                    .subtitle("Usage will appear here as you use models across sessions.")
                     .build(k, t),
             )
             .build(k, t)
@@ -630,18 +624,18 @@ fn build_overview_section(s: &AppState, agg: &AggregateUsage, k: &Kit, t: &Theme
             .title("Session totals")
             .description("Aggregate counts reported across active server state.")
             .child(
-                SettingsRow::new("Total tokens")
+                SettingRow::new("Total tokens")
                     .description(format!(
                         "{} input · {} output · {} cached",
                         format_token_count(agg.total_input_tokens),
                         format_token_count(agg.total_output_tokens),
                         format_token_count(agg.total_cached_tokens),
                     ))
-                    .control(status_pill(
-                        format_estimated_cost(agg.total_cost_usd),
-                        StatusTone::Neutral,
+                    .control(status_badge(
                         k,
                         t,
+                        format_estimated_cost(agg.total_cost_usd),
+                        Tone::Neutral,
                     ))
                     .build(k, t),
             )
@@ -667,8 +661,7 @@ fn build_overview_section(s: &AppState, agg: &AggregateUsage, k: &Kit, t: &Theme
                 if group.sessions == 1 { "" } else { "s" }
             );
             section = section.child(
-                SettingsRow::new(group.provider.clone())
-                    .leading(icon_el)
+                SettingRow::new(group.provider.clone())
                     .description(detail)
                     .meta(models_summary)
                     .control(
@@ -676,20 +669,21 @@ fn build_overview_section(s: &AppState, agg: &AggregateUsage, k: &Kit, t: &Theme
                             .gap(8.0)
                             .child(
                                 text(format_estimated_cost(Some(group.estimated_cost_usd)))
-                                    .font(k.ty.ui_medium)
+                                    .font(t.body)
                                     .color(t.text_base),
                             )
-                            .child(status_pill(
+                            .child(status_badge(
+                                k,
+                                t,
                                 format!(
                                     "{} model{}",
                                     group.models.len(),
                                     if group.models.len() == 1 { "" } else { "s" }
                                 ),
-                                StatusTone::Neutral,
-                                k,
-                                t,
+                                Tone::Neutral,
                             )),
                     )
+                    .leading(icon_el)
                     .build(k, t),
             );
         }
@@ -846,7 +840,7 @@ fn build_models_section(s: &AppState, agg: &AggregateUsage, k: &Kit, t: &ThemeTo
         section = section.child(
             EmptyState::new("No per-model usage recorded")
                 .icon(&icons::BAR_CHART_3)
-                .description("Run a turn with a model to populate model-level usage totals.")
+                .subtitle("Run a turn with a model to populate model-level usage totals.")
                 .build(k, t),
         );
     } else {
@@ -861,10 +855,7 @@ fn build_models_section(s: &AppState, agg: &AggregateUsage, k: &Kit, t: &ThemeTo
         } in rows
         {
             let icon_el = entity_icon(s, None, &provider, EntityIconSize::Sm, k, t);
-            section = section.child(
-                SettingsRow::new(model)
-                    .leading(icon_el)
-                    .description(format!(
+            section = section.child(SettingRow::new(model).description(format!(
                         "{provider} · {} tokens ({} in · {} out · {} cached) · {turns} turn/session{}",
                         format_token_count(input.saturating_add(output)),
                         format_token_count(input),
@@ -872,14 +863,8 @@ fn build_models_section(s: &AppState, agg: &AggregateUsage, k: &Kit, t: &ThemeTo
                         format_token_count(cached),
                         if turns == 1 { "" } else { "s" },
                     ))
-                    .control(status_pill(
-                        format_estimated_cost(Some(cost)),
-                        StatusTone::Neutral,
-                        k,
-                        t,
-                    ))
-                    .build(k, t),
-            );
+                    .control(status_badge(k, t, format_estimated_cost(Some(cost)), Tone::Neutral))
+                    .leading(icon_el).build(k, t));
         }
     }
     section.build(k, t)
@@ -912,7 +897,7 @@ fn build_sessions_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
         section = section.child(
             EmptyState::new("No session usage yet")
                 .icon(&icons::BAR_CHART_3)
-                .description("Session token and cost breakdowns appear as chats run.")
+                .subtitle("Session token and cost breakdowns appear as chats run.")
                 .build(k, t),
         );
     } else {
@@ -927,7 +912,7 @@ fn build_sessions_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
                 .as_deref()
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or("Default model");
-            let mut row_builder = SettingsRow::new(title).description(format!(
+            let mut row_builder = SettingRow::new(title).description(format!(
                 "{model_label} · {} tokens ({} in · {} out · {} cached)",
                 format_token_count(usage.input_tokens.saturating_add(usage.output_tokens)),
                 format_token_count(usage.input_tokens),
@@ -943,11 +928,11 @@ fn build_sessions_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
             }
             section = section.child(
                 row_builder
-                    .control(status_pill(
-                        format_estimated_cost(Some(usage.estimated_cost_usd)),
-                        StatusTone::Neutral,
+                    .control(status_badge(
                         k,
                         t,
+                        format_estimated_cost(Some(usage.estimated_cost_usd)),
+                        Tone::Neutral,
                     ))
                     .build(k, t),
             );
@@ -1004,13 +989,13 @@ fn build_workspaces_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
         section = section.child(
             EmptyState::new("No workspace usage yet")
                 .icon(&icons::BAR_CHART_3)
-                .description("Workspace totals will appear after sessions record usage.")
+                .subtitle("Workspace totals will appear after sessions record usage.")
                 .build(k, t),
         );
     } else {
         for (label, sessions, input, output, cost) in rows {
             section = section.child(
-                SettingsRow::new(label)
+                SettingRow::new(label)
                     .description(format!(
                         "{sessions} session{} · {} tokens ({} in · {} out)",
                         if sessions == 1 { "" } else { "s" },
@@ -1018,11 +1003,11 @@ fn build_workspaces_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
                         format_token_count(input),
                         format_token_count(output),
                     ))
-                    .control(status_pill(
-                        format_estimated_cost(Some(cost)),
-                        StatusTone::Neutral,
+                    .control(status_badge(
                         k,
                         t,
+                        format_estimated_cost(Some(cost)),
+                        Tone::Neutral,
                     ))
                     .build(k, t),
             );

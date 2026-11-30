@@ -21,7 +21,8 @@ use rune::{Color, Cursor, El, ImageCache, col, el, icon, row, text};
 use rune_kit::Kit;
 use serde_json::Value;
 
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base;
 
 use super::attachments::decode_image_from_uri;
 use super::icons;
@@ -196,18 +197,17 @@ fn genui_image(
             .max_w(w as f32)
             .max_h(max_h)
             .pixels(img.pixels())
-            .radius(10.0)
+            .radius(layout::RADIUS_BASE)
             .cursor(Cursor::ZoomIn);
     }
     row()
         .w_full()
         .items_center()
         .gap(8.0)
-        .padding(12.0)
-        .radius(10.0)
-        .fill(t.elevated_bg)
-        .border(1.0, t.border_muted)
-        .child(icon(&icons::IMAGE, 15.0).color(t.text_faint))
+        .padding(layout::SPACE_MD)
+        .radius(layout::RADIUS_BASE)
+        .fill(t.fill_soft)
+        .child(icon(&icons::IMAGE, layout::ICON_SM).color(t.text_faint))
         .child(
             text(format!(
                 "Image unavailable: {}",
@@ -354,14 +354,13 @@ pub fn render_ui_spec(
             if !body.is_empty() {
                 content = content.child(render_md(body, &format!("{key_prefix}:card-body")));
             }
-            col()
-                .key(format!("{key_prefix}:ui-card"))
-                .w_full()
-                .radius(12.0)
-                .fill(t.card_bg)
-                .border(1.0, t.border_muted)
-                .clip_rounded(12.0)
-                .child(content)
+            base::content_card(
+                t,
+                col()
+                    .key(format!("{key_prefix}:ui-card"))
+                    .w_full()
+                    .child(content),
+            )
         }
         "stats" => {
             let items = spec
@@ -393,11 +392,8 @@ pub fn render_ui_spec(
                     .grow(1.0)
                     .min_w(110.0)
                     .gap(2.0)
-                    .px(12.0)
-                    .py(9.0)
-                    .radius(10.0)
-                    .fill(t.elevated_bg)
-                    .border(1.0, t.border_muted)
+                    .px(layout::SPACE_LG)
+                    .py(layout::SPACE_MD)
                     .child(
                         text(value.to_string())
                             .font(t.title_sm)
@@ -418,7 +414,7 @@ pub fn render_ui_spec(
                             .wrap(),
                     );
                 }
-                cells = cells.child(cell);
+                cells = cells.child(base::content_card(t, cell));
             }
             col()
                 .key(format!("{key_prefix}:ui-stats"))
@@ -450,23 +446,22 @@ pub fn render_ui_spec(
             if !body.is_empty() {
                 content = content.child(render_md(body, &format!("{key_prefix}:callout-body")));
             }
-            col()
-                .key(format!("{key_prefix}:ui-callout"))
-                .w_full()
-                .radius(10.0)
-                .fill(t.elevated_bg)
-                .border(1.0, t.border_muted)
-                .clip_rounded(10.0)
-                .child(
-                    row()
-                        .w_full()
-                        .items_start()
-                        .gap(10.0)
-                        .px(12.0)
-                        .py(10.0)
-                        .child(icon(glyph, 16.0).color(tone))
-                        .child(content),
-                )
+            base::content_card(
+                t,
+                col()
+                    .key(format!("{key_prefix}:ui-callout"))
+                    .w_full()
+                    .child(
+                        row()
+                            .w_full()
+                            .items_start()
+                            .gap(layout::ROW_GAP)
+                            .px(layout::SPACE_LG)
+                            .py(layout::SPACE_MD)
+                            .child(icon(glyph, layout::ICON_SM).color(tone).mt(2.0))
+                            .child(content),
+                    ),
+            )
         }
         _ => ui_note(t, key_prefix, &kind, "unsupported ui element type"),
     }
@@ -478,11 +473,10 @@ fn ui_note(t: &ThemeTokens, key_prefix: &str, kind: &str, note: &str) -> El {
         .w_full()
         .items_center()
         .gap(8.0)
-        .padding(10.0)
-        .radius(8.0)
-        .fill(t.elevated_bg)
-        .border(1.0, t.border_muted)
-        .child(icon(&icons::ALERT, 14.0).color(t.warning))
+        .padding(layout::ROW_PX)
+        .radius(layout::RADIUS_MD)
+        .fill(t.fill_soft)
+        .child(icon(&icons::ALERT, layout::ICON_SM).color(t.warning))
         .child(
             text(format!("UI element ({kind}): {note}"))
                 .font(t.caption)
@@ -499,11 +493,10 @@ pub fn render_ui_pending(k: &Kit, t: &ThemeTokens, key_prefix: &str) -> El {
         .w_full()
         .items_center()
         .gap(8.0)
-        .padding(12.0)
-        .radius(10.0)
-        .fill(t.elevated_bg)
-        .border(1.0, t.border_muted)
-        .child(icon(&icons::SPARKLES, 15.0).color(t.accent))
+        .padding(layout::SPACE_MD)
+        .radius(layout::RADIUS_BASE)
+        .fill(t.fill_soft)
+        .child(icon(&icons::SPARKLES, layout::ICON_SM).color(t.text_muted))
         .child(text("Building UI…").font(t.caption).color(t.text_muted))
 }
 

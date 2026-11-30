@@ -1,17 +1,20 @@
 //! Developer & Diagnostics settings page (`apps/desktop/src/ui/settings/pages/DeveloperPage.tsx`).
 
 use rune::{El, TextEdit, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance, TextInput};
+use rune_kit::{Kit, Select};
 use serde_json::{Value, json};
 
 use crate::actions::{Action, NativeAction, SettingsAction};
 use crate::state::{AppState, ServerLifecycleState, WorkspaceRecord, WorkspaceRuntime};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    FilledField, SettingRow, Tone, filled_select, primary_button, secondary_button,
+    settings_switch, status_badge,
+};
 use crate::views::settings::icons;
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, Section, SettingsRow, StatusTone, confirm_dialog, find_management_target,
-    management_targets, match_management_target, mini_switch, operation_banner, settings_page,
-    status_pill, update_desktop_settings,
+    ConfirmDialogSpec, Section, confirm_dialog, find_management_target, management_targets,
+    match_management_target, operation_banner, settings_page, update_desktop_settings,
 };
 use crate::views::settings::shell::PageContent;
 
@@ -105,28 +108,28 @@ pub fn parse_overflow_threshold_draft(raw: &str) -> Option<u64> {
     trimmed.parse::<u64>().ok()
 }
 
-fn server_state_meta(state: &ServerLifecycleState) -> (&'static str, StatusTone) {
+fn server_state_meta(state: &ServerLifecycleState) -> (&'static str, Tone) {
     match state {
-        ServerLifecycleState::Running { .. } => ("Running", StatusTone::Success),
-        ServerLifecycleState::Starting { .. } => ("Starting", StatusTone::Neutral),
-        ServerLifecycleState::Failed { .. } => ("Failed", StatusTone::Danger),
-        ServerLifecycleState::Stopped => ("Stopped", StatusTone::Neutral),
+        ServerLifecycleState::Running { .. } => ("Running", Tone::Success),
+        ServerLifecycleState::Starting { .. } => ("Starting", Tone::Neutral),
+        ServerLifecycleState::Failed { .. } => ("Failed", Tone::Danger),
+        ServerLifecycleState::Stopped => ("Stopped", Tone::Neutral),
     }
 }
 
-fn format_onboarding_status(s: &AppState) -> (String, StatusTone) {
+fn format_onboarding_status(s: &AppState) -> (String, Tone) {
     if s.onboarding.completed {
         (
             format!(
                 "Completed ({} steps recorded)",
                 s.onboarding.completed_steps.len()
             ),
-            StatusTone::Success,
+            Tone::Success,
         )
     } else if s.onboarding.dismissed {
-        ("Dismissed".to_string(), StatusTone::Neutral)
+        ("Dismissed".to_string(), Tone::Neutral)
     } else {
-        ("Active".to_string(), StatusTone::Warning)
+        ("Active".to_string(), Tone::Warning)
     }
 }
 
@@ -194,10 +197,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let summary_text = build_diagnostic_summary_text(s, &runtime_summary);
     let refresh_ws_id = active_target.map(|target| target.id.clone());
     let mut diagnostics_actions = row().w_full().min_w(0.0).flex_wrap().gap(8.0).child(
-        Button::new("Create Diagnostics Bundle")
-            .variant(ButtonVariant::Submit)
+        primary_button("Create Diagnostics Bundle")
             .icon(&icons::ARCHIVE_RESTORE)
-            .control_size(ControlSize::Regular)
             .disabled(export_busy)
             .on_press(|s: &mut AppState| {
                 s.dispatch(Action::Settings(SettingsAction::ExportDiagnosticsBundle));
@@ -205,10 +206,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .build(k),
     );
     diagnostics_actions = diagnostics_actions.child(
-        Button::new("Open Logs Folder")
-            .variant(ButtonVariant::Outline)
+        secondary_button("Open Logs Folder")
             .icon(&icons::FOLDER)
-            .control_size(ControlSize::Regular)
             .on_press(|s: &mut AppState| {
                 s.dispatch(Action::Settings(SettingsAction::OpenLogsFolder));
             })
@@ -217,9 +216,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     if let Some(bundle_path) = bundle_path_opt.clone() {
         let reveal_path = bundle_path.clone();
         diagnostics_actions = diagnostics_actions.child(
-            Button::new("Reveal Bundle")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+            secondary_button("Reveal Bundle")
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::RevealDiagnosticsBundle {
                         path: Some(reveal_path.clone()),
@@ -229,10 +226,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         );
         if bundle_state.is_some_and(|b| b.upload_configured && b.upload_enabled) {
             diagnostics_actions = diagnostics_actions.child(
-                Button::new("Upload Bundle")
-                    .variant(ButtonVariant::Outline)
+                secondary_button("Upload Bundle")
                     .icon(&icons::UPLOAD)
-                    .control_size(ControlSize::Regular)
                     .on_press(|s: &mut AppState| {
                         s.settings_ui.diagnostics_upload_confirm_open = true;
                     })
@@ -242,10 +237,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     }
     if let Some(ws_id) = refresh_ws_id {
         diagnostics_actions = diagnostics_actions.child(
-            Button::new("Refresh diagnostics")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Refresh diagnostics")
                 .icon(&icons::REFRESH_CCW)
-                .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::RefreshDiagnostics {
                         workspace_id: ws_id.clone(),
@@ -255,9 +248,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         );
     }
     diagnostics_actions = diagnostics_actions.child(
-        Button::new("Copy Diagnostic Summary")
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
+        secondary_button("Copy Diagnostic Summary")
             .on_press(move |s: &mut AppState| {
                 s.dispatch(Action::Native(NativeAction::CopyText(summary_text.clone())));
                 s.settings_ui.diagnostics_status_banner =
@@ -269,23 +260,24 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let mut diagnostics_section = Section::new()
         .title("Diagnostics bundle")
         .description("Local logs and redacted technical metadata.")
-        .action(status_pill(
+        .action(status_badge(
+            k,
+            t,
             if pt.diagnostics_upload_enabled {
                 "Uploads allowed"
             } else {
                 "Uploads off"
             },
             if pt.diagnostics_upload_enabled {
-                StatusTone::Success
+                Tone::Success
             } else {
-                StatusTone::Neutral
+                Tone::Neutral
             },
-            k,
-            t,
         ));
 
     if let Some(banner) = operation_banner(s, export_op_key, k, t) {
-        diagnostics_section = diagnostics_section.child(el().px(16.0).py(12.0).child(banner));
+        diagnostics_section =
+            diagnostics_section.child(el().w_full().py(layout::SPACE_MD).child(banner));
     }
 
     let bundle_detail = match bundle_state {
@@ -307,7 +299,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         }),
     };
 
-    let mut last_bundle_row = SettingsRow::new("Last bundle").description(bundle_detail);
+    let mut last_bundle_row = SettingRow::new("Last bundle").description(bundle_detail);
     if let Some(status_msg) = s
         .settings_ui
         .diagnostics_status_banner
@@ -325,7 +317,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
     diagnostics_section = diagnostics_section
         .child(
-            SettingsRow::new("Bundle actions")
+            SettingRow::new("Bundle actions")
                 .description(
                     "Export a redacted diagnostics archive excluding prompts, completions, file contents, and credentials.",
                 )
@@ -334,22 +326,17 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         )
         .child(last_bundle_row.build(k, t))
         .child(
-            SettingsRow::new("Server runtime telemetry")
+            SettingRow::new("Server runtime telemetry")
                 .description(runtime_summary)
-                .control(status_pill(
-                    if s.runtime_diagnostics.is_some() {
+                .control(status_badge(k, t, if s.runtime_diagnostics.is_some() {
                         "Loaded"
                     } else {
                         "Not loaded"
-                    },
-                    if s.runtime_diagnostics.is_some() {
-                        StatusTone::Success
+                    }, if s.runtime_diagnostics.is_some() {
+                        Tone::Success
                     } else {
-                        StatusTone::Neutral
-                    },
-                    k,
-                    t,
-                ))
+                        Tone::Neutral
+                    }))
                 .build(k, t),
         );
 
@@ -370,24 +357,22 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let lo_controls = row()
         .items_center()
         .gap(8.0)
-        .child(status_pill(
+        .child(status_badge(
+            k,
+            t,
             match lo_available {
                 Some(true) => "Available",
                 Some(false) => "Not detected",
                 None => "Unchecked",
             },
             match lo_available {
-                Some(true) => StatusTone::Success,
-                Some(false) => StatusTone::Warning,
-                None => StatusTone::Neutral,
+                Some(true) => Tone::Success,
+                Some(false) => Tone::Warning,
+                None => Tone::Neutral,
             },
-            k,
-            t,
         ))
         .child(
-            Button::new("Check runtime")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+            secondary_button("Check runtime")
                 .disabled(lo_ws_id.is_none())
                 .on_press(move |s: &mut AppState| {
                     if let Some(ws_id) = &lo_ws_id {
@@ -402,7 +387,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .title("Runtime checks")
         .description("Verify optional document conversion and preview dependencies.")
         .child(
-            SettingsRow::new("LibreOffice runtime")
+            SettingRow::new("LibreOffice runtime")
                 .description(lo_detail)
                 .control(lo_controls)
                 .build(k, t),
@@ -412,19 +397,17 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .title("File explorer")
         .description("Configure how files are displayed in the workspace.")
         .child(
-            SettingsRow::new("Show hidden files")
+            SettingRow::new("Show hidden files")
                 .description("Display dotfiles and other hidden system files.")
-                .control(mini_switch(
-                    s.desktop_settings.show_hidden_files,
-                    "Show hidden files",
-                    false,
-                    |s: &mut AppState| {
-                        update_desktop_settings(s, |next| {
-                            next.show_hidden_files = !next.show_hidden_files;
-                        });
-                    },
-                    k,
-                ))
+                .control(
+                    settings_switch(s.desktop_settings.show_hidden_files, "Show hidden files")
+                        .on_toggle(|s: &mut AppState| {
+                            update_desktop_settings(s, |next| {
+                                next.show_hidden_files = !next.show_hidden_files;
+                            });
+                        })
+                        .build(k),
+                )
                 .build(k, t),
         );
 
@@ -433,33 +416,29 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .title("System & debugging")
         .description("Internal visibility and event tracking.")
         .child(
-            SettingsRow::new("Developer mode")
+            SettingRow::new("Developer mode")
                 .description("Show internal system notices in the chat feed.")
-                .control(mini_switch(
-                    s.desktop_settings.developer_mode,
-                    "Developer mode",
-                    false,
-                    |s: &mut AppState| {
-                        update_desktop_settings(s, |next| {
-                            next.developer_mode = !next.developer_mode;
-                        });
-                    },
-                    k,
-                ))
+                .control(
+                    settings_switch(s.desktop_settings.developer_mode, "Developer mode")
+                        .on_toggle(|s: &mut AppState| {
+                            update_desktop_settings(s, |next| {
+                                next.developer_mode = !next.developer_mode;
+                            });
+                        })
+                        .build(k),
+                )
                 .build(k, t),
         )
         .child(
-            SettingsRow::new("Onboarding")
+            SettingRow::new("Onboarding")
                 .description("First-time desktop setup walkthrough status.")
                 .control(
                     row()
                         .items_center()
                         .gap(8.0)
-                        .child(status_pill(onboarding_label, onboarding_tone, k, t))
+                        .child(status_badge(k, t, onboarding_label, onboarding_tone))
                         .child(
-                            Button::new("Run onboarding again")
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Regular)
+                            secondary_button("Run onboarding again")
                                 .on_press(|s: &mut AppState| {
                                     s.settings_ui.developer_restart_onboarding_confirm_open = true;
                                 })
@@ -479,7 +458,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     match active_target {
         None => {
             overflow_section = overflow_section.child(
-                SettingsRow::new("No workspace available")
+                SettingRow::new("No workspace available")
                     .description("Add a workspace to configure large tool output handling.")
                     .build(k, t),
             );
@@ -491,9 +470,9 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let server_pill = match runtime {
                 Some(rt) => {
                     let (label, tone) = server_state_meta(&rt.server_state);
-                    status_pill(label, tone, k, t)
+                    status_badge(k, t, label, tone)
                 }
-                None => status_pill("Stopped", StatusTone::Neutral, k, t),
+                None => status_badge(k, t, "Stopped", Tone::Neutral),
             };
 
             let (overflow_enabled, overflow_uses_inherited, inherited_is_null, persisted_threshold) =
@@ -507,10 +486,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .iter()
                     .map(|entry| (entry.label.clone(), entry.id.clone()))
                     .collect();
-                let select_el = s.motion_tokens().build_select(
+                let select_el = filled_select(
+                    s,
                     Select::new("dev-overflow-ws", &labels)
                         .label("Context overflow target workspace")
-                        .appearance(SelectAppearance::Field)
                         .width(240.0)
                         .current(Some(target.label.as_str()))
                         .open(open)
@@ -545,18 +524,19 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                             }
                         }),
                     k,
+                    t,
                     &mut overlays,
                 );
 
                 overflow_section = overflow_section.child(
-                    SettingsRow::new("Workspace")
+                    SettingRow::new("Workspace")
                         .description(target.path.clone())
                         .control(select_el)
                         .build(k, t),
                 );
             } else {
                 overflow_section = overflow_section.child(
-                    SettingsRow::new(target.label.clone())
+                    SettingRow::new(target.label.clone())
                         .description(target.path.clone())
                         .control(server_pill)
                         .build(k, t),
@@ -565,15 +545,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
             let ws_toggle = ws_id.clone();
             overflow_section = overflow_section.child(
-                SettingsRow::new("Save oversized tool output to scratch files")
+                SettingRow::new("Save oversized tool output to scratch files")
                     .description(
                         "When enabled, oversized tool results are saved to disk instead of filling chat history.",
                     )
-                    .control(mini_switch(
-                        overflow_enabled,
-                        "Save oversized tool output to scratch files",
-                        false,
-                        move |s: &mut AppState| {
+                    .control(settings_switch(overflow_enabled, "Save oversized tool output to scratch files")
+                        .on_toggle(move |s: &mut AppState| {
                             let defaults = if overflow_enabled {
                                 json!({ "defaultToolOutputOverflowChars": Value::Null })
                             } else if inherited_is_null {
@@ -589,9 +566,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                     defaults,
                                 },
                             ));
-                        },
-                        k,
-                    ))
+                        })
+                            .build(k))
                     .build(k, t),
             );
 
@@ -623,9 +599,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let ws_save = ws_id.clone();
             let ws_reset = ws_id;
             let persisted_on_save = persisted_str.clone();
-            let save_btn = Button::new("Save threshold")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
+            let save_btn = secondary_button("Save threshold")
                 .disabled(!overflow_enabled || !dirty || error_msg.is_some())
                 .on_press(move |s: &mut AppState| {
                     let raw = if s.settings_ui.developer_overflow_threshold_synced.is_none() {
@@ -649,9 +623,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 })
                 .build(k);
 
-            let reset_btn = Button::new("Reset to default")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+            let reset_btn = secondary_button("Reset to default")
                 .disabled(overflow_enabled && overflow_uses_inherited)
                 .on_press(move |s: &mut AppState| {
                     s.settings_ui.developer_overflow_threshold_edit = TextEdit::new("");
@@ -671,10 +643,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .build(k);
 
             let synced_for_edit = persisted_str;
-            let input_el = TextInput::new(display_edit)
+            let input_el = FilledField::new(display_edit)
                 .label("Spill after this many characters")
                 .placeholder(DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS.to_string())
-                .width(Some(220.0))
+                .width(220.0)
                 .disabled(!overflow_enabled)
                 .invalid(error_msg.is_some())
                 .on_edit(move |s: &mut AppState| {
@@ -694,18 +666,18 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     }
                     &mut s.settings_ui.developer_overflow_threshold_edit
                 })
-                .build(k);
+                .build(k, t);
 
             let mut threshold_body = col().w_full().gap(8.0).child(input_el);
             if let Some(err) = error_msg {
-                threshold_body = threshold_body.child(text(err).font(k.ty.small).color(t.danger));
+                threshold_body = threshold_body.child(text(err).font(t.body).color(t.danger));
             } else {
                 threshold_body = threshold_body.child(
                     text(format!(
                         "Active threshold: {persisted_threshold} characters (stored under {}/.ModelScratchpad). Set to 0 to spill immediately.",
                         target.path
                     ))
-                    .font(k.ty.small)
+                    .font(t.body)
                     .color(t.text_muted)
                     .wrap(),
                 );
@@ -721,7 +693,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             );
 
             overflow_section = overflow_section.child(
-                SettingsRow::new("Spill after this many characters")
+                SettingRow::new("Spill after this many characters")
                     .description(
                         "Characters kept inline before writing oversized tool output to disk.",
                     )

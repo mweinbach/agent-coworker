@@ -4,15 +4,17 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use rune::{El, memo, row};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::Kit;
 use serde_json::Value;
 
 use crate::actions::{Action, SettingsAction};
 use crate::state::{AppState, PrivacyTelemetrySettings};
 use crate::theme::ThemeTokens;
+use crate::views::base::{
+    Banner, SettingRow, Tone, secondary_button, settings_switch, status_badge,
+};
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, Section, SettingsRow, StatusTone, callout_banner, confirm_dialog,
-    mini_switch, settings_page, status_pill, theme_memo_sig,
+    ConfirmDialogSpec, Section, confirm_dialog, settings_page, theme_memo_sig,
 };
 use crate::views::settings::shell::PageContent;
 
@@ -42,7 +44,7 @@ fn status_pill_from_snapshot(
     snapshot: Option<&Value>,
     field: &str,
     fallback_label: &str,
-    fallback_tone: StatusTone,
+    fallback_tone: Tone,
     k: &Kit,
     t: &ThemeTokens,
 ) -> El {
@@ -54,14 +56,14 @@ fn status_pill_from_snapshot(
         .unwrap_or(fallback_label);
     let tone = match entry.and_then(|e| e.get("status")).and_then(Value::as_str) {
         Some("enabled" | "metadata_only" | "full_payload" | "connected" | "upload_configured") => {
-            StatusTone::Success
+            Tone::Success
         }
-        Some("error") => StatusTone::Danger,
-        Some("not_configured" | "local_only" | "queued") => StatusTone::Warning,
-        Some(_) => StatusTone::Neutral,
+        Some("error") => Tone::Danger,
+        Some("not_configured" | "local_only" | "queued") => Tone::Warning,
+        Some(_) => Tone::Neutral,
         None => fallback_tone,
     };
-    status_pill(label, tone, k, t)
+    status_badge(k, t, label, tone)
 }
 
 /// Renders the Privacy & Telemetry settings page.
@@ -117,17 +119,17 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
         if kill_switch_active {
             rows.push(
-                SettingsRow::new("Global kill switch")
+                SettingRow::new("Global kill switch")
                     .description(
                         "COWORK_DISABLE_NETWORK_TELEMETRY is active. Network telemetry is disabled.",
                     )
-                    .control(status_pill("Active", StatusTone::Neutral, k, t))
+                    .control(status_badge(k, t, "Active", Tone::Neutral))
                     .build(k, t),
             );
         }
 
         rows.push(
-            SettingsRow::new("Crash reports")
+            SettingRow::new("Crash reports")
                 .description(
                     "Send anonymized crash stacks when the desktop client terminates unexpectedly.",
                 )
@@ -144,30 +146,28 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                 "Disabled"
                             },
                             if pt.crash_reports_enabled {
-                                StatusTone::Success
+                                Tone::Success
                             } else {
-                                StatusTone::Neutral
+                                Tone::Neutral
                             },
                             k,
                             t,
                         ))
-                        .child(mini_switch(
-                            pt.crash_reports_enabled,
-                            "Crash reports",
-                            false,
-                            |s: &mut AppState| {
-                                dispatch_privacy_patch(s, |p| {
-                                    p.crash_reports_enabled = !p.crash_reports_enabled;
-                                });
-                            },
-                            k,
-                        )),
+                        .child(
+                            settings_switch(pt.crash_reports_enabled, "Crash reports")
+                                .on_toggle(|s: &mut AppState| {
+                                    dispatch_privacy_patch(s, |p| {
+                                        p.crash_reports_enabled = !p.crash_reports_enabled;
+                                    });
+                                })
+                                .build(k),
+                        ),
                 )
                 .build(k, t),
         );
 
         rows.push(
-            SettingsRow::new("Product analytics")
+            SettingRow::new("Product analytics")
                 .description(
                     "Share aggregate feature usage events without file contents or prompts.",
                 )
@@ -184,30 +184,28 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                 "Disabled"
                             },
                             if pt.product_analytics_enabled {
-                                StatusTone::Success
+                                Tone::Success
                             } else {
-                                StatusTone::Neutral
+                                Tone::Neutral
                             },
                             k,
                             t,
                         ))
-                        .child(mini_switch(
-                            pt.product_analytics_enabled,
-                            "Product analytics",
-                            false,
-                            |s: &mut AppState| {
-                                dispatch_privacy_patch(s, |p| {
-                                    p.product_analytics_enabled = !p.product_analytics_enabled;
-                                });
-                            },
-                            k,
-                        )),
+                        .child(
+                            settings_switch(pt.product_analytics_enabled, "Product analytics")
+                                .on_toggle(|s: &mut AppState| {
+                                    dispatch_privacy_patch(s, |p| {
+                                        p.product_analytics_enabled = !p.product_analytics_enabled;
+                                    });
+                                })
+                                .build(k),
+                        ),
                 )
                 .build(k, t),
         );
 
         rows.push(
-            SettingsRow::new("AI trace metadata")
+            SettingRow::new("AI trace metadata")
                 .description(
                     "Record latency, token counts, and tool error summaries for reliability diagnostics.",
                 )
@@ -226,24 +224,20 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                 "Metadata only"
                             },
                             if pt.ai_trace_telemetry_enabled {
-                                StatusTone::Success
+                                Tone::Success
                             } else {
-                                StatusTone::Neutral
+                                Tone::Neutral
                             },
                             k,
                             t,
                         ))
-                        .child(mini_switch(
-                            pt.ai_trace_telemetry_enabled,
-                            "AI trace metadata",
-                            false,
-                            |s: &mut AppState| {
+                        .child(settings_switch(pt.ai_trace_telemetry_enabled, "AI trace metadata")
+                            .on_toggle(|s: &mut AppState| {
                                 dispatch_privacy_patch(s, |p| {
                                     p.ai_trace_telemetry_enabled = !p.ai_trace_telemetry_enabled;
                                 });
-                            },
-                            k,
-                        )),
+                            })
+                            .build(k)),
                 )
                 .build(k, t),
         );
@@ -251,13 +245,13 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         // Full-payload capture exposes prompts, tool outputs, commands, logs, and file paths;
         // require explicit confirmation modal before turning ON while turning OFF remains one click.
         let (payload_label, payload_tone) = if !pt.ai_trace_telemetry_enabled {
-            ("Requires metadata", StatusTone::Neutral)
+            ("Requires metadata", Tone::Neutral)
         } else if pt.ai_trace_payloads_enabled {
-            ("Full payload", StatusTone::Success)
+            ("Full payload", Tone::Success)
         } else {
-            ("Disabled", StatusTone::Neutral)
+            ("Disabled", Tone::Neutral)
         };
-        let payloads_row = SettingsRow::new("AI trace payloads")
+        let payloads_row = SettingRow::new("AI trace payloads")
             .description(
                 "Include prompt and tool payload samples in AI traces. Requires AI trace metadata.",
             )
@@ -265,29 +259,28 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 row()
                     .items_center()
                     .gap(8.0)
-                    .child(status_pill(payload_label, payload_tone, k, t))
-                    .child(mini_switch(
-                        pt.ai_trace_payloads_enabled,
-                        "AI trace payloads",
-                        !pt.ai_trace_telemetry_enabled,
-                        |s: &mut AppState| {
-                            if s.desktop_settings
-                                .privacy_telemetry
-                                .ai_trace_payloads_enabled
-                            {
-                                dispatch_privacy_patch(s, |p| {
-                                    p.ai_trace_payloads_enabled = false;
-                                });
-                            } else if s
-                                .desktop_settings
-                                .privacy_telemetry
-                                .ai_trace_telemetry_enabled
-                            {
-                                s.settings_ui.privacy_trace_payloads_confirm_open = true;
-                            }
-                        },
-                        k,
-                    )),
+                    .child(status_badge(k, t, payload_label, payload_tone))
+                    .child(
+                        settings_switch(pt.ai_trace_payloads_enabled, "AI trace payloads")
+                            .disabled(!pt.ai_trace_telemetry_enabled)
+                            .on_toggle(|s: &mut AppState| {
+                                if s.desktop_settings
+                                    .privacy_telemetry
+                                    .ai_trace_payloads_enabled
+                                {
+                                    dispatch_privacy_patch(s, |p| {
+                                        p.ai_trace_payloads_enabled = false;
+                                    });
+                                } else if s
+                                    .desktop_settings
+                                    .privacy_telemetry
+                                    .ai_trace_telemetry_enabled
+                                {
+                                    s.settings_ui.privacy_trace_payloads_confirm_open = true;
+                                }
+                            })
+                            .build(k),
+                    ),
             );
         let payloads_row = if !pt.ai_trace_payloads_enabled && pt.ai_trace_telemetry_enabled {
             payloads_row
@@ -298,7 +291,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         rows.push(payloads_row.build(k, t));
 
         rows.push(
-            SettingsRow::new("Diagnostics bundle uploads")
+            SettingRow::new("Diagnostics bundle uploads")
                 .description(
                     "Allow uploading generated diagnostic bundles when requesting support.",
                 )
@@ -315,30 +308,31 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                 "Disabled"
                             },
                             if pt.diagnostics_upload_enabled {
-                                StatusTone::Warning
+                                Tone::Warning
                             } else {
-                                StatusTone::Neutral
+                                Tone::Neutral
                             },
                             k,
                             t,
                         ))
-                        .child(mini_switch(
-                            pt.diagnostics_upload_enabled,
-                            "Diagnostics bundle uploads",
-                            false,
-                            |s: &mut AppState| {
+                        .child(
+                            settings_switch(
+                                pt.diagnostics_upload_enabled,
+                                "Diagnostics bundle uploads",
+                            )
+                            .on_toggle(|s: &mut AppState| {
                                 dispatch_privacy_patch(s, |p| {
                                     p.diagnostics_upload_enabled = !p.diagnostics_upload_enabled;
                                 });
-                            },
-                            k,
-                        )),
+                            })
+                            .build(k),
+                        ),
                 )
                 .build(k, t),
         );
 
         rows.push(
-            SettingsRow::new("Cloud preferences sync")
+            SettingRow::new("Cloud preferences sync")
                 .description(
                     "Sync desktop settings and model preferences across signed-in devices.",
                 )
@@ -355,38 +349,34 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                 "Disabled"
                             },
                             if pt.cloud_sync_enabled {
-                                StatusTone::Success
+                                Tone::Success
                             } else {
-                                StatusTone::Neutral
+                                Tone::Neutral
                             },
                             k,
                             t,
                         ))
-                        .child(mini_switch(
-                            pt.cloud_sync_enabled,
-                            "Cloud preferences sync",
-                            false,
-                            |s: &mut AppState| {
-                                dispatch_privacy_patch(s, |p| {
-                                    p.cloud_sync_enabled = !p.cloud_sync_enabled;
-                                });
-                            },
-                            k,
-                        )),
+                        .child(
+                            settings_switch(pt.cloud_sync_enabled, "Cloud preferences sync")
+                                .on_toggle(|s: &mut AppState| {
+                                    dispatch_privacy_patch(s, |p| {
+                                        p.cloud_sync_enabled = !p.cloud_sync_enabled;
+                                    });
+                                })
+                                .build(k),
+                        ),
                 )
                 .build(k, t),
         );
 
-        let reset_btn = Button::new("Disable all")
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
+        let reset_btn = secondary_button("Disable all")
             .disabled(!any_telemetry)
             .on_press(|s: &mut AppState| {
                 s.settings_ui.privacy_disable_all_confirm_open = true;
             })
             .build(k);
 
-        let summary_row = SettingsRow::new("Consent summary")
+        let summary_row = SettingRow::new("Consent summary")
             .description(if any_telemetry {
                 "One or more optional reporting channels are enabled."
             } else {
@@ -396,27 +386,22 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 row()
                     .items_center()
                     .gap(8.0)
-                    .child(status_pill(
-                        if any_telemetry { "Custom" } else { "Minimal" },
-                        if any_telemetry {
-                            StatusTone::Neutral
-                        } else {
-                            StatusTone::Success
-                        },
+                    .child(status_badge(
                         k,
                         t,
+                        if any_telemetry { "Custom" } else { "Minimal" },
+                        if any_telemetry {
+                            Tone::Neutral
+                        } else {
+                            Tone::Success
+                        },
                     ))
                     .child(reset_btn),
             )
             .build(k, t);
 
         let blocks = vec![
-            callout_banner(
-                StatusTone::Neutral,
-                "Telemetry preferences are stored locally and respected immediately across new sessions.",
-                k,
-                t,
-            ),
+            Banner::new(Tone::Neutral, "Telemetry preferences are stored locally and respected immediately across new sessions.").build(k, t),
             Section::new()
                 .title("Telemetry & reporting")
                 .description("Control optional crash reports, usage metrics, and AI trace consent.")

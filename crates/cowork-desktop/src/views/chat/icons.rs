@@ -2,8 +2,6 @@
 
 use rune::Icon;
 
-use super::model::ToolIconCategory;
-
 const fn lucide(name: &'static str, body: &'static str) -> Icon {
     Icon {
         name,
@@ -45,16 +43,6 @@ pub static STOP_SQUARE: Icon = lucide(
     r#"<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>"#,
 );
 
-pub static BRAIN: Icon = stroke_icon!(
-    "chat-brain",
-    r#"<path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/>"#
-);
-
-pub static BOT: Icon = stroke_icon!(
-    "chat-bot",
-    r#"<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>"#
-);
-
 pub static TERMINAL: Icon = stroke_icon!(
     "chat-terminal",
     r#"<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>"#
@@ -88,11 +76,6 @@ pub static VIDEO: Icon = stroke_icon!(
 pub static GLOBE: Icon = stroke_icon!(
     "chat-globe",
     r#"<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>"#
-);
-
-pub static SEARCH: Icon = stroke_icon!(
-    "chat-search",
-    r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#
 );
 
 pub static CHECKLIST: Icon = stroke_icon!(
@@ -166,8 +149,6 @@ pub static CLOCK: Icon = stroke_icon!(
 );
 
 pub static CHEVRON_RIGHT: Icon = stroke_icon!("chat-chevron-right", r#"<path d="m9 18 6-6-6-6"/>"#);
-
-pub static CHEVRON_DOWN: Icon = stroke_icon!("chat-chevron-down", r#"<path d="m6 9 6 6 6-6"/>"#);
 
 pub static MESSAGE_SQUARE: Icon = stroke_icon!(
     "chat-message-square",
@@ -243,16 +224,3 @@ pub static GRID_2X2: Icon = stroke_icon!(
     "chat-grid-2x2",
     r#"<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>"#
 );
-
-/// Maps a tool category into its matching Lucide timeline icon.
-pub fn tool_icon(category: ToolIconCategory) -> &'static Icon {
-    match category {
-        ToolIconCategory::Todo => &CHECKLIST,
-        ToolIconCategory::Search => &SEARCH,
-        ToolIconCategory::Web => &GLOBE,
-        ToolIconCategory::Terminal => &TERMINAL,
-        ToolIconCategory::File => &FILE_TEXT,
-        ToolIconCategory::Agent => &BOT,
-        ToolIconCategory::Wrench => &WRENCH,
-    }
-}

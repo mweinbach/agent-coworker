@@ -8,18 +8,21 @@ use std::sync::Arc;
 
 use qrcode::{Color as QrColor, QrCode};
 use rune::{Color, El, Pixels, col, el, icon, memo, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{ControlSize, Kit};
 use serde_json::{Map, Value};
 
 use crate::actions::{Action, NativeAction, SettingsAction};
 use crate::state::{AppState, TrustedPhoneSummary};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    Banner, EmptyState, SettingRow, Tone, danger_button, primary_button, secondary_button,
+    settings_switch, status_badge,
+};
 use crate::views::settings::experiments::is_flag_enabled;
 use crate::views::settings::icons;
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, EmptyState, Section, SettingsRow, StatusTone, callout_banner,
-    confirm_dialog, find_management_target, format_timestamp_friendly, management_targets,
-    mini_switch, settings_page, status_pill, theme_memo_sig,
+    ConfirmDialogSpec, Section, confirm_dialog, find_management_target, format_timestamp_friendly,
+    management_targets, settings_page, theme_memo_sig,
 };
 use crate::views::settings::shell::PageContent;
 
@@ -191,7 +194,7 @@ fn device_card(device: &TrustedPhoneSummary, k: &Kit, t: &ThemeTokens) -> El {
                             } else {
                                 device.name.trim()
                             })
-                            .font(k.ty.ui_medium)
+                            .font(t.body)
                             .color(t.text_base),
                         ),
                 )
@@ -205,13 +208,12 @@ fn device_card(device: &TrustedPhoneSummary, k: &Kit, t: &ThemeTokens) -> El {
                         "Paired: {}",
                         format_timestamp_friendly(device.paired_at)
                     ))
-                    .font(k.ty.small)
+                    .font(t.body)
                     .color(t.text_muted),
                 ),
         )
         .child(
-            Button::new("Forget")
-                .variant(ButtonVariant::Danger)
+            danger_button("Forget")
                 .icon(&icons::TRASH)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
@@ -221,11 +223,7 @@ fn device_card(device: &TrustedPhoneSummary, k: &Kit, t: &ThemeTokens) -> El {
         );
 
     let mut perm_rows = col().w_full().gap(8.0).pt(10.0);
-    perm_rows = perm_rows.child(
-        text("Permissions")
-            .font(k.ty.small_medium)
-            .color(t.text_muted),
-    );
+    perm_rows = perm_rows.child(text("Permissions").font(t.ui_small).color(t.text_muted));
 
     for &(perm_key, perm_label) in PERMISSION_CONTROLS {
         let checked = enabled_perms.contains(perm_key);
@@ -236,36 +234,33 @@ fn device_card(device: &TrustedPhoneSummary, k: &Kit, t: &ThemeTokens) -> El {
                 .items_center()
                 .justify_between()
                 .gap(12.0)
-                .child(text(perm_label).font(k.ty.small).color(t.text_muted))
-                .child(mini_switch(
-                    checked,
-                    perm_label,
-                    false,
-                    move |s: &mut AppState| {
-                        let raw_perms = s
-                            .remote_access
-                            .trusted_phones
-                            .iter()
-                            .find(|p| p.id == pid)
-                            .map(|p| p.permissions.as_str())
-                            .unwrap_or("");
-                        let next_perms =
-                            update_phone_permission_string(raw_perms, perm_key, !checked);
-                        s.dispatch(Action::Settings(
-                            SettingsAction::UpdateTrustedPhonePermissions {
-                                phone_id: pid.clone(),
-                                permissions: next_perms,
-                            },
-                        ));
-                    },
-                    k,
-                )),
+                .child(text(perm_label).font(t.body).color(t.text_muted))
+                .child(
+                    settings_switch(checked, perm_label)
+                        .on_toggle(move |s: &mut AppState| {
+                            let raw_perms = s
+                                .remote_access
+                                .trusted_phones
+                                .iter()
+                                .find(|p| p.id == pid)
+                                .map(|p| p.permissions.as_str())
+                                .unwrap_or("");
+                            let next_perms =
+                                update_phone_permission_string(raw_perms, perm_key, !checked);
+                            s.dispatch(Action::Settings(
+                                SettingsAction::UpdateTrustedPhonePermissions {
+                                    phone_id: pid.clone(),
+                                    permissions: next_perms,
+                                },
+                            ));
+                        })
+                        .build(k),
+                ),
         );
     }
 
     col()
         .w_full()
-        .px(16.0)
         .py(14.0)
         .gap(8.0)
         .child(header)
@@ -280,18 +275,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let targets = management_targets(s);
     let active_ws = find_management_target(s, &targets, s.resolve_management_workspace_id());
 
-    let toggle_btn = Button::new(if ra.running {
-        "Stop"
+    let toggle_btn = if ra.running {
+        secondary_button("Stop")
     } else {
-        "Enable remote access"
-    })
-    .variant(if ra.running {
-        ButtonVariant::Outline
-    } else {
-        ButtonVariant::Submit
-    })
+        primary_button("Enable remote access")
+    }
     .icon(&icons::WIFI)
-    .control_size(ControlSize::Regular)
     .disabled(!ra.available || !flag_enabled || active_ws.is_none())
     .on_press(|s: &mut AppState| {
         let next = !s.remote_access.running;
@@ -301,10 +290,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     })
     .build(k);
 
-    let rotate_btn = Button::new("Rotate QR / certificate")
-        .variant(ButtonVariant::Outline)
+    let rotate_btn = secondary_button("Rotate QR / certificate")
         .icon(&icons::REFRESH_CCW)
-        .control_size(ControlSize::Regular)
         .disabled(!ra.running)
         .on_press(|s: &mut AppState| {
             s.dispatch(Action::Settings(SettingsAction::RotateRemoteAccessSession));
@@ -340,23 +327,24 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let body = memo("settings-remote-access-body", body_h.finish(), || {
         let mut blocks: Vec<El> = Vec::new();
         if !flag_enabled {
-            blocks.push(callout_banner(
-                StatusTone::Warning,
-                "Remote Access is disabled in this build configuration.",
-                k,
-                t,
-            ));
+            blocks.push(
+                Banner::new(
+                    Tone::Warning,
+                    "Remote Access is disabled in this build configuration.",
+                )
+                .build(k, t),
+            );
         }
         if let Some(err) = ra.error.as_deref().filter(|msg| !msg.trim().is_empty()) {
-            blocks.push(callout_banner(StatusTone::Danger, err, k, t));
+            blocks.push(Banner::new(Tone::Danger, err).build(k, t));
         }
 
         let status_pill_el = if !ra.available {
-            status_pill("Unavailable", StatusTone::Warning, k, t)
+            status_badge(k, t, "Unavailable", Tone::Warning)
         } else if ra.running {
-            status_pill("Running", StatusTone::Success, k, t)
+            status_badge(k, t, "Running", Tone::Success)
         } else {
-            status_pill("Idle", StatusTone::Neutral, k, t)
+            status_badge(k, t, "Idle", Tone::Neutral)
         };
 
         let ws_name = active_ws
@@ -370,11 +358,11 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .title("Workspace bridge")
             .description("Expose a single workspace through blind TLS relay while desktop runs.")
             .action(status_pill_el)
-            .child(SettingsRow::new(ws_name).description(ws_path).build(k, t));
+            .child(SettingRow::new(ws_name).description(ws_path).build(k, t));
 
         if let Some(relay_url) = ra.relay_url.as_deref().filter(|u| !u.trim().is_empty()) {
             bridge_section = bridge_section.child(
-                SettingsRow::new("Relay endpoint")
+                SettingRow::new("Relay endpoint")
                     .description(relay_url)
                     .build(k, t),
             );
@@ -390,7 +378,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 qr_col = qr_col.child(
                     el().px(10.0)
                         .py(10.0)
-                        .radius(k.radius.lg)
+                        .radius(layout::RADIUS_LG)
                         .fill(Color::WHITE)
                         .border(1.0, t.border)
                         .child(el().w(200.0).h(200.0).pixels(&px)),
@@ -399,14 +387,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let copied = s.settings_ui.remote_access_copied_url.as_deref() == Some(url);
             qr_col = qr_col.child(
                 row().w_full().min_w(0.0).gap(8.0).flex_wrap().child(
-                    Button::new(if copied {
+                    secondary_button(if copied {
                         "Pairing key copied"
                     } else {
                         "Copy pairing key"
                     })
-                    .variant(ButtonVariant::Outline)
                     .icon(&icons::COPY)
-                    .control_size(ControlSize::Regular)
                     .on_press(move |s: &mut AppState| {
                         s.settings_ui.remote_access_copied_url = Some(url_owned.clone());
                         s.dispatch(Action::Native(NativeAction::CopyText(url_owned.clone())));
@@ -418,14 +404,14 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         } else {
             EmptyState::new("Enable remote access to generate a pairing QR")
                 .icon(&icons::QR_CODE)
-                .description("Once the bridge is running, scan the QR code from Cowork Mobile.")
+                .subtitle("Once the bridge is running, scan the QR code from Cowork Mobile.")
                 .build(k, t)
         };
 
         let qr_section = Section::new()
             .title("Pairing QR")
             .description("Scan this QR code from Cowork Mobile or copy the pairing key manually.")
-            .child(el().w_full().px(16.0).py(12.0).child(qr_body))
+            .child(el().w_full().py(layout::SPACE_MD).child(qr_body))
             .build(k, t);
 
         let mut devices_section = Section::new().title("Trusted devices").description(
@@ -434,8 +420,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
         if !ra.trusted_phones.is_empty() {
             devices_section = devices_section.action(
-                Button::new("Forget all devices")
-                    .variant(ButtonVariant::Danger)
+                danger_button("Forget all devices")
                     .icon(&icons::TRASH)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut AppState| {
@@ -450,7 +435,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             devices_section = devices_section.child(
                 EmptyState::new("No trusted device yet")
                     .icon(&icons::SMARTPHONE)
-                    .description("Scan the pairing QR to connect your first mobile device.")
+                    .subtitle("Scan the pairing QR to connect your first mobile device.")
                     .build(k, t),
             );
         }

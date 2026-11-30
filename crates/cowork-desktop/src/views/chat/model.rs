@@ -4,6 +4,7 @@
 //! `chatLogic.ts`, `composerMentions.ts`, `feedMessageParsing.ts`, `feedWindow.ts`,
 //! `toolCards/toolCardFormatting.ts`) and `src/shared/toolCardFormatting.ts`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -29,8 +30,6 @@ pub const ASK_SKIP_TOKEN: &str = "[skipped]";
 
 /// Maximum skill/plugin `@` references included on a single turn.
 pub const MAX_TURN_REFERENCES: usize = 32;
-
-const COMPACT_PROGRESS_ASSISTANT_CHARS: usize = 200;
 
 /// One starter suggestion pill shown on `NewChatLanding`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,11 +176,11 @@ pub enum ChatRenderItem<'a> {
     ActivityGroup(ActivityGroup<'a>),
 }
 
-/// Child entry inside a grouped activity card.
+/// Child entry inside a grouped activity card: one row of the expanded trace card.
 #[derive(Clone, Debug)]
 pub enum ActivityNode<'a> {
     Reasoning(&'a FeedItem),
-    ProgressMessage(&'a FeedItem),
+    /// One tool step. Grouping gives every tool its own node (`items` holds exactly one).
     ToolCluster {
         cluster_id: String,
         title: String,
@@ -189,7 +188,11 @@ pub enum ActivityNode<'a> {
     },
 }
 
-/// Collapsible activity card grouping contiguous reasoning, tools, and compact progress notes.
+/// Collapsible activity group: a run of contiguous reasoning and tool items.
+///
+/// `summary_label` is the trace sentence shown while the group is collapsed ("Read 8 files, ran
+/// a command, 1 failed", see [`summary_sentence`]); `current_action` is the live phrase shown
+/// while the turn runs ("Running subagent", see [`live_phrase`]).
 #[derive(Clone, Debug)]
 pub struct ActivityGroup<'a> {
     pub id: String,
@@ -209,23 +212,6 @@ pub struct ActivityGroup<'a> {
 
 fn is_activity_core_item(item: &FeedItem) -> bool {
     matches!(item, FeedItem::Reasoning { .. } | FeedItem::Tool { .. })
-}
-
-fn is_compact_progress_assistant(item: &FeedItem) -> bool {
-    let FeedItem::Message {
-        role: FeedMessageRole::Assistant,
-        content,
-        attachments,
-        ..
-    } = item
-    else {
-        return false;
-    };
-    if !attachments.is_empty() {
-        return false;
-    }
-    let trimmed = content.trim();
-    !trimmed.is_empty() && trimmed.chars().count() <= COMPACT_PROGRESS_ASSISTANT_CHARS
 }
 
 pub(super) fn item_id(item: &FeedItem) -> &str {
@@ -267,83 +253,24 @@ pub fn build_chat_render_items<'a>(
     items: &[&'a FeedItem],
     thread_busy: bool,
 ) -> Vec<ChatRenderItem<'a>> {
-    // Pass 1: split on User / Error / System / Log and merge compact progress assistant messages
-    // only within turns that also contain tool/reasoning activity and another assistant reply.
+    // Each run of contiguous reasoning and tool items becomes one activity group. Every message
+    // stays a top-level row, including short interim assistant notes ("Now the before
+    // snapshots."): they read as ordinary prose between the quiet trace summaries.
     let mut raw_groups: Vec<ChatRenderItem<'a>> = Vec::new();
-    let mut turn_start = 0;
-    while turn_start < items.len() {
-        if !matches!(
-            items[turn_start],
-            FeedItem::Message {
-                role: FeedMessageRole::Assistant,
-                ..
-            } | FeedItem::Reasoning { .. }
-                | FeedItem::Tool { .. }
-        ) {
-            raw_groups.push(ChatRenderItem::Row(items[turn_start]));
-            turn_start += 1;
-            continue;
-        }
-
-        let mut turn_end = turn_start + 1;
-        while turn_end < items.len()
-            && matches!(
-                items[turn_end],
-                FeedItem::Message {
-                    role: FeedMessageRole::Assistant,
-                    ..
-                } | FeedItem::Reasoning { .. }
-                    | FeedItem::Tool { .. }
-            )
-        {
-            turn_end += 1;
-        }
-
-        let turn_slice = &items[turn_start..turn_end];
-        let last_assistant_idx = turn_slice.iter().rposition(|it| {
-            matches!(
-                it,
-                FeedItem::Message {
-                    role: FeedMessageRole::Assistant,
-                    ..
-                }
-            )
-        });
-        let has_core_activity = turn_slice.iter().any(|it| is_activity_core_item(it));
-
-        let mut i = 0;
-        while i < turn_slice.len() {
-            let can_merge_progress = has_core_activity
-                && last_assistant_idx.is_some_and(|last| i < last)
-                && is_compact_progress_assistant(turn_slice[i])
-                && (i > 0 && is_activity_core_item(turn_slice[i - 1])
-                    || turn_slice
-                        .get(i + 1)
-                        .is_some_and(|next| is_activity_core_item(next)));
-
-            if is_activity_core_item(turn_slice[i]) || can_merge_progress {
-                let mut grouped = Vec::new();
-                while i < turn_slice.len() {
-                    let is_progress_here = has_core_activity
-                        && last_assistant_idx.is_some_and(|last| i < last)
-                        && is_compact_progress_assistant(turn_slice[i])
-                        && turn_slice
-                            .get(i + 1)
-                            .is_some_and(|next| is_activity_core_item(next));
-                    if is_activity_core_item(turn_slice[i]) || is_progress_here {
-                        grouped.push(turn_slice[i]);
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                raw_groups.push(ChatRenderItem::ActivityGroup(build_activity_group(grouped)));
-            } else {
-                raw_groups.push(ChatRenderItem::Row(turn_slice[i]));
+    let mut i = 0;
+    while i < items.len() {
+        if is_activity_core_item(items[i]) {
+            let start = i;
+            while i < items.len() && is_activity_core_item(items[i]) {
                 i += 1;
             }
+            raw_groups.push(ChatRenderItem::ActivityGroup(build_activity_group(
+                items[start..i].to_vec(),
+            )));
+        } else {
+            raw_groups.push(ChatRenderItem::Row(items[i]));
+            i += 1;
         }
-        turn_start = turn_end;
     }
 
     // Live ownership: keep the trailing ActivityGroup live for the duration of an active turn
@@ -377,21 +304,15 @@ fn build_activity_group<'a>(items: Vec<&'a FeedItem>) -> ActivityGroup<'a> {
     let mut tool_count = 0usize;
     let mut has_reasoning = false;
     let mut error_count = 0usize;
-    let mut nodes: Vec<ActivityNode<'a>> = Vec::new();
-    let mut last_tool: Option<(&str, &Value, ToolRunStatus)> = None;
-    let mut cluster_idx = 0usize;
+    let mut nodes: Vec<ActivityNode<'a>> = Vec::with_capacity(items.len());
+    let mut steps: Vec<StepFact> = Vec::new();
+    let mut running_kind: Option<(StepKind, &'a str)> = None;
 
-    let mut idx = 0usize;
-    while idx < items.len() {
-        match items[idx] {
+    for &item in &items {
+        match item {
             FeedItem::Reasoning { .. } => {
                 has_reasoning = true;
-                nodes.push(ActivityNode::Reasoning(items[idx]));
-                idx += 1;
-            }
-            FeedItem::Message { .. } => {
-                nodes.push(ActivityNode::ProgressMessage(items[idx]));
-                idx += 1;
+                nodes.push(ActivityNode::Reasoning(item));
             }
             FeedItem::Tool {
                 tool_name,
@@ -399,78 +320,38 @@ fn build_activity_group<'a>(items: Vec<&'a FeedItem>) -> ActivityGroup<'a> {
                 status,
                 ..
             } => {
-                let title = humanize_tool_name(tool_name);
-                let first_raw_name = tool_name.as_str();
-                let mut cluster = vec![items[idx]];
-                tool_count += 1;
+                let kind = step_kind(tool_name);
                 if matches!(status, ToolRunStatus::Failed | ToolRunStatus::Declined) {
                     error_count += 1;
                 }
-                last_tool = Some((first_raw_name, input, *status));
-                idx += 1;
-
-                while idx < items.len() {
-                    if let FeedItem::Tool {
-                        tool_name: next_name,
-                        input: next_input,
-                        status: next_status,
-                        ..
-                    } = items[idx]
-                        && (next_name == first_raw_name || humanize_tool_name(next_name) == title)
-                    {
-                        tool_count += 1;
-                        if matches!(next_status, ToolRunStatus::Failed | ToolRunStatus::Declined) {
-                            error_count += 1;
-                        }
-                        last_tool = Some((next_name.as_str(), next_input, *next_status));
-                        cluster.push(items[idx]);
-                        idx += 1;
-                        continue;
-                    }
-                    break;
+                if matches!(status, ToolRunStatus::Pending | ToolRunStatus::Running) {
+                    running_kind = Some((kind, tool_name.as_str()));
                 }
-
-                nodes.push(ActivityNode::ToolCluster {
-                    cluster_id: format!("{id}-c{cluster_idx}"),
-                    title,
-                    items: cluster,
+                steps.push(StepFact {
+                    kind,
+                    status: *status,
+                    name: step_name(kind, tool_name, input),
                 });
-                cluster_idx += 1;
+                // Every tool is its own trace row, so the cluster always holds one item.
+                nodes.push(ActivityNode::ToolCluster {
+                    cluster_id: format!("{id}-c{tool_count}"),
+                    title: humanize_tool_name(tool_name),
+                    items: vec![item],
+                });
+                tool_count += 1;
             }
-            _ => {
-                idx += 1;
-            }
+            _ => {}
         }
     }
 
-    let current_action = if let Some((tool_name, input, status)) = last_tool {
-        let (title, subtitle) = format_tool_summary(tool_name, input, status);
-        if subtitle.is_empty() {
-            title
-        } else {
-            format!("{title} · {subtitle}")
-        }
-    } else if has_reasoning {
-        "Thinking…".to_string()
-    } else {
-        "Working…".to_string()
+    let current_action = match running_kind {
+        Some((kind, tool_name)) => live_phrase(kind, tool_name),
+        None => "Thinking".to_string(),
     };
-
-    let mut summary_parts = Vec::new();
-    if tool_count > 0 {
-        summary_parts.push(if tool_count == 1 {
-            "1 tool used".to_string()
-        } else {
-            format!("{tool_count} tools used")
-        });
-    }
-    if has_reasoning {
-        summary_parts.push("Reasoning".to_string());
-    }
-    let summary_label = if summary_parts.is_empty() {
-        "Activity".to_string()
+    let summary_label = if steps.is_empty() {
+        "Thought".to_string()
     } else {
-        summary_parts.join(" · ")
+        summary_sentence(&steps)
     };
 
     ActivityGroup {
@@ -544,111 +425,6 @@ pub fn format_duration_compact(ms: i64) -> String {
         } else {
             format!("{hours}h {rem_mins}m")
         }
-    }
-}
-
-/// One collapsible section parsed out of reasoning text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReasoningSection {
-    pub title: String,
-    pub body: String,
-}
-
-/// Splits reasoning markdown into titled sections at `# Heading` or standalone `**Heading**` lines.
-pub fn parse_reasoning_sections(text: &str) -> Vec<ReasoningSection> {
-    let mut sections: Vec<ReasoningSection> = Vec::new();
-    let mut current_title: Option<String> = None;
-    let mut current_lines: Vec<String> = Vec::new();
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let heading = if let Some(rest) = trimmed.strip_prefix('#') {
-            let clean = rest.trim_start_matches('#').trim();
-            (!clean.is_empty()).then(|| (clean.to_string(), String::new()))
-        } else if trimmed.starts_with("**") || trimmed.starts_with("__") {
-            let marker = &trimmed[..2];
-            let rest = &trimmed[2..];
-            rest.find(marker).and_then(|end| {
-                let inner = rest[..end].trim();
-                if inner.is_empty() {
-                    return None;
-                }
-                let trailing = rest[end + 2..].trim();
-                Some((inner.to_string(), trailing.to_string()))
-            })
-        } else {
-            None
-        };
-
-        if let Some((title, trailing)) = heading {
-            if current_title.is_some() || !current_lines.is_empty() {
-                let body = current_lines.join("\n").trim().to_string();
-                sections.push(ReasoningSection {
-                    title: current_title
-                        .take()
-                        .unwrap_or_else(|| "Thinking".to_string()),
-                    body,
-                });
-                current_lines.clear();
-            }
-            current_title = Some(title);
-            if !trailing.is_empty() {
-                current_lines.push(trailing);
-            }
-        } else if !trimmed.is_empty() || !current_lines.is_empty() {
-            current_lines.push(line.to_string());
-        }
-    }
-
-    if current_title.is_some() || !current_lines.is_empty() {
-        let body = current_lines.join("\n").trim().to_string();
-        if !body.is_empty() || current_title.is_some() {
-            sections.push(ReasoningSection {
-                title: current_title.unwrap_or_else(|| "Thinking".to_string()),
-                body,
-            });
-        }
-    }
-    sections
-}
-
-/// Icon group for tool timeline rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolIconCategory {
-    Todo,
-    Search,
-    Web,
-    Terminal,
-    File,
-    Agent,
-    Wrench,
-}
-
-/// Categorizes a tool name for timeline icon choice.
-pub fn tool_icon_category(tool_name: &str) -> ToolIconCategory {
-    let lower = tool_name.to_ascii_lowercase();
-    if lower.contains("todo") {
-        ToolIconCategory::Todo
-    } else if lower.contains("grep")
-        || lower.contains("glob")
-        || lower.contains("find")
-        || (lower.contains("search") && !lower.contains("web"))
-    {
-        ToolIconCategory::Search
-    } else if lower.contains("web") || lower.contains("fetch") || lower.contains("url") {
-        ToolIconCategory::Web
-    } else if lower.contains("bash") || lower.contains("command") || lower.contains("shell") {
-        ToolIconCategory::Terminal
-    } else if lower.contains("read")
-        || lower.contains("write")
-        || lower.contains("edit")
-        || lower.contains("file")
-    {
-        ToolIconCategory::File
-    } else if lower.contains("agent") {
-        ToolIconCategory::Agent
-    } else {
-        ToolIconCategory::Wrench
     }
 }
 
@@ -797,16 +573,11 @@ fn value_as_string(v: &Value) -> String {
     }
 }
 
-/// Computes `(title, subtitle)` for a tool call without allocating its detail rows.
-/// The subtitle retains the full source text so the view can elide it for the available width.
-pub(super) fn format_tool_summary(
-    tool_name: &str,
-    input: &Value,
-    status: ToolRunStatus,
-) -> (String, String) {
+/// What a tool call acts on, in full (a command, path, query or target), or empty when its
+/// input names nothing. The view elides it for the available width.
+fn tool_subject(tool_name: &str, input: &Value) -> String {
     let lower = tool_name.to_ascii_lowercase();
-    let title = humanize_tool_name(tool_name);
-    let subtitle = match lower.as_str() {
+    match lower.as_str() {
         "bash" | "commandexecution" | "command_execution" => {
             let cmd = json_str(input, &["command", "cmd", "script"]).unwrap_or("");
             let desc = json_str(input, &["description"]);
@@ -883,19 +654,457 @@ pub(super) fn format_tool_summary(
         )
         .map(str::to_string)
         .unwrap_or_default(),
-    };
-    let final_subtitle = if !subtitle.is_empty() {
-        subtitle
-    } else {
-        match status {
-            ToolRunStatus::Pending => "Preparing…".to_string(),
-            ToolRunStatus::Running => "Running…".to_string(),
-            ToolRunStatus::Completed => "Completed".to_string(),
-            ToolRunStatus::Failed => "Finished with an issue".to_string(),
-            ToolRunStatus::Declined => "Denied".to_string(),
+    }
+}
+
+// ── Trace wording ────────────────────────────────────────────────────────────────────────────
+// The verbs, objects and summary sentence of the activity trace ("Read 8 files, ran a command,
+// updating plan, 1 failed"), and the line counts behind its `+N −N` diffstat.
+
+/// What a tool step does: picks its trace verb and its clause in a group's summary sentence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StepKind {
+    /// Reads a file ("Read spec.md").
+    Read,
+    /// Edits or patches an existing file ("Edited theme.rs").
+    Edit,
+    /// Writes a new file ("Created toggles.rs").
+    Create,
+    /// Runs a shell command ("Ran ls…").
+    Command,
+    /// Searches the workspace (grep, glob, file search).
+    Search,
+    /// Searches the web.
+    WebSearch,
+    /// Fetches a page.
+    Fetch,
+    /// Updates the plan checklist.
+    Plan,
+    /// Starts a subagent.
+    Subagent,
+    /// Waits for a subagent.
+    WaitAgent,
+    /// Any other tool, named by its humanized tool name.
+    Other,
+}
+
+/// Classifies a tool by name for its trace wording.
+pub fn step_kind(tool_name: &str) -> StepKind {
+    let lower = tool_name.to_ascii_lowercase();
+    let has = |needle: &str| lower.contains(needle);
+    match lower.as_str() {
+        "read" | "read_file" | "readfile" | "view" | "view_file" => StepKind::Read,
+        "edit" | "edit_file" | "editfile" | "multiedit" | "multi_edit" | "str_replace"
+        | "str_replace_editor" | "apply_patch" | "applypatch" | "filechange" | "file_change" => {
+            StepKind::Edit
         }
+        "write" | "write_file" | "writefile" | "create" | "create_file" | "createfile" => {
+            StepKind::Create
+        }
+        "bash" | "commandexecution" | "command_execution" | "shell" | "exec" | "exec_command"
+        | "run_command" => StepKind::Command,
+        "websearch" | "web_search" | "nativewebsearch" => StepKind::WebSearch,
+        "webfetch" | "web_fetch" | "fetch" | "nativeurlcontext" => StepKind::Fetch,
+        "grep" | "glob" | "find" | "nativefilesearch" => StepKind::Search,
+        "todowrite" | "todo_write" | "update_plan" | "updateplan" => StepKind::Plan,
+        "spawnagent" | "spawn_agent" => StepKind::Subagent,
+        "waitforagent" | "wait_for_agent" => StepKind::WaitAgent,
+        _ if lower.starts_with("native") || has("mcp") => StepKind::Other,
+        _ if has("todo") || has("plan") => StepKind::Plan,
+        _ if has("agent") && has("wait") => StepKind::WaitAgent,
+        _ if has("agent") => StepKind::Subagent,
+        _ if has("bash") || has("shell") || has("command") => StepKind::Command,
+        _ if has("websearch") || has("web_search") => StepKind::WebSearch,
+        _ if has("grep") || has("glob") || has("search") => StepKind::Search,
+        _ if has("patch") || has("edit") => StepKind::Edit,
+        _ if has("write") || has("create") => StepKind::Create,
+        _ if has("read") => StepKind::Read,
+        _ => StepKind::Other,
+    }
+}
+
+/// The muted verb of a step row: past tense once the step completed ("Read", "Ran"), the present
+/// participle while it runs or after it failed ("Reading", "Updating plan").
+pub fn step_verb(kind: StepKind, tool_name: &str, status: ToolRunStatus) -> Cow<'static, str> {
+    let done = status == ToolRunStatus::Completed;
+    let pick = |past: &'static str, present: &'static str| {
+        Cow::Borrowed(if done { past } else { present })
     };
-    (title, final_subtitle)
+    match kind {
+        StepKind::Read => pick("Read", "Reading"),
+        StepKind::Edit => pick("Edited", "Editing"),
+        StepKind::Create => pick("Created", "Creating"),
+        StepKind::Command => pick("Ran", "Running"),
+        StepKind::Search => pick("Searched", "Searching"),
+        StepKind::WebSearch => pick("Searched the web", "Searching the web"),
+        StepKind::Fetch => pick("Fetched", "Fetching"),
+        StepKind::Plan => pick("Updated plan", "Updating plan"),
+        StepKind::Subagent => pick("Ran subagent", "Running subagent"),
+        StepKind::WaitAgent => pick("Waited for subagent", "Waiting for subagent"),
+        StepKind::Other => Cow::Owned(humanize_tool_name(tool_name)),
+    }
+}
+
+/// The base-ink object after a step's verb: a file's name, a command's first line, a query,
+/// a subagent's title. Empty when the step names nothing ("Updating plan").
+pub fn step_object(kind: StepKind, tool_name: &str, input: &Value) -> String {
+    match kind {
+        StepKind::Read | StepKind::Edit | StepKind::Create => tool_file_path(input)
+            .map(|p| path_basename(p).to_string())
+            .unwrap_or_default(),
+        // A described command shows its description; a bare one shows only its program
+        // ("ls…"): the full command line is in the step's command block.
+        StepKind::Command => match json_str(input, &["description"]) {
+            Some(desc) => first_line(desc).to_string(),
+            None => {
+                let line = command_line(input).unwrap_or_default();
+                let trimmed = line.trim();
+                let program = trimmed.split_whitespace().next().unwrap_or("");
+                if program.len() < trimmed.len() {
+                    format!("{program}\u{2026}")
+                } else {
+                    program.to_string()
+                }
+            }
+        },
+        StepKind::WebSearch => {
+            let queries = native_search_queries(input);
+            if queries.is_empty() {
+                json_str(input, &["query", "q"]).unwrap_or("").to_string()
+            } else {
+                compact_query_list(&queries, 2)
+            }
+        }
+        StepKind::Fetch => json_str(input, &["url"])
+            .map(str::to_string)
+            .or_else(|| {
+                let urls = input.get("urls").and_then(Value::as_array)?;
+                let first = urls.first().and_then(Value::as_str)?;
+                Some(if urls.len() > 1 {
+                    format!("{first} +{} more", urls.len() - 1)
+                } else {
+                    first.to_string()
+                })
+            })
+            .unwrap_or_default(),
+        StepKind::Plan => String::new(),
+        StepKind::Search | StepKind::Subagent | StepKind::WaitAgent | StepKind::Other => {
+            first_line(&tool_subject(tool_name, input)).to_string()
+        }
+    }
+}
+
+/// The name a lone first clause may use instead of "a file" ("Edited theme.rs"): a file's
+/// name for file steps, the tool's humanized name for other tools.
+pub fn step_name(kind: StepKind, tool_name: &str, input: &Value) -> Option<String> {
+    match kind {
+        StepKind::Read | StepKind::Edit | StepKind::Create => tool_file_path(input)
+            .map(path_basename)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string),
+        StepKind::Other => Some(humanize_tool_name(tool_name)),
+        _ => None,
+    }
+}
+
+/// One tool step as the summary sentence sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepFact {
+    pub kind: StepKind,
+    pub status: ToolRunStatus,
+    /// See [`step_name`].
+    pub name: Option<String>,
+}
+
+/// The collapsed group's sentence: one clause per kind of step in order of first appearance,
+/// counted and pluralized ("read 8 files", "ran a command"), the first clause capitalized and
+/// naming its object when it covers a single step ("Edited theme.rs"), then "N failed".
+/// A clause is past tense when any of its steps completed, else present ("updating plan").
+pub fn summary_sentence(steps: &[StepFact]) -> String {
+    struct Tally<'s> {
+        kind: StepKind,
+        count: usize,
+        done: bool,
+        name: Option<&'s str>,
+    }
+    let mut tallies: Vec<Tally<'_>> = Vec::new();
+    let mut failed = 0usize;
+    for step in steps {
+        if matches!(step.status, ToolRunStatus::Failed | ToolRunStatus::Declined) {
+            failed += 1;
+        }
+        let done = step.status == ToolRunStatus::Completed;
+        match tallies.iter_mut().find(|t| t.kind == step.kind) {
+            Some(t) => {
+                t.count += 1;
+                t.done |= done;
+            }
+            None => tallies.push(Tally {
+                kind: step.kind,
+                count: 1,
+                done,
+                name: step.name.as_deref(),
+            }),
+        }
+    }
+    let mut clauses: Vec<String> = tallies
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| {
+            summary_clause(
+                t.kind,
+                t.count,
+                (idx == 0).then_some(t.name).flatten(),
+                t.done,
+            )
+        })
+        .collect();
+    if failed > 0 {
+        clauses.push(format!("{failed} failed"));
+    }
+    capitalize_first(&clauses.join(", "))
+}
+
+fn summary_clause(kind: StepKind, n: usize, name: Option<&str>, past: bool) -> String {
+    let tense = |past_verb: &'static str, present_verb: &'static str| {
+        if past { past_verb } else { present_verb }
+    };
+    let counted = |verb: &str, one: &str, many: &str| match (n, name) {
+        (1, Some(name)) => format!("{verb} {name}"),
+        (1, None) => format!("{verb} {one}"),
+        _ => format!("{verb} {n} {many}"),
+    };
+    match kind {
+        StepKind::Read => counted(tense("read", "reading"), "a file", "files"),
+        StepKind::Edit => counted(tense("edited", "editing"), "a file", "files"),
+        StepKind::Create => counted(tense("created", "creating"), "a file", "files"),
+        StepKind::Command => counted(tense("ran", "running"), "a command", "commands"),
+        StepKind::Search => counted(tense("ran", "running"), "a search", "searches"),
+        StepKind::Fetch => counted(tense("fetched", "fetching"), "a page", "pages"),
+        StepKind::Subagent => counted(tense("ran", "running"), "a subagent", "subagents"),
+        StepKind::WaitAgent => counted(
+            tense("waited for", "waiting for"),
+            "a subagent",
+            "subagents",
+        ),
+        StepKind::Other => counted(tense("used", "using"), "a tool", "tools"),
+        StepKind::WebSearch if n == 1 => tense("searched the web", "searching the web").into(),
+        StepKind::WebSearch => {
+            format!(
+                "{} {n} times",
+                tense("searched the web", "searching the web")
+            )
+        }
+        StepKind::Plan => tense("updated plan", "updating plan").into(),
+    }
+}
+
+/// The live group's phrase while a step of `kind` runs ("Running subagent").
+pub fn live_phrase(kind: StepKind, tool_name: &str) -> String {
+    match kind {
+        StepKind::Read => "Reading file".into(),
+        StepKind::Edit => "Editing file".into(),
+        StepKind::Create => "Creating file".into(),
+        StepKind::Command => "Running command".into(),
+        StepKind::Search => "Searching".into(),
+        StepKind::WebSearch => "Searching the web".into(),
+        StepKind::Fetch => "Fetching page".into(),
+        StepKind::Plan => "Updating plan".into(),
+        StepKind::Subagent => "Running subagent".into(),
+        StepKind::WaitAgent => "Waiting for subagent".into(),
+        StepKind::Other => format!("Running {}", humanize_tool_name(tool_name)),
+    }
+}
+
+/// Lines a tool's change adds and removes, counted cheaply (no diffing): from its unified
+/// patch, or from its old and new text with the shared leading and trailing lines dropped.
+/// `None` when the tool changes no file text.
+pub fn tool_line_stats(
+    tool_name: &str,
+    input: &Value,
+    output: Option<&Value>,
+    raw_diff: Option<&str>,
+) -> Option<(usize, usize)> {
+    let patch = raw_diff
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| output.and_then(|v| json_str(v, &["diff", "patch", "unifiedDiff"])))
+        .or_else(|| json_str(input, &["patch", "diff"]));
+    if let Some(patch) = patch {
+        return Some(count_patch_lines(patch));
+    }
+    match step_kind(tool_name) {
+        StepKind::Edit => {
+            let pair = |v: &Value| {
+                let old = v
+                    .get("old_string")
+                    .or_else(|| v.get("oldString"))?
+                    .as_str()?;
+                let new = v
+                    .get("new_string")
+                    .or_else(|| v.get("newString"))?
+                    .as_str()?;
+                Some(changed_line_counts(old, new))
+            };
+            if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+                let mut total = (0, 0);
+                for (added, removed) in edits.iter().filter_map(pair) {
+                    total.0 += added;
+                    total.1 += removed;
+                }
+                return Some(total);
+            }
+            pair(input)
+        }
+        StepKind::Create => input
+            .get("content")
+            .and_then(Value::as_str)
+            .map(|content| (content.lines().count(), 0)),
+        _ => None,
+    }
+}
+
+/// Sums [`tool_line_stats`] over a group's tools: the `+N −N` at the end of its summary.
+pub fn group_line_stats(items: &[&FeedItem]) -> (usize, usize) {
+    let mut total = (0, 0);
+    for item in items {
+        if let FeedItem::Tool {
+            tool_name,
+            input,
+            output,
+            diff,
+            ..
+        } = item
+            && let Some((added, removed)) =
+                tool_line_stats(tool_name, input, output.as_ref(), diff.as_deref())
+        {
+            total.0 += added;
+            total.1 += removed;
+        }
+    }
+    total
+}
+
+fn count_patch_lines(patch: &str) -> (usize, usize) {
+    let mut added = 0;
+    let mut removed = 0;
+    for line in patch.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        match line.as_bytes().first() {
+            Some(b'+') => added += 1,
+            Some(b'-') => removed += 1,
+            _ => {}
+        }
+    }
+    (added, removed)
+}
+
+fn changed_line_counts(old: &str, new: &str) -> (usize, usize) {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let prefix = old_lines
+        .iter()
+        .zip(&new_lines)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let room = old_lines.len().min(new_lines.len()) - prefix;
+    let suffix = old_lines
+        .iter()
+        .rev()
+        .zip(new_lines.iter().rev())
+        .take(room)
+        .take_while(|(a, b)| a == b)
+        .count();
+    (
+        new_lines.len() - prefix - suffix,
+        old_lines.len() - prefix - suffix,
+    )
+}
+
+/// The file a tool reads or writes, from its input.
+pub fn tool_file_path(input: &Value) -> Option<&str> {
+    json_str(input, &["file_path", "path", "filePath"])
+}
+
+/// The path of an image file a read step opened, for its inline preview.
+pub fn image_read_path<'v>(tool_name: &str, input: &'v Value) -> Option<&'v str> {
+    if step_kind(tool_name) != StepKind::Read {
+        return None;
+    }
+    let path = tool_file_path(input)?;
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif"
+    )
+    .then_some(path)
+}
+
+/// The full command line a command step ran (an argv array is joined; a `sh -c` wrapper is
+/// unwrapped to its script).
+pub fn command_line(input: &Value) -> Option<String> {
+    let value = json_val(input, &["command", "cmd", "script"])?;
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Array(parts) => {
+            let words: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
+            match words.as_slice() {
+                [shell, flag, script]
+                    if flag.starts_with('-')
+                        && flag.contains('c')
+                        && shell.rsplit('/').next().is_some_and(|s| s.ends_with("sh")) =>
+                {
+                    Some((*script).to_string())
+                }
+                [] => None,
+                _ => Some(words.join(" ")),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A tool's plain-text output (a command's stdout and stderr), if it has one.
+pub fn tool_text_output(output: &Value) -> Option<String> {
+    match output {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Object(_) => {
+            let stdout = json_str(output, &["stdout", "output", "aggregatedOutput"]);
+            let stderr = json_str(output, &["stderr"]);
+            match (stdout, stderr) {
+                (Some(out), Some(err)) => Some(format!("{out}\n{err}")),
+                (Some(out), None) => Some(out.to_string()),
+                (None, Some(err)) => Some(err.to_string()),
+                (None, None) => {
+                    json_str(output, &["text", "content", "result"]).map(str::to_string)
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The prompt a subagent was started with, from its spawning tool's input.
+pub fn agent_prompt(input: &Value) -> Option<&str> {
+    json_str(input, &["prompt", "task", "message", "instructions"])
+}
+
+fn path_basename(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+}
+
+fn first_line(text: &str) -> &str {
+    text.trim().lines().next().unwrap_or("").trim()
+}
+
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// Formats a tool call for timeline display and expandable detail cards.
@@ -2266,7 +2475,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn activity_grouping_merges_compact_progress_before_final_reply() {
+    fn activity_grouping_keeps_interim_assistant_text_between_groups() {
         let f = [
             FeedItem::Message {
                 id: "u1".into(),
@@ -2327,17 +2536,179 @@ mod tests {
 
         let prepared = prepare_feed(&f, false);
         let rendered = build_chat_render_items(&prepared, false);
-        assert_eq!(rendered.len(), 3);
+        // user · [reasoning] · "Looking at Cargo.toml now." · [read] · final reply
+        assert_eq!(rendered.len(), 5);
         assert!(matches!(rendered[0], ChatRenderItem::Row(_)));
         match &rendered[1] {
             ChatRenderItem::ActivityGroup(g) => {
-                assert_eq!(g.tool_count, 1);
+                assert_eq!(g.tool_count, 0);
                 assert!(g.has_reasoning);
-                assert_eq!(g.nodes.len(), 3);
+                assert_eq!(g.nodes.len(), 1);
+                assert_eq!(g.summary_label, "Thought");
             }
-            _ => panic!("expected ActivityGroup"),
+            _ => panic!("expected the reasoning group"),
         }
-        assert!(matches!(rendered[2], ChatRenderItem::Row(_)));
+        assert!(
+            matches!(rendered[2], ChatRenderItem::Row(FeedItem::Message { id, .. }) if id == "a1")
+        );
+        match &rendered[3] {
+            ChatRenderItem::ActivityGroup(g) => {
+                assert_eq!(g.tool_count, 1);
+                assert!(!g.has_reasoning);
+                assert_eq!(g.summary_label, "Read Cargo.toml");
+            }
+            _ => panic!("expected the tool group"),
+        }
+        assert!(matches!(rendered[4], ChatRenderItem::Row(_)));
+    }
+
+    fn fact(kind: StepKind, status: ToolRunStatus, name: Option<&str>) -> StepFact {
+        StepFact {
+            kind,
+            status,
+            name: name.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn summary_sentence_counts_pluralizes_and_appends_failures() {
+        use StepKind::*;
+        use ToolRunStatus::{Completed as Done, Failed};
+        let mut steps = vec![fact(Read, Done, Some("spec.md")), fact(Command, Done, None)];
+        steps.extend((0..7).map(|_| fact(Read, Done, Some("ref.png"))));
+        steps.push(fact(Plan, Failed, None));
+        assert_eq!(
+            summary_sentence(&steps),
+            "Read 8 files, ran a command, updating plan, 1 failed"
+        );
+
+        let mut steps: Vec<StepFact> = (0..9).map(|_| fact(Read, Done, Some("a.rs"))).collect();
+        steps.extend((0..23).map(|_| fact(Command, Done, None)));
+        assert_eq!(summary_sentence(&steps), "Read 9 files, ran 23 commands");
+    }
+
+    #[test]
+    fn summary_sentence_names_only_a_lone_first_clause() {
+        use StepKind::*;
+        use ToolRunStatus::Completed as Done;
+        let edit_and_runs = [
+            fact(Edit, Done, Some("theme.rs")),
+            fact(Command, Done, None),
+            fact(Command, Done, None),
+            fact(Command, Done, None),
+        ];
+        assert_eq!(
+            summary_sentence(&edit_and_runs),
+            "Edited theme.rs, ran 3 commands"
+        );
+
+        let mut creates: Vec<StepFact> = (0..7).map(|_| fact(Create, Done, Some("x.rs"))).collect();
+        creates.extend((0..4).map(|_| fact(Command, Done, None)));
+        creates.push(fact(Edit, Done, Some("mod.rs")));
+        assert_eq!(
+            summary_sentence(&creates),
+            "Created 7 files, ran 4 commands, edited a file"
+        );
+
+        assert_eq!(
+            summary_sentence(&[fact(Read, Done, Some("default.png"))]),
+            "Read default.png"
+        );
+        assert_eq!(
+            summary_sentence(&[
+                fact(Command, Done, None),
+                fact(Command, Done, None),
+                fact(Create, Done, Some("a.rs")),
+                fact(Create, Done, Some("b.rs"))
+            ]),
+            "Ran 2 commands, created 2 files"
+        );
+    }
+
+    #[test]
+    fn summary_sentence_uses_present_tense_until_a_step_completes() {
+        use StepKind::*;
+        use ToolRunStatus::{Completed as Done, Running};
+        assert_eq!(
+            summary_sentence(&[fact(Subagent, Running, None)]),
+            "Running a subagent"
+        );
+        assert_eq!(
+            summary_sentence(&[fact(WebSearch, Done, None), fact(WebSearch, Running, None)]),
+            "Searched the web 2 times"
+        );
+        assert_eq!(
+            summary_sentence(&[
+                fact(Other, Done, Some("Google Maps")),
+                fact(Plan, Done, None),
+                fact(Plan, Done, None)
+            ]),
+            "Used Google Maps, updated plan"
+        );
+    }
+
+    #[test]
+    fn step_wording_picks_verb_object_and_kind() {
+        let read = json!({ "path": "/tmp/scratch/ref/1-landing-sidebar.webp" });
+        assert_eq!(step_kind("read_file"), StepKind::Read);
+        assert_eq!(
+            step_object(StepKind::Read, "read_file", &read),
+            "1-landing-sidebar.webp"
+        );
+        assert_eq!(
+            step_verb(StepKind::Read, "read", ToolRunStatus::Completed),
+            "Read"
+        );
+        assert_eq!(
+            step_verb(StepKind::Plan, "todo_write", ToolRunStatus::Failed),
+            "Updating plan"
+        );
+        assert_eq!(
+            step_verb(StepKind::Subagent, "spawn_agent", ToolRunStatus::Running),
+            "Running subagent"
+        );
+        let cmd = json!({ "command": ["bash", "-lc", "ls -R /tmp\nwc -l a.rs"] });
+        assert_eq!(step_kind("command_execution"), StepKind::Command);
+        assert_eq!(
+            step_object(StepKind::Command, "command_execution", &cmd),
+            "ls\u{2026}"
+        );
+        assert_eq!(
+            command_line(&cmd).as_deref(),
+            Some("ls -R /tmp\nwc -l a.rs")
+        );
+        assert_eq!(step_kind("grep_search"), StepKind::Search);
+        assert_eq!(step_kind("apply_patch"), StepKind::Edit);
+        assert_eq!(step_kind("nativeGoogleMaps"), StepKind::Other);
+        assert_eq!(
+            live_phrase(StepKind::Subagent, "spawn_agent"),
+            "Running subagent"
+        );
+        assert_eq!(
+            image_read_path("read", &json!({ "path": "shots/default.PNG" })),
+            Some("shots/default.PNG")
+        );
+        assert_eq!(image_read_path("read", &json!({ "path": "spec.md" })), None);
+    }
+
+    #[test]
+    fn line_stats_count_patches_edits_and_new_files() {
+        let patch = "--- a/x.rs\n+++ b/x.rs\n@@ -1,3 +1,4 @@\n a\n-b\n+c\n+d\n e\n";
+        assert_eq!(
+            tool_line_stats("apply_patch", &json!({}), None, Some(patch)),
+            Some((2, 1))
+        );
+        let edit = json!({ "old_string": "a\nb\nc\nd", "new_string": "a\nB\nB2\nd" });
+        assert_eq!(tool_line_stats("edit", &edit, None, None), Some((2, 2)));
+        let write = json!({ "path": "new.rs", "content": "one\ntwo\nthree\n" });
+        assert_eq!(
+            tool_line_stats("write_file", &write, None, None),
+            Some((3, 0))
+        );
+        assert_eq!(
+            tool_line_stats("read", &json!({ "path": "a" }), None, None),
+            None
+        );
     }
 
     #[test]
@@ -2424,7 +2795,7 @@ mod tests {
     fn tool_subtitles_preserve_source_text_for_layout_elision() {
         let path = format!("/workspace/{}/src/main.rs", "nested-directory/".repeat(8));
         let input = json!({ "path": path });
-        let (_, summary) = format_tool_summary("read", &input, ToolRunStatus::Completed);
+        let summary = tool_subject("read", &input);
         let card = format_tool_card("read", &input, None, None, ToolRunStatus::Completed);
 
         assert_eq!(summary, path);
@@ -2536,29 +2907,5 @@ mod tests {
         assert!(formatted.contains("**Report to main agent** · finished"));
         assert!(formatted.contains("> Tests pass"));
         assert!(formatted.contains("`src/lib.rs`"));
-    }
-
-    #[test]
-    fn reasoning_sections_split_markdown_headings() {
-        let sections =
-            parse_reasoning_sections("**Analyze**\nCheck files\n\n### Plan\nEdit mod.rs");
-        assert_eq!(sections.len(), 2);
-        assert_eq!(sections[0].title, "Analyze");
-        assert_eq!(sections[0].body, "Check files");
-        assert_eq!(sections[1].title, "Plan");
-        assert_eq!(sections[1].body, "Edit mod.rs");
-    }
-
-    #[test]
-    fn reasoning_sections_split_inline_bold_heading_from_body() {
-        let sections = parse_reasoning_sections(
-            "**Evaluating the clues** I'm comparing the constraints.\nNext step is search.",
-        );
-        assert_eq!(sections.len(), 1);
-        assert_eq!(sections[0].title, "Evaluating the clues");
-        assert_eq!(
-            sections[0].body,
-            "I'm comparing the constraints.\nNext step is search."
-        );
     }
 }

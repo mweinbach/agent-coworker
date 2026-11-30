@@ -2,15 +2,17 @@
 
 use rune::{Cx, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::shell::RowStatus;
-use rune_kit::{
-    Badge, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, glyphs,
-};
+use rune_kit::{ControlSize, Kit, glyphs};
 
 use crate::actions::{Action, NavAction, ShellAction};
 use crate::state::AppState;
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
 use crate::views::SubviewOutput;
-use crate::views::chat::components::status_pill_for;
+use crate::views::base::{
+    EmptyState, ListRow, NavHeader, NavRow, ToolbarButton, Trailing, content_card, ghost_button,
+    hairline, primary_button, secondary_button, soft_badge,
+};
+use crate::views::chat::components::status_badge_for;
 
 use super::{helpers, icons};
 
@@ -55,14 +57,13 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
         .gap(8.0)
         .center_y()
         .window_drag()
-        .child(icon(&icons::SPARKLES, 15.0).color(t.accent))
+        .child(icon(&icons::SPARKLES, layout::ICON_SM).color(t.accent))
         .child(text("Cowork").font(t.label).color(t.text_base));
     if busy_count > 0 {
-        header = header.child(Badge::new(format!("{busy_count} active")).build(k));
+        header = header.child(soft_badge(k, t, format!("{busy_count} active")));
     }
     header = header.child(spacer()).child(
-        Button::new("Open main")
-            .variant(ButtonVariant::Ghost)
+        ghost_button("Open main")
             .control_size(ControlSize::Small)
             .icon(&icons::POPOUT)
             .on_press_tx(|s: &mut AppState, tx| {
@@ -75,40 +76,26 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
             .build(k),
     );
 
+    // The active project: an outlined card holding a list row (icon, name, muted path).
     let ws_summary = active_ws.map(|ws| {
-        row()
-            .w_full()
-            .px(10.0)
-            .py(8.0)
-            .radius(8.0)
-            .fill(t.card_bg)
-            .border(1.0, t.border_muted)
-            .gap(8.0)
-            .center_y()
-            .child(icon(&icons::FOLDER, 14.0).color(t.accent))
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .child(text(&ws.name).font(t.label).color(t.text_base).truncate())
-                    .child(
-                        text(&ws.path)
-                            .font(t.caption)
-                            .color(t.text_faint)
-                            .truncate(),
-                    ),
-            )
+        content_card(
+            t,
+            el().w_full().px(layout::SPACE_XS).child(
+                ListRow::new(ws.name.clone())
+                    .subtitle(ws.path.clone())
+                    .leading(icon(&icons::FOLDER, layout::ROW_ICON).color(t.text_muted))
+                    .build(k, t),
+            ),
+        )
     });
 
     let quick_actions = row()
         .key("utility-quick-actions")
         .w_full()
-        .gap(8.0)
+        .gap(layout::SPACE_SM)
         .child({
             let ws_id = active_ws.map(|w| w.id.clone());
-            Button::new("New chat")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
+            primary_button("New chat")
                 .icon(&icons::PLUS)
                 .on_press_tx(move |s: &mut AppState, tx| {
                     s.dispatch(Action::Shell(ShellAction::FocusMainWindow {
@@ -120,9 +107,7 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
                 .build(k)
         })
         .child(
-            Button::new("Quick Chat")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            secondary_button("Quick Chat")
                 .icon(&icons::MESSAGE)
                 .on_press_tx(|s: &mut AppState, tx| {
                     s.dispatch(Action::Shell(ShellAction::OpenQuickChatWindow));
@@ -141,70 +126,41 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
             .min_h(132.0)
             .items_center()
             .justify_center()
-            .py(20.0)
-            .gap(6.0)
             .child(
-                el().size(36.0, 36.0)
-                    .radius(10.0)
-                    .fill(t.accent_soft)
-                    .center()
-                    .child(icon(&icons::MESSAGE, 17.0).color(t.accent))
-                    .a11y_hidden(),
-            )
-            .child(
-                text("No recent conversations")
-                    .font(t.label)
-                    .color(t.text_base),
-            )
-            .child(
-                text("Chats you start will show up here.")
-                    .font(t.caption)
-                    .color(t.text_muted),
+                EmptyState::new("No recent conversations")
+                    .icon(&icons::MESSAGE)
+                    .subtitle("Chats you start will show up here.")
+                    .build(k, t),
             )
     } else {
         col()
             .w_full()
-            .gap(4.0)
+            .gap(1.0)
             .children(recent_threads.into_iter().map(|th| {
                 let status = helpers::thread_row_status(s, &th.id);
                 let tid = th.id.clone();
 
-                let mut item_row = row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(icon(&icons::MESSAGE, 13.0).color(t.text_muted))
-                    .child(
-                        text(&th.title)
-                            .font(t.body)
-                            .color(t.text_base)
-                            .truncate()
-                            .grow(1.0),
-                    );
+                let mut item_row = NavRow::new(th.title.clone()).icon(&icons::MESSAGE);
                 if matches!(status, Some(RowStatus::Busy)) {
-                    item_row = item_row.child(status_pill_for(k, t, "running"));
+                    item_row = item_row.trailing(Trailing::El(status_badge_for(k, t, "running")));
                 } else if matches!(status, Some(RowStatus::Attention)) {
-                    item_row = item_row.child(status_pill_for(k, t, "waiting_for_input"));
+                    item_row = item_row.trailing(Trailing::El(status_badge_for(
+                        k,
+                        t,
+                        "waiting_for_input",
+                    )));
                 }
-
-                let motion = s.motion_tokens();
-                let card = el()
-                    .key(format!("util-th-{}", th.id))
-                    .w_full()
-                    .px(10.0)
-                    .py(7.0)
-                    .radius(7.0)
-                    .fill(t.card_bg)
-                    .hover(t.hover)
-                    .on_press_tx(move |s: &mut AppState, tx| {
+                let row_el = item_row
+                    .on_click_tx(move |s: &mut AppState, tx| {
                         s.dispatch(Action::Shell(ShellAction::FocusMainWindow {
                             open_new_chat_workspace: None,
                             open_thread_id: Some(tid.clone()),
                         }));
                         tx.close_window();
                     })
-                    .child(item_row);
-                motion.apply_tactile_press(card)
+                    .build(k, t)
+                    .key(format!("util-th-{}", th.id));
+                s.motion_tokens().apply_tactile_press(row_el)
             }))
     };
 
@@ -217,7 +173,7 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
         .fill(t.panel_bg)
         .hover_motion_within(hover_enter, hover_exit)
         .child(header)
-        .child(el().w_full().h(1.0).fill(t.border_muted))
+        .child(hairline(t))
         .child(
             col()
                 .grow(1.0)
@@ -228,16 +184,18 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
                     stick_bottom: false,
                 })
                 .scroll_edge_fade(12.0)
-                .padding(14.0)
-                .gap(12.0)
+                .padding(layout::SPACE_LG)
+                .gap(layout::SPACE_MD)
                 .children(ws_summary)
                 .child(quick_actions)
                 .child(
-                    text("Recent conversations")
-                        .font(t.caption)
-                        .color(t.text_faint),
-                )
-                .child(thread_list),
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .gap(1.0)
+                        .child(NavHeader::new("Recent conversations").build(k, t))
+                        .child(thread_list),
+                ),
         )
 }
 
@@ -278,16 +236,15 @@ pub fn build_quick_chat_window(
         .center_y()
         .window_drag()
         .fill(t.panel_bg)
-        .child(icon(&icons::SPARKLES, 14.0).color(t.accent))
+        .child(icon(&icons::SPARKLES, layout::ICON_SM).color(t.accent))
         .child(text("Quick Chat").font(t.label).color(t.text_base))
-        .children(ws_name.map(|name| Badge::new(name).build(k)))
+        .children(ws_name.map(|name| soft_badge(k, t, name)))
         .child(spacer())
         .child(
-            IconButton::new(&icons::PLUS)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
+            ToolbarButton::new(&icons::PLUS, "New chat")
+                .muted(true)
                 .help("New chat")
-                .on_press_tx(move |s: &mut AppState, tx| {
+                .on_click_tx(move |s: &mut AppState, tx| {
                     s.dispatch_tx(
                         Action::Navigate(NavAction::OpenNewChat {
                             workspace_id: new_chat_ws.clone(),
@@ -295,12 +252,11 @@ pub fn build_quick_chat_window(
                         tx,
                     );
                 })
-                .build(k)
+                .build(k, t)
                 .key("quick-chat-new-chat"),
         )
         .child(
-            Button::new("Pop out")
-                .variant(ButtonVariant::Ghost)
+            ghost_button("Pop out")
                 .control_size(ControlSize::Small)
                 .icon(&icons::POPOUT)
                 .on_press_tx(|s: &mut AppState, tx| {
@@ -325,14 +281,13 @@ pub fn build_quick_chat_window(
                 .key("quick-chat-pop-out"),
         )
         .child(
-            IconButton::new(&glyphs::CLOSE)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
+            ToolbarButton::new(&glyphs::CLOSE, "Close Quick Chat")
+                .muted(true)
                 .help("Close Quick Chat")
-                .on_press_tx(|_: &mut AppState, tx| {
+                .on_click_tx(|_: &mut AppState, tx| {
                     tx.close_window();
                 })
-                .build(k)
+                .build(k, t)
                 .key("quick-chat-close"),
         );
 
@@ -345,7 +300,7 @@ pub fn build_quick_chat_window(
         .fill(t.app_bg)
         .hover_motion_within(hover_enter, hover_exit)
         .child(header)
-        .child(el().w_full().h(1.0).fill(t.border_muted))
+        .child(hairline(t))
         .child(
             el().grow(1.0)
                 .shrink()

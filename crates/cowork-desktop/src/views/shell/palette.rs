@@ -4,13 +4,17 @@
 use std::collections::HashMap;
 
 use rune::{El, Icon, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{Badge, Button, ButtonVariant, ControlSize, Kit, TextInput};
+use rune_kit::{ControlSize, Kit, TextInput};
 
 use crate::actions::{Action, NativeAction, NavAction, ShellAction};
 use crate::router::{SettingsPageId, ViewId};
 use crate::state::AppState;
-use crate::theme::{ThemePreference, ThemeTokens};
-use crate::views::chat::components::{StatusPillTone, status_presentation, status_tone_color};
+use crate::theme::{ThemePreference, ThemeTokens, layout};
+use crate::views::base::{
+    EmptyState, FilledInput, MenuRow, Tone, Trailing, dialog_sheet, ghost_button, hairline,
+    menu_section_label, soft_badge,
+};
+use crate::views::chat::components::status_presentation;
 
 use super::icons;
 
@@ -20,7 +24,7 @@ pub(crate) struct PaletteItem {
     pub(crate) title: String,
     pub(crate) subtitle: String,
     pub(crate) icon_glyph: &'static Icon,
-    pub(crate) status_tone: Option<StatusPillTone>,
+    pub(crate) status_tone: Option<Tone>,
     pub(crate) action: Action,
 }
 
@@ -56,8 +60,13 @@ pub(crate) fn toggle_command_palette(s: &mut AppState) {
 }
 
 /// Build the floating Command Palette modal overlay when `s.command_palette_open` is true.
-pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
-    if !s.command_palette_open {
+pub fn build_command_palette(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    force_open: bool,
+) -> Option<El> {
+    if !s.command_palette_open && !force_open {
         return None;
     }
 
@@ -78,7 +87,6 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
         .placeholder(placeholder)
         .label("Command palette search")
         .leading_icon(&icons::SEARCH)
-        .width(None)
         .clear_button()
         .on_edit(|s: &mut AppState| &mut s.command_palette_edit)
         .on_change(|s: &mut AppState, _| {
@@ -117,17 +125,15 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
                 close_command_palette(s);
                 s.dispatch_tx(act, tx);
             }
-        })
-        .build(k);
+        });
+    let search_input = FilledInput::new(search_input, &s.command_palette_edit).build(k, t);
 
     let mut list_children: Vec<El> = Vec::new();
     if items.is_empty() {
         list_children.push(
-            el().w_full().px(16.0).py(28.0).center().child(
-                text("No matching actions, threads, or settings.")
-                    .font(t.body)
-                    .color(t.text_muted),
-            ),
+            EmptyState::new("No matching actions, threads, or settings.")
+                .icon(&icons::SEARCH)
+                .build(k, t),
         );
     } else {
         let mut last_section: Option<&'static str> = None;
@@ -135,12 +141,7 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
             if last_section != Some(item.section) {
                 last_section = Some(item.section);
                 list_children.push(
-                    el().key(format!("pal-sec-{}", item.section))
-                        .w_full()
-                        .pt(8.0)
-                        .pb(4.0)
-                        .px(10.0)
-                        .child(text(item.section).font(t.caption).color(t.text_faint)),
+                    menu_section_label(k, t, item.section).key(format!("pal-sec-{}", item.section)),
                 );
             }
             list_children.push(palette_row(item, idx == selected_idx, k, t));
@@ -150,38 +151,31 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
     let footer = row()
         .key("command-palette-footer")
         .w_full()
-        .h(34.0)
-        .px(14.0)
-        .gap(12.0)
+        .h(layout::PANE_HEADER_HEIGHT)
+        .px(layout::SPACE_LG)
+        .gap(layout::SPACE_MD)
         .center_y()
-        .corners([0.0, 0.0, 11.0, 11.0])
-        .continuous_corners()
-        .fill(t.panel_bg)
         .child(
             text("↑↓ navigate · Enter run")
                 .font(t.caption)
                 .color(t.text_faint),
         )
         .child(spacer())
-        .child(Badge::new("Esc close").build(k));
+        .child(soft_badge(k, t, "Esc close"));
 
     let motion = s.motion_tokens();
     let inner = col()
         .w_full()
         .max_h(518.0)
-        .radius(11.0)
-        .continuous_corners()
-        .clip_rounded(11.0)
         .child(
             row()
                 .w_full()
-                .padding(10.0)
-                .gap(8.0)
+                .padding(layout::SPACE_MD)
+                .gap(layout::SPACE_SM)
                 .center_y()
                 .child(el().grow(1.0).child(search_input))
                 .child(
-                    Button::new("Close")
-                        .variant(ButtonVariant::Ghost)
+                    ghost_button("Close")
                         .control_size(ControlSize::Small)
                         .on_press_tx(|s: &mut AppState, _| {
                             close_command_palette(s);
@@ -189,7 +183,7 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
                         .build(k),
                 ),
         )
-        .child(el().w_full().h(1.0).fill(t.border_muted))
+        .child(hairline(t))
         .child(
             k.scroll_bar(
                 col()
@@ -200,28 +194,29 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
                         stick_bottom: false,
                     })
                     .scroll_edge_fade(12.0)
-                    .padding(8.0)
-                    .gap(2.0)
+                    .padding(layout::MENU_PADDING)
+                    .gap(1.0)
                     .children(list_children),
             ),
         )
-        .child(el().w_full().h(1.0).fill(t.border_muted))
+        .child(hairline(t))
         .child(footer);
 
-    let card = k.elevate(
+    let card = dialog_sheet(
+        k,
+        t,
         col()
             .key("command-palette-card")
+            .role("dialog")
+            .label("Command palette")
             .w(580.0)
             .max_h(520.0)
-            .padding(1.0)
-            .radius(crate::theme::layout::RADIUS_XL)
             .continuous_corners()
-            .fill(t.popover_bg)
-            .transition(motion.overlay_card_transition())
-            .motion_intent(motion.overshoot_intent())
             .child(inner),
-        &k.elevation.overlay,
-    );
+    )
+    .fill(t.popover_bg)
+    .transition(motion.overlay_card_transition())
+    .motion_intent(motion.overshoot_intent());
 
     Some(
         col()
@@ -229,7 +224,7 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(t.scrim)
             .pt(76.0)
-            .px(16.0)
+            .px(layout::SPACE_LG)
             .items_center()
             .transition(motion.scrim_transition())
             .modal(true, |s: &mut AppState| {
@@ -239,57 +234,25 @@ pub fn build_command_palette(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<E
     )
 }
 
+/// One palette result: a [`MenuRow`] (two lines when it has a subtitle). The keyboard
+/// highlight holds the pressed wash and shows the Return hint.
 fn palette_row(item: PaletteItem, highlighted: bool, k: &Kit, t: &ThemeTokens) -> El {
     let act = item.action.clone();
-    let icon_color = item
-        .status_tone
-        .map_or(t.text_muted, |tone| status_tone_color(tone, t));
-    let row_bg = if highlighted {
-        t.accent_soft
-    } else {
-        rune::Color::TRANSPARENT
-    };
-
-    let mut text_col = col()
-        .grow(1.0)
-        .shrink()
-        .gap(1.0)
-        .child(text(item.title).font(t.body).color(t.text_base).truncate());
+    let lead = icon(item.icon_glyph, layout::ROW_ICON)
+        .color(item.status_tone.map_or(t.text_base, |tone| tone.ink(t)));
+    let mut r = MenuRow::new(item.title).leading(lead).active(highlighted);
     if !item.subtitle.is_empty() {
-        text_col = text_col.child(
-            text(item.subtitle)
-                .font(t.caption)
-                .color(t.text_muted)
-                .truncate(),
-        );
+        r = r.sublabel(item.subtitle);
     }
-
-    let mut r = row()
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .child(icon(item.icon_glyph, 15.0).color(icon_color))
-        .child(text_col);
     if highlighted {
-        r = r.child(Badge::new("↵").build(k));
+        r = r.trailing(Trailing::Detail("↵".into()));
     }
-
-    k.interactive_with(
-        el().key(item.key)
-            .w_full()
-            .px(10.0)
-            .py(7.0)
-            .radius(7.0)
-            .fill(row_bg)
-            .focusable(true)
-            .on_press_tx(move |s: &mut AppState, tx| {
-                close_command_palette(s);
-                s.dispatch_tx(act.clone(), tx);
-            }),
-        t.hover,
-        t.pressed,
-    )
-    .child(r)
+    r.on_click_tx(move |s: &mut AppState, tx| {
+        close_command_palette(s);
+        s.dispatch_tx(act.clone(), tx);
+    })
+    .build(k, t)
+    .key(item.key)
 }
 
 fn matches_query(query: &str, title: &str, subtitle: &str) -> bool {

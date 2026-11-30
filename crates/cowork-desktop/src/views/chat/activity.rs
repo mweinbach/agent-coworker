@@ -1,33 +1,37 @@
-//! Collapsible activity group timeline, clustered tools, reasoning sections, and native `DiffView` blocks.
+//! The activity trace in the chat feed: one quiet summary line per group of reasoning and tool
+//! steps ("Read 8 files, ran a command, 1 failed ›"), opening onto an outlined card whose
+//! hairline-divided cells are the group's reasoning notes and steps. A step opens in place to its
+//! detail: a command block and output, a read's path and image, an edit's diff, or the tool's
+//! formatted fields, plus its error and raw JSON. Built from `views::base::trace`.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::{
-    Cursor, Direction, El, ImageCache, SurfaceFit, Tx, col, el, icon, memo, row, spacer, text,
-};
+use rune::{Direction, El, ImageCache, SurfaceFit, Tx, col, el, icon, memo, row, spacer, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff, LineKind};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{ControlSize, Kit};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::actions::{Action, ChatAction, ShellAction};
-use crate::state::{
-    AppState, ChatInteraction, FeedItem, FeedMessageRole, ThreadAgentSummary, ToolRunStatus,
+use crate::state::{AppState, ChatInteraction, FeedItem, ThreadAgentSummary, ToolRunStatus};
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::trace::{WORKING_SLOT, trace_font, trace_mono};
+use crate::views::base::{
+    Tone, TraceNote, TraceStep, TraceSummary, command_block, ghost_button, quiet_button,
+    secondary_button, trace_card, trace_detail_text, trace_output,
 };
-use crate::theme::ThemeTokens;
 
 use super::attachments::decode_image_from_uri;
-use super::components::{StatusPillTone, status_pill, timeline_node, tool_state_indicator};
-use super::feed_row::to_chat_citations;
 use super::icons;
 use super::markdown::{MarkdownHooks, desktop_markdown};
 use super::model::{
-    ActivityGroup, ActivityNode, active_child_agent_labels, extract_tool_diff,
-    format_duration_compact, format_tool_card, format_tool_summary, item_is_streaming,
-    middle_truncate_path, parse_reasoning_sections, tool_icon_category, truncate_text,
+    ActivityGroup, ActivityNode, StepKind, active_child_agent_labels, command_line,
+    extract_tool_diff, format_duration_compact, format_tool_card, group_line_stats,
+    image_read_path, item_is_streaming, middle_truncate_path, step_kind, step_object, step_verb,
+    tool_file_path, tool_line_stats, tool_text_output, truncate_text,
 };
 use super::row_version::{
     hash_feed_item_or_rev, node_agents_signature, node_copied_key, node_has_active_diff_state,
@@ -36,6 +40,10 @@ use super::row_version::{
 };
 
 const RAW_JSON_PREVIEW_LIMIT: usize = 12_000;
+/// Characters of command output shown under a command block.
+const OUTPUT_PREVIEW_LIMIT: usize = 8_000;
+/// Reasoning up to this long shows in full by default; longer reasoning starts cut to a line.
+const REASONING_OPEN_CHARS: usize = 400;
 
 /// Context passed into `build_activity_group_card`.
 pub struct ActivityCardContext<'a> {
@@ -53,16 +61,13 @@ pub struct ActivityCardContext<'a> {
 
 fn node_is_streaming(node: &ActivityNode<'_>) -> bool {
     match node {
-        ActivityNode::Reasoning(item) | ActivityNode::ProgressMessage(item) => {
-            item_is_streaming(item)
-        }
+        ActivityNode::Reasoning(item) => item_is_streaming(item),
         ActivityNode::ToolCluster { items, .. } => items.iter().copied().any(item_is_streaming),
     }
 }
 
 fn node_memo_version(
     s: &AppState,
-    group_id: &str,
     pos: (usize, usize),
     node: &ActivityNode<'_>,
     ctx: &ActivityCardContext<'_>,
@@ -73,11 +78,6 @@ fn node_memo_version(
     match node {
         ActivityNode::Reasoning(item) => {
             0u8.hash(&mut h);
-            let rev = resolve_item_rev_by_ptr(ctx.feed, ctx.item_revs, item);
-            hash_feed_item_or_rev(item, rev, &mut h);
-        }
-        ActivityNode::ProgressMessage(item) => {
-            1u8.hash(&mut h);
             let rev = resolve_item_rev_by_ptr(ctx.feed, ctx.item_revs, item);
             hash_feed_item_or_rev(item, rev, &mut h);
         }
@@ -94,7 +94,7 @@ fn node_memo_version(
         }
     }
     node_copied_key(ctx.copied_key, node).hash(&mut h);
-    node_ui_signature(&s.chat_ui, group_id, node).hash(&mut h);
+    node_ui_signature(&s.chat_ui, node).hash(&mut h);
     node_interactions_signature(ctx.pending_interactions, node).hash(&mut h);
     node_agents_signature(ctx.agents, node).hash(&mut h);
     if node_has_math(node) {
@@ -106,7 +106,9 @@ fn node_memo_version(
     h.finish()
 }
 
-/// Renders one collapsible `ActivityGroup` card (either compact live run or completed separator).
+/// Renders one activity group: its summary line and, while open, the trace card of its notes
+/// and steps. A live group leads with the working dots and opens by default, as do groups
+/// with a pending approval or a failed step.
 pub fn build_activity_group_card(
     s: &AppState,
     k: &Kit,
@@ -117,19 +119,13 @@ pub fn build_activity_group_card(
     let default_open = group.is_live || group.has_pending_approval || group.error_count > 0;
     let expanded = s.chat_ui.is_activity_expanded(&group.id, default_open);
 
-    let header = if group.is_live {
-        build_live_group_header(s, k, t, group, expanded, ctx.agents)
-    } else {
-        build_completed_group_header(k, t, group, expanded, ctx.thread_id)
-    };
-
     let mut card = col()
         .key(format!("group:{}", group.id))
         .w_full()
         .min_w(0.0)
         .max_w(768.0)
-        .gap(6.0)
-        .child(header);
+        .gap(layout::SPACE_SM)
+        .child(build_group_summary(s, k, t, group, expanded, ctx));
 
     if expanded && !group.nodes.is_empty() {
         let total_nodes = group.nodes.len();
@@ -139,26 +135,37 @@ pub fn build_activity_group_card(
                 group,
                 ctx.pending_interactions,
             );
-        let mut timeline = col()
-            .key(format!("group-body:{}", group.id))
-            .w_full()
-            .pl(6.0)
-            .gap(2.0);
+        let mut cells = Vec::with_capacity(total_nodes);
         for (idx, node) in group.nodes.iter().enumerate() {
-            let child = if memoize_settled_children
+            let cell = if memoize_settled_children
                 && !node_is_streaming(node)
                 && !node_has_active_diff_state(&s.chat_ui, node, ctx.pending_interactions)
             {
-                let ver = node_memo_version(s, &group.id, (idx, total_nodes), node, ctx);
+                let ver = node_memo_version(s, (idx, total_nodes), node, ctx);
                 memo(format!("{}:node:{idx}", group.id), ver, || {
-                    build_activity_node(s, k, t, &group.id, (idx, total_nodes), node, ctx)
+                    build_activity_node(s, k, t, &group.id, idx, node, ctx)
                 })
             } else {
-                build_activity_node(s, k, t, &group.id, (idx, total_nodes), node, ctx)
+                build_activity_node(s, k, t, &group.id, idx, node, ctx)
             };
-            timeline = timeline.child(child);
+            cells.push(cell);
         }
-        card = card.child(timeline);
+        let motion = s.motion_tokens();
+        let body = trace_card(t, cells)
+            .key(format!("group-body:{}", group.id))
+            .transition(motion.disclosure_body_transition())
+            .motion_intent(motion.overshoot_intent());
+        card = card.child(if group.is_live {
+            // The live card lines up with the summary text, right of the working dots.
+            row()
+                .key(format!("group-body-row:{}", group.id))
+                .w_full()
+                .min_w(0.0)
+                .child(el().w(WORKING_SLOT))
+                .child(col().grow(1.0).min_w(0.0).child(body))
+        } else {
+            body
+        });
     }
 
     if group.is_live {
@@ -168,193 +175,94 @@ pub fn build_activity_group_card(
     }
 }
 
-fn build_live_group_header(
+/// The group's one-line summary: the live phrase with elapsed time while it runs; a lone
+/// step's own line ("Read  default.png"); otherwise the summary sentence. All end with the
+/// group's `+N −N` and a chevron; a failed turn adds Retry.
+fn build_group_summary(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
     group: &ActivityGroup<'_>,
     expanded: bool,
-    agents: &[ThreadAgentSummary],
+    ctx: &ActivityCardContext<'_>,
 ) -> El {
-    let toggle_id = group.id.clone();
-    let elapsed_ms = if group.started_at_ms > 0 {
-        ((s.live_clock_secs() * 1000.0) as i64 - group.started_at_ms).max(0)
+    let (added, removed) = group_line_stats(&group.items);
+    let only_step = (group.tool_count == 1)
+        .then(|| {
+            group
+                .items
+                .iter()
+                .copied()
+                .find(|i| matches!(i, FeedItem::Tool { .. }))
+        })
+        .flatten();
+
+    let mut summary = if group.is_live {
+        let active_agents = active_child_agent_labels(ctx.agents);
+        let phrase = match active_agents.len() {
+            0 => group.current_action.clone(),
+            _ if group.current_action != "Thinking" => group.current_action.clone(),
+            1 => "Running subagent".to_string(),
+            n => format!("Running {n} subagents"),
+        };
+        let elapsed_ms = if group.started_at_ms > 0 {
+            ((s.live_clock_secs() * 1000.0) as i64 - group.started_at_ms).max(0)
+        } else {
+            0
+        };
+        let mut live = TraceSummary::new(phrase).working(true);
+        if elapsed_ms >= 1000 {
+            live = live.meta(format_duration_compact(elapsed_ms));
+        }
+        if !active_agents.is_empty() {
+            live = live.help(active_agents.join(", "));
+        }
+        live
+    } else if let Some(FeedItem::Tool {
+        tool_name,
+        input,
+        status,
+        title,
+        ..
+    }) = only_step
+    {
+        let kind = step_kind(tool_name);
+        let mut line = TraceSummary::new(step_verb(kind, tool_name, *status)).object(
+            step_display_object(kind, tool_name, input, title.as_deref()),
+        );
+        if let Some((word, tone)) = step_status_word(*status, false) {
+            line = line.status(word, tone);
+        }
+        line
     } else {
-        0
-    };
-    let active_agents = active_child_agent_labels(agents);
-    let action_text = if active_agents.is_empty() {
-        group.current_action.clone()
-    } else if active_agents.len() == 1 {
-        format!("{} · {}", group.current_action, active_agents[0])
-    } else {
-        format!(
-            "{} · {} subagents active",
-            group.current_action,
-            active_agents.len()
-        )
+        TraceSummary::new(group.summary_label.clone())
     };
 
-    let mut header = row()
-        .key(format!("group-hdr:{}", group.id))
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .px(12.0)
-        .py(8.0)
-        .radius(10.0)
-        .fill(k.alpha(t.elevated_bg, 0.72))
-        .focusable(true)
-        .border(
-            1.0,
-            if group.has_pending_approval {
-                k.alpha(t.danger, 0.45)
+    if !group.is_live {
+        let duration_ms = (group.ended_at_ms - group.started_at_ms).max(0);
+        if group.is_retryable {
+            summary = summary.help(if duration_ms >= 1000 {
+                format!(
+                    "Couldn't finish after {}",
+                    format_duration_compact(duration_ms)
+                )
             } else {
-                t.border_muted
-            },
-        )
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .expanded(expanded)
-        .label(action_text.clone())
-        .on_press(move |s: &mut AppState| s.chat_ui.toggle_activity(&toggle_id, expanded))
-        .child(icon(&icons::CLOCK, 13.0).color(t.accent))
-        .child(
-            text(action_text)
-                .font(k.ty.small_medium)
-                .color(t.text_base)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    header = k.interactive_with(header, t.elevated_bg, t.pressed);
-
+                "Couldn't finish".to_string()
+            });
+        } else if group.started_at_ms > 0 && duration_ms >= 1000 {
+            summary = summary.help(format!(
+                "Worked for {}",
+                format_duration_compact(duration_ms)
+            ));
+        }
+    }
     if group.has_pending_approval {
-        header = header.child(status_pill(k, t, "Needs review", StatusPillTone::Danger));
+        summary = summary.status("Needs review", Tone::Danger);
     }
-    if group.tool_count > 0 {
-        header = header.child(status_pill(
-            k,
-            t,
-            format!(
-                "{} {}",
-                group.tool_count,
-                if group.tool_count == 1 {
-                    "step"
-                } else {
-                    "steps"
-                }
-            ),
-            StatusPillTone::Neutral,
-        ));
-    }
-    if elapsed_ms >= 1000 {
-        header = header.child(
-            text(format_duration_compact(elapsed_ms))
-                .font(k.ty.text_xsmall)
-                .color(t.text_faint),
-        );
-    }
-    header.child(
-        crate::views::disclosure_chevron(
-            &icons::CHEVRON_RIGHT,
-            expanded,
-            13.0,
-            k.motion.disclosure,
-        )
-        .color(t.text_muted),
-    )
-}
-
-fn build_completed_group_header(
-    k: &Kit,
-    t: &ThemeTokens,
-    group: &ActivityGroup<'_>,
-    expanded: bool,
-    thread_id: &str,
-) -> El {
-    let toggle_id = group.id.clone();
-    let duration_ms = (group.ended_at_ms - group.started_at_ms).max(0);
-    let dur_str = (group.started_at_ms > 0 && duration_ms >= 1000)
-        .then(|| format_duration_compact(duration_ms));
-
-    let label = if group.is_retryable {
-        match &dur_str {
-            Some(d) => format!("Couldn't finish after {d}"),
-            None => "Couldn't finish".to_string(),
-        }
-    } else if group.summary_label.trim().is_empty() {
-        match &dur_str {
-            Some(d) => format!("Worked for {d}"),
-            None => "Activity".to_string(),
-        }
-    } else if let Some(d) = &dur_str {
-        format!("{} · {d}", group.summary_label)
-    } else {
-        group.summary_label.clone()
-    };
-
-    let mut trigger = row()
-        .key(format!("group-hdr:{}", group.id))
-        .items_center()
-        .gap(5.0)
-        .px(6.0)
-        .py(3.0)
-        .radius(6.0)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .expanded(expanded)
-        .label(label.clone())
-        .on_press(move |s: &mut AppState| s.chat_ui.toggle_activity(&toggle_id, expanded));
     if group.is_retryable {
-        trigger = trigger.child(icon(&icons::ALERT, 12.0).color(t.danger));
-    }
-    let trigger = trigger
-        .child(
-            text(label)
-                .font(k.ty.small_medium)
-                .color(if group.is_retryable {
-                    t.danger
-                } else {
-                    t.text_muted
-                }),
-        )
-        .child(
-            crate::views::disclosure_chevron(
-                &icons::CHEVRON_RIGHT,
-                expanded,
-                12.0,
-                k.motion.disclosure,
-            )
-            .color(t.text_faint),
-        );
-    let trigger = k.interactive_with(trigger, t.hover, t.pressed);
-
-    let mut bar = row().w_full().items_center().gap(8.0).child(trigger);
-
-    if group.error_count > 0 && !group.is_retryable {
-        bar = bar.child(status_pill(
-            k,
-            t,
-            format!(
-                "{} {}",
-                group.error_count,
-                if group.error_count == 1 {
-                    "error"
-                } else {
-                    "errors"
-                }
-            ),
-            StatusPillTone::Danger,
-        ));
-    }
-
-    if group.is_retryable {
-        let retry_tid = thread_id.to_string();
-        bar = bar.child(
-            Button::new("Retry")
-                .variant(ButtonVariant::Outline)
+        let retry_tid = ctx.thread_id.to_string();
+        summary = summary.trailing(
+            secondary_button("Retry")
                 .control_size(ControlSize::Small)
                 .icon(&icons::ROTATE_CCW)
                 .on_press(move |s: &mut AppState| {
@@ -367,7 +275,13 @@ fn build_completed_group_header(
         );
     }
 
-    bar
+    let toggle_id = group.id.clone();
+    summary
+        .diff_stat(added, removed)
+        .open(expanded)
+        .on_toggle(move |s: &mut AppState| s.chat_ui.toggle_activity(&toggle_id, expanded))
+        .build(k, t)
+        .key(format!("group-hdr:{}", group.id))
 }
 
 fn build_activity_node(
@@ -375,61 +289,45 @@ fn build_activity_node(
     k: &Kit,
     t: &ThemeTokens,
     group_id: &str,
-    pos: (usize, usize),
+    node_idx: usize,
     node: &ActivityNode<'_>,
     ctx: &ActivityCardContext<'_>,
 ) -> El {
-    let (node_idx, total_nodes) = pos;
-    let is_last = node_idx + 1 == total_nodes;
-    match node {
-        ActivityNode::Reasoning(item) => {
-            let content = build_reasoning_node(s, k, t, item, ctx);
-            timeline_node(
-                k,
-                t,
-                icon(&icons::BRAIN, 11.0).color(t.text_muted),
-                is_last,
-                content,
-            )
-            .key(format!("{group_id}:node:{node_idx}"))
+    let cell = match node {
+        ActivityNode::Reasoning(item) => build_reasoning_cell(s, k, t, item, ctx),
+        ActivityNode::ToolCluster { items, .. } => {
+            let mut steps = items.iter().map(|item| build_step_cell(s, k, t, item, ctx));
+            match (steps.next(), items.len()) {
+                (Some(only), 1) => only,
+                (first, _) => col().w_full().children(first).children(steps).gap(0.0),
+            }
         }
-        ActivityNode::ProgressMessage(item) => {
-            let content = build_progress_note_node(s, k, t, item, ctx);
-            timeline_node(
-                k,
-                t,
-                icon(&icons::LIGHTBULB, 11.0).color(t.text_muted),
-                is_last,
-                content,
-            )
-            .key(format!("{group_id}:node:{node_idx}"))
-        }
-        ActivityNode::ToolCluster {
-            cluster_id,
-            title,
-            items,
-        } => {
-            let first_tool_name = items
-                .first()
-                .and_then(|item| match item {
-                    FeedItem::Tool { tool_name, .. } => Some(tool_name.as_str()),
-                    _ => None,
-                })
-                .unwrap_or("tool");
-            let dot = icon(icons::tool_icon(tool_icon_category(first_tool_name)), 11.0)
-                .color(t.text_muted);
+    };
+    cell.key(format!("{group_id}:node:{node_idx}"))
+}
 
-            let content = if items.len() == 1 {
-                build_tool_card(s, k, t, items[0], ctx)
-            } else {
-                build_tool_cluster_card(s, k, t, group_id, cluster_id, title, items, ctx)
-            };
-            timeline_node(k, t, dot, is_last, content).key(format!("{group_id}:node:{node_idx}"))
-        }
+/// Tokens whose base ink is the muted ink, so reasoning markdown reads as quiet thinking.
+fn muted_tokens(t: &ThemeTokens) -> ThemeTokens {
+    ThemeTokens {
+        text_base: t.text_muted,
+        ..*t
     }
 }
 
-fn build_reasoning_node(
+/// The first line of reasoning with inline emphasis markers dropped, for its cut-down row.
+fn reasoning_first_line(content: &str) -> String {
+    let line = content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    line.trim_start_matches('#')
+        .trim()
+        .replace("**", "")
+        .replace("__", "")
+}
+
+fn build_reasoning_cell(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
@@ -446,352 +344,367 @@ fn build_reasoning_node(
     else {
         return col().w_full();
     };
-
-    let sections = parse_reasoning_sections(content);
-    let md_hooks = activity_markdown_hooks(s, ctx.copied_key);
-
-    if sections.len() <= 1 {
-        let heading = sections
-            .first()
-            .map(|sec| sec.title.as_str())
-            .filter(|t| !t.is_empty())
-            .unwrap_or(if mode.is_empty() {
+    let default_open = *streaming || content.chars().count() <= REASONING_OPEN_CHARS;
+    let open = s.chat_ui.is_reasoning_open(id, default_open);
+    let body = if content.trim().is_empty() {
+        text(
+            if mode.is_empty() {
                 "Thinking"
             } else {
                 mode.as_str()
-            });
-        let body_src = sections
-            .first()
-            .map(|sec| sec.body.as_str())
-            .unwrap_or(content.as_str());
-
-        let mut card = col()
-            .key(format!("reason:{id}"))
+            }
+            .to_string(),
+        )
+        .font(trace_font(t))
+        .color(t.text_muted)
+    } else if open {
+        let quiet = muted_tokens(t);
+        desktop_markdown(
+            k,
+            &quiet,
+            content,
+            &format!("reason:{id}"),
+            false,
+            *streaming,
+            s.effective_reduce_motion(),
+            ctx.workspace_id,
+            ctx.workspace_path,
+            &[],
+            ctx.external_cache.clone(),
+            activity_markdown_hooks(s, ctx.copied_key),
+        )
+    } else {
+        text(reasoning_first_line(content))
+            .font(trace_font(t))
+            .color(t.text_muted)
+            .truncate()
             .w_full()
-            .gap(8.0)
-            .px(12.0)
-            .py(10.0)
-            .radius(10.0)
-            .fill(t.card_bg)
-            .border(1.0, t.border_muted)
-            .child(
-                text(heading.to_string())
-                    .font(k.ty.small_medium)
-                    .color(t.text_base),
-            );
-        if !body_src.trim().is_empty() {
-            card = card.child(desktop_markdown(
-                k,
-                t,
-                body_src,
-                &format!("reason:{id}"),
-                true,
-                *streaming,
-                s.effective_reduce_motion(),
-                ctx.workspace_id,
-                ctx.workspace_path,
-                &[],
-                ctx.external_cache.clone(),
-                md_hooks,
-            ));
-        }
-        return card;
-    }
-
-    let mut stack = col().key(format!("reason:{id}")).w_full().gap(6.0);
-    let total = sections.len();
-    for (idx, sec) in sections.iter().enumerate() {
-        let sec_key = format!("reason:{id}:{idx}");
-        let is_open = (*streaming && idx + 1 == total)
-            || s.chat_ui.expanded_reasoning_sections.contains(&sec_key);
-        let toggle_key = sec_key.clone();
-
-        let trigger = row()
-            .w_full()
-            .items_center()
-            .gap(7.0)
-            .px(12.0)
-            .py(9.0)
-            .radius(10.0)
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .role("button")
-            .expanded(is_open)
-            .label(sec.title.clone())
-            .on_press(move |s: &mut AppState| {
-                if !s.chat_ui.expanded_reasoning_sections.remove(&toggle_key) {
-                    s.chat_ui
-                        .expanded_reasoning_sections
-                        .insert(toggle_key.clone());
-                }
-            })
-            .child(
-                crate::views::disclosure_chevron(
-                    &icons::CHEVRON_RIGHT,
-                    is_open,
-                    12.0,
-                    k.motion.disclosure,
-                )
-                .color(t.text_faint),
-            )
-            .child(
-                text(sec.title.clone())
-                    .font(k.ty.small_medium)
-                    .color(t.text_base)
-                    .truncate()
-                    .grow(1.0),
-            );
-        let trigger = k.interactive_with(trigger, t.hover, t.pressed);
-
-        let mut sec_col = col()
-            .key(sec_key.clone())
-            .w_full()
-            .radius(10.0)
-            .fill(t.card_bg)
-            .border(1.0, t.border_muted)
-            .clip_rounded(10.0)
-            .child(trigger);
-        if is_open && !sec.body.trim().is_empty() {
-            let motion = s.motion_tokens();
-            sec_col = sec_col.child(
-                col()
-                    .key(format!("{sec_key}:body"))
-                    .w_full()
-                    .px(12.0)
-                    .pb(10.0)
-                    .pl(31.0)
-                    .transition(motion.disclosure_body_transition())
-                    .motion_intent(motion.overshoot_intent())
-                    .child(desktop_markdown(
-                        k,
-                        t,
-                        &sec.body,
-                        &sec_key,
-                        true,
-                        *streaming && idx + 1 == total,
-                        s.effective_reduce_motion(),
-                        ctx.workspace_id,
-                        ctx.workspace_path,
-                        &[],
-                        ctx.external_cache.clone(),
-                        md_hooks.clone(),
-                    )),
-            );
-        }
-        stack = stack.child(sec_col);
-    }
-    stack
+            .min_w(0.0)
+    };
+    let toggle_id = id.clone();
+    TraceNote::new(col().key(format!("reason:{id}")).w_full().child(body))
+        .open(open)
+        .label(if mode.is_empty() {
+            "Thinking"
+        } else {
+            mode.as_str()
+        })
+        .on_toggle(move |s: &mut AppState| s.chat_ui.toggle_reasoning(&toggle_id, open))
+        .build(k, t)
 }
 
-fn build_progress_note_node(
+/// The status word after a step's object, if any: failures and denials in danger ink, a
+/// pending approval as "Review".
+fn step_status_word(
+    status: ToolRunStatus,
+    awaiting_approval: bool,
+) -> Option<(&'static str, Tone)> {
+    if awaiting_approval {
+        return Some(("Review", Tone::Danger));
+    }
+    match status {
+        ToolRunStatus::Failed => Some(("Failed", Tone::Danger)),
+        ToolRunStatus::Declined => Some(("Denied", Tone::Danger)),
+        _ => None,
+    }
+}
+
+/// A step's object, falling back to the tool's own title for tools whose input names nothing.
+fn step_display_object(
+    kind: StepKind,
+    tool_name: &str,
+    input: &Value,
+    title: Option<&str>,
+) -> String {
+    let object = step_object(kind, tool_name, input);
+    if object.is_empty() && matches!(kind, StepKind::Other | StepKind::Subagent) {
+        title.unwrap_or_default().to_string()
+    } else {
+        object
+    }
+}
+
+fn build_step_cell(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
     item: &FeedItem,
     ctx: &ActivityCardContext<'_>,
 ) -> El {
-    let FeedItem::Message {
+    let FeedItem::Tool {
         id,
-        role: FeedMessageRole::Assistant,
-        content,
-        citations,
-        streaming,
+        tool_name,
+        title,
+        status,
+        input,
+        output,
+        diff,
+        timestamp_ms,
+        completed_at_ms,
         ..
     } = item
     else {
         return col().w_full();
     };
-    let chat_citations = to_chat_citations(citations);
-    col()
-        .key(format!("prog:{id}"))
-        .w_full()
-        .px(10.0)
-        .py(6.0)
-        .radius(8.0)
-        .fill(k.alpha(t.elevated_bg, 0.35))
-        .child(desktop_markdown(
-            k,
-            t,
-            content,
-            &format!("prog:{id}"),
-            true,
-            *streaming,
-            s.effective_reduce_motion(),
-            ctx.workspace_id,
-            ctx.workspace_path,
-            &chat_citations,
-            ctx.external_cache.clone(),
-            activity_markdown_hooks(s, ctx.copied_key),
-        ))
+
+    let kind = step_kind(tool_name);
+    let awaiting_approval = ctx.pending_interactions.iter().any(|p| match p {
+        ChatInteraction::CommandApproval { item_id, .. }
+        | ChatInteraction::FileChangeApproval { item_id, .. } => item_id == id,
+        ChatInteraction::UserInput { .. } => false,
+    });
+    let default_open = awaiting_approval || matches!(status, ToolRunStatus::Failed);
+    let expanded = s.chat_ui.is_tool_expanded(id, default_open);
+    let agent_ref = extract_child_agent_ref(tool_name, input, output.as_ref(), ctx.agents);
+
+    let mut object = step_display_object(kind, tool_name, input, title.as_deref());
+    // A subagent reads as its title when the thread knows it, else as its task.
+    if let Some((_, Some(agent_title))) = &agent_ref
+        && (object.is_empty() || kind == StepKind::Subagent)
+    {
+        object = agent_title.clone();
+    }
+    let (added, removed) =
+        tool_line_stats(tool_name, input, output.as_ref(), diff.as_deref()).unwrap_or_default();
+
+    let mut step = TraceStep::new(step_verb(kind, tool_name, *status))
+        .object(object)
+        .diff_stat(added, removed);
+    if let Some((word, tone)) = step_status_word(*status, awaiting_approval) {
+        step = step.status(word, tone);
+    }
+    if let Some(end_ms) = completed_at_ms
+        && *timestamp_ms > 0
+        && *end_ms > *timestamp_ms
+        && end_ms - timestamp_ms >= 500
+    {
+        step = step.help(format!(
+            "Took {}",
+            format_duration_compact(end_ms - timestamp_ms)
+        ));
+    }
+
+    step = match agent_ref {
+        // A subagent step opens the subagent's own detail view.
+        Some((agent_id, agent_title)) if !expanded => {
+            step.opens().on_toggle(move |s: &mut AppState| {
+                s.dispatch(Action::Shell(ShellAction::SetContextSidebarOpen(false)));
+                s.dispatch(Action::Chat(ChatAction::OpenAgentViewer {
+                    agent_id: agent_id.clone(),
+                    title: agent_title.clone(),
+                }));
+            })
+        }
+        _ => {
+            let toggle_id = id.clone();
+            let toggle_thread_id = ctx.thread_id.to_string();
+            step = step.open(expanded).on_toggle(move |s: &mut AppState| {
+                s.chat_ui.toggle_tool(&toggle_id, expanded);
+                if !expanded {
+                    ensure_tool_diff_state_loaded(s, &toggle_thread_id, &toggle_id);
+                }
+            });
+            if expanded {
+                step.body(build_step_body(s, k, t, kind, item, ctx))
+            } else {
+                step
+            }
+        }
+    };
+    step.build(k, t).key(format!("tool:{id}"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_tool_cluster_card(
+/// What an opened step shows in its cell: its error, then by kind a command block and output, a
+/// read's path and image, an edit's diff, or the tool's formatted fields; then any images the
+/// tool returned, a truncation note, and the raw JSON disclosure.
+fn build_step_body(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
-    group_id: &str,
-    cluster_id: &str,
-    title: &str,
-    items: &[&FeedItem],
+    kind: StepKind,
+    item: &FeedItem,
     ctx: &ActivityCardContext<'_>,
 ) -> El {
-    let cluster_key = format!("{group_id}:{cluster_id}");
-    let expanded = s.chat_ui.expanded_tool_clusters.contains(&cluster_key);
-    let any_running = items.iter().any(|item| {
-        matches!(
-            item,
-            FeedItem::Tool {
-                status: ToolRunStatus::Pending | ToolRunStatus::Running,
-                ..
+    let FeedItem::Tool {
+        id,
+        tool_name,
+        status,
+        input,
+        output,
+        error,
+        diff,
+        output_truncated,
+        ..
+    } = item
+    else {
+        return col().w_full();
+    };
+    let formatted = format_tool_card(tool_name, input, output.as_ref(), error.as_deref(), *status);
+    let motion = s.motion_tokens();
+    let mut body = col()
+        .key(format!("tool-details:{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .transition(motion.disclosure_body_transition())
+        .motion_intent(motion.overshoot_intent());
+
+    if let Some(err_msg) = error.as_deref().filter(|e| !e.trim().is_empty()) {
+        body = body.child(
+            row()
+                .key("error")
+                .w_full()
+                .items_start()
+                .gap(layout::SPACE_SM)
+                .child(icon(&icons::ALERT, 14.0).color(t.danger).mt(3.0))
+                .child(
+                    text(err_msg.trim().to_string())
+                        .font(trace_font(t))
+                        .color(t.danger)
+                        .wrap()
+                        .selectable(true)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    let mut skip: Vec<&str> = vec!["Error"];
+    let mut images_shown = false;
+    match kind {
+        StepKind::Command => {
+            if let Some(cmd) = command_line(input) {
+                body = body.child(command_block(k, t, &cmd));
             }
-        )
-    });
-    let fail_count = items
+            if let Some(out) = output.as_ref().and_then(tool_text_output) {
+                body = body.child(trace_output(t, truncate_text(&out, OUTPUT_PREVIEW_LIMIT)));
+            }
+            let meta: Vec<String> = formatted
+                .details
+                .iter()
+                .filter(|(label, _)| matches!(label.as_str(), "Exit code" | "Directory"))
+                .map(|(label, value)| format!("{label} {value}"))
+                .collect();
+            if !meta.is_empty() {
+                body = body.child(
+                    text(meta.join(" · "))
+                        .font(t.ui_small)
+                        .color(t.text_muted)
+                        .truncate()
+                        .w_full(),
+                );
+            }
+            skip.extend(["Command", "Exit code", "Directory"]);
+        }
+        StepKind::Read => {
+            if let Some(path) = tool_file_path(input) {
+                body = body.child(trace_detail_text(t, middle_truncate_path(path, 160)));
+            }
+            if let Some(images) = build_native_tool_images(
+                output.as_ref(),
+                ctx.workspace_path,
+                ctx.external_cache.as_deref(),
+                t,
+                &format!("tool:{id}"),
+            ) {
+                body = body.child(images);
+                images_shown = true;
+            } else if let Some(path) = image_read_path(tool_name, input)
+                && let Some(img) =
+                    decode_image_from_uri(path, ctx.workspace_path, ctx.external_cache.as_deref())
+            {
+                body = body.child(image_frame(t, &img, path));
+                images_shown = true;
+            }
+            skip.push("Path");
+        }
+        StepKind::Edit | StepKind::Create => {
+            skip.push("File");
+        }
+        _ => {}
+    }
+
+    let detail_rows: Vec<El> = formatted
+        .details
         .iter()
-        .filter(|item| {
-            matches!(
-                item,
-                FeedItem::Tool {
-                    status: ToolRunStatus::Failed,
-                    ..
-                }
-            )
+        .enumerate()
+        .filter(|(_, (label, _))| !skip.contains(&label.as_str()))
+        .map(|(d_idx, (label, value))| {
+            row()
+                .key(format!("tool:{id}:det:{d_idx}"))
+                .w_full()
+                .items_start()
+                .gap(layout::SPACE_MD)
+                .child(
+                    text(label.clone())
+                        .font(trace_font(t))
+                        .color(t.text_muted)
+                        .w(104.0)
+                        .shrink(),
+                )
+                .child(
+                    text(value.clone())
+                        .dir(Direction::Ltr)
+                        .font(trace_mono(t))
+                        .color(t.text_base)
+                        .wrap_anywhere()
+                        .selectable(true)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
         })
-        .count();
+        .collect();
+    if !detail_rows.is_empty() {
+        body = body.child(col().w_full().gap(6.0).children(detail_rows));
+    }
 
-    let status_pill_el = if fail_count > 0 {
-        Some(status_pill(
-            k,
+    if !images_shown
+        && let Some(images_node) = build_native_tool_images(
+            output.as_ref(),
+            ctx.workspace_path,
+            ctx.external_cache.as_deref(),
             t,
-            format!("{fail_count} failed"),
-            StatusPillTone::Danger,
-        ))
-    } else if any_running {
-        Some(status_pill(k, t, "Running", StatusPillTone::Accent))
-    } else {
-        None
-    };
-
-    let preview_lines: Vec<String> = if expanded {
-        Vec::new()
-    } else {
-        items
-            .iter()
-            .rev()
-            .take(2)
-            .filter_map(|item| match item {
-                FeedItem::Tool {
-                    tool_name,
-                    input,
-                    status,
-                    ..
-                } => {
-                    let (_, subtitle) = format_tool_summary(tool_name, input, *status);
-                    (!subtitle.is_empty()).then_some(subtitle)
-                }
-                _ => None,
-            })
-            .collect()
-    };
-
-    let toggle_key = cluster_key.clone();
-
-    let mut hdr = row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .child(
-            text(title.to_string())
-                .font(k.ty.small_medium)
-                .color(t.text_base),
+            &format!("tool:{id}"),
         )
-        .child(status_pill(
-            k,
-            t,
-            format!("×{}", items.len()),
-            StatusPillTone::Neutral,
-        ))
-        .child(spacer());
-    if let Some(pill) = status_pill_el {
-        hdr = hdr.child(pill);
-    }
-    hdr = hdr.child(
-        crate::views::disclosure_chevron(
-            &icons::CHEVRON_RIGHT,
-            expanded,
-            12.0,
-            k.motion.disclosure,
-        )
-        .color(t.text_faint),
-    );
-
-    let trigger = col()
-        .w_full()
-        .gap(3.0)
-        .px(8.0)
-        .py(5.0)
-        .radius(7.0)
-        .fill(if fail_count > 0 {
-            k.alpha(t.danger, 0.08)
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .hover(t.hover)
-        .border(
-            1.0,
-            if fail_count > 0 {
-                k.alpha(t.danger, 0.35)
-            } else {
-                rune::Color::TRANSPARENT
-            },
-        )
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .expanded(expanded)
-        .label(format!("{title} ×{}", items.len()))
-        .on_press(move |s: &mut AppState| {
-            if !s.chat_ui.expanded_tool_clusters.remove(&toggle_key) {
-                s.chat_ui.expanded_tool_clusters.insert(toggle_key.clone());
-            }
-        })
-        .child(hdr);
-    let mut trigger = k.interactive_with(trigger, t.hover, t.pressed);
-
-    if !expanded && !preview_lines.is_empty() {
-        for preview in preview_lines {
-            trigger = trigger.child(
-                // Elide by width at layout time instead of clipping to a character count, so
-                // wide and narrow panes each keep as much of the preview as fits.
-                text(preview)
-                    .font(k.ty.text_xsmall)
-                    .color(t.text_muted)
-                    .truncate()
-                    .w_full(),
-            );
-        }
+    {
+        body = body.child(images_node);
     }
 
-    let mut container = col()
-        .key(cluster_key.clone())
-        .w_full()
-        .gap(6.0)
-        .child(trigger);
-    if expanded {
-        let motion = s.motion_tokens();
-        let mut nested = col()
-            .key(format!("{cluster_key}:body"))
-            .w_full()
-            .pl(8.0)
-            .gap(6.0)
-            .transition(motion.disclosure_body_transition())
-            .motion_intent(motion.overshoot_intent());
-        for item in items {
-            nested = nested.child(build_tool_card(s, k, t, item, ctx));
-        }
-        container = container.child(nested);
+    if *output_truncated {
+        body = body.child(text("Output truncated").font(t.ui_small).color(t.warning));
     }
-    container
+
+    if s.chat_ui.tool_diff_states.contains_key(id) {
+        body = body.child(build_diff_section_interactive(s, k, t, id));
+    } else if let Some(files) =
+        extract_tool_diff(tool_name, input, output.as_ref(), diff.as_deref())
+    {
+        body = body.child(build_diff_section_preview(k, t, id, &files));
+    }
+
+    body.child(build_raw_io_section(
+        s,
+        k,
+        t,
+        id,
+        input,
+        output.as_ref(),
+        ctx.copied_key,
+    ))
+}
+
+/// A decoded image in the trace: bordered, rounded, at most 420 pt wide.
+fn image_frame(t: &ThemeTokens, img: &rune::Image, label: &str) -> El {
+    let natural_w = img.size().map(|[w, _]| w as f32).unwrap_or(320.0);
+    el().role("image")
+        .label(label)
+        .w_full()
+        .max_w(natural_w.min(420.0))
+        .max_h(280.0)
+        .pixels_fit(img.pixels(), SurfaceFit::Fit)
+        .radius(layout::RADIUS_MD)
+        .clip_rounded(layout::RADIUS_MD)
+        .border(1.0, t.border_muted)
 }
 
 fn build_native_tool_images(
@@ -835,16 +748,7 @@ fn build_native_tool_images(
             .and_then(Value::as_str)
             .unwrap_or("Search image");
         let frame = if let Some(img) = decode_image_from_uri(&src, workspace_path, external_cache) {
-            let natural_w = img.size().map(|[w, _]| w as f32).unwrap_or(320.0);
-            el().role("image")
-                .label(label)
-                .w_full()
-                .max_w(natural_w.min(420.0))
-                .max_h(220.0)
-                .pixels_fit(img.pixels(), SurfaceFit::Fit)
-                .radius(8.0)
-                .clip_rounded(8.0)
-                .border(1.0, t.border_muted)
+            image_frame(t, &img, label)
         } else {
             row()
                 .w_full()
@@ -852,12 +756,12 @@ fn build_native_tool_images(
                 .gap(6.0)
                 .px(8.0)
                 .py(7.0)
-                .radius(8.0)
-                .fill(t.elevated_bg)
+                .radius(layout::RADIUS_MD)
+                .fill(t.fill_soft)
                 .child(icon(&icons::IMAGE, 13.0).color(t.text_faint))
                 .child(
                     text(format!("Image unavailable: {label}"))
-                        .font(t.caption)
+                        .font(t.ui_small)
                         .color(t.text_muted)
                         .truncate(),
                 )
@@ -870,7 +774,7 @@ fn build_native_tool_images(
         if label != "Search image" {
             cell = cell.child(
                 text(label.to_string())
-                    .font(t.caption)
+                    .font(t.ui_small)
                     .color(t.text_muted)
                     .truncate(),
             );
@@ -879,270 +783,6 @@ fn build_native_tool_images(
         rendered += 1;
     }
     (rendered > 0).then_some(wrap)
-}
-
-fn build_tool_card(
-    s: &AppState,
-    k: &Kit,
-    t: &ThemeTokens,
-    item: &FeedItem,
-    ctx: &ActivityCardContext<'_>,
-) -> El {
-    let FeedItem::Tool {
-        id,
-        tool_name,
-        title,
-        status,
-        input,
-        output,
-        error,
-        diff,
-        timestamp_ms,
-        completed_at_ms,
-        output_truncated,
-        ..
-    } = item
-    else {
-        return col().w_full();
-    };
-
-    let formatted = format_tool_card(tool_name, input, output.as_ref(), error.as_deref(), *status);
-    let awaiting_approval = ctx.pending_interactions.iter().any(|p| match p {
-        ChatInteraction::CommandApproval { item_id, .. }
-        | ChatInteraction::FileChangeApproval { item_id, .. } => item_id == id,
-        ChatInteraction::UserInput { .. } => false,
-    });
-
-    let default_open = awaiting_approval || matches!(status, ToolRunStatus::Failed);
-    let expanded = s.chat_ui.is_tool_expanded(id, default_open);
-
-    let display_subtitle = if !formatted.subtitle.is_empty() {
-        formatted.subtitle.clone()
-    } else {
-        title.clone().unwrap_or_default()
-    };
-
-    let toggle_id = id.clone();
-    let toggle_thread_id = ctx.thread_id.to_string();
-
-    let attention = awaiting_approval || matches!(status, ToolRunStatus::Failed);
-    let mut hdr = row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .px(8.0)
-        .py(5.0)
-        .radius(7.0)
-        .fill(if attention {
-            k.alpha(t.danger, 0.08)
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .focusable(true)
-        .border(
-            1.0,
-            if attention {
-                k.alpha(t.danger, 0.4)
-            } else {
-                rune::Color::TRANSPARENT
-            },
-        )
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .expanded(expanded)
-        .label(formatted.title.clone())
-        .on_press(move |s: &mut AppState| {
-            s.chat_ui.toggle_tool(&toggle_id, expanded);
-            if !expanded {
-                ensure_tool_diff_state_loaded(s, &toggle_thread_id, &toggle_id);
-            }
-        })
-        .child(
-            text(formatted.title.clone())
-                .font(k.ty.small_medium)
-                .color(t.text_base),
-        );
-    hdr = k.interactive_with(hdr, t.hover, t.pressed);
-
-    if !display_subtitle.is_empty() {
-        hdr = hdr.child(
-            // Keep both ends of a long path or command: the middle is elided at layout width.
-            text(display_subtitle)
-                .font(k.ty.text_xsmall)
-                .color(t.text_muted)
-                .truncate_middle()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    } else {
-        hdr = hdr.child(spacer());
-    }
-
-    if let Some((agent_id, agent_title)) =
-        extract_child_agent_ref(tool_name, input, output.as_ref(), ctx.agents)
-    {
-        let open_id = agent_id;
-        let open_title = agent_title;
-        hdr = hdr.child(
-            Button::new("Inspect")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .icon(&icons::BOT)
-                .on_press(move |s: &mut AppState| {
-                    s.dispatch(Action::Shell(ShellAction::SetContextSidebarOpen(false)));
-                    s.dispatch(Action::Chat(ChatAction::OpenAgentViewer {
-                        agent_id: open_id.clone(),
-                        title: open_title.clone(),
-                    }));
-                })
-                .build(k)
-                .key(format!("tool-agent:{id}")),
-        );
-    }
-
-    if let Some(ind) = tool_state_indicator(k, t, *status, awaiting_approval) {
-        hdr = hdr.child(ind);
-    }
-
-    if let Some(end_ms) = completed_at_ms
-        && *timestamp_ms > 0
-        && *end_ms > *timestamp_ms
-    {
-        let dur_ms = end_ms - *timestamp_ms;
-        if dur_ms >= 500 {
-            hdr = hdr.child(
-                text(format_duration_compact(dur_ms))
-                    .font(k.ty.text_xsmall)
-                    .color(t.text_faint),
-            );
-        }
-    }
-
-    hdr = hdr.child(
-        crate::views::disclosure_chevron(
-            &icons::CHEVRON_RIGHT,
-            expanded,
-            12.0,
-            k.motion.disclosure,
-        )
-        .color(t.text_faint),
-    );
-
-    let mut card = col()
-        .key(format!("tool:{id}"))
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .child(hdr);
-
-    if expanded {
-        let motion = s.motion_tokens();
-        let mut details_col = col()
-            .key(format!("tool-details:{id}"))
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .px(12.0)
-            .py(10.0)
-            .radius(8.0)
-            .fill(t.card_bg)
-            .border(1.0, t.border_muted)
-            .border_layout()
-            .clip_rounded(8.0)
-            .transition(motion.disclosure_body_transition())
-            .motion_intent(motion.overshoot_intent());
-
-        if let Some(err_msg) = error.as_deref().filter(|e| !e.trim().is_empty()) {
-            details_col = details_col.child(
-                row()
-                    .w_full()
-                    .items_start()
-                    .gap(8.0)
-                    .px(10.0)
-                    .py(8.0)
-                    .radius(8.0)
-                    .fill(k.alpha(t.danger, 0.10))
-                    .border(1.0, k.alpha(t.danger, 0.25))
-                    .child(icon(&icons::ALERT, 13.0).color(t.danger).mt(2.0))
-                    .child(
-                        text(err_msg.to_string())
-                            .font(k.ty.text_xsmall)
-                            .color(t.text_base)
-                            .wrap()
-                            .selectable(true)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    ),
-            );
-        }
-
-        for (d_idx, (label, value)) in formatted.details.iter().enumerate() {
-            details_col = details_col.child(
-                row()
-                    .key(format!("tool:{id}:det:{d_idx}"))
-                    .w_full()
-                    .items_start()
-                    .gap(10.0)
-                    .child(
-                        text(label.clone())
-                            .font(k.ty.small_medium)
-                            .color(t.text_faint)
-                            .w(88.0),
-                    )
-                    .child(
-                        text(value.clone())
-                            .dir(Direction::Ltr)
-                            .font(k.ty.mono)
-                            .color(t.text_base)
-                            .wrap_anywhere()
-                            .selectable(true)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    ),
-            );
-        }
-
-        if let Some(images_node) = build_native_tool_images(
-            output.as_ref(),
-            ctx.workspace_path,
-            ctx.external_cache.as_deref(),
-            t,
-            &format!("tool:{id}"),
-        ) {
-            details_col = details_col.child(images_node);
-        }
-
-        if *output_truncated {
-            details_col = details_col.child(status_pill(
-                k,
-                t,
-                "Output truncated",
-                StatusPillTone::Warning,
-            ));
-        }
-
-        if s.chat_ui.tool_diff_states.contains_key(id) {
-            details_col = details_col.child(build_diff_section_interactive(s, k, t, id));
-        } else if let Some(files) =
-            extract_tool_diff(tool_name, input, output.as_ref(), diff.as_deref())
-        {
-            details_col = details_col.child(build_diff_section_preview(k, t, id, &files));
-        }
-
-        details_col = details_col.child(build_raw_io_section(
-            s,
-            k,
-            t,
-            id,
-            input,
-            output.as_ref(),
-            ctx.copied_key,
-        ));
-
-        card = card.child(details_col);
-    }
-
-    card
 }
 
 fn diff_meta_counts(files: &[FileDiff]) -> (usize, usize) {
@@ -1222,6 +862,14 @@ fn build_diff_section_interactive(s: &AppState, k: &Kit, t: &ThemeTokens, tool_i
     let id_split = tool_id.to_string();
     let id_get = tool_id.to_string();
     let id_get_mut = tool_id.to_string();
+    let mode_button = |label: &str, active: bool| {
+        if active {
+            secondary_button(label)
+        } else {
+            ghost_button(label)
+        }
+        .control_size(ControlSize::Small)
+    };
 
     let mode_bar = row()
         .w_full()
@@ -1236,18 +884,12 @@ fn build_diff_section_interactive(s: &AppState, k: &Kit, t: &ThemeTokens, tool_i
                     "files changed"
                 }
             ))
-            .font(k.ty.small_medium)
+            .font(trace_font(t))
             .color(t.text_muted),
         )
         .child(spacer())
         .child(
-            Button::new("Unified")
-                .variant(if current_mode == DiffMode::Unified {
-                    ButtonVariant::Neutral
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
+            mode_button("Unified", current_mode == DiffMode::Unified)
                 .on_press(move |s: &mut AppState| {
                     if let Some(st) = s.chat_ui.tool_diff_states.get_mut(&id_unified) {
                         st.set_mode(DiffMode::Unified);
@@ -1258,13 +900,7 @@ fn build_diff_section_interactive(s: &AppState, k: &Kit, t: &ThemeTokens, tool_i
                 .key(format!("diff-unified:{tool_id}")),
         )
         .child(
-            Button::new("Split")
-                .variant(if current_mode == DiffMode::Split {
-                    ButtonVariant::Neutral
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
+            mode_button("Split", current_mode == DiffMode::Split)
                 .on_press(move |s: &mut AppState| {
                     if let Some(st) = s.chat_ui.tool_diff_states.get_mut(&id_split) {
                         st.set_mode(DiffMode::Split);
@@ -1299,37 +935,37 @@ fn build_diff_section_interactive(s: &AppState, k: &Kit, t: &ThemeTokens, tool_i
             .w_full()
             .h(bounded_h)
             .min_h(120.0)
-            .radius(8.0)
+            .radius(COMMAND_LIKE_RADIUS)
+            .clip_rounded(COMMAND_LIKE_RADIUS)
             .border(1.0, t.border_muted)
             .child(diff_view),
     )
 }
+
+/// Corner radius of the diff box, matching the trace's command block.
+const COMMAND_LIKE_RADIUS: f32 = 10.0;
 
 fn build_diff_section_preview(k: &Kit, t: &ThemeTokens, tool_id: &str, files: &[FileDiff]) -> El {
     let meta = diff_meta_counts(files);
     // Fallback compact static preview when pre-expanded before first user click.
     let init_id = tool_id.to_string();
     let init_files = files.to_vec();
+    let mono = trace_mono(t);
     let mut preview = col()
         .w_full()
         .gap(4.0)
-        .padding(8.0)
-        .radius(8.0)
-        .fill(t.code_bg)
+        .px(layout::SPACE_MD)
+        .py(10.0)
+        .radius(COMMAND_LIKE_RADIUS)
         .border(1.0, t.border_muted)
         .child(
             row()
                 .w_full()
                 .items_center()
-                .child(
-                    text("Changes preview")
-                        .font(k.ty.small_medium)
-                        .color(t.text_muted),
-                )
+                .child(text("Changes").font(trace_font(t)).color(t.text_muted))
                 .child(spacer())
                 .child(
-                    Button::new("Interactive diff")
-                        .variant(ButtonVariant::Outline)
+                    secondary_button("Interactive diff")
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
                             s.chat_ui
@@ -1351,7 +987,7 @@ fn build_diff_section_preview(k: &Kit, t: &ThemeTokens, tool_id: &str, files: &[
             .unwrap_or("file");
         preview = preview.child(
             text(middle_truncate_path(path_lbl, 64))
-                .font(k.ty.small_medium)
+                .font(trace_font(t))
                 .color(t.text_base),
         );
         if let Some(hunk) = file.hunks.first() {
@@ -1363,7 +999,8 @@ fn build_diff_section_preview(k: &Kit, t: &ThemeTokens, tool_id: &str, files: &[
                 };
                 preview = preview.child(
                     text(format!("{prefix}{}", line.text))
-                        .font(k.ty.mono)
+                        .dir(Direction::Ltr)
+                        .font(mono)
                         .color(color)
                         .truncate()
                         .w_full(),
@@ -1388,12 +1025,11 @@ fn build_raw_io_section(
 
     let mut root = col().w_full().gap(6.0).child(
         row().w_full().items_center().child(
-            Button::new(if open {
+            quiet_button(if open {
                 "Hide raw JSON"
             } else {
                 "Show raw JSON"
             })
-            .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut AppState| {
                 if !s.chat_ui.expanded_raw_io.remove(&toggle_id) {
@@ -1432,26 +1068,20 @@ fn build_raw_io_section(
             .w_full()
             .min_w(0.0)
             .gap(6.0)
-            .px(12.0)
+            .px(layout::SPACE_MD)
             .py(10.0)
-            .radius(8.0)
-            .fill(t.code_bg)
+            .radius(COMMAND_LIKE_RADIUS)
             .border(1.0, t.border_muted)
             .border_layout()
-            .clip_rounded(8.0)
+            .clip_rounded(COMMAND_LIKE_RADIUS)
             .child(
                 row()
                     .w_full()
                     .items_center()
-                    .child(
-                        text("Raw payload")
-                            .font(k.ty.small_medium)
-                            .color(t.text_muted),
-                    )
+                    .child(text("Raw payload").font(trace_font(t)).color(t.text_muted))
                     .child(spacer())
                     .child(
-                        Button::new(if copied { "Copied" } else { "Copy JSON" })
-                            .variant(ButtonVariant::Ghost)
+                        ghost_button(if copied { "Copied" } else { "Copy JSON" })
                             .control_size(ControlSize::Small)
                             .icon(if copied { k.glyph.check } else { k.glyph.copy })
                             .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
@@ -1464,7 +1094,7 @@ fn build_raw_io_section(
             )
             .child(
                 text(truncated)
-                    .font(k.ty.mono)
+                    .font(trace_mono(t))
                     .color(t.text_base)
                     .wrap_anywhere()
                     .selectable(true)
@@ -1476,7 +1106,8 @@ fn build_raw_io_section(
     root
 }
 
-fn extract_child_agent_ref(
+/// The child agent a subagent tool started or waited on: `(agent_id, title)`.
+pub(super) fn extract_child_agent_ref(
     tool_name: &str,
     input: &Value,
     output: Option<&Value>,
@@ -1553,7 +1184,11 @@ mod tests {
     }
 
     #[test]
-    fn unused_test_placeholder_removed() {
-        assert!(extract_tool_diff("read", &json!({}), None, None).is_none());
+    fn reasoning_first_line_drops_markdown_emphasis() {
+        assert_eq!(
+            reasoning_first_line("\n**Evaluating the patch** The button still uses it.\nMore"),
+            "Evaluating the patch The button still uses it."
+        );
+        assert_eq!(reasoning_first_line("## Plan\nstep"), "Plan");
     }
 }

@@ -17,14 +17,15 @@ use rune::{
     el, icon, memo, row, text,
 };
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    ScrollBar, ScrollBarStyle, SegmentedControl, Spinner,
+    ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, ScrollBarStyle, SegmentedControl,
+    Spinner,
 };
 
 use super::state::{PresentationLayoutMode, PresentationPreviewData, PresentationSlideData};
 use crate::actions::{Action, NativeAction};
 use crate::state::{AppState, FilePreviewState};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{self, EmptyState, ToolbarButton};
 use crate::views::chat::icons as chat_icons;
 use crate::views::shell::helpers::{RightRailKind, resolve_adaptive_layout};
 
@@ -957,15 +958,13 @@ fn render_presentation_preview_inner(
             }
         })
         .child(meta_bar)
-        .child(el().w_full().h(1.0).fill(t.border_muted));
+        .child(base::hairline(t));
 
     if !data.loading
         && data.error_message.is_none()
         && let Some(notice_banner) = build_notice_banner(data, t)
     {
-        root = root
-            .child(notice_banner)
-            .child(el().w_full().h(1.0).fill(t.border_muted));
+        root = root.child(notice_banner).child(base::hairline(t));
     }
 
     let body = if data.loading {
@@ -973,7 +972,7 @@ fn render_presentation_preview_inner(
     } else if let Some(err) = data.error_message.as_deref() {
         build_error_view(preview, err, k, t)
     } else if data.slides.is_empty() {
-        build_empty_view(t)
+        build_empty_view(k, t)
     } else {
         match s.preview_ui.presentation_layout {
             PresentationLayoutMode::Deck => build_deck_view(
@@ -1017,20 +1016,18 @@ fn build_meta_bar(
     let mut bar = row()
         .key("pptx-preview-meta")
         .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(8.0)
+        .min_h(layout::PANE_HEADER_HEIGHT)
+        .pl(layout::SPACE_LG)
+        .pr(layout::SPACE_SM)
+        .py(4.0)
+        .gap(layout::SPACE_SM)
         .center_y()
-        .child(icon(&ICON_PRESENTATION, 14.0).color(t.text_muted))
-        .child(
-            Badge::new(format_badge_for_path(&preview.path))
-                .variant(BadgeVariant::Subtle)
-                .build(k),
-        )
-        .child(text(summary).font(t.caption).color(t.text_muted).truncate())
+        .child(icon(&ICON_PRESENTATION, layout::ICON_SM).color(t.text_muted))
+        .child(base::soft_badge(k, t, format_badge_for_path(&preview.path)))
+        .child(text(summary).font(t.body).color(t.text_muted).truncate())
         .child(
             text(preview.path.as_str())
-                .font(t.caption)
+                .font(t.ui_small)
                 .color(t.text_faint)
                 .truncate()
                 .grow(1.0)
@@ -1064,8 +1061,8 @@ fn build_meta_bar(
                 if mode == PresentationLayoutMode::Grid {
                     reveal_grid_slide(tx, active, grid_cols);
                 }
-            })
-            .build(k);
+            });
+        let layout_picker = base::segmented_control(layout_picker, k);
         bar = bar.child(el().key("pptx-layout-picker").child(layout_picker));
     }
 
@@ -1073,22 +1070,18 @@ fn build_meta_bar(
     let path = preview.path.clone();
     let refresh_btn = if compact {
         el().key("pptx-refresh-btn").child(
-            IconButton::new(&ICON_REFRESH_CW)
-                .label("Refresh presentation")
+            ToolbarButton::new(&ICON_REFRESH_CW, "Refresh presentation")
                 .help("Refresh presentation")
-                .control_size(ControlSize::Small)
-                .variant(IconButtonVariant::GhostMuted)
                 .disabled(data.loading)
-                .on_press(move |s: &mut AppState| {
+                .on_click(move |s: &mut AppState| {
                     dispatch_reload_presentation(s, &ws_id, &path);
                 })
-                .build(k),
+                .build(k, t),
         )
     } else {
         el().key("pptx-refresh-btn").child(
-            Button::new("Refresh")
+            base::secondary_button("Refresh")
                 .icon(&ICON_REFRESH_CW)
-                .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(data.loading)
                 .on_press(move |s: &mut AppState| {
@@ -1142,13 +1135,13 @@ fn build_notice_banner(data: &PresentationPreviewData, t: &ThemeTokens) -> Optio
         row()
             .key("pptx-preview-notice")
             .w_full()
-            .px(12.0)
-            .py(8.0)
-            .gap(8.0)
+            .px(layout::SPACE_LG)
+            .py(layout::SPACE_SM)
+            .gap(layout::SPACE_SM)
             .fill(t.warning.alpha(if t.dark { 0.14 } else { 0.10 }))
             .child(
                 el().pt(2.0)
-                    .child(icon(&chat_icons::ALERT, 14.0).color(t.warning)),
+                    .child(icon(&chat_icons::ALERT, layout::ICON_SM).color(t.warning)),
             )
             .child(body),
     )
@@ -1187,43 +1180,26 @@ fn build_error_view(preview: &FilePreviewState, error_msg: &str, k: &Kit, t: &Th
         .center()
         .padding(16.0)
         .child(
-            col()
-                .max_w(420.0)
-                .items_center()
-                .gap(8.0)
-                .padding(18.0)
-                .radius(10.0)
-                .border(1.0, t.border_muted)
-                .fill(t.sidebar_bg)
-                .child(icon(&chat_icons::ALERT, 22.0).color(t.danger))
-                .child(
-                    text("Couldn’t render presentation")
-                        .font(t.label)
-                        .color(t.text_base),
-                )
-                .child(
-                    text(error_msg)
-                        .font(t.caption)
-                        .color(t.text_muted)
-                        .align(Align::Center)
-                        .wrap()
-                        .w_full(),
-                )
-                .child(
-                    el().key("pptx-retry-btn").pt(4.0).child(
-                        Button::new("Try again")
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut AppState| {
-                                dispatch_reload_presentation(s, &ws_id, &path);
-                            })
-                            .build(k),
-                    ),
-                ),
+            el().max_w(420.0).child(
+                EmptyState::new("Couldn’t render presentation")
+                    .icon(&chat_icons::ALERT)
+                    .subtitle(error_msg)
+                    .action(
+                        el().key("pptx-retry-btn").child(
+                            base::secondary_button("Try again")
+                                .control_size(ControlSize::Small)
+                                .on_press(move |s: &mut AppState| {
+                                    dispatch_reload_presentation(s, &ws_id, &path);
+                                })
+                                .build(k),
+                        ),
+                    )
+                    .build(k, t),
+            ),
         )
 }
 
-fn build_empty_view(t: &ThemeTokens) -> El {
+fn build_empty_view(k: &Kit, t: &ThemeTokens) -> El {
     el().key("pptx-preview-empty")
         .w_full()
         .grow(1.0)
@@ -1232,9 +1208,9 @@ fn build_empty_view(t: &ThemeTokens) -> El {
         .center()
         .padding(20.0)
         .child(
-            text("No slides to preview.")
-                .font(t.caption)
-                .color(t.text_muted),
+            EmptyState::new("No slides to preview.")
+                .icon(&ICON_PRESENTATION)
+                .build(k, t),
         )
 }
 
@@ -1312,9 +1288,9 @@ fn render_slide_frame_with_visual(
     let mut frame = el()
         .w_full()
         .h_full()
-        .radius(6.0)
+        .radius(layout::RADIUS_SM)
         .border(1.0, t.border_muted)
-        .clip_rounded(6.0)
+        .clip_rounded(layout::RADIUS_SM)
         .fill(Color::WHITE);
 
     if let Some(key) = image_key {
@@ -1479,7 +1455,7 @@ fn build_thumbnail_tile(
     let mut tile = col()
         .gap(4.0)
         .padding(5.0)
-        .radius(6.0)
+        .radius(layout::RADIUS_SM)
         .border(if active { 1.5 } else { 1.0 }, border_col)
         .fill(bg_col)
         .motion(motion.effects.fast)
@@ -1786,7 +1762,7 @@ fn build_memoized_grid_card(
             .min_w(0.0)
             .gap(6.0)
             .padding(8.0)
-            .radius(8.0)
+            .radius(layout::RADIUS_MD)
             .border(if active { 1.5 } else { 1.0 }, border_col)
             .fill(bg_col)
             .motion(motion.effects.fast)

@@ -13,12 +13,15 @@ use cowork_protocol::TurnAttachmentInputPart;
 use rune::{El, Image, ImageCache, SurfaceFit, col, el, icon, row, text};
 use rune_kit::Kit;
 
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::Tone;
 
 use super::icons;
 use super::model::{AttachmentCategory, AttachmentDisplayInfo, attachment_display_info_meta};
 
 const MAX_BASE64_CACHE_ENTRIES: usize = 64;
+/// Side of the thumbnail / file-type tile at the start of an attachment chip.
+const ATTACHMENT_THUMB: f32 = 32.0;
 
 static IMAGE_DECODE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -451,27 +454,27 @@ fn render_attachment_card(
     let spreadsheet = info.category == AttachmentCategory::Spreadsheet;
 
     let media = if let Some(image) = preview {
-        el().size(32.0, 32.0)
+        el().size(ATTACHMENT_THUMB, ATTACHMENT_THUMB)
             .shrink()
-            .radius(8.0)
-            .clip_rounded(8.0)
+            .radius(layout::RADIUS_SM)
+            .clip_rounded(layout::RADIUS_SM)
             .pixels_fit(image.pixels(), SurfaceFit::Fill)
     } else {
         let (badge_bg, badge_fg) = if spreadsheet {
-            (k.alpha(t.success, 0.15), t.success)
+            (Tone::Success.fill(k, t), Tone::Success.ink(t))
         } else {
-            (k.c.layer_02, t.text_muted)
+            (t.fill_soft, t.text_muted)
         };
-        el().size(32.0, 32.0)
+        el().size(ATTACHMENT_THUMB, ATTACHMENT_THUMB)
             .shrink()
-            .radius(8.0)
+            .radius(layout::RADIUS_SM)
             .fill(badge_bg)
             .center()
             .child(icon(category_icon(info.category), 16.0).color(badge_fg))
     };
 
     let (stem, ext_opt) = split_filename_extension(&info.filename);
-    let title_style = k.ty.text_xsmall_medium;
+    let title_style = k.ty.small_medium;
     let mut title_row = row().w_full().min_w(0.0).items_center().child(
         text(stem.to_owned())
             .font(title_style)
@@ -485,26 +488,24 @@ fn render_attachment_card(
 
     let content = col().grow(1.0).min_w(0.0).gap(2.0).child(title_row).child(
         text(info.subtitle.clone())
-            .font(k.ty.small)
+            .font(t.ui_small)
             .color(t.text_muted)
             .truncate(),
     );
 
-    let card_fill = k.alpha(t.elevated_bg, 0.55);
-    let card_hover = k.alpha(t.elevated_bg, 0.85);
+    // An outlined chip in the content-card language: panel fill, hairline edge, base radius.
     let mut card = row()
         .key(key)
         .w(240.0)
         .max_w(240.0)
         .min_w(160.0)
         .items_center()
-        .gap(10.0)
-        .px(8.0)
+        .gap(layout::ROW_GAP)
+        .px(layout::SPACE_SM)
         .py(6.0)
-        .radius(12.0)
-        .fill(card_fill)
-        .hover(card_hover)
-        .border(1.0, k.alpha(t.border, 0.7))
+        .radius(layout::RADIUS_BASE)
+        .fill(t.panel_bg)
+        .border(1.0, t.border_muted)
         .help(info.filename.clone())
         .child(media)
         .child(content);

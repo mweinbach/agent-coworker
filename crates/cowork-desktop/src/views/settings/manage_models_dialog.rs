@@ -1,18 +1,16 @@
 //! Manage Models dialog (`apps/desktop/src/ui/settings/pages/ManageModelsDialog.tsx`).
 
 use rune::{El, ScrollSpec, col, el, row, text};
-use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
-    TextInput,
-};
+use rune_kit::{Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
 
 use crate::actions::{Action, SettingsAction};
 use crate::state::{AppState, ProviderModelSummary, ProviderSummary};
-use crate::theme::ThemeTokens;
-use crate::views::settings::icons;
-use crate::views::settings::primitives::{
-    StatusTone, contains_ascii_ci, search_input, status_pill,
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    FilledField, Tone, ghost_button, search_field, secondary_button, status_badge,
 };
+use crate::views::settings::icons;
+use crate::views::settings::primitives::contains_ascii_ci;
 use crate::views::settings::providers_utils::model_display_name;
 
 /// Filters a provider's model list by case-insensitive ID or display name query.
@@ -66,22 +64,17 @@ pub fn push_overlay(
     let visible_models = filter_provider_models(all_models, &s.settings_ui.models_search_edit.text);
     let can_mutate = active_ws_id.is_some();
 
-    let mut search_bar = row()
-        .w_full()
-        .items_center()
-        .flex_wrap()
-        .gap(8.0)
-        .child(search_input(
-            &s.settings_ui.models_search_edit,
-            format!("Search {provider_label} models"),
-            "Search models...",
-            Some(240.0),
-            |s: &mut AppState| &mut s.settings_ui.models_search_edit,
-            |s: &mut AppState, _tx| {
-                s.settings_ui.models_search_edit = rune::TextEdit::new("");
-            },
-            k,
-        ));
+    let mut search_bar = row().w_full().items_center().flex_wrap().gap(8.0).child(
+        el().grow(1.0).min_w(160.0).max_w(240.0).child(
+            search_field(&s.settings_ui.models_search_edit, "Search models...")
+                .label(format!("Search {provider_label} models"))
+                .on_edit(|s: &mut AppState| &mut s.settings_ui.models_search_edit)
+                .on_clear(|s: &mut AppState, _tx| {
+                    s.settings_ui.models_search_edit = rune::TextEdit::new("");
+                })
+                .build(k, t),
+        ),
+    );
 
     if let Some(ws_id) = active_ws_id {
         let enable_ids: Vec<String> = visible_models
@@ -98,8 +91,7 @@ pub fn push_overlay(
         let ws_en = ws_id.to_string();
         let prov_en = provider_id.to_string();
         search_bar = search_bar.child(
-            Button::new("Enable all")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Enable all")
                 .control_size(ControlSize::Small)
                 .disabled(enable_ids.is_empty())
                 .on_press(move |s: &mut AppState| {
@@ -118,8 +110,7 @@ pub fn push_overlay(
         let ws_dis = ws_id.to_string();
         let prov_dis = provider_id.to_string();
         search_bar = search_bar.child(
-            Button::new("Disable all")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Disable all")
                 .control_size(ControlSize::Small)
                 .disabled(disable_ids.is_empty())
                 .on_press(move |s: &mut AppState| {
@@ -138,8 +129,7 @@ pub fn push_overlay(
         let ws_reset = ws_id.to_string();
         let prov_reset = provider_id.to_string();
         search_bar = search_bar.child(
-            Button::new("Reset defaults")
-                .variant(ButtonVariant::Ghost)
+            ghost_button("Reset defaults")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(
@@ -168,7 +158,7 @@ pub fn push_overlay(
             el().w_full()
                 .py(24.0)
                 .center()
-                .child(text(empty_msg).font(k.ty.small).color(t.text_muted).wrap()),
+                .child(text(empty_msg).font(t.body).color(t.text_muted).wrap()),
         );
     } else {
         for model in visible_models {
@@ -178,12 +168,11 @@ pub fn push_overlay(
             let next_enabled = !model.enabled;
 
             let label_text = model_display_name(model);
-            let mut label_col = col().grow(1.0).min_w(0.0).gap(1.0).child(
-                text(label_text)
-                    .font(k.ty.ui_medium)
-                    .color(t.text_base)
-                    .truncate(),
-            );
+            let mut label_col = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(label_text).font(t.body).color(t.text_base).truncate());
             if label_text != model.id {
                 label_col = label_col.child(
                     text(model.id.as_str())
@@ -201,7 +190,7 @@ pub fn push_overlay(
                 .gap(10.0)
                 .px(10.0)
                 .py(7.0)
-                .radius(k.radius.md)
+                .radius(layout::RADIUS_MD)
                 .hover(t.hover)
                 .child(
                     Checkbox::new(model.enabled)
@@ -227,10 +216,10 @@ pub fn push_overlay(
                 .child(label_col);
 
             if model.supports_reasoning {
-                model_row = model_row.child(status_pill("Reasoning", StatusTone::Neutral, k, t));
+                model_row = model_row.child(status_badge(k, t, "Reasoning", Tone::Neutral));
             }
             if model.custom {
-                model_row = model_row.child(status_pill("Custom", StatusTone::Success, k, t));
+                model_row = model_row.child(status_badge(k, t, "Custom", Tone::Success));
                 if let Some(ws_del) = active_ws_id.map(str::to_owned) {
                     let prov_del = provider_id.to_string();
                     let mid_del = model.id.clone();
@@ -270,7 +259,7 @@ pub fn push_overlay(
         "{enabled_count} of {} enabled. Enabled models appear in model pickers; disabling never blocks a model that is already selected.",
         all_models.len()
     ))
-    .font(k.ty.ui)
+    .font(t.body)
     .color(t.text_muted)
     .wrap();
 
@@ -285,7 +274,7 @@ pub fn push_overlay(
         .child(
             el().w_full()
                 .h(280.0)
-                .radius(k.radius.lg)
+                .radius(layout::RADIUS_LG)
                 .fill(t.panel_bg)
                 .border(1.0, t.border_muted)
                 .px(6.0)
@@ -306,18 +295,16 @@ pub fn push_overlay(
                 .flex_wrap()
                 .gap(8.0)
                 .child(
-                    TextInput::new(&s.settings_ui.custom_model_id_edit)
+                    FilledField::new(&s.settings_ui.custom_model_id_edit)
                         .label("Custom model ID")
                         .placeholder("Add custom model ID (e.g. gpt-4.1-mini)")
-                        .width(Some(300.0))
+                        .width(300.0)
                         .on_edit(|s: &mut AppState| &mut s.settings_ui.custom_model_id_edit)
-                        .build(k),
+                        .build(k, t),
                 )
                 .child(
-                    Button::new("Add model")
-                        .variant(ButtonVariant::Outline)
+                    secondary_button("Add model")
                         .icon(&icons::PLUS)
-                        .control_size(ControlSize::Regular)
                         .disabled(add_disabled)
                         .on_press(move |s: &mut AppState| {
                             if let Some(ws_id) = &ws_add {
@@ -342,9 +329,7 @@ pub fn push_overlay(
 
     body = body.child(
         row().w_full().justify_end().child(
-            Button::new("Done")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+            ghost_button("Done")
                 .on_press(|s: &mut AppState| {
                     s.settings_ui.manage_models_provider_id = None;
                 })

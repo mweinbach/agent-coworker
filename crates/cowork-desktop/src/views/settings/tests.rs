@@ -13,7 +13,7 @@ use super::mcp_server_draft::{
     parse_header_lines,
 };
 use super::primitives::{
-    StatusTone, entity_palette_index, format_byte_size, management_targets, name_initials,
+    entity_palette_index, format_byte_size, management_targets, name_initials,
 };
 use super::privacy_telemetry::apply_privacy_patch;
 use super::providers::{fallback_providers, is_provider_connected, provider_model_preview};
@@ -31,6 +31,7 @@ use crate::state::{
     ProviderModelSummary, ProviderStatusSummary, ProviderSummary, ThreadRecord, ThreadRuntime,
     UpdaterState, UsageSummary, WorkspaceRecord,
 };
+use crate::views::base::Tone;
 
 #[test]
 fn settings_groups_gate_remote_access_and_experiments() {
@@ -631,7 +632,7 @@ fn providers_utils_sorting_filtering_and_status_badges() {
 
     assert_eq!(
         provider_status_badge(&openai, statuses.first()),
-        ("Connected", StatusTone::Success)
+        ("Connected", Tone::Success)
     );
     let warn_status = ProviderStatusSummary {
         provider: "anthropic".to_string(),
@@ -642,11 +643,11 @@ fn providers_utils_sorting_filtering_and_status_badges() {
     };
     assert_eq!(
         provider_status_badge(&anthropic, Some(&warn_status)),
-        ("Needs attention", StatusTone::Warning)
+        ("Needs attention", Tone::Warning)
     );
     assert_eq!(
         provider_status_badge(&openai, None),
-        ("Not configured", StatusTone::Neutral)
+        ("Not configured", Tone::Neutral)
     );
 
     let hint = extract_rate_limit_hint(Some(&serde_json::json!({
@@ -1324,32 +1325,23 @@ fn models_page_selects_expose_accessible_names_and_desktop_tray_label_mentions_l
 fn updater_status_meta_maps_disabled_by_packaging_mode() {
     assert_eq!(
         updater_status_meta("disabled", false),
-        ("Not available in dev mode", StatusTone::Neutral)
+        ("Not available in dev mode", Tone::Neutral)
     );
     assert_eq!(
         updater_status_meta("disabled", true),
-        ("Unavailable", StatusTone::Neutral)
+        ("Unavailable", Tone::Neutral)
     );
     assert_eq!(
         updater_status_meta("unavailable", false),
-        ("Unavailable", StatusTone::Neutral)
+        ("Unavailable", Tone::Neutral)
     );
     assert_eq!(
         updater_status_meta("up-to-date", true),
-        ("Up to date", StatusTone::Success)
+        ("Up to date", Tone::Success)
     );
-    assert_eq!(
-        updater_status_meta("error", true),
-        ("Error", StatusTone::Danger)
-    );
-    assert_eq!(
-        updater_status_meta("idle", false),
-        ("Idle", StatusTone::Neutral)
-    );
-    assert_eq!(
-        updater_status_meta("", false),
-        ("Idle", StatusTone::Neutral)
-    );
+    assert_eq!(updater_status_meta("error", true), ("Error", Tone::Danger));
+    assert_eq!(updater_status_meta("idle", false), ("Idle", Tone::Neutral));
+    assert_eq!(updater_status_meta("", false), ("Idle", Tone::Neutral));
 }
 
 #[test]

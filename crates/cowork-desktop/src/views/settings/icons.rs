@@ -5,8 +5,6 @@
 
 use rune::Icon;
 
-use crate::router::SettingsPageId;
-
 /// Back navigation arrow.
 pub static ARROW_LEFT: Icon = Icon {
     name: "settings-arrow-left",
@@ -126,27 +124,6 @@ pub static TRASH: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></g>"#,
 };
 
-/// Alert triangle icon for warnings / errors.
-pub static ALERT_TRIANGLE: Icon = Icon {
-    name: "settings-alert-triangle",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></g>"#,
-};
-
-/// Check circle icon for healthy / connected status.
-pub static CHECK_CIRCLE: Icon = Icon {
-    name: "settings-check-circle",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m9 11 3 3L22 4"/></g>"#,
-};
-
-/// Info circle icon for informational banners.
-pub static INFO: Icon = Icon {
-    name: "settings-info",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></g>"#,
-};
-
 /// Key icon for API key / auth sections.
 pub static KEY: Icon = Icon {
     name: "settings-key",
@@ -210,13 +187,6 @@ pub static QR_CODE: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="5" height="5" x="3" y="3" rx="1"/><rect width="5" height="5" x="16" y="3" rx="1"/><rect width="5" height="5" x="3" y="16" rx="1"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/><path d="M21 21v.01"/><path d="M12 7v3a2 2 0 0 1-2 2H7"/><path d="M3 12h.01"/><path d="M12 3h.01"/><path d="M12 16v.01"/><path d="M16 12h1"/><path d="M21 12v.01"/><path d="M12 21v-1"/></g>"#,
 };
 
-/// Chevron down icon for expanded cards/panels.
-pub static CHEVRON_DOWN: Icon = Icon {
-    name: "settings-chevron-down",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></g>"#,
-};
-
 /// Chevron right icon for collapsed cards/panels.
 pub static CHEVRON_RIGHT: Icon = Icon {
     name: "settings-chevron-right",
@@ -244,24 +214,3 @@ pub static EXTERNAL_LINK: Icon = Icon {
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></g>"#,
 };
-
-/// Returns the navigation icon matching a canonical `SettingsPageId`.
-pub fn page_icon(page: SettingsPageId) -> &'static Icon {
-    match page.canonical() {
-        SettingsPageId::Models => &BOT,
-        SettingsPageId::Subagents => &USERS_ROUND,
-        SettingsPageId::ToolAccess => &WRENCH,
-        SettingsPageId::Desktop => &MONITOR,
-        SettingsPageId::Defaults => &SLIDERS_HORIZONTAL,
-        SettingsPageId::ProfileMemory => &USER_ROUND_COG,
-        SettingsPageId::RemoteAccess => &WIFI,
-        SettingsPageId::Backup => &ARCHIVE_RESTORE,
-        SettingsPageId::Chats => &HISTORY,
-        SettingsPageId::Usage => &BAR_CHART_3,
-        SettingsPageId::PrivacyTelemetry => &SHIELD_CHECK,
-        SettingsPageId::Experiments => &FLASK_CONICAL,
-        SettingsPageId::Diagnostics => &ACTIVITY,
-        SettingsPageId::Updates => &REFRESH_CCW,
-        _ => &BOT,
-    }
-}

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use rune::{El, col, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, Select, SelectAppearance};
+use rune_kit::{Checkbox, ControlSize, Kit, Select};
 use serde_json::{Value, json};
 
 use crate::actions::{Action, NativeAction, NavAction, SettingsAction};
@@ -14,41 +14,18 @@ use crate::state::{
     AppState, ProviderStatusSummary, ServerLifecycleState, WorkspaceRecord, WorkspaceRuntime,
 };
 use crate::theme::ThemeTokens;
+use crate::views::base::{
+    EmptyState, SettingRow, Tone, danger_button, disclosure_button, filled_select, primary_button,
+    secondary_button, settings_switch, status_badge,
+};
 use crate::views::settings::icons;
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, EmptyState, Section, SettingsRow, StatusTone, confirm_dialog,
-    find_management_target, management_targets, mini_switch, settings_page, status_pill,
-    update_desktop_settings,
+    ConfirmDialogSpec, Section, confirm_dialog, find_management_target, management_targets,
+    settings_page, update_desktop_settings,
 };
 use crate::views::settings::providers::is_provider_connected;
 use crate::views::settings::providers_utils::sort_and_filter_provider_refs;
 use crate::views::settings::shell::PageContent;
-
-fn disclosure_chevron(open: bool, size: f32, motion: rune::Spring) -> El {
-    crate::views::disclosure_chevron(&icons::CHEVRON_RIGHT, open, size, motion)
-}
-
-fn disclosure_button(
-    label: impl Into<String>,
-    open: bool,
-    variant: ButtonVariant,
-    k: &Kit,
-) -> Button {
-    let label = label.into();
-    let visible_label = label.clone();
-    let motion = k.motion.disclosure;
-    Button::new(label)
-        .variant(variant)
-        .control_size(ControlSize::Small)
-        .expanded(open)
-        .label_with(move |font, ink| {
-            row()
-                .items_center()
-                .gap(6.0)
-                .child(disclosure_chevron(open, 14.0, motion).color(ink))
-                .child(text(visible_label).font(font).color(ink))
-        })
-}
 
 /// Normalized per-workspace tool-calling configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -461,14 +438,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let Some(ws) = active_behavior_workspace(s) else {
         let mut empty = EmptyState::new("No workspaces added yet")
             .icon(&icons::FOLDER)
-            .description(
+            .subtitle(
                 "Add a folder to configure workspace defaults, tool calling behavior, and permissions.",
             );
         if workspace_lifecycle_enabled {
             empty = empty.action(
-                Button::new("Add workspace")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Regular)
+                primary_button("Add workspace")
                     .icon(&icons::PLUS)
                     .on_press(|s: &mut AppState| {
                         s.dispatch(Action::Native(NativeAction::PickWorkspaceFolder));
@@ -502,8 +477,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .description("Selected project or chat group for this settings mode.");
         if workspace_lifecycle_enabled {
             target_section = target_section.action(
-                Button::new("Add")
-                    .variant(ButtonVariant::Outline)
+                secondary_button("Add")
                     .control_size(ControlSize::Small)
                     .icon(&icons::PLUS)
                     .on_press(|s: &mut AppState| {
@@ -520,7 +494,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .map(|target| target.path.clone())
             .unwrap_or_else(|| ws.path.clone());
 
-        let mut target_row = SettingsRow::new(target_label).description(target_path);
+        let mut target_row = SettingRow::new(target_label).description(target_path);
         if workspace_picker_enabled && targets.len() > 1 {
             let labels: Vec<String> = targets.iter().map(|t| t.label.clone()).collect();
             let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -532,10 +506,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let select_open =
                 s.settings_ui.open_select_key.as_deref() == Some("behavior-settings-target");
 
-            let picker = s.motion_tokens().build_select(
+            let picker = filled_select(
+                s,
                 Select::new("behavior-settings-target", &label_refs)
                     .label("Target workspace or chat")
-                    .appearance(SelectAppearance::Field)
                     .width(220.0)
                     .current(current_label.as_deref())
                     .open(select_open)
@@ -562,6 +536,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                         }
                     }),
                 k,
+                t,
                 &mut overlays,
             );
             target_row = target_row.control(picker);
@@ -578,39 +553,31 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     };
     let ws_id_mcp = ws_id.clone();
     let enable_mcp = ws.default_enable_mcp;
-    let mcp_row = SettingsRow::new("MCP tools")
+    let mcp_row = SettingRow::new("MCP tools")
         .description(
             "Allow configured MCP servers. In ChatGPT Subscription/Codex hybrid mode, Cowork exposes these as dynamic tools while Codex keeps local shell, files, and web native.",
         )
-        .control(mini_switch(
-            enable_mcp,
-            "Enable MCP tools",
-            false,
-            move |s: &mut AppState| {
+        .control(settings_switch(enable_mcp, "Enable MCP tools")
+            .on_toggle(move |s: &mut AppState| {
                 s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
                     workspace_id: ws_id_mcp.clone(),
                     defaults: json!({ "defaultEnableMcp": !enable_mcp }),
                 }));
-            },
-            k,
-        ));
+            })
+            .build(k));
 
     let ws_id_yolo = ws_id.clone();
     let yolo = ws.yolo;
-    let yolo_row = SettingsRow::new("YOLO mode")
+    let yolo_row = SettingRow::new("YOLO mode")
         .description(
             "Never ask for approval and run shell commands outside the OS sandbox with full file and network access.",
         )
         .danger(yolo)
-        .control(mini_switch(
-            yolo,
-            "YOLO mode",
-            false,
-            move |s: &mut AppState| {
+        .control(settings_switch(yolo, "YOLO mode")
+            .on_toggle(move |s: &mut AppState| {
                 s.settings_ui.workspace_yolo_confirm = Some((ws_id_yolo.clone(), !yolo));
-            },
-            k,
-        ));
+            })
+            .build(k));
 
     sections.push(
         Section::new()
@@ -624,45 +591,37 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let tc = resolve_workspace_tool_calling(ws, runtime);
     let ws_id_dts = ws_id.clone();
     let tc_dts = tc.clone();
-    let dts_row = SettingsRow::new("Deferred tool search")
+    let dts_row = SettingRow::new("Deferred tool search")
         .description(
             "Keep non-core and MCP tool schemas out of the initial prompt and load them on demand when needed.",
         )
-        .control(mini_switch(
-            tc.deferred_tool_search,
-            "Enable deferred tool search",
-            false,
-            move |s: &mut AppState| {
+        .control(settings_switch(tc.deferred_tool_search, "Enable deferred tool search")
+            .on_toggle(move |s: &mut AppState| {
                 let mut next = tc_dts.clone();
                 next.deferred_tool_search = !next.deferred_tool_search;
                 s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
                     workspace_id: ws_id_dts.clone(),
                     defaults: build_tool_calling_patch(&next),
                 }));
-            },
-            k,
-        ));
+            })
+            .build(k));
 
     let ws_id_ptc = ws_id.clone();
     let tc_ptc = tc.clone();
-    let ptc_row = SettingsRow::new("Programmatic tool calling (Code Mode)")
+    let ptc_row = SettingRow::new("Programmatic tool calling (Code Mode)")
         .description(
             "Allow the model to orchestrate multi-step tool pipelines in code instead of sequential round-trips.",
         )
-        .control(mini_switch(
-            tc.code_mode,
-            "Enable programmatic tool calling",
-            false,
-            move |s: &mut AppState| {
+        .control(settings_switch(tc.code_mode, "Enable programmatic tool calling")
+            .on_toggle(move |s: &mut AppState| {
                 let mut next = tc_ptc.clone();
                 next.code_mode = !next.code_mode;
                 s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
                     workspace_id: ws_id_ptc.clone(),
                     defaults: build_tool_calling_patch(&next),
                 }));
-            },
-            k,
-        ));
+            })
+            .build(k));
 
     let strategy_labels = [
         "Auto (recommended)",
@@ -673,10 +632,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         s.settings_ui.open_select_key.as_deref() == Some("behavior-tool-calling-strategy");
     let ws_id_strat = ws_id.clone();
     let tc_strat = tc.clone();
-    let strategy_select = s.motion_tokens().build_select(
+    let strategy_select = filled_select(
+        s,
         Select::new("behavior-tool-calling-strategy", &strategy_labels)
             .label("Execution strategy")
-            .appearance(SelectAppearance::Field)
             .width(230.0)
             .current(Some(strategy_label(&tc.strategy)))
             .open(strategy_open)
@@ -706,10 +665,11 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 }));
             }),
         k,
+        t,
         &mut overlays,
     );
 
-    let strategy_row = SettingsRow::new("Execution strategy")
+    let strategy_row = SettingRow::new("Execution strategy")
         .description(
             "Auto probes the active provider endpoint and uses native OpenAI, Anthropic, or Codex envelopes when supported, falling back cleanly to the Cowork harness.",
         )
@@ -735,24 +695,24 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             } else {
                 format!("{provider}: {model}")
             };
-            pills.push(status_pill(label, StatusTone::Neutral, k, t));
+            pills.push(status_badge(k, t, label, Tone::Neutral));
         }
         let search_supported = caps
             .get("toolRetryLineage")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        pills.push(status_pill(
+        pills.push(status_badge(
+            k,
+            t,
             if search_supported {
                 "Capabilities negotiated"
             } else {
                 "Cowork harness active"
             },
-            StatusTone::Success,
-            k,
-            t,
+            Tone::Success,
         ));
         tool_calling_section = tool_calling_section.child(
-            SettingsRow::new("Active capabilities")
+            SettingRow::new("Active capabilities")
                 .body(row().w_full().flex_wrap().gap(6.0).children(pills))
                 .build(k, t),
         );
@@ -762,33 +722,25 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
     // Collapsible Advanced actions section
     let adv_open = s.settings_ui.workspace_advanced_open;
-    let adv_toggle = SettingsRow::new("Advanced actions")
+    let adv_toggle = SettingRow::new("Advanced actions")
         .description("Sharing, server restart, and folder/chat removal controls.")
         .control(
-            disclosure_button(
-                if adv_open { "Hide" } else { "Show" },
-                adv_open,
-                ButtonVariant::Ghost,
-                k,
-            )
-            .on_press(|s: &mut AppState| {
-                s.settings_ui.workspace_advanced_open = !s.settings_ui.workspace_advanced_open;
-            })
-            .build(k),
+            disclosure_button(if adv_open { "Hide" } else { "Show" }, adv_open, true, k)
+                .on_press(|s: &mut AppState| {
+                    s.settings_ui.workspace_advanced_open = !s.settings_ui.workspace_advanced_open;
+                })
+                .build(k),
         );
 
     let mut adv_section = Section::new().child(adv_toggle.build(k, t));
     if adv_open {
         let active_ws_count = s.workspaces.iter().filter(|w| !w.archived).count();
-        let per_ws_row = SettingsRow::new("Configure settings per folder or chat")
+        let per_ws_row = SettingRow::new("Configure settings per folder or chat")
             .description(
                 "When enabled, each folder or one-off chat can keep different provider, model, and behavior settings.",
             )
-            .control(mini_switch(
-                per_ws,
-                "Configure settings per folder or chat",
-                false,
-                move |s: &mut AppState| {
+            .control(settings_switch(per_ws, "Configure settings per folder or chat")
+                .on_toggle(move |s: &mut AppState| {
                     let currently_on = s.desktop_settings.per_workspace_settings;
                     if currently_on && active_ws_count > 1 {
                         s.settings_ui.workspace_share_confirm_open = true;
@@ -797,24 +749,22 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                             next.per_workspace_settings = !currently_on;
                         });
                     }
-                },
-                k,
-            ));
+                })
+                .build(k));
         adv_section = adv_section.child(per_ws_row.build(k, t));
 
         if workspace_lifecycle_enabled && !ws.one_off_chat {
             let ws_id_restart = ws_id.clone();
             let restarting = runtime
                 .is_some_and(|rt| matches!(rt.server_state, ServerLifecycleState::Starting { .. }));
-            let restart_row = SettingsRow::new("Restart server")
+            let restart_row = SettingRow::new("Restart server")
                 .description("Restart the agent server for this folder or chat if unresponsive.")
                 .control(
-                    Button::new(if restarting {
+                    secondary_button(if restarting {
                         "Restarting…"
                     } else {
                         "Restart"
                     })
-                    .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .icon(&icons::REFRESH_CCW)
                     .disabled(restarting)
@@ -828,14 +778,13 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             adv_section = adv_section.child(restart_row.build(k, t));
 
             let ws_id_remove = ws_id.clone();
-            let remove_row = SettingsRow::new("Remove from Cowork")
+            let remove_row = SettingRow::new("Remove from Cowork")
                 .description(
                     "Remove this folder or chat from the app. Files on disk are not affected.",
                 )
                 .danger(true)
                 .control(
-                    Button::new("Remove")
-                        .variant(ButtonVariant::Danger)
+                    danger_button("Remove")
                         .control_size(ControlSize::Small)
                         .icon(&icons::TRASH)
                         .on_press(move |s: &mut AppState| {
@@ -946,8 +895,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let mut content = PageContent::simple(settings_page(sections)).with_overlays(overlays);
     if workspace_lifecycle_enabled {
         content = content.with_header_actions(vec![
-            Button::new("Add folder")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Add folder")
                 .control_size(ControlSize::Small)
                 .icon(&icons::PLUS)
                 .on_press(|s: &mut AppState| {
@@ -1036,7 +984,7 @@ fn models_defaults_sections_inner(
                 .title("Defaults")
                 .description("The provider and model Cowork uses for new chats.")
                 .child(
-                    SettingsRow::new("No configured providers")
+                    SettingRow::new("No configured providers")
                         .description(
                             "Set up a provider first. Only verified or authorized providers appear in this list.",
                         )
@@ -1103,10 +1051,10 @@ fn models_defaults_sections_inner(
     let prov_open = s.settings_ui.open_select_key.as_deref() == Some("models-default-provider");
     let ws_prov = ws_id.clone();
     let rm_prov = routing_mode.clone();
-    let prov_select = s.motion_tokens().build_select(
+    let prov_select = filled_select(
+        s,
         Select::new("models-default-provider", &provider_label_refs)
             .label("Default chat provider")
-            .appearance(SelectAppearance::Field)
             .width(240.0)
             .current(Some(active_provider_entry.name.as_str()))
             .open(prov_open)
@@ -1161,6 +1109,7 @@ fn models_defaults_sections_inner(
                 }
             }),
         k,
+        t,
         overlays,
     );
 
@@ -1178,10 +1127,10 @@ fn models_defaults_sections_inner(
         .clone()
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| default_model.clone());
-    let model_select = s.motion_tokens().build_select(
+    let model_select = filled_select(
+        s,
         Select::new("models-default-model", &model_refs)
             .label("Default chat model")
-            .appearance(SelectAppearance::Field)
             .width(240.0)
             .current((!default_model.is_empty()).then_some(default_model.as_str()))
             .disabled(model_opts.is_empty())
@@ -1236,6 +1185,7 @@ fn models_defaults_sections_inner(
                 }));
             }),
         k,
+        t,
         overlays,
     );
 
@@ -1243,14 +1193,13 @@ fn models_defaults_sections_inner(
         .w_full()
         .flex_wrap()
         .gap(16.0)
-        .px(16.0)
         .py(14.0)
         .child(
             col()
                 .grow(1.0)
                 .min_w(220.0)
                 .gap(6.0)
-                .child(text("Provider").font(k.ty.ui_medium).color(t.text_base))
+                .child(text("Provider").font(t.body).color(t.text_base))
                 .child(prov_select),
         )
         .child(
@@ -1258,11 +1207,7 @@ fn models_defaults_sections_inner(
                 .grow(1.0)
                 .min_w(220.0)
                 .gap(6.0)
-                .child(
-                    text("Default model")
-                        .font(k.ty.ui_medium)
-                        .color(t.text_base),
-                )
+                .child(text("Default model").font(t.body).color(t.text_base))
                 .child(model_select),
         );
 
@@ -1281,10 +1226,10 @@ fn models_defaults_sections_inner(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| default_model.clone());
 
-    let source_select = s.motion_tokens().build_select(
+    let source_select = filled_select(
+        s,
         Select::new("models-subagent-source", &source_labels)
             .label("Subagent model source")
-            .appearance(SelectAppearance::Field)
             .width(240.0)
             .current(Some(current_source_label))
             .open(src_open)
@@ -1324,6 +1269,7 @@ fn models_defaults_sections_inner(
                 }));
             }),
         k,
+        t,
         overlays,
     );
 
@@ -1337,10 +1283,10 @@ fn models_defaults_sections_inner(
             s.settings_ui.open_select_key.as_deref() == Some("models-subagent-preferred");
         let ws_ch = ws_id.clone();
         let pid_ch = current_provider_id;
-        let child_select = s.motion_tokens().build_select(
+        let child_select = filled_select(
+            s,
             Select::new("models-subagent-preferred", &model_refs)
                 .label("Preferred subagent model")
-                .appearance(SelectAppearance::Field)
                 .width(240.0)
                 .current((!cur_child.is_empty()).then_some(cur_child.as_str()))
                 .disabled(model_opts.is_empty())
@@ -1371,6 +1317,7 @@ fn models_defaults_sections_inner(
                     }));
                 }),
             k,
+            t,
             overlays,
         );
 
@@ -1380,7 +1327,7 @@ fn models_defaults_sections_inner(
             .gap(6.0)
             .child(
                 text("Preferred subagent model")
-                    .font(k.ty.ui_medium)
+                    .font(t.body)
                     .color(t.text_base),
             )
             .child(child_select)
@@ -1446,7 +1393,7 @@ fn models_defaults_sections_inner(
             .gap(6.0)
             .child(
                 text("Allowed subagent models")
-                    .font(k.ty.ui_medium)
+                    .font(t.body)
                     .color(t.text_base),
             )
             .child(row().w_full().flex_wrap().gap(8.0).children(checks))
@@ -1454,7 +1401,6 @@ fn models_defaults_sections_inner(
 
     let subagent_row = col()
         .w_full()
-        .px(16.0)
         .py(14.0)
         .gap(12.0)
         .child(
@@ -1468,19 +1414,18 @@ fn models_defaults_sections_inner(
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(4.0)
-                        .child(text("Subagents").font(k.ty.ui_medium).color(t.text_base))
+                        .child(text("Subagents").font(t.body).color(t.text_base))
                         .child(
                             text(
                                 "Subagents are helpers Cowork runs alongside your chat to work on tasks in parallel. Choose where their models come from.",
                             )
-                            .font(k.ty.small)
+                            .font(t.body)
                             .color(t.text_muted)
                             .wrap(),
                         ),
                 )
                 .child(
-                    Button::new("Manage profiles")
-                        .variant(ButtonVariant::Outline)
+                    secondary_button("Manage profiles")
                         .control_size(ControlSize::Small)
                         .on_press_tx(|s: &mut AppState, tx| {
                             s.dispatch_tx(
@@ -1505,7 +1450,7 @@ fn models_defaults_sections_inner(
                         .gap(6.0)
                         .child(
                             text("Model source")
-                                .font(k.ty.ui_medium)
+                                .font(t.body)
                                 .color(t.text_base),
                         )
                         .child(source_select),

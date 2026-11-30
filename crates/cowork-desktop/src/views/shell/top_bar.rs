@@ -7,15 +7,15 @@ use std::hash::{Hash, Hasher};
 
 use rune::{Cx, El, col, el, memo, row, spacer, text};
 use rune_kit::shell;
-use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
-    IconButtonVariant, Kit, Placement, Popover, Spinner,
-};
+use rune_kit::{ControlSize, Kit, Placement, Popover, Spinner};
 
 use crate::actions::{Action, ChatAction, NavAction, ShellAction};
 use crate::router::ViewId;
 use crate::state::{AppState, ThreadRuntime, UsageSummary};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    Tone, ToolbarButton, danger_button, ghost_button, hairline, quiet_button, soft_badge,
+};
 use crate::views::shell::helpers::{
     COMPACT_BREAKPOINT, NARROW_BREAKPOINT, format_cost_usd, format_tokens,
 };
@@ -54,21 +54,21 @@ pub fn build_settings_toolbar(
     if narrow {
         let drawer_open = s.settings_ui.mobile_nav_open;
         toolbar = toolbar.leading(
-            IconButton::new(&shell::SIDEBAR)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
+            ToolbarButton::new(&shell::SIDEBAR, "Settings navigation")
+                .muted(true)
+                .open(drawer_open)
                 .help(if drawer_open {
                     "Close settings navigation"
                 } else {
                     "Open settings navigation"
                 })
-                .on_press(|s: &mut AppState| {
+                .on_click(|s: &mut AppState| {
                     s.settings_ui.mobile_nav_open = !s.settings_ui.mobile_nav_open;
                     if s.settings_ui.mobile_nav_open {
                         s.shell_ui.right_overlay_open = false;
                     }
                 })
-                .build(k)
+                .build(k, t)
                 .key("topbar-narrow-settings-nav-toggle"),
         );
     }
@@ -76,13 +76,7 @@ pub fn build_settings_toolbar(
     if let Some(menu_strip) =
         super::menu_bar::build_menu_bar_strip(s, k, t, Some(primary_width), chrome.trailing)
     {
-        toolbar = toolbar.leading(menu_strip).leading(
-            el().w(1.0)
-                .h(14.0)
-                .mx(4.0)
-                .fill(t.border_muted)
-                .a11y_hidden(),
-        );
+        toolbar = toolbar.leading(menu_strip).leading(menu_strip_divider(t));
     }
 
     let mut heading = row()
@@ -93,11 +87,7 @@ pub fn build_settings_toolbar(
         .transition(rune::Transition::none())
         .child(text(title).font(t.title_sm).color(t.text_base).truncate());
     if let Some(badge_label) = workspace_badge {
-        heading = heading.child(
-            Badge::new(badge_label)
-                .variant(BadgeVariant::Subtle)
-                .build(k),
-        );
+        heading = heading.child(soft_badge(k, t, badge_label));
     }
     toolbar = toolbar.leading(heading);
 
@@ -108,34 +98,41 @@ pub fn build_settings_toolbar(
     append_caption_reserve(toolbar, chrome)
 }
 
-/// Builds the main pane top toolbar matching the full-bleed `48`pt titlebar band.
+/// The short vertical hairline between the in-window menu strip and the toolbar's heading.
+fn menu_strip_divider(t: &ThemeTokens) -> El {
+    el().w(1.0)
+        .h(14.0)
+        .mx(layout::SPACE_XS)
+        .fill(t.border_muted)
+        .a11y_hidden()
+}
+
 /// Back and forward history buttons. They sit beside the sidebar toggle in the sidebar's title
 /// bar, or in the toolbar when the sidebar is a drawer (narrow windows).
-pub fn build_nav_buttons(s: &AppState, k: &Kit) -> Vec<El> {
-    let back_btn = IconButton::new(&icons::ARROW_LEFT)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Regular)
+pub fn build_nav_buttons(s: &AppState, k: &Kit, t: &ThemeTokens) -> Vec<El> {
+    let back_btn = ToolbarButton::new(&icons::ARROW_LEFT, "Back")
+        .muted(true)
         .disabled(!s.nav.can_go_back())
         .help("Back")
-        .on_press_tx(|s: &mut AppState, tx| {
+        .on_click_tx(|s: &mut AppState, tx| {
             s.dispatch_tx(Action::Navigate(NavAction::GoBack), tx);
         })
-        .build(k)
+        .build(k, t)
         .key("topbar-back");
 
-    let forward_btn = IconButton::new(&icons::ARROW_RIGHT)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Regular)
+    let forward_btn = ToolbarButton::new(&icons::ARROW_RIGHT, "Forward")
+        .muted(true)
         .disabled(!s.nav.can_go_forward())
         .help("Forward")
-        .on_press_tx(|s: &mut AppState, tx| {
+        .on_click_tx(|s: &mut AppState, tx| {
             s.dispatch_tx(Action::Navigate(NavAction::GoForward), tx);
         })
-        .build(k)
+        .build(k, t)
         .key("topbar-forward");
     vec![back_btn, forward_btn]
 }
 
+/// Builds the main pane top toolbar matching the full-bleed `48`pt titlebar band.
 pub fn build_toolbar(
     s: &AppState,
     cx: &Cx<AppState>,
@@ -224,38 +221,45 @@ pub fn build_toolbar(
 
         if is_busy {
             let busy_glyph = if reduce_motion {
-                el().size(6.0, 6.0).radius(3.0).fill(t.accent).a11y_hidden()
+                crate::views::base::status_dot(Tone::Accent.ink(t))
             } else {
-                Spinner::new().size(12.0).color(t.accent).build(k)
+                Spinner::new()
+                    .size(12.0)
+                    .color(Tone::Accent.ink(t))
+                    .build(k)
             };
+            // An accent status badge with a leading spinner (the base badge has no icon slot).
             heading = heading.child(
                 row()
                     .key("topbar-busy-indicator")
                     .gap(5.0)
-                    .px(8.0)
-                    .h(22.0)
-                    .radius(999.0)
-                    .fill(t.accent_soft)
+                    .px(layout::BADGE_PX)
+                    .h(layout::BADGE_HEIGHT)
+                    .radius(layout::RADIUS_SM)
+                    .fill(Tone::Accent.fill(k, t))
                     .center_y()
                     .transition(motion.floating_pill_transition())
                     .motion_intent(motion.overshoot_intent())
                     .child(busy_glyph)
-                    .child(text("Busy").font(k.ty.small_medium).color(t.accent)),
+                    .child(
+                        text("Busy")
+                            .font(k.ty.small_medium)
+                            .color(Tone::Accent.ink(t)),
+                    ),
             );
             if let Some(thread_id) = active_thread_id.map(str::to_owned) {
                 heading = heading.child(
-                    IconButton::new(&icons::STOP_CIRCLE)
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
+                    ToolbarButton::new(&icons::STOP_CIRCLE, "Stop current turn")
+                        .muted(true)
                         .help("Stop current turn")
                         .shortcut(crate::shortcut_label("Cmd+."))
-                        .on_press_tx(move |s: &mut AppState, _| {
+                        .on_click(move |s: &mut AppState| {
                             s.dispatch(Action::Chat(ChatAction::CancelTurn {
                                 thread_id: thread_id.clone(),
                                 include_subagents: true,
                             }));
                         })
-                        .build(k)
+                        .build(k, t)
                         .key("topbar-stop-turn"),
                 );
             }
@@ -267,19 +271,18 @@ pub fn build_toolbar(
     if narrow {
         // `FullBleedSplit` already pads leading toolbar items past traffic lights on narrow viewports.
         toolbar = toolbar.leading(
-            IconButton::new(&shell::SIDEBAR)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .expanded(s.shell_ui.left_overlay_open)
+            ToolbarButton::new(&shell::SIDEBAR, "Toggle navigation drawer")
+                .muted(true)
+                .open(s.shell_ui.left_overlay_open)
                 .help("Toggle navigation drawer")
                 .shortcut(crate::shortcut_label("Cmd+B"))
-                .on_press_tx(|s: &mut AppState, _| {
+                .on_click(|s: &mut AppState| {
                     s.shell_ui.left_overlay_open = !s.shell_ui.left_overlay_open;
                     if s.shell_ui.left_overlay_open {
                         s.shell_ui.right_overlay_open = false;
                     }
                 })
-                .build(k)
+                .build(k, t)
                 .key("topbar-narrow-sidebar-toggle"),
         );
     }
@@ -287,17 +290,11 @@ pub fn build_toolbar(
     if let Some(menu_strip) =
         super::menu_bar::build_menu_bar_strip(s, k, t, Some(primary_width), chrome.trailing)
     {
-        toolbar = toolbar.leading(menu_strip).leading(
-            el().w(1.0)
-                .h(14.0)
-                .mx(4.0)
-                .fill(t.border_muted)
-                .a11y_hidden(),
-        );
+        toolbar = toolbar.leading(menu_strip).leading(menu_strip_divider(t));
     }
 
     if include_nav {
-        for btn in build_nav_buttons(s, k) {
+        for btn in build_nav_buttons(s, k, t) {
             toolbar = toolbar.leading(btn);
         }
     }
@@ -341,20 +338,17 @@ pub fn build_toolbar(
     };
 
     let trailing_actions = memo("topbar-trailing-actions", trailing_ver, || {
-        let quick_chat_btn = IconButton::new(&icons::POPOUT)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Regular)
+        let quick_chat_btn = ToolbarButton::new(&icons::POPOUT, "Quick Chat")
             .help("Quick Chat")
-            .on_press_tx(|s: &mut AppState, _| {
+            .on_click(|s: &mut AppState| {
                 s.dispatch(Action::Shell(ShellAction::OpenQuickChatWindow));
             })
-            .build(k)
+            .build(k, t)
             .key("topbar-quick-chat");
 
-        let inspector_btn = IconButton::new(&shell::INSPECTOR)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Regular)
-            .expanded(inspector_open || canvas_max)
+        // The pane toggle holds the soft pressed wash while its pane is shown (ref: Files).
+        let inspector_btn = ToolbarButton::new(&shell::INSPECTOR, "Inspector")
+            .toggled(inspector_open || canvas_max)
             .help(if canvas_active {
                 if inspector_open || canvas_max {
                     "Hide canvas"
@@ -367,14 +361,14 @@ pub fn build_toolbar(
                 "Show context sidebar"
             })
             .shortcut(crate::shortcut_label("Opt+Cmd+I"))
-            .on_press_tx(move |s: &mut AppState, _| {
+            .on_click(move |s: &mut AppState| {
                 super::state::toggle_right_inspector(s);
             })
-            .build(k)
+            .build(k, t)
             .key("topbar-inspector-toggle");
 
         row()
-            .gap(4.0)
+            .gap(2.0)
             .center_y()
             .child(quick_chat_btn)
             .child(inspector_btn)
@@ -401,18 +395,17 @@ fn build_usage_popover(
         format!("{cost} · {} tok", format_tokens(total_tokens))
     };
 
-    let trigger = Button::new(label)
-        .variant(if rt.usage_hard_cap_reached {
-            ButtonVariant::Danger
-        } else {
-            ButtonVariant::Ghost
-        })
-        .control_size(ControlSize::Small)
-        .on_press_tx(|s: &mut AppState, _| {
-            s.shell_ui.usage_popover_open = !s.shell_ui.usage_popover_open;
-        })
-        .build(k)
-        .key("topbar-usage-chip");
+    let trigger = if rt.usage_hard_cap_reached {
+        danger_button(label)
+    } else {
+        quiet_button(label)
+    }
+    .control_size(ControlSize::Small)
+    .on_press_tx(|s: &mut AppState, _| {
+        s.shell_ui.usage_popover_open = !s.shell_ui.usage_popover_open;
+    })
+    .build(k)
+    .key("topbar-usage-chip");
 
     // Keep the `Popover` wrapper mounted so trigger tree depth and anchor bounds stay stable,
     // while skipping popover body formatting and `usage.by_model` sorting whenever closed.
@@ -443,7 +436,7 @@ fn build_usage_popover(
             ));
 
         if let Some(last_turn) = &rt.last_turn_usage {
-            body = body.child(Divider::horizontal().build(k)).child(usage_row(
+            body = body.child(hairline(t)).child(usage_row(
                 "Last turn",
                 format!(
                     "{} · {} in / {} out",
@@ -464,12 +457,11 @@ fn build_usage_popover(
             });
 
             body = body.child(
-                Button::new(if s.shell_ui.usage_more_details {
+                ghost_button(if s.shell_ui.usage_more_details {
                     "Hide model breakdown"
                 } else {
                     "Model breakdown"
                 })
-                .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(|s: &mut AppState, _| {
                     s.shell_ui.usage_more_details = !s.shell_ui.usage_more_details;
@@ -518,8 +510,7 @@ fn build_usage_popover(
             && let Some(thread_id) = s.route().active_thread_id.clone()
         {
             body = body.child(
-                Button::new("Clear usage hard cap")
-                    .variant(ButtonVariant::Danger)
+                danger_button("Clear usage hard cap")
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut AppState, _| {
                         s.shell_ui.usage_popover_open = false;

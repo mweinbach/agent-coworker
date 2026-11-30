@@ -5,51 +5,26 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rune::{El, ScrollSpec, TextEdit, col, row, text};
-use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Kit, Select, SelectAppearance, TextArea,
-    TextInput,
-};
+use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
+use rune_kit::{Checkbox, ControlSize, Dialog, Kit, SegmentedControl, Select, TextArea};
 use serde_json::{Value, json};
 
 use crate::actions::{Action, NavAction, SettingsAction};
 use crate::state::{AppState, ProviderStatusSummary, ScopedMemoryEntry, WorkspaceRecord};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    EmptyState, FilledField, SettingRow, Tone, disclosure_button, filled_select, filled_text_area,
+    ghost_button, primary_button, search_field, secondary_button, segmented_control,
+    settings_switch, status_badge,
+};
 use crate::views::settings::icons;
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, EmptyState, Section, SettingsRow, StatusTone, cmp_ascii_ci, compact_tabs,
-    confirm_dialog, contains_ascii_ci, find_management_target, format_timestamp_friendly,
-    management_targets, mini_switch, search_input, settings_page, status_pill,
+    ConfirmDialogSpec, Section, cmp_ascii_ci, confirm_dialog, contains_ascii_ci,
+    find_management_target, format_timestamp_friendly, management_targets, settings_page,
 };
 use crate::views::settings::providers::is_provider_connected;
 use crate::views::settings::providers_utils::{model_display_name, sort_and_filter_provider_refs};
 use crate::views::settings::shell::PageContent;
-
-fn disclosure_chevron(open: bool, size: f32, motion: rune::Spring) -> El {
-    crate::views::disclosure_chevron(&icons::CHEVRON_RIGHT, open, size, motion)
-}
-
-fn disclosure_button(
-    label: impl Into<String>,
-    open: bool,
-    variant: ButtonVariant,
-    k: &Kit,
-) -> Button {
-    let label = label.into();
-    let visible_label = label.clone();
-    let motion = k.motion.disclosure;
-    Button::new(label)
-        .variant(variant)
-        .control_size(ControlSize::Small)
-        .expanded(open)
-        .label_with(move |font, ink| {
-            row()
-                .items_center()
-                .gap(6.0)
-                .child(disclosure_chevron(open, 14.0, motion).color(ink))
-                .child(text(visible_label).font(font).color(ink))
-        })
-}
 
 /// Reserved id for always-included hot workspace memory.
 pub const HOT_MEMORY_ID: &str = "hot";
@@ -350,7 +325,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .child(
                     EmptyState::new("No workspace selected")
                         .icon(&icons::USER_ROUND_COG)
-                        .description(
+                        .subtitle(
                             "Select or add a workspace to manage your profile, memory, and skill improvement.",
                         )
                         .build(k, t),
@@ -375,10 +350,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .collect();
         let current_label = active_target.map(|t| t.label.as_str());
         let open = s.settings_ui.open_select_key.as_deref() == Some("memory-target-select");
-        let picker = s.motion_tokens().build_select(
+        let picker = filled_select(
+            s,
             Select::new("memory-target-select", &label_refs)
                 .label("Memory target")
-                .appearance(SelectAppearance::Field)
                 .width(220.0)
                 .current(current_label)
                 .open(open)
@@ -410,6 +385,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     }
                 }),
             k,
+            t,
             &mut overlays,
         );
 
@@ -417,7 +393,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             Section::new()
                 .title("Memory target")
                 .child(
-                    SettingsRow::new(
+                    SettingRow::new(
                         active_target
                             .map(|tgt| tgt.label.as_str())
                             .unwrap_or("Workspace"),
@@ -464,9 +440,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let ws_save_profile = ws_id.clone();
 
     let mut save_row = row().items_center().gap(10.0).child(
-        Button::new("Save changes")
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
+        primary_button("Save changes")
             .icon(&icons::SAVE)
             .disabled(!profile_dirty)
             .on_press(move |s: &mut AppState| {
@@ -503,96 +477,89 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .build(k),
     );
     if s.settings_ui.profile_saved_banner && !profile_dirty {
-        save_row = save_row.child(status_pill("Saved", StatusTone::Success, k, t));
+        save_row = save_row.child(status_badge(k, t, "Saved", Tone::Success));
     }
 
     let profile_body = col()
         .w_full()
-        .px(16.0)
         .py(16.0)
         .gap(14.0)
         .child(
             col()
                 .w_full()
                 .gap(4.0)
-                .child(text("Your name").font(k.ty.ui_medium).color(t.text_base))
+                .child(text("Your name").font(t.body).color(t.text_base))
                 .child(
-                    TextInput::new(name_edit)
+                    FilledField::new(name_edit)
                         .label("Your name")
                         .placeholder("Name used in prompt context")
-                        .width(None)
                         .on_edit(move |s: &mut AppState| {
                             s.settings_ui.profile_saved_banner = false;
                             sync_profile_fields_for_workspace_if_needed(s, &ws_1);
                             &mut s.settings_ui.profile_name_edit
                         })
-                        .build(k),
+                        .build(k, t),
                 ),
         )
         .child(
             col()
                 .w_full()
                 .gap(4.0)
-                .child(
-                    text("Role or work context")
-                        .font(k.ty.ui_medium)
-                        .color(t.text_base),
-                )
-                .child(
+                .child(text("Role or work context").font(t.body).color(t.text_base))
+                .child(filled_text_area(
                     TextArea::new(work_edit)
                         .label("Work context")
                         .placeholder("Role, team, domain, or responsibilities")
-                        .width(None)
                         .rows(3)
                         .on_edit(move |s: &mut AppState| {
                             s.settings_ui.profile_saved_banner = false;
                             sync_profile_fields_for_workspace_if_needed(s, &ws_2);
                             &mut s.settings_ui.profile_work_edit
-                        })
-                        .build(k),
-                ),
+                        }),
+                    work_edit,
+                    k,
+                    t,
+                )),
         )
         .child(
             col()
                 .w_full()
                 .gap(4.0)
-                .child(text("Instructions").font(k.ty.ui_medium).color(t.text_base))
-                .child(
+                .child(text("Instructions").font(t.body).color(t.text_base))
+                .child(filled_text_area(
                     TextArea::new(inst_edit)
                         .label("Profile instructions")
                         .placeholder("Behavior instructions the agent should follow")
-                        .width(None)
                         .rows(3)
                         .on_edit(move |s: &mut AppState| {
                             s.settings_ui.profile_saved_banner = false;
                             sync_profile_fields_for_workspace_if_needed(s, &ws_3);
                             &mut s.settings_ui.profile_instructions_edit
-                        })
-                        .build(k),
-                ),
+                        }),
+                    inst_edit,
+                    k,
+                    t,
+                )),
         )
         .child(
             col()
                 .w_full()
                 .gap(4.0)
-                .child(
-                    text("Background details")
-                        .font(k.ty.ui_medium)
-                        .color(t.text_base),
-                )
-                .child(
+                .child(text("Background details").font(t.body).color(t.text_base))
+                .child(filled_text_area(
                     TextArea::new(det_edit)
                         .label("Profile details")
                         .placeholder("Personal or project details the agent should remember")
-                        .width(None)
                         .rows(3)
                         .on_edit(move |s: &mut AppState| {
                             s.settings_ui.profile_saved_banner = false;
                             sync_profile_fields_for_workspace_if_needed(s, &ws_4);
                             &mut s.settings_ui.profile_details_edit
-                        })
-                        .build(k),
-                ),
+                        }),
+                    det_edit,
+                    k,
+                    t,
+                )),
         )
         .child(save_row);
 
@@ -625,22 +592,20 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             "Agent-driven memory that summarizes each turn into indexed files Cowork can recall.",
         )
         .child(
-            SettingsRow::new("Enable advanced memory")
+            SettingRow::new("Enable advanced memory")
                 .description(
                     "Replaces the manual remembered-facts list with agent-maintained memory files.",
                 )
-                .control(mini_switch(
-                    adv_mem_enabled,
-                    "Advanced memory",
-                    false,
-                    move |s: &mut AppState| {
-                        s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                            workspace_id: ws_id_adv.clone(),
-                            defaults: json!({ "advancedMemory": !adv_mem_enabled }),
-                        }));
-                    },
-                    k,
-                ))
+                .control(
+                    settings_switch(adv_mem_enabled, "Advanced memory")
+                        .on_toggle(move |s: &mut AppState| {
+                            s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                                workspace_id: ws_id_adv.clone(),
+                                defaults: json!({ "advancedMemory": !adv_mem_enabled }),
+                            }));
+                        })
+                        .build(k),
+                )
                 .build(k, t),
         );
 
@@ -657,10 +622,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         let gen_pairs = model_choices.clone();
         let ws_id_gen = ws_id.clone();
 
-        let gen_select = s.motion_tokens().build_select(
+        let gen_select = filled_select(
+            s,
             Select::grouped("memory-generation-model", &gen_options)
                 .label("Memory generation model")
-                .appearance(SelectAppearance::Field)
                 .width(240.0)
                 .menu_width(MODEL_MENU_WIDTH)
                 .current(Some(current_gen_label))
@@ -693,11 +658,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     }));
                 }),
             k,
+            t,
             &mut overlays,
         );
 
         adv_mem_section = adv_mem_section.child(
-            SettingsRow::new("Memory generation model")
+            SettingRow::new("Memory generation model")
                 .description("Model used to summarize turns into memory files.")
                 .control(gen_select)
                 .build(k, t),
@@ -712,7 +678,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .title("Skill improvement (Beta)")
         .description("Optional maintenance agent that sharpens local skills from recent usage.")
         .child(
-            SettingsRow::new("Advanced skill maintenance")
+            SettingRow::new("Advanced skill maintenance")
                 .description(format!(
                     "{} · model, scope, queue, and history",
                     if si_enabled { "Enabled" } else { "Off" }
@@ -725,7 +691,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                             "Configure"
                         },
                         si_expanded,
-                        ButtonVariant::Outline,
+                        false,
                         k,
                     )
                     .on_press(move |s: &mut AppState| {
@@ -758,22 +724,18 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .and_then(Value::as_array);
         let ws_si_en = ws_id.clone();
         si_section = si_section.child(
-            SettingsRow::new("Enable skill improvement")
+            SettingRow::new("Enable skill improvement")
                 .description(
                     "Queues improvement runs after skill usage and keeps a restore backup for each changed skill.",
                 )
-                .control(mini_switch(
-                    si_enabled,
-                    "Skill improvement",
-                    false,
-                    move |s: &mut AppState| {
+                .control(settings_switch(si_enabled, "Skill improvement")
+                    .on_toggle(move |s: &mut AppState| {
                         s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
                             workspace_id: ws_si_en.clone(),
                             defaults: json!({ "skillImprovementEnabled": !si_enabled }),
                         }));
-                    },
-                    k,
-                ))
+                    })
+                    .build(k))
                 .build(k, t),
         );
 
@@ -791,10 +753,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let si_model_pairs = model_choices.clone();
             let ws_si_model = ws_id.clone();
 
-            let si_model_select = s.motion_tokens().build_select(
+            let si_model_select = filled_select(
+                s,
                 Select::grouped("skill-improvement-model", &si_model_options)
                     .label("Skill improvement model")
-                    .appearance(SelectAppearance::Field)
                     .width(240.0)
                     .menu_width(MODEL_MENU_WIDTH)
                     .current(Some(si_model_cur))
@@ -830,11 +792,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                         }));
                     }),
                 k,
+                t,
                 &mut overlays,
             );
 
             si_section = si_section.child(
-                SettingsRow::new("Improvement model")
+                SettingRow::new("Improvement model")
                     .description("Model used by the headless skill improver.")
                     .control(si_model_select)
                     .build(k, t),
@@ -851,10 +814,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let si_scope_open =
                 s.settings_ui.open_select_key.as_deref() == Some("skill-improvement-scope");
             let ws_si_scope = ws_id.clone();
-            let si_scope_select = s.motion_tokens().build_select(
+            let si_scope_select = filled_select(
+                s,
                 Select::new("skill-improvement-scope", &si_scope_opts)
                     .label("Skill improvement scope")
-                    .appearance(SelectAppearance::Field)
                     .width(190.0)
                     .current(Some(si_scope_label))
                     .open(si_scope_open)
@@ -887,11 +850,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                         }));
                     }),
                 k,
+                t,
                 &mut overlays,
             );
 
             si_section = si_section.child(
-                SettingsRow::new("Improvement scope")
+                SettingRow::new("Improvement scope")
                     .description(
                         "Choose whether only user-authored skills or all eligible local skills can be updated.",
                     )
@@ -947,21 +911,20 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .gap(10.0)
                     .px(10.0)
                     .py(10.0)
-                    .radius(k.radius.md)
-                    .border(1.0, t.border_muted)
+                    .radius(layout::RADIUS_MD)
+                    .fill(t.fill_soft)
                     .children(checks)
             } else {
                 text("No eligible skills found for this scope.")
-                    .font(k.ty.small)
+                    .font(t.body)
                     .color(t.text_muted)
             };
 
             si_section = si_section.child(
-                SettingsRow::new("Included skills")
+                SettingRow::new("Included skills")
                     .description("Checked skills can be improved when they are used.")
                     .control(
-                        Button::new("Refresh")
-                            .variant(ButtonVariant::Outline)
+                        secondary_button("Refresh")
                             .control_size(ControlSize::Small)
                             .icon(&icons::REFRESH_CCW)
                             .on_press(move |s: &mut AppState| {
@@ -990,7 +953,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                         let uses = job.get("usageCount").and_then(Value::as_u64).unwrap_or(1);
                         Some(
                             text(format!("{name} · {uses} use(s)"))
-                                .font(k.ty.small)
+                                .font(t.body)
                                 .color(t.text_muted),
                         )
                     })
@@ -998,18 +961,17 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 col().gap(4.0).children(lines)
             } else {
                 text("No queued skill jobs.")
-                    .font(k.ty.small)
+                    .font(t.body)
                     .color(t.text_muted)
             };
 
             si_section = si_section.child(
-                SettingsRow::new("Queued jobs")
+                SettingRow::new("Queued jobs")
                     .description(
                         "Queued jobs run after the debounce window or when started manually.",
                     )
                     .control(
-                        Button::new("Run queued")
-                            .variant(ButtonVariant::Outline)
+                        secondary_button("Run queued")
                             .control_size(ControlSize::Small)
                             .disabled(pending_count == 0)
                             .on_press(move |s: &mut AppState| {
@@ -1050,9 +1012,9 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                             .and_then(Value::as_str)
                             .unwrap_or("done");
                         let tone = match status {
-                            "completed" => StatusTone::Success,
-                            "failed" => StatusTone::Danger,
-                            _ => StatusTone::Neutral,
+                            "completed" => Tone::Success,
+                            "failed" => Tone::Danger,
+                            _ => Tone::Neutral,
                         };
                         Some(
                             row()
@@ -1062,22 +1024,22 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                 .gap(8.0)
                                 .child(
                                     text(format!("{skill}: {msg}"))
-                                        .font(k.ty.small)
+                                        .font(t.body)
                                         .color(t.text_muted)
                                         .wrap(),
                                 )
-                                .child(status_pill(status, tone, k, t)),
+                                .child(status_badge(k, t, status, tone)),
                         )
                     })
                     .collect();
                 col().w_full().gap(6.0).children(items)
             } else {
                 text("No skill improvement runs yet.")
-                    .font(k.ty.small)
+                    .font(t.body)
                     .color(t.text_muted)
             };
             si_section = si_section.child(
-                SettingsRow::new("History")
+                SettingRow::new("History")
                     .description("Most recent improvement outcomes.")
                     .body(history_body)
                     .build(k, t),
@@ -1099,14 +1061,9 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                             .items_center()
                             .justify_between()
                             .gap(8.0)
+                            .child(text(skill_name.to_string()).font(t.body).color(t.text_base))
                             .child(
-                                text(skill_name.to_string())
-                                    .font(k.ty.small)
-                                    .color(t.text_base),
-                            )
-                            .child(
-                                Button::new("Restore")
-                                    .variant(ButtonVariant::Outline)
+                                secondary_button("Restore")
                                     .control_size(ControlSize::Small)
                                     .icon(&icons::REFRESH_CCW)
                                     .on_press(move |s: &mut AppState| {
@@ -1121,11 +1078,11 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             col().w_full().gap(6.0).children(items)
         } else {
             text("No restore backups available.")
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_muted)
         };
         si_section = si_section.child(
-            SettingsRow::new("Restore backups")
+            SettingRow::new("Restore backups")
                 .description("Backups are created before a skill is changed.")
                 .body(backups_body)
                 .build(k, t),
@@ -1190,8 +1147,7 @@ fn build_advanced_memory_section(
             "Indexed memory files maintained automatically as you work, or added manually.",
         )
         .action(
-            Button::new("Add memory")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Add memory")
                 .control_size(ControlSize::Small)
                 .icon(&icons::PLUS)
                 .on_press(|s: &mut AppState| {
@@ -1210,7 +1166,7 @@ fn build_advanced_memory_section(
         section = section.child(
             EmptyState::new("No memories yet")
                 .icon(&icons::BOT)
-                .description("They are written automatically as you work, or add one yourself.")
+                .subtitle("They are written automatically as you work, or add one yourself.")
                 .build(k, t),
         );
     } else {
@@ -1226,7 +1182,7 @@ fn build_advanced_memory_section(
             let expanded = s.settings_ui.expanded_advanced_memory_slugs.contains(slug);
             let slug_toggle = slug.to_string();
 
-            let mut item = col().w_full().px(16.0).py(12.0).gap(8.0).child(
+            let mut item = col().w_full().py(layout::SPACE_MD).gap(8.0).child(
                 row()
                     .w_full()
                     .items_center()
@@ -1239,7 +1195,7 @@ fn build_advanced_memory_section(
                             .items_center()
                             .gap(8.0)
                             .child(
-                                disclosure_button(name, expanded, ButtonVariant::Ghost, k)
+                                disclosure_button(name, expanded, true, k)
                                     .on_press(move |s: &mut AppState| {
                                         if s.settings_ui
                                             .expanded_advanced_memory_slugs
@@ -1256,9 +1212,9 @@ fn build_advanced_memory_section(
                                     })
                                     .build(k),
                             )
-                            .child(status_pill(kind.to_uppercase(), StatusTone::Neutral, k, t)),
+                            .child(status_badge(k, t, kind.to_uppercase(), Tone::Neutral)),
                     )
-                    .child(text(desc).font(k.ty.small).color(t.text_muted).wrap()),
+                    .child(text(desc).font(t.body).color(t.text_muted).wrap()),
             );
 
             if expanded {
@@ -1272,17 +1228,16 @@ fn build_advanced_memory_section(
                             .w_full()
                             .px(12.0)
                             .py(12.0)
-                            .radius(k.radius.md)
-                            .fill(t.elevated_bg)
-                            .child(text(body).font(k.ty.ui).color(t.text_base).wrap()),
+                            .radius(layout::RADIUS_MD)
+                            .fill(t.fill_soft)
+                            .child(text(body).font(t.body).color(t.text_base).wrap()),
                     )
                     .child(
                         row()
                             .items_center()
                             .gap(8.0)
                             .child(
-                                Button::new("Edit")
-                                    .variant(ButtonVariant::Outline)
+                                secondary_button("Edit")
                                     .control_size(ControlSize::Small)
                                     .on_press(move |s: &mut AppState| {
                                         let found = s
@@ -1335,8 +1290,7 @@ fn build_advanced_memory_section(
                                     .build(k),
                             )
                             .child(
-                                Button::new("Delete")
-                                    .variant(ButtonVariant::Ghost)
+                                ghost_button("Delete")
                                     .control_size(ControlSize::Small)
                                     .icon(&icons::TRASH)
                                     .on_press(move |s: &mut AppState| {
@@ -1368,10 +1322,10 @@ fn build_advanced_memory_section(
                 .trim()
                 .is_empty();
         let type_open = s.settings_ui.open_select_key.as_deref() == Some("advanced-memory-type");
-        let type_select = s.motion_tokens().build_select(
+        let type_select = filled_select(
+            s,
             Select::new("advanced-memory-type", ADVANCED_MEMORY_TYPES)
                 .label("Memory record type")
-                .appearance(SelectAppearance::Field)
                 .width(180.0)
                 .current(Some(s.settings_ui.advanced_memory_type.as_str()))
                 .open(type_open)
@@ -1394,6 +1348,7 @@ fn build_advanced_memory_section(
                     s.settings_ui.advanced_memory_type = chosen.to_string();
                 }),
             k,
+            t,
             overlays,
         );
 
@@ -1404,9 +1359,7 @@ fn build_advanced_memory_section(
             .gap(8.0)
             .pt(8.0)
             .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
+                ghost_button("Cancel")
                     .on_press(|s: &mut AppState| {
                         s.settings_ui.advanced_memory_dialog_open = false;
                         s.settings_ui.advanced_memory_editing_slug = None;
@@ -1414,13 +1367,11 @@ fn build_advanced_memory_section(
                     .build(k),
             )
             .child(
-                Button::new(if editing {
+                primary_button(if editing {
                     "Save changes"
                 } else {
                     "Add memory"
                 })
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
                 .disabled(!can_save)
                 .on_press(move |s: &mut AppState| {
                     let entry = build_advanced_memory_payload(
@@ -1460,61 +1411,56 @@ fn build_advanced_memory_section(
                     col()
                         .w_full()
                         .gap(4.0)
-                        .child(text("Name").font(k.ty.small_medium).color(t.text_muted))
+                        .child(text("Name").font(t.ui_small).color(t.text_muted))
                         .child(
-                            TextInput::new(&s.settings_ui.advanced_memory_key_edit)
+                            FilledField::new(&s.settings_ui.advanced_memory_key_edit)
                                 .label("Name")
                                 .placeholder("Project release convention")
-                                .width(None)
                                 .on_edit(|s: &mut AppState| {
                                     &mut s.settings_ui.advanced_memory_key_edit
                                 })
-                                .build(k),
+                                .build(k, t),
                         ),
                 )
                 .child(
                     col()
                         .w_full()
                         .gap(4.0)
-                        .child(text("Type").font(k.ty.small_medium).color(t.text_muted))
+                        .child(text("Type").font(t.ui_small).color(t.text_muted))
                         .child(type_select),
                 )
                 .child(
                     col()
                         .w_full()
                         .gap(4.0)
+                        .child(text("Description").font(t.ui_small).color(t.text_muted))
                         .child(
-                            text("Description")
-                                .font(k.ty.small_medium)
-                                .color(t.text_muted),
-                        )
-                        .child(
-                            TextInput::new(&s.settings_ui.advanced_memory_desc_edit)
+                            FilledField::new(&s.settings_ui.advanced_memory_desc_edit)
                                 .label("Description")
                                 .placeholder("Short index summary for recall")
-                                .width(None)
                                 .on_edit(|s: &mut AppState| {
                                     &mut s.settings_ui.advanced_memory_desc_edit
                                 })
-                                .build(k),
+                                .build(k, t),
                         ),
                 )
                 .child(
                     col()
                         .w_full()
                         .gap(4.0)
-                        .child(text("Content").font(k.ty.small_medium).color(t.text_muted))
-                        .child(
+                        .child(text("Content").font(t.ui_small).color(t.text_muted))
+                        .child(filled_text_area(
                             TextArea::new(&s.settings_ui.advanced_memory_content_edit)
                                 .label("Content")
                                 .placeholder("Details Cowork should recall")
-                                .width(None)
                                 .rows(5)
                                 .on_edit(|s: &mut AppState| {
                                     &mut s.settings_ui.advanced_memory_content_edit
-                                })
-                                .build(k),
-                        ),
+                                }),
+                            &s.settings_ui.advanced_memory_content_edit,
+                            k,
+                            t,
+                        )),
                 )
                 .child(footer),
         )
@@ -1610,34 +1556,33 @@ fn build_legacy_memory_section(
         .items_center()
         .flex_wrap()
         .gap(8.0)
-        .child(compact_tabs(
-            &["All", "Workspace", "Everywhere"],
-            scope_idx,
-            "Memory scope filter",
-            |s: &mut AppState, idx, _tx| {
-                s.settings_ui.memory_scope_filter = match idx {
-                    1 => "workspace",
-                    2 => "user",
-                    _ => "all",
-                }
-                .to_string();
-            },
-            k,
-        ))
-        .child(search_input(
-            &s.settings_ui.memory_filter_edit,
-            "Filter facts",
-            "Filter facts…",
-            Some(180.0),
-            |s: &mut AppState| &mut s.settings_ui.memory_filter_edit,
-            |s: &mut AppState, _tx| {
-                s.settings_ui.memory_filter_edit = TextEdit::new("");
-            },
+        .child(segmented_control(
+            SegmentedControl::new(&["All", "Workspace", "Everywhere"], Some(scope_idx))
+                .label("Memory scope filter")
+                .fit()
+                .on_pick(|s: &mut AppState, idx, _tx| {
+                    s.settings_ui.memory_scope_filter = match idx {
+                        1 => "workspace",
+                        2 => "user",
+                        _ => "all",
+                    }
+                    .to_string();
+                }),
             k,
         ))
         .child(
-            Button::new("Refresh")
-                .variant(ButtonVariant::Outline)
+            el().grow(1.0).min_w(160.0).max_w(180.0).child(
+                search_field(&s.settings_ui.memory_filter_edit, "Filter facts…")
+                    .label("Filter facts")
+                    .on_edit(|s: &mut AppState| &mut s.settings_ui.memory_filter_edit)
+                    .on_clear(|s: &mut AppState, _tx| {
+                        s.settings_ui.memory_filter_edit = TextEdit::new("");
+                    })
+                    .build(k, t),
+            ),
+        )
+        .child(
+            secondary_button("Refresh")
                 .control_size(ControlSize::Small)
                 .icon(&icons::REFRESH_CCW)
                 .on_press(move |s: &mut AppState| {
@@ -1649,8 +1594,7 @@ fn build_legacy_memory_section(
                 .build(k),
         )
         .child(
-            Button::new("Add memory")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Add memory")
                 .control_size(ControlSize::Small)
                 .icon(&icons::PLUS)
                 .on_press(|s: &mut AppState| {
@@ -1683,9 +1627,7 @@ fn build_legacy_memory_section(
             })
             .icon(&icons::BOT)
             .action(
-                Button::new("Add your first memory")
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
+                secondary_button("Add your first memory")
                     .icon(&icons::PLUS)
                     .on_press(|s: &mut AppState| {
                         s.settings_ui.memory_editing_key = None;
@@ -1732,7 +1674,7 @@ fn build_legacy_memory_section(
                 })
                 .unwrap_or_default();
 
-            let mut item = col().w_full().px(16.0).py(12.0).gap(8.0).child(
+            let mut item = col().w_full().py(layout::SPACE_MD).gap(8.0).child(
                 row()
                     .w_full()
                     .items_center()
@@ -1743,7 +1685,7 @@ fn build_legacy_memory_section(
                             .items_center()
                             .gap(8.0)
                             .child(
-                                disclosure_button(title, expanded, ButtonVariant::Ghost, k)
+                                disclosure_button(title, expanded, true, k)
                                     .on_press(move |s: &mut AppState| {
                                         if s.settings_ui.expanded_memory_keys.contains(&key_toggle)
                                         {
@@ -1756,14 +1698,14 @@ fn build_legacy_memory_section(
                                     })
                                     .build(k),
                             )
-                            .child(status_pill(
-                                memory_scope_label(entry_scope),
-                                StatusTone::Neutral,
+                            .child(status_badge(
                                 k,
                                 t,
+                                memory_scope_label(entry_scope),
+                                Tone::Neutral,
                             )),
                     )
-                    .child(text(updated_label).font(k.ty.small).color(t.text_muted)),
+                    .child(text(updated_label).font(t.body).color(t.text_muted)),
             );
 
             if expanded {
@@ -1783,11 +1725,11 @@ fn build_legacy_memory_section(
                                 .w_full()
                                 .px(12.0)
                                 .py(12.0)
-                                .radius(k.radius.md)
-                                .fill(t.elevated_bg)
+                                .radius(layout::RADIUS_MD)
+                                .fill(t.fill_soft)
                                 .child(
                                     text(entry.content.as_str())
-                                        .font(k.ty.ui)
+                                        .font(t.body)
                                         .color(t.text_base)
                                         .wrap(),
                                 ),
@@ -1797,8 +1739,7 @@ fn build_legacy_memory_section(
                                 .items_center()
                                 .gap(8.0)
                                 .child(
-                                    Button::new("Edit")
-                                        .variant(ButtonVariant::Outline)
+                                    secondary_button("Edit")
                                         .control_size(ControlSize::Small)
                                         .on_press(move |s: &mut AppState| {
                                             let content = scoped_memory_entries(s, &ws_edit)
@@ -1826,8 +1767,7 @@ fn build_legacy_memory_section(
                                         .build(k),
                                 )
                                 .child(
-                                    Button::new("Delete")
-                                        .variant(ButtonVariant::Ghost)
+                                    ghost_button("Delete")
                                         .control_size(ControlSize::Small)
                                         .icon(&icons::TRASH)
                                         .on_press(move |s: &mut AppState| {
@@ -1855,10 +1795,10 @@ fn build_legacy_memory_section(
 
         let scope_options = ["Workspace", "Everywhere"];
         let scope_open = s.settings_ui.open_select_key.as_deref() == Some("legacy-memory-scope");
-        let scope_select = s.motion_tokens().build_select(
+        let scope_select = filled_select(
+            s,
             Select::new("legacy-memory-scope", &scope_options)
                 .label("Memory scope")
-                .appearance(SelectAppearance::Field)
                 .width(180.0)
                 .disabled(editing)
                 .current(Some(memory_scope_label(&active_scope)))
@@ -1886,6 +1826,7 @@ fn build_legacy_memory_section(
                     };
                 }),
             k,
+            t,
             overlays,
         );
 
@@ -1895,9 +1836,7 @@ fn build_legacy_memory_section(
             .gap(8.0)
             .pt(8.0)
             .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
+                ghost_button("Cancel")
                     .on_press(|s: &mut AppState| {
                         s.settings_ui.memory_dialog_open = false;
                         s.settings_ui.memory_editing_key = None;
@@ -1905,13 +1844,11 @@ fn build_legacy_memory_section(
                     .build(k),
             )
             .child(
-                Button::new(if editing {
+                primary_button(if editing {
                     "Save changes"
                 } else {
                     "Add remembered fact"
                 })
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
                 .disabled(!can_save)
                 .on_press(move |s: &mut AppState| {
                     let editing_id = s.settings_ui.memory_editing_key.clone();
@@ -1971,40 +1908,40 @@ fn build_legacy_memory_section(
                         col()
                             .w_full()
                             .gap(4.0)
-                            .child(text("Scope").font(k.ty.small_medium).color(t.text_muted))
+                            .child(text("Scope").font(t.ui_small).color(t.text_muted))
                             .child(scope_select),
                     )
                     .child(
                         col()
                             .w_full()
                             .gap(4.0)
-                            .child(text("Title").font(k.ty.small_medium).color(t.text_muted))
+                            .child(text("Title").font(t.ui_small).color(t.text_muted))
                             .child(
-                                TextInput::new(&s.settings_ui.memory_key_edit)
+                                FilledField::new(&s.settings_ui.memory_key_edit)
                                     .label("Title")
                                     .placeholder("Optional. Leave blank to always include it.")
                                     .disabled(editing)
-                                    .width(None)
                                     .on_edit(|s: &mut AppState| &mut s.settings_ui.memory_key_edit)
-                                    .build(k),
+                                    .build(k, t),
                             ),
                     )
                     .child(
                         col()
                             .w_full()
                             .gap(4.0)
-                            .child(text("Content").font(k.ty.small_medium).color(t.text_muted))
-                            .child(
+                            .child(text("Content").font(t.ui_small).color(t.text_muted))
+                            .child(filled_text_area(
                                 TextArea::new(&s.settings_ui.memory_content_edit)
                                     .label("Content")
                                     .placeholder("What should Cowork remember?")
-                                    .width(None)
                                     .rows(6)
                                     .on_edit(|s: &mut AppState| {
                                         &mut s.settings_ui.memory_content_edit
-                                    })
-                                    .build(k),
-                            ),
+                                    }),
+                                &s.settings_ui.memory_content_edit,
+                                k,
+                                t,
+                            )),
                     )
                     .child(footer),
             ),

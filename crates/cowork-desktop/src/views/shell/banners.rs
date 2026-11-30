@@ -3,15 +3,16 @@
 
 use cowork_protocol::{CreationReadinessCheck, CreationRepairAction};
 use rune::{El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Card, ControlSize, IconButton, IconButtonVariant,
-    Kit, Spinner,
-};
+use rune_kit::{ControlSize, Kit, Spinner};
 
 use crate::actions::{Action, NativeAction, NavAction, SettingsAction, ShellAction};
 use crate::router::{SettingsPageId, ViewId};
 use crate::state::{AppState, FilePreviewState, ServerLifecycleState, WorkspaceRuntime};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    Banner, Callout, PaneHeader, Tone, ToolbarButton, ghost_button, primary_button,
+    secondary_button, soft_badge, vertical_hairline,
+};
 use crate::ws::WsConnectionState;
 
 use super::{helpers, icons};
@@ -106,9 +107,9 @@ pub fn build_primary_content(
             col()
                 .key("primary-top-banners")
                 .w_full()
-                .px(16.0)
-                .py(10.0)
-                .gap(8.0)
+                .px(layout::SPACE_LG)
+                .py(layout::ROW_GAP)
+                .gap(layout::SPACE_SM)
                 .transition(motion.banner_transition())
                 .motion_intent(motion.overshoot_intent())
                 .children(top_banners),
@@ -151,7 +152,7 @@ pub fn build_primary_content(
                     .min_w(261.0)
                     .min_h(0.0)
                     .h_full()
-                    .child(el().w(1.0).h_full().fill(t.border_muted))
+                    .child(vertical_hairline(t))
                     .child(build_inline_file_preview(s, preview, k, t)),
             );
         }
@@ -183,25 +184,26 @@ fn workspace_runtime_progress_view(
     };
 
     let progress_indicator = if reduce_motion {
-        icon(&icons::CLOCK, 15.0).color(t.accent)
+        icon(&icons::CLOCK, layout::ICON_SM).color(t.accent)
     } else {
-        Spinner::new().size(15.0).color(t.accent).build(k)
+        Spinner::new()
+            .size(layout::ICON_SM)
+            .color(t.accent)
+            .build(k)
     };
     let progress_row = row()
-        .gap(8.0)
+        .gap(layout::SPACE_SM)
         .center_y()
         .child(progress_indicator)
         .child(text(status_label).font(t.body).color(t.text_base));
 
     let ws_id_owned = ws_id.to_owned();
-    let card = Card::new()
-        .accent(t.accent)
-        .title(format!("Starting {ws_name}"), Some(&icons::SPARKLES))
+    let card = Callout::new(format!("Starting {ws_name}"))
+        .icon(&icons::SPARKLES)
         .description(detail)
-        .child(col().gap(10.0).pt(4.0).child(progress_row))
+        .body(el().pt(layout::SPACE_XS).child(progress_row))
         .action(
-            Button::new("Restart server")
-                .variant(ButtonVariant::Ghost)
+            secondary_button("Restart server")
                 .control_size(ControlSize::Small)
                 .icon(&icons::REFRESH)
                 .on_press_tx(move |s: &mut AppState, _| {
@@ -212,8 +214,7 @@ fn workspace_runtime_progress_view(
                 .build(k),
         )
         .action(
-            Button::new("Runtime settings")
-                .variant(ButtonVariant::Ghost)
+            ghost_button("Runtime settings")
                 .control_size(ControlSize::Small)
                 .on_press_tx(|s: &mut AppState, tx| {
                     s.dispatch_tx(
@@ -228,22 +229,14 @@ fn workspace_runtime_progress_view(
                 })
                 .build(k),
         )
-        .build(k);
+        .build(k, t);
 
     el().key("workspace-runtime-progress")
         .w_full()
         .h_full()
         .center()
-        .padding(24.0)
-        .child(
-            el().w(500.0)
-                .shrink()
-                .fill(t.card_bg)
-                .radius(12.0)
-                .border(1.0, t.border)
-                .padding(8.0)
-                .child(card),
-        )
+        .padding(layout::SPACE_XL)
+        .child(el().w(500.0).shrink().child(card))
 }
 
 fn startup_recovery_view(
@@ -260,16 +253,12 @@ fn startup_recovery_view(
         .unwrap_or_else(|| "Workspace server is not responding.".to_owned());
 
     let ws_id_restart = ws_id.to_owned();
-    let card = Card::new()
-        .accent(t.danger)
-        .title(
-            format!("{ws_name} server unavailable"),
-            Some(&icons::ALERT_TRIANGLE),
-        )
+    let card = Callout::new(format!("{ws_name} server unavailable"))
+        .icon(&icons::ALERT_TRIANGLE)
+        .tone(Tone::Danger)
         .description(err_msg)
         .action(
-            Button::new("Retry server start")
-                .variant(ButtonVariant::Submit)
+            primary_button("Retry server start")
                 .icon(&icons::REFRESH)
                 .on_press_tx(move |s: &mut AppState, _| {
                     s.dispatch(Action::Native(NativeAction::RestartWorkspaceServer(
@@ -279,38 +268,28 @@ fn startup_recovery_view(
                 .build(k),
         )
         .action(
-            Button::new("Export diagnostics")
-                .variant(ButtonVariant::Ghost)
+            secondary_button("Export diagnostics")
                 .on_press_tx(|s: &mut AppState, _| {
                     s.dispatch(Action::Settings(SettingsAction::ExportDiagnosticsBundle));
                 })
                 .build(k),
         )
         .action(
-            Button::new("Open Settings")
-                .variant(ButtonVariant::Ghost)
+            ghost_button("Open Settings")
                 .icon(&icons::SETTINGS)
                 .on_press_tx(|s: &mut AppState, tx| {
                     s.dispatch_tx(Action::Navigate(NavAction::OpenSettings(None)), tx);
                 })
                 .build(k),
         )
-        .build(k);
+        .build(k, t);
 
     el().key("startup-recovery-view")
         .w_full()
         .h_full()
         .center()
-        .padding(24.0)
-        .child(
-            el().w(520.0)
-                .shrink()
-                .fill(t.card_bg)
-                .radius(12.0)
-                .border(1.0, t.border_strong)
-                .padding(8.0)
-                .child(card),
-        )
+        .padding(layout::SPACE_XL)
+        .child(el().w(520.0).shrink().child(card))
 }
 
 fn build_connection_recovery_banner(
@@ -320,11 +299,11 @@ fn build_connection_recovery_banner(
     t: &ThemeTokens,
 ) -> Option<El> {
     let socket = s.workspace_socket_by_id.get(ws_id)?;
-    let (label, tone_color, detail): (String, rune::Color, String) = match socket {
+    let (label, tone, detail): (String, Tone, String) = match socket {
         WsConnectionState::Connected => return None,
         WsConnectionState::Connecting | WsConnectionState::Handshaking => (
             "Connecting to workspace server...".to_owned(),
-            t.info,
+            Tone::Info,
             "Establishing WebSocket JSON-RPC session.".to_owned(),
         ),
         WsConnectionState::Reconnecting {
@@ -334,7 +313,7 @@ fn build_connection_recovery_banner(
             ..
         } => (
             format!("Reconnecting to workspace (attempt {attempt}/{max_attempts})..."),
-            t.warning,
+            Tone::Warning,
             if reason.is_empty() {
                 "Live turns will resume automatically once connected.".to_owned()
             } else {
@@ -343,7 +322,7 @@ fn build_connection_recovery_banner(
         ),
         WsConnectionState::Exhausted { reason } | WsConnectionState::Failed { reason } => (
             "Workspace connection lost".to_owned(),
-            t.danger,
+            Tone::Danger,
             if reason.is_empty() {
                 "Restart the workspace server to restore live updates.".to_owned()
             } else {
@@ -352,35 +331,18 @@ fn build_connection_recovery_banner(
         ),
         WsConnectionState::Disconnected => (
             "Disconnected from workspace server".to_owned(),
-            t.danger,
+            Tone::Danger,
             "Socket closed. Restart to restore live updates.".to_owned(),
         ),
     };
 
     let ws_id_owned = ws_id.to_owned();
     Some(
-        row()
-            .key("connection-recovery-banner")
-            .w_full()
-            .px(12.0)
-            .py(8.0)
-            .radius(8.0)
-            .fill(t.elevated_bg)
-            .border(1.0, tone_color)
-            .gap(10.0)
-            .center_y()
-            .child(icon(&icons::ALERT_TRIANGLE, 15.0).color(tone_color))
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .gap(2.0)
-                    .child(text(label).font(t.label).color(t.text_base))
-                    .child(text(detail).font(t.caption).color(t.text_muted)),
-            )
-            .child(
-                Button::new("Restart server")
-                    .variant(ButtonVariant::Ghost)
+        Banner::new(tone, label)
+            .icon(&icons::ALERT_TRIANGLE)
+            .detail(detail)
+            .trailing(
+                secondary_button("Restart server")
                     .control_size(ControlSize::Small)
                     .icon(&icons::REFRESH)
                     .on_press_tx(move |s: &mut AppState, _| {
@@ -389,7 +351,9 @@ fn build_connection_recovery_banner(
                         )));
                     })
                     .build(k),
-            ),
+            )
+            .build(k, t)
+            .key("connection-recovery-banner"),
     )
 }
 
@@ -418,24 +382,19 @@ fn build_creation_readiness_notice(
     let detail = first_issue
         .map(|c| c.message.as_str())
         .unwrap_or("Connect a provider or finish runtime checks before starting new chats.");
-    let accent = if first_issue.is_some_and(|c| c.status == "pending") {
-        t.accent
+    let glyph_tone = if first_issue.is_some_and(|c| c.status == "pending") {
+        Tone::Accent
     } else {
-        t.warning
+        Tone::Warning
     };
 
-    let mut card = Card::new()
-        .accent(accent)
-        .title(title, Some(&icons::INFO))
-        .description(detail);
-
+    let mut actions = Vec::new();
     if let Some(repair) = first_issue.and_then(|c| c.repair_action.as_ref()) {
         let label = repair_action_label(repair);
         let repair_cloned = repair.clone();
         let ws_cloned = ws_id;
-        card = card.action(
-            Button::new(label)
-                .variant(ButtonVariant::Submit)
+        actions.push(
+            primary_button(label)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut AppState, _| {
                     s.dispatch(Action::Shell(ShellAction::RepairCreationReadiness {
@@ -447,9 +406,8 @@ fn build_creation_readiness_notice(
         );
     }
 
-    card = card.action(
-        Button::new("Provider settings")
-            .variant(ButtonVariant::Ghost)
+    actions.push(
+        secondary_button("Provider settings")
             .control_size(ControlSize::Small)
             .on_press_tx(|s: &mut AppState, tx| {
                 s.dispatch_tx(
@@ -465,13 +423,17 @@ fn build_creation_readiness_notice(
             .build(k),
     );
 
+    let mut callout = Callout::new(title)
+        .icon(&icons::INFO)
+        .tone(glyph_tone)
+        .description(detail);
+    for action in actions {
+        callout = callout.action(action);
+    }
     Some(
         el().key("creation-readiness-notice")
             .w_full()
-            .fill(t.card_bg)
-            .radius(8.0)
-            .border(1.0, t.border)
-            .child(card.build(k)),
+            .child(callout.build(k, t)),
     )
 }
 
@@ -553,36 +515,30 @@ fn build_updater_banner(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
             };
 
             Some(
-                row()
-                    .key("updater-download-banner")
-                    .w_full()
-                    .px(12.0)
-                    .py(8.0)
-                    .radius(8.0)
-                    .fill(t.elevated_bg)
-                    .border(1.0, t.accent)
-                    .gap(10.0)
-                    .center_y()
-                    .child(if s.effective_reduce_motion() {
-                        icon(&icons::CLOCK, 14.0).color(t.accent)
+                Banner::new(Tone::Neutral, title)
+                    .detail(detail)
+                    .leading(if s.effective_reduce_motion() {
+                        icon(&icons::CLOCK, layout::ICON_SM).color(t.accent)
                     } else {
-                        Spinner::new().size(14.0).color(t.accent).build(k)
+                        Spinner::new()
+                            .size(layout::ICON_SM)
+                            .color(t.accent)
+                            .build(k)
                     })
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .gap(2.0)
-                            .child(text(title).font(t.label).color(t.text_base))
-                            .child(text(detail).font(t.caption).color(t.text_muted)),
-                    )
-                    .child(
+                    .trailing(
                         el().w(140.0)
                             .h(5.0)
-                            .radius(3.0)
+                            .radius(layout::RADIUS_PILL)
                             .fill(t.border_muted)
-                            .child(el().w(140.0 * ratio).h(5.0).radius(3.0).fill(t.accent)),
-                    ),
+                            .child(
+                                el().w(140.0 * ratio)
+                                    .h(5.0)
+                                    .radius(layout::RADIUS_PILL)
+                                    .fill(t.accent),
+                            ),
+                    )
+                    .build(k, t)
+                    .key("updater-download-banner"),
             )
         }
         "downloaded" | "ready" => {
@@ -591,38 +547,18 @@ fn build_updater_banner(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
                 None => "Update ready to install".to_owned(),
             };
             Some(
-                row()
-                    .key("updater-ready-banner")
-                    .w_full()
-                    .px(12.0)
-                    .py(8.0)
-                    .radius(8.0)
-                    .fill(t.elevated_bg)
-                    .border(1.0, t.success)
-                    .gap(10.0)
-                    .center_y()
-                    .child(icon(&icons::CHECK_CIRCLE, 15.0).color(t.success))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .gap(2.0)
-                            .child(text(title).font(t.label).color(t.text_base))
-                            .child(
-                                text("Restart Cowork to finish applying the update.")
-                                    .font(t.caption)
-                                    .color(t.text_muted),
-                            ),
-                    )
-                    .child(
-                        Button::new("Restart & install")
-                            .variant(ButtonVariant::Submit)
+                Banner::new(Tone::Success, title)
+                    .detail("Restart Cowork to finish applying the update.")
+                    .trailing(
+                        primary_button("Restart & install")
                             .control_size(ControlSize::Small)
                             .on_press_tx(|s: &mut AppState, _| {
                                 s.dispatch(Action::Settings(SettingsAction::QuitAndInstallUpdate));
                             })
                             .build(k),
-                    ),
+                    )
+                    .build(k, t)
+                    .key("updater-ready-banner"),
             )
         }
         _ => None,
@@ -648,78 +584,55 @@ fn build_inline_file_preview(
     let path_for_open = preview.path.clone();
     let maximized = s.shell_ui.preview_maximized;
 
-    let mut title_group = row()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .child(icon(&icons::FILE_TEXT, 14.0).color(t.text_muted))
-        .child(
-            text(title)
-                .font(t.label)
-                .color(t.text_base)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        );
-
+    // The pane band (ref: the Files pane): file glyph and title, then ghost toolbar actions.
+    let mut header = PaneHeader::new(title)
+        .leading(icon(&icons::FILE_TEXT, layout::ICON_SM).color(t.text_muted));
     if preview.is_markdown {
-        title_group = title_group.child(Badge::new("MD").variant(BadgeVariant::Subtle).build(k));
+        header = header.action(soft_badge(k, t, "MD").mr(layout::SPACE_XS));
     }
-
-    let header = row()
-        .key("file-preview-header")
-        .w_full()
-        .h(40.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .fill(t.panel_bg)
-        .child(title_group)
-        .child(
-            Button::new(if maximized { "Restore" } else { "Maximize" })
-                .variant(ButtonVariant::Ghost)
+    let header = header
+        .action(
+            ghost_button(if maximized { "Restore" } else { "Maximize" })
                 .control_size(ControlSize::Small)
                 .on_press_tx(|s: &mut AppState, _| {
                     s.shell_ui.preview_maximized = !s.shell_ui.preview_maximized;
                 })
                 .build(k),
         )
-        .child(
-            IconButton::new(&icons::EXTERNAL_LINK)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
+        .action(
+            ToolbarButton::new(&icons::EXTERNAL_LINK, "Open in default app")
+                .muted(true)
                 .help("Open in default app")
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_click(move |s: &mut AppState| {
                     s.dispatch(Action::Native(NativeAction::OpenInDefaultApp(
                         path_for_open.clone(),
                     )));
                 })
-                .build(k),
+                .build(k, t),
         )
-        .child(
-            IconButton::new(&icons::FOLDER)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
+        .action(
+            ToolbarButton::new(&icons::FOLDER, "Reveal in file manager")
+                .muted(true)
                 .help("Reveal in file manager")
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_click(move |s: &mut AppState| {
                     s.dispatch(Action::Native(NativeAction::RevealInOs(
                         path_for_reveal.clone(),
                     )));
                 })
-                .build(k),
+                .build(k, t),
         )
-        .child(
-            Button::new("Close")
-                .variant(ButtonVariant::Ghost)
+        .action(
+            ghost_button("Close")
                 .control_size(ControlSize::Small)
                 .on_press_tx(|s: &mut AppState, _| {
                     s.shell_ui.preview_maximized = false;
                     s.dispatch(Action::Shell(ShellAction::CloseFilePreview));
                 })
                 .build(k),
-        );
+        )
+        .build(k, t)
+        .key("file-preview-header")
+        .fill(t.panel_bg);
 
     let body = if let Some(err) = preview.error.as_deref() {
         el().w_full()
@@ -789,8 +702,8 @@ fn build_inline_file_preview(
         .w_full()
         .h_full()
         .fill(t.panel_bg)
+        // `PaneHeader` draws its own hairline under the band.
         .child(header)
-        .child(el().w_full().h(1.0).fill(t.border_muted))
         .child(el().grow(1.0).shrink().min_h(0.0).w_full().child(body))
 }
 

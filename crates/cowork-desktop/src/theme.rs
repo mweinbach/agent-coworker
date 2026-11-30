@@ -8,8 +8,9 @@ use std::cell::RefCell;
 
 use rune::{Color, TextStyle};
 use rune_kit::{
-    ButtonMetrics, BySize, DialogMetrics, FieldMetrics, IconButtonMetrics, Kit, MenuMetrics,
-    PaletteSeed, PopoverMetrics, PopupRowMetrics, SegmentedMetrics, SwitchLook, TextAreaMetrics,
+    ButtonMetrics, BySize, CheckboxColors, DialogMetrics, FieldMetrics, IconButtonMetrics, Kit,
+    MenuMetrics, PaletteSeed, PopoverMetrics, PopupRowMetrics, SegmentedMetrics, SwitchLook,
+    SwitchMetrics, TextAreaMetrics,
 };
 use serde::{Deserialize, Serialize};
 
@@ -156,6 +157,75 @@ pub mod layout {
     pub const NAV_ROW_HEIGHT: f32 = 32.0;
     /// Padding around the rows inside a menu or popover.
     pub const MENU_PADDING: f32 = 6.0;
+
+    // ---- Base primitive metrics (`views/base`). One UI text size (14 pt); hierarchy comes
+    // from ink (base / muted / faint) and medium weight on headings only.
+
+    /// Leading icon size in nav rows, menu rows and list rows.
+    pub const ROW_ICON: f32 = 18.0;
+    /// Small glyphs: chevrons, checks, field icons, trailing marks.
+    pub const ICON_SM: f32 = 16.0;
+    /// Space between a row's leading icon and its label.
+    pub const ROW_GAP: f32 = 10.0;
+    /// Horizontal padding inside nav rows and menu rows.
+    pub const ROW_PX: f32 = 10.0;
+    /// Each nesting level of a nav row indents this far.
+    pub const NAV_INDENT: f32 = 16.0;
+    /// A menu row with a muted second line ("Auto" / "Chooses based on repository").
+    pub const MENU_ROW_TWO_LINE_HEIGHT: f32 = 44.0;
+    /// Narrowest a menu card gets.
+    pub const MENU_MIN_WIDTH: f32 = 220.0;
+    /// Space above and below a menu's hairline separator.
+    pub const MENU_SEPARATOR_GAP: f32 = 6.0;
+    /// Height of the search line at the top of a menu (ref: "Search environments").
+    pub const MENU_SEARCH_HEIGHT: f32 = 40.0;
+
+    /// Regular push button height (the kit's `ControlSize::Regular`).
+    pub const BUTTON_HEIGHT: f32 = 30.0;
+    /// Square toolbar icon button (the kit's `ControlSize::Large` icon button).
+    pub const TOOLBAR_BUTTON_SIZE: f32 = 28.0;
+    /// Text fields, search fields and select triggers.
+    pub const FIELD_HEIGHT: f32 = 32.0;
+    /// Text inset inside a filled field.
+    pub const FIELD_PX: f32 = 10.0;
+    /// Focus ring width on filled fields.
+    pub const FOCUS_RING_WIDTH: f32 = 1.5;
+
+    /// Settings switch track (the kit's `ControlSize::Mini` switch).
+    pub const SWITCH_TRACK_WIDTH: f32 = 36.0;
+    pub const SWITCH_TRACK_HEIGHT: f32 = 20.0;
+    pub const SWITCH_KNOB: f32 = 16.0;
+    pub const SWITCH_INSET: f32 = 2.0;
+
+    /// Segmented control height, groove radius and pill inset.
+    pub const SEGMENTED_HEIGHT: f32 = 30.0;
+    pub const RADIUS_SEGMENTED: f32 = 9.0;
+    pub const SEGMENTED_INSET: f32 = 3.0;
+    pub const SEGMENTED_PX: f32 = 14.0;
+
+    /// Soft badge ("Beta", "Local only") height and side padding; corners are `RADIUS_SM`.
+    pub const BADGE_HEIGHT: f32 = 20.0;
+    pub const BADGE_PX: f32 = 7.0;
+    /// Round status dot (unread, attention, connected).
+    pub const STATUS_DOT: f32 = 7.0;
+    /// Small round avatar in nav rows and footers.
+    pub const AVATAR_SM: f32 = 20.0;
+
+    /// Vertical padding of a setting row; descriptions wrap at `SETTING_DESC_MAX_WIDTH`.
+    pub const SETTING_ROW_PY: f32 = 16.0;
+    pub const SETTING_DESC_MAX_WIDTH: f32 = 580.0;
+    /// Vertical padding of a list row (provider list, plugin list).
+    pub const LIST_ROW_PY: f32 = 12.0;
+    /// Leading tile in a list row.
+    pub const LIST_TILE: f32 = 32.0;
+
+    /// Pane header band (title + trailing icon buttons).
+    pub const PANE_HEADER_HEIGHT: f32 = 40.0;
+    /// Empty state icon and the gap between its lines.
+    pub const EMPTY_ICON: f32 = 24.0;
+    pub const EMPTY_GAP: f32 = 8.0;
+    /// Preview band on top of a tile card ("Recent artifacts").
+    pub const TILE_PREVIEW_HEIGHT: f32 = 96.0;
 }
 
 /// Complete semantic color and typography tokens for Cowork desktop views.
@@ -203,6 +273,9 @@ pub struct ThemeTokens {
     pub focus_ring: Color,
     pub hover: Color,
     pub pressed: Color,
+    /// Soft ink wash behind secondary buttons, filled fields, select triggers and soft badges:
+    /// the Claude apps' borderless "filled gray" look.
+    pub fill_soft: Color,
     pub scrim: Color,
     pub code_bg: Color,
     pub selection_bg: Color,
@@ -214,6 +287,8 @@ pub struct ThemeTokens {
     pub search_badges: [Color; 7],
     pub caption: TextStyle,
     pub label: TextStyle,
+    /// 13 pt quiet labels: menu and sidebar section labels ("Pinned", "Local").
+    pub ui_small: TextStyle,
     pub body: TextStyle,
     pub body_lg: TextStyle,
     pub title: TextStyle,
@@ -638,6 +713,7 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
     // display face for the landing greeting.
     let caption = TextStyle::new(12.0, 400.0).lh(16.0);
     let label = TextStyle::new(12.0, 500.0).lh(16.0);
+    let ui_small = TextStyle::new(13.0, 400.0).lh(18.0);
     let body = TextStyle::new(14.0, 400.0).lh(20.0);
     let body_lg = TextStyle::new(15.0, 400.0).lh(24.0);
     let title = TextStyle::new(17.0, 500.0).lh(24.0);
@@ -711,6 +787,7 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             focus_ring: set.focus_ring,
             hover: srgba(0xff, 0xff, 0xff, 0.06),
             pressed: srgba(0xff, 0xff, 0xff, 0.10),
+            fill_soft: srgba(0xff, 0xff, 0xff, 0.08),
             scrim: srgba(0x00, 0x00, 0x00, 0.56),
             code_bg: srgba(0x00, 0x00, 0x00, 0.30),
             selection_bg: set.accent.alpha(0.28),
@@ -719,6 +796,7 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             search_badges,
             caption,
             label,
+            ui_small,
             body,
             body_lg,
             title,
@@ -774,6 +852,7 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             focus_ring: set.focus_ring,
             hover: srgba(0x1f, 0x1e, 0x1d, 0.05),
             pressed: srgba(0x1f, 0x1e, 0x1d, 0.09),
+            fill_soft: srgba(0x1f, 0x1e, 0x1d, 0.06),
             scrim: srgba(0x1f, 0x1e, 0x1d, 0.32),
             code_bg: srgba(0x1f, 0x1e, 0x1d, 0.04),
             selection_bg: set.accent.alpha(0.24),
@@ -782,6 +861,7 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             search_badges,
             caption,
             label,
+            ui_small,
             body,
             body_lg,
             title,
@@ -864,6 +944,8 @@ fn resolve_tokens_with_accent_uncached(
             tok.sidebar_bg,
         );
         tok.text_muted = tok.text_base.alpha(0.88);
+        // Filled controls keep their shape readable on the deeper high-contrast surfaces.
+        tok.fill_soft = tok.text_base.alpha(if dark { 0.14 } else { 0.10 });
     }
     if reduced_transparency {
         tok.glass_bg = tok.panel_bg;
@@ -1003,12 +1085,11 @@ pub fn build_kit_with_options(
     kit.c.submit_hover = tok.accent_hover_overlay;
     kit.c.submit_fg = tok.send_on;
     kit.c.submit_icon = tok.send_on;
-    // Secondary buttons are a soft filled pill with no outline, as in the Claude apps.
-    kit.c.bg_button_neutral = if dark {
-        srgba(0xff, 0xff, 0xff, 0.07)
-    } else {
-        srgba(0x1f, 0x1e, 0x1d, 0.05)
-    };
+    // Secondary buttons (`ButtonVariant::Neutral`, `Danger`, `Warning`) are a soft filled
+    // rounded rect with no outline, as in the Claude apps. `ButtonVariant::Outline` cannot be
+    // re-skinned from tokens (the kit draws it clear with a `border_muted` ring), so views use
+    // `views::base::secondary_button` instead.
+    kit.c.bg_button_neutral = tok.fill_soft;
     kit.c.depth_top = Color::TRANSPARENT;
     kit.c.depth_bottom = Color::TRANSPARENT;
     kit.c.knob_on = tok.cta_on;
@@ -1109,8 +1190,31 @@ pub fn build_kit_with_options(
         mini: ib(16.0, 5.0, 12.0),
         small: ib(20.0, 6.0, 15.0),
         regular: ib(24.0, 7.0, 16.0),
-        large: ib(28.0, 8.0, 16.0),
+        // The toolbar size: a 28 point square with an 18 point glyph (ref: top bar icons).
+        large: ib(
+            layout::TOOLBAR_BUTTON_SIZE,
+            layout::RADIUS_MD,
+            layout::ROW_ICON,
+        ),
         extra_large: ib(36.0, 10.0, 18.0),
+    });
+    // Settings switches (`ControlSize::Mini`) are Claude's ~36 x 20 capsule with a round knob;
+    // the other sizes keep `NSSwitch`'s proportions.
+    kit.metrics.switch = Some(BySize {
+        mini: SwitchMetrics {
+            track_width: layout::SWITCH_TRACK_WIDTH,
+            track_height: layout::SWITCH_TRACK_HEIGHT,
+            knob_width: layout::SWITCH_KNOB,
+            knob_height: layout::SWITCH_KNOB,
+            inset: layout::SWITCH_INSET,
+        },
+        ..SwitchMetrics::NS_SWITCH
+    });
+    // Checked checkboxes take the accent, like switches that are on.
+    kit.metrics.checkbox = Some(CheckboxColors {
+        fill: tok.cta_bg,
+        border: tok.cta_bg,
+        mark: tok.cta_on,
     });
     kit.metrics.field = Some(FieldMetrics {
         height: 32.0,
@@ -1125,10 +1229,10 @@ pub fn build_kit_with_options(
         padding: 10.0,
     });
     kit.metrics.segmented = Some(SegmentedMetrics {
-        height: 32.0,
-        padding_x: 14.0,
-        radius: layout::RADIUS_BASE,
-        inset: 3.0,
+        height: layout::SEGMENTED_HEIGHT,
+        padding_x: layout::SEGMENTED_PX,
+        radius: layout::RADIUS_SEGMENTED,
+        inset: layout::SEGMENTED_INSET,
         gap: 0.0,
     });
     kit.metrics.popup_row = Some(PopupRowMetrics {

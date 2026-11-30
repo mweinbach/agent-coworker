@@ -9,19 +9,21 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rune::{El, TextEdit, col, el, row, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, Kit, Select, SelectAppearance, TextArea, TextInput,
-};
+use rune_kit::{ControlSize, Dialog, Kit, SegmentedControl, Select, TextArea, TextInput};
 use serde_json::{Value, json};
 
 use crate::actions::{Action, NavAction, SettingsAction};
 use crate::router::SettingsPageId;
 use crate::state::{AppState, PluginSummary, ProviderStatusSummary, SkillSummary, WorkspaceRecord};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    Banner, EmptyState, FilledField, FilledInput, Tone, danger_button, filled_select,
+    filled_text_area, ghost_button, primary_button, search_field, secondary_button,
+    segmented_control, settings_switch, status_badge,
+};
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, EmptyState, EntityIconSize, Section, StatusTone, callout_banner,
-    cmp_ascii_ci, compact_tabs, confirm_dialog, contains_ascii_ci, entity_icon, mini_switch,
-    search_input, settings_page, stat_tile, status_pill,
+    ConfirmDialogSpec, EntityIconSize, Section, cmp_ascii_ci, confirm_dialog, contains_ascii_ci,
+    entity_icon, settings_page, stat_tile,
 };
 use crate::views::settings::shell::PageContent;
 use crate::views::settings::state::ToolAccessTab;
@@ -648,15 +650,13 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .child(el().grow(1.0).min_w(0.0).child(callout_banner(
-                    StatusTone::Danger,
-                    err,
-                    k,
-                    t,
-                )))
                 .child(
-                    Button::new("Dismiss")
-                        .variant(ButtonVariant::Outline)
+                    el().grow(1.0)
+                        .min_w(0.0)
+                        .child(Banner::new(Tone::Danger, err).build(k, t)),
+                )
+                .child(
+                    secondary_button("Dismiss")
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut AppState| {
                             s.dispatch(Action::Settings(
@@ -685,16 +685,16 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .unwrap_or(0);
     let tab_targets: Vec<ToolAccessTab> = tabs.iter().map(|(_, tab)| *tab).collect();
 
-    let tab_strip = compact_tabs(
-        &labels,
-        active_idx,
-        "Tool access tabs",
-        move |s: &mut AppState, idx, _tx| {
-            if let Some(&picked) = tab_targets.get(idx) {
-                s.settings_ui.tool_access_tab = picked;
-                s.settings_ui.tool_access_synced_tab = s.nav.current().settings_tab.clone();
-            }
-        },
+    let tab_strip = segmented_control(
+        SegmentedControl::new(&labels, Some(active_idx))
+            .label("Tool access tabs")
+            .fit()
+            .on_pick(move |s: &mut AppState, idx, _tx| {
+                if let Some(&picked) = tab_targets.get(idx) {
+                    s.settings_ui.tool_access_tab = picked;
+                    s.settings_ui.tool_access_synced_tab = s.nav.current().settings_tab.clone();
+                }
+            }),
         k,
     );
 
@@ -715,10 +715,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .map(|id| {
             let ws_refresh = id.to_string();
             let on_apps = effective_tab == ToolAccessTab::Connectors;
-            Button::new("Refresh")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Refresh")
                 .icon(&icons::REFRESH_CCW)
-                .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::RefreshPluginsAndSkills {
                         workspace_id: ws_refresh.clone(),
@@ -758,7 +756,7 @@ fn plugins_tab_view(
                 el().px(16.0).py(16.0).child(
                     EmptyState::new("No workspace selected")
                         .icon(&icons::WRENCH)
-                        .description("Select or add a workspace to manage plugins.")
+                        .subtitle("Select or add a workspace to manage plugins.")
                         .build(k, t),
                 ),
             )
@@ -797,8 +795,7 @@ fn plugins_tab_view(
         .description("Toggle plugins on or off or inspect their bundled skills and MCP servers.");
     if !plugins.is_empty() {
         installed_section = installed_section.action(
-            Button::new("Install plugin")
-                .variant(ButtonVariant::Submit)
+            primary_button("Install plugin")
                 .icon(&icons::PLUS)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| {
@@ -811,12 +808,10 @@ fn plugins_tab_view(
     }
 
     if !workspace_plugin_warnings.is_empty() {
-        installed_section = installed_section.child(el().px(16.0).pt(12.0).child(callout_banner(
-            StatusTone::Warning,
-            workspace_plugin_warnings.join("\n"),
-            k,
-            t,
-        )));
+        installed_section =
+            installed_section.child(el().w_full().pt(layout::SPACE_MD).child(
+                Banner::new(Tone::Warning, workspace_plugin_warnings.join("\n")).build(k, t),
+            ));
     }
 
     if plugins.is_empty() {
@@ -824,12 +819,10 @@ fn plugins_tab_view(
             el().px(16.0).py(16.0).child(
                 EmptyState::new("No plugins installed")
                     .icon(&icons::WRENCH)
-                    .description("Install a plugin from a GitHub repository, URL, or local path.")
+                    .subtitle("Install a plugin from a GitHub repository, URL, or local path.")
                     .action(
-                        Button::new("Install plugin")
-                            .variant(ButtonVariant::Submit)
+                        primary_button("Install plugin")
                             .icon(&icons::PLUS)
-                            .control_size(ControlSize::Regular)
                             .on_press(|s: &mut AppState| {
                                 s.settings_ui.install_target_edit = TextEdit::new("");
                                 s.settings_ui.plugin_install_scope = "user".to_string();
@@ -847,25 +840,27 @@ fn plugins_tab_view(
                 .items_center()
                 .flex_wrap()
                 .gap(12.0)
-                .px(16.0)
                 .py(12.0)
-                .child(search_input(
-                    &s.settings_ui.tool_search_edit,
-                    "Search installed plugins",
-                    "Search installed plugins...",
-                    Some(300.0),
-                    |s: &mut AppState| &mut s.settings_ui.tool_search_edit,
-                    |s: &mut AppState, _tx| {
-                        s.settings_ui.tool_search_edit = TextEdit::new("");
-                    },
-                    k,
-                ))
+                .child(
+                    el().grow(1.0).min_w(160.0).max_w(300.0).child(
+                        search_field(
+                            &s.settings_ui.tool_search_edit,
+                            "Search installed plugins...",
+                        )
+                        .label("Search installed plugins")
+                        .on_edit(|s: &mut AppState| &mut s.settings_ui.tool_search_edit)
+                        .on_clear(|s: &mut AppState, _tx| {
+                            s.settings_ui.tool_search_edit = TextEdit::new("");
+                        })
+                        .build(k, t),
+                    ),
+                )
                 .child(el().grow(1.0))
-                .child(status_pill(
-                    format!("{} of {}", visible.len(), plugins.len()),
-                    StatusTone::Neutral,
+                .child(status_badge(
                     k,
                     t,
+                    format!("{} of {}", visible.len(), plugins.len()),
+                    Tone::Neutral,
                 )),
         );
 
@@ -874,7 +869,7 @@ fn plugins_tab_view(
                 el().px(16.0).py(16.0).child(
                     EmptyState::new("No matching plugins")
                         .icon(&icons::SEARCH)
-                        .description(format!(
+                        .subtitle(format!(
                             "No plugins matched \"{}\".",
                             s.settings_ui.tool_search_edit.text.trim()
                         ))
@@ -954,20 +949,19 @@ fn plugins_tab_view(
         let mut title_row = row()
             .items_center()
             .gap(8.0)
-            .child(text(&display_name).font(k.ty.ui_medium).color(t.text_base));
+            .child(text(&display_name).font(t.body).color(t.text_base));
         if let Some(mkt) = marketplace_name {
-            title_row = title_row.child(status_pill(mkt, StatusTone::Neutral, k, t));
+            title_row = title_row.child(status_badge(k, t, mkt, Tone::Neutral));
         }
 
         let mut info = col().grow(1.0).min_w(0.0).gap(3.0).child(title_row);
         if !desc.is_empty() {
-            info = info.child(text(desc).font(k.ty.small).color(t.text_muted).wrap());
+            info = info.child(text(desc).font(t.body).color(t.text_muted).wrap());
         }
 
         let action_btn = if let Some(src) = install_source {
             let ws_inst = ws_id.to_string();
-            Button::new("Install")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Install")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     let params = plugin_install_params(&src, "user");
@@ -978,8 +972,7 @@ fn plugins_tab_view(
                 })
                 .build(k)
         } else {
-            Button::new("Install…")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Install…")
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| {
                     s.settings_ui.install_target_edit = TextEdit::new("");
@@ -995,7 +988,6 @@ fn plugins_tab_view(
                 .items_center()
                 .justify_between()
                 .gap(12.0)
-                .px(16.0)
                 .py(12.0)
                 .child(
                     row()
@@ -1036,12 +1028,12 @@ fn render_plugin_row(
     let mut header = row()
         .items_center()
         .gap(8.0)
-        .child(text(display_label).font(k.ty.ui_medium).color(t.text_base));
+        .child(text(display_label).font(t.body).color(t.text_base));
     if plugin.update_available {
-        header = header.child(status_pill("Update available", StatusTone::Warning, k, t));
+        header = header.child(status_badge(k, t, "Update available", Tone::Warning));
     }
     if !plugin.enabled {
-        header = header.child(status_pill("Disabled", StatusTone::Neutral, k, t));
+        header = header.child(status_badge(k, t, "Disabled", Tone::Neutral));
     }
 
     let scope_txt = if plugin.scope.as_deref() == Some("workspace") {
@@ -1064,7 +1056,7 @@ fn render_plugin_row(
         .grow(1.0)
         .min_w(0.0)
         .gap(3.0)
-        .radius(k.radius.md)
+        .radius(layout::RADIUS_MD)
         .hover(t.hover)
         .role("button")
         .label(format!("Inspect plugin {display_label}"))
@@ -1076,12 +1068,12 @@ fn render_plugin_row(
     if !plugin.description.trim().is_empty() {
         info_col = info_col.child(
             text(&plugin.description)
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap(),
         );
     }
-    info_col = info_col.child(text(summary_line).font(k.ty.small).color(t.text_muted));
+    info_col = info_col.child(text(summary_line).font(t.body).color(t.text_muted));
 
     let ws_toggle = ws_id.to_string();
     let pid_toggle = plugin.id.clone();
@@ -1094,8 +1086,7 @@ fn render_plugin_row(
         let pid_upd = plugin.id.clone();
         let scope_upd = plugin.scope.clone();
         actions = actions.child(
-            Button::new("Update")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Update")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::UpdatePluginScoped {
@@ -1109,23 +1100,20 @@ fn render_plugin_row(
     }
 
     actions = actions
-        .child(mini_switch(
-            plugin.enabled,
-            format!("Enable {display_label}"),
-            false,
-            move |s: &mut AppState| {
-                s.dispatch(Action::Settings(SettingsAction::SetPluginEnabledScoped {
-                    workspace_id: ws_toggle.clone(),
-                    id: pid_toggle.clone(),
-                    scope: scope_toggle.clone(),
-                    enabled: next_enabled,
-                }));
-            },
-            k,
-        ))
         .child(
-            Button::new("Details")
-                .variant(ButtonVariant::Ghost)
+            settings_switch(plugin.enabled, format!("Enable {display_label}"))
+                .on_toggle(move |s: &mut AppState| {
+                    s.dispatch(Action::Settings(SettingsAction::SetPluginEnabledScoped {
+                        workspace_id: ws_toggle.clone(),
+                        id: pid_toggle.clone(),
+                        scope: scope_toggle.clone(),
+                        enabled: next_enabled,
+                    }));
+                })
+                .build(k),
+        )
+        .child(
+            ghost_button("Details")
                 .control_size(ControlSize::Small)
                 .on_press({
                     let pid = plugin.id.clone();
@@ -1177,17 +1165,20 @@ fn append_install_plugin_dialog(
     }
 
     let scope_idx = usize::from(s.settings_ui.plugin_install_scope == "workspace");
-    let scope_seg = compact_tabs(
-        &["Library (all projects)", "Workspace only"],
-        scope_idx,
-        "Install plugin scope",
-        |s: &mut AppState, idx, _tx| {
+    let scope_seg = segmented_control(
+        SegmentedControl::new(
+            &["Library (all projects)", "Workspace only"],
+            Some(scope_idx),
+        )
+        .label("Install plugin scope")
+        .fit()
+        .on_pick(|s: &mut AppState, idx, _tx| {
             s.settings_ui.plugin_install_scope = if idx == 1 {
                 "workspace".to_string()
             } else {
                 "user".to_string()
             };
-        },
+        }),
         k,
     );
 
@@ -1202,20 +1193,21 @@ fn append_install_plugin_dialog(
         .gap(12.0)
         .child(
             text("Install a plugin from a GitHub repo slug, repository URL, or local directory.")
-                .font(k.ty.ui)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap(),
         )
         .child(scope_seg)
-        .child(
+        .child(filled_text_area(
             TextArea::new(&s.settings_ui.install_target_edit)
                 .label("Source")
                 .placeholder("owner/repo or https://github.com/owner/repo")
-                .width(None)
                 .rows(2)
-                .on_edit(|s: &mut AppState| &mut s.settings_ui.install_target_edit)
-                .build(k),
-        )
+                .on_edit(|s: &mut AppState| &mut s.settings_ui.install_target_edit),
+            &s.settings_ui.install_target_edit,
+            k,
+            t,
+        ))
         .child(
             row()
                 .w_full()
@@ -1223,18 +1215,14 @@ fn append_install_plugin_dialog(
                 .gap(8.0)
                 .pt(6.0)
                 .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
+                    ghost_button("Cancel")
                         .on_press(|s: &mut AppState| {
                             s.settings_ui.install_plugin_open = false;
                         })
                         .build(k),
                 )
                 .child(
-                    Button::new("Install plugin")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Regular)
+                    primary_button("Install plugin")
                         .disabled(!can_install)
                         .on_press(move |s: &mut AppState| {
                             let src = s.settings_ui.install_target_edit.text.trim().to_string();
@@ -1328,15 +1316,15 @@ fn append_plugin_detail_dialog(
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(2.0)
-                    .child(text(display_label).font(k.ty.ui_medium).color(t.text_base))
-                    .child(text(&plugin.id).font(k.ty.small).color(t.text_muted)),
+                    .child(text(display_label).font(t.body).color(t.text_base))
+                    .child(text(&plugin.id).font(t.body).color(t.text_muted)),
             ),
     );
 
     if !plugin.description.trim().is_empty() {
         content = content.child(
             text(&plugin.description)
-                .font(k.ty.ui)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap(),
         );
@@ -1345,7 +1333,7 @@ fn append_plugin_detail_dialog(
     content = content.child(stats_row);
 
     if let Some(err) = plugin.error.as_deref().filter(|e| !e.trim().is_empty()) {
-        content = content.child(callout_banner(StatusTone::Danger, err, k, t));
+        content = content.child(Banner::new(Tone::Danger, err).build(k, t));
     }
 
     let ws_toggle = ws_id.to_string();
@@ -1362,9 +1350,7 @@ fn append_plugin_detail_dialog(
         .gap(8.0)
         .pt(6.0)
         .child(
-            Button::new("Remove plugin")
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Regular)
+            danger_button("Remove plugin")
                 .on_press(move |s: &mut AppState| {
                     s.settings_ui.selected_plugin_id = None;
                     s.settings_ui.selected_plugin_scope = None;
@@ -1380,9 +1366,7 @@ fn append_plugin_detail_dialog(
         let pid_upd = plugin.id.clone();
         let scope_upd = plugin.scope.clone();
         right_actions = right_actions.child(
-            Button::new("Update")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+            secondary_button("Update")
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::UpdatePluginScoped {
                         workspace_id: ws_upd.clone(),
@@ -1395,9 +1379,7 @@ fn append_plugin_detail_dialog(
     }
     right_actions = right_actions
         .child(
-            Button::new(if plugin.enabled { "Disable" } else { "Enable" })
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
+            secondary_button(if plugin.enabled { "Disable" } else { "Enable" })
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::SetPluginEnabledScoped {
                         workspace_id: ws_toggle.clone(),
@@ -1409,9 +1391,7 @@ fn append_plugin_detail_dialog(
                 .build(k),
         )
         .child(
-            Button::new("Close")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
+            ghost_button("Close")
                 .on_press(|s: &mut AppState| {
                     s.settings_ui.selected_plugin_id = None;
                     s.settings_ui.selected_plugin_scope = None;
@@ -1495,7 +1475,7 @@ fn skills_tab_view(
                 el().px(16.0).py(16.0).child(
                     EmptyState::new("No workspace selected")
                         .icon(&icons::WRENCH)
-                        .description("Select or add a workspace to manage skills and marketplaces.")
+                        .subtitle("Select or add a workspace to manage skills and marketplaces.")
                         .build(k, t),
                 ),
             )
@@ -1528,8 +1508,7 @@ fn skills_tab_view(
         .description("Enable, disable, inspect, or remove installed agent skills.");
     if !skills.is_empty() {
         skills_section = skills_section.action(
-            Button::new("Install skill")
-                .variant(ButtonVariant::Submit)
+            primary_button("Install skill")
                 .icon(&icons::PLUS)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| {
@@ -1546,14 +1525,10 @@ fn skills_tab_view(
             el().px(16.0).py(16.0).child(
                 EmptyState::new("No skills installed")
                     .icon(&icons::WRENCH)
-                    .description(
-                        "Install a skill from GitHub, a URL, or a local SKILL.md directory.",
-                    )
+                    .subtitle("Install a skill from GitHub, a URL, or a local SKILL.md directory.")
                     .action(
-                        Button::new("Install skill")
-                            .variant(ButtonVariant::Submit)
+                        primary_button("Install skill")
                             .icon(&icons::PLUS)
-                            .control_size(ControlSize::Regular)
                             .on_press(|s: &mut AppState| {
                                 s.settings_ui.install_target_edit = TextEdit::new("");
                                 s.settings_ui.skill_install_scope = "global".to_string();
@@ -1573,23 +1548,23 @@ fn skills_tab_view(
                 .gap(12.0)
                 .px(16.0)
                 .py(12.0)
-                .child(search_input(
-                    &s.settings_ui.tool_search_edit,
-                    "Search skills",
-                    "Search skills...",
-                    Some(300.0),
-                    |s: &mut AppState| &mut s.settings_ui.tool_search_edit,
-                    |s: &mut AppState, _tx| {
-                        s.settings_ui.tool_search_edit = TextEdit::new("");
-                    },
-                    k,
-                ))
+                .child(
+                    el().grow(1.0).min_w(160.0).max_w(300.0).child(
+                        search_field(&s.settings_ui.tool_search_edit, "Search skills...")
+                            .label("Search skills")
+                            .on_edit(|s: &mut AppState| &mut s.settings_ui.tool_search_edit)
+                            .on_clear(|s: &mut AppState, _tx| {
+                                s.settings_ui.tool_search_edit = TextEdit::new("");
+                            })
+                            .build(k, t),
+                    ),
+                )
                 .child(el().grow(1.0))
-                .child(status_pill(
-                    format!("{} of {}", visible.len(), skills.len()),
-                    StatusTone::Neutral,
+                .child(status_badge(
                     k,
                     t,
+                    format!("{} of {}", visible.len(), skills.len()),
+                    Tone::Neutral,
                 )),
         );
 
@@ -1598,7 +1573,7 @@ fn skills_tab_view(
                 el().px(16.0).py(16.0).child(
                     EmptyState::new("No matching skills")
                         .icon(&icons::SEARCH)
-                        .description(format!(
+                        .subtitle(format!(
                             "No skills matched \"{}\".",
                             s.settings_ui.tool_search_edit.text.trim()
                         ))
@@ -1613,8 +1588,7 @@ fn skills_tab_view(
     }
 
     let marketplaces = cached_marketplaces(&s.marketplaces);
-    let add_mkt_btn = Button::new("+ Add marketplace")
-        .variant(ButtonVariant::Outline)
+    let add_mkt_btn = secondary_button("+ Add marketplace")
         .control_size(ControlSize::Small)
         .on_press(|s: &mut AppState| {
             s.settings_ui.marketplace_url_edit = TextEdit::new("");
@@ -1632,7 +1606,7 @@ fn skills_tab_view(
             el().px(16.0).py(16.0).child(
                 EmptyState::new("No marketplaces configured")
                     .icon(&icons::SEARCH)
-                    .description(
+                    .subtitle(
                         "Add a GitHub repository or URL containing a Cowork marketplace index.",
                     )
                     .build(k, t),
@@ -1652,18 +1626,14 @@ fn skills_tab_view(
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(3.0)
-                .child(
-                    text(&mkt.display_name)
-                        .font(k.ty.ui_medium)
-                        .color(t.text_base),
-                )
+                .child(text(&mkt.display_name).font(t.body).color(t.text_base))
                 .child(
                     text(meta_parts.join(" · "))
-                        .font(k.ty.small)
+                        .font(t.body)
                         .color(t.text_muted),
                 );
             if let Some(err) = mkt.fetch_error.as_deref() {
-                info = info.child(text(err).font(k.ty.small).color(t.danger).wrap());
+                info = info.child(text(err).font(t.body).color(t.danger).wrap());
             }
 
             let mkt_id_rm = mkt.id.clone();
@@ -1678,8 +1648,7 @@ fn skills_tab_view(
                 .py(12.0)
                 .child(info)
                 .child(
-                    Button::new("Remove")
-                        .variant(ButtonVariant::Outline)
+                    secondary_button("Remove")
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
                             s.settings_ui.marketplace_remove_confirm =
@@ -1760,18 +1729,17 @@ fn skills_tab_view(
             let mut title_row = row()
                 .items_center()
                 .gap(8.0)
-                .child(text(&display_name).font(k.ty.ui_medium).color(t.text_base));
+                .child(text(&display_name).font(t.body).color(t.text_base));
             if let Some(mkt) = mkt_name {
-                title_row = title_row.child(status_pill(mkt, StatusTone::Neutral, k, t));
+                title_row = title_row.child(status_badge(k, t, mkt, Tone::Neutral));
             }
             let mut info = col().grow(1.0).min_w(0.0).gap(3.0).child(title_row);
             if !desc.is_empty() {
-                info = info.child(text(desc).font(k.ty.small).color(t.text_muted).wrap());
+                info = info.child(text(desc).font(t.body).color(t.text_muted).wrap());
             }
             let install_action = if let Some(src) = install_source {
                 let ws_inst = ws_id.to_string();
-                Button::new("Install")
-                    .variant(ButtonVariant::Outline)
+                secondary_button("Install")
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut AppState| {
                         let params = skill_install_params(&src, "global");
@@ -1782,8 +1750,7 @@ fn skills_tab_view(
                     })
                     .build(k)
             } else {
-                Button::new("Install…")
-                    .variant(ButtonVariant::Outline)
+                secondary_button("Install…")
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut AppState| {
                         s.settings_ui.install_target_edit = TextEdit::new("");
@@ -1829,39 +1796,35 @@ fn render_skill_row(s: &AppState, sk: &SkillRowEntry, ws_id: &str, k: &Kit, t: &
     let mut header = row()
         .items_center()
         .gap(8.0)
-        .child(
-            text(&sk.display_name)
-                .font(k.ty.ui_medium)
-                .color(t.text_base),
-        )
-        .child(status_pill(
-            skill_scope_label(&sk.scope),
-            StatusTone::Neutral,
+        .child(text(&sk.display_name).font(t.body).color(t.text_base))
+        .child(status_badge(
             k,
             t,
+            skill_scope_label(&sk.scope),
+            Tone::Neutral,
         ));
     if !sk.writable {
-        header = header.child(status_pill("Read-only", StatusTone::Neutral, k, t));
+        header = header.child(status_badge(k, t, "Read-only", Tone::Neutral));
     }
     match sk.state.as_str() {
         "effective" => {
             if !sk.enabled {
-                header = header.child(status_pill("Disabled", StatusTone::Neutral, k, t));
+                header = header.child(status_badge(k, t, "Disabled", Tone::Neutral));
             }
         }
         "disabled" => {
-            header = header.child(status_pill("Disabled", StatusTone::Neutral, k, t));
+            header = header.child(status_badge(k, t, "Disabled", Tone::Neutral));
         }
         "shadowed" => {
-            header = header.child(status_pill("Shadowed", StatusTone::Neutral, k, t));
+            header = header.child(status_badge(k, t, "Shadowed", Tone::Neutral));
         }
         "invalid" => {
-            header = header.child(status_pill("Invalid", StatusTone::Danger, k, t));
+            header = header.child(status_badge(k, t, "Invalid", Tone::Danger));
         }
         _ => {}
     }
     if sk.update_available {
-        header = header.child(status_pill("Update available", StatusTone::Warning, k, t));
+        header = header.child(status_badge(k, t, "Update available", Tone::Warning));
     }
 
     let skill_select = sk.key.clone();
@@ -1869,7 +1832,7 @@ fn render_skill_row(s: &AppState, sk: &SkillRowEntry, ws_id: &str, k: &Kit, t: &
         .grow(1.0)
         .min_w(0.0)
         .gap(3.0)
-        .radius(k.radius.md)
+        .radius(layout::RADIUS_MD)
         .hover(t.hover)
         .role("button")
         .label(format!("Inspect skill {}", sk.display_name))
@@ -1880,7 +1843,7 @@ fn render_skill_row(s: &AppState, sk: &SkillRowEntry, ws_id: &str, k: &Kit, t: &
     if !sk.description.trim().is_empty() {
         info = info.child(
             text(&sk.description)
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap(),
         );
@@ -1900,8 +1863,7 @@ fn render_skill_row(s: &AppState, sk: &SkillRowEntry, ws_id: &str, k: &Kit, t: &
     {
         let ws_upd = ws_id.to_string();
         actions = actions.child(
-            Button::new("Update")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Update")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::UpdateSkillInstallation {
@@ -1914,32 +1876,30 @@ fn render_skill_row(s: &AppState, sk: &SkillRowEntry, ws_id: &str, k: &Kit, t: &
     }
 
     actions = actions
-        .child(mini_switch(
-            sk.enabled,
-            format!("Enable {}", sk.display_name),
-            !can_toggle,
-            move |s: &mut AppState| {
-                if let Some(id) = inst_id_toggle.as_ref() {
-                    s.dispatch(Action::Settings(
-                        SettingsAction::SetSkillInstallationEnabled {
-                            workspace_id: ws_toggle.clone(),
-                            installation_id: id.clone(),
-                            enabled: next_enabled,
-                        },
-                    ));
-                } else {
-                    s.dispatch(Action::Settings(SettingsAction::SetSkillEnabled {
-                        workspace_id: ws_toggle.clone(),
-                        name: name_toggle.clone(),
-                        enabled: next_enabled,
-                    }));
-                }
-            },
-            k,
-        ))
         .child(
-            Button::new("Details")
-                .variant(ButtonVariant::Ghost)
+            settings_switch(sk.enabled, format!("Enable {}", sk.display_name))
+                .disabled(!can_toggle)
+                .on_toggle(move |s: &mut AppState| {
+                    if let Some(id) = inst_id_toggle.as_ref() {
+                        s.dispatch(Action::Settings(
+                            SettingsAction::SetSkillInstallationEnabled {
+                                workspace_id: ws_toggle.clone(),
+                                installation_id: id.clone(),
+                                enabled: next_enabled,
+                            },
+                        ));
+                    } else {
+                        s.dispatch(Action::Settings(SettingsAction::SetSkillEnabled {
+                            workspace_id: ws_toggle.clone(),
+                            name: name_toggle.clone(),
+                            enabled: next_enabled,
+                        }));
+                    }
+                })
+                .build(k),
+        )
+        .child(
+            ghost_button("Details")
                 .control_size(ControlSize::Small)
                 .on_press({
                     let sk_key = sk.key.clone();
@@ -1954,8 +1914,7 @@ fn render_skill_row(s: &AppState, sk: &SkillRowEntry, ws_id: &str, k: &Kit, t: &
         let sk_del = sk.name.clone();
         let inst_del = inst_id;
         actions = actions.child(
-            Button::new("Delete")
-                .variant(ButtonVariant::Danger)
+            danger_button("Delete")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     if let Some(id) = inst_del.as_ref() {
@@ -2008,17 +1967,17 @@ fn append_install_skill_dialog(
     }
 
     let scope_idx = usize::from(s.settings_ui.skill_install_scope == "project");
-    let scope_seg = compact_tabs(
-        &["Cowork Library", "This workspace"],
-        scope_idx,
-        "Install skill scope",
-        |s: &mut AppState, idx, _tx| {
-            s.settings_ui.skill_install_scope = if idx == 1 {
-                "project".to_string()
-            } else {
-                "global".to_string()
-            };
-        },
+    let scope_seg = segmented_control(
+        SegmentedControl::new(&["Cowork Library", "This workspace"], Some(scope_idx))
+            .label("Install skill scope")
+            .fit()
+            .on_pick(|s: &mut AppState, idx, _tx| {
+                s.settings_ui.skill_install_scope = if idx == 1 {
+                    "project".to_string()
+                } else {
+                    "global".to_string()
+                };
+            }),
         k,
     );
 
@@ -2033,19 +1992,22 @@ fn append_install_skill_dialog(
         .gap(12.0)
         .child(
             text("Install a skill from GitHub (owner/repo), a URL, or a local folder containing SKILL.md.")
-                .font(k.ty.ui)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap(),
         )
         .child(scope_seg)
         .child(
-            TextArea::new(&s.settings_ui.install_target_edit)
+            filled_text_area(
+                TextArea::new(&s.settings_ui.install_target_edit)
                 .label("Source")
                 .placeholder("owner/repo or https://github.com/owner/repo")
-                .width(None)
                 .rows(2)
-                .on_edit(|s: &mut AppState| &mut s.settings_ui.install_target_edit)
-                .build(k),
+                .on_edit(|s: &mut AppState| &mut s.settings_ui.install_target_edit),
+                &s.settings_ui.install_target_edit,
+                k,
+                t,
+            ),
         )
         .child(
             row()
@@ -2054,18 +2016,14 @@ fn append_install_skill_dialog(
                 .gap(8.0)
                 .pt(6.0)
                 .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
+                    ghost_button("Cancel")
                         .on_press(|s: &mut AppState| {
                             s.settings_ui.install_skill_open = false;
                         })
                         .build(k),
                 )
                 .child(
-                    Button::new("Install skill")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Regular)
+                    primary_button("Install skill")
                         .disabled(!can_install)
                         .on_press(move |s: &mut AppState| {
                             let src = s.settings_ui.install_target_edit.text.trim().to_string();
@@ -2126,9 +2084,9 @@ fn append_skill_detail_dialog(
         other => other,
     };
     let state_tone = match sk.state.as_str() {
-        "effective" => StatusTone::Success,
-        "invalid" => StatusTone::Danger,
-        _ => StatusTone::Neutral,
+        "effective" => Tone::Success,
+        "invalid" => Tone::Danger,
+        _ => Tone::Neutral,
     };
 
     let mut content = col().w_full().min_w(0.0).px(16.0).pb(16.0).gap(12.0).child(
@@ -2148,27 +2106,23 @@ fn append_skill_detail_dialog(
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(4.0)
-                    .child(
-                        text(&sk.display_name)
-                            .font(k.ty.ui_medium)
-                            .color(t.text_base),
-                    )
+                    .child(text(&sk.display_name).font(t.body).color(t.text_base))
                     .child(
                         row()
                             .items_center()
                             .gap(6.0)
-                            .child(status_pill(
+                            .child(status_badge(
+                                k,
+                                t,
                                 skill_scope_label(&sk.scope),
-                                StatusTone::Neutral,
-                                k,
-                                t,
+                                Tone::Neutral,
                             ))
-                            .child(status_pill(state_label, state_tone, k, t))
-                            .child(status_pill(
-                                if sk.writable { "Writable" } else { "Read-only" },
-                                StatusTone::Neutral,
+                            .child(status_badge(k, t, state_label, state_tone))
+                            .child(status_badge(
                                 k,
                                 t,
+                                if sk.writable { "Writable" } else { "Read-only" },
+                                Tone::Neutral,
                             )),
                     ),
             ),
@@ -2177,29 +2131,30 @@ fn append_skill_detail_dialog(
     if !sk.description.trim().is_empty() {
         content = content.child(
             text(&sk.description)
-                .font(k.ty.ui)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap(),
         );
     }
     if let Some(shadowed_by) = sk.shadowed_by_scope.as_deref() {
-        content = content.child(callout_banner(
-            StatusTone::Warning,
-            format!(
-                "Shadowed by a higher-precedence {} installation.",
-                skill_scope_label(shadowed_by)
-            ),
-            k,
-            t,
-        ));
+        content = content.child(
+            Banner::new(
+                Tone::Warning,
+                format!(
+                    "Shadowed by a higher-precedence {} installation.",
+                    skill_scope_label(shadowed_by)
+                ),
+            )
+            .build(k, t),
+        );
     }
     for diag in &sk.diagnostics {
-        content = content.child(callout_banner(StatusTone::Danger, diag, k, t));
+        content = content.child(Banner::new(Tone::Danger, diag).build(k, t));
     }
     if let Some(src) = sk.source.as_deref().filter(|v| !v.trim().is_empty()) {
         content = content.child(
             text(format!("Source: {src}"))
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap(),
         );
@@ -2215,9 +2170,7 @@ fn append_skill_detail_dialog(
     if can_delete {
         let inst_del = inst_detail_id.clone();
         footer = footer.child(
-            Button::new("Delete")
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Regular)
+            danger_button("Delete")
                 .on_press(move |s: &mut AppState| {
                     s.settings_ui.selected_skill_id = None;
                     if let Some(id) = inst_del.as_ref() {
@@ -2240,9 +2193,7 @@ fn append_skill_detail_dialog(
     {
         let ws_upd = ws_id.to_string();
         right_actions = right_actions.child(
-            Button::new("Update")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+            secondary_button("Update")
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::UpdateSkillInstallation {
                         workspace_id: ws_upd.clone(),
@@ -2254,9 +2205,7 @@ fn append_skill_detail_dialog(
     }
     if can_toggle {
         right_actions = right_actions.child(
-            Button::new(if sk.enabled { "Disable" } else { "Enable" })
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
+            secondary_button(if sk.enabled { "Disable" } else { "Enable" })
                 .on_press(move |s: &mut AppState| {
                     if let Some(id) = inst_toggle.as_ref() {
                         s.dispatch(Action::Settings(
@@ -2278,9 +2227,7 @@ fn append_skill_detail_dialog(
         );
     }
     right_actions = right_actions.child(
-        Button::new("Close")
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
+        ghost_button("Close")
             .on_press(|s: &mut AppState| {
                 s.settings_ui.selected_skill_id = None;
             })
@@ -2379,17 +2326,16 @@ fn append_add_marketplace_dialog(
         .gap(12.0)
         .child(
             text("Add a GitHub repo (owner/repo) or marketplace URL to browse installable skills and plugins.")
-                .font(k.ty.ui)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap(),
         )
         .child(
-            TextInput::new(&s.settings_ui.marketplace_url_edit)
+            FilledField::new(&s.settings_ui.marketplace_url_edit)
                 .label("Marketplace source")
                 .placeholder("owner/repo or https://github.com/owner/repo")
-                .width(None)
                 .on_edit(|s: &mut AppState| &mut s.settings_ui.marketplace_url_edit)
-                .build(k),
+                .build(k, t),
         )
         .child(
             row()
@@ -2398,18 +2344,14 @@ fn append_add_marketplace_dialog(
                 .gap(8.0)
                 .pt(6.0)
                 .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
+                    ghost_button("Cancel")
                         .on_press(|s: &mut AppState| {
                             s.settings_ui.marketplace_dialog_open = false;
                         })
                         .build(k),
                 )
                 .child(
-                    Button::new("Add marketplace")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Regular)
+                    primary_button("Add marketplace")
                         .disabled(!can_add)
                         .on_press(move |s: &mut AppState| {
                             let url = s.settings_ui.marketplace_url_edit.text.trim().to_string();
@@ -2485,7 +2427,7 @@ fn search_tab_view(
                 el().px(16.0).py(16.0).child(
                     EmptyState::new("No workspace selected")
                         .icon(&icons::SEARCH)
-                        .description("Open or add a workspace to configure web search defaults.")
+                        .subtitle("Open or add a workspace to configure web search defaults.")
                         .build(k, t),
                 ),
             )
@@ -2507,10 +2449,10 @@ fn search_tab_view(
     let backend_open =
         s.settings_ui.open_select_key.as_deref() == Some("tool-access-search-backend");
     let ws_id_backend = ws.id.clone();
-    let backend_select = s.motion_tokens().build_select(
+    let backend_select = filled_select(
+        s,
         Select::new("tool-access-search-backend", &backend_labels)
             .label("Web search provider")
-            .appearance(SelectAppearance::Field)
             .width(220.0)
             .current(Some(backend_current))
             .open(backend_open)
@@ -2546,6 +2488,7 @@ fn search_tab_view(
                 }
             }),
         k,
+        t,
         overlays,
     );
 
@@ -2567,18 +2510,14 @@ fn search_tab_view(
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(3.0)
-                        .child(
-                            text("Search provider")
-                                .font(k.ty.ui_medium)
-                                .color(t.text_base),
-                        )
+                        .child(text("Search provider").font(t.body).color(t.text_base))
                         .child(
                             text(if uses_native {
                                 "Use provider-native search when the active model supports it."
                             } else {
                                 "Use the local webSearch tool for models without built-in search."
                             })
-                            .font(k.ty.small)
+                            .font(t.body)
                             .color(t.text_muted)
                             .wrap(),
                         ),
@@ -2596,10 +2535,10 @@ fn search_tab_view(
         let fb_open =
             s.settings_ui.open_select_key.as_deref() == Some("tool-access-search-fallback");
         let ws_id_fb = ws.id.clone();
-        let fb_select = s.motion_tokens().build_select(
+        let fb_select = filled_select(
+            s,
             Select::new("tool-access-search-fallback", &fb_labels)
                 .label("Fallback local search tool")
-                .appearance(SelectAppearance::Field)
                 .width(220.0)
                 .current(Some(fb_current))
                 .open(fb_open)
@@ -2638,6 +2577,7 @@ fn search_tab_view(
                     }
                 }),
             k,
+            t,
             overlays,
         );
 
@@ -2656,12 +2596,12 @@ fn search_tab_view(
                         .gap(3.0)
                         .child(
                             text("Fallback local search tool")
-                                .font(k.ty.ui_medium)
+                                .font(t.body)
                                 .color(t.text_base),
                         )
                         .child(
                             text("Used for non-Codex models without provider-native web search.")
-                                .font(k.ty.small)
+                                .font(t.body)
                                 .color(t.text_muted)
                                 .wrap(),
                         ),
@@ -2672,10 +2612,10 @@ fn search_tab_view(
 
     let mode_open = s.settings_ui.open_select_key.as_deref() == Some("tool-access-codex-mode");
     let ws_id_mode = ws.id.clone();
-    let mode_select = s.motion_tokens().build_select(
+    let mode_select = filled_select(
+        s,
         Select::new("tool-access-codex-mode", CODEX_WEB_SEARCH_MODES)
             .label("Codex web search mode")
-            .appearance(SelectAppearance::Field)
             .width(220.0)
             .disabled(!uses_native)
             .current(Some(codex_mode))
@@ -2708,6 +2648,7 @@ fn search_tab_view(
                 }));
             }),
         k,
+        t,
         overlays,
     );
 
@@ -2726,12 +2667,12 @@ fn search_tab_view(
                     .gap(3.0)
                     .child(
                         text("Codex web search mode")
-                            .font(k.ty.ui_medium)
+                            .font(t.body)
                             .color(t.text_base),
                     )
                     .child(
                         text("Controls Codex app-server native search behavior when native search is enabled.")
-                            .font(k.ty.small)
+                            .font(t.body)
                             .color(t.text_muted)
                             .wrap(),
                     ),
@@ -2754,8 +2695,7 @@ fn tool_providers_section(s: &AppState, ws: &WorkspaceRecord, k: &Kit, t: &Theme
         .title("Tool providers")
         .description("API keys powering local web search tools for models without native search.")
         .action(
-            Button::new("Configure in Models")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Configure in Models")
                 .control_size(ControlSize::Small)
                 .on_press_tx(|s: &mut AppState, tx| {
                     s.dispatch_tx(
@@ -2820,23 +2760,23 @@ fn tool_providers_section(s: &AppState, ws: &WorkspaceRecord, k: &Kit, t: &Theme
                                         .grow(1.0)
                                         .min_w(0.0)
                                         .gap(2.0)
-                                        .child(text(name).font(k.ty.ui_medium).color(t.text_base))
-                                        .child(text(subtitle).font(k.ty.small).color(t.text_muted)),
+                                        .child(text(name).font(t.body).color(t.text_base))
+                                        .child(text(subtitle).font(t.body).color(t.text_muted)),
                                 ),
                         )
-                        .child(status_pill(
+                        .child(status_badge(
+                            k,
+                            t,
                             if let Some(mask) = saved_mask {
                                 format!("Configured ({mask})")
                             } else {
                                 "Not configured".to_string()
                             },
                             if connected {
-                                StatusTone::Success
+                                Tone::Success
                             } else {
-                                StatusTone::Neutral
+                                Tone::Neutral
                             },
-                            k,
-                            t,
                         )),
                 )
                 .child(
@@ -2846,29 +2786,30 @@ fn tool_providers_section(s: &AppState, ws: &WorkspaceRecord, k: &Kit, t: &Theme
                         .flex_wrap()
                         .gap(8.0)
                         .child(
-                            TextInput::new(edit)
-                                .label(format!("{name} API key"))
-                                .placeholder(if connected {
-                                    "Enter replacement API key..."
-                                } else {
-                                    "Paste API key..."
-                                })
-                                .secure()
-                                .width(Some(280.0))
-                                .on_edit(move |s: &mut AppState| {
-                                    if is_exa {
-                                        &mut s.settings_ui.tool_key_exa_edit
+                            FilledInput::new(
+                                TextInput::new(edit)
+                                    .label(format!("{name} API key"))
+                                    .placeholder(if connected {
+                                        "Enter replacement API key..."
                                     } else {
-                                        &mut s.settings_ui.tool_key_parallel_edit
-                                    }
-                                })
-                                .build(k),
+                                        "Paste API key..."
+                                    })
+                                    .secure()
+                                    .on_edit(move |s: &mut AppState| {
+                                        if is_exa {
+                                            &mut s.settings_ui.tool_key_exa_edit
+                                        } else {
+                                            &mut s.settings_ui.tool_key_parallel_edit
+                                        }
+                                    }),
+                                edit,
+                            )
+                            .width(280.0)
+                            .build(k, t),
                         )
                         .child(
-                            Button::new("Save key")
-                                .variant(ButtonVariant::Outline)
+                            secondary_button("Save key")
                                 .icon(&icons::KEY)
-                                .control_size(ControlSize::Regular)
                                 .disabled(empty)
                                 .on_press(move |s: &mut AppState| {
                                     let val = if is_exa {

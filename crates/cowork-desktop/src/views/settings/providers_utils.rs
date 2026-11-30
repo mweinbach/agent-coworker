@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 use serde_json::Value;
 
 use crate::state::{ProviderModelSummary, ProviderStatusSummary, ProviderSummary};
-use crate::views::settings::primitives::{StatusTone, contains_ascii_ci};
+use crate::views::base::Tone;
+use crate::views::settings::primitives::contains_ascii_ci;
 
 fn provider_priority_map() -> &'static HashMap<&'static str, usize> {
     static MAP: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
@@ -36,19 +37,19 @@ pub fn provider_priority_rank(id: &str) -> usize {
 pub fn provider_status_badge(
     summary: &ProviderSummary,
     status: Option<&ProviderStatusSummary>,
-) -> (&'static str, StatusTone) {
+) -> (&'static str, Tone) {
     if let Some(st) = status {
         if st.healthy || st.connected {
-            return ("Connected", StatusTone::Success);
+            return ("Connected", Tone::Success);
         }
         if st.detail.as_deref().is_some_and(|d| !d.trim().is_empty()) && summary.configured {
-            return ("Needs attention", StatusTone::Warning);
+            return ("Needs attention", Tone::Warning);
         }
     }
     if summary.configured {
-        ("Configured", StatusTone::Neutral)
+        ("Configured", Tone::Neutral)
     } else {
-        ("Not configured", StatusTone::Neutral)
+        ("Not configured", Tone::Neutral)
     }
 }
 

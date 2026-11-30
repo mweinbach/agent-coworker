@@ -39,17 +39,24 @@ Registered scenes (`crates/cowork-desktop/src/lib.rs`):
 - `default` — default desktop landing state
 - `light` — forced light theme
 - `dark` — forced dark theme
-- `settings` — full-window settings route (`models`)
+- `settings` — full-window settings route (`models`). `COWORK_SCENE_SETTINGS_PAGE=<route segment>` opens another page (`desktop`, `behavior`, `subagents`, `toolAccess`, …); `COWORK_SCENE_SEED=1` seeds the `chat-demo` workspace, threads and providers first, so workspace-gated pages (Models, Subagents, Tool Access) render populated lists instead of the "open a workspace first" state
 - `chat` — chat route
-- `chat-demo` — populated thread with markdown, tool runs, diffs, subagents, citations, and pending approval
+- `chat-demo` — populated thread with markdown, an activity trace (reasoning, reads incl. an image, a command with output, a failed step, edits and new files with diffstats, a subagent) split by interim assistant notes, citations, and pending approval. `COWORK_SCENE_TRACE=collapsed|expanded|step|image|edit|live|agent` sets the trace's state (every group shut; the first group open; its command open; the image read open; the edit group and its diff open; a running group of two subagents; that plus the subagent detail view) and drops the tall generative-UI reply so the trace fits one tall snapshot (`--size 1100x2000`). `COWORK_SCENE_POPUP=model|effort` opens a composer popover; `COWORK_SCENE_SHELL_OVERLAY=palette|search|confirm|thread-menu` forces a shell overlay open (command palette, sidebar search, external-link confirmation, the first chat's context menu)
 - `quick-chat` — compact Quick Chat shell (`WindowMode::QuickChat`)
 - `utility` — compact Menu Bar Utility shell (`WindowMode::Utility`)
+- `tasks` — Tasks view landing (with the `tasks` feature flag on)
+- `primitives` — gallery of every `views/base` primitive in its states (nav rows, menus with search line and disclosure row, the activity trace, the settings sheet with setting rows (badge, meta line, leading tile) and list rows, tone banners, buttons, fields (filled, search, configured input, text area, select triggers, kit select, disclosure button), switches, badges (status, glyph status, monogram tile), pane header + empty state, stacked / inline callouts, tile cards and card internals); reachable only via `--scene primitives`
 
 Common headless checks:
 
 ```bash
 cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene chat-demo --theme dark --chrome --snap /tmp/cowork-chat.png
 cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene settings --size 1280x820 --tree /tmp/cowork-settings.json
+cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene primitives --theme light --size 1680x1240 --snap /tmp/cowork-primitives.png
+COWORK_SCENE_TRACE=step cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene chat-demo --theme light --chrome --size 1100x2000 --snap /tmp/cowork-trace-step.png
+COWORK_SCENE_POPUP=model cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene chat-demo --chrome --size 1280x820 --snap /tmp/cowork-model-picker.png
+COWORK_SCENE_SHELL_OVERLAY=palette cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene chat-demo --chrome --size 1280x820 --snap /tmp/cowork-palette.png
+COWORK_SCENE_SEED=1 COWORK_SCENE_SETTINGS_PAGE=models cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene settings --chrome --size 1280x820 --snap /tmp/cowork-settings-models.png
 ```
 
 Run crate tests and the live `cowork-server` end-to-end roundtrip test:
@@ -82,6 +89,7 @@ All product/session/tool logic lives in `crates/cowork-server` and `crates/cowor
 | Area | Owner | Modules |
 | --- | --- | --- |
 | Shared core & integration | `architect` | `crates/cowork-desktop/Cargo.toml`, `crates/cowork-desktop/src/main.rs`, `crates/cowork-desktop/src/lib.rs`, `crates/cowork-desktop/src/actions.rs`, `crates/cowork-desktop/src/router.rs`, `crates/cowork-desktop/src/shortcuts.rs`, `crates/cowork-desktop/src/state.rs`, `crates/cowork-desktop/src/theme.rs`, `crates/cowork-desktop/src/ws.rs`, `crates/cowork-desktop/tests/e2e_roundtrip.rs` |
+| Base UI primitives | `architect` | `crates/cowork-desktop/src/views/base/` — Claude-style surfaces (popover / menu card, dialog sheet, content card, soft well), menu rows + menu hosts (`anchored_menu`, `context_menu_at`) + search line, nav / list / setting rows, card heading and inset hairlines, buttons (incl. disclosure), filled fields (`FilledField`, `FilledInput`, `filled_text_area`, `SelectTrigger`, `filled_select`), toggles, badges and monogram tiles, notices (`Banner`, `Callout`), empty state, pane header, tile card, the activity-trace primitives (`TraceSummary`, `trace_card`, `TraceStep`, `TraceNote`, command block, diffstat, working dots), and the `primitives` gallery scene; views assemble from these instead of hand-rolling chrome |
 | Chat views | `chat` | `crates/cowork-desktop/src/views/chat/` — landing, virtualized feed, markdown, activity/tool cards, approvals/questions, composer, attachments, agent run viewer |
 | App shell & overlays | `shell` | `crates/cowork-desktop/src/views/shell/` — main/quick-chat/utility shells, top bar, sidebar, command palette, search, onboarding, toasts, task views, context inspector, inline preview |
 | Settings | `settings` | `crates/cowork-desktop/src/views/settings/` — settings shell and pages (`models`, `subagents`, `toolAccess`, `defaults`, `profileMemory`, `remoteAccess`, `backup`, `chats`, `usage`, `privacyTelemetry`, `desktop`, `updates`, `experiments`, `diagnostics`) |

@@ -5,16 +5,16 @@ use std::hash::{Hash, Hasher};
 
 use rune::{El, Icon, ScrollSpec, Transition, col, memo, text};
 use rune_kit::Kit;
-use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection};
+use rune_kit::shell::{Sidebar, SidebarSection};
 
 use crate::actions::{Action, NavAction};
 use crate::router::{SettingsPageId, ViewId};
 use crate::state::AppState;
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::NavRow;
 use crate::views::settings::experiments::is_flag_enabled;
 use crate::views::settings::icons;
 use crate::views::settings::primitives::{active_workspace_banner_label, theme_memo_sig};
-use crate::views::shell::helpers::{warm_row, warm_selected};
 use crate::views::shell::state::settings_back_action;
 
 /// One item in the Settings navigation sidebar.
@@ -245,21 +245,20 @@ fn nav_pane(
             ViewId::Task => "Back to Tasks",
             ViewId::Chat | ViewId::Settings => "Back to chat",
         };
-        let back_button = SidebarRow::new(back_label)
+        let back_button = NavRow::new(back_label)
             .icon(&icons::ARROW_LEFT)
-            .height(30.0)
-            .on_select(|s: &mut AppState, tx| {
+            .on_click_tx(|s: &mut AppState, tx| {
                 s.settings_ui.mobile_nav_open = false;
                 let action = settings_back_action(s);
                 s.dispatch_tx(Action::Navigate(action), tx);
             })
-            .build(k)
+            .build(k, t)
             .key("settings-back-button");
 
         let mut sb = Sidebar::new()
             .label("Settings sections")
             .inset(8.0)
-            .header_gap(3.0)
+            .header_gap(layout::SPACE_XS)
             .header_padding(0.0, 8.0)
             .row_gap(2.0)
             .header(back_button);
@@ -269,26 +268,16 @@ fn nav_pane(
             for item in &group.pages {
                 let page_id = item.id;
                 let is_active = page_id == active_page;
-                let nav_row = warm_selected(
-                    warm_row(
-                        SidebarRow::new(item.label),
-                        Some(item.icon),
-                        is_active,
-                        k,
-                        t,
-                    )
-                    .height(30.0)
+                let nav_row = NavRow::new(item.label)
+                    .icon(item.icon)
                     .selected(is_active)
-                    .on_select(move |s: &mut AppState, tx| {
+                    .on_click_tx(move |s: &mut AppState, tx| {
                         s.settings_ui.mobile_nav_open = false;
                         s.settings_ui.open_select_key = None;
                         s.dispatch_tx(Action::Navigate(NavAction::OpenSettings(Some(page_id))), tx);
                     })
-                    .build(k)
-                    .key(format!("settings-nav-{}", page_key(page_id))),
-                    is_active,
-                    t,
-                );
+                    .build(k, t)
+                    .key(format!("settings-nav-{}", page_key(page_id)));
                 sec = sec.row(nav_row);
             }
             sb = sb.section(sec);
@@ -347,9 +336,9 @@ pub(crate) fn settings_layout_with_groups(
 ) -> SettingsLayout {
     let is_backup_page = active_page == SettingsPageId::Backup;
 
-    let mut intro = col().w_full().max_w(1040.0).gap(4.0).child(
+    let mut intro = col().w_full().max_w(1040.0).gap(layout::SPACE_XS).child(
         text(active_page.description())
-            .font(k.ty.small)
+            .font(t.body)
             .color(t.text_muted)
             .wrap(),
     );
@@ -359,7 +348,7 @@ pub(crate) fn settings_layout_with_groups(
                 "Redirected from {}",
                 s.route().settings_page.title()
             ))
-            .font(k.ty.small)
+            .font(t.ui_small)
             .color(t.text_faint),
         );
     }
@@ -374,10 +363,10 @@ pub(crate) fn settings_layout_with_groups(
             .min_h(0.0)
             .min_w(0.0)
             .w_full()
-            .px(24.0)
-            .pt(16.0)
+            .px(layout::SPACE_XL)
+            .pt(layout::SPACE_LG)
             .pb(20.0)
-            .gap(16.0)
+            .gap(layout::SPACE_LG)
             .transition(Transition::none())
             .child(intro)
             .child(content.body)
@@ -389,8 +378,8 @@ pub(crate) fn settings_layout_with_groups(
                 .min_h(0.0)
                 .min_w(0.0)
                 .w_full()
-                .px(24.0)
-                .pt(16.0)
+                .px(layout::SPACE_XL)
+                .pt(layout::SPACE_LG)
                 .pb(28.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
@@ -400,7 +389,7 @@ pub(crate) fn settings_layout_with_groups(
                     col()
                         .key(inner_page_key)
                         .w_full()
-                        .gap(16.0)
+                        .gap(layout::SPACE_XL)
                         .transition(Transition::none())
                         .child(centered_intro)
                         .child(content.body),

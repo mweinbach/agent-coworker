@@ -6,17 +6,20 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{El, ScrollSpec, TextEdit, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::Kit;
 use serde_json::json;
 
 use crate::actions::{Action, SettingsAction};
 use crate::state::{AppState, BackupCheckpointSummary, BackupSummary};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    EmptyState, SettingRow, Tone, content_card, primary_button, search_field, secondary_button,
+    settings_switch, status_badge,
+};
 use crate::views::settings::icons;
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, EmptyState, Section, SettingsRow, StatusTone, confirm_dialog,
-    contains_ascii_ci, find_management_target, format_byte_size, format_timestamp_friendly,
-    management_targets, mini_switch, search_input, settings_page, stat_tile, status_pill,
+    ConfirmDialogSpec, Section, confirm_dialog, contains_ascii_ci, find_management_target,
+    format_byte_size, format_timestamp_friendly, management_targets, settings_page, stat_tile,
 };
 use crate::views::settings::shell::PageContent;
 
@@ -175,19 +178,19 @@ fn backup_list_item(
     let mut meta_row = row().w_full().justify_between().items_center().gap(6.0);
     meta_row = meta_row.child(
         text(format_timestamp_friendly(entry.created_at))
-            .font(k.ty.small)
+            .font(t.body)
             .color(t.text_muted),
     );
     if let Some(trigger) = &entry.trigger {
-        meta_row = meta_row.child(status_pill(
-            trigger.clone(),
-            if entry.checkpoint_id.is_some() {
-                StatusTone::Success
-            } else {
-                StatusTone::Neutral
-            },
+        meta_row = meta_row.child(status_badge(
             k,
             t,
+            trigger.clone(),
+            if entry.checkpoint_id.is_some() {
+                Tone::Success
+            } else {
+                Tone::Neutral
+            },
         ));
     }
 
@@ -197,9 +200,17 @@ fn backup_list_item(
         .px(12.0)
         .py(10.0)
         .gap(4.0)
-        .radius(k.radius.lg)
-        .fill(if selected { t.accent_soft } else { t.panel_bg })
-        .border(1.0, if selected { t.accent } else { t.border_muted })
+        .radius(layout::RADIUS_MD)
+        .fill(if selected {
+            t.nav_selected
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover(if selected {
+            t.nav_selected_hover
+        } else {
+            t.hover
+        })
         .focusable(true)
         .press_on_return()
         .on_press(move |s: &mut AppState| {
@@ -244,7 +255,7 @@ fn backup_list_item(
                         .child(icon(&icons::ARCHIVE_RESTORE, 14.0).color(t.text_base))
                         .child(
                             text(label)
-                                .font(k.ty.ui_medium)
+                                .font(t.body)
                                 .color(t.text_base)
                                 .truncate()
                                 .grow(1.0)
@@ -253,7 +264,7 @@ fn backup_list_item(
                 )
                 .child(
                     text(format_byte_size(entry.size_bytes))
-                        .font(k.ty.small)
+                        .font(t.body)
                         .color(t.text_muted),
                 ),
         )
@@ -271,10 +282,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     if let Some(target) = active_target {
         let ws_refresh = target.id.clone();
         header_actions.push(
-            Button::new("Refresh backups")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Refresh backups")
                 .icon(&icons::REFRESH_CCW)
-                .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::ListBackups {
                         workspace_id: ws_refresh.clone(),
@@ -291,10 +300,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         if let Some(session_id) = active_session {
             let ws_create = target.id.clone();
             header_actions.push(
-                Button::new("Create checkpoint")
-                    .variant(ButtonVariant::Submit)
+                primary_button("Create checkpoint")
                     .icon(&icons::SAVE)
-                    .control_size(ControlSize::Regular)
                     .on_press(move |s: &mut AppState| {
                         s.dispatch(Action::Settings(SettingsAction::CreateBackup {
                             workspace_id: ws_create.clone(),
@@ -319,24 +326,22 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     "Automatic checkpoints preserve file state before edits across sessions.",
                 )
                 .child(
-                    SettingsRow::new(format!("Automatic backups for {}", target.label))
+                    SettingRow::new(format!("Automatic backups for {}", target.label))
                         .description(target.path.clone())
-                        .control(mini_switch(
-                            backups_enabled,
-                            "Enable automatic backups",
-                            false,
-                            move |s: &mut AppState| {
-                                s.dispatch(Action::Settings(
-                                    SettingsAction::UpdateWorkspaceDefaults {
-                                        workspace_id: ws_toggle.clone(),
-                                        defaults: json!({
-                                            "defaultBackupsEnabled": !backups_enabled
-                                        }),
-                                    },
-                                ));
-                            },
-                            k,
-                        ))
+                        .control(
+                            settings_switch(backups_enabled, "Enable automatic backups")
+                                .on_toggle(move |s: &mut AppState| {
+                                    s.dispatch(Action::Settings(
+                                        SettingsAction::UpdateWorkspaceDefaults {
+                                            workspace_id: ws_toggle.clone(),
+                                            defaults: json!({
+                                                "defaultBackupsEnabled": !backups_enabled
+                                            }),
+                                        },
+                                    ));
+                                })
+                                .build(k),
+                        )
                         .build(k, t),
                 )
                 .build(k, t),
@@ -397,34 +402,28 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .w_full()
                 .justify_between()
                 .items_center()
-                .child(
-                    text("Snapshots")
-                        .font(k.ty.small_medium)
-                        .color(t.text_muted),
-                )
-                .child(status_pill(
-                    format!("{}", visible_backups.len()),
-                    StatusTone::Neutral,
+                .child(text("Snapshots").font(t.ui_small).color(t.text_muted))
+                .child(status_badge(
                     k,
                     t,
+                    format!("{}", visible_backups.len()),
+                    Tone::Neutral,
                 )),
         )
-        .child(search_input(
-            &s.settings_ui.backup_file_query_edit,
-            "Filter snapshots",
-            "Search snapshots...",
-            None,
-            |s: &mut AppState| &mut s.settings_ui.backup_file_query_edit,
-            |s: &mut AppState, _tx| {
-                s.settings_ui.backup_file_query_edit = TextEdit::new("");
-            },
-            k,
-        ));
+        .child(
+            search_field(&s.settings_ui.backup_file_query_edit, "Search snapshots...")
+                .label("Filter snapshots")
+                .on_edit(|s: &mut AppState| &mut s.settings_ui.backup_file_query_edit)
+                .on_clear(|s: &mut AppState, _tx| {
+                    s.settings_ui.backup_file_query_edit = TextEdit::new("");
+                })
+                .build(k, t),
+        );
 
     if visible_backups.is_empty() {
         rail = rail.child(
             text("No snapshots loaded.")
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap(),
         );
@@ -488,9 +487,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         (_, None) => col().grow(1.0).px(20.0).py(20.0).child(
             EmptyState::new("No backups available")
                 .icon(&icons::ARCHIVE_RESTORE)
-                .description(
-                    "Snapshots capture pre-edit file states for safe point-in-time recovery.",
-                )
+                .subtitle("Snapshots capture pre-edit file states for safe point-in-time recovery.")
                 .build(k, t),
         ),
         (target_opt, Some(snapshot)) => {
@@ -510,9 +507,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     let sid = session_id.to_string();
                     let cp = cp_id.to_string();
                     actions = actions.child(
-                        Button::new("Inspect delta")
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Regular)
+                        secondary_button("Inspect delta")
                             .on_press(move |s: &mut AppState| {
                                 s.dispatch(Action::Settings(SettingsAction::InspectBackup {
                                     workspace_id: ws_inspect.clone(),
@@ -526,14 +521,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 }
 
                 actions = actions.child(
-                    Button::new(if checkpoint_opt.is_some() {
+                    secondary_button(if checkpoint_opt.is_some() {
                         "Restore checkpoint"
                     } else {
                         "Restore backup"
                     })
-                    .variant(ButtonVariant::Submit)
                     .icon(&icons::REFRESH_CCW)
-                    .control_size(ControlSize::Regular)
                     .on_press(|s: &mut AppState| {
                         s.settings_ui.backup_restore_confirm_open = true;
                     })
@@ -542,14 +535,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 );
 
                 actions = actions.child(
-                    Button::new(if checkpoint_opt.is_some() {
+                    secondary_button(if checkpoint_opt.is_some() {
                         "Delete snapshot"
                     } else {
                         "Delete backup"
                     })
-                    .variant(ButtonVariant::Outline)
                     .icon(&icons::TRASH)
-                    .control_size(ControlSize::Regular)
                     .on_press(move |s: &mut AppState| {
                         s.settings_ui.backup_delete_confirm_id = Some(backup_id_for_delete.clone());
                     })
@@ -575,7 +566,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                             } else {
                                 "Selected backup"
                             })
-                            .font(k.ty.small_medium)
+                            .font(t.ui_small)
                             .color(t.text_muted),
                         )
                         .child(
@@ -628,15 +619,14 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .px(12.0)
                     .py(10.0)
                     .gap(6.0)
-                    .radius(k.radius.md)
-                    .fill(t.elevated_bg)
-                    .border(1.0, t.border_muted)
+                    .radius(layout::RADIUS_MD)
+                    .fill(t.fill_soft)
                     .child(
                         text(format!(
                             "Delta: +{} added · ~{} modified · -{} deleted",
                             delta.added, delta.modified, delta.deleted
                         ))
-                        .font(k.ty.small_medium)
+                        .font(t.ui_small)
                         .color(t.text_base),
                     );
                 for file in delta.files.iter().take(12) {
@@ -654,25 +644,23 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
             detail_col.child(
                 text("Restoring overwrites modified workspace files with this snapshot while recording a safety checkpoint.")
-                    .font(k.ty.small)
+                    .font(t.body)
                     .color(t.text_muted)
                     .wrap(),
             )
         }
     };
 
-    let split_card = el()
-        .w_full()
-        .radius(k.radius.lg)
-        .fill(t.card_bg)
-        .border(1.0, t.border_muted)
-        .child(
+    let split_card = content_card(
+        t,
+        el().w_full().child(
             row()
                 .w_full()
                 .items_stretch()
                 .child(rail)
                 .child(detail_pane),
-        );
+        ),
+    );
     blocks.push(split_card);
 
     let mut overlays = Vec::new();

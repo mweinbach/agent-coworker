@@ -10,10 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
-use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Kit, Select, SelectAppearance, TextArea,
-    TextInput,
-};
+use rune_kit::{Checkbox, ControlSize, Dialog, Kit, SegmentedControl, Select, TextArea};
 use serde_json::{Value, json};
 
 use crate::actions::{Action, SettingsAction};
@@ -21,12 +18,16 @@ use crate::state::{
     AgentProfileCatalogEntry, AgentProfileDefinitionWire, AgentProfileUpsertInputWire, AppState,
     ProviderStatusSummary, SubagentProfile, WorkspaceRecord,
 };
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{
+    Banner, EmptyState, FilledField, SettingRow, Tone, filled_select, filled_text_area,
+    ghost_button, primary_button, search_field, secondary_button, segmented_control,
+    settings_switch, status_badge,
+};
 use crate::views::settings::icons;
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, EmptyState, EntityIconSize, Section, SettingsRow, StatusTone,
-    callout_banner, cmp_ascii_ci, compact_tabs, confirm_dialog, contains_ascii_ci, entity_icon,
-    mini_switch, search_input, settings_page, status_pill,
+    ConfirmDialogSpec, EntityIconSize, Section, cmp_ascii_ci, confirm_dialog, contains_ascii_ci,
+    entity_icon, settings_page,
 };
 use crate::views::settings::providers::is_provider_connected;
 use crate::views::settings::providers_utils::{model_display_name, sort_and_filter_provider_refs};
@@ -417,7 +418,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .child(
                     EmptyState::new("No workspace selected")
                         .icon(&icons::USERS_ROUND)
-                        .description("Select or add a workspace to manage subagent profiles.")
+                        .subtitle("Select or add a workspace to manage subagent profiles.")
                         .build(k, t),
                 )
                 .build(k, t),
@@ -454,8 +455,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .items_center()
         .gap(6.0)
         .child(
-            Button::new("-")
-                .variant(ButtonVariant::Outline)
+            secondary_button("-")
                 .control_size(ControlSize::Small)
                 .disabled(effective_concurrency <= WORKFLOW_CONCURRENCY_MIN)
                 .on_press(move |s: &mut AppState| {
@@ -472,9 +472,9 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .build(k),
         )
         .child(
-            TextInput::new(display_concurrency_edit)
+            FilledField::new(display_concurrency_edit)
                 .label("Concurrent workflow agents")
-                .width(Some(68.0))
+                .width(68.0)
                 .on_edit(move |s: &mut AppState| {
                     if s.settings_ui.workflow_concurrency_synced_ws.as_deref()
                         != Some(ws_sync_on_edit.as_str())
@@ -486,11 +486,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     }
                     &mut s.settings_ui.workflow_concurrency_edit
                 })
-                .build(k),
+                .build(k, t),
         )
         .child(
-            Button::new("+")
-                .variant(ButtonVariant::Outline)
+            secondary_button("+")
                 .control_size(ControlSize::Small)
                 .disabled(effective_concurrency >= WORKFLOW_CONCURRENCY_MAX)
                 .on_press(move |s: &mut AppState| {
@@ -506,8 +505,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .build(k),
         )
         .child(
-            Button::new("Apply")
-                .variant(ButtonVariant::Outline)
+            secondary_button("Apply")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     let clamped = clamp_workflow_concurrency(
@@ -529,7 +527,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .title("Multi-agent limits")
             .description("Applies to every workflow run in this workspace.")
             .child(
-                SettingsRow::new("Concurrent workflow agents")
+                SettingRow::new("Concurrent workflow agents")
                     .description(
                         "How many child agents one workflow run may have in flight (1–16). Lower this for local models to avoid exhausting request pools.",
                     )
@@ -551,30 +549,33 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .justify_between()
         .flex_wrap()
         .gap(12.0)
-        .child(compact_tabs(
-            &["Global", "Workspace"],
-            usize::from(current_scope != "global"),
-            "Subagent scope",
-            |s: &mut AppState, idx, _tx| {
+        .child(segmented_control(
+            SegmentedControl::new(
+                &["Global", "Workspace"],
+                Some(usize::from(current_scope != "global")),
+            )
+            .label("Subagent scope")
+            .fit()
+            .on_pick(|s: &mut AppState, idx, _tx| {
                 s.settings_ui.subagent_scope = if idx == 0 {
                     "global".to_string()
                 } else {
                     "workspace".to_string()
                 };
-            },
+            }),
             k,
         ))
-        .child(search_input(
-            &s.settings_ui.subagent_search_edit,
-            "Search subagents",
-            "Search subagents…",
-            Some(240.0),
-            |s: &mut AppState| &mut s.settings_ui.subagent_search_edit,
-            |s: &mut AppState, _tx| {
-                s.settings_ui.subagent_search_edit = TextEdit::new("");
-            },
-            k,
-        ));
+        .child(
+            el().grow(1.0).min_w(160.0).max_w(240.0).child(
+                search_field(&s.settings_ui.subagent_search_edit, "Search subagents…")
+                    .label("Search subagents")
+                    .on_edit(|s: &mut AppState| &mut s.settings_ui.subagent_search_edit)
+                    .on_clear(|s: &mut AppState, _tx| {
+                        s.settings_ui.subagent_search_edit = TextEdit::new("");
+                    })
+                    .build(k, t),
+            ),
+        );
 
     let scope_note = if current_scope == "global" {
         "Global subagents are available in every workspace and chat."
@@ -586,7 +587,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .w_full()
         .gap(8.0)
         .child(scope_bar)
-        .child(text(scope_note).font(k.ty.small).color(t.text_muted).wrap());
+        .child(text(scope_note).font(t.body).color(t.text_muted).wrap());
 
     let choices = subagent_workspace_choices(s);
     if current_scope == "workspace" {
@@ -599,62 +600,61 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .collect();
             let open =
                 s.settings_ui.open_select_key.as_deref() == Some("subagent-workspace-select");
-            Some(
-                s.motion_tokens().build_select(
-                    Select::new("subagent-workspace-select", &label_refs)
-                        .label("Profile workspace")
-                        .appearance(SelectAppearance::Field)
-                        .width(220.0)
-                        .current(Some(ws_name.as_str()))
-                        .open(open)
-                        .on_toggle(|s: &mut AppState| {
-                            let open = s.settings_ui.open_select_key.as_deref()
-                                == Some("subagent-workspace-select");
-                            s.settings_ui.open_select_key = if open {
-                                None
-                            } else {
-                                Some("subagent-workspace-select".to_string())
-                            };
-                        })
-                        .on_close(|s: &mut AppState| {
-                            if s.settings_ui.open_select_key.as_deref()
-                                == Some("subagent-workspace-select")
-                            {
-                                s.settings_ui.open_select_key = None;
-                            }
-                        })
-                        .on_choose(move |s: &mut AppState, chosen, _tx| {
+            Some(filled_select(
+                s,
+                Select::new("subagent-workspace-select", &label_refs)
+                    .label("Profile workspace")
+                    .width(220.0)
+                    .current(Some(ws_name.as_str()))
+                    .open(open)
+                    .on_toggle(|s: &mut AppState| {
+                        let open = s.settings_ui.open_select_key.as_deref()
+                            == Some("subagent-workspace-select");
+                        s.settings_ui.open_select_key = if open {
+                            None
+                        } else {
+                            Some("subagent-workspace-select".to_string())
+                        };
+                    })
+                    .on_close(|s: &mut AppState| {
+                        if s.settings_ui.open_select_key.as_deref()
+                            == Some("subagent-workspace-select")
+                        {
                             s.settings_ui.open_select_key = None;
-                            if let Some((_, id)) = pairs.iter().find(|(lbl, _)| lbl == chosen) {
-                                let changed = resolve_subagent_workspace(s).map(|w| w.id.as_str())
-                                    != Some(id.as_str());
-                                s.settings_ui.subagent_workspace_id = Some(id.clone());
-                                if changed {
-                                    s.settings_ui.subagent_delete_confirm = None;
-                                    s.settings_ui.subagent_dialog_open = false;
-                                    s.settings_ui.subagent_editing_id = None;
-                                    s.settings_ui.subagent_saving = false;
-                                    s.settings_ui.subagent_save_error = None;
-                                    s.pending_agent_profile_upsert_rpc = None;
-                                }
-                                s.sync_active_workspace_agent_profiles();
-                                s.dispatch(Action::Settings(
-                                    SettingsAction::ReadAgentProfilesCatalog {
-                                        workspace_id: id.clone(),
-                                    },
-                                ));
+                        }
+                    })
+                    .on_choose(move |s: &mut AppState, chosen, _tx| {
+                        s.settings_ui.open_select_key = None;
+                        if let Some((_, id)) = pairs.iter().find(|(lbl, _)| lbl == chosen) {
+                            let changed = resolve_subagent_workspace(s).map(|w| w.id.as_str())
+                                != Some(id.as_str());
+                            s.settings_ui.subagent_workspace_id = Some(id.clone());
+                            if changed {
+                                s.settings_ui.subagent_delete_confirm = None;
+                                s.settings_ui.subagent_dialog_open = false;
+                                s.settings_ui.subagent_editing_id = None;
+                                s.settings_ui.subagent_saving = false;
+                                s.settings_ui.subagent_save_error = None;
+                                s.pending_agent_profile_upsert_rpc = None;
                             }
-                        }),
-                    k,
-                    &mut overlays,
-                ),
-            )
+                            s.sync_active_workspace_agent_profiles();
+                            s.dispatch(Action::Settings(
+                                SettingsAction::ReadAgentProfilesCatalog {
+                                    workspace_id: id.clone(),
+                                },
+                            ));
+                        }
+                    }),
+                k,
+                t,
+                &mut overlays,
+            ))
         } else {
             None
         };
 
         let mut ws_row =
-            SettingsRow::new(format!("Profile workspace: {ws_name}")).description(ws.path.clone());
+            SettingRow::new(format!("Profile workspace: {ws_name}")).description(ws.path.clone());
         if let Some(ctrl) = picker_control {
             ws_row = ws_row.control(ctrl);
         }
@@ -672,12 +672,13 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .take(5)
             .map(|d| format!("[{}] {}: {}", d.scope, d.path, d.message))
             .collect();
-        sections.push(callout_banner(
-            StatusTone::Warning,
-            format!("Agent profile warnings:\n{}", diag_lines.join("\n")),
-            k,
-            t,
-        ));
+        sections.push(
+            Banner::new(
+                Tone::Warning,
+                format!("Agent profile warnings:\n{}", diag_lines.join("\n")),
+            )
+            .build(k, t),
+        );
     }
 
     let query = s
@@ -729,11 +730,9 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .child(
                     EmptyState::new(empty_title)
                         .icon(&icons::USERS_ROUND)
-                        .description(empty_desc)
+                        .subtitle(empty_desc)
                         .action(
-                            Button::new("Create")
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Regular)
+                            secondary_button("Create")
                                 .icon(&icons::PLUS)
                                 .on_press(open_create_dialog)
                                 .build(k),
@@ -768,35 +767,30 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
             let mut badge_pills: Vec<El> = Vec::new();
             if is_builtin {
-                badge_pills.push(status_pill("Built-in", StatusTone::Neutral, k, t));
+                badge_pills.push(status_badge(k, t, "Built-in", Tone::Neutral));
             }
             if is_locked_default {
-                badge_pills.push(status_pill("Locked", StatusTone::Neutral, k, t));
+                badge_pills.push(status_badge(k, t, "Locked", Tone::Neutral));
             }
             if !profile.enabled {
-                badge_pills.push(status_pill("Off", StatusTone::Neutral, k, t));
+                badge_pills.push(status_badge(k, t, "Off", Tone::Neutral));
             }
             if ws_disabled {
-                badge_pills.push(status_pill(
-                    "Disabled in workspace",
-                    StatusTone::Warning,
-                    k,
-                    t,
-                ));
+                badge_pills.push(status_badge(k, t, "Disabled in workspace", Tone::Warning));
             }
             if entry.shadowed {
-                badge_pills.push(status_pill("Shadowed", StatusTone::Neutral, k, t));
+                badge_pills.push(status_badge(k, t, "Shadowed", Tone::Neutral));
             }
-            badge_pills.push(status_pill(
-                role_label(&profile.base_role),
-                StatusTone::Neutral,
+            badge_pills.push(status_badge(
                 k,
                 t,
+                role_label(&profile.base_role),
+                Tone::Neutral,
             ));
             if let Some(model) = profile.model.as_deref()
                 && !model.trim().is_empty()
             {
-                badge_pills.push(status_pill(model, StatusTone::Success, k, t));
+                badge_pills.push(status_badge(k, t, model, Tone::Success));
             }
 
             let title_row = row()
@@ -805,7 +799,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .gap(8.0)
                 .child(
                     text(profile.display_name.clone())
-                        .font(k.ty.ui_medium)
+                        .font(t.body)
                         .color(t.text_base),
                 )
                 .children(badge_pills);
@@ -822,11 +816,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
             let mut actions = row().items_center().gap(6.0);
             if p_scope == "global" && !is_locked_default {
-                actions = actions.child(mini_switch(
-                    !ws_disabled,
-                    format!("Enable {} in workspace", profile.display_name),
-                    false,
-                    move |s: &mut AppState| {
+                actions = actions.child(
+                    settings_switch(
+                        !ws_disabled,
+                        format!("Enable {} in workspace", profile.display_name),
+                    )
+                    .on_toggle(move |s: &mut AppState| {
                         s.dispatch(Action::Settings(
                             SettingsAction::SetAgentProfileWorkspaceAvailability {
                                 workspace_id: ws_avail.clone(),
@@ -834,17 +829,16 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                 disabled: !ws_disabled,
                             },
                         ));
-                    },
-                    k,
-                ));
+                    })
+                    .build(k),
+                );
             }
             if !is_locked_default {
                 let ws_edit = ws_id.clone();
                 let id_edit = profile.id.clone();
                 let scope_edit = p_scope.to_string();
                 actions = actions.child(
-                    Button::new("Edit")
-                        .variant(ButtonVariant::Outline)
+                    secondary_button("Edit")
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
                             let found = catalog_entries(s, &ws_edit)
@@ -867,12 +861,11 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             }
             actions = actions
                 .child(
-                    Button::new(if copy_target_scope == "global" {
+                    ghost_button(if copy_target_scope == "global" {
                         "Copy global"
                     } else {
                         "Copy local"
                     })
-                    .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .icon(&icons::COPY)
                     .on_press(move |s: &mut AppState| {
@@ -888,8 +881,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .build(k),
                 )
                 .child(
-                    Button::new("Delete")
-                        .variant(ButtonVariant::Ghost)
+                    ghost_button("Delete")
                         .control_size(ControlSize::Small)
                         .icon(&icons::TRASH)
                         .disabled(is_locked_default || is_builtin)
@@ -902,7 +894,6 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
             let row_card = row()
                 .w_full()
-                .px(16.0)
                 .py(14.0)
                 .items_center()
                 .justify_between()
@@ -927,7 +918,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                 .min_w(0.0)
                                 .gap(4.0)
                                 .child(title_row)
-                                .child(text(desc).font(k.ty.small).color(t.text_muted).wrap()),
+                                .child(text(desc).font(t.body).color(t.text_muted).wrap()),
                         ),
                 )
                 .child(el().shrink().child(actions));
@@ -960,10 +951,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         };
         let scope_options = ["Global", "Workspace"];
         let scope_open = s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-scope");
-        let scope_select = s.motion_tokens().build_select(
+        let scope_select = filled_select(
+            s,
             Select::new("subagent-dialog-scope", &scope_options)
                 .label("Subagent profile scope")
-                .appearance(SelectAppearance::Field)
                 .width(150.0)
                 .disabled(editing_existing)
                 .current(Some(scope_label))
@@ -991,16 +982,17 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     };
                 }),
             k,
+            t,
             &mut overlays,
         );
 
         let role_labels: Vec<&str> = ROLE_OPTIONS.iter().map(|(_, l)| *l).collect();
         let role_open = s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-role");
         let current_role_label = role_label(&s.settings_ui.subagent_base_role);
-        let role_select = s.motion_tokens().build_select(
+        let role_select = filled_select(
+            s,
             Select::new("subagent-dialog-role", &role_labels)
                 .label("Subagent base role")
-                .appearance(SelectAppearance::Field)
                 .width(160.0)
                 .current(Some(current_role_label))
                 .open(role_open)
@@ -1028,6 +1020,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                         .collect();
                 }),
             k,
+            t,
             &mut overlays,
         );
 
@@ -1054,10 +1047,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .unwrap_or("Inherit parent model");
         let model_open = s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-model");
         let model_pairs = Arc::clone(&model_options);
-        let model_select = s.motion_tokens().build_select(
+        let model_select = filled_select(
+            s,
             Select::new("subagent-dialog-model", &model_label_refs)
                 .label("Subagent model")
-                .appearance(SelectAppearance::Field)
                 .width(260.0)
                 .current(Some(current_model_label))
                 .open(model_open)
@@ -1095,6 +1088,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     }
                 }),
             k,
+            t,
             &mut overlays,
         );
 
@@ -1106,13 +1100,13 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .child(
                 col()
                     .gap(4.0)
-                    .child(text("Scope").font(k.ty.small_medium).color(t.text_muted))
+                    .child(text("Scope").font(t.ui_small).color(t.text_muted))
                     .child(scope_select),
             )
             .child(
                 col()
                     .gap(4.0)
-                    .child(text("Template").font(k.ty.small_medium).color(t.text_muted))
+                    .child(text("Template").font(t.ui_small).color(t.text_muted))
                     .child(role_select),
             )
             .child(
@@ -1120,16 +1114,14 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .items_center()
                     .gap(8.0)
                     .pb(4.0)
-                    .child(text("Enabled").font(k.ty.small_medium).color(t.text_muted))
-                    .child(mini_switch(
-                        s.settings_ui.subagent_enabled,
-                        "Enabled",
-                        false,
-                        |s: &mut AppState| {
-                            s.settings_ui.subagent_enabled = !s.settings_ui.subagent_enabled;
-                        },
-                        k,
-                    )),
+                    .child(text("Enabled").font(t.ui_small).color(t.text_muted))
+                    .child(
+                        settings_switch(s.settings_ui.subagent_enabled, "Enabled")
+                            .on_toggle(|s: &mut AppState| {
+                                s.settings_ui.subagent_enabled = !s.settings_ui.subagent_enabled;
+                            })
+                            .build(k),
+                    ),
             );
 
         let id_preview = if draft_id.is_empty() {
@@ -1147,44 +1139,35 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(4.0)
-                    .child(text("Name").font(k.ty.small_medium).color(t.text_muted))
+                    .child(text("Name").font(t.ui_small).color(t.text_muted))
                     .child(
-                        TextInput::new(&s.settings_ui.subagent_name_edit)
+                        FilledField::new(&s.settings_ui.subagent_name_edit)
                             .label("Name")
                             .placeholder("Code Reviewer")
-                            .width(None)
                             .on_edit(|s: &mut AppState| &mut s.settings_ui.subagent_name_edit)
-                            .build(k),
+                            .build(k, t),
                     ),
             )
             .child(
                 col()
                     .w(210.0)
                     .gap(4.0)
-                    .child(
-                        text("Subagent id")
-                            .font(k.ty.small_medium)
-                            .color(t.text_muted),
-                    )
+                    .child(text("Subagent id").font(t.ui_small).color(t.text_muted))
                     .child(
                         row()
                             .h(32.0)
                             .px(10.0)
-                            .radius(k.radius.md)
-                            .fill(t.elevated_bg)
+                            .radius(layout::RADIUS_MD)
+                            .fill(t.fill_soft)
                             .items_center()
-                            .child(text(id_preview).font(k.ty.small).color(t.text_muted)),
+                            .child(text(id_preview).font(t.body).color(t.text_muted)),
                     ),
             );
 
         let mut model_row = row().w_full().flex_wrap().items_end().gap(12.0).child(
             col()
                 .gap(4.0)
-                .child(
-                    text("Model target")
-                        .font(k.ty.small_medium)
-                        .color(t.text_muted),
-                )
+                .child(text("Model target").font(t.ui_small).color(t.text_muted))
                 .child(model_select),
         );
 
@@ -1200,10 +1183,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .unwrap_or("Inherit");
             let eff_open =
                 s.settings_ui.open_select_key.as_deref() == Some("subagent-dialog-reasoning");
-            let eff_select = s.motion_tokens().build_select(
+            let eff_select = filled_select(
+                s,
                 Select::new("subagent-dialog-reasoning", &eff_options)
                     .label("Subagent reasoning effort")
-                    .appearance(SelectAppearance::Field)
                     .width(150.0)
                     .current(Some(eff_cur))
                     .open(eff_open)
@@ -1232,16 +1215,13 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                         };
                     }),
                 k,
+                t,
                 &mut overlays,
             );
             model_row = model_row.child(
                 col()
                     .gap(4.0)
-                    .child(
-                        text("Reasoning")
-                            .font(k.ty.small_medium)
-                            .color(t.text_muted),
-                    )
+                    .child(text("Reasoning").font(t.ui_small).color(t.text_muted))
                     .child(eff_select),
             );
         }
@@ -1279,16 +1259,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 row()
                     .items_center()
                     .gap(8.0)
-                    .child(
-                        text("Built-in tools")
-                            .font(k.ty.small_medium)
-                            .color(t.text_muted),
-                    )
-                    .child(status_pill(
-                        s.settings_ui.subagent_draft_allowed_tools.len().to_string(),
-                        StatusTone::Neutral,
+                    .child(text("Built-in tools").font(t.ui_small).color(t.text_muted))
+                    .child(status_badge(
                         k,
                         t,
+                        s.settings_ui.subagent_draft_allowed_tools.len().to_string(),
+                        Tone::Neutral,
                     )),
             )
             .child(
@@ -1298,8 +1274,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .gap(10.0)
                     .px(10.0)
                     .py(10.0)
-                    .radius(k.radius.lg)
-                    .border(1.0, t.border_muted)
+                    .radius(layout::RADIUS_MD)
+                    .fill(t.fill_soft)
                     .children(tool_checks),
             );
 
@@ -1356,7 +1332,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 text(
                     "One-off chats can only use global profiles. Choose Global if this subagent should be available there.",
                 )
-                .font(k.ty.small)
+                .font(t.body)
                 .color(t.text_muted)
                 .wrap(),
             )
@@ -1366,29 +1342,31 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 col()
                     .w_full()
                     .gap(4.0)
-                    .child(text("Description").font(k.ty.small_medium).color(t.text_muted))
+                    .child(text("Description").font(t.ui_small).color(t.text_muted))
                     .child(
-                        TextInput::new(&s.settings_ui.subagent_desc_edit)
+                        FilledField::new(&s.settings_ui.subagent_desc_edit)
                             .label("Description")
                             .placeholder("Short summary of when Cowork should delegate to this subagent")
-                            .width(None)
                             .on_edit(|s: &mut AppState| &mut s.settings_ui.subagent_desc_edit)
-                            .build(k),
+                            .build(k, t),
                     ),
             )
             .child(
                 col()
                     .w_full()
                     .gap(4.0)
-                    .child(text("Prompt").font(k.ty.small_medium).color(t.text_muted))
+                    .child(text("Prompt").font(t.ui_small).color(t.text_muted))
                     .child(
-                        TextArea::new(&s.settings_ui.subagent_prompt_edit)
+                        filled_text_area(
+                            TextArea::new(&s.settings_ui.subagent_prompt_edit)
                             .label("Prompt")
                             .placeholder("Add or edit this subagent prompt.")
-                            .width(None)
                             .rows(4)
-                            .on_edit(|s: &mut AppState| &mut s.settings_ui.subagent_prompt_edit)
-                            .build(k),
+                            .on_edit(|s: &mut AppState| &mut s.settings_ui.subagent_prompt_edit),
+                            &s.settings_ui.subagent_prompt_edit,
+                            k,
+                            t,
+                        ),
                     ),
             )
             .child(model_row)
@@ -1399,11 +1377,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 col()
                     .w_full()
                     .gap(6.0)
-                    .child(
-                        text("MCP servers")
-                            .font(k.ty.small_medium)
-                            .color(t.text_muted),
-                    )
+                    .child(text("MCP servers").font(t.ui_small).color(t.text_muted))
                     .child(
                         row()
                             .w_full()
@@ -1411,8 +1385,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                             .gap(10.0)
                             .px(10.0)
                             .py(10.0)
-                            .radius(k.radius.lg)
-                            .border(1.0, t.border_muted)
+                            .radius(layout::RADIUS_MD)
+                            .fill(t.fill_soft)
                             .children(mcp_checks),
                     ),
             );
@@ -1423,7 +1397,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 col()
                     .w_full()
                     .gap(6.0)
-                    .child(text("Skills").font(k.ty.small_medium).color(t.text_muted))
+                    .child(text("Skills").font(t.ui_small).color(t.text_muted))
                     .child(
                         row()
                             .w_full()
@@ -1431,8 +1405,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                             .gap(10.0)
                             .px(10.0)
                             .py(10.0)
-                            .radius(k.radius.lg)
-                            .border(1.0, t.border_muted)
+                            .radius(layout::RADIUS_MD)
+                            .fill(t.fill_soft)
                             .children(skill_checks),
                     ),
             );
@@ -1446,7 +1420,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .as_deref()
             .filter(|msg| !msg.trim().is_empty())
         {
-            scroll_inner = scroll_inner.child(callout_banner(StatusTone::Danger, save_err, k, t));
+            scroll_inner = scroll_inner.child(Banner::new(Tone::Danger, save_err).build(k, t));
         }
         let footer = row()
             .w_full()
@@ -1454,9 +1428,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .gap(8.0)
             .pt(8.0)
             .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
+                ghost_button("Cancel")
                     .on_press(|s: &mut AppState| {
                         s.settings_ui.subagent_dialog_open = false;
                         s.settings_ui.subagent_editing_id = None;
@@ -1467,9 +1439,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .build(k),
             )
             .child(
-                Button::new(if subagent_saving { "Saving..." } else { "Save" })
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Regular)
+                primary_button(if subagent_saving { "Saving..." } else { "Save" })
                     .disabled(!can_save || subagent_saving)
                     .on_press(move |s: &mut AppState| {
                         let name = s.settings_ui.subagent_name_edit.text.trim().to_string();
@@ -1623,9 +1593,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let ws_refresh = ws_id;
     PageContent::simple(settings_page(sections))
         .with_header_actions(vec![
-            Button::new("Refresh")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+            secondary_button("Refresh")
                 .icon(&icons::REFRESH_CCW)
                 .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::ReadAgentProfilesCatalog {
@@ -1633,9 +1601,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     }));
                 })
                 .build(k),
-            Button::new("New subagent")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
+            primary_button("New subagent")
                 .icon(&icons::PLUS)
                 .on_press(open_create_dialog)
                 .build(k),

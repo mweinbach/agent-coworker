@@ -17,8 +17,8 @@ use crate::views::shell::state::PaneAnimDeadline;
 const GRIP_WIDTH: f32 = 6.0;
 const GRIP_STEP: f32 = 8.0;
 const TOGGLE_SIDE: f32 = 28.0;
-/// Back and forward beside the sidebar toggle (`ControlSize::Regular` icon buttons).
-pub(crate) const NAV_BUTTON_SIDE: f32 = 24.0;
+/// Back and forward beside the sidebar toggle (base `ToolbarButton`s, the toolbar size).
+pub(crate) const NAV_BUTTON_SIDE: f32 = crate::theme::layout::TOOLBAR_BUTTON_SIZE;
 const CLUSTER_GAP: f32 = 2.0;
 const TOOLBAR_EDGE_PAD: f32 = 12.0;
 const POST_LIGHTS_GAP: f32 = 14.0;

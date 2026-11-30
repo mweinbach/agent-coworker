@@ -203,10 +203,12 @@ impl CanvasUiState {
 pub struct ChatUiState {
     /// Explicit open/closed overrides for grouped activity cards, keyed by group ID.
     pub expanded_activity_groups: HashMap<String, bool>,
-    /// Expanded reasoning timeline section keys (`"{item_id}:{section_index}"`).
+    /// Expanded reasoning timeline section keys (`"{item_id}:{section_index}"`), plus the trace
+    /// card's reasoning-row overrides (`"reason:{item_id}:open"` / `":closed"`, see
+    /// [`Self::is_reasoning_open`]).
     pub expanded_reasoning_sections: HashSet<String>,
-    /// Expanded same-title tool cluster keys (`"{group_id}:{cluster_id}"`).
-    pub expanded_tool_clusters: HashSet<String>,
+    /// Subagent IDs whose prompt card in the subagent detail view is expanded ("Show more").
+    pub expanded_agent_prompts: HashSet<String>,
     /// Explicit open/closed overrides for individual tool detail panels, keyed by tool item ID.
     pub expanded_tool_details: HashMap<String, bool>,
     /// Tool item IDs whose raw input/output JSON section is expanded.
@@ -292,7 +294,7 @@ impl Default for ChatUiState {
         Self {
             expanded_activity_groups: HashMap::new(),
             expanded_reasoning_sections: HashSet::new(),
-            expanded_tool_clusters: HashSet::new(),
+            expanded_agent_prompts: HashSet::new(),
             expanded_tool_details: HashMap::new(),
             expanded_raw_io: HashSet::new(),
             tool_diff_states: HashMap::new(),
@@ -391,6 +393,38 @@ impl ChatUiState {
     pub fn toggle_tool(&mut self, tool_id: &str, currently_open: bool) {
         self.expanded_tool_details
             .insert(tool_id.to_string(), !currently_open);
+    }
+
+    /// Whether the trace card's reasoning row for `item_id` shows its full text, given its
+    /// default. Stored as an explicit override under the reasoning item's own key prefix
+    /// (`"reason:{item_id}:"`), which the row-version signatures already hash.
+    pub fn is_reasoning_open(&self, item_id: &str, default_open: bool) -> bool {
+        if self.expanded_reasoning_sections.is_empty() {
+            return default_open;
+        }
+        if self
+            .expanded_reasoning_sections
+            .contains(&format!("reason:{item_id}:open"))
+        {
+            true
+        } else if self
+            .expanded_reasoning_sections
+            .contains(&format!("reason:{item_id}:closed"))
+        {
+            false
+        } else {
+            default_open
+        }
+    }
+
+    /// Flips the trace card's reasoning row for `item_id` relative to its current state.
+    pub fn toggle_reasoning(&mut self, item_id: &str, currently_open: bool) {
+        let open = format!("reason:{item_id}:open");
+        let closed = format!("reason:{item_id}:closed");
+        self.expanded_reasoning_sections.remove(&open);
+        self.expanded_reasoning_sections.remove(&closed);
+        self.expanded_reasoning_sections
+            .insert(if currently_open { closed } else { open });
     }
 
     /// Bumps the memo revision for an interactive diff tool card.

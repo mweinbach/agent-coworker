@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rune::{El, ImageCache, ScrollSpec, Tx, col, memo, row};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, scroll_bar};
+use rune_kit::{ControlSize, Kit, scroll_bar};
 
 use crate::state::{AppState, ChatInteraction, FeedItem, FeedMessageRole, ThreadAgentSummary};
 use crate::theme::ThemeTokens;
@@ -124,7 +124,6 @@ pub struct ChatFeedProps<'a> {
 /// `&FeedItem` references in O(group.len()) without re-running `prepare_feed` / `build_chat_render_items`.
 enum OwnedActivityNode {
     Reasoning(usize),
-    ProgressMessage(usize),
     ToolCluster {
         cluster_id: String,
         title: String,
@@ -161,9 +160,6 @@ impl OwnedActivityGroupSpec {
             .map(|node| match node {
                 ActivityNode::Reasoning(item) => {
                     OwnedActivityNode::Reasoning(feed_index(feed, item))
-                }
-                ActivityNode::ProgressMessage(item) => {
-                    OwnedActivityNode::ProgressMessage(feed_index(feed, item))
                 }
                 ActivityNode::ToolCluster {
                     cluster_id,
@@ -203,9 +199,6 @@ impl OwnedActivityGroupSpec {
             match node {
                 OwnedActivityNode::Reasoning(idx) => {
                     nodes.push(ActivityNode::Reasoning(feed.get(*idx)?));
-                }
-                OwnedActivityNode::ProgressMessage(idx) => {
-                    nodes.push(ActivityNode::ProgressMessage(feed.get(*idx)?));
                 }
                 OwnedActivityNode::ToolCluster {
                     cluster_id,
@@ -312,6 +305,13 @@ impl FeedRows {
                     return col().key(key.as_str());
                 };
                 let scoped_copied = row_copied_key(self.copied_key.as_deref(), item);
+                let interim_note = matches!(
+                    item,
+                    FeedItem::Message {
+                        role: FeedMessageRole::Assistant,
+                        ..
+                    }
+                ) && matches!(self.rows.get(i + 1), Some(RowSpec::Group { .. }));
                 let ctx = FeedRowContext {
                     workspace_id: self.workspace_id.as_deref(),
                     workspace_path: self.workspace_path.as_deref(),
@@ -319,12 +319,14 @@ impl FeedRows {
                     external_cache: self.external_cache.clone(),
                     is_agent_viewer: self.is_agent_viewer,
                     copied_key: scoped_copied,
+                    interim_note,
                 };
                 if is_streaming_row(item) {
                     return build_feed_row(s, k, t, item, &ctx);
                 }
                 let mut h = DefaultHasher::new();
                 self.shared_version.hash(&mut h);
+                interim_note.hash(&mut h);
                 let item_rev = resolve_item_rev(refs.feed, refs.item_revs, resolved_idx);
                 hash_feed_item_or_rev(item, item_rev, &mut h);
                 scoped_copied.hash(&mut h);
@@ -665,10 +667,9 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     if hidden_count > 0 {
         let next_batch = hidden_count.min(FEED_OLDER_PAGE_SIZE);
         let thread_key_older = props.thread_key.to_string();
-        let older_btn = Button::new(format!(
+        let older_btn = crate::views::base::secondary_button(format!(
             "Show {next_batch} older messages ({hidden_count} hidden)"
         ))
-        .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .on_press(move |s: &mut AppState| {
             s.chat_ui

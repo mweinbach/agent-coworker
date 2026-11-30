@@ -197,6 +197,27 @@ pub enum McpServerAuthConfig {
     },
 }
 
+/// The header an `api_key` server's key travels in: the configured name, or `Authorization`.
+pub(crate) fn api_key_header_name(header_name: Option<&str>) -> &str {
+    header_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Authorization")
+}
+
+impl McpServerAuthConfig {
+    /// The request header this auth mode fills from stored credentials (an API key or an OAuth
+    /// access token), if any. Its value is a secret that changes when the credential is
+    /// refreshed or replaced, without the server becoming another server.
+    pub(crate) fn credential_header_name(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::ApiKey { header_name, .. } => Some(api_key_header_name(header_name.as_deref())),
+            Self::OAuth { .. } => Some("Authorization"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {

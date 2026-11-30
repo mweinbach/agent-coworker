@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::types::McpServerConfig;
+use crate::types::{McpServerAuthConfig, McpServerConfig, McpServerTransport};
 
 /// The longest a task record is kept, whatever the task's own TTL.
 const MAX_RECORD_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -80,9 +80,30 @@ pub(crate) fn canonical_json<T: Serialize + ?Sized>(value: &T) -> String {
 /// What task records (and skill approvals) are bound to on a server: its name and its transport
 /// (command, arguments, environment, URL, headers), canonically. The same configuration loaded
 /// again, in this process or after a restart, has the same identity; a renamed or repointed
-/// server, or one with any other header or environment value, has another.
+/// server, or one with any other configured header or environment value, has another.
+///
+/// The one header left out is the one the server's auth mode fills from stored credentials (an
+/// API key or an OAuth access token). `config` arrives with that credential already merged into
+/// its headers, and an access token is replaced every time it is refreshed: bound to it, a task
+/// could not be resumed, and a skill would need approving again, as soon as the token rotated.
+/// Signing in, signing out and rotating a credential therefore keep the identity.
 pub(crate) fn server_identity(config: &McpServerConfig) -> String {
-    format!("{}\u{0}{}", config.name, canonical_json(&config.transport))
+    let mut transport = config.transport.clone();
+    if let Some(credential_header) = config
+        .auth
+        .as_ref()
+        .and_then(McpServerAuthConfig::credential_header_name)
+        && let McpServerTransport::Http { headers, .. } | McpServerTransport::Sse { headers, .. } =
+            &mut transport
+        && let Some(map) = headers
+    {
+        map.retain(|name, _| !name.eq_ignore_ascii_case(credential_header));
+        // Signed out with no other header, the transport has no header map at all.
+        if map.is_empty() {
+            *headers = None;
+        }
+    }
+    format!("{}\u{0}{}", config.name, canonical_json(&transport))
 }
 
 /// The record key for one call: the conversation that made it, the server, the tool and the
@@ -292,7 +313,6 @@ impl Drop for TaskClaim {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::McpServerTransport;
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -412,6 +432,82 @@ mod tests {
         assert_ne!(key(&s1), key(&stdio("python", env)));
         let renamed = server("other", a.transport.clone());
         assert_ne!(key(&a), key(&renamed));
+    }
+
+    /// `config` as the registry hands it over: the stored credential merged into its headers.
+    fn signed_in(config: &McpServerConfig, header: &str, value: &str) -> McpServerConfig {
+        let mut config = config.clone();
+        config.transport = config
+            .transport
+            .with_merged_headers(HashMap::from([(header.to_owned(), value.to_owned())]));
+        config
+    }
+
+    #[test]
+    fn server_identity_survives_a_refreshed_credential_but_not_a_changed_header() {
+        let args = json!({ "target": "app" });
+        let key =
+            |config: &McpServerConfig| task_key("s1", &server_identity(config), "build", &args);
+        let tenant = HashMap::from([("X-Tenant".to_owned(), "acme".to_owned())]);
+
+        // OAuth: the access token is merged in as `Authorization` and replaced on every refresh.
+        let mut oauth = http("https://mcp.example/mcp", tenant.clone());
+        oauth.auth = Some(McpServerAuthConfig::OAuth {
+            scope: None,
+            resource: None,
+            oauth_mode: None,
+        });
+        let first = signed_in(&oauth, "Authorization", "Bearer token-1");
+        let refreshed = signed_in(&oauth, "authorization", "Bearer token-2");
+        assert_eq!(key(&first), key(&refreshed), "a refreshed token resumes");
+        assert_eq!(key(&first), key(&oauth), "signing out and in resumes");
+        // With no other header the signed-out transport has no header map at all.
+        let mut bare = oauth.clone();
+        bare.transport = McpServerTransport::Http {
+            url: "https://mcp.example/mcp".to_owned(),
+            headers: None,
+        };
+        assert_eq!(
+            key(&bare),
+            key(&signed_in(&bare, "Authorization", "Bearer token-1"))
+        );
+        // Everything else about the server still counts.
+        let mut other_tenant = first.clone();
+        other_tenant.transport = other_tenant
+            .transport
+            .with_merged_headers(HashMap::from([("X-Tenant".to_owned(), "evil".to_owned())]));
+        assert_ne!(key(&first), key(&other_tenant));
+        let mut repointed = oauth.clone();
+        repointed.transport = McpServerTransport::Http {
+            url: "https://other.example/mcp".to_owned(),
+            headers: Some(tenant.clone()),
+        };
+        assert_ne!(
+            key(&first),
+            key(&signed_in(&repointed, "Authorization", "Bearer token-1"))
+        );
+
+        // API key in a custom header: only that header is the credential.
+        let mut api_key = http("https://mcp.example/mcp", tenant.clone());
+        api_key.auth = Some(McpServerAuthConfig::ApiKey {
+            header_name: Some(" X-Api-Key ".to_owned()),
+            prefix: None,
+            key_id: None,
+        });
+        let key_1 = signed_in(&api_key, "X-Api-Key", "key-1");
+        assert_eq!(key(&key_1), key(&signed_in(&api_key, "x-api-key", "key-2")));
+        assert_ne!(
+            key(&key_1),
+            key(&signed_in(&key_1, "Authorization", "Bearer static")),
+            "a configured header that is not the credential is part of the identity"
+        );
+
+        // A server with no auth mode has no credential header: `Authorization` is configuration.
+        let plain = http("https://mcp.example/mcp", tenant);
+        assert_ne!(
+            key(&signed_in(&plain, "Authorization", "Bearer a")),
+            key(&signed_in(&plain, "Authorization", "Bearer b"))
+        );
     }
 
     #[test]

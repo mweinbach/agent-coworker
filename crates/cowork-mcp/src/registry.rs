@@ -21,7 +21,7 @@ use crate::plugin_overrides::{
 use crate::types::{
     HydratedMcpServer, McpAuthMode, McpAuthMutationResult, McpAuthScope, McpConfigFileSummary,
     McpConfigSource, McpOAuthRuntimeContext, McpServerAuthConfig, McpServerCatalogEntry,
-    McpServerConfig, McpServerTransport, McpServersSnapshot,
+    McpServerConfig, McpServerTransport, McpServersSnapshot, api_key_header_name,
 };
 
 #[derive(Debug, Clone)]
@@ -144,10 +144,7 @@ fn api_key_auth_header(
     prefix: Option<&str>,
     api_key: &str,
 ) -> (String, String) {
-    let name = header_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Authorization");
+    let name = api_key_header_name(header_name);
     let prefix = prefix.map(str::trim).unwrap_or_else(|| {
         if name.eq_ignore_ascii_case("authorization") {
             "Bearer"

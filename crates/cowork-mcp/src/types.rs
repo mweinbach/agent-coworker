@@ -535,7 +535,9 @@ pub trait McpToolInvoker: Send + Sync {
         self.call_tool(raw_tool_name, arguments).await
     }
     /// Any other client request (`resources/list`, `resources/read`, `prompts/get`,
-    /// `completion/complete`, …), framed for the server's protocol era.
+    /// `completion/complete`, …), framed for the server's protocol era. On a server that declares
+    /// skills, a `resources/read` of a skill's file is refused: skills load only through the
+    /// skill tools, behind the user's approval.
     async fn request(
         &self,
         method: &str,

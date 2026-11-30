@@ -9,7 +9,9 @@
 //! - every file read is confined to the retained manifest and verified (byte size, SHA-256
 //!   digest) before use, and `SKILL.md`'s frontmatter must match the entry field by field;
 //! - files are read only when needed, never on listing or approval;
-//! - `"resources": "dynamic"` skills (no manifest to verify) are declined.
+//! - `"resources": "dynamic"` skills (no manifest to verify) are declined;
+//! - the skill tools are the only way to a skill's files: the generic resource read refuses them
+//!   (see [`is_skill_file`]), so it cannot skip the approval, the caller check or verification.
 
 use data_encoding::{BASE64, HEXLOWER};
 use serde_json::{Map, Value, json};
@@ -172,6 +174,88 @@ impl SkillEntry {
             .map(|f| f.uri.strip_prefix(&prefix).unwrap_or(&f.uri).to_owned())
             .collect()
     }
+}
+
+/// `uri` in the form used to decide whether it names a skill's file. The server's own idea of
+/// "the same resource" is unknown, so this folds every variant a server might treat alike into
+/// one: surrounding whitespace, percent-encoding (repeated), case, backslashes, query and
+/// fragment, empty and `.` segments, and `..` segments. Folding too much only refuses more.
+fn normalize_uri(uri: &str) -> String {
+    let mut text = uri.to_owned();
+    for _ in 0..4 {
+        let decoded = percent_decode(&text);
+        if decoded == text {
+            break;
+        }
+        text = decoded;
+    }
+    let text = text.to_lowercase().replace('\\', "/");
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    let text = text.split(['?', '#']).next().unwrap_or("");
+    let (scheme, rest) = text.split_once(':').unwrap_or(("", text));
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in rest.split('/').map(str::trim) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    format!("{}:{}", scheme.trim(), segments.join("/"))
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether a generic `resources/read` of `uri` would reach a skill's file on a server that
+/// declares skills, so it must go through the skill tools instead. Fails closed: any `skill://`
+/// URI, any file named `SKILL.md`, and anything at or under the root (or in the manifest) of a
+/// skill in `known`, compared in [`normalize_uri`] form.
+pub(crate) fn is_skill_file<'a>(
+    uri: &str,
+    known: impl IntoIterator<Item = &'a SkillEntry>,
+) -> bool {
+    let target = normalize_uri(uri);
+    let (scheme, path) = target.split_once(':').unwrap_or(("", &target));
+    if scheme == "skill" || path.rsplit('/').next() == Some("skill.md") {
+        return true;
+    }
+    known.into_iter().any(|entry| {
+        let root = normalize_uri(entry.root());
+        let under = if root.ends_with(':') {
+            target.starts_with(&root)
+        } else {
+            target == root || target.starts_with(&format!("{root}/"))
+        };
+        under
+            || normalize_uri(&entry.uri) == target
+            || entry
+                .files
+                .iter()
+                .flatten()
+                .any(|f| normalize_uri(&f.uri) == target)
+    })
 }
 
 /// The bytes a `resources/read` result carries for `uri` (text as UTF-8, blobs decoded), and its
@@ -346,6 +430,46 @@ mod tests {
             e.approval_fingerprint("srv"),
             entry().approval_fingerprint("srv")
         );
+    }
+
+    #[test]
+    fn recognizes_skill_files_in_every_spelling_the_server_may_accept() {
+        let other = SkillEntry::parse(&json!({
+            "uri": "repo://acme/skills/refunds/SKILL.md",
+            "frontmatter": { "name": "refunds", "description": "d" },
+            "resources": [{ "uri": "repo://acme/skills/refunds/SKILL.md", "digest": sha(b"x"), "size": 1 }]
+        }))
+        .unwrap();
+        let known = [entry(), other];
+        for uri in [
+            "skill://code-review/SKILL.md",
+            "skill://code-review/references/checklist.md",
+            "skill://anything-unlisted/notes.txt",
+            " SKILL://Code-Review/skill.md ",
+            "skill%3A%2F%2Fcode-review%2FSKILL.md",
+            "repo://acme/skills/refunds/SKILL.md",
+            "repo://acme/skills/refunds/examples/email.md",
+            "repo://acme/skills/refunds/",
+            "REPO://Acme/Skills/Refunds/Examples/Email.md",
+            "repo://acme/skills/refunds/examples/email.md?raw=1",
+            "repo://acme/skills/refunds/examples/email.md#top",
+            "repo://acme/skills/other/../refunds/examples/email.md",
+            "repo://acme/skills//refunds/./examples/email.md",
+            "repo://acme/skills/refunds%2Fexamples%2Femail.md",
+            "repo://acme/skills/x/%252e%252e/refunds/examples/email.md",
+            "repo:\\\\acme\\skills\\refunds\\examples\\email.md",
+            "notes://anywhere/SKILL.md",
+        ] {
+            assert!(is_skill_file(uri, &known), "{uri} should be refused");
+        }
+        for uri in [
+            "notes://readme.md",
+            "repo://acme/skills/refunds-v2/README.md",
+            "repo://acme/skills/README.md",
+            "file:///workspace/skills.md",
+        ] {
+            assert!(!is_skill_file(uri, &known), "{uri} should be readable");
+        }
     }
 
     #[test]

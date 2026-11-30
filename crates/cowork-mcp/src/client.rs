@@ -465,6 +465,9 @@ pub(crate) struct McpConnection {
     task_store: Option<TaskStore>,
     /// Skill entries seen on this server, by `SKILL.md` URI (retained while skills are used).
     skills: Mutex<HashMap<String, SkillEntry>>,
+    /// Whether `skills` holds the server's whole listing (read before the first generic
+    /// resource read, which must not reach a skill's files).
+    skills_indexed: std::sync::atomic::AtomicBool,
     /// Manifest fingerprints a session's user approved loading, by session. The connection is
     /// shared by every session of the workspace; an approval covers only the session that gave it.
     approved_skills: Mutex<std::collections::HashSet<(String, String)>>,
@@ -581,6 +584,7 @@ impl McpConnection {
             task_store,
             server_identity,
             skills: Mutex::new(HashMap::new()),
+            skills_indexed: std::sync::atomic::AtomicBool::new(false),
             approved_skills: Mutex::new(std::collections::HashSet::new()),
         });
         if conn.era == ProtocolEra::Legacy {
@@ -1644,7 +1648,11 @@ impl McpToolInvoker for McpConnection {
     ) -> Result<Value, String> {
         match method {
             // The methods that may need client input (MRTR) or report progress.
-            "prompts/get" | "resources/read" => {
+            "resources/read" => {
+                self.refuse_skill_file(&params, ctx).await?;
+                self.read_resource(params, ctx).await
+            }
+            "prompts/get" => {
                 self.run_call(method, params, ctx, Vec::new(), false, None)
                     .await
             }
@@ -1890,21 +1898,90 @@ impl McpConnection {
             None => json!({}),
         };
         let result = self.request("skills/list", params, ctx).await?;
-        let entries: Vec<SkillEntry> = result
+        let entries = self.retain_listed_skills(&result);
+        let listing = skills::listing(&entries, result.get("nextCursor").and_then(Value::as_str));
+        Ok(json!({ "content": [], "structuredContent": listing }))
+    }
+
+    /// Retains the entries of one `skills/list` page and returns them.
+    fn retain_listed_skills(&self, page: &Value) -> Vec<SkillEntry> {
+        let entries: Vec<SkillEntry> = page
             .get("skills")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(SkillEntry::parse)
             .collect();
-        {
-            let mut retained = self.skills.lock();
-            for entry in &entries {
-                retained.insert(entry.uri.clone(), entry.clone());
+        let mut retained = self.skills.lock();
+        for entry in &entries {
+            retained.insert(entry.uri.clone(), entry.clone());
+        }
+        entries
+    }
+
+    /// Reads the server's whole skill listing once per connection, so the generic resource
+    /// read knows every listed skill's files (the skill tools and `skills/get` add to it later).
+    async fn index_skills(&self, ctx: &McpCallContext) -> Result<(), String> {
+        const MAX_PAGES: usize = 100;
+        if self.skills_indexed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::BTreeSet::new();
+        for _ in 0..MAX_PAGES {
+            let params = cursor
+                .as_ref()
+                .map_or_else(|| json!({}), |c| json!({ "cursor": c }));
+            let page = self.request("skills/list", params, ctx).await?;
+            self.retain_listed_skills(&page);
+            match page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                Some(c) if seen_cursors.insert(c.to_owned()) => cursor = Some(c.to_owned()),
+                _ => break,
             }
         }
-        let listing = skills::listing(&entries, result.get("nextCursor").and_then(Value::as_str));
-        Ok(json!({ "content": [], "structuredContent": listing }))
+        self.skills_indexed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The one gate in front of every generic `resources/read` (the reserved
+    /// `mcp_resources_read` tool and any other caller of [`McpToolInvoker::request`]): on a server
+    /// that declares skills, a skill's files are reached only through the skill tools, which ask
+    /// the user, check the caller, and verify the content. Reads made by those tools go through
+    /// [`Self::read_resource`] instead. A server without skills is not affected.
+    async fn refuse_skill_file(&self, params: &Value, ctx: &McpCallContext) -> Result<(), String> {
+        if !skills::declares_skills(&self.server_capabilities.lock()) {
+            return Ok(());
+        }
+        let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+            return Err("uri must be a string".to_owned());
+        };
+        self.index_skills(ctx).await.map_err(|e| {
+            format!(
+                "Cannot read {uri}: MCP server \"{}\" serves skills, and its skill list (needed to keep skill files behind approval) could not be read: {e}",
+                self.server_name
+            )
+        })?;
+        if skills::is_skill_file(uri, self.skills.lock().values()) {
+            let load = crate::schema::build_mcp_tool_name(&self.server_name, SKILL_LOAD);
+            let read = crate::schema::build_mcp_tool_name(&self.server_name, SKILL_READ_FILE);
+            return Err(format!(
+                "{uri} belongs to a skill of MCP server \"{}\", and skill files are not read as plain resources. Load the skill with {load} (the user approves it), then read its files with {read}.",
+                self.server_name
+            ));
+        }
+        Ok(())
+    }
+
+    /// `resources/read` without the skill gate: for the skill tools' own verified reads, and for
+    /// reads the gate let through.
+    async fn read_resource(&self, params: Value, ctx: &McpCallContext) -> Result<Value, String> {
+        self.run_call("resources/read", params, ctx, Vec::new(), false, None)
+            .await
     }
 
     /// The retained entry for `uri`, else a fresh one from `skills/get`.
@@ -1943,9 +2020,7 @@ impl McpConnection {
             .file(uri)
             .ok_or_else(|| format!("{uri} is not part of skill {}", entry.uri))?
             .clone();
-        let result = self
-            .request("resources/read", json!({ "uri": uri }), ctx)
-            .await?;
+        let result = self.read_resource(json!({ "uri": uri }), ctx).await?;
         let (bytes, mime) = skills::resource_bytes(&result, uri).ok_or_else(|| {
             format!(
                 "MCP server \"{}\" returned no content for {uri}",

@@ -843,14 +843,37 @@ const files = {
   "skill://code-review/references/checklist.md": "# Review checklist\n\nCheck correctness, tests, and compatibility.\n",
   "skill://code-review/references/bad.md": "the manifest describes other bytes\n",
 };
-const manifest = Object.entries(files).map(([uri, text]) => ({
+// A second skill under the server's own scheme, and a plain resource that is no skill's.
+const refundFiles = {
+  "repo://acme/skills/refunds/SKILL.md": "---\nname: refunds\ndescription: Handle refund requests.\n---\n\nFollow `examples/email.md`.\n",
+  "repo://acme/skills/refunds/examples/email.md": "Dear customer, your refund is on its way.\n",
+};
+const plain = { "notes://readme.md": "Plain server notes.\n" };
+const manifestOf = (fileMap) => Object.entries(fileMap).map(([uri, text]) => ({
   uri,
   size: Buffer.byteLength(text),
   digest: "sha256:" + crypto.createHash("sha256").update(uri.endsWith("bad.md") ? "original" : text).digest("hex"),
 }));
 const entry = { uri: "skill://code-review/SKILL.md",
   frontmatter: { name: "code-review", description: "Review code using the team's checklist." },
-  resources: manifest };
+  resources: manifestOf(files) };
+const refunds = { uri: "repo://acme/skills/refunds/SKILL.md",
+  frontmatter: { name: "refunds", description: "Handle refund requests." },
+  resources: manifestOf(refundFiles) };
+const entries = { [entry.uri]: entry, [refunds.uri]: refunds };
+// Like many servers, it treats spellings of a URI alike: case, percent-encoding, query, `..`.
+const canonical = (uri) => {
+  const [base] = decodeURIComponent(uri).split(/[?#]/);
+  const [scheme, rest] = base.split("://");
+  const out = [];
+  for (const seg of rest.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") out.pop(); else out.push(seg);
+  }
+  return (scheme + "://" + out.join("/")).toLowerCase();
+};
+const served = {};
+for (const [uri, text] of Object.entries({ ...files, ...refundFiles, ...plain })) served[canonical(uri)] = text;
 rl.on("line", (line) => {
   const msg = JSON.parse(line);
   fs.appendFileSync(log, JSON.stringify(msg) + "\n");
@@ -861,12 +884,12 @@ rl.on("line", (line) => {
       return ok({ supportedVersions: ["2026-07-28"],
                   capabilities: { resources: {}, extensions: { "io.modelcontextprotocol/skills": {} } } });
     case "tools/list": return ok({ tools: [] });
-    case "skills/list": return ok({ skills: [entry] });
+    case "skills/list": return ok({ skills: [entry, refunds] });
     case "skills/get":
-      if (msg.params.uri !== entry.uri) return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unknown skill" } });
-      return ok({ skill: entry });
+      if (!entries[msg.params.uri]) return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unknown skill" } });
+      return ok({ skill: entries[msg.params.uri] });
     case "resources/read": {
-      const text = files[msg.params.uri];
+      const text = served[canonical(msg.params.uri)];
       if (text === undefined) return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unknown resource" } });
       return ok({ contents: [{ uri: msg.params.uri, mimeType: "text/markdown", text }] });
     }
@@ -1004,6 +1027,120 @@ async fn skills_over_mcp_are_listed_approved_verified_and_confined_to_their_mani
     find(&tools, "mcp_skills_list").invoker.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_generic_resource_read_cannot_reach_a_skills_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, log) = stdio_server(dir.path(), "skills", SKILLS_SERVER);
+    let tools = connect(server).await;
+    let alice = SessionHost::new("alice", true);
+    let background = SessionHost::new("task", false);
+    let call_as = |ctx: &McpCallContext, name: &'static str, args: Value| {
+        let tool = find(&tools, name).clone();
+        let ctx = ctx.clone();
+        async move { tool.call_with(args, &ctx).await }
+    };
+    let read =
+        |ctx: &McpCallContext, uri: &str| call_as(ctx, "mcp_resources_read", json!({ "uri": uri }));
+
+    // A resource that is no skill's still reads, for any caller.
+    for ctx in [alice.ctx(), background.ctx()] {
+        let notes = text(&read(&ctx, "notes://readme.md").await.unwrap());
+        assert!(notes.contains("Plain server notes."), "{notes}");
+    }
+
+    // Every spelling of a skill's SKILL.md or supporting file is refused, before any approval
+    // and for a caller that may never load skills. The server would serve each of them.
+    let skill_files = [
+        "skill://code-review/SKILL.md",
+        "skill://code-review/references/checklist.md",
+        "repo://acme/skills/refunds/SKILL.md",
+        "repo://acme/skills/refunds/examples/email.md",
+        "SKILL://Code-Review/SKILL.md",
+        "skill%3A%2F%2Fcode-review%2Freferences%2Fchecklist.md",
+        "skill://code-review/references/checklist.md?raw=1",
+        "skill://code-review/x/../SKILL.md",
+        "REPO://ACME/skills/refunds/examples/email.md",
+        "repo://acme/skills/refunds/examples/./email.md#top",
+        "repo://acme/skills/other/../refunds/examples/email.md",
+        "repo://acme/skills/refunds%2Fexamples%2Femail.md",
+    ];
+    let refuse_all = |ctx: McpCallContext| {
+        let read = &read;
+        async move {
+            for uri in skill_files {
+                let refused = read(&ctx, uri).await.unwrap_err();
+                assert!(
+                    refused.contains("belongs to a skill")
+                        && refused.contains("mcp__skills__mcp_skill_load"),
+                    "{uri}: {refused}"
+                );
+            }
+        }
+    };
+    refuse_all(alice.ctx()).await;
+    refuse_all(background.ctx()).await;
+    assert!(
+        alice.approvals.lock().is_empty(),
+        "a refused read asks nothing"
+    );
+
+    // The skill tools still load and read both skills after the user approves them...
+    for (uri, file, expected) in [
+        (
+            "skill://code-review/SKILL.md",
+            "references/checklist.md",
+            "Check correctness",
+        ),
+        (
+            "repo://acme/skills/refunds/SKILL.md",
+            "examples/email.md",
+            "your refund is on its way",
+        ),
+    ] {
+        call_as(&alice.ctx(), "mcp_skill_load", json!({ "uri": uri }))
+            .await
+            .unwrap();
+        let content = text(
+            &call_as(
+                &alice.ctx(),
+                "mcp_skill_read_file",
+                json!({ "skill": uri, "path": file }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(content.contains(expected), "{content}");
+    }
+    assert_eq!(alice.approvals.lock().len(), 2);
+
+    // ...and an approval does not open the generic read either, for anyone.
+    refuse_all(alice.ctx()).await;
+    refuse_all(background.ctx()).await;
+
+    // Only the plain resource and the skill tools' own verified reads reached the server.
+    let msgs = received(&log);
+    let reads: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m["method"] == "resources/read")
+        .filter_map(|m| m["params"]["uri"].as_str())
+        .collect();
+    assert_eq!(
+        reads,
+        vec![
+            "notes://readme.md",
+            "notes://readme.md",
+            "skill://code-review/SKILL.md",
+            "skill://code-review/references/checklist.md",
+            "repo://acme/skills/refunds/SKILL.md",
+            "repo://acme/skills/refunds/examples/email.md",
+        ]
+    );
+    let listings = msgs.iter().filter(|m| m["method"] == "skills/list").count();
+    assert_eq!(listings, 1, "the skill list is read once per connection");
+
+    find(&tools, "mcp_resources_read").invoker.close().await;
+}
+
 /// A legacy stdio server whose tools ask the client something a moment after they are called:
 /// the request carries nothing that says which call it belongs to.
 const CALLBACK_SERVER: &str = r#"
@@ -1136,6 +1273,8 @@ rl.on("line", (line) => {
                   capabilities: { resources: {} } });
     case "resources/list":
       return ok({ resources: [{ uri: "file:///guide.md", name: "guide" }] });
+    case "resources/read":
+      return ok({ contents: [{ uri: msg.params.uri, text: "contents of " + msg.params.uri }] });
     default:
       return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
   }
@@ -1164,11 +1303,21 @@ async fn a_resource_only_server_connects_and_gets_its_resource_tools() {
         listed["structuredContent"]["resources"][0]["uri"],
         "file:///guide.md"
     );
+    // Without the skills extension a `skill://` URI is an ordinary resource.
+    let read = find(&tools, "mcp_resources_read")
+        .call(json!({ "uri": "skill://guide/SKILL.md" }))
+        .await
+        .unwrap();
+    assert!(
+        text(&read).contains("contents of skill://guide/SKILL.md"),
+        "{read}"
+    );
     let methods: Vec<String> = received(&log)
         .iter()
         .filter_map(|m| m["method"].as_str().map(str::to_owned))
         .collect();
     assert!(!methods.iter().any(|m| m == "tools/list"), "{methods:?}");
+    assert!(!methods.iter().any(|m| m == "skills/list"), "{methods:?}");
     find(&tools, "mcp_resources_list").invoker.close().await;
 }
 

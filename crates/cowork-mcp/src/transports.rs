@@ -1089,6 +1089,12 @@ struct StreamableHttpTransport {
     modern: AtomicBool,
     /// The legacy server stream found the session gone: the cache reconnects.
     session_lost: Arc<AtomicBool>,
+    /// The legacy server stream could not be reopened and was given up on. Requests may still
+    /// work, but server notifications (a changed tool list among them) no longer arrive, so the
+    /// connection is unhealthy and the cache replaces it.
+    server_stream_lost: Arc<AtomicBool>,
+    /// Base delay between attempts to reopen the legacy server stream, in milliseconds.
+    server_stream_retry_base_ms: AtomicU64,
     request_timeout: Duration,
     sink: Arc<dyn ServerMessageSink>,
     stream_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1116,6 +1122,8 @@ enum ServerStreamEnd {
 
 /// Most consecutive failed attempts to (re)open the legacy GET server stream.
 const MAX_SERVER_STREAM_FAILURES: u32 = 5;
+/// Base delay between those attempts; it doubles per failure, up to sixteen times.
+const SERVER_STREAM_RETRY_BASE_MS: u64 = 500;
 
 impl StreamableHttpTransport {
     #[cfg(test)]
@@ -1159,6 +1167,8 @@ impl StreamableHttpTransport {
             closed: AtomicBool::new(false),
             modern: AtomicBool::new(false),
             session_lost: Arc::new(AtomicBool::new(false)),
+            server_stream_lost: Arc::new(AtomicBool::new(false)),
+            server_stream_retry_base_ms: AtomicU64::new(SERVER_STREAM_RETRY_BASE_MS),
             request_timeout: timeouts.request,
             sink,
             stream_task: Mutex::new(None),
@@ -1341,6 +1351,7 @@ impl StreamableHttpTransport {
             s if s.is_success() => {}
             StatusCode::NOT_FOUND => return ServerStreamEnd::SessionExpired,
             StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED
             | StatusCode::BAD_REQUEST
             | StatusCode::NOT_ACCEPTABLE
             | StatusCode::UNAUTHORIZED
@@ -1459,6 +1470,8 @@ impl RpcTransport for StreamableHttpTransport {
         }
         let weak = Arc::downgrade(&self);
         let session_lost = Arc::clone(&self.session_lost);
+        let stream_lost = Arc::clone(&self.server_stream_lost);
+        let retry_base_ms = self.server_stream_retry_base_ms.load(Ordering::SeqCst);
         let task = tokio::spawn(async move {
             let mut last_event_id = None;
             let mut failures = 0u32;
@@ -1473,6 +1486,9 @@ impl RpcTransport for StreamableHttpTransport {
                     ServerStreamEnd::Failed => {
                         failures += 1;
                         if failures > MAX_SERVER_STREAM_FAILURES {
+                            // Giving up silently would leave a connection that still answers
+                            // requests but never hears a notification again.
+                            stream_lost.store(true, Ordering::SeqCst);
                             break;
                         }
                     }
@@ -1481,7 +1497,7 @@ impl RpcTransport for StreamableHttpTransport {
                     Some(this) if !this.closed.load(Ordering::SeqCst) => {}
                     _ => break,
                 }
-                tokio::time::sleep(Duration::from_millis(500 << failures.min(4))).await;
+                tokio::time::sleep(Duration::from_millis(retry_base_ms << failures.min(4))).await;
             }
         });
         *self.stream_task.lock() = Some(task);
@@ -1509,7 +1525,9 @@ impl RpcTransport for StreamableHttpTransport {
     }
 
     fn is_healthy(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst) && !self.session_lost.load(Ordering::SeqCst)
+        !self.closed.load(Ordering::SeqCst)
+            && !self.session_lost.load(Ordering::SeqCst)
+            && !self.server_stream_lost.load(Ordering::SeqCst)
     }
 }
 

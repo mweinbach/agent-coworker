@@ -625,6 +625,110 @@ async fn stdio_transport_with_closed_stdout_is_unhealthy_and_fails_fast() {
     transport.close().await;
 }
 
+/// Legacy Streamable HTTP server whose POSTs work (and open a session) while its GET server
+/// stream answers `get_status`, counting the attempts.
+fn server_stream_app(get_status: StatusCode, gets: Arc<std::sync::atomic::AtomicU32>) -> Router {
+    Router::new().route(
+        "/mcp",
+        post(|body: String| async move {
+            let msg: Value = serde_json::from_str(&body).unwrap();
+            let Some(id) = msg.get("id") else {
+                return StatusCode::ACCEPTED.into_response();
+            };
+            let mut resp =
+                axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true } }))
+                    .into_response();
+            resp.headers_mut()
+                .insert("mcp-session-id", "session-1".parse().unwrap());
+            resp
+        })
+        .get(move || {
+            let gets = Arc::clone(&gets);
+            async move {
+                gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                get_status.into_response()
+            }
+        }),
+    )
+}
+
+/// A server stream that cannot be reopened is given up on after a bounded number of attempts.
+/// The connection must then report itself unhealthy, so it is replaced: left "healthy" it would
+/// keep answering requests while never delivering another notification.
+#[tokio::test]
+async fn streamable_http_is_unhealthy_once_its_server_stream_is_given_up_on() {
+    let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let (addr, server) = serve(server_stream_app(
+        StatusCode::SERVICE_UNAVAILABLE,
+        Arc::clone(&gets),
+    ))
+    .await;
+    let transport = StreamableHttpTransport::new(
+        &format!("http://{addr}/mcp"),
+        None,
+        None,
+        TransportTimeouts::default(),
+    )
+    .unwrap();
+    transport
+        .server_stream_retry_base_ms
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    transport.request("initialize", None).await.unwrap();
+    assert!(transport.is_healthy());
+
+    Arc::clone(&transport).open_server_stream().await;
+    tokio::time::timeout(SAFETY_BOUND, async {
+        while transport.is_healthy() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a transport whose server stream was given up on must report itself unhealthy");
+    assert_eq!(
+        gets.load(std::sync::atomic::Ordering::SeqCst),
+        super::MAX_SERVER_STREAM_FAILURES + 1
+    );
+    // Requests still work, which is why health has to say otherwise.
+    transport.request("tools/list", None).await.unwrap();
+    server.abort();
+}
+
+/// A server that has no GET stream at all is not a failure: the connection stays healthy.
+#[tokio::test]
+async fn streamable_http_stays_healthy_when_the_server_has_no_server_stream() {
+    for status in [StatusCode::METHOD_NOT_ALLOWED, StatusCode::NOT_IMPLEMENTED] {
+        let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (addr, server) = serve(server_stream_app(status, Arc::clone(&gets))).await;
+        let transport = StreamableHttpTransport::new(
+            &format!("http://{addr}/mcp"),
+            None,
+            None,
+            TransportTimeouts::default(),
+        )
+        .unwrap();
+        transport
+            .server_stream_retry_base_ms
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        transport.request("initialize", None).await.unwrap();
+        Arc::clone(&transport).open_server_stream().await;
+        tokio::time::timeout(SAFETY_BOUND, async {
+            while gets.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the server stream is attempted");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(transport.is_healthy(), "{status}");
+        assert_eq!(
+            gets.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{status}: no retry"
+        );
+        server.abort();
+    }
+}
+
 /// Legacy SSE server whose `/sse` stream announces `/messages` and then either ends (`/sse-end`)
 /// or stays open while recording when the client goes away (`/sse-open`).
 fn sse_lifecycle_app(stream_dropped: Arc<std::sync::atomic::AtomicBool>) -> Router {

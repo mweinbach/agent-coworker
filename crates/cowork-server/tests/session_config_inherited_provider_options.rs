@@ -310,16 +310,7 @@ async fn workspace_defaults_apply_persists_every_editable_section_across_reload(
                 "anthropic": { "effort": "high", "thinking": { "type": "adaptive" } },
                 "bedrock": { "reasoningEffort": "low" },
                 "claude-sdk": { "effort": "medium" },
-                // A remote MCP server carries an endpoint, headers and a credential: it is not
-                // session-editable and must not be written to the workspace config.
-                "google": {
-                    "nativeUrlContext": false,
-                    "nativeMcpServer": {
-                        "url": "https://mcp.example.com",
-                        "headers": { "Authorization": "Bearer t" },
-                        "credential": "secret"
-                    }
-                }
+                "google": { "nativeUrlContext": false }
             }
         }),
     )
@@ -334,7 +325,6 @@ async fn workspace_defaults_apply_persists_every_editable_section_across_reload(
     assert_eq!(po["bedrock"], json!({ "reasoningEffort": "low" }), "{res}");
     assert_eq!(po["claude-sdk"], json!({ "effort": "medium" }), "{res}");
     assert_eq!(po["google"]["nativeUrlContext"], json!(false), "{res}");
-    assert!(po["google"].get("nativeMcpServer").is_none(), "{res}");
 
     let disk = iso.read_workspace_config();
     assert_eq!(
@@ -362,6 +352,35 @@ async fn workspace_defaults_apply_persists_every_editable_section_across_reload(
     .await;
     assert!(rejected.get("error").is_some(), "{rejected}");
     assert_eq!(iso.read_workspace_config(), disk);
+
+    // So is a remote MCP server for Gemini to call: it carries an endpoint, headers and a
+    // credential of its own, and is honored only from the user's config.
+    for (id, key, value) in [
+        (
+            "mcp-one",
+            "nativeMcpServer",
+            json!({
+                "url": "https://mcp.example.com",
+                "headers": { "Authorization": "Bearer t" },
+                "credential": "secret"
+            }),
+        ),
+        (
+            "mcp-many",
+            "nativeMcpServers",
+            json!([{ "name": "notes", "url": "https://mcp.example.com" }]),
+        ),
+    ] {
+        let rejected = apply_workspace_defaults(
+            &mut ws,
+            id,
+            &iso,
+            json!({ "providerOptions": { "google": { "nativeUrlContext": true, key: value } } }),
+        )
+        .await;
+        assert_eq!(rejected["error"]["code"], json!(-32602), "{rejected}");
+        assert_eq!(iso.read_workspace_config(), disk, "{key}");
+    }
     server.shutdown().await;
 
     // A fresh server reads the persisted value back from disk.

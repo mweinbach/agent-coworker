@@ -5404,7 +5404,8 @@ fn store_client_tool_calling(overrides: &mut Map<String, Value>, value: &Value) 
 
 /// Validates and filters the `providerOptions` of a `cowork/session/defaults/apply` config
 /// patch. The TypeScript request schema was `.strict()` here, so an endpoint, header or
-/// credential override is rejected outright; other keys are reduced to the editable allowlist.
+/// credential override, or a remote server for the provider to call (which carries all three),
+/// is rejected outright; other keys are reduced to the editable allowlist.
 fn sanitize_session_defaults_config_patch(
     mut cp: Map<String, Value>,
 ) -> Result<Map<String, Value>, String> {

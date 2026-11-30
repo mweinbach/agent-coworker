@@ -1157,6 +1157,7 @@ fn build_advanced_memory_section(
                     s.settings_ui.advanced_memory_desc_edit = TextEdit::new("");
                     s.settings_ui.advanced_memory_content_edit = TextEdit::new("");
                     s.settings_ui.advanced_memory_dialog_open = true;
+                    s.settings_ui.advanced_memory_editor_generation += 1;
                 })
                 .build(k),
         );
@@ -1286,6 +1287,7 @@ fn build_advanced_memory_section(
                                         s.settings_ui.advanced_memory_content_edit =
                                             TextEdit::new(body_v);
                                         s.settings_ui.advanced_memory_dialog_open = true;
+                                        s.settings_ui.advanced_memory_editor_generation += 1;
                                     })
                                     .build(k),
                             )
@@ -1609,6 +1611,7 @@ fn build_legacy_memory_section(
                     s.settings_ui.memory_key_edit = TextEdit::new("");
                     s.settings_ui.memory_content_edit = TextEdit::new("");
                     s.settings_ui.memory_dialog_open = true;
+                    s.settings_ui.memory_editor_generation += 1;
                 })
                 .build(k),
         );
@@ -1641,6 +1644,7 @@ fn build_legacy_memory_section(
                         s.settings_ui.memory_key_edit = TextEdit::new("");
                         s.settings_ui.memory_content_edit = TextEdit::new("");
                         s.settings_ui.memory_dialog_open = true;
+                        s.settings_ui.memory_editor_generation += 1;
                     })
                     .build(k),
             )
@@ -1763,6 +1767,7 @@ fn build_legacy_memory_section(
                                             s.settings_ui.memory_content_edit =
                                                 TextEdit::new(content);
                                             s.settings_ui.memory_dialog_open = true;
+                                            s.settings_ui.memory_editor_generation += 1;
                                         })
                                         .build(k),
                                 )

@@ -1,7 +1,7 @@
 //! Native mobile H3 Remote Access coordinator matching
 //! `apps/desktop/electron/services/mobileRelayBridge.ts` and `cowork-server`'s `/mobile-h3/*` endpoints.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,67 +29,20 @@ pub const TRUSTED_PHONE_PERMISSION_KEYS: &[&str] = &[
     "conversations",
 ];
 
-/// Parses user/UI permission text (JSON object, `"all"`, `"none"`, or CSV keys) into a
-/// `MobileDevicePermissions` JSON object suitable for `PATCH /mobile-h3/trusted/<id>/permissions`.
-pub fn parse_permissions_patch(raw: &str) -> Result<Map<String, Value>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Trusted phone permissions cannot be empty.".into());
-    }
-
-    if trimmed.starts_with('{') {
-        let Value::Object(obj) = serde_json::from_str::<Value>(trimmed)
-            .map_err(|e| format!("Invalid permissions JSON: {e}"))?
-        else {
-            return Err("Permissions JSON must be an object.".into());
-        };
-        let mut patch = Map::new();
-        for key in TRUSTED_PHONE_PERMISSION_KEYS {
-            if let Some(val) = obj.get(*key).and_then(Value::as_bool) {
-                patch.insert((*key).to_string(), Value::Bool(val));
-            }
-        }
-        if patch.is_empty() {
-            return Err(
-                "Permissions object contained no recognized boolean permission keys.".into(),
-            );
-        }
-        return Ok(patch);
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    if matches!(lower.as_str(), "all" | "full" | "read-write") {
-        return Ok(TRUSTED_PHONE_PERMISSION_KEYS
-            .iter()
-            .map(|k| ((*k).to_string(), Value::Bool(true)))
-            .collect());
-    }
-    if matches!(lower.as_str(), "none" | "read-only" | "readonly") {
-        return Ok(TRUSTED_PHONE_PERMISSION_KEYS
-            .iter()
-            .map(|k| ((*k).to_string(), Value::Bool(false)))
-            .collect());
-    }
-
-    let requested: HashSet<String> = trimmed
-        .split([',', ' ', ';'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    let recognized: HashSet<&str> = TRUSTED_PHONE_PERMISSION_KEYS
+/// Builds the body for `PATCH /mobile-h3/trusted/<id>/permissions` that changes exactly one
+/// permission. The server merges the patch into the stored grants, so keys left out keep
+/// their current server-side value.
+pub fn single_permission_patch(key: &str, enabled: bool) -> Result<Map<String, Value>, String> {
+    let Some(canonical) = TRUSTED_PHONE_PERMISSION_KEYS
         .iter()
         .copied()
-        .filter(|k| requested.iter().any(|r| r.eq_ignore_ascii_case(k)))
-        .collect();
-    if recognized.is_empty() {
-        return Err(format!("Unrecognized permission string: {trimmed}"));
-    }
-
-    Ok(TRUSTED_PHONE_PERMISSION_KEYS
-        .iter()
-        .map(|k| ((*k).to_string(), Value::Bool(recognized.contains(k))))
-        .collect())
+        .find(|k| k.eq_ignore_ascii_case(key.trim()))
+    else {
+        return Err(format!("Unrecognized permission: {}", key.trim()));
+    };
+    let mut patch = Map::new();
+    patch.insert(canonical.to_string(), Value::Bool(enabled));
+    Ok(patch)
 }
 
 /// Formats a `MobileDevicePermissions` JSON object as a canonical comma-separated string.
@@ -205,6 +158,13 @@ pub fn remote_access_state_from_mobile_h3(
 
 const DEFAULT_TRUSTED_DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
+/// One permission toggle waiting for its turn on the mutation lock.
+struct PendingPermissionChange {
+    phone_id: String,
+    key: String,
+    enabled: bool,
+}
+
 #[derive(Default)]
 struct RemoteAccessRuntime {
     available: bool,
@@ -213,6 +173,7 @@ struct RemoteAccessRuntime {
     known_workspaces: HashMap<String, (PathBuf, bool)>,
     preferred_workspace_id: Option<String>,
     last_state: RemoteAccessState,
+    pending_permission_changes: VecDeque<PendingPermissionChange>,
     poll_generation: u64,
     poll_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -652,24 +613,49 @@ impl RemoteAccessBridge {
         }
     }
 
-    pub async fn update_trusted_phone_permissions(&self, phone_id: &str, raw_permissions: &str) {
+    /// Queues a one-key permission change in the order the UI dispatched it. The caller then
+    /// spawns [`Self::apply_next_trusted_phone_permission`] once per queued change; each run
+    /// applies the oldest change, so a later toggle never reaches the server before an
+    /// earlier one even when the spawned tasks are scheduled out of order.
+    pub fn queue_trusted_phone_permission(&self, phone_id: &str, key: &str, enabled: bool) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .pending_permission_changes
+            .push_back(PendingPermissionChange {
+                phone_id: phone_id.to_string(),
+                key: key.to_string(),
+                enabled,
+            });
+    }
+
+    /// Sends the oldest queued permission change as a single-key
+    /// `PATCH /mobile-h3/trusted/<id>/permissions`. Permissions the user did not touch are
+    /// never re-sent, so an acknowledgement that briefly shows a stale grant cannot turn into
+    /// a request that re-enables it.
+    pub async fn apply_next_trusted_phone_permission(&self) {
         let _lock = self.mutation_lock.lock().await;
-        let patch = match parse_permissions_patch(raw_permissions) {
-            Ok(p) => p,
+        let (available, change) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.available,
+                guard.pending_permission_changes.pop_front(),
+            )
+        };
+        let Some(change) = change else {
+            return;
+        };
+        let patch = match single_permission_patch(&change.key, change.enabled) {
+            Ok(patch) => patch,
             Err(err) => {
-                let available = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .available;
                 self.emit_error(available, &err);
                 return;
             }
         };
 
         let mgr = self.server_manager.clone();
+        let phone_id = change.phone_id;
         self.apply_trusted_device_mutation(|ws_id| async move {
-            mgr.update_mobile_h3_trusted_device_permissions(&ws_id, phone_id, Value::Object(patch))
+            mgr.update_mobile_h3_trusted_device_permissions(&ws_id, &phone_id, Value::Object(patch))
                 .await
         })
         .await;
@@ -797,21 +783,17 @@ mod tests {
 
     #[test]
     fn parses_and_formats_trusted_phone_permissions() {
-        let csv_patch = parse_permissions_patch("turns, workspaceSettings").unwrap();
-        assert_eq!(csv_patch["turns"], json!(true));
-        assert_eq!(csv_patch["workspaceSettings"], json!(true));
-        assert_eq!(csv_patch["backups"], json!(false));
-
-        let json_patch = parse_permissions_patch(r#"{"turns":true,"backups":false}"#).unwrap();
-        assert_eq!(json_patch["turns"], json!(true));
-        assert_eq!(json_patch["backups"], json!(false));
+        let revoke = single_permission_patch("providerAuth", false).unwrap();
+        assert_eq!(Value::Object(revoke), json!({ "providerAuth": false }));
+        let grant = single_permission_patch(" turns ", true).unwrap();
+        assert_eq!(Value::Object(grant), json!({ "turns": true }));
 
         assert_eq!(
             format_mobile_permissions(&json!({ "turns": true, "backups": true, "mcpAuth": false })),
             "turns, backups"
         );
         assert_eq!(format_mobile_permissions(&json!({})), "none");
-        assert!(parse_permissions_patch("invalid_perm").is_err());
+        assert!(single_permission_patch("invalid_perm", true).is_err());
     }
 
     #[test]
@@ -963,6 +945,149 @@ mod tests {
         assert_eq!(updated_state.trusted_phones.len(), 1);
         assert_eq!(updated_state.trusted_phones[0].id, "phone-99");
         assert_eq!(updated_state.trusted_phones[0].name, "Pixel 10");
+
+        bridge.stop_polling();
+        server_task.abort();
+    }
+
+    /// Reads one HTTP/1.1 request (headers plus `Content-Length` body) from a test socket.
+    async fn read_test_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).to_string();
+            if let Some(split) = text.find("\r\n\r\n") {
+                let head = &text[..split];
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if text.len() >= split + 4 + len {
+                    return (
+                        head.to_string(),
+                        text[split + 4..split + 4 + len].to_string(),
+                    );
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&buf).to_string();
+        (text, String::new())
+    }
+
+    #[tokio::test]
+    async fn permission_toggles_send_one_key_patches_in_dispatch_order() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The mock server merges PATCH bodies into its stored grants, like `pairing_store`.
+        let grants = Arc::new(Mutex::new(json!({
+            "conversations": true,
+            "turns": true,
+            "providerAuth": true,
+            "mcpAuth": true,
+        })));
+        let patches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let (grants_srv, patches_srv) = (Arc::clone(&grants), Arc::clone(&patches));
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (head, body) = read_test_http_request(&mut stream).await;
+                if head.starts_with("PATCH /mobile-h3/trusted/phone-1/permissions ") {
+                    let patch =
+                        serde_json::from_str::<Value>(&body).unwrap()["permissions"].clone();
+                    let mut stored = grants_srv.lock().unwrap();
+                    for (k, v) in patch.as_object().unwrap() {
+                        stored[k] = v.clone();
+                    }
+                    patches_srv.lock().unwrap().push(patch);
+                }
+                let device = json!({
+                    "deviceId": "phone-1",
+                    "displayName": "Phone",
+                    "permissions": grants_srv.lock().unwrap().clone(),
+                });
+                let body =
+                    json!({ "trustedDevice": device, "trustedDevices": [device] }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = ServerManager::new(
+            crate::native::server_manager::ServerManagerRuntime {
+                user_data_dir: tmp.path().to_path_buf(),
+                resources_dir: None,
+                current_exe_dir: None,
+                repo_root: None,
+                is_packaged: false,
+            },
+            None,
+            None,
+        );
+        let h3 = json!({
+            "url": "https://relay.example",
+            "ticket": "cowork://pair/xyz",
+            "adminToken": "adm-perm",
+            "trustedDevices": [],
+        });
+        manager.insert_test_mobile_h3_handle("ws-1", addr.port(), h3.clone());
+        let bridge = RemoteAccessBridge::new(manager, None, Arc::new(|_| {}), true)
+            .with_poll_interval(Duration::from_secs(600));
+        bridge.on_server_started("ws-1", Some(&h3));
+
+        // Revoke three grants in quick succession; the tasks race for the lock in any order.
+        for key in ["turns", "providerAuth", "mcpAuth"] {
+            bridge.queue_trusted_phone_permission("phone-1", key, false);
+        }
+        let tasks: Vec<_> = (0..3)
+            .map(|_| {
+                let b = bridge.clone();
+                tokio::spawn(async move { b.apply_next_trusted_phone_permission().await })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        assert_eq!(
+            *patches.lock().unwrap(),
+            vec![
+                json!({ "turns": false }),
+                json!({ "providerAuth": false }),
+                json!({ "mcpAuth": false }),
+            ],
+            "each toggle must send only its own key, in dispatch order"
+        );
+        assert_eq!(
+            *grants.lock().unwrap(),
+            json!({
+                "conversations": true,
+                "turns": false,
+                "providerAuth": false,
+                "mcpAuth": false,
+            }),
+            "no later toggle may re-grant a revoked permission"
+        );
 
         bridge.stop_polling();
         server_task.abort();

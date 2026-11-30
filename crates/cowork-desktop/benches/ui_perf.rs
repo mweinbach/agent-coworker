@@ -623,7 +623,7 @@ fn build_usage_summary() -> UsageSummary {
                 input_tokens: input,
                 output_tokens: output,
                 cached_tokens: cached,
-                estimated_cost_usd: cost,
+                estimated_cost_usd: Some(cost),
             },
         );
     }
@@ -631,7 +631,7 @@ fn build_usage_summary() -> UsageSummary {
         input_tokens: 275_700,
         output_tokens: 53_600,
         cached_tokens: 166_000,
-        estimated_cost_usd: 2.83,
+        estimated_cost_usd: Some(2.83),
         by_model,
     }
 }

@@ -161,6 +161,15 @@ pub fn format_relative_age(updated_at_ms: i64, now_secs: f64) -> String {
     format!("{}y", (days / 365).max(1))
 }
 
+/// Formats a usage estimate; `None` (the server could not price the usage) renders as
+/// `"—"` rather than a misleading `$0.00`.
+pub fn format_estimated_cost_usd(usd: Option<f64>) -> String {
+    match usd {
+        Some(v) if v.is_finite() => format_cost_usd(v),
+        _ => "—".to_string(),
+    }
+}
+
 pub fn format_cost_usd(usd: f64) -> String {
     if usd <= 0.0 {
         "$0.00".to_string()

@@ -50,6 +50,21 @@ pub fn format_estimated_cost(cost: Option<f64>) -> String {
     }
 }
 
+/// Adds `cost` into a running estimate. An unpriced entry (`None`) makes the whole sum
+/// unknown: showing only the priced part would understate spend as if the rest were free.
+fn add_cost(acc: &mut Option<f64>, cost: Option<f64>) {
+    *acc = match (*acc, cost) {
+        (Some(total), Some(c)) if c.is_finite() => Some(total + c),
+        (Some(total), Some(_)) => Some(total),
+        _ => None,
+    };
+}
+
+/// Sort key for "highest spend first"; unpriced entries sort after priced ones.
+fn cost_rank(cost: Option<f64>) -> f64 {
+    cost.filter(|c| c.is_finite()).unwrap_or(-1.0)
+}
+
 /// Aggregated usage bucket for a single provider across active threads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProviderUsageBucket {
@@ -59,7 +74,8 @@ pub struct ProviderUsageBucket {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
-    pub estimated_cost_usd: f64,
+    /// `None` when any usage in this bucket could not be priced.
+    pub estimated_cost_usd: Option<f64>,
 }
 
 impl ProviderUsageBucket {
@@ -101,7 +117,7 @@ struct ProviderUsageAcc {
     input_tokens: u64,
     output_tokens: u64,
     cached_tokens: u64,
-    estimated_cost_usd: f64,
+    estimated_cost_usd: Option<f64>,
 }
 
 impl ProviderUsageAcc {
@@ -113,7 +129,7 @@ impl ProviderUsageAcc {
             input_tokens: 0,
             output_tokens: 0,
             cached_tokens: 0,
-            estimated_cost_usd: 0.0,
+            estimated_cost_usd: Some(0.0),
         }
     }
 
@@ -130,8 +146,10 @@ impl ProviderUsageAcc {
     }
 }
 
-/// Aggregates token counts and estimated costs across loaded thread runtimes, falling
+/// Aggregates token counts and estimated costs across loaded root-session runtimes, falling
 /// back to `s.usage_summary` when per-thread usage records have not been hydrated yet.
+/// Child/agent sessions hydrated for the agent viewer are skipped: the server already
+/// charges their spend to the parent session.
 pub fn aggregate_usage(s: &AppState) -> AggregateUsage {
     let threads_by_id: HashMap<&str, &ThreadRecord> =
         s.threads.iter().map(|t| (t.id.as_str(), t)).collect();
@@ -139,11 +157,14 @@ pub fn aggregate_usage(s: &AppState) -> AggregateUsage {
     let mut total_input: u64 = 0;
     let mut total_output: u64 = 0;
     let mut total_cached: u64 = 0;
-    let mut total_cost: f64 = 0.0;
+    let mut total_cost: Option<f64> = Some(0.0);
     let mut any_thread_usage = false;
     let mut total_sessions: usize = 0;
 
     for (thread_id, runtime) in &s.thread_runtime_by_id {
+        if runtime.child_session {
+            continue;
+        }
         let Some(usage) = &runtime.usage else {
             continue;
         };
@@ -163,9 +184,7 @@ pub fn aggregate_usage(s: &AppState) -> AggregateUsage {
         total_input = total_input.saturating_add(usage.input_tokens);
         total_output = total_output.saturating_add(usage.output_tokens);
         total_cached = total_cached.saturating_add(usage.cached_tokens);
-        if usage.estimated_cost_usd.is_finite() {
-            total_cost += usage.estimated_cost_usd;
-        }
+        add_cost(&mut total_cost, usage.estimated_cost_usd);
 
         if !usage.by_model.is_empty() {
             let mut seen_providers_in_thread: BTreeSet<&str> = BTreeSet::new();
@@ -195,9 +214,7 @@ pub fn aggregate_usage(s: &AppState) -> AggregateUsage {
                 bucket.input_tokens = bucket.input_tokens.saturating_add(entry.input_tokens);
                 bucket.output_tokens = bucket.output_tokens.saturating_add(entry.output_tokens);
                 bucket.cached_tokens = bucket.cached_tokens.saturating_add(entry.cached_tokens);
-                if entry.estimated_cost_usd.is_finite() {
-                    bucket.estimated_cost_usd += entry.estimated_cost_usd;
-                }
+                add_cost(&mut bucket.estimated_cost_usd, entry.estimated_cost_usd);
             }
         } else {
             let bucket = if let Some(existing) = by_provider.get_mut(fallback_provider) {
@@ -216,9 +233,7 @@ pub fn aggregate_usage(s: &AppState) -> AggregateUsage {
             bucket.input_tokens = bucket.input_tokens.saturating_add(usage.input_tokens);
             bucket.output_tokens = bucket.output_tokens.saturating_add(usage.output_tokens);
             bucket.cached_tokens = bucket.cached_tokens.saturating_add(usage.cached_tokens);
-            if usage.estimated_cost_usd.is_finite() {
-                bucket.estimated_cost_usd += usage.estimated_cost_usd;
-            }
+            add_cost(&mut bucket.estimated_cost_usd, usage.estimated_cost_usd);
         }
     }
 
@@ -230,7 +245,7 @@ pub fn aggregate_usage(s: &AppState) -> AggregateUsage {
         let has_summary_data = total_input > 0
             || total_output > 0
             || total_cached > 0
-            || summary.estimated_cost_usd > 0.0;
+            || summary.estimated_cost_usd.is_some_and(|c| c > 0.0);
         let mut summary_by_provider: BTreeMap<String, ProviderUsageAcc> = BTreeMap::new();
         for entry in summary.by_model.values() {
             let provider_ref = {
@@ -255,22 +270,20 @@ pub fn aggregate_usage(s: &AppState) -> AggregateUsage {
             bucket.input_tokens = bucket.input_tokens.saturating_add(entry.input_tokens);
             bucket.output_tokens = bucket.output_tokens.saturating_add(entry.output_tokens);
             bucket.cached_tokens = bucket.cached_tokens.saturating_add(entry.cached_tokens);
-            if entry.estimated_cost_usd.is_finite() {
-                bucket.estimated_cost_usd += entry.estimated_cost_usd;
-            }
+            add_cost(&mut bucket.estimated_cost_usd, entry.estimated_cost_usd);
         }
         let mut summary_providers: Vec<ProviderUsageBucket> = summary_by_provider
             .into_values()
             .map(ProviderUsageAcc::into_bucket)
             .collect();
         summary_providers.sort_by(|a, b| {
-            b.estimated_cost_usd
-                .total_cmp(&a.estimated_cost_usd)
+            cost_rank(b.estimated_cost_usd)
+                .total_cmp(&cost_rank(a.estimated_cost_usd))
                 .then_with(|| a.provider.cmp(&b.provider))
         });
         return AggregateUsage {
             has_usage: has_summary_data,
-            total_cost_usd: has_summary_data.then_some(total_cost),
+            total_cost_usd: total_cost.filter(|_| has_summary_data),
             total_input_tokens: total_input,
             total_output_tokens: total_output,
             total_cached_tokens: total_cached,
@@ -284,14 +297,14 @@ pub fn aggregate_usage(s: &AppState) -> AggregateUsage {
         .map(ProviderUsageAcc::into_bucket)
         .collect();
     providers.sort_by(|a, b| {
-        b.estimated_cost_usd
-            .total_cmp(&a.estimated_cost_usd)
+        cost_rank(b.estimated_cost_usd)
+            .total_cmp(&cost_rank(a.estimated_cost_usd))
             .then_with(|| a.provider.cmp(&b.provider))
     });
 
     AggregateUsage {
         has_usage: any_thread_usage,
-        total_cost_usd: any_thread_usage.then_some(total_cost),
+        total_cost_usd: total_cost.filter(|_| any_thread_usage),
         total_input_tokens: total_input,
         total_output_tokens: total_output,
         total_cached_tokens: total_cached,
@@ -352,12 +365,13 @@ fn usage_page_memo_version(s: &AppState, t: &ThemeTokens) -> u64 {
         rt_count += 1;
         let mut eh = DefaultHasher::new();
         tid.hash(&mut eh);
+        rt.child_session.hash(&mut eh);
         if let Some(u) = &rt.usage {
             (
                 u.input_tokens,
                 u.output_tokens,
                 u.cached_tokens,
-                u.estimated_cost_usd.to_bits(),
+                u.estimated_cost_usd.map(f64::to_bits),
                 u.by_model.len(),
             )
                 .hash(&mut eh);
@@ -372,7 +386,7 @@ fn usage_page_memo_version(s: &AppState, t: &ThemeTokens) -> u64 {
                     mv.input_tokens,
                     mv.output_tokens,
                     mv.cached_tokens,
-                    mv.estimated_cost_usd.to_bits(),
+                    mv.estimated_cost_usd.map(f64::to_bits),
                 )
                     .hash(&mut mh);
                 bm_acc = bm_acc.wrapping_add(mh.finish());
@@ -383,7 +397,7 @@ fn usage_page_memo_version(s: &AppState, t: &ThemeTokens) -> u64 {
             (
                 last.input_tokens,
                 last.output_tokens,
-                last.estimated_cost_usd.to_bits(),
+                last.estimated_cost_usd.map(f64::to_bits),
             )
                 .hash(&mut eh);
         }
@@ -395,7 +409,7 @@ fn usage_page_memo_version(s: &AppState, t: &ThemeTokens) -> u64 {
             summary.input_tokens,
             summary.output_tokens,
             summary.cached_tokens,
-            summary.estimated_cost_usd.to_bits(),
+            summary.estimated_cost_usd.map(f64::to_bits),
             summary.by_model.len(),
         )
             .hash(&mut h);
@@ -410,7 +424,7 @@ fn usage_page_memo_version(s: &AppState, t: &ThemeTokens) -> u64 {
                 mv.input_tokens,
                 mv.output_tokens,
                 mv.cached_tokens,
-                mv.estimated_cost_usd.to_bits(),
+                mv.estimated_cost_usd.map(f64::to_bits),
             )
                 .hash(&mut mh);
             sm_acc = sm_acc.wrapping_add(mh.finish());
@@ -481,7 +495,9 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             } else {
                 "—".to_string()
             },
-            Some(if agg.has_usage {
+            Some(if agg.has_usage && agg.total_cost_usd.is_none() {
+                "Unavailable: some models have no pricing data"
+            } else if agg.has_usage {
                 "Based on local pricing data"
             } else {
                 "No usage recorded yet"
@@ -668,7 +684,7 @@ fn build_overview_section(s: &AppState, agg: &AggregateUsage, k: &Kit, t: &Theme
                         row()
                             .gap(8.0)
                             .child(
-                                text(format_estimated_cost(Some(group.estimated_cost_usd)))
+                                text(format_estimated_cost(group.estimated_cost_usd))
                                     .font(t.body)
                                     .color(t.text_base),
                             )
@@ -700,7 +716,8 @@ pub struct ModelUsageRow {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
-    pub estimated_cost_usd: f64,
+    /// `None` when any usage for this model could not be priced.
+    pub estimated_cost_usd: Option<f64>,
 }
 
 /// Aggregates per-model usage across all tracked thread runtimes, falling back to
@@ -721,7 +738,7 @@ pub fn aggregate_model_usage(s: &AppState, agg: &AggregateUsage) -> Vec<ModelUsa
         input: u64,
         output: u64,
         cached: u64,
-        cost: f64,
+        cost: Option<f64>,
     ) {
         if let Some(&idx) = row_index.get(&(model, provider)) {
             let existing = &mut rows[idx];
@@ -729,9 +746,7 @@ pub fn aggregate_model_usage(s: &AppState, agg: &AggregateUsage) -> Vec<ModelUsa
             existing.input_tokens = existing.input_tokens.saturating_add(input);
             existing.output_tokens = existing.output_tokens.saturating_add(output);
             existing.cached_tokens = existing.cached_tokens.saturating_add(cached);
-            if cost.is_finite() {
-                existing.estimated_cost_usd += cost;
-            }
+            add_cost(&mut existing.estimated_cost_usd, cost);
         } else {
             let idx = rows.len();
             row_index.insert((model, provider), idx);
@@ -742,13 +757,16 @@ pub fn aggregate_model_usage(s: &AppState, agg: &AggregateUsage) -> Vec<ModelUsa
                 input_tokens: input,
                 output_tokens: output,
                 cached_tokens: cached,
-                estimated_cost_usd: if cost.is_finite() { cost } else { 0.0 },
+                estimated_cost_usd: cost.filter(|c| c.is_finite()),
             });
         }
     }
 
     let mut any_thread_models = false;
     for (thread_id, runtime) in &s.thread_runtime_by_id {
+        if runtime.child_session {
+            continue;
+        }
         let Some(usage) = &runtime.usage else {
             continue;
         };
@@ -822,8 +840,8 @@ pub fn aggregate_model_usage(s: &AppState, agg: &AggregateUsage) -> Vec<ModelUsa
     }
 
     rows.sort_by(|a, b| {
-        b.estimated_cost_usd
-            .total_cmp(&a.estimated_cost_usd)
+        cost_rank(b.estimated_cost_usd)
+            .total_cmp(&cost_rank(a.estimated_cost_usd))
             .then_with(|| a.model.cmp(&b.model))
             .then_with(|| a.provider.cmp(&b.provider))
     });
@@ -863,7 +881,7 @@ fn build_models_section(s: &AppState, agg: &AggregateUsage, k: &Kit, t: &ThemeTo
                         format_token_count(cached),
                         if turns == 1 { "" } else { "s" },
                     ))
-                    .control(status_badge(k, t, format_estimated_cost(Some(cost)), Tone::Neutral))
+                    .control(status_badge(k, t, format_estimated_cost(cost), Tone::Neutral))
                     .leading(icon_el).build(k, t));
         }
     }
@@ -880,13 +898,13 @@ fn build_sessions_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
             let has_data = usage.input_tokens > 0
                 || usage.output_tokens > 0
                 || usage.cached_tokens > 0
-                || usage.estimated_cost_usd > 0.0;
+                || usage.estimated_cost_usd.is_some_and(|c| c > 0.0);
             has_data.then_some((thread, usage, rt.last_turn_usage.as_ref()))
         })
         .collect();
     entries.sort_by(|a, b| {
-        b.1.estimated_cost_usd
-            .total_cmp(&a.1.estimated_cost_usd)
+        cost_rank(b.1.estimated_cost_usd)
+            .total_cmp(&cost_rank(a.1.estimated_cost_usd))
             .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
     });
 
@@ -923,7 +941,7 @@ fn build_sessions_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
                 row_builder = row_builder.meta(format!(
                     "Last turn: {} tokens ({})",
                     format_token_count(last.input_tokens.saturating_add(last.output_tokens)),
-                    format_estimated_cost(Some(last.estimated_cost_usd))
+                    format_estimated_cost(last.estimated_cost_usd)
                 ));
             }
             section = section.child(
@@ -931,7 +949,7 @@ fn build_sessions_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
                     .control(status_badge(
                         k,
                         t,
-                        format_estimated_cost(Some(usage.estimated_cost_usd)),
+                        format_estimated_cost(usage.estimated_cost_usd),
                         Tone::Neutral,
                     ))
                     .build(k, t),
@@ -944,7 +962,7 @@ fn build_sessions_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
 fn build_workspaces_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
     let ws_by_id: HashMap<&str, &WorkspaceRecord> =
         s.workspaces.iter().map(|w| (w.id.as_str(), w)).collect();
-    let mut by_ws: BTreeMap<String, (String, usize, u64, u64, f64)> = BTreeMap::new();
+    let mut by_ws: BTreeMap<String, (String, usize, u64, u64, Option<f64>)> = BTreeMap::new();
     for thread in &s.threads {
         let Some(usage) = s
             .thread_runtime_by_id
@@ -970,17 +988,19 @@ fn build_workspaces_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
             };
             by_ws
                 .entry(key.to_string())
-                .or_insert((label, 0, 0, 0, 0.0))
+                .or_insert((label, 0, 0, 0, Some(0.0)))
         };
         entry.1 += 1;
         entry.2 = entry.2.saturating_add(usage.input_tokens);
         entry.3 = entry.3.saturating_add(usage.output_tokens);
-        if usage.estimated_cost_usd.is_finite() {
-            entry.4 += usage.estimated_cost_usd;
-        }
+        add_cost(&mut entry.4, usage.estimated_cost_usd);
     }
     let mut rows: Vec<_> = by_ws.into_values().collect();
-    rows.sort_by(|a, b| b.4.total_cmp(&a.4).then_with(|| a.0.cmp(&b.0)));
+    rows.sort_by(|a, b| {
+        cost_rank(b.4)
+            .total_cmp(&cost_rank(a.4))
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
     let mut section = Section::new()
         .title("By workspace")
@@ -1006,7 +1026,7 @@ fn build_workspaces_section(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
                     .control(status_badge(
                         k,
                         t,
-                        format_estimated_cost(Some(cost)),
+                        format_estimated_cost(cost),
                         Tone::Neutral,
                     ))
                     .build(k, t),

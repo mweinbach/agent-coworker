@@ -874,7 +874,7 @@ fn active_selection_excerpt<'a>(ui: &'a CanvasUiState, doc: &ResolvedCanvasDoc) 
 
 fn submit_canvas_prompt(s: &mut AppState, doc: &ResolvedCanvasDoc) {
     let request = s.chat_ui.canvas.prompt_edit.text.trim().to_string();
-    if request.is_empty() || doc.truncated {
+    if request.is_empty() || doc.truncated || s.pending_canvas_prompt.is_some() {
         return;
     }
     let Some(thread_id) = s.nav.current().active_thread_id.clone() else {
@@ -907,13 +907,13 @@ fn submit_canvas_prompt(s: &mut AppState, doc: &ResolvedCanvasDoc) {
         ThreadBusyPolicy::Queue
     };
 
-    s.chat_ui.canvas.prompt_edit.clear();
-    s.chat_ui.canvas.local_error = None;
-    s.dispatch(Action::Chat(ChatAction::SendMessage {
-        thread_id: Some(thread_id),
+    // The reducer saves unsaved edits first, sends once the save lands, and leaves the
+    // prompt in the field when the document cannot be saved.
+    s.dispatch(Action::Chat(ChatAction::SubmitCanvasEditRequest {
+        thread_id,
+        request,
         text: prompt_xml,
         busy_policy,
-        attachments: Vec::new(),
         references,
     }));
 }
@@ -1106,6 +1106,7 @@ pub fn canvas_pane(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> Option<Subvi
         s.chat_ui.canvas.maximized.hash(&mut h);
         s.chat_ui.canvas.show_formatting_bar.hash(&mut h);
         s.chat_ui.canvas.local_error.hash(&mut h);
+        s.pending_canvas_prompt.is_some().hash(&mut h);
         if view_synced {
             s.chat_ui.canvas.source_edit.anchor.hash(&mut h);
             s.chat_ui.canvas.source_edit.focus.hash(&mut h);
@@ -2256,7 +2257,8 @@ fn build_prompt_footer(
 
     let read_only = doc.truncated || transcript_only || thread.is_none();
     let has_prompt = !s.chat_ui.canvas.prompt_edit.text.trim().is_empty();
-    let can_send = has_prompt && !read_only;
+    let saving_before_send = s.pending_canvas_prompt.is_some();
+    let can_send = has_prompt && !read_only && !saving_before_send;
 
     let placeholder = if doc.truncated {
         "Truncated files are read-only"
@@ -2300,7 +2302,11 @@ fn build_prompt_footer(
         })
         .control_size(ControlSize::Small)
         .label("Send edit request")
-        .help("Send collaborative edit request")
+        .help(if saving_before_send {
+            "Saving your edits before sending"
+        } else {
+            "Send collaborative edit request"
+        })
         .disabled(!can_send)
         .on_press(move |state: &mut AppState| {
             submit_canvas_prompt(state, &doc_send);

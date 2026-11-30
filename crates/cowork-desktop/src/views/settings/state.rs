@@ -252,10 +252,15 @@ pub struct SettingsUiState {
     pub memory_scope_filter: String,
     pub memory_draft_scope: String,
     pub memory_dialog_open: bool,
+    /// Bumped each time the remembered-fact editor opens, so a late save acknowledgement
+    /// can tell whether the editor still shows the draft it saved.
+    pub memory_editor_generation: u64,
     pub memory_editing_key: Option<String>,
     pub memory_delete_confirm_key: Option<String>,
     pub expanded_memory_keys: HashSet<String>,
     pub advanced_memory_dialog_open: bool,
+    /// Bumped each time the memory-file editor opens (see `memory_editor_generation`).
+    pub advanced_memory_editor_generation: u64,
     pub advanced_memory_editing_slug: Option<String>,
     pub advanced_memory_type: String,
     pub advanced_memory_desc_edit: TextEdit,
@@ -288,6 +293,38 @@ pub struct SettingsUiState {
     pub memory_delete_confirm: Option<(String, String)>,
     pub mcp_editing_source: Option<String>,
     pub mcp_delete_confirm: Option<(String, String)>,
+}
+
+impl SettingsUiState {
+    /// Fingerprint of the remembered-fact editor's current draft (identity, scope and text).
+    pub fn memory_editor_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            &self.memory_editing_key,
+            &self.memory_editing_scope,
+            &self.memory_draft_scope,
+            &self.memory_key_edit.text,
+            &self.memory_content_edit.text,
+        )
+            .hash(&mut h);
+        h.finish()
+    }
+
+    /// Fingerprint of the memory-file editor's current draft.
+    pub fn advanced_memory_editor_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            &self.advanced_memory_editing_slug,
+            &self.advanced_memory_type,
+            &self.advanced_memory_key_edit.text,
+            &self.advanced_memory_desc_edit.text,
+            &self.advanced_memory_content_edit.text,
+        )
+            .hash(&mut h);
+        h.finish()
+    }
 }
 
 impl Default for SettingsUiState {
@@ -434,10 +471,12 @@ impl Default for SettingsUiState {
             memory_scope_filter: "all".to_string(),
             memory_draft_scope: "workspace".to_string(),
             memory_dialog_open: false,
+            memory_editor_generation: 0,
             memory_editing_key: None,
             memory_delete_confirm_key: None,
             expanded_memory_keys: HashSet::new(),
             advanced_memory_dialog_open: false,
+            advanced_memory_editor_generation: 0,
             advanced_memory_editing_slug: None,
             advanced_memory_type: "note".to_string(),
             advanced_memory_desc_edit: TextEdit::new(""),

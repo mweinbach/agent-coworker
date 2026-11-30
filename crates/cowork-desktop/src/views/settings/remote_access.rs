@@ -136,7 +136,8 @@ pub fn parse_phone_permissions(raw: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Serializes toggled device permissions cleanly while matching `native::remote_access` patch syntax.
+/// Applies one toggle to a paired device's display permissions string (optimistic UI state;
+/// the server only receives the single changed key).
 pub fn update_phone_permission_string(raw: &str, key: &str, enabled: bool) -> String {
     let trimmed = raw.trim();
     if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(trimmed) {
@@ -238,19 +239,11 @@ fn device_card(device: &TrustedPhoneSummary, k: &Kit, t: &ThemeTokens) -> El {
                 .child(
                     settings_switch(checked, perm_label)
                         .on_toggle(move |s: &mut AppState| {
-                            let raw_perms = s
-                                .remote_access
-                                .trusted_phones
-                                .iter()
-                                .find(|p| p.id == pid)
-                                .map(|p| p.permissions.as_str())
-                                .unwrap_or("");
-                            let next_perms =
-                                update_phone_permission_string(raw_perms, perm_key, !checked);
                             s.dispatch(Action::Settings(
-                                SettingsAction::UpdateTrustedPhonePermissions {
+                                SettingsAction::SetTrustedPhonePermission {
                                     phone_id: pid.clone(),
-                                    permissions: next_perms,
+                                    key: perm_key.to_string(),
+                                    enabled: !checked,
                                 },
                             ));
                         })

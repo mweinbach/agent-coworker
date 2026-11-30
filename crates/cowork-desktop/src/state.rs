@@ -228,6 +228,33 @@ pub enum PendingCanvasTransition {
     OpenDocument { workspace_id: String, path: String },
 }
 
+/// A memory save sent from a Settings editor. The acknowledgement closes the editor only
+/// when it is still the same opening (`editor_generation`) showing the unchanged draft
+/// that was submitted (`draft_fingerprint`); otherwise the user's newer draft stays open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingMemoryEditorSave {
+    pub request_id: u64,
+    pub workspace_id: String,
+    pub editor_generation: u64,
+    pub draft_fingerprint: u64,
+}
+
+/// A Canvas edit request waiting for the draft to reach disk. The prompt names the file
+/// path, so the agent must not start until the edits the user saw are saved.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingCanvasPrompt {
+    pub document_id: String,
+    pub generation: u64,
+    /// Draft revision at submit time; the request is sent once this revision is on disk.
+    pub required_edit_revision: u64,
+    pub thread_id: String,
+    /// The user's request as typed, so the field is cleared only if it still holds it.
+    pub request: String,
+    pub text: String,
+    pub busy_policy: ThreadBusyPolicy,
+    pub references: Vec<TurnReference>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingCanvasRpc {
     pub document_id: String,
@@ -724,6 +751,11 @@ pub struct ThreadRuntime {
     pub hydrating: bool,
     #[serde(default)]
     pub transcript_only: bool,
+    /// Set when hydration identified this runtime as a child/agent session (opened through
+    /// the agent viewer). Its spend is already charged to the parent, so root-session
+    /// aggregates such as the Usage overview skip it.
+    #[serde(default)]
+    pub child_session: bool,
     pub streaming: bool,
     pub active_turn_id: Option<String>,
     pub pending_turn_count: usize,
@@ -763,6 +795,7 @@ impl PartialEq for ThreadRuntime {
         self.hydrated == other.hydrated
             && self.hydrating == other.hydrating
             && self.transcript_only == other.transcript_only
+            && self.child_session == other.child_session
             && self.streaming == other.streaming
             && self.active_turn_id == other.active_turn_id
             && self.pending_turn_count == other.pending_turn_count
@@ -1605,7 +1638,9 @@ pub struct ModelUsageBreakdown {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
-    pub estimated_cost_usd: f64,
+    /// `None` when the server could not price this usage (custom or unpriced model).
+    #[serde(default)]
+    pub estimated_cost_usd: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1614,7 +1649,10 @@ pub struct UsageSummary {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
-    pub estimated_cost_usd: f64,
+    /// `None` when the server reported no estimate (`estimatedTotalCostUsd: null`,
+    /// `costTrackingAvailable: false`); never coerced to a zero cost.
+    #[serde(default)]
+    pub estimated_cost_usd: Option<f64>,
     #[serde(default)]
     pub by_model: HashMap<String, ModelUsageBreakdown>,
 }
@@ -2046,6 +2084,10 @@ pub struct AppState {
     pub ui_scale: f32,
     pub canvas_document: Option<CanvasDocumentSession>,
     pub pending_canvas_transition: Option<PendingCanvasTransition>,
+    pub(crate) pending_canvas_prompt: Option<PendingCanvasPrompt>,
+    /// Saved task-creation draft for a project other than the restored active one; kept
+    /// (and re-saved) until that project is selected.
+    pub(crate) deferred_task_creation_draft: Option<TaskCreationDraftState>,
     pub canvas_discard_confirm: Option<PendingCanvasTransition>,
     pub product_analytics: Option<Value>,
     pub(crate) pending_launchable_open_path: Option<String>,
@@ -2067,8 +2109,8 @@ pub struct AppState {
     pub(crate) pending_task_create_rpc: Option<(u64, String)>,
     pub(crate) pending_agent_profile_upsert_rpc: Option<(u64, String)>,
     pub(crate) pending_mcp_upsert_rpc: Option<(u64, String)>,
-    pub(crate) pending_memory_upsert_rpc: Option<(u64, String)>,
-    pub(crate) pending_advanced_memory_upsert_rpc: Option<(u64, String)>,
+    pub(crate) pending_memory_upsert_rpc: Option<PendingMemoryEditorSave>,
+    pub(crate) pending_advanced_memory_upsert_rpc: Option<PendingMemoryEditorSave>,
     pub(crate) active_file_preview_request_id: Option<String>,
     pub(crate) pending_hydrate_threads_by_rpc_id: HashMap<u64, String>,
     pub(crate) pending_resume_threads_by_rpc_id: HashMap<u64, String>,
@@ -2219,6 +2261,8 @@ impl Default for AppState {
             ui_scale: DEFAULT_UI_SCALE,
             canvas_document: None,
             pending_canvas_transition: None,
+            pending_canvas_prompt: None,
+            deferred_task_creation_draft: None,
             canvas_discard_confirm: None,
             product_analytics: None,
             pending_launchable_open_path: None,
@@ -3974,6 +4018,7 @@ impl AppState {
 
     fn force_close_canvas_document(&mut self) {
         self.pending_canvas_transition = None;
+        self.pending_canvas_prompt = None;
         self.canvas_discard_confirm = None;
         self.chat_ui.canvas.clear();
         let Some(prev) = self.canvas_document.take() else {
@@ -3990,6 +4035,97 @@ impl AppState {
             }),
             false,
         );
+    }
+
+    /// Starts a Canvas edit request. The prompt only names the file path, so any unsaved
+    /// draft is saved first and the request goes out after that save succeeds; when the
+    /// draft cannot be saved the request is not sent and the prompt stays in the field.
+    fn submit_canvas_edit_request(&mut self, mut pending: PendingCanvasPrompt) {
+        if self.pending_canvas_prompt.is_some() {
+            return;
+        }
+        let Some(doc) = self.canvas_document.as_ref() else {
+            self.dispatch_canvas_edit_request(pending);
+            return;
+        };
+        pending.document_id = doc.document_id.clone();
+        pending.generation = doc.generation;
+        pending.required_edit_revision = doc.edit_revision;
+        let dirty = doc.dirty();
+        match &doc.status {
+            CanvasDocumentStatus::Conflict { .. } => {
+                self.chat_ui.canvas.local_error = Some(
+                    "This document changed on disk while it has unsaved edits. Resolve the conflict before asking for edits."
+                        .to_string(),
+                );
+            }
+            CanvasDocumentStatus::LoadError { .. } if dirty => {
+                self.chat_ui.canvas.local_error = Some(
+                    "Your edits are not saved yet. Reload or save the document before asking for edits."
+                        .to_string(),
+                );
+            }
+            CanvasDocumentStatus::Saving | CanvasDocumentStatus::Loading => {
+                // A save (or reopen carrying the draft) is in flight; send once it lands.
+                self.chat_ui.canvas.local_error = None;
+                self.pending_canvas_prompt = Some(pending);
+            }
+            CanvasDocumentStatus::Ready | CanvasDocumentStatus::SaveError { .. } if dirty => {
+                self.chat_ui.canvas.local_error = None;
+                self.pending_canvas_prompt = Some(pending);
+                self.request_canvas_save();
+            }
+            _ => self.dispatch_canvas_edit_request(pending),
+        }
+    }
+
+    /// Sends a waiting Canvas edit request once its draft revision is on disk.
+    fn resume_pending_canvas_prompt(&mut self) {
+        let Some(pending) = self.pending_canvas_prompt.as_ref() else {
+            return;
+        };
+        let Some(doc) = self.canvas_document.as_ref() else {
+            self.pending_canvas_prompt = None;
+            return;
+        };
+        if doc.document_id != pending.document_id || doc.generation != pending.generation {
+            self.pending_canvas_prompt = None;
+            return;
+        }
+        if !matches!(doc.status, CanvasDocumentStatus::Ready) {
+            return;
+        }
+        if doc.dirty() && doc.last_saved_edit_revision < pending.required_edit_revision {
+            self.request_canvas_save();
+            return;
+        }
+        if let Some(pending) = self.pending_canvas_prompt.take() {
+            self.dispatch_canvas_edit_request(pending);
+        }
+    }
+
+    /// Drops a waiting Canvas edit request after its save failed, keeping the prompt text.
+    fn fail_pending_canvas_prompt(&mut self) {
+        if self.pending_canvas_prompt.take().is_some() {
+            self.chat_ui.canvas.local_error = Some(
+                "The document could not be saved, so the edit request was not sent. Fix the save problem and send again."
+                    .to_string(),
+            );
+        }
+    }
+
+    fn dispatch_canvas_edit_request(&mut self, pending: PendingCanvasPrompt) {
+        if self.chat_ui.canvas.prompt_edit.text.trim() == pending.request {
+            self.chat_ui.canvas.prompt_edit.clear();
+        }
+        self.chat_ui.canvas.local_error = None;
+        self.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some(pending.thread_id),
+            text: pending.text,
+            busy_policy: pending.busy_policy,
+            attachments: Vec::new(),
+            references: pending.references,
+        }));
     }
 
     fn request_canvas_save(&mut self) {
@@ -4202,6 +4338,7 @@ impl AppState {
                             self.complete_canvas_transition(transition);
                         }
                     }
+                    self.resume_pending_canvas_prompt();
                 } else {
                     let kind = payload
                         .get("error")
@@ -4223,6 +4360,7 @@ impl AppState {
                             self.complete_canvas_transition(transition);
                         }
                     }
+                    self.fail_pending_canvas_prompt();
                 }
                 true
             }
@@ -4377,6 +4515,7 @@ impl AppState {
                             self.complete_canvas_transition(transition);
                         }
                     }
+                    self.resume_pending_canvas_prompt();
                 } else {
                     let kind = payload
                         .get("error")
@@ -4406,6 +4545,7 @@ impl AppState {
                     if let Some(transition) = self.pending_canvas_transition.take() {
                         self.canvas_discard_confirm = Some(transition);
                     }
+                    self.fail_pending_canvas_prompt();
                 }
                 true
             }
@@ -4432,6 +4572,7 @@ impl AppState {
             if let Some(transition) = self.pending_canvas_transition.take() {
                 self.canvas_discard_confirm = Some(transition);
             }
+            self.fail_pending_canvas_prompt();
         } else if method.ends_with("/open") {
             let still_dirty = doc.dirty();
             if still_dirty {
@@ -4450,6 +4591,7 @@ impl AppState {
                     self.complete_canvas_transition(transition);
                 }
             }
+            self.fail_pending_canvas_prompt();
         }
     }
 
@@ -5458,25 +5600,14 @@ impl AppState {
                     let landing_key = self.landing_composer_key();
                     restored_drafts.entry(landing_key).or_insert(draft);
                 }
-                if !persisted_task_creation_draft.is_empty()
-                    && (persisted_task_creation_draft.workspace_id.is_empty()
-                        || self.active_workspace_id.as_deref()
-                            == Some(persisted_task_creation_draft.workspace_id.as_str()))
-                {
-                    self.shell_ui.task_create_open = true;
-                    self.shell_ui.task_create_title_edit =
-                        TextEdit::new(&persisted_task_creation_draft.title);
-                    self.shell_ui.task_create_objective_edit =
-                        TextEdit::new(&persisted_task_creation_draft.objective);
-                    if !persisted_task_creation_draft
-                        .idempotency_key
-                        .trim()
-                        .is_empty()
-                    {
-                        self.shell_ui.task_create_idempotency_key = Some((
-                            persisted_task_creation_draft.workspace_id.clone(),
-                            persisted_task_creation_draft.idempotency_key.clone(),
-                        ));
+                if !persisted_task_creation_draft.is_empty() {
+                    let target = persisted_task_creation_draft.workspace_id.as_str();
+                    if target.is_empty() || self.active_workspace_id.as_deref() == Some(target) {
+                        self.apply_task_creation_draft(&persisted_task_creation_draft);
+                    } else if self.workspaces.iter().any(|w| w.id == target) {
+                        // The draft belongs to another project: keep it (and keep saving it)
+                        // until that project is selected, instead of dropping it.
+                        self.deferred_task_creation_draft = Some(persisted_task_creation_draft);
                     }
                 }
                 self.composer_drafts = restored_drafts;
@@ -6232,6 +6363,9 @@ impl AppState {
             Action::Task(task) => self.reduce_task(task),
             Action::Settings(settings) => self.reduce_settings(settings),
             Action::Native(native) => self.reduce_native(native),
+        }
+        if self.deferred_task_creation_draft.is_some() {
+            self.restore_deferred_task_creation_draft();
         }
     }
 
@@ -8160,6 +8294,24 @@ impl AppState {
             ChatAction::CancelCanvasTransition => {
                 self.canvas_discard_confirm = None;
                 self.pending_canvas_transition = None;
+            }
+            ChatAction::SubmitCanvasEditRequest {
+                thread_id,
+                request,
+                text,
+                busy_policy,
+                references,
+            } => {
+                self.submit_canvas_edit_request(PendingCanvasPrompt {
+                    document_id: String::new(),
+                    generation: 0,
+                    required_edit_revision: 0,
+                    thread_id,
+                    request,
+                    text,
+                    busy_policy,
+                    references,
+                });
             }
             ChatAction::SendCanvasEditPrompt { prompt } => {
                 if !prompt.trim().is_empty() {
@@ -10159,7 +10311,12 @@ impl AppState {
                 if let Some(request_id) =
                     self.send_ws_typed(&workspace_id, "cowork/memory/upsert", &params, false)
                 {
-                    self.pending_memory_upsert_rpc = Some((request_id, workspace_id));
+                    self.pending_memory_upsert_rpc = Some(PendingMemoryEditorSave {
+                        request_id,
+                        workspace_id,
+                        editor_generation: self.settings_ui.memory_editor_generation,
+                        draft_fingerprint: self.settings_ui.memory_editor_fingerprint(),
+                    });
                 }
             }
             SettingsAction::DeleteScopedMemory {
@@ -10195,7 +10352,12 @@ impl AppState {
                     Value::Object(payload),
                     false,
                 );
-                self.pending_advanced_memory_upsert_rpc = Some((request_id, workspace_id));
+                self.pending_advanced_memory_upsert_rpc = Some(PendingMemoryEditorSave {
+                    request_id,
+                    workspace_id,
+                    editor_generation: self.settings_ui.advanced_memory_editor_generation,
+                    draft_fingerprint: self.settings_ui.advanced_memory_editor_fingerprint(),
+                });
             }
             SettingsAction::DeleteAdvancedMemory { workspace_id, id } => {
                 let cwd = self.workspace_path(&workspace_id);
@@ -10679,9 +10841,10 @@ impl AppState {
             SettingsAction::RefreshRemoteAccess => {
                 self.send_native(NativeCommand::RefreshRemoteAccessTrustedDevices);
             }
-            SettingsAction::UpdateTrustedPhonePermissions {
+            SettingsAction::SetTrustedPhonePermission {
                 phone_id,
-                permissions,
+                key,
+                enabled,
             } => {
                 if let Some(p) = self
                     .remote_access
@@ -10689,11 +10852,17 @@ impl AppState {
                     .iter_mut()
                     .find(|p| p.id == phone_id)
                 {
-                    p.permissions = permissions.clone();
+                    p.permissions =
+                        crate::views::settings::remote_access::update_phone_permission_string(
+                            &p.permissions,
+                            &key,
+                            enabled,
+                        );
                 }
-                self.send_native(NativeCommand::UpdateTrustedPhonePermissions {
+                self.send_native(NativeCommand::SetTrustedPhonePermission {
                     phone_id,
-                    permissions,
+                    key,
+                    enabled,
                 });
             }
             SettingsAction::ForgetTrustedPhone { phone_id } => {
@@ -12848,24 +13017,31 @@ impl AppState {
         };
 
         if method == "cowork/memory/upsert"
-            && self
+            && let Some(pending) = self
                 .pending_memory_upsert_rpc
-                .as_ref()
-                .is_some_and(|(id, _)| *id == request_id)
+                .take_if(|p| p.request_id == request_id)
         {
-            self.pending_memory_upsert_rpc = None;
-            self.settings_ui.memory_dialog_open = false;
-            self.settings_ui.memory_editing_key = None;
+            let unchanged_draft = self.settings_ui.memory_dialog_open
+                && pending.editor_generation == self.settings_ui.memory_editor_generation
+                && pending.draft_fingerprint == self.settings_ui.memory_editor_fingerprint();
+            if unchanged_draft {
+                self.settings_ui.memory_dialog_open = false;
+                self.settings_ui.memory_editing_key = None;
+            }
         }
         if method == "cowork/memory/advanced/upsert"
-            && self
+            && let Some(pending) = self
                 .pending_advanced_memory_upsert_rpc
-                .as_ref()
-                .is_some_and(|(id, _)| *id == request_id)
+                .take_if(|p| p.request_id == request_id)
         {
-            self.pending_advanced_memory_upsert_rpc = None;
-            self.settings_ui.advanced_memory_dialog_open = false;
-            self.settings_ui.advanced_memory_editing_slug = None;
+            let unchanged_draft = self.settings_ui.advanced_memory_dialog_open
+                && pending.editor_generation == self.settings_ui.advanced_memory_editor_generation
+                && pending.draft_fingerprint
+                    == self.settings_ui.advanced_memory_editor_fingerprint();
+            if unchanged_draft {
+                self.settings_ui.advanced_memory_dialog_open = false;
+                self.settings_ui.advanced_memory_editing_slug = None;
+            }
         }
 
         if method == "cowork/session/model/set" {
@@ -13792,7 +13968,7 @@ impl AppState {
             && self
                 .pending_memory_upsert_rpc
                 .as_ref()
-                .is_some_and(|(id, _)| *id == request_id)
+                .is_some_and(|p| p.request_id == request_id)
         {
             self.pending_memory_upsert_rpc = None;
         }
@@ -13800,7 +13976,7 @@ impl AppState {
             && self
                 .pending_advanced_memory_upsert_rpc
                 .as_ref()
-                .is_some_and(|(id, _)| *id == request_id)
+                .is_some_and(|p| p.request_id == request_id)
         {
             self.pending_advanced_memory_upsert_rpc = None;
         }
@@ -14411,6 +14587,9 @@ impl AppState {
         rt.hydrating = false;
         rt.hydrated = true;
         rt.transcript_only = false;
+        if is_agent_session {
+            rt.child_session = true;
+        }
 
         // Guard against out-of-order stale snapshots when live events already advanced `last_event_seq`.
         let stale_snapshot = snap_seq > 0 && rt.last_event_seq > snap_seq;
@@ -16395,6 +16574,41 @@ impl AppState {
         self.flush_persist_state_now();
     }
 
+    /// Loads a saved task-creation draft into the (shared) task form.
+    fn apply_task_creation_draft(&mut self, draft: &TaskCreationDraftState) {
+        self.shell_ui.task_create_open = true;
+        self.shell_ui.task_create_title_edit = TextEdit::new(&draft.title);
+        self.shell_ui.task_create_objective_edit = TextEdit::new(&draft.objective);
+        if !draft.idempotency_key.trim().is_empty() {
+            self.shell_ui.task_create_idempotency_key =
+                Some((draft.workspace_id.clone(), draft.idempotency_key.clone()));
+        }
+    }
+
+    /// Restores a draft saved for another project once that project becomes active, as long
+    /// as the task form is not already holding a different draft.
+    fn restore_deferred_task_creation_draft(&mut self) {
+        let Some(draft) = self.deferred_task_creation_draft.as_ref() else {
+            return;
+        };
+        if self.active_workspace_id.as_deref() != Some(draft.workspace_id.as_str()) {
+            return;
+        }
+        let form_empty = self.shell_ui.task_create_title_edit.text.trim().is_empty()
+            && self
+                .shell_ui
+                .task_create_objective_edit
+                .text
+                .trim()
+                .is_empty();
+        if !form_empty {
+            return;
+        }
+        if let Some(draft) = self.deferred_task_creation_draft.take() {
+            self.apply_task_creation_draft(&draft);
+        }
+    }
+
     fn current_task_creation_draft(&self) -> TaskCreationDraftState {
         let title = self.shell_ui.task_create_title_edit.text.trim().to_owned();
         let objective = self
@@ -16419,10 +16633,12 @@ impl AppState {
             objective,
             idempotency_key,
         };
-        if draft.is_empty() {
-            TaskCreationDraftState::default()
-        } else {
+        if !draft.is_empty() {
             draft
+        } else if let Some(deferred) = self.deferred_task_creation_draft.as_ref() {
+            deferred.clone()
+        } else {
+            TaskCreationDraftState::default()
         }
     }
 
@@ -17553,41 +17769,38 @@ fn parse_usage_summary(val: &Value) -> UsageSummary {
             } else {
                 format!("{provider}:{model}")
             };
-            by_model.insert(
-                key,
-                ModelUsageBreakdown {
-                    provider,
-                    model,
-                    turns: item.get("turns").and_then(Value::as_u64).unwrap_or(0) as usize,
-                    input_tokens: item
-                        .get("totalPromptTokens")
-                        .or_else(|| item.get("promptTokens"))
-                        .or_else(|| item.get("inputTokens"))
-                        .or_else(|| item.get("input_tokens"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                    output_tokens: item
-                        .get("totalCompletionTokens")
-                        .or_else(|| item.get("completionTokens"))
-                        .or_else(|| item.get("outputTokens"))
-                        .or_else(|| item.get("output_tokens"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                    cached_tokens: item
-                        .get("totalCachedPromptTokens")
-                        .or_else(|| item.get("cachedPromptTokens"))
-                        .or_else(|| item.get("cachedTokens"))
-                        .or_else(|| item.get("cached_tokens"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                    estimated_cost_usd: item
-                        .get("estimatedTotalCostUsd")
-                        .or_else(|| item.get("estimatedCostUsd"))
-                        .or_else(|| item.get("costUsd"))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0),
-                },
+            let mut breakdown = ModelUsageBreakdown {
+                provider,
+                model,
+                turns: item.get("turns").and_then(Value::as_u64).unwrap_or(0) as usize,
+                input_tokens: item
+                    .get("totalPromptTokens")
+                    .or_else(|| item.get("promptTokens"))
+                    .or_else(|| item.get("inputTokens"))
+                    .or_else(|| item.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                output_tokens: item
+                    .get("totalCompletionTokens")
+                    .or_else(|| item.get("completionTokens"))
+                    .or_else(|| item.get("outputTokens"))
+                    .or_else(|| item.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cached_tokens: item
+                    .get("totalCachedPromptTokens")
+                    .or_else(|| item.get("cachedPromptTokens"))
+                    .or_else(|| item.get("cachedTokens"))
+                    .or_else(|| item.get("cached_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                estimated_cost_usd: None,
+            };
+            breakdown.estimated_cost_usd = parse_estimated_cost_usd(
+                item,
+                breakdown.input_tokens > 0 || breakdown.output_tokens > 0,
             );
+            by_model.insert(key, breakdown);
         }
     } else if let Some(obj) = val.get("byModel").and_then(Value::as_object) {
         for (k, item) in obj {
@@ -17597,7 +17810,7 @@ fn parse_usage_summary(val: &Value) -> UsageSummary {
         }
     }
 
-    UsageSummary {
+    let mut summary = UsageSummary {
         input_tokens: val
             .get("totalPromptTokens")
             .or_else(|| val.get("promptTokens"))
@@ -17619,13 +17832,31 @@ fn parse_usage_summary(val: &Value) -> UsageSummary {
             .or_else(|| val.get("cached_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
-        estimated_cost_usd: val
-            .get("estimatedTotalCostUsd")
-            .or_else(|| val.get("estimatedCostUsd"))
-            .or_else(|| val.get("costUsd"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
+        estimated_cost_usd: None,
         by_model,
+    };
+    summary.estimated_cost_usd =
+        parse_estimated_cost_usd(val, summary.input_tokens > 0 || summary.output_tokens > 0);
+    summary
+}
+
+/// Reads a usage payload's USD estimate. The server sends `null` (with
+/// `costTrackingAvailable: false`) or omits the field when it cannot price the usage; that
+/// stays `None` so the UI shows the cost as unavailable instead of `$0.00`. Usage with no
+/// tokens at all has nothing to price and reads as zero.
+fn parse_estimated_cost_usd(val: &Value, has_tokens: bool) -> Option<f64> {
+    let estimate = val
+        .get("estimatedTotalCostUsd")
+        .or_else(|| val.get("estimatedCostUsd"))
+        .or_else(|| val.get("costUsd"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let tracking_unavailable =
+        val.get("costTrackingAvailable").and_then(Value::as_bool) == Some(false);
+    match estimate {
+        Some(v) if !tracking_unavailable => Some(v),
+        _ if !has_tokens => Some(0.0),
+        _ => None,
     }
 }
 
@@ -19431,7 +19662,8 @@ fn format_agent_usage_label(val: &Value) -> Option<String> {
     }
     let summary = parse_usage_summary(val);
     let total_tokens = summary.input_tokens.saturating_add(summary.output_tokens);
-    let cost = summary.estimated_cost_usd;
+    // An unpriced estimate is left out of the label rather than shown as `$0`.
+    let cost = summary.estimated_cost_usd.unwrap_or(0.0);
     if total_tokens == 0 && cost <= 0.0 {
         return None;
     }
@@ -20549,7 +20781,7 @@ mod tests {
         assert_eq!(last_turn.input_tokens, 1200);
         assert_eq!(last_turn.output_tokens, 300);
         assert_eq!(last_turn.cached_tokens, 400);
-        assert!((last_turn.estimated_cost_usd - 0.012).abs() < 1e-9);
+        assert!((last_turn.estimated_cost_usd.unwrap() - 0.012).abs() < 1e-9);
 
         state.apply_store_event(StoreEvent::WsNotification {
             workspace_id: "ws-1".to_string(),
@@ -20583,6 +20815,41 @@ mod tests {
         let model = total.by_model.get("openai:gpt-5.4").unwrap();
         assert_eq!(model.turns, 3);
         assert_eq!(model.input_tokens, 5000);
+        assert_eq!(model.estimated_cost_usd, Some(0.085));
+
+        // An unpriced (custom) model reports a null estimate; it must stay unknown, not $0.
+        state.apply_store_event(StoreEvent::WsNotification {
+            workspace_id: "ws-1".to_string(),
+            method: "cowork/session/usage".to_string(),
+            params: json!({
+                "type": "session_usage",
+                "sessionId": "th-unpriced",
+                "usage": {
+                    "totalPromptTokens": 900,
+                    "totalCompletionTokens": 100,
+                    "estimatedTotalCostUsd": null,
+                    "costTrackingAvailable": false,
+                    "byModel": [{
+                        "provider": "lmstudio",
+                        "model": "local-model",
+                        "turns": 1,
+                        "totalPromptTokens": 900,
+                        "totalCompletionTokens": 100,
+                        "estimatedCostUsd": null
+                    }]
+                }
+            }),
+        });
+        let unpriced = state.thread_runtime_by_id["th-unpriced"]
+            .usage
+            .as_ref()
+            .unwrap();
+        assert_eq!(unpriced.estimated_cost_usd, None);
+        assert_eq!(
+            unpriced.by_model["lmstudio:local-model"].estimated_cost_usd,
+            None
+        );
+        state.thread_runtime_by_id.remove("th-unpriced");
 
         state.apply_store_event(StoreEvent::UpdaterChanged(UpdaterState {
             status: "downloading".to_string(),
@@ -25095,6 +25362,198 @@ mod tests {
     }
 
     #[test]
+    fn task_draft_for_another_project_survives_restore_and_returns_when_selected() {
+        let mut state = AppState::default();
+        let draft = TaskCreationDraftState {
+            workspace_id: "ws-a".to_string(),
+            title: "Audit migrations".to_string(),
+            objective: "Check every persisted field".to_string(),
+            idempotency_key: "key-a".to_string(),
+        };
+        let persisted = PersistedDesktopState {
+            workspaces: vec![
+                WorkspaceRecord::new("ws-a", "Alpha", "/tmp/alpha", 1),
+                WorkspaceRecord::new("ws-b", "Beta", "/tmp/beta", 2),
+            ],
+            active_workspace_id: Some("ws-b".to_string()),
+            task_creation_draft: draft.clone(),
+            ..PersistedDesktopState::default()
+        };
+        state.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(persisted),
+            is_packaged: false,
+            system_dark: None,
+        });
+        assert_eq!(state.active_workspace_id.as_deref(), Some("ws-b"));
+        // Not shown in project B's form...
+        assert!(state.shell_ui.task_create_title_edit.text.is_empty());
+        // ...but the next save keeps it instead of overwriting it with the empty form.
+        assert_eq!(state.current_task_creation_draft(), draft);
+
+        state.dispatch(Action::Navigate(NavAction::SelectWorkspace(
+            "ws-a".to_string(),
+        )));
+        assert_eq!(state.active_workspace_id.as_deref(), Some("ws-a"));
+        assert!(state.shell_ui.task_create_open);
+        assert_eq!(
+            state.shell_ui.task_create_title_edit.text,
+            "Audit migrations"
+        );
+        assert_eq!(
+            state.shell_ui.task_create_objective_edit.text,
+            "Check every persisted field"
+        );
+        assert_eq!(
+            state.shell_ui.task_create_idempotency_key,
+            Some(("ws-a".to_string(), "key-a".to_string()))
+        );
+        assert!(state.deferred_task_creation_draft.is_none());
+        assert_eq!(state.current_task_creation_draft(), draft);
+    }
+
+    fn canvas_test_state(status: CanvasDocumentStatus, draft: &str) -> AppState {
+        let mut state = AppState {
+            now_secs: 10.0,
+            canvas_document: Some(CanvasDocumentSession {
+                workspace_id: "ws-1".to_string(),
+                document_id: "doc-1".to_string(),
+                generation: 1,
+                path: "notes.md".to_string(),
+                disk_content: "A".to_string(),
+                draft_content: draft.to_string(),
+                edit_revision: 1,
+                last_saved_edit_revision: 0,
+                truncated: false,
+                revision: None,
+                status,
+                last_saved_at_secs: None,
+                dirty_since_secs: Some(9.0),
+                last_poll_secs: 10.0,
+            }),
+            ..AppState::default()
+        };
+        // A draft thread queues sent messages, which makes a dispatched request observable.
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            draft: true,
+            ..ThreadRecord::default()
+        });
+        state.chat_ui.canvas.prompt_edit = TextEdit::new("tighten the intro");
+        state
+    }
+
+    fn submit_canvas_request(state: &mut AppState) {
+        state.dispatch(Action::Chat(ChatAction::SubmitCanvasEditRequest {
+            thread_id: "th-1".to_string(),
+            request: "tighten the intro".to_string(),
+            text: "<canvas>notes.md</canvas> tighten the intro".to_string(),
+            busy_policy: ThreadBusyPolicy::Queue,
+            references: Vec::new(),
+        }));
+    }
+
+    fn canvas_request_sent(state: &AppState) -> bool {
+        state
+            .pending_thread_messages
+            .get("th-1")
+            .is_some_and(|q| q.iter().any(|m| m.text.contains("tighten the intro")))
+    }
+
+    fn last_canvas_save_rpc(state: &AppState) -> u64 {
+        state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "cowork/workspace/document/save" => Some(*request_id),
+                _ => None,
+            })
+            .expect("canvas save rpc")
+    }
+
+    #[test]
+    fn canvas_edit_request_waits_for_unsaved_draft_to_save() {
+        let mut state = canvas_test_state(CanvasDocumentStatus::Ready, "B");
+        submit_canvas_request(&mut state);
+
+        // The agent would read the stale file, so nothing is sent until the draft is saved.
+        assert!(!canvas_request_sent(&state));
+        assert!(matches!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Saving
+        ));
+        assert_eq!(state.chat_ui.canvas.prompt_edit.text, "tighten the intro");
+
+        let save_rpc = last_canvas_save_rpc(&state);
+        state.apply_canvas_rpc_response(
+            save_rpc,
+            "cowork/workspace/document/save",
+            &json!({ "ok": true, "documentId": "doc-1", "generation": 1, "editRevision": 1, "status": "saved" }),
+        );
+        assert!(canvas_request_sent(&state));
+        assert!(state.pending_canvas_prompt.is_none());
+        assert!(state.chat_ui.canvas.prompt_edit.text.is_empty());
+    }
+
+    #[test]
+    fn canvas_edit_request_is_kept_when_the_flush_save_fails() {
+        let mut state = canvas_test_state(CanvasDocumentStatus::Ready, "B");
+        submit_canvas_request(&mut state);
+        let save_rpc = last_canvas_save_rpc(&state);
+        state.apply_canvas_rpc_response(
+            save_rpc,
+            "cowork/workspace/document/save",
+            &json!({
+                "ok": false,
+                "documentId": "doc-1",
+                "generation": 1,
+                "error": { "kind": "conflict", "message": "changed on disk" }
+            }),
+        );
+        assert!(!canvas_request_sent(&state));
+        assert!(state.pending_canvas_prompt.is_none());
+        assert_eq!(state.chat_ui.canvas.prompt_edit.text, "tighten the intro");
+        assert!(state.chat_ui.canvas.local_error.is_some());
+
+        // While the conflict stands, a new attempt is refused outright.
+        submit_canvas_request(&mut state);
+        assert!(!canvas_request_sent(&state));
+        assert!(state.pending_canvas_prompt.is_none());
+    }
+
+    #[test]
+    fn canvas_edit_request_retries_a_failed_save_and_sends_clean_documents_immediately() {
+        let mut state = canvas_test_state(
+            CanvasDocumentStatus::SaveError {
+                kind: None,
+                message: "disk full".to_string(),
+            },
+            "B",
+        );
+        submit_canvas_request(&mut state);
+        assert!(
+            !canvas_request_sent(&state),
+            "a failed save must be retried first"
+        );
+        let save_rpc = last_canvas_save_rpc(&state);
+        state.apply_canvas_rpc_response(
+            save_rpc,
+            "cowork/workspace/document/save",
+            &json!({ "ok": true, "documentId": "doc-1", "generation": 1, "editRevision": 1, "status": "saved" }),
+        );
+        assert!(canvas_request_sent(&state));
+
+        // Nothing unsaved: the request goes out right away.
+        let mut clean = canvas_test_state(CanvasDocumentStatus::Ready, "A");
+        submit_canvas_request(&mut clean);
+        assert!(canvas_request_sent(&clean));
+    }
+
+    #[test]
     fn canvas_save_advances_disk_baseline_when_user_undoes_while_save_in_flight() {
         let mut state = AppState {
             now_secs: 10.0,
@@ -26947,6 +27406,11 @@ mod tests {
                     "parentSessionId": "th-parent",
                     "title": "Researcher",
                     "lastEventSeq": 4,
+                    "sessionUsage": {
+                        "totalPromptTokens": 800,
+                        "totalCompletionTokens": 200,
+                        "estimatedTotalCostUsd": 0.04
+                    },
                     "feed": [
                         {
                             "id": "m-child-1",
@@ -26967,6 +27431,15 @@ mod tests {
             .expect("child runtime");
         assert!(child_rt.hydrated);
         assert_eq!(child_rt.feed.len(), 1);
+        // The child keeps its identity, so its usage (already charged to the parent) stays
+        // out of the Usage overview's root-session totals.
+        assert!(child_rt.child_session);
+        assert!(child_rt.usage.is_some());
+        let agg = crate::views::settings::usage::aggregate_usage(&state);
+        assert!(
+            !agg.has_usage,
+            "child usage must not be summed into the overview"
+        );
         assert!(
             state
                 .services
@@ -28386,7 +28859,7 @@ mod tests {
         let scoped_rpc = state
             .pending_memory_upsert_rpc
             .as_ref()
-            .map(|(id, _)| *id)
+            .map(|p| p.request_id)
             .expect("scoped upsert should be correlated");
 
         state.apply_ws_response(
@@ -28415,7 +28888,7 @@ mod tests {
         let scoped_retry = state
             .pending_memory_upsert_rpc
             .as_ref()
-            .map(|(id, _)| *id)
+            .map(|p| p.request_id)
             .expect("scoped retry should be correlated");
         state.apply_ws_response(
             "ws-a",
@@ -28445,7 +28918,7 @@ mod tests {
         let advanced_rpc = state
             .pending_advanced_memory_upsert_rpc
             .as_ref()
-            .map(|(id, _)| *id)
+            .map(|p| p.request_id)
             .expect("advanced upsert should be correlated");
         state.apply_ws_response(
             "ws-a",
@@ -28462,6 +28935,98 @@ mod tests {
             state.settings_ui.advanced_memory_editing_slug.as_deref(),
             Some("guide-a")
         );
+    }
+
+    #[test]
+    fn late_memory_save_acks_close_only_the_unchanged_originating_editor() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-a", "Project A", "/tmp/a", 1));
+        let open_fact = |state: &mut AppState, key: &str, content: &str| {
+            state.settings_ui.memory_dialog_open = true;
+            state.settings_ui.memory_editor_generation += 1;
+            state.settings_ui.memory_editing_key = Some(key.to_string());
+            state.settings_ui.memory_key_edit = TextEdit::new(key);
+            state.settings_ui.memory_content_edit = TextEdit::new(content);
+        };
+        let save_fact = |state: &mut AppState| -> u64 {
+            state.dispatch(Action::Settings(SettingsAction::UpsertScopedMemory {
+                workspace_id: "ws-a".to_string(),
+                scope: "workspace".to_string(),
+                id: state.settings_ui.memory_editing_key.clone(),
+                content: state.settings_ui.memory_content_edit.text.clone(),
+                mode: Some("upsert".to_string()),
+            }));
+            state.pending_memory_upsert_rpc.as_ref().unwrap().request_id
+        };
+        let ack = |state: &mut AppState, rpc: u64, method: &str| {
+            state.apply_ws_response("ws-a", rpc, method, Ok(json!({ "ok": true })));
+        };
+
+        // Save fact A, cancel, then open fact B and start typing before A's ack arrives.
+        open_fact(&mut state, "fact-a", "Alpha");
+        let rpc_a = save_fact(&mut state);
+        state.settings_ui.memory_dialog_open = false;
+        open_fact(&mut state, "fact-b", "Beta draft");
+        ack(&mut state, rpc_a, "cowork/memory/upsert");
+        assert!(
+            state.settings_ui.memory_dialog_open,
+            "B's editor must stay open"
+        );
+        assert_eq!(
+            state.settings_ui.memory_editing_key.as_deref(),
+            Some("fact-b")
+        );
+        assert_eq!(state.settings_ui.memory_content_edit.text, "Beta draft");
+        assert!(state.pending_memory_upsert_rpc.is_none());
+
+        // Editing the same draft after submitting keeps it open on the ack too.
+        let rpc_b = save_fact(&mut state);
+        state.settings_ui.memory_content_edit = TextEdit::new("Beta draft, revised");
+        ack(&mut state, rpc_b, "cowork/memory/upsert");
+        assert!(state.settings_ui.memory_dialog_open);
+        assert_eq!(
+            state.settings_ui.memory_content_edit.text,
+            "Beta draft, revised"
+        );
+
+        // An unchanged draft closes when its own save is acknowledged.
+        let rpc_b2 = save_fact(&mut state);
+        ack(&mut state, rpc_b2, "cowork/memory/upsert");
+        assert!(!state.settings_ui.memory_dialog_open);
+        assert!(state.settings_ui.memory_editing_key.is_none());
+
+        // Same rules for memory files.
+        let save_guide = |state: &mut AppState| -> u64 {
+            state.dispatch(Action::Settings(SettingsAction::UpsertAdvancedMemory {
+                workspace_id: "ws-a".to_string(),
+                entry: json!({ "slug": "guide-a", "name": "Guide A", "body": "body" }),
+            }));
+            state
+                .pending_advanced_memory_upsert_rpc
+                .as_ref()
+                .unwrap()
+                .request_id
+        };
+        state.settings_ui.advanced_memory_dialog_open = true;
+        state.settings_ui.advanced_memory_editor_generation += 1;
+        state.settings_ui.advanced_memory_editing_slug = Some("guide-a".to_string());
+        let rpc_guide = save_guide(&mut state);
+        // Reopen the editor (Add memory) before the ack: a new editor generation.
+        state.settings_ui.advanced_memory_editor_generation += 1;
+        state.settings_ui.advanced_memory_editing_slug = None;
+        state.settings_ui.advanced_memory_content_edit = TextEdit::new("new note");
+        ack(&mut state, rpc_guide, "cowork/memory/advanced/upsert");
+        assert!(state.settings_ui.advanced_memory_dialog_open);
+        assert_eq!(
+            state.settings_ui.advanced_memory_content_edit.text,
+            "new note"
+        );
+
+        let rpc_note = save_guide(&mut state);
+        ack(&mut state, rpc_note, "cowork/memory/advanced/upsert");
+        assert!(!state.settings_ui.advanced_memory_dialog_open);
     }
 
     #[test]

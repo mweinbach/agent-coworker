@@ -18,6 +18,7 @@ use super::local_logs::{LocalLogFileName, LocalLogLevel, LocalLogger};
 use super::security::{WorkspaceRootsController, is_temporarily_unavailable_fs_error};
 use super::validation::{assert_direction, assert_safe_id, assert_within_transcripts_dir};
 use crate::actions::SidebarSectionKey;
+use crate::motion::MotionStyle;
 use crate::state::{
     ComposerDraft, DesktopSettings, OnboardingState, PersistedDesktopState,
     PrivacyTelemetrySettings, ReasoningEffortValue, TaskCreationDraftState, ThreadBusyPolicy,
@@ -1422,6 +1423,10 @@ pub fn merge_core_snapshot_into_document(base: Value, snapshot: &PersistedDeskto
         Value::String(snapshot.settings.accent_palette.id().to_string()),
     );
     ds.insert(
+        "motionStyle".to_string(),
+        Value::String(snapshot.settings.motion_style.id().to_string()),
+    );
+    ds.insert(
         "reducedTransparency".to_string(),
         json!(snapshot.settings.reduced_transparency),
     );
@@ -2152,6 +2157,10 @@ fn parse_accent_palette_value(raw: Option<&Value>) -> Option<AccentPalette> {
     raw.and_then(Value::as_str).and_then(AccentPalette::parse)
 }
 
+fn parse_motion_style_value(raw: Option<&Value>) -> Option<MotionStyle> {
+    raw.and_then(Value::as_str).and_then(MotionStyle::parse)
+}
+
 fn sanitize_desktop_settings(
     raw: Option<&Value>,
     fallback_theme: Option<ThemePreference>,
@@ -2204,6 +2213,12 @@ fn sanitize_desktop_settings(
     map.insert(
         "accentPalette".to_string(),
         Value::String(accent_palette.id().to_string()),
+    );
+    let motion_style =
+        parse_motion_style_value(map.get("motionStyle")).unwrap_or(defaults.motion_style);
+    map.insert(
+        "motionStyle".to_string(),
+        Value::String(motion_style.id().to_string()),
     );
 
     map.insert(
@@ -2460,6 +2475,9 @@ fn core_desktop_settings_from_document(obj: &Map<String, Value>) -> DesktopSetti
         }
         if let Some(palette) = parse_accent_palette_value(ds.get("accentPalette")) {
             settings.accent_palette = palette;
+        }
+        if let Some(style) = parse_motion_style_value(ds.get("motionStyle")) {
+            settings.motion_style = style;
         }
         if let Some(v) = ds.get("reducedTransparency").and_then(Value::as_bool) {
             settings.reduced_transparency = v;
@@ -3838,6 +3856,52 @@ mod tests {
         assert_eq!(after_arr.len(), 1);
         assert_eq!(after_arr[0]["id"], "th-task");
         assert!(after_prune["activeThreadId"].is_null());
+    }
+
+    #[test]
+    fn roundtrips_and_sanitizes_desktop_motion_style() {
+        let tmp = tempdir().unwrap();
+        let service = PersistenceService::new(tmp.path().join("Cowork"), None, true, None);
+
+        for style in MotionStyle::ALL {
+            let mut snapshot = PersistedDesktopState::default();
+            snapshot.settings.motion_style = style;
+            let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+            assert_eq!(saved["desktopSettings"]["motionStyle"], style.id());
+            assert_eq!(
+                service.load_core_state().unwrap().settings.motion_style,
+                style
+            );
+        }
+
+        // Aliases normalize; unknown or missing values (legacy documents) fall back to default.
+        let mut alias_doc = service.load_state_value().unwrap();
+        alias_doc["desktopSettings"]["motionStyle"] = json!(" Calm ");
+        let saved_alias = service.save_state_value(alias_doc).unwrap();
+        assert_eq!(saved_alias["desktopSettings"]["motionStyle"], "standard");
+        assert_eq!(
+            service.load_core_state().unwrap().settings.motion_style,
+            MotionStyle::Standard
+        );
+
+        let mut invalid_doc = service.load_state_value().unwrap();
+        invalid_doc["desktopSettings"]["motionStyle"] = json!("wobbly");
+        let saved_invalid = service.save_state_value(invalid_doc).unwrap();
+        assert_eq!(
+            saved_invalid["desktopSettings"]["motionStyle"],
+            MotionStyle::default().id()
+        );
+
+        let mut legacy_doc = service.load_state_value().unwrap();
+        legacy_doc["desktopSettings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("motionStyle");
+        service.save_state_value(legacy_doc).unwrap();
+        assert_eq!(
+            service.load_core_state().unwrap().settings.motion_style,
+            MotionStyle::default()
+        );
     }
 
     #[test]

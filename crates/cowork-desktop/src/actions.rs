@@ -262,6 +262,15 @@ pub enum ChatAction {
     SendCanvasEditPrompt {
         prompt: String,
     },
+    /// Collaborative Canvas edit request from the document footer. The reducer saves any
+    /// unsaved draft first and sends `text` only once that save succeeds.
+    SubmitCanvasEditRequest {
+        thread_id: String,
+        request: String,
+        text: String,
+        busy_policy: ThreadBusyPolicy,
+        references: Vec<TurnReference>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -634,9 +643,12 @@ pub enum SettingsAction {
     SetRemoteAccessEnabled(bool),
     RotateRemoteAccessSession,
     RefreshRemoteAccess,
-    UpdateTrustedPhonePermissions {
+    /// Flips one permission on a paired phone. Only `key` is sent to the server, so a
+    /// toggle never re-sends (and re-grants) permissions it did not touch.
+    SetTrustedPhonePermission {
         phone_id: String,
-        permissions: String,
+        key: String,
+        enabled: bool,
     },
     UpdatePrivacyTelemetry(PrivacyTelemetrySettings),
     RefreshTelemetryStatus,
@@ -920,9 +932,11 @@ pub enum NativeCommand {
     SetRemoteAccessEnabled(bool),
     RotateRemoteAccessSession,
     RefreshRemoteAccessTrustedDevices,
-    UpdateTrustedPhonePermissions {
+    /// One-key permission patch for a paired phone, applied in dispatch order.
+    SetTrustedPhonePermission {
         phone_id: String,
-        permissions: String,
+        key: String,
+        enabled: bool,
     },
     ForgetTrustedPhone(String),
     RevokeAllTrustedPhones,

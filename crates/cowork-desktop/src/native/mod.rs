@@ -1880,15 +1880,16 @@ impl NativeWorkerContext {
                     remote.refresh_trusted_devices().await;
                 });
             }
-            NativeCommand::UpdateTrustedPhonePermissions {
+            NativeCommand::SetTrustedPhonePermission {
                 phone_id,
-                permissions,
+                key,
+                enabled,
             } => {
                 let remote = self.remote_access.clone();
+                // Queue synchronously so changes keep dispatch order; the task only drains.
+                remote.queue_trusted_phone_permission(&phone_id, &key, enabled);
                 tokio::spawn(async move {
-                    remote
-                        .update_trusted_phone_permissions(&phone_id, &permissions)
-                        .await;
+                    remote.apply_next_trusted_phone_permission().await;
                 });
             }
             NativeCommand::ForgetTrustedPhone(phone_id) => {

@@ -17,7 +17,7 @@ use crate::views::base::{
     Tone, ToolbarButton, danger_button, ghost_button, hairline, quiet_button, soft_badge,
 };
 use crate::views::shell::helpers::{
-    COMPACT_BREAKPOINT, NARROW_BREAKPOINT, format_cost_usd, format_tokens,
+    COMPACT_BREAKPOINT, NARROW_BREAKPOINT, format_estimated_cost_usd, format_tokens,
 };
 use crate::views::shell::icons;
 use crate::views::shell::split_frame::ShellToolbar;
@@ -388,7 +388,7 @@ fn build_usage_popover(
     layer: &mut Vec<El>,
 ) -> El {
     let total_tokens = usage.input_tokens + usage.output_tokens;
-    let cost = format_cost_usd(usage.estimated_cost_usd);
+    let cost = format_estimated_cost_usd(usage.estimated_cost_usd);
     let label = if rt.usage_hard_cap_reached {
         format!("{cost} · {} tok · Cap", format_tokens(total_tokens))
     } else {
@@ -431,7 +431,7 @@ fn build_usage_popover(
             ))
             .child(usage_row(
                 "Estimated cost",
-                format_cost_usd(usage.estimated_cost_usd),
+                format_estimated_cost_usd(usage.estimated_cost_usd),
                 t,
             ));
 
@@ -440,7 +440,7 @@ fn build_usage_popover(
                 "Last turn",
                 format!(
                     "{} · {} in / {} out",
-                    format_cost_usd(last_turn.estimated_cost_usd),
+                    format_estimated_cost_usd(last_turn.estimated_cost_usd),
                     format_tokens(last_turn.input_tokens),
                     format_tokens(last_turn.output_tokens),
                 ),
@@ -452,7 +452,8 @@ fn build_usage_popover(
             let mut details = usage.by_model.values().collect::<Vec<_>>();
             details.sort_by(|a, b| {
                 b.estimated_cost_usd
-                    .total_cmp(&a.estimated_cost_usd)
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.estimated_cost_usd.unwrap_or(-1.0))
                     .then_with(|| a.model.cmp(&b.model))
             });
 
@@ -494,7 +495,7 @@ fn build_usage_popover(
                             .child(
                                 text(format!(
                                     "{} · {}t",
-                                    format_cost_usd(entry.estimated_cost_usd),
+                                    format_estimated_cost_usd(entry.estimated_cost_usd),
                                     entry.turns.max(1)
                                 ))
                                 .font(t.caption)

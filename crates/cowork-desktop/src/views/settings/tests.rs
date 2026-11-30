@@ -190,7 +190,7 @@ fn usage_formatting_and_aggregation_sum_threads_and_fallback_summary() {
             input_tokens: 1_000,
             output_tokens: 500,
             cached_tokens: 200,
-            estimated_cost_usd: 0.12,
+            estimated_cost_usd: Some(0.12),
             ..Default::default()
         }),
         ..Default::default()
@@ -223,7 +223,7 @@ fn usage_formatting_and_aggregation_sum_threads_and_fallback_summary() {
                 input_tokens: 2_000,
                 output_tokens: 1_000,
                 cached_tokens: 300,
-                estimated_cost_usd: 0.25,
+                estimated_cost_usd: Some(0.25),
                 ..Default::default()
             }),
             ..Default::default()
@@ -236,7 +236,7 @@ fn usage_formatting_and_aggregation_sum_threads_and_fallback_summary() {
                 input_tokens: 4_000,
                 output_tokens: 2_000,
                 cached_tokens: 0,
-                estimated_cost_usd: 0.50,
+                estimated_cost_usd: Some(0.50),
                 ..Default::default()
             }),
             ..Default::default()
@@ -250,6 +250,106 @@ fn usage_formatting_and_aggregation_sum_threads_and_fallback_summary() {
     assert_eq!(agg.providers[0].provider, "openai");
     assert_eq!(agg.providers[1].provider, "anthropic");
     assert_eq!(agg.total_models(), 2);
+}
+
+fn usage_with_cost(input: u64, cost: Option<f64>) -> UsageSummary {
+    UsageSummary {
+        input_tokens: input,
+        output_tokens: input / 2,
+        estimated_cost_usd: cost,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn aggregate_usage_skips_child_sessions_already_charged_to_the_parent() {
+    let mut state = AppState::default();
+    state.threads.push(ThreadRecord {
+        id: "th-parent".to_string(),
+        workspace_id: "ws1".to_string(),
+        provider: Some("openai".to_string()),
+        ..Default::default()
+    });
+    // The parent's usage already includes the workflow child's spend.
+    state.thread_runtime_by_id.insert(
+        "th-parent".to_string(),
+        ThreadRuntime {
+            usage: Some(usage_with_cost(3_000, Some(0.30))),
+            ..Default::default()
+        },
+    );
+    let before = aggregate_usage(&state);
+
+    // Opening the child's transcript hydrates it into the runtime map.
+    state.thread_runtime_by_id.insert(
+        "agent-child".to_string(),
+        ThreadRuntime {
+            child_session: true,
+            usage: Some(usage_with_cost(1_000, Some(0.10))),
+            ..Default::default()
+        },
+    );
+    let after = aggregate_usage(&state);
+    assert_eq!(
+        after, before,
+        "inspecting a child transcript must not add spend"
+    );
+    assert_eq!(after.total_cost_usd, Some(0.30));
+    assert_eq!(after.total_sessions, 1);
+    let rows = super::usage::aggregate_model_usage(&state, &after);
+    assert_eq!(rows.iter().map(|r| r.input_tokens).sum::<u64>(), 3_000);
+
+    // A root session (no child flag) is still counted.
+    state.thread_runtime_by_id.insert(
+        "th-other".to_string(),
+        ThreadRuntime {
+            usage: Some(usage_with_cost(1_000, Some(0.10))),
+            ..Default::default()
+        },
+    );
+    let with_root = aggregate_usage(&state);
+    assert_eq!(with_root.total_sessions, 2);
+    assert!((with_root.total_cost_usd.unwrap() - 0.40).abs() < 1e-9);
+}
+
+#[test]
+fn aggregate_usage_keeps_unpriced_costs_unavailable_instead_of_zero() {
+    let mut state = AppState::default();
+    state.thread_runtime_by_id.insert(
+        "th-custom".to_string(),
+        ThreadRuntime {
+            usage: Some(usage_with_cost(2_000, None)),
+            ..Default::default()
+        },
+    );
+    let agg = aggregate_usage(&state);
+    assert!(agg.has_usage);
+    assert_eq!(agg.total_cost_usd, None);
+    assert_eq!(format_estimated_cost(agg.total_cost_usd), "—");
+    assert_eq!(agg.providers[0].estimated_cost_usd, None);
+
+    // Mixed with a priced session the total is still unknown, never the priced part alone.
+    state.thread_runtime_by_id.insert(
+        "th-priced".to_string(),
+        ThreadRuntime {
+            usage: Some(usage_with_cost(1_000, Some(0.20))),
+            ..Default::default()
+        },
+    );
+    assert_eq!(aggregate_usage(&state).total_cost_usd, None);
+
+    // All-priced sessions sum normally, and a genuine zero estimate still reads `$0.00`.
+    state.thread_runtime_by_id.remove("th-custom");
+    state.thread_runtime_by_id.insert(
+        "th-free".to_string(),
+        ThreadRuntime {
+            usage: Some(usage_with_cost(500, Some(0.0))),
+            ..Default::default()
+        },
+    );
+    let priced = aggregate_usage(&state);
+    assert!((priced.total_cost_usd.unwrap() - 0.20).abs() < 1e-9);
+    assert_eq!(format_estimated_cost(Some(0.0)), "$0.00");
 }
 
 #[test]
@@ -277,7 +377,7 @@ fn aggregate_usage_attributes_providers_from_by_model_after_provider_switch() {
             input_tokens: 3_000,
             output_tokens: 1_000,
             cached_tokens: 500,
-            estimated_cost_usd: 0.40,
+            estimated_cost_usd: Some(0.40),
         },
     );
     by_model.insert(
@@ -289,7 +389,7 @@ fn aggregate_usage_attributes_providers_from_by_model_after_provider_switch() {
             input_tokens: 1_000,
             output_tokens: 200,
             cached_tokens: 0,
-            estimated_cost_usd: 0.05,
+            estimated_cost_usd: Some(0.05),
         },
     );
     state.thread_runtime_by_id.insert(
@@ -299,7 +399,7 @@ fn aggregate_usage_attributes_providers_from_by_model_after_provider_switch() {
                 input_tokens: 4_000,
                 output_tokens: 1_200,
                 cached_tokens: 500,
-                estimated_cost_usd: 0.45,
+                estimated_cost_usd: Some(0.45),
                 by_model: by_model.clone(),
             }),
             ..Default::default()
@@ -314,7 +414,7 @@ fn aggregate_usage_attributes_providers_from_by_model_after_provider_switch() {
     assert_eq!(agg.providers[0].input_tokens, 4_000);
     assert_eq!(agg.providers[0].output_tokens, 1_200);
     assert_eq!(agg.providers[0].cached_tokens, 500);
-    assert!((agg.providers[0].estimated_cost_usd - 0.45).abs() < 1e-9);
+    assert!((agg.providers[0].estimated_cost_usd.unwrap() - 0.45).abs() < 1e-9);
     assert_eq!(
         agg.providers[0].models,
         vec!["gpt-5-mini".to_string(), "gpt-5.4".to_string()]
@@ -330,7 +430,7 @@ fn aggregate_usage_attributes_providers_from_by_model_after_provider_switch() {
             input_tokens: 2_000,
             output_tokens: 800,
             cached_tokens: 100,
-            estimated_cost_usd: 0.20,
+            estimated_cost_usd: Some(0.20),
         },
     );
     state
@@ -341,7 +441,7 @@ fn aggregate_usage_attributes_providers_from_by_model_after_provider_switch() {
         input_tokens: 6_000,
         output_tokens: 2_000,
         cached_tokens: 600,
-        estimated_cost_usd: 0.65,
+        estimated_cost_usd: Some(0.65),
         by_model,
     });
 
@@ -371,14 +471,14 @@ fn aggregate_usage_attributes_providers_from_by_model_after_provider_switch() {
             input_tokens: 1_500,
             output_tokens: 500,
             cached_tokens: 0,
-            estimated_cost_usd: 0.15,
+            estimated_cost_usd: Some(0.15),
         },
     );
     let second_usage = UsageSummary {
         input_tokens: 1_500,
         output_tokens: 500,
         cached_tokens: 0,
-        estimated_cost_usd: 0.15,
+        estimated_cost_usd: Some(0.15),
         by_model: second_by_model,
     };
     state.threads.push(ThreadRecord {
@@ -678,7 +778,7 @@ fn remote_access_permissions_parse_and_update_json_and_csv() {
     let updated_csv = update_phone_permission_string("conversations,turns", "turns", false);
     assert_eq!(updated_csv, "conversations");
 
-    // Empty non-JSON disable falls back to `"none"` so `native::remote_access` accepts the patch.
+    // Removing the last grant renders as `"none"` (the display string, not a server patch).
     assert_eq!(
         update_phone_permission_string("conversations", "conversations", false),
         "none"
@@ -695,6 +795,82 @@ fn remote_access_permissions_parse_and_update_json_and_csv() {
     let reparsed_empty = parse_phone_permissions(&from_empty);
     assert!(reparsed_empty.contains("backups"));
     assert!(!reparsed_empty.contains("turns"));
+}
+
+#[test]
+fn trusted_phone_toggles_never_resend_permissions_they_did_not_touch() {
+    use crate::state::{RemoteAccessState, TrustedPhoneSummary};
+
+    let phone = |permissions: &str| TrustedPhoneSummary {
+        id: "phone-1".into(),
+        name: "Phone".into(),
+        permissions: permissions.into(),
+        ..TrustedPhoneSummary::default()
+    };
+    let mut state = AppState {
+        remote_access: RemoteAccessState {
+            available: true,
+            running: true,
+            trusted_phones: vec![phone("turns, providerAuth, mcpAuth, conversations")],
+            ..RemoteAccessState::default()
+        },
+        ..AppState::default()
+    };
+    let toggle = |state: &mut AppState, key: &str| {
+        state.dispatch(Action::Settings(
+            SettingsAction::SetTrustedPhonePermission {
+                phone_id: "phone-1".into(),
+                key: key.into(),
+                enabled: false,
+            },
+        ));
+    };
+
+    // Revoke Turns, then Provider auth, before either request is acknowledged.
+    toggle(&mut state, "turns");
+    toggle(&mut state, "providerAuth");
+    assert_eq!(
+        parse_phone_permissions(&state.remote_access.trusted_phones[0].permissions),
+        ["mcpAuth", "conversations"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+
+    // The first acknowledgement reflects only the Turns revocation, so Provider auth
+    // briefly reads as granted again.
+    state.apply_store_event(crate::actions::StoreEvent::RemoteAccessChanged(
+        RemoteAccessState {
+            available: true,
+            running: true,
+            trusted_phones: vec![phone("providerAuth, mcpAuth, conversations")],
+            ..RemoteAccessState::default()
+        },
+    ));
+    // Revoking MCP auth now must not carry that stale Provider auth grant.
+    toggle(&mut state, "mcpAuth");
+
+    let sent: Vec<(String, String, bool)> = state
+        .services
+        .emitted_native_commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            NativeCommand::SetTrustedPhonePermission {
+                phone_id,
+                key,
+                enabled,
+            } => Some((phone_id.clone(), key.clone(), *enabled)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            ("phone-1".to_string(), "turns".to_string(), false),
+            ("phone-1".to_string(), "providerAuth".to_string(), false),
+            ("phone-1".to_string(), "mcpAuth".to_string(), false),
+        ]
+    );
 }
 
 #[test]

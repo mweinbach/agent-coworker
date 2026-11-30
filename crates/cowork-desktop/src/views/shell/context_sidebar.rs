@@ -20,7 +20,9 @@ use crate::views::base::{
     context_menu_at, danger_button, hairline, menu_separator, quiet_button, soft_badge,
 };
 use crate::views::chat::components::{status_badge_for, status_presentation};
-use crate::views::shell::helpers::{format_bytes, format_cost_usd, format_tokens};
+use crate::views::shell::helpers::{
+    format_bytes, format_cost_usd, format_estimated_cost_usd, format_tokens,
+};
 use crate::views::shell::icons;
 use crate::views::shell::state::ExplorerContextMenu;
 
@@ -309,7 +311,7 @@ fn context_sidebar_version(s: &AppState, t: &ThemeTokens, files_ver: u64) -> u64
                 usage.input_tokens,
                 usage.output_tokens,
                 usage.cached_tokens,
-                usage.estimated_cost_usd.to_bits(),
+                usage.estimated_cost_usd.map(f64::to_bits),
             )
                 .hash(&mut h);
         } else {
@@ -463,11 +465,11 @@ fn build_usage_card(s: &AppState, rt: &ThreadRuntime, k: &Kit, t: &ThemeTokens) 
     let cost_summary = if let Some(cap) = rt.usage_hard_cap {
         format!(
             "{} / {} cap",
-            format_cost_usd(usage.estimated_cost_usd),
+            format_estimated_cost_usd(usage.estimated_cost_usd),
             format_cost_usd(cap)
         )
     } else {
-        format_cost_usd(usage.estimated_cost_usd)
+        format_estimated_cost_usd(usage.estimated_cost_usd)
     };
 
     let mut card_body = col().w_full().gap(layout::SPACE_SM).child(
@@ -490,7 +492,7 @@ fn build_usage_card(s: &AppState, rt: &ThreadRuntime, k: &Kit, t: &ThemeTokens) 
     if let Some(cap) = rt.usage_hard_cap
         && cap > 0.0
     {
-        let ratio = (usage.estimated_cost_usd / cap).clamp(0.0, 1.0) as f32;
+        let ratio = (usage.estimated_cost_usd.unwrap_or(0.0) / cap).clamp(0.0, 1.0) as f32;
         let fill_color = if rt.usage_hard_cap_reached || ratio >= 0.95 {
             t.danger
         } else if ratio >= 0.8 {

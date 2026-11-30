@@ -918,13 +918,115 @@ fn bounded_draft_string(value: Option<&Value>, max_chars: usize) -> String {
         .collect()
 }
 
+/// Upper bound for a restored task objective. It matches the old task form's per-field cap, so a
+/// brief migrated from that form (objective plus the sections folded into it) survives reloads.
+const MAX_TASK_DRAFT_OBJECTIVE_CHARS: usize = 200_000;
+
+/// Sections of the old task form's draft that the native form has no field for, in the order
+/// that form showed them.
+const LEGACY_TASK_DRAFT_SECTIONS: [(&str, &str); 5] = [
+    ("context", "Context"),
+    ("requirements", "Requirements"),
+    ("constraints", "Constraints"),
+    ("acceptanceCriteria", "Acceptance criteria"),
+    ("decisions", "Decisions"),
+];
+
+/// Most work items the old task form kept in a draft.
+const MAX_LEGACY_TASK_DRAFT_WORK_ITEMS: usize = 100;
+
 fn task_creation_draft_from_value(value: Option<&Value>) -> TaskCreationDraftState {
     TaskCreationDraftState {
         workspace_id: bounded_draft_string(value.and_then(|v| v.get("workspaceId")), 200),
         title: bounded_draft_string(value.and_then(|v| v.get("title")), 200),
-        objective: bounded_draft_string(value.and_then(|v| v.get("objective")), 20_000),
+        objective: task_draft_objective_from_value(value),
         idempotency_key: bounded_draft_string(value.and_then(|v| v.get("idempotencyKey")), 200),
     }
+}
+
+fn trimmed_draft_field<'a>(value: Option<&'a Value>, key: &str) -> &'a str {
+    value
+        .and_then(|v| v.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+}
+
+/// Builds the objective the native task form shows. A draft saved by the old task form can also
+/// carry context, requirements, constraints, acceptance criteria, decisions and a work plan,
+/// none of which the native form has a field for. They are folded into the objective under
+/// labeled sections so the user sees, edits and submits them; the next save writes the draft in
+/// the native shape, so the separate legacy fields cannot come back and contradict a later edit.
+/// A draft saved by the native form has none of those fields and passes through unchanged.
+fn task_draft_objective_from_value(value: Option<&Value>) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let objective = trimmed_draft_field(value, "objective");
+    if !objective.is_empty() {
+        sections.push(objective.to_owned());
+    }
+    for (key, label) in LEGACY_TASK_DRAFT_SECTIONS {
+        let text = trimmed_draft_field(value, key);
+        if !text.is_empty() {
+            sections.push(format!("{label}:\n{text}"));
+        }
+    }
+    if let Some(plan) = legacy_task_draft_work_plan(value) {
+        sections.push(plan);
+    }
+    sections
+        .join("\n\n")
+        .chars()
+        .take(MAX_TASK_DRAFT_OBJECTIVE_CHARS)
+        .collect()
+}
+
+/// Renders the old task form's work items as a plain-text plan. Items the user never filled in
+/// (the form always kept one empty default step) are skipped.
+fn legacy_task_draft_work_plan(value: Option<&Value>) -> Option<String> {
+    let items = value?.get("workItems")?.as_array()?;
+    let joined_lines = |text: &str, separator: &str| {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(separator)
+    };
+    let mut lines = vec!["Work plan:".to_owned()];
+    for item in items.iter().take(MAX_LEGACY_TASK_DRAFT_WORK_ITEMS) {
+        let item = Some(item);
+        let key = trimmed_draft_field(item, "key");
+        let title = trimmed_draft_field(item, "title");
+        let description = trimmed_draft_field(item, "description");
+        let dependencies = joined_lines(trimmed_draft_field(item, "dependencies"), ", ");
+        let outputs = joined_lines(trimmed_draft_field(item, "expectedOutputs"), "; ");
+        if title.is_empty()
+            && description.is_empty()
+            && dependencies.is_empty()
+            && outputs.is_empty()
+        {
+            continue;
+        }
+        lines.push(match (key.is_empty(), title.is_empty()) {
+            (false, false) => format!("- {key}: {title}"),
+            (false, true) => format!("- {key}"),
+            (true, false) => format!("- {title}"),
+            (true, true) => "-".to_owned(),
+        });
+        lines.extend(
+            description
+                .lines()
+                .map(str::trim_end)
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| format!("  {line}")),
+        );
+        if !dependencies.is_empty() {
+            lines.push(format!("  Depends on: {dependencies}"));
+        }
+        if !outputs.is_empty() {
+            lines.push(format!("  Expected outputs: {outputs}"));
+        }
+    }
+    (lines.len() > 1).then(|| lines.join("\n"))
 }
 
 fn task_creation_draft_to_value(draft: &TaskCreationDraftState) -> Value {
@@ -2966,6 +3068,248 @@ mod tests {
             after_core_save["creationDrafts"]["task"]["idempotencyKey"],
             "draft-key-1"
         );
+    }
+
+    /// A task draft as the old task form saved it, with every brief section filled in and a
+    /// customized two-step work graph.
+    fn legacy_full_task_draft(workspace_id: &str) -> Value {
+        json!({
+            "revision": 7,
+            "updatedAt": "2026-01-03T00:00:00.000Z",
+            "idempotencyKey": "legacy-key",
+            "workspaceId": workspace_id,
+            "title": "Dependency audit",
+            "objective": "Audit every dependency",
+            "context": "We ship to regulated customers.",
+            "requirements": "List licenses\nFlag CVEs",
+            "constraints": "No network installs",
+            "acceptanceCriteria": "Report covers all crates",
+            "decisions": "Use cargo-deny",
+            "reviewRequired": false,
+            "workItems": [
+                {
+                    "id": "wi-1",
+                    "key": "step-1",
+                    "title": "Inventory",
+                    "description": "Collect the dependency tree\nper crate",
+                    "dependencies": "",
+                    "expectedOutputs": "deps.txt"
+                },
+                {
+                    "id": "wi-2",
+                    "key": "step-2",
+                    "title": "Report",
+                    "description": "",
+                    "dependencies": "step-1",
+                    "expectedOutputs": "report.md\nsummary"
+                },
+                {
+                    "id": "wi-3",
+                    "key": "step-3",
+                    "title": "",
+                    "description": "",
+                    "dependencies": "",
+                    "expectedOutputs": ""
+                }
+            ],
+            "workGraphCustomized": true,
+            "showAdvancedWorkGraph": true
+        })
+    }
+
+    const LEGACY_FULL_TASK_OBJECTIVE: &str = "Audit every dependency\n\n\
+        Context:\nWe ship to regulated customers.\n\n\
+        Requirements:\nList licenses\nFlag CVEs\n\n\
+        Constraints:\nNo network installs\n\n\
+        Acceptance criteria:\nReport covers all crates\n\n\
+        Decisions:\nUse cargo-deny\n\n\
+        Work plan:\n\
+        - step-1: Inventory\n  Collect the dependency tree\n  per crate\n  Expected outputs: deps.txt\n\
+        - step-2: Report\n  Depends on: step-1\n  Expected outputs: report.md; summary";
+
+    const LEGACY_ONLY_TASK_DRAFT_KEYS: [&str; 10] = [
+        "revision",
+        "updatedAt",
+        "context",
+        "requirements",
+        "constraints",
+        "acceptanceCriteria",
+        "decisions",
+        "reviewRequired",
+        "workItems",
+        "workGraphCustomized",
+    ];
+
+    fn task_draft_test_service(
+        active_workspace_id: &str,
+        task_draft: Value,
+    ) -> (tempfile::TempDir, PersistenceService) {
+        let tmp = tempdir().unwrap();
+        let user_data = tmp.path().join("Cowork");
+        let chats_root = tmp.path().join("chats");
+        let proj_a = tmp.path().join("project-a");
+        let proj_b = tmp.path().join("project-b");
+        for dir in [&chats_root, &proj_a, &proj_b] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let service = PersistenceService::new(user_data, None, true, None)
+            .with_one_off_chats_root(chats_root);
+        service
+            .save_state_value(json!({
+                "version": 2,
+                "workspaces": [
+                    {
+                        "id": "ws-a",
+                        "name": "Project A",
+                        "path": proj_a,
+                        "workspaceKind": "project",
+                        "createdAt": "2026-01-01T00:00:00.000Z",
+                        "lastOpenedAt": "2026-01-02T00:00:00.000Z"
+                    },
+                    {
+                        "id": "ws-b",
+                        "name": "Project B",
+                        "path": proj_b,
+                        "workspaceKind": "project",
+                        "createdAt": "2026-01-01T00:00:00.000Z",
+                        "lastOpenedAt": "2026-01-02T00:00:00.000Z"
+                    }
+                ],
+                "activeWorkspaceId": active_workspace_id,
+                "creationDrafts": { "task": task_draft }
+            }))
+            .unwrap();
+        (tmp, service)
+    }
+
+    fn assert_no_legacy_task_draft_keys(doc: &Value) {
+        let task = doc["creationDrafts"]["task"].as_object().unwrap();
+        for key in LEGACY_ONLY_TASK_DRAFT_KEYS {
+            assert!(
+                !task.contains_key(key),
+                "legacy task draft key `{key}` survived the native save: {task:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_task_draft_brief_folds_into_objective_and_survives_save_and_reload() {
+        // The draft's project is active: it would be shown in the form right away.
+        let (_tmp, service) = task_draft_test_service("ws-a", legacy_full_task_draft("ws-a"));
+        let loaded = core_state_from_document(&service.load_state_value().unwrap());
+        assert_eq!(
+            loaded.task_creation_draft,
+            TaskCreationDraftState {
+                workspace_id: "ws-a".to_string(),
+                title: "Dependency audit".to_string(),
+                objective: LEGACY_FULL_TASK_OBJECTIVE.to_string(),
+                idempotency_key: "legacy-key".to_string(),
+            }
+        );
+
+        // First native save: the brief is kept (in the objective), not cut down to four fields.
+        let saved = service.merge_and_save_core_snapshot(&loaded).unwrap();
+        assert_eq!(
+            saved["creationDrafts"]["task"]["objective"],
+            LEGACY_FULL_TASK_OBJECTIVE
+        );
+        assert_no_legacy_task_draft_keys(&saved);
+
+        // Reloading the native-shaped draft is stable: nothing is folded twice.
+        let reloaded = core_state_from_document(&service.load_state_value().unwrap());
+        assert_eq!(reloaded.task_creation_draft, loaded.task_creation_draft);
+    }
+
+    #[test]
+    fn legacy_task_draft_for_inactive_project_keeps_its_brief_across_save_and_reload() {
+        // The draft belongs to project A while project B is active, so it is held back from the
+        // form and saved unchanged until A is selected.
+        let (_tmp, service) = task_draft_test_service("ws-b", legacy_full_task_draft("ws-a"));
+        let loaded = core_state_from_document(&service.load_state_value().unwrap());
+        assert_eq!(loaded.active_workspace_id.as_deref(), Some("ws-b"));
+        assert_eq!(loaded.task_creation_draft.workspace_id, "ws-a");
+        assert_eq!(
+            loaded.task_creation_draft.objective,
+            LEGACY_FULL_TASK_OBJECTIVE
+        );
+
+        let saved = service.merge_and_save_core_snapshot(&loaded).unwrap();
+        assert_eq!(saved["creationDrafts"]["task"]["workspaceId"], "ws-a");
+        assert_eq!(
+            saved["creationDrafts"]["task"]["objective"],
+            LEGACY_FULL_TASK_OBJECTIVE
+        );
+        assert_no_legacy_task_draft_keys(&saved);
+        let reloaded = core_state_from_document(&service.load_state_value().unwrap());
+        assert_eq!(reloaded.task_creation_draft, loaded.task_creation_draft);
+    }
+
+    #[test]
+    fn edited_legacy_task_draft_does_not_bring_back_its_old_sections() {
+        let (_tmp, service) = task_draft_test_service("ws-a", legacy_full_task_draft("ws-a"));
+        let mut snapshot = core_state_from_document(&service.load_state_value().unwrap());
+        // The user rewrites the brief in the native form, dropping the old sections.
+        snapshot.task_creation_draft.objective = "Only audit direct dependencies".to_string();
+        let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            saved["creationDrafts"]["task"]["objective"],
+            "Only audit direct dependencies"
+        );
+        assert_no_legacy_task_draft_keys(&saved);
+
+        let reloaded = core_state_from_document(&service.load_state_value().unwrap());
+        assert_eq!(
+            reloaded.task_creation_draft.objective,
+            "Only audit direct dependencies"
+        );
+        assert_eq!(reloaded.task_creation_draft.title, "Dependency audit");
+    }
+
+    #[test]
+    fn discarded_legacy_task_draft_clears_its_old_sections_too() {
+        let (_tmp, service) = task_draft_test_service("ws-a", legacy_full_task_draft("ws-a"));
+        let mut snapshot = core_state_from_document(&service.load_state_value().unwrap());
+        // Discarding or submitting resets the form, which saves an empty draft.
+        snapshot.task_creation_draft = TaskCreationDraftState::default();
+        let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+        assert_no_legacy_task_draft_keys(&saved);
+
+        let reloaded = core_state_from_document(&service.load_state_value().unwrap());
+        assert!(reloaded.task_creation_draft.is_empty());
+        assert_eq!(
+            reloaded.task_creation_draft,
+            TaskCreationDraftState::default()
+        );
+    }
+
+    #[test]
+    fn untouched_legacy_task_draft_sections_add_nothing_to_the_objective() {
+        // The old form always saved its default empty sections and one empty step.
+        let draft = json!({
+            "revision": 0,
+            "idempotencyKey": "k",
+            "workspaceId": "ws-a",
+            "title": "Short task",
+            "objective": "Just this",
+            "context": "",
+            "requirements": "  ",
+            "constraints": "",
+            "acceptanceCriteria": "",
+            "decisions": "",
+            "reviewRequired": true,
+            "workItems": [{
+                "id": "wi-1",
+                "key": "step-1",
+                "title": "",
+                "description": "",
+                "dependencies": "",
+                "expectedOutputs": ""
+            }],
+            "workGraphCustomized": false,
+            "showAdvancedWorkGraph": false
+        });
+        let restored = task_creation_draft_from_value(Some(&draft));
+        assert_eq!(restored.objective, "Just this");
     }
 
     #[test]

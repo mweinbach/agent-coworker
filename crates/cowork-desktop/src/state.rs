@@ -935,9 +935,10 @@ pub struct ComposerDraft {
     pub submission_error: Option<String>,
 }
 
-/// User-facing subset of the legacy Electron task-creation draft that the native task form can
-/// faithfully restore. Advanced work-graph fields remain server/legacy data; title, objective,
-/// workspace, and idempotency key are the fields the native form owns.
+/// The task-creation draft the native task form owns: workspace, title, objective and
+/// idempotency key. When a draft saved by the old task form is loaded, its extra brief sections
+/// (context, requirements, constraints, acceptance criteria, decisions, work plan) are folded into
+/// `objective` so they stay visible and are submitted with the task.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskCreationDraftState {
@@ -948,10 +949,11 @@ pub struct TaskCreationDraftState {
 }
 
 impl TaskCreationDraftState {
+    /// Whether the draft holds nothing the user wrote. A retry key on its own is not a draft:
+    /// the previous app saved a fresh key with every empty form, and there is nothing to retry
+    /// without a title or an objective.
     pub fn is_empty(&self) -> bool {
-        self.title.trim().is_empty()
-            && self.objective.trim().is_empty()
-            && self.idempotency_key.trim().is_empty()
+        self.title.trim().is_empty() && self.objective.trim().is_empty()
     }
 }
 
@@ -25363,6 +25365,32 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_saved_task_draft_does_not_open_the_task_form() {
+        // The previous app saved `creationDrafts.task` for every profile, with a fresh retry key
+        // and no project, even when the form was empty.
+        let mut state = AppState::default();
+        let persisted = PersistedDesktopState {
+            workspaces: vec![WorkspaceRecord::new("ws-a", "Alpha", "/tmp/alpha", 1)],
+            active_workspace_id: Some("ws-a".to_string()),
+            task_creation_draft: TaskCreationDraftState {
+                workspace_id: String::new(),
+                title: String::new(),
+                objective: String::new(),
+                idempotency_key: "8f1d2c3e-legacy".to_string(),
+            },
+            ..PersistedDesktopState::default()
+        };
+        state.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(persisted),
+            is_packaged: false,
+            system_dark: None,
+        });
+        assert!(!state.shell_ui.task_create_open);
+        assert!(state.shell_ui.task_create_idempotency_key.is_none());
+        assert!(state.current_task_creation_draft().is_empty());
+    }
+
+    #[test]
     fn task_draft_for_another_project_survives_restore_and_returns_when_selected() {
         let mut state = AppState::default();
         let draft = TaskCreationDraftState {
@@ -25410,6 +25438,52 @@ mod tests {
         );
         assert!(state.deferred_task_creation_draft.is_none());
         assert_eq!(state.current_task_creation_draft(), draft);
+    }
+
+    #[test]
+    fn legacy_task_brief_for_another_project_is_kept_and_shown_when_selected() {
+        // A draft saved by the old task form, for project A, with sections the native form has
+        // no field for.
+        let legacy = crate::native::persistence::core_state_from_document(&json!({
+            "creationDrafts": { "task": {
+                "workspaceId": "ws-a",
+                "title": "Audit migrations",
+                "objective": "Check every persisted field",
+                "context": "Users upgrade from the old app.",
+                "acceptanceCriteria": "No field is lost",
+                "idempotencyKey": "key-a"
+            }}
+        }))
+        .task_creation_draft;
+        let folded = "Check every persisted field\n\n\
+            Context:\nUsers upgrade from the old app.\n\n\
+            Acceptance criteria:\nNo field is lost";
+        assert_eq!(legacy.objective, folded);
+
+        let mut state = AppState::default();
+        let persisted = PersistedDesktopState {
+            workspaces: vec![
+                WorkspaceRecord::new("ws-a", "Alpha", "/tmp/alpha", 1),
+                WorkspaceRecord::new("ws-b", "Beta", "/tmp/beta", 2),
+            ],
+            active_workspace_id: Some("ws-b".to_string()),
+            task_creation_draft: legacy.clone(),
+            ..PersistedDesktopState::default()
+        };
+        state.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(persisted),
+            is_packaged: false,
+            system_dark: None,
+        });
+        // Held back from project B's form, but saved with its whole brief.
+        assert!(state.shell_ui.task_create_objective_edit.text.is_empty());
+        assert_eq!(state.current_task_creation_draft(), legacy);
+
+        state.dispatch(Action::Navigate(NavAction::SelectWorkspace(
+            "ws-a".to_string(),
+        )));
+        assert_eq!(state.shell_ui.task_create_objective_edit.text, folded);
+        assert_eq!(state.current_task_creation_draft(), legacy);
     }
 
     fn canvas_test_state(status: CanvasDocumentStatus, draft: &str) -> AppState {

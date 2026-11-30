@@ -14733,6 +14733,36 @@ impl AppState {
                     _ => None,
                 })
                 .collect();
+            // A user item carrying the submission's client id proves the server accepted it,
+            // even when the ack and projected `userMessage` were lost (a consumed steer has no
+            // durable receipt, so Retry would run it again as a new `turn/start`).
+            if let Some(cid) = rt
+                .composer_submission
+                .as_ref()
+                .and_then(|sub| sub.message.client_message_id.as_deref())
+                .filter(|cid| {
+                    next_feed.iter().any(|item| {
+                        matches!(
+                            item,
+                            FeedItem::Message {
+                                role: FeedMessageRole::User,
+                                client_message_id: Some(c),
+                                ..
+                            } if c == cid
+                        )
+                    })
+                })
+                .map(str::to_string)
+            {
+                rt.composer_submission = None;
+                if rt
+                    .pending_steer
+                    .as_ref()
+                    .is_some_and(|s| s.client_message_id == cid)
+                {
+                    rt.pending_steer = None;
+                }
+            }
             let mut snapshot_user_counts: HashMap<String, usize> = HashMap::new();
             for item in &next_feed {
                 if let FeedItem::Message {
@@ -26252,6 +26282,249 @@ mod tests {
                     if method == "turn/start" && params["threadId"] == json!("th-1")
             )
         }));
+    }
+
+    /// A steer whose ack and projected `userMessage` are both lost to a disconnect, followed by a
+    /// full-snapshot recovery (`thread/hydrate`) and the end of the turn. `consumed` controls
+    /// whether the server's snapshot contains the steered user item. Returns the state after the
+    /// user presses Retry, with only the commands Retry emitted.
+    fn steer_lost_to_disconnect_then_snapshot_recovery(consumed: bool) -> AppState {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Repo", "/tmp/repo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "Active".to_string(),
+            ..ThreadRecord::default()
+        });
+        state.thread_runtime_by_id.insert(
+            "th-1".to_string(),
+            ThreadRuntime {
+                hydrated: true,
+                streaming: true,
+                active_turn_id: Some("turn-1".to_string()),
+                ..Default::default()
+            },
+        );
+        state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some("th-1".to_string()),
+            text: "Also update the changelog".to_string(),
+            busy_policy: ThreadBusyPolicy::Steer,
+            attachments: Vec::new(),
+            references: Vec::new(),
+        }));
+        let (steer_rpc_id, client_message_id) = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == "turn/steer" => Some((
+                    *request_id,
+                    params["clientMessageId"].as_str().unwrap().to_string(),
+                )),
+                _ => None,
+            })
+            .expect("turn/steer rpc");
+
+        // The socket drops before the ack arrives; the in-flight steer fails locally.
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: steer_rpc_id,
+            method: "turn/steer".to_string(),
+            result: Err(WsRpcError {
+                code: -32001,
+                message: "WebSocket connection closed".to_string(),
+                data: None,
+            }),
+        });
+        assert!(matches!(
+            state.thread_runtime_by_id["th-1"]
+                .composer_submission
+                .as_ref()
+                .map(|s| &s.status),
+            Some(ComposerSubmissionStatus::Failed(_))
+        ));
+
+        // Reconnect recovers through the full-snapshot fallback.
+        let mut feed = vec![json!({
+            "id": "u-srv-1",
+            "kind": "message",
+            "role": "user",
+            "ts": "2026-11-15T12:00:00Z",
+            "text": "Write the release notes"
+        })];
+        if consumed {
+            feed.push(json!({
+                "id": "u-srv-2",
+                "kind": "message",
+                "role": "user",
+                "ts": "2026-11-15T12:00:05Z",
+                "text": "Also update the changelog",
+                "clientMessageId": client_message_id
+            }));
+        }
+        state
+            .pending_hydrate_threads_by_rpc_id
+            .insert(900, "th-1".to_string());
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: 900,
+            method: "thread/hydrate".to_string(),
+            result: Ok(json!({
+                "thread": { "id": "th-1" },
+                "coworkSnapshot": { "sessionId": "th-1", "lastEventSeq": 12, "feed": feed }
+            })),
+        });
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({ "threadId": "th-1", "turnId": "turn-1", "status": "completed" }),
+        );
+
+        state.services.emitted_ws_commands.clear();
+        state.dispatch(Action::Chat(ChatAction::RetryComposerSubmission(
+            "th-1".to_string(),
+        )));
+        state
+    }
+
+    fn retry_sent_turn_start(state: &AppState) -> bool {
+        state.services.emitted_ws_commands.iter().any(|c| {
+            matches!(
+                c,
+                WsCommand::SendRequest { method, params, .. }
+                    if method == "turn/start" && params["threadId"] == json!("th-1")
+            )
+        })
+    }
+
+    #[test]
+    fn snapshot_recovery_of_a_consumed_steer_clears_its_failed_submission() {
+        let state = steer_lost_to_disconnect_then_snapshot_recovery(true);
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(
+            rt.composer_submission.is_none(),
+            "a steer the snapshot shows as consumed must not stay retryable"
+        );
+        assert!(rt.pending_steer.is_none());
+        assert!(
+            !retry_sent_turn_start(&state),
+            "Retry must not run an accepted steer a second time"
+        );
+        let users = rt
+            .feed
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f,
+                    FeedItem::Message {
+                        role: FeedMessageRole::User,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(users, 2);
+    }
+
+    #[test]
+    fn snapshot_recovery_without_the_steer_keeps_it_retryable() {
+        let state = steer_lost_to_disconnect_then_snapshot_recovery(false);
+        assert!(
+            retry_sent_turn_start(&state),
+            "a steer the server never recorded must still be retryable"
+        );
+    }
+
+    #[test]
+    fn snapshot_recovery_of_an_accepted_turn_start_clears_its_failed_submission() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Repo", "/tmp/repo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "Idle".to_string(),
+            ..ThreadRecord::default()
+        });
+        state.thread_runtime_by_id.insert(
+            "th-1".to_string(),
+            ThreadRuntime {
+                hydrated: true,
+                ..Default::default()
+            },
+        );
+        state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some("th-1".to_string()),
+            text: "Run the tests".to_string(),
+            busy_policy: ThreadBusyPolicy::Steer,
+            attachments: Vec::new(),
+            references: Vec::new(),
+        }));
+        let (start_rpc_id, client_message_id) = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == "turn/start" => Some((
+                    *request_id,
+                    params["clientMessageId"].as_str().unwrap().to_string(),
+                )),
+                _ => None,
+            })
+            .expect("turn/start rpc");
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: start_rpc_id,
+            method: "turn/start".to_string(),
+            result: Err(WsRpcError {
+                code: -32001,
+                message: "WebSocket connection closed".to_string(),
+                data: None,
+            }),
+        });
+        state
+            .pending_hydrate_threads_by_rpc_id
+            .insert(901, "th-1".to_string());
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: 901,
+            method: "thread/hydrate".to_string(),
+            result: Ok(json!({
+                "thread": { "id": "th-1" },
+                "coworkSnapshot": {
+                    "sessionId": "th-1",
+                    "lastEventSeq": 4,
+                    "feed": [{
+                        "id": "u-srv-1",
+                        "kind": "message",
+                        "role": "user",
+                        "ts": "2026-11-15T12:00:00Z",
+                        "text": "Run the tests",
+                        "clientMessageId": client_message_id
+                    }]
+                }
+            })),
+        });
+        assert!(
+            state.thread_runtime_by_id["th-1"]
+                .composer_submission
+                .is_none(),
+            "a turn the snapshot shows as accepted must not offer Retry"
+        );
     }
 
     #[test]

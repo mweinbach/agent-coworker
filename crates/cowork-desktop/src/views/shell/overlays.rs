@@ -89,6 +89,7 @@ pub fn build_overlays(
         &mut subview_overlays,
     );
     push_delete_thread_confirm_dialog(s, k, t, &mut subview_overlays);
+    push_new_thread_section_dialog(s, k, t, &mut subview_overlays);
     push_trash_entry_confirm_dialog(s, k, t, &mut subview_overlays);
     push_workflow_run_detail_dialog(s, k, t, &mut subview_overlays);
 
@@ -862,6 +863,71 @@ fn push_delete_thread_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, lay
             s.shell_ui.pending_delete_thread_id = None;
         })
         .child(padded_dialog_body(Some(&desc), footer, t))
+        .build(k, layer);
+}
+
+fn push_new_thread_section_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
+    let Some(thread_id) = s.shell_ui.new_thread_section_thread_id.clone() else {
+        return;
+    };
+    let tid_input = thread_id.clone();
+    let tid_create = thread_id.clone();
+    let input = FilledInput::new(
+        TextInput::new(&s.shell_ui.new_thread_section_edit)
+            .placeholder("Section name")
+            .label("Section name")
+            .on_edit(|s: &mut AppState| &mut s.shell_ui.new_thread_section_edit)
+            .on_submit(move |s: &mut AppState, _| {
+                let name = s.shell_ui.new_thread_section_edit.text.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                s.shell_ui.new_thread_section_thread_id = None;
+                s.dispatch(Action::Chat(ChatAction::CreateThreadSection {
+                    thread_id: tid_input.clone(),
+                    name,
+                }));
+            }),
+        &s.shell_ui.new_thread_section_edit,
+    )
+    .build(k, t);
+    let footer = dialog_footer([
+        secondary_button("Cancel")
+            .on_press_tx(|s: &mut AppState, _| {
+                s.shell_ui.new_thread_section_thread_id = None;
+            })
+            .build(k),
+        primary_button("Create section")
+            .on_press_tx(move |s: &mut AppState, _| {
+                let name = s.shell_ui.new_thread_section_edit.text.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                s.shell_ui.new_thread_section_thread_id = None;
+                s.dispatch(Action::Chat(ChatAction::CreateThreadSection {
+                    thread_id: tid_create.clone(),
+                    name,
+                }));
+            })
+            .build(k),
+    ]);
+    Dialog::new("new-thread-section-dialog", "New section")
+        .open(true)
+        .width(420.0)
+        .fit()
+        .click_outside(true)
+        .on_close(|s: &mut AppState| {
+            s.shell_ui.new_thread_section_thread_id = None;
+        })
+        .child(padded_dialog_body(
+            Some("Group related chats under a section in the sidebar."),
+            col()
+                .w_full()
+                .gap(layout::SPACE_MD)
+                .child(input)
+                .child(footer),
+            t,
+        ))
         .build(k, layer);
 }
 

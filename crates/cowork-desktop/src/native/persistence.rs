@@ -1389,6 +1389,9 @@ pub fn merge_core_snapshot_into_document(base: Value, snapshot: &PersistedDeskto
             );
             map.insert("pinned".to_string(), json!(th.pinned));
             map.insert("archived".to_string(), json!(th.archived));
+            set_or_remove_trimmed_str(&mut map, "projectId", th.project_id.as_deref());
+            set_or_remove_trimmed_str(&mut map, "sectionId", th.section_id.as_deref());
+            map.insert("unread".to_string(), json!(th.unread));
             if th.archived {
                 if let Some(archived_at) = th.archived_at {
                     map.insert(
@@ -2325,6 +2328,26 @@ fn sanitize_threads(raw: Option<&Vec<Value>>, workspace_ids: &HashSet<String>) -
                     .unwrap_or(false)
             ),
         );
+        match non_empty_string(map.get("projectId")) {
+            Some(project_id) if workspace_ids.contains(&project_id) => {
+                map.insert("projectId".to_string(), json!(project_id));
+            }
+            _ => {
+                map.remove("projectId");
+            }
+        }
+        match safe_id_from_value(map.get("sectionId")) {
+            Some(section_id) => {
+                map.insert("sectionId".to_string(), json!(section_id));
+            }
+            None => {
+                map.remove("sectionId");
+            }
+        }
+        map.insert(
+            "unread".to_string(),
+            json!(map.get("unread").and_then(Value::as_bool).unwrap_or(false)),
+        );
         let msg_count = map.get("messageCount").and_then(Value::as_u64).unwrap_or(0);
         let last_seq = map.get("lastEventSeq").and_then(Value::as_u64).unwrap_or(0);
         map.insert("messageCount".to_string(), json!(msg_count));
@@ -2996,6 +3019,9 @@ fn core_thread_from_value(value: &Value) -> Option<ThreadRecord> {
         legacy_transcript_id: safe_id_from_value(map.get("legacyTranscriptId")),
         pinned: map.get("pinned").and_then(Value::as_bool).unwrap_or(false),
         archived,
+        project_id: non_empty_string(map.get("projectId")),
+        section_id: safe_id_from_value(map.get("sectionId")),
+        unread: map.get("unread").and_then(Value::as_bool).unwrap_or(false),
         archived_at,
         draft: map.get("draft").and_then(Value::as_bool).unwrap_or(false),
         provider: non_empty_string(map.get("provider").or_else(|| map.get("modelProvider"))),
@@ -4687,6 +4713,9 @@ mod tests {
             legacy_transcript_id: None,
             pinned: true,
             archived: false,
+            project_id: Some("ws-b".to_string()),
+            section_id: Some("section-beta".to_string()),
+            unread: true,
             archived_at: None,
             draft: false,
             provider: Some("anthropic".to_string()),
@@ -4707,6 +4736,9 @@ mod tests {
             legacy_transcript_id: None,
             pinned: false,
             archived: true,
+            project_id: None,
+            section_id: None,
+            unread: false,
             archived_at: Some(1_700_000_050_000),
             draft: false,
             provider: None,
@@ -4756,6 +4788,9 @@ mod tests {
         assert_eq!(threads_arr[0]["messageCount"], 7);
         assert_eq!(threads_arr[0]["status"], "disconnected");
         assert_eq!(threads_arr[0]["pinned"], true);
+        assert_eq!(threads_arr[0]["projectId"], "ws-b");
+        assert_eq!(threads_arr[0]["sectionId"], "section-beta");
+        assert_eq!(threads_arr[0]["unread"], true);
         assert!(threads_arr[0]["lastMessageAt"].is_string());
         assert!(threads_arr[0].get("updatedAt").is_none());
         assert_eq!(threads_arr[2]["id"], "th-task");

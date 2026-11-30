@@ -185,6 +185,12 @@ pub struct JsonRpcThread {
     pub pinned_at: Option<String>,
     pub archived: bool,
     pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_id: Option<String>,
+    #[serde(default)]
+    pub unread: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turns: Option<Vec<crate::ProjectedTurn>>,
 }
@@ -221,6 +227,7 @@ pub struct ThreadResumeParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ThreadListParams {
     pub cwd: Option<String>,
+    pub project_id: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -258,6 +265,56 @@ pub struct ThreadPinnedSetParams {
 pub struct ThreadArchivedSetParams {
     pub thread_id: String,
     pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadProjectSetParams {
+    pub thread_id: String,
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadUnreadSetParams {
+    pub thread_id: String,
+    pub unread: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadSectionSetParams {
+    pub thread_id: String,
+    /// Omitted is invalid; null removes the chat from its section.
+    #[serde(deserialize_with = "deserialize_explicit_null")]
+    pub section_id: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadSectionUpsertParams {
+    pub cwd: Option<String>,
+    pub project_id: String,
+    pub section_id: String,
+    pub name: String,
+    pub position: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadSectionDeleteParams {
+    pub cwd: Option<String>,
+    pub project_id: String,
+    pub section_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JsonRpcThreadSection {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub position: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -397,6 +454,7 @@ pub struct WorkspaceSwitchParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkspaceBootstrapParams {
     pub cwd: Option<String>,
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1183,6 +1241,12 @@ pub fn export_protocol_schema_manifest() -> Value {
     insert_schema!(ThreadUnsubscribeParams);
     insert_schema!(ThreadPinnedSetParams);
     insert_schema!(ThreadArchivedSetParams);
+    insert_schema!(ThreadProjectSetParams);
+    insert_schema!(ThreadUnreadSetParams);
+    insert_schema!(ThreadSectionSetParams);
+    insert_schema!(ThreadSectionUpsertParams);
+    insert_schema!(ThreadSectionDeleteParams);
+    insert_schema!(JsonRpcThreadSection);
     insert_schema!(TurnStartParams);
     insert_schema!(TurnToolsMode);
     insert_schema!(TurnSteerParams);

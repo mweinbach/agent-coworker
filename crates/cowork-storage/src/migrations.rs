@@ -33,8 +33,9 @@ pub const THREAD_CREATION_KEYS_MIGRATION: u32 = 25;
 pub const THREAD_JOURNAL_FAILURES_MIGRATION: u32 = 26;
 pub const EXTERNAL_CONVERSATION_IMPORTS_MIGRATION: u32 = 27;
 pub const THREAD_METADATA_MIGRATION: u32 = 28;
+pub const THREAD_ORGANIZATION_MIGRATION: u32 = 29;
 
-pub const LATEST_SCHEMA_MIGRATION: u32 = THREAD_METADATA_MIGRATION;
+pub const LATEST_SCHEMA_MIGRATION: u32 = THREAD_ORGANIZATION_MIGRATION;
 
 pub fn bootstrap_session_db<F>(
     conn: &mut Connection,
@@ -182,6 +183,11 @@ where
     if !applied.contains(&THREAD_METADATA_MIGRATION) {
         add_thread_metadata_table(conn)?;
         mark_migration(conn, THREAD_METADATA_MIGRATION)?;
+    }
+
+    if !applied.contains(&THREAD_ORGANIZATION_MIGRATION) {
+        add_thread_organization_schema(conn)?;
+        mark_migration(conn, THREAD_ORGANIZATION_MIGRATION)?;
     }
 
     if !applied.contains(&LEGACY_IMPORT_MIGRATION) {
@@ -475,6 +481,59 @@ fn add_thread_metadata_table(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_thread_metadata_flags
            ON thread_metadata(pinned, archived, updated_at DESC);",
     )?;
+    Ok(())
+}
+
+fn add_thread_organization_schema(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS thread_sections (
+           section_id TEXT PRIMARY KEY,
+           project_path TEXT NOT NULL,
+           name TEXT NOT NULL COLLATE NOCASE,
+           position INTEGER NOT NULL,
+           created_at TEXT NOT NULL,
+           updated_at TEXT NOT NULL,
+           UNIQUE(project_path, name)
+         );
+         CREATE TABLE IF NOT EXISTS thread_organization_revision (
+           singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+           revision INTEGER NOT NULL
+         );
+         INSERT OR IGNORE INTO thread_organization_revision (singleton, revision)
+           VALUES (1, 0);",
+    )?;
+
+    let cols = table_columns(&tx, "thread_metadata")?;
+    if !cols.contains("project_id") {
+        tx.execute_batch("ALTER TABLE thread_metadata ADD COLUMN project_id TEXT NULL;")?;
+    }
+    if !cols.contains("project_path") {
+        tx.execute_batch("ALTER TABLE thread_metadata ADD COLUMN project_path TEXT NULL;")?;
+    }
+    if !cols.contains("section_id") {
+        tx.execute_batch(
+            "ALTER TABLE thread_metadata ADD COLUMN section_id TEXT NULL
+             REFERENCES thread_sections(section_id) ON DELETE SET NULL;",
+        )?;
+    }
+    if !cols.contains("unread") {
+        tx.execute_batch(
+            "ALTER TABLE thread_metadata ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_thread_sections_project_position
+           ON thread_sections(project_path, position, section_id);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_thread_sections_project_name
+           ON thread_sections(project_path, name);
+         CREATE INDEX IF NOT EXISTS idx_thread_metadata_organization
+           ON thread_metadata(project_path, section_id, unread);
+         CREATE INDEX IF NOT EXISTS idx_thread_metadata_section
+           ON thread_metadata(section_id);",
+    )?;
+    tx.commit()?;
     Ok(())
 }
 

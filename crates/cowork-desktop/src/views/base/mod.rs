@@ -62,8 +62,8 @@ pub use fields::{
     FilledField, FilledInput, SelectTrigger, filled_select, filled_text_area, search_field,
 };
 pub use menu::{
-    MenuRow, anchored_menu, context_menu_at, menu_disclosure_row, menu_header, menu_search,
-    menu_search_input, menu_section_label, menu_separator,
+    MenuRow, anchored_menu, anchored_submenu, context_menu_at, menu_disclosure_row, menu_header,
+    menu_search, menu_search_input, menu_section_label, menu_separator,
 };
 pub use nav::{NavHeader, NavRow, avatar, nav_empty_hint, nav_footer, nav_kit, nav_selected_fill};
 pub use notices::{Banner, Callout};

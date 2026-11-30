@@ -128,6 +128,15 @@ impl Default for ShellRenderMirror {
     }
 }
 
+/// The visible panel of a chat's Claude-style management menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThreadMenuPanel {
+    #[default]
+    Main,
+    Projects,
+    Sections,
+}
+
 /// Ephemeral UI state owned by `views/shell` (wired onto `AppState` when Step 2 integrates it).
 #[derive(Clone)]
 pub struct ShellUiState {
@@ -137,10 +146,14 @@ pub struct ShellUiState {
     pub needs_input_only: bool,
     pub chats_expanded: bool,
     pub expanded_thread_workspaces: HashSet<String>,
+    pub collapsed_thread_sections: HashSet<String>,
     pub renaming_thread_id: Option<String>,
     pub rename_edit: TextEdit,
     pub context_menu_thread_id: Option<String>,
     pub context_menu_point: Option<PointerPress>,
+    pub thread_menu_panel: ThreadMenuPanel,
+    pub new_thread_section_thread_id: Option<String>,
+    pub new_thread_section_edit: TextEdit,
     pub pending_delete_thread_id: Option<String>,
     pub search_overlay_open: bool,
     pub search_edit: TextEdit,
@@ -315,10 +328,14 @@ impl Default for ShellUiState {
             needs_input_only: false,
             chats_expanded: false,
             expanded_thread_workspaces: HashSet::new(),
+            collapsed_thread_sections: HashSet::new(),
             renaming_thread_id: None,
             rename_edit: TextEdit::new(""),
             context_menu_thread_id: None,
             context_menu_point: None,
+            thread_menu_panel: ThreadMenuPanel::Main,
+            new_thread_section_thread_id: None,
+            new_thread_section_edit: TextEdit::new(""),
             pending_delete_thread_id: None,
             search_overlay_open: false,
             search_edit: TextEdit::new(""),
@@ -566,6 +583,7 @@ pub(crate) fn any_non_menu_overlay_open(s: &AppState) -> bool {
         || s.shell_ui.pending_trash_entry.is_some()
         || s.shell_ui.selected_workflow_run_id.is_some()
         || s.shell_ui.context_menu_thread_id.is_some()
+        || s.shell_ui.new_thread_section_thread_id.is_some()
         || s.shell_ui.file_context_menu.is_some()
         || s.shell_ui.usage_popover_open
         || s.shell_ui.task_question_dialog_open
@@ -576,6 +594,21 @@ pub(crate) fn any_non_menu_overlay_open(s: &AppState) -> bool {
         || s.chat_ui.cancel_subagents_open
 }
 
+/// Starts inline renaming for a chat and seeds the editor with its current title.
+pub(crate) fn begin_thread_rename(s: &mut AppState, thread_id: String) {
+    let Some(thread) = s.threads.iter().find(|thread| thread.id == thread_id) else {
+        return;
+    };
+    let title = if thread.title.trim().is_empty() {
+        "Untitled chat".to_string()
+    } else {
+        thread.title.clone()
+    };
+    s.shell_ui.renaming_thread_id = Some(thread_id);
+    s.shell_ui.rename_edit.replace_text(&title);
+    s.shell_ui.rename_edit.focused = true;
+}
+
 /// Global keyboard dispatcher for shell shortcuts (`Cmd/Ctrl+K`, `Cmd/Ctrl+Shift+B`, `Cmd/Ctrl+.`, `Escape`).
 pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let handled = handle_key_inner(s, ev, tx);
@@ -583,7 +616,62 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     handled
 }
 
+fn handle_thread_menu_shortcut(s: &mut AppState, ev: &KeyEvent) -> bool {
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        return false;
+    }
+    let Some(thread_id) = s.shell_ui.context_menu_thread_id.clone() else {
+        return false;
+    };
+    let Key::Text(key) = &ev.key else {
+        return false;
+    };
+    let Some(action) = (match key.to_ascii_lowercase().as_str() {
+        "u" => Some(Action::Chat(ChatAction::SetThreadUnread {
+            thread_id,
+            unread: true,
+        })),
+        "p" => {
+            let pinned = s
+                .threads
+                .iter()
+                .find(|thread| thread.id == thread_id)
+                .is_some_and(|thread| thread.pinned);
+            Some(Action::Chat(ChatAction::SetThreadPinned {
+                thread_id,
+                pinned: !pinned,
+            }))
+        }
+        "a" => Some(Action::Chat(ChatAction::ArchiveThread(thread_id))),
+        "d" => {
+            s.shell_ui.context_menu_thread_id = None;
+            s.shell_ui.context_menu_point = None;
+            s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
+            s.shell_ui.pending_delete_thread_id = Some(thread_id);
+            return true;
+        }
+        "r" => {
+            s.shell_ui.context_menu_thread_id = None;
+            s.shell_ui.context_menu_point = None;
+            s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
+            begin_thread_rename(s, thread_id);
+            return true;
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    s.shell_ui.context_menu_thread_id = None;
+    s.shell_ui.context_menu_point = None;
+    s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
+    s.dispatch(action);
+    true
+}
+
 fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if handle_thread_menu_shortcut(s, ev) {
+        return true;
+    }
     if rune_kit::shell::is_sidebar_toggle(ev)
         || (ev.is_command('b') && !ev.mods.shift && !ev.mods.alt)
     {
@@ -756,7 +844,10 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if handle_escape(s) {
             return true;
         }
-        if matches!(s.window_mode, WindowMode::QuickChat | WindowMode::Utility) {
+        if matches!(
+            s.window_mode,
+            WindowMode::QuickChat | WindowMode::Utility | WindowMode::Thread
+        ) {
             tx.close_window();
             return true;
         }
@@ -781,6 +872,7 @@ fn has_blocking_overlay_or_focused_input(s: &AppState) -> bool {
         || s.shell_ui.pending_trash_entry.is_some()
         || s.shell_ui.selected_workflow_run_id.is_some()
         || s.shell_ui.context_menu_thread_id.is_some()
+        || s.shell_ui.new_thread_section_thread_id.is_some()
         || s.shell_ui.file_context_menu.is_some()
         || s.shell_ui.usage_popover_open
         || s.shell_ui.task_question_dialog_open
@@ -895,9 +987,17 @@ pub fn handle_escape(s: &mut AppState) -> bool {
         s.shell_ui.pending_trash_entry = None;
         return true;
     }
+    if s.shell_ui.new_thread_section_thread_id.is_some() {
+        s.shell_ui.new_thread_section_thread_id = None;
+        return true;
+    }
     if s.shell_ui.context_menu_thread_id.is_some() {
-        s.shell_ui.context_menu_thread_id = None;
-        s.shell_ui.context_menu_point = None;
+        if s.shell_ui.thread_menu_panel != ThreadMenuPanel::Main {
+            s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
+        } else {
+            s.shell_ui.context_menu_thread_id = None;
+            s.shell_ui.context_menu_point = None;
+        }
         return true;
     }
     if s.shell_ui.file_context_menu.is_some() {
@@ -1002,7 +1102,7 @@ pub fn handle_escape(s: &mut AppState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::ConfirmDialogRequest;
+    use crate::state::{ConfirmDialogRequest, ThreadRecord};
 
     #[test]
     fn escape_dismisses_highest_priority_overlay_first() {
@@ -1343,5 +1443,25 @@ mod tests {
         s.onboarding.completed = false;
         assert!(!handle_key(&mut s, &right, &mut tx));
         assert_eq!(s.preview_ui.active_slide, 0);
+    }
+
+    #[test]
+    fn thread_menu_shortcuts_pin_and_close_the_menu() {
+        let mut s = AppState::default();
+        s.threads.push(ThreadRecord {
+            id: "th-shortcut".into(),
+            title: "Shortcut".into(),
+            ..Default::default()
+        });
+        s.shell_ui.context_menu_thread_id = Some("th-shortcut".into());
+        let mut tx = Tx::default();
+        let pin = KeyEvent {
+            key: Key::Text("p".into()),
+            mods: Default::default(),
+        };
+
+        assert!(handle_key(&mut s, &pin, &mut tx));
+        assert!(s.threads[0].pinned);
+        assert!(s.shell_ui.context_menu_thread_id.is_none());
     }
 }

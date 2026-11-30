@@ -1263,6 +1263,9 @@ const jsonRpcThreadSchema = z
     pinnedAt: z.string().nullable().optional(),
     archived: z.boolean().optional(),
     archivedAt: z.string().nullable().optional(),
+    projectId: z.string().nullable().optional(),
+    sectionId: z.string().nullable().optional(),
+    unread: z.boolean().optional(),
   })
   .strict();
 const replayHealthSchema = z

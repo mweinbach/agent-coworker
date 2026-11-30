@@ -54,6 +54,7 @@ use crate::ws::{PendingRpcMeta, WsCommand, WsConnectionState, WsRpcError};
 pub const WINDOW_MAIN: &str = "main";
 pub const WINDOW_QUICK_CHAT: &str = "quick-chat";
 pub const WINDOW_UTILITY: &str = "utility";
+pub const WINDOW_THREAD: &str = "thread-window";
 
 /// Hidden synthetic prompt used when retrying failed tool calls via `TurnRetrySpec`.
 pub const HIDDEN_RETRY_TURN_PROMPT: &str = "Continue from where the previous turn stopped. Retry the failed step only if it is still necessary, then finish the user's request.";
@@ -66,6 +67,7 @@ pub enum WindowMode {
     Main,
     QuickChat,
     Utility,
+    Thread,
 }
 
 impl WindowMode {
@@ -73,6 +75,7 @@ impl WindowMode {
         match key {
             WINDOW_QUICK_CHAT => Self::QuickChat,
             WINDOW_UTILITY => Self::Utility,
+            WINDOW_THREAD => Self::Thread,
             _ => Self::Main,
         }
     }
@@ -161,6 +164,9 @@ pub enum WindowCommand {
     ToggleFullScreenMain,
     CloseMain,
     QuitApp,
+    OpenThreadWindow {
+        thread_id: String,
+    },
     FocusMain {
         open_new_chat_workspace: Option<String>,
         open_thread_id: Option<String>,
@@ -448,6 +454,17 @@ pub enum ThreadStatus {
     Disconnected,
 }
 
+/// A user-created chat section in the sidebar.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSection {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub position: i64,
+}
+
 /// Sidebar thread metadata matching `apps/desktop/src/app/types.ts`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -464,6 +481,12 @@ pub struct ThreadRecord {
     pub pinned: bool,
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_id: Option<String>,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<i64>,
     #[serde(default)]
     pub draft: bool,
@@ -479,6 +502,10 @@ pub struct ThreadRecord {
 }
 
 impl ThreadRecord {
+    pub fn effective_project_id(&self) -> &str {
+        self.project_id.as_deref().unwrap_or(&self.workspace_id)
+    }
+
     pub fn is_standard_chat(&self) -> bool {
         !self.archived && self.source_task_id.is_none()
     }
@@ -1743,6 +1770,8 @@ pub struct WorkflowRunView {
 pub struct ArchivedThreadSummary {
     pub id: String,
     pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub title: String,
     pub archived_at: i64,
 }
@@ -2183,6 +2212,9 @@ pub(crate) struct PendingThreadModelRollback {
 pub struct AppState {
     pub services: AppServices,
     pub window_mode: WindowMode,
+    pub thread_window_target: Option<String>,
+    pub thread_window_bound_thread_id: Option<String>,
+    pub thread_window_bind_pending: bool,
     pub nav: NavigationHistory,
     pub sidebar: PaneState,
     pub context_sidebar: PaneState,
@@ -2206,6 +2238,7 @@ pub struct AppState {
     pub workspace_socket_by_id: HashMap<String, WsConnectionState>,
     pub workspace_creation_preflight: Option<CreationPreflightResult>,
     pub threads: Vec<ThreadRecord>,
+    pub thread_sections: Vec<ThreadSection>,
     pub thread_runtime_by_id: HashMap<String, ThreadRuntime>,
     pub pending_thread_messages: HashMap<String, VecDeque<PendingThreadMessage>>,
     pub composer_drafts: HashMap<String, ComposerDraft>,
@@ -2367,6 +2400,9 @@ impl Default for AppState {
         Self {
             services: AppServices::default(),
             window_mode: WindowMode::Main,
+            thread_window_target: None,
+            thread_window_bound_thread_id: None,
+            thread_window_bind_pending: false,
             nav: NavigationHistory::default(),
             sidebar: PaneState::new(theme::layout::SIDEBAR_DEFAULT_WIDTH).range(
                 theme::layout::SIDEBAR_MIN_WIDTH,
@@ -2398,6 +2434,7 @@ impl Default for AppState {
             workspace_socket_by_id: HashMap::new(),
             workspace_creation_preflight: None,
             threads: Vec::new(),
+            thread_sections: Vec::new(),
             thread_runtime_by_id: HashMap::new(),
             pending_thread_messages: HashMap::new(),
             composer_drafts: HashMap::new(),
@@ -3463,6 +3500,7 @@ impl AppState {
             }),
             WindowMode::QuickChat => self.send_window(WindowCommand::OpenQuickChat),
             WindowMode::Utility => self.send_window(WindowCommand::OpenUtility),
+            WindowMode::Thread => {}
         }
     }
 
@@ -5853,6 +5891,7 @@ impl AppState {
                     .map(|t| ArchivedThreadSummary {
                         id: t.id.clone(),
                         workspace_id: t.workspace_id.clone(),
+                        project_id: t.project_id.clone(),
                         title: t.title.clone(),
                         archived_at: t.archived_at.unwrap_or(t.updated_at),
                     })
@@ -6863,7 +6902,7 @@ impl AppState {
                 let record = self.threads.iter().find(|t| t.id == thread_id);
                 let task_id = record.and_then(|t| t.source_task_id.clone());
                 if let Some(thread) = record {
-                    self.active_workspace_id = Some(thread.workspace_id.clone());
+                    self.active_workspace_id = Some(thread.effective_project_id().to_string());
                     self.sync_active_explorer_dir();
                 }
                 if task_id.is_some() {
@@ -6871,6 +6910,22 @@ impl AppState {
                 }
                 if let Some(rt) = self.thread_runtime_by_id.get_mut(&thread_id) {
                     rt.unread = false;
+                }
+                let clear_manual_unread = self
+                    .threads
+                    .iter_mut()
+                    .find(|thread| thread.id == thread_id)
+                    .is_some_and(|thread| std::mem::take(&mut thread.unread));
+                if clear_manual_unread {
+                    self.bump_threads_rev();
+                    if let Some(workspace_id) = self.workspace_for_thread(&thread_id) {
+                        let _ = self.send_ws_request(
+                            &workspace_id,
+                            "thread/unread/set",
+                            json!({ "threadId": thread_id, "unread": false }),
+                            false,
+                        );
+                    }
                 }
                 if self.route().view == ViewId::Task
                     && task_id.is_some()
@@ -7511,10 +7566,54 @@ impl AppState {
         }
     }
 
+    /// Pins this popout window to its target chat without changing Main's navigation.
+    pub fn bind_thread_window_if_needed(&mut self) -> bool {
+        let Some(thread_id) = self.thread_window_target.clone() else {
+            return false;
+        };
+        if self.thread_window_bound_thread_id.as_deref() == Some(thread_id.as_str())
+            && !self.thread_window_bind_pending
+        {
+            return false;
+        }
+        let Some(thread) = self.threads.iter().find(|thread| thread.id == thread_id) else {
+            self.thread_window_bound_thread_id = Some(thread_id);
+            self.thread_window_bind_pending = false;
+            return true;
+        };
+        let snapshot = NavigationSnapshot {
+            view: ViewId::Chat,
+            active_thread_id: Some(thread_id.clone()),
+            ..NavigationSnapshot::default()
+        };
+        self.nav = NavigationHistory::new(snapshot);
+        self.active_workspace_id = Some(thread.effective_project_id().to_string());
+        if let Some(draft) = self.composer_drafts.get(&thread_id) {
+            self.composer_edit = TextEdit::new(&draft.text);
+        }
+        self.thread_window_bound_thread_id = Some(thread_id.clone());
+        self.thread_window_bind_pending = false;
+        if thread.unread {
+            self.dispatch(Action::Chat(ChatAction::SetThreadUnread {
+                thread_id,
+                unread: false,
+            }));
+        }
+        true
+    }
+
     pub fn swap_shared_core(&mut self, other: &mut Self) {
         std::mem::swap(self, other);
         // Preserve per-window state across shared-core synchronization.
         std::mem::swap(&mut self.window_mode, &mut other.window_mode);
+        std::mem::swap(
+            &mut self.thread_window_bound_thread_id,
+            &mut other.thread_window_bound_thread_id,
+        );
+        std::mem::swap(
+            &mut self.thread_window_bind_pending,
+            &mut other.thread_window_bind_pending,
+        );
         std::mem::swap(&mut self.nav, &mut other.nav);
         std::mem::swap(&mut self.sidebar, &mut other.sidebar);
         std::mem::swap(&mut self.context_sidebar, &mut other.context_sidebar);
@@ -8162,6 +8261,185 @@ impl AppState {
                     self.persist_state();
                 }
             }
+            ChatAction::SetThreadUnread { thread_id, unread } => {
+                if let Some(thread) = self
+                    .threads
+                    .iter_mut()
+                    .find(|thread| thread.id == thread_id)
+                {
+                    thread.unread = unread;
+                }
+                if unread && let Some(runtime) = self.thread_runtime_by_id.get_mut(&thread_id) {
+                    runtime.unread = true;
+                }
+                self.bump_threads_rev();
+                if let Some(workspace_id) = self.workspace_for_thread(&thread_id) {
+                    let _ = self.send_ws_request(
+                        &workspace_id,
+                        "thread/unread/set",
+                        json!({ "threadId": thread_id, "unread": unread }),
+                        false,
+                    );
+                }
+                if !self.scene_mode {
+                    self.persist_state();
+                }
+            }
+            ChatAction::MoveThreadToProject {
+                thread_id,
+                project_id,
+            } => {
+                let mut changed = false;
+                if let Some(thread) = self
+                    .threads
+                    .iter_mut()
+                    .find(|thread| thread.id == thread_id)
+                {
+                    changed = thread.effective_project_id() != project_id;
+                    thread.project_id = Some(project_id.clone());
+                    if changed {
+                        thread.section_id = None;
+                    }
+                }
+                if changed {
+                    self.bump_threads_rev();
+                    if let Some(workspace_id) = self.workspace_for_thread(&thread_id) {
+                        let _ = self.send_ws_request(
+                            &workspace_id,
+                            "thread/project/set",
+                            json!({ "threadId": thread_id, "projectId": project_id }),
+                            false,
+                        );
+                    }
+                    if let Some(cwd) = self.workspace_path(&project_id) {
+                        let params = ThreadListParams {
+                            cwd: Some(cwd),
+                            project_id: Some(project_id.clone()),
+                            limit: None,
+                            offset: None,
+                        };
+                        let _ = self.send_ws_typed(&project_id, "thread/list", &params, false);
+                    }
+                    if !self.scene_mode {
+                        self.persist_state();
+                    }
+                }
+            }
+            ChatAction::SetThreadSection {
+                thread_id,
+                section_id,
+            } => {
+                if let Some(thread) = self
+                    .threads
+                    .iter_mut()
+                    .find(|thread| thread.id == thread_id)
+                {
+                    thread.section_id = section_id.clone();
+                }
+                self.bump_threads_rev();
+                if let Some(workspace_id) = self.workspace_for_thread(&thread_id) {
+                    let _ = self.send_ws_request(
+                        &workspace_id,
+                        "thread/section/set",
+                        json!({ "threadId": thread_id, "sectionId": section_id }),
+                        false,
+                    );
+                }
+                if !self.scene_mode {
+                    self.persist_state();
+                }
+            }
+            ChatAction::CreateThreadSection { thread_id, name } => {
+                let Some(thread) = self.threads.iter().find(|thread| thread.id == thread_id) else {
+                    return;
+                };
+                let project_id = thread.effective_project_id().to_string();
+                if let Some(existing_id) = self
+                    .thread_sections
+                    .iter()
+                    .find(|section| {
+                        section.project_id == project_id
+                            && section.name.eq_ignore_ascii_case(name.trim())
+                    })
+                    .map(|section| section.id.clone())
+                {
+                    if let Some(thread) = self
+                        .threads
+                        .iter_mut()
+                        .find(|thread| thread.id == thread_id)
+                    {
+                        thread.section_id = Some(existing_id.clone());
+                    }
+                    self.bump_threads_rev();
+                    if let Some(workspace_id) = self.workspace_for_thread(&thread_id) {
+                        let _ = self.send_ws_request(
+                            &workspace_id,
+                            "thread/section/set",
+                            json!({ "threadId": thread_id, "sectionId": existing_id }),
+                            false,
+                        );
+                    }
+                    if !self.scene_mode {
+                        self.persist_state();
+                    }
+                } else {
+                    let section_id = format!("section-{}", uuid::Uuid::new_v4());
+                    let position = self
+                        .thread_sections
+                        .iter()
+                        .filter(|section| section.project_id == project_id)
+                        .map(|section| section.position)
+                        .max()
+                        .unwrap_or(-1)
+                        + 1;
+                    self.thread_sections.push(ThreadSection {
+                        id: section_id.clone(),
+                        project_id: project_id.clone(),
+                        name: name.clone(),
+                        position,
+                    });
+                    if let Some(thread) = self
+                        .threads
+                        .iter_mut()
+                        .find(|thread| thread.id == thread_id)
+                    {
+                        thread.section_id = Some(section_id.clone());
+                    }
+                    self.bump_threads_rev();
+                    if let Some(workspace_id) = self.workspace_for_thread(&thread_id) {
+                        let cwd = self.workspace_path(&workspace_id);
+                        let _ = self.send_ws_request(
+                            &workspace_id,
+                            "thread/section/upsert",
+                            json!({
+                                "cwd": cwd,
+                                "projectId": project_id,
+                                "sectionId": section_id,
+                                "name": name,
+                                "position": position,
+                            }),
+                            false,
+                        );
+                        let _ = self.send_ws_request(
+                            &workspace_id,
+                            "thread/section/set",
+                            json!({ "threadId": thread_id, "sectionId": section_id }),
+                            false,
+                        );
+                    }
+                    if !self.scene_mode {
+                        self.persist_state();
+                    }
+                }
+            }
+            ChatAction::OpenThreadWindow { thread_id } => {
+                let can_open = self.threads.iter().any(|thread| {
+                    thread.id == thread_id && !thread.draft && thread.is_standard_chat()
+                });
+                if can_open {
+                    self.send_window(WindowCommand::OpenThreadWindow { thread_id });
+                }
+            }
             ChatAction::ArchiveThread(thread_id) => {
                 let mut changed = false;
                 let now = self.wall_clock_ms();
@@ -8174,6 +8452,7 @@ impl AppState {
                         archived_entry = Some(ArchivedThreadSummary {
                             id: t.id.clone(),
                             workspace_id: t.workspace_id.clone(),
+                            project_id: t.project_id.clone(),
                             title: t.title.clone(),
                             archived_at: now,
                         });
@@ -11138,6 +11417,7 @@ impl AppState {
                 let cwd = self.workspace_path(&workspace_id);
                 let params = ThreadListParams {
                     cwd,
+                    project_id: Some(workspace_id.clone()),
                     limit: None,
                     offset: None,
                 };
@@ -11817,6 +12097,7 @@ impl AppState {
         self.flush_pending_expired_archived_deletes(workspace_id);
         let list_params = ThreadListParams {
             cwd: cwd.clone(),
+            project_id: Some(workspace_id.to_string()),
             limit: None,
             offset: None,
         };
@@ -12195,6 +12476,7 @@ impl AppState {
                 self.request_workspace_list_refresh(workspace_id);
                 let list_params = ThreadListParams {
                     cwd: self.workspace_path(workspace_id),
+                    project_id: Some(workspace_id.to_string()),
                     limit: None,
                     offset: None,
                 };
@@ -13801,6 +14083,11 @@ impl AppState {
                             ArchivedThreadSummary {
                                 id: tid.to_string(),
                                 workspace_id: workspace_id.to_string(),
+                                project_id: self
+                                    .threads
+                                    .iter()
+                                    .find(|thread| thread.id == tid)
+                                    .and_then(|thread| thread.project_id.clone()),
                                 title,
                                 archived_at,
                             },
@@ -14495,14 +14782,20 @@ impl AppState {
         let Some(arr) = payload.get("threads").and_then(Value::as_array) else {
             return;
         };
+        let response_project_id = payload
+            .get("projectId")
+            .and_then(Value::as_str)
+            .unwrap_or(workspace_id)
+            .to_string();
+        let execution_workspace_by_id: HashMap<String, String> = self
+            .threads
+            .iter()
+            .map(|thread| (thread.id.clone(), thread.workspace_id.clone()))
+            .collect();
         let mut prev_legacy_ids: HashMap<String, String> = HashMap::new();
         let mut prev_archived_at: HashMap<String, i64> = HashMap::new();
         let mut prev_reasoning_effort: HashMap<String, String> = HashMap::new();
-        for t in self
-            .threads
-            .iter()
-            .filter(|t| t.workspace_id == workspace_id)
-        {
+        for t in &self.threads {
             if let Some(ref legacy) = t.legacy_transcript_id {
                 prev_legacy_ids.insert(t.id.clone(), legacy.clone());
                 if let Some(ref sid) = t.session_id {
@@ -14527,25 +14820,26 @@ impl AppState {
                 }
             }
         }
-        for a in self
-            .archived_threads
-            .iter()
-            .filter(|a| a.workspace_id == workspace_id)
-        {
+        for a in &self.archived_threads {
             if a.archived_at > 0 {
                 prev_archived_at
                     .entry(a.id.clone())
                     .or_insert(a.archived_at);
             }
         }
-        self.threads
-            .retain(|t| t.workspace_id != workspace_id || t.draft || t.source_task_id.is_some());
-        let retained: HashSet<String> = self
-            .threads
+        let incoming_ids: HashSet<&str> = arr
             .iter()
-            .filter(|t| t.workspace_id == workspace_id)
-            .map(|t| t.id.clone())
+            .filter_map(|thread| thread.get("id").and_then(Value::as_str))
             .collect();
+        self.threads.retain(|thread| {
+            if thread.draft || thread.source_task_id.is_some() {
+                return true;
+            }
+            if thread.effective_project_id() != response_project_id {
+                return true;
+            }
+            incoming_ids.contains(thread.id.as_str())
+        });
 
         let mut archived = Vec::new();
         for v in arr {
@@ -14584,15 +14878,35 @@ impl AppState {
             } else {
                 None
             };
+            let execution_workspace_id = execution_workspace_by_id
+                .get(id)
+                .cloned()
+                .or_else(|| {
+                    let cwd = v.get("cwd").and_then(Value::as_str)?;
+                    self.workspaces
+                        .iter()
+                        .find(|workspace| workspace.path == cwd)
+                        .map(|workspace| workspace.id.clone())
+                })
+                .unwrap_or_else(|| workspace_id.to_string());
             let record = ThreadRecord {
                 id: id.to_string(),
-                workspace_id: workspace_id.to_string(),
+                workspace_id: execution_workspace_id,
                 title: title.clone(),
                 status: ThreadStatus::Active,
                 session_id: Some(id.to_string()),
                 legacy_transcript_id: prev_legacy_ids.get(id).cloned(),
                 pinned,
                 archived: is_archived,
+                project_id: v
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                section_id: v
+                    .get("sectionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                unread: v.get("unread").and_then(Value::as_bool).unwrap_or(false),
                 archived_at,
                 draft: false,
                 provider: v
@@ -14625,31 +14939,64 @@ impl AppState {
             if is_archived {
                 archived.push(ArchivedThreadSummary {
                     id: id.to_string(),
-                    workspace_id: workspace_id.to_string(),
+                    workspace_id: record.workspace_id.clone(),
+                    project_id: record.project_id.clone(),
                     title,
                     archived_at: record.archived_at.unwrap_or(record.updated_at),
                 });
             }
-            if !retained.contains(id) {
+            if let Some(existing) = self.threads.iter_mut().find(|thread| thread.id == id) {
+                *existing = record;
+            } else {
                 self.threads.push(record);
             }
         }
-        self.archived_threads
-            .retain(|a| a.workspace_id != workspace_id);
+        self.archived_threads.retain(|archived| {
+            archived
+                .project_id
+                .as_deref()
+                .unwrap_or(&archived.workspace_id)
+                != response_project_id
+        });
         self.archived_threads.extend(archived);
+        if let Some(sections) = payload.get("sections").and_then(Value::as_array) {
+            self.thread_sections
+                .retain(|section| section.project_id != response_project_id);
+            for section in sections {
+                let Some(id) = section.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(name) = section.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let project_id = section
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(response_project_id.as_str());
+                if project_id != response_project_id {
+                    continue;
+                }
+                self.thread_sections.push(ThreadSection {
+                    id: id.to_string(),
+                    project_id: project_id.to_string(),
+                    name: name.to_string(),
+                    position: section.get("position").and_then(Value::as_i64).unwrap_or(0),
+                });
+            }
+        }
         self.bump_threads_rev();
         self.enforce_archived_chat_retention(Some(workspace_id));
 
         if let Some(active_tid) = self.nav.current().active_thread_id.clone() {
             if let Some(active_thread) = self.threads.iter().find(|t| t.id == active_tid) {
-                if active_thread.workspace_id == workspace_id
-                    && !active_thread.draft
+                if !active_thread.draft
                     && !active_thread.archived
                     && self
                         .thread_runtime_by_id
                         .get(&active_tid)
                         .is_none_or(|rt| (!rt.hydrated || rt.transcript_only) && !rt.hydrating)
-                    && self.is_workspace_ws_connected(workspace_id)
+                    && self.is_workspace_ws_connected(&active_thread.workspace_id)
                 {
                     self.dispatch(Action::Chat(ChatAction::HydrateThread(active_tid)));
                 }
@@ -14731,6 +15078,18 @@ impl AppState {
                 .unwrap_or(false),
             archived: false,
             archived_at: None,
+            project_id: thread_val
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            section_id: thread_val
+                .get("sectionId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            unread: thread_val
+                .get("unread")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             draft: false,
             provider: server_provider.clone(),
             model: thread_val
@@ -14831,6 +15190,18 @@ impl AppState {
                 .unwrap_or(false),
             archived: thread_val
                 .get("archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            project_id: thread_val
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            section_id: thread_val
+                .get("sectionId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            unread: thread_val
+                .get("unread")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             archived_at: {
@@ -16994,6 +17365,9 @@ impl AppState {
     }
 
     fn persist_state(&mut self) {
+        if self.window_mode == WindowMode::Thread {
+            return;
+        }
         if self.services.native_tx.is_some() {
             if !self.native_ready {
                 return;
@@ -27604,6 +27978,7 @@ mod tests {
         state.archived_threads.push(ArchivedThreadSummary {
             id: "th-del".to_string(),
             workspace_id: "ws-1".to_string(),
+            project_id: None,
             title: "Delete me".to_string(),
             archived_at: 10,
         });
@@ -35428,5 +35803,58 @@ mod tests {
         );
         let keys: Vec<&str> = state.toasts.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(keys, ["mcp-auth-result:Executor"]);
+    }
+
+    #[test]
+    fn thread_window_bind_pins_project_membership_without_moving_execution_workspace() {
+        let mut state = AppState {
+            scene_mode: true,
+            window_mode: WindowMode::Thread,
+            ..Default::default()
+        };
+        state.workspaces.push(crate::state::WorkspaceRecord {
+            id: "ws-exec".into(),
+            name: "Execution".into(),
+            path: "/tmp/exec".into(),
+            ..Default::default()
+        });
+        state.workspaces.push(crate::state::WorkspaceRecord {
+            id: "ws-project".into(),
+            name: "Project".into(),
+            path: "/tmp/project".into(),
+            ..Default::default()
+        });
+        state.threads.push(ThreadRecord {
+            id: "th-window".into(),
+            workspace_id: "ws-exec".into(),
+            project_id: Some("ws-project".into()),
+            title: "Window chat".into(),
+            unread: true,
+            ..Default::default()
+        });
+        state.composer_drafts.insert(
+            "th-window".into(),
+            ComposerDraft {
+                text: "draft in shared core".into(),
+                ..Default::default()
+            },
+        );
+        state.thread_window_target = Some("th-window".into());
+        state.thread_window_bind_pending = true;
+
+        assert!(state.bind_thread_window_if_needed());
+        assert_eq!(state.route().active_thread_id.as_deref(), Some("th-window"));
+        assert_eq!(state.active_workspace_id.as_deref(), Some("ws-project"));
+        assert_eq!(state.composer_edit.text, "draft in shared core");
+        assert_eq!(
+            state.thread_window_bound_thread_id.as_deref(),
+            Some("th-window")
+        );
+        assert_eq!(
+            state.threads[0].workspace_id, "ws-exec",
+            "project membership must not change command execution cwd"
+        );
+        assert!(!state.threads[0].unread);
+        assert!(!state.bind_thread_window_if_needed());
     }
 }

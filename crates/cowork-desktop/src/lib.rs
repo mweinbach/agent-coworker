@@ -27,10 +27,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rune::{App, AppHandle, AppSpec, Cx, El, KeyEvent, Titlebar, Tx, Waker, WindowSpec};
 use tokio::sync::mpsc;
 
-use crate::actions::{Action, NavAction, ShellAction};
+use crate::actions::{Action, ChatAction, NavAction, ShellAction};
 use crate::router::{SettingsPageId, ViewId};
-use crate::state::{AppState, WINDOW_QUICK_CHAT, WINDOW_UTILITY, WindowCommand, WindowMode};
+use crate::state::{
+    AppState, WINDOW_QUICK_CHAT, WINDOW_THREAD, WINDOW_UTILITY, WindowCommand, WindowMode,
+};
 use crate::theme::ThemePreference;
+
+type ThreadWindowServices = (
+    mpsc::UnboundedSender<ws::WsCommand>,
+    mpsc::UnboundedSender<crate::actions::NativeCommand>,
+    mpsc::UnboundedSender<WindowCommand>,
+    Waker,
+);
 
 #[derive(Default)]
 struct SharedWindowHub {
@@ -38,9 +47,11 @@ struct SharedWindowHub {
     main_handle: Option<AppHandle<AppState>>,
     quick_chat_handle: Option<AppHandle<AppState>>,
     utility_handle: Option<AppHandle<AppState>>,
+    thread_handle: Option<AppHandle<AppState>>,
+    thread_services: Option<ThreadWindowServices>,
     window_rx: Option<mpsc::UnboundedReceiver<WindowCommand>>,
     wakers: Vec<(WindowMode, Waker)>,
-    pending_sync_repaint: [bool; 3],
+    pending_sync_repaint: [bool; 4],
     secondary_active: bool,
     pending_popup_opens: Vec<(WindowMode, AppHandle<AppState>)>,
 }
@@ -54,6 +65,7 @@ fn mode_index(mode: WindowMode) -> usize {
         WindowMode::Main => 0,
         WindowMode::QuickChat => 1,
         WindowMode::Utility => 2,
+        WindowMode::Thread => 3,
     }
 }
 
@@ -63,6 +75,10 @@ fn any_secondary_visible(hub: &SharedWindowHub) -> bool {
         .is_some_and(|handle| handle.is_visible())
         || hub
             .utility_handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_visible())
+        || hub
+            .thread_handle
             .as_ref()
             .is_some_and(|handle| handle.is_visible())
 }
@@ -78,6 +94,10 @@ fn is_mode_visible(hub: &SharedWindowHub, mode: WindowMode) -> bool {
             .utility_handle
             .as_ref()
             .is_some_and(|handle| handle.is_visible()),
+        WindowMode::Thread => hub
+            .thread_handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_visible()),
     }
 }
 
@@ -89,6 +109,14 @@ fn enter_shared_turn(state: &mut AppState) {
         let mut hub = cell.borrow_mut();
         if let Some(ref mut shared) = hub.shared {
             state.swap_shared_core(shared);
+        }
+        if state.window_mode == WindowMode::Thread
+            && let Some((ws_tx, native_tx, window_tx, waker)) = hub.thread_services.as_ref()
+        {
+            state.services.ws_tx = Some(ws_tx.clone());
+            state.services.native_tx = Some(native_tx.clone());
+            state.services.window_tx = Some(window_tx.clone());
+            state.services.poll_waker = Some(waker.clone());
         }
     });
     if state.reconcile_rekeyed_thread_ids() {
@@ -111,7 +139,8 @@ fn leave_shared_turn(state: &mut AppState) {
                 || !hub.pending_popup_opens.is_empty()
                 || any_secondary_visible(&hub)
                 || hub.pending_sync_repaint[mode_index(WindowMode::QuickChat)]
-                || hub.pending_sync_repaint[mode_index(WindowMode::Utility)];
+                || hub.pending_sync_repaint[mode_index(WindowMode::Utility)]
+                || hub.pending_sync_repaint[mode_index(WindowMode::Thread)];
             if !secondary_needed {
                 // Keep the shared core resident inside Main while no secondary window is open,
                 // avoiding two full-state swaps and hidden-window wakes on every turn.
@@ -166,6 +195,7 @@ static SCENES: &[SceneEntry] = &[
     ("chat", scene_chat),
     ("chat-demo", scene_chat_demo),
     ("quick-chat", scene_quick_chat),
+    ("thread-window", scene_thread_window),
     ("utility", scene_utility),
     ("tasks", scene_tasks),
     ("primitives", scene_primitives),
@@ -989,6 +1019,14 @@ fn scene_quick_chat(state: &mut AppState) {
     apply_scene_composer(state);
 }
 
+fn scene_thread_window(state: &mut AppState) {
+    scene_chat_demo(state);
+    state.window_mode = state::WindowMode::Thread;
+    state.thread_window_target = Some("th-demo".to_string());
+    state.thread_window_bind_pending = true;
+    state.bind_thread_window_if_needed();
+}
+
 fn scene_utility(state: &mut AppState) {
     apply_scene_env_overrides(state);
     state.dispatch(Action::Shell(ShellAction::SetWindowMode(
@@ -1010,6 +1048,14 @@ fn init_quick_chat_state() -> AppState {
 fn init_utility_state() -> AppState {
     AppState {
         window_mode: state::WindowMode::Utility,
+        ..AppState::default()
+    }
+}
+
+fn init_thread_state() -> AppState {
+    AppState {
+        window_mode: state::WindowMode::Thread,
+        thread_window_bind_pending: true,
         ..AppState::default()
     }
 }
@@ -1046,6 +1092,7 @@ fn setup_app(state: &mut AppState, waker: Waker) {
         Some(waker.clone()),
         Some(Arc::clone(&wake_pending)),
     );
+    let thread_waker = waker.clone();
     let native_tx = native::spawn_native_worker_with_wake_gate(
         state.services.event_tx.clone(),
         Some(waker),
@@ -1057,7 +1104,22 @@ fn setup_app(state: &mut AppState, waker: Waker) {
     state.services.window_tx = Some(window_tx);
     state.shared_dirty = true;
     WINDOW_HUB.with(|cell| {
-        cell.borrow_mut().window_rx = Some(window_rx);
+        let mut hub = cell.borrow_mut();
+        hub.window_rx = Some(window_rx);
+        hub.thread_services = Some((
+            state.services.ws_tx.clone().expect("main ws sender"),
+            state
+                .services
+                .native_tx
+                .clone()
+                .expect("main native sender"),
+            state
+                .services
+                .window_tx
+                .clone()
+                .expect("main window sender"),
+            thread_waker,
+        ));
     });
 }
 
@@ -1113,6 +1175,9 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         state.now_secs = state::wall_clock_epoch_secs();
     }
     let mut changed = false;
+    if state.window_mode == WindowMode::Thread && state.bind_thread_window_if_needed() {
+        changed = true;
+    }
     // Only the primary Main window owns background ws/native event draining in live multi-window mode
     // so secondary windows never steal WS responses or persist stale Main nav state.
     if state.scene_mode || state.window_mode == WindowMode::Main {
@@ -1145,7 +1210,7 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         if mode == WindowMode::Main {
-            let (commands, main_handle, quick_chat_handle, utility_handle) =
+            let (commands, main_handle, quick_chat_handle, utility_handle, thread_handle) =
                 WINDOW_HUB.with(|cell| {
                     let mut hub = cell.borrow_mut();
                     let mut commands = Vec::new();
@@ -1159,6 +1224,7 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
                         hub.main_handle.clone(),
                         hub.quick_chat_handle.clone(),
                         hub.utility_handle.clone(),
+                        hub.thread_handle.clone(),
                     )
                 });
             for cmd in commands {
@@ -1213,6 +1279,30 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
                     }
                     WindowCommand::QuitApp => {
                         native::request_app_quit(state, tx);
+                    }
+                    WindowCommand::OpenThreadWindow { thread_id } => {
+                        state.dispatch(Action::Chat(ChatAction::HydrateThread(thread_id.clone())));
+                        state.dispatch(Action::Chat(ChatAction::SetThreadUnread {
+                            thread_id: thread_id.clone(),
+                            unread: false,
+                        }));
+                        state.thread_window_target = Some(thread_id);
+                        state.shared_dirty = true;
+                        WINDOW_HUB.with(|cell| {
+                            let mut hub = cell.borrow_mut();
+                            hub.pending_sync_repaint[mode_index(WindowMode::Thread)] = true;
+                            hub.secondary_active = true;
+                        });
+                        apply_popup_window_command(
+                            WindowMode::Thread,
+                            thread_handle.as_ref(),
+                            WindowMode::QuickChat,
+                            quick_chat_handle.as_ref(),
+                            false,
+                        );
+                        if let Some(handle) = thread_handle.as_ref() {
+                            handle.focus();
+                        }
                     }
                     WindowCommand::FocusMain {
                         open_new_chat_workspace,
@@ -1431,6 +1521,10 @@ pub fn app_spec_for_mode(mode: state::WindowMode) -> AppSpec<AppState> {
             ),
             Some((320.0, 380.0)),
         ),
+        state::WindowMode::Thread => (
+            AppSpec::new("Cowork Chat", (860.0, 720.0), init_thread_state, root_view),
+            Some((640.0, 480.0)),
+        ),
     };
     AppSpec {
         scenes: SCENES,
@@ -1448,6 +1542,7 @@ pub fn window_spec_for_mode(mode: state::WindowMode) -> rune::WindowSpec<AppStat
         state::WindowMode::Main => "main",
         state::WindowMode::QuickChat => "quick-chat",
         state::WindowMode::Utility => "utility",
+        state::WindowMode::Thread => "thread-window",
     };
     rune::WindowSpec::new(key, app_spec_for_mode(mode))
 }
@@ -1499,11 +1594,25 @@ pub fn run() {
         });
     let (utility_handle, _) = app.window(WindowSpec::from_app(WINDOW_UTILITY, utility_app));
 
+    let thread_app = App::new(app_spec_for_mode(WindowMode::Thread))
+        .titlebar(Titlebar::new(theme::layout::TITLEBAR_HEIGHT).traffic_lights(14.0, 11.0))
+        .windowless()
+        .keep_running()
+        .turn_scope(enter_shared_turn, leave_shared_turn)
+        .on_window(|window_handle| {
+            native::on_window_opened(WINDOW_THREAD, window_handle);
+        })
+        .on_close(|state, tx| {
+            native::on_window_close(WINDOW_THREAD, state, tx);
+        });
+    let (thread_handle, _) = app.window(WindowSpec::from_app(WINDOW_THREAD, thread_app));
+
     WINDOW_HUB.with(|cell| {
         let mut hub = cell.borrow_mut();
         hub.main_handle = Some(main_handle);
         hub.quick_chat_handle = Some(quick_chat_handle);
         hub.utility_handle = Some(utility_handle);
+        hub.thread_handle = Some(thread_handle);
     });
 
     native::configure_app(app).run();

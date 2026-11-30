@@ -11,7 +11,7 @@ use serde_json::Value;
 /// Canonical minified JSON Schema bundle for the Cowork WebSocket JSON-RPC-lite wire protocol.
 const CANONICAL_WS_JSONRPC_SCHEMA_JSON: &str = include_str!("ws_jsonrpc_schema.json");
 
-/// All 167 client-to-server JSON-RPC-lite request/handshake methods across the 21 protocol namespaces.
+/// All 172 client-to-server JSON-RPC-lite request/handshake methods across the 21 protocol namespaces.
 pub const REQUEST_METHODS: &[&str] = &[
     "initialize",
     "initialized",
@@ -28,6 +28,11 @@ pub const REQUEST_METHODS: &[&str] = &[
     "thread/fork",
     "thread/pinned/set",
     "thread/archived/set",
+    "thread/project/set",
+    "thread/unread/set",
+    "thread/section/set",
+    "thread/section/upsert",
+    "thread/section/delete",
     "cowork/session/title/set",
     "cowork/session/state/read",
     "cowork/session/model/set",
@@ -182,7 +187,7 @@ pub const REQUEST_METHODS: &[&str] = &[
     "task/retry",
 ];
 
-/// All 166 server-to-client JSON-RPC-lite result schemas (every request method except `initialized`).
+/// All 171 server-to-client JSON-RPC-lite result schemas (every request method except `initialized`).
 pub const RESULT_METHODS: &[&str] = &[
     "initialize",
     "ping",
@@ -198,6 +203,11 @@ pub const RESULT_METHODS: &[&str] = &[
     "thread/fork",
     "thread/pinned/set",
     "thread/archived/set",
+    "thread/project/set",
+    "thread/unread/set",
+    "thread/section/set",
+    "thread/section/upsert",
+    "thread/section/delete",
     "cowork/session/title/set",
     "cowork/session/state/read",
     "cowork/session/model/set",

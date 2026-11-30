@@ -6,17 +6,17 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use rune::{El, col, memo, row};
+use rune::{Align, El, Side, col, el, memo, row};
 use rune_kit::shell::{RowStatus, Sidebar, SidebarRow};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 
 use crate::actions::{Action, ChatAction, NativeAction, NavAction, ShellAction, SidebarSectionKey};
 use crate::router::{SettingsPageId, ViewId};
-use crate::state::{AppState, ThreadRecord, WorkspaceRecord};
+use crate::state::{AppState, ThreadRecord, ThreadSection, WorkspaceRecord};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    MenuRow, NavHeader, NavRow, Trailing, context_menu_at, menu_separator, nav_empty_hint,
-    nav_footer, nav_kit,
+    MenuRow, NavHeader, NavRow, Trailing, anchored_menu, anchored_submenu, context_menu_at,
+    menu_separator, nav_empty_hint, nav_footer, nav_kit,
 };
 use crate::views::shell::helpers::{
     contains_case_insensitive, filtered_threads, pending_input_count, split_workspaces,
@@ -144,6 +144,11 @@ fn sidebar_version(s: &AppState, t: &ThemeTokens, allow_spinners: bool) -> u64 {
     s.workspace_order.hash(&mut h);
     hash_string_set(&s.collapsed_workspace_ids, &mut h);
     hash_string_set(&s.shell_ui.expanded_thread_workspaces, &mut h);
+    hash_string_set(&s.shell_ui.collapsed_thread_sections, &mut h);
+    s.thread_sections.len().hash(&mut h);
+    for section in &s.thread_sections {
+        (&section.id, &section.name, section.position).hash(&mut h);
+    }
     if s.workspaces_rev != 0 {
         (1u8, s.workspaces_rev, s.workspaces.len()).hash(&mut h);
     } else {
@@ -210,6 +215,9 @@ fn sidebar_version(s: &AppState, t: &ThemeTokens, allow_spinners: bool) -> u64 {
                 &tr.workspace_id,
                 &tr.title,
                 tr.pinned,
+                &tr.project_id,
+                &tr.section_id,
+                tr.unread,
                 tr.updated_at,
                 status_tag,
                 pending_len,
@@ -644,7 +652,7 @@ fn build_chats_section(
     let chat_threads: Vec<&ThreadRecord> = threads
         .iter()
         .copied()
-        .filter(|tr| one_off_ids.contains(tr.workspace_id.as_str()))
+        .filter(|tr| one_off_ids.contains(tr.effective_project_id()))
         .collect();
 
     let collapsed = s
@@ -660,19 +668,51 @@ fn build_chats_section(
         );
     });
 
+    let search_active = !s.sidebar_search.trim().is_empty();
+    let mut sections: Vec<&ThreadSection> = primary_one_off
+        .map(|project_id| {
+            s.thread_sections
+                .iter()
+                .filter(|section| section.project_id == project_id)
+                .collect()
+        })
+        .unwrap_or_default();
+    sections.sort_by_key(|section| section.position);
+    let unsectioned: Vec<&ThreadRecord> = chat_threads
+        .iter()
+        .copied()
+        .filter(|thread| thread.section_id.is_none())
+        .collect();
     let mut rows = Vec::new();
     if !collapsed {
-        if chat_threads.is_empty() {
+        if chat_threads.is_empty() && sections.is_empty() {
             rows.push(nav_empty_hint(t, "No chats yet").key("chats-empty"));
         } else {
-            let search_active = !s.sidebar_search.trim().is_empty();
+            for section in sections {
+                let section_threads: Vec<&ThreadRecord> = chat_threads
+                    .iter()
+                    .copied()
+                    .filter(|thread| thread.section_id.as_deref() == Some(section.id.as_str()))
+                    .collect();
+                rows.push(build_thread_section(
+                    s,
+                    nk,
+                    t,
+                    section,
+                    &section_threads,
+                    active_thread_id,
+                    search_active,
+                    allow_spinners,
+                    ThreadIndent::TopLevel,
+                ));
+            }
             let show_count = if search_active || s.shell_ui.chats_expanded {
-                chat_threads.len()
+                unsectioned.len()
             } else {
                 MAX_THREADS_PER_WORKSPACE
             };
 
-            for tr in chat_threads.iter().take(show_count) {
+            for tr in unsectioned.iter().take(show_count) {
                 rows.push(build_thread_row(
                     s,
                     nk,
@@ -684,13 +724,13 @@ fn build_chats_section(
                 ));
             }
 
-            if !search_active && chat_threads.len() > MAX_THREADS_PER_WORKSPACE {
+            if !search_active && unsectioned.len() > MAX_THREADS_PER_WORKSPACE {
                 let label = if s.shell_ui.chats_expanded {
                     "Show less".to_string()
                 } else {
                     format!(
                         "Show {} more",
-                        chat_threads.len() - MAX_THREADS_PER_WORKSPACE
+                        unsectioned.len() - MAX_THREADS_PER_WORKSPACE
                     )
                 };
                 rows.push(show_more_row(
@@ -789,12 +829,12 @@ fn build_workspaces_section(
         );
     }
 
-    // Group threads by workspace in a single O(T) pass instead of O(P * T) filtering per project.
+    // Group threads by sidebar project membership without changing their execution workspace.
     let mut threads_by_ws: HashMap<&str, Vec<&ThreadRecord>> =
         HashMap::with_capacity(projects.len());
     for tr in threads {
         threads_by_ws
-            .entry(tr.workspace_id.as_str())
+            .entry(tr.effective_project_id())
             .or_default()
             .push(tr);
     }
@@ -909,14 +949,44 @@ fn build_workspaces_section(
             );
 
         if !collapsed {
+            let mut sections: Vec<&ThreadSection> = s
+                .thread_sections
+                .iter()
+                .filter(|section| section.project_id == ws.id)
+                .collect();
+            sections.sort_by_key(|section| section.position);
+            for section in sections {
+                let section_threads: Vec<&ThreadRecord> = ws_threads
+                    .iter()
+                    .copied()
+                    .filter(|thread| thread.section_id.as_deref() == Some(section.id.as_str()))
+                    .collect();
+                ws_group = ws_group.child(build_thread_section(
+                    s,
+                    nk,
+                    t,
+                    section,
+                    &section_threads,
+                    active_thread_id,
+                    search_active,
+                    allow_spinners,
+                    ThreadIndent::UnderProject,
+                ));
+            }
+
+            let unsectioned: Vec<&ThreadRecord> = ws_threads
+                .iter()
+                .copied()
+                .filter(|thread| thread.section_id.is_none())
+                .collect();
             let expanded = s.shell_ui.expanded_thread_workspaces.contains(&ws.id);
             let show_count = if search_active || expanded {
-                ws_threads.len()
+                unsectioned.len()
             } else {
                 MAX_THREADS_PER_WORKSPACE
             };
             let mut ws_rows = Vec::new();
-            for tr in ws_threads.iter().take(show_count) {
+            for tr in unsectioned.iter().take(show_count) {
                 ws_rows.push(build_thread_row(
                     s,
                     nk,
@@ -927,12 +997,15 @@ fn build_workspaces_section(
                     allow_spinners,
                 ));
             }
-            if !search_active && ws_threads.len() > MAX_THREADS_PER_WORKSPACE {
+            if !search_active && unsectioned.len() > MAX_THREADS_PER_WORKSPACE {
                 let ws_toggle = ws.id.clone();
                 let label = if expanded {
                     "Show less".to_string()
                 } else {
-                    format!("Show {} more", ws_threads.len() - MAX_THREADS_PER_WORKSPACE)
+                    format!(
+                        "Show {} more",
+                        unsectioned.len() - MAX_THREADS_PER_WORKSPACE
+                    )
                 };
                 ws_rows.push(show_more_row(
                     k,
@@ -975,6 +1048,66 @@ fn build_workspaces_section(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_thread_section(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    section: &ThreadSection,
+    threads: &[&ThreadRecord],
+    active_thread_id: Option<&str>,
+    search_active: bool,
+    allow_spinners: bool,
+    indent: ThreadIndent,
+) -> El {
+    let section_id = section.id.clone();
+    let collapsed = !search_active && s.shell_ui.collapsed_thread_sections.contains(&section.id);
+    let header = NavHeader::new(section.name.clone())
+        .collapsed(collapsed)
+        .on_toggle(move |s: &mut AppState| {
+            if !s.shell_ui.collapsed_thread_sections.remove(&section_id) {
+                s.shell_ui
+                    .collapsed_thread_sections
+                    .insert(section_id.clone());
+            }
+        })
+        .build(k, t);
+    let mut group = col()
+        .key(format!("thread-section-{}", section.id))
+        .role("group")
+        .label(section.name.clone())
+        .w_full()
+        .gap(1.0)
+        .fold_glide(s.motion_tokens().fold_spring())
+        .fold_feather(12.0)
+        .child(header);
+    if !collapsed {
+        let rows: Vec<El> = threads
+            .iter()
+            .map(|thread| {
+                build_thread_row(
+                    s,
+                    k,
+                    t,
+                    thread,
+                    active_thread_id == Some(thread.id.as_str()),
+                    indent,
+                    allow_spinners,
+                )
+            })
+            .collect();
+        group = group.child(
+            col()
+                .key(format!("thread-section-body-{}", section.id))
+                .w_full()
+                .gap(1.0)
+                .transition(rune::Transition::none())
+                .children(rows),
+        );
+    }
+    group
+}
+
 pub(crate) fn reorder_project_workspaces(s: &AppState, from: usize, to: usize) -> Vec<String> {
     let ordered = s.resolve_workspace_display_targets();
     let mut project_ids: Vec<String> = ordered
@@ -1001,13 +1134,13 @@ fn push_thread_context_menu(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut 
     let Some(tid) = s.shell_ui.context_menu_thread_id.as_deref() else {
         return;
     };
-    let Some(pt) = s.shell_ui.context_menu_point else {
-        return;
-    };
     let Some(tr) = s.threads.iter().find(|tr| tr.id == tid) else {
         return;
     };
-    push_thread_context_menu_at(s, k, t, layer, tr, pt.x, pt.y);
+    match s.shell_ui.context_menu_point {
+        Some(pt) => push_thread_context_menu_at(s, k, t, layer, tr, pt.x, pt.y),
+        None => push_thread_menu(s, k, t, layer, tr, None),
+    }
 }
 
 /// Headless snapshots only (`scene_mode`): `COWORK_SCENE_SHELL_OVERLAY=thread-menu` opens the
@@ -1020,8 +1153,6 @@ fn scene_thread_menu(s: &AppState) -> Option<(&ThreadRecord, f32, f32)> {
     Some((tr, 200.0, 330.0))
 }
 
-/// Mounts the context menu for `tr` at window point (`x`, `y`): a base menu card of
-/// [`MenuRow`]s (text-only rows inset to line up with the icon rows).
 fn push_thread_context_menu_at(
     s: &AppState,
     k: &Kit,
@@ -1031,34 +1162,69 @@ fn push_thread_context_menu_at(
     x: f32,
     y: f32,
 ) {
-    let current_title = if tr.title.trim().is_empty() {
-        "Untitled chat".to_string()
-    } else {
-        tr.title.clone()
-    };
-    let tid_rename = tr.id.clone();
+    push_thread_menu(s, k, t, layer, tr, Some((x, y)));
+}
+
+/// Mounts Claude's chat management menu and either of its submenus.
+fn push_thread_menu(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    layer: &mut Vec<El>,
+    tr: &ThreadRecord,
+    point: Option<(f32, f32)>,
+) {
+    let tid_window = tr.id.clone();
+    let tid_unread = tr.id.clone();
     let tid_pin = tr.id.clone();
     let next_pin = !tr.pinned;
-    let tid_fork = tr.id.clone();
+    let tid_rename = tr.id.clone();
+    let tid_project = tr.id.clone();
+    let tid_section = tr.id.clone();
+    let tid_new_section = tr.id.clone();
     let tid_arch = tr.id.clone();
     let tid_del = tr.id.clone();
+    let panel = if s.scene_mode {
+        match std::env::var("COWORK_SCENE_THREAD_MENU_PANEL")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("projects") | Some("project") => super::state::ThreadMenuPanel::Projects,
+            Some("sections") | Some("section") => super::state::ThreadMenuPanel::Sections,
+            _ => s.shell_ui.thread_menu_panel,
+        }
+    } else {
+        s.shell_ui.thread_menu_panel
+    };
 
     let close = |s: &mut AppState| {
         s.shell_ui.context_menu_thread_id = None;
         s.shell_ui.context_menu_point = None;
+        s.shell_ui.thread_menu_panel = super::state::ThreadMenuPanel::Main;
     };
     let rows = vec![
-        MenuRow::new("Rename")
-            .icon(&icons::FILE_TEXT)
+        MenuRow::new("Open in new window")
             .on_click(move |s: &mut AppState| {
                 close(s);
-                s.shell_ui.renaming_thread_id = Some(tid_rename.clone());
-                s.shell_ui.rename_edit.replace_text(&current_title);
-                s.shell_ui.rename_edit.focused = true;
+                s.dispatch(Action::Chat(ChatAction::OpenThreadWindow {
+                    thread_id: tid_window.clone(),
+                }));
             })
             .build(k, t),
-        MenuRow::new(if tr.pinned { "Unpin chat" } else { "Pin chat" })
-            .icon(&icons::PIN)
+        MenuRow::new("Mark as unread")
+            .trailing(Trailing::Shortcut("U".into()))
+            .on_click(move |s: &mut AppState| {
+                close(s);
+                s.dispatch(Action::Chat(ChatAction::SetThreadUnread {
+                    thread_id: tid_unread.clone(),
+                    unread: true,
+                }));
+            })
+            .build(k, t),
+        menu_separator(t),
+        MenuRow::new(if tr.pinned { "Unpin" } else { "Pin" })
+            .trailing(Trailing::Shortcut("P".into()))
             .on_click(move |s: &mut AppState| {
                 close(s);
                 s.dispatch(Action::Chat(ChatAction::SetThreadPinned {
@@ -1067,26 +1233,39 @@ fn push_thread_context_menu_at(
                 }));
             })
             .build(k, t),
-        MenuRow::new("New branch from here")
-            .icon(&icons::SPARKLES)
+        MenuRow::new("Rename")
+            .trailing(Trailing::Shortcut("R".into()))
             .on_click(move |s: &mut AppState| {
                 close(s);
-                s.dispatch(Action::Chat(ChatAction::ForkThread {
-                    thread_id: tid_fork.clone(),
-                    turn_id: None,
-                }));
+                super::state::begin_thread_rename(s, tid_rename.clone());
             })
             .build(k, t),
+        MenuRow::new("Add to project")
+            .trailing(Trailing::Chevron)
+            .active(panel == super::state::ThreadMenuPanel::Projects)
+            .on_click(move |s: &mut AppState| {
+                s.shell_ui.thread_menu_panel = super::state::ThreadMenuPanel::Projects;
+            })
+            .build(k, t)
+            .key(format!("thread-project-menu-{}", tr.id)),
+        MenuRow::new("Move to section")
+            .trailing(Trailing::Chevron)
+            .active(panel == super::state::ThreadMenuPanel::Sections)
+            .on_click(move |s: &mut AppState| {
+                s.shell_ui.thread_menu_panel = super::state::ThreadMenuPanel::Sections;
+            })
+            .build(k, t)
+            .key(format!("thread-section-menu-{}", tr.id)),
+        menu_separator(t),
         MenuRow::new("Archive")
-            .inset()
+            .trailing(Trailing::Shortcut("A".into()))
             .on_click(move |s: &mut AppState| {
                 close(s);
                 s.dispatch(Action::Chat(ChatAction::ArchiveThread(tid_arch.clone())));
             })
             .build(k, t),
-        menu_separator(t),
-        MenuRow::new("Delete permanently...")
-            .inset()
+        MenuRow::new("Delete")
+            .trailing(Trailing::Shortcut("D".into()))
             .danger(true)
             .on_click(move |s: &mut AppState| {
                 close(s);
@@ -1094,20 +1273,151 @@ fn push_thread_context_menu_at(
             })
             .build(k, t),
     ];
-    layer.push(context_menu_at(
-        format!("thread-ctx-{}", tr.id),
-        x,
-        y,
-        rows,
-        close,
-        k,
-        t,
-    ));
+    let key = format!("thread-ctx-{}", tr.id);
+    let menu = match point {
+        Some((x, y)) => context_menu_at(key, x, y, rows, close, k, t),
+        None => anchored_menu(
+            key,
+            format!("thread-actions-{}", tr.id),
+            Side::Bottom,
+            Align::End,
+            layout::SPACE_XS,
+            rows,
+            close,
+            k,
+            t,
+        ),
+    };
+    layer.push(menu);
+
+    match panel {
+        super::state::ThreadMenuPanel::Main => {}
+        super::state::ThreadMenuPanel::Projects => {
+            let projects: Vec<&WorkspaceRecord> = s
+                .resolve_workspace_display_targets()
+                .into_iter()
+                .filter(|workspace| !workspace.archived && !workspace.one_off_chat)
+                .collect();
+            let mut project_rows = Vec::new();
+            for workspace in projects {
+                let selected = workspace.id == tr.effective_project_id();
+                let tid_move = tid_project.clone();
+                let project_id = workspace.id.clone();
+                let label = workspace.name.clone();
+                project_rows.push(
+                    MenuRow::new(label)
+                        .selected(selected)
+                        .on_click(move |s: &mut AppState| {
+                            close(s);
+                            if !selected {
+                                s.dispatch(Action::Chat(ChatAction::MoveThreadToProject {
+                                    thread_id: tid_move.clone(),
+                                    project_id: project_id.clone(),
+                                }));
+                            }
+                        })
+                        .build(k, t),
+                );
+            }
+            if project_rows.is_empty() {
+                project_rows.push(MenuRow::new("No projects yet").disabled(true).build(k, t));
+            }
+            layer.push(anchored_submenu(
+                format!("thread-project-submenu-{}", tr.id),
+                format!("thread-project-menu-{}", tr.id),
+                project_rows,
+                k,
+                t,
+            ));
+        }
+        super::state::ThreadMenuPanel::Sections => {
+            let project_id = tr.effective_project_id();
+            let mut sections: Vec<ThreadSection> = s
+                .thread_sections
+                .iter()
+                .filter(|section| section.project_id == project_id)
+                .cloned()
+                .collect();
+            sections.sort_by_key(|section| section.position);
+            let had_section = tr.section_id.is_some();
+            let tid_clear_section = tid_section.clone();
+            let mut section_rows = vec![
+                MenuRow::new("No section")
+                    .selected(!had_section)
+                    .on_click(move |s: &mut AppState| {
+                        close(s);
+                        if had_section {
+                            s.dispatch(Action::Chat(ChatAction::SetThreadSection {
+                                thread_id: tid_clear_section.clone(),
+                                section_id: None,
+                            }));
+                        }
+                    })
+                    .build(k, t),
+            ];
+            for section in sections {
+                let selected = tr.section_id.as_deref() == Some(section.id.as_str());
+                let tid_move = tid_section.clone();
+                let section_id = section.id.clone();
+                section_rows.push(
+                    MenuRow::new(section.name)
+                        .selected(selected)
+                        .on_click(move |s: &mut AppState| {
+                            close(s);
+                            if !selected {
+                                s.dispatch(Action::Chat(ChatAction::SetThreadSection {
+                                    thread_id: tid_move.clone(),
+                                    section_id: Some(section_id.clone()),
+                                }));
+                            }
+                        })
+                        .build(k, t),
+                );
+            }
+            section_rows.push(menu_separator(t));
+            section_rows.push(
+                MenuRow::new("New section...")
+                    .icon(&icons::FOLDER_PLUS)
+                    .on_click(move |s: &mut AppState| {
+                        close(s);
+                        s.shell_ui.new_thread_section_thread_id = Some(tid_new_section.clone());
+                        s.shell_ui.new_thread_section_edit.replace_text("");
+                        s.shell_ui.new_thread_section_edit.focused = true;
+                    })
+                    .build(k, t),
+            );
+            layer.push(anchored_submenu(
+                format!("thread-section-submenu-{}", tr.id),
+                format!("thread-section-menu-{}", tr.id),
+                section_rows,
+                k,
+                t,
+            ));
+        }
+    }
     s.motion_tokens().polish_pushed_popover(layer, false);
 }
 
+fn thread_status_mark(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    thread_id: &str,
+    allow_spinners: bool,
+) -> El {
+    match thread_row_status(s, thread_id) {
+        Some(RowStatus::Busy) if allow_spinners && !s.effective_reduce_motion() => {
+            Spinner::new().size(12.0).color(t.text_muted).build(k)
+        }
+        Some(RowStatus::Busy) | Some(RowStatus::Unread) => crate::views::base::status_dot(t.accent),
+        Some(RowStatus::Attention) => crate::views::base::status_dot(t.warning),
+        Some(RowStatus::Other(mark)) => mark,
+        None => el().size(7.0, 7.0),
+    }
+}
+
 /// One chat (built with the sidebar's [`nav_kit`] as `k`): its title, plus a status mark only while it is working, waiting on the user or
-/// unread. Archive appears under the pointer; everything else is on the context menu.
+/// unread. The selected row shows an archive X at rest; the pointer reveals the overflow menu.
 fn build_thread_row(
     s: &AppState,
     k: &Kit,
@@ -1125,6 +1435,7 @@ fn build_thread_row(
     let tid_select = tr.id.clone();
     let tid_archive = tr.id.clone();
     let tid_ctx = tr.id.clone();
+    let tid_menu = tr.id.clone();
 
     let mut r = SidebarRow::new(title)
         .height(ROW_H)
@@ -1134,9 +1445,6 @@ fn build_thread_row(
                 Action::Navigate(NavAction::OpenThread(tid_select.clone())),
                 tx,
             );
-        })
-        .on_close(move |s: &mut AppState, _| {
-            s.dispatch(Action::Chat(ChatAction::ArchiveThread(tid_archive.clone())));
         });
 
     if s.shell_ui.renaming_thread_id.as_deref() == Some(tr.id.as_str()) {
@@ -1160,22 +1468,48 @@ fn build_thread_row(
         );
     }
 
-    match thread_row_status(s, &tr.id) {
-        Some(RowStatus::Busy) => {
-            if !allow_spinners {
-                // Collapsed/closing pane: omit animated busy spinners so invisible rows never
-                // keep the animation loop running.
-            } else if s.effective_reduce_motion() {
-                r = r.trailing(crate::views::base::status_dot(t.accent));
-            } else {
-                r = r.status(RowStatus::Busy);
-            }
-        }
-        Some(other) => {
-            r = r.status(other);
-        }
-        None => {}
+    let status = thread_status_mark(s, k, t, &tr.id, allow_spinners)
+        .key("thread-status-mark")
+        .group_opacity(1.0, 0.0);
+    let menu_button = IconButton::new(&icons::MORE_HORIZONTAL)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("Chat actions")
+        .help("Chat actions")
+        .on_press_tx(move |s: &mut AppState, _| {
+            s.shell_ui.context_menu_thread_id = Some(tid_menu.clone());
+            s.shell_ui.context_menu_point = None;
+            s.shell_ui.thread_menu_panel = super::state::ThreadMenuPanel::Main;
+        })
+        .build(k)
+        .key(format!("thread-actions-{}", tr.id))
+        .absolute(0.0, 0.0)
+        .group_opacity(0.0, 1.0)
+        .group_focus_within(format!("thread-{}", tr.id));
+    let mut trailing = row()
+        .key("thread-trailing")
+        .size(20.0, 20.0)
+        .center()
+        .shrink()
+        .child(status)
+        .child(menu_button);
+    if selected {
+        let close = IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label("Archive chat")
+            .help("Archive chat")
+            .on_press_tx(move |s: &mut AppState, _| {
+                s.dispatch(Action::Chat(ChatAction::ArchiveThread(tid_archive.clone())));
+            })
+            .build(k)
+            .key(format!("thread-close-{}", tr.id))
+            .absolute(0.0, 0.0)
+            .group_opacity(1.0, 0.0)
+            .focusable(false);
+        trailing = trailing.child(close);
     }
+    r = r.trailing(trailing);
 
     let built = finish_kit_row(r.build(k), selected, t);
     // Nested chats line their title up with the project name above them.
@@ -1188,6 +1522,7 @@ fn build_thread_row(
         .on_secondary_press(move |s: &mut AppState, pt, _| {
             s.shell_ui.context_menu_thread_id = Some(tid_ctx.clone());
             s.shell_ui.context_menu_point = Some(pt);
+            s.shell_ui.thread_menu_panel = super::state::ThreadMenuPanel::Main;
         })
 }
 

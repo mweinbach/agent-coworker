@@ -2,12 +2,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use cowork_config::same_workspace_path;
 use cowork_protocol::{
     ClientInfo, CommandExecuteParams, CommandListParams, ConnectorsOpenAiNativeListParams,
     ConnectorsOpenAiNativeRefreshParams, ConnectorsOpenAiNativeSetEnabledParams,
     CreationPreflightParams, InitializeResult, JSONRPC_PROTOCOL_VERSION, JsonRpcLiteClientMessage,
     JsonRpcLiteError, JsonRpcLiteId, JsonRpcLiteNotification, JsonRpcLiteOutbound,
-    JsonRpcLiteRequest, JsonRpcLiteResponse, MemoryAdvancedDeleteParams,
+    JsonRpcLiteRequest, JsonRpcLiteResponse, JsonRpcThreadSection, MemoryAdvancedDeleteParams,
     MemoryAdvancedFolderDeleteParams, MemoryAdvancedFolderGenerateParams,
     MemoryAdvancedFolderListParams, MemoryAdvancedFolderUpsertParams, MemoryAdvancedGenerateParams,
     MemoryAdvancedListParams, MemoryAdvancedUpsertParams, MemoryDeleteParams, MemoryListParams,
@@ -24,10 +25,12 @@ use cowork_protocol::{
     SessionFileUploadParams, SessionHarnessContextGetParams, SessionHarnessContextSetParams,
     SessionModelSetParams, SessionStateReadParams, SessionTitleSetParams,
     SessionUsageBudgetSetParams, ThreadArchivedSetParams, ThreadForkParams, ThreadHydrateParams,
-    ThreadListParams, ThreadPinnedSetParams, ThreadReadParams, ThreadResumeParams,
-    ThreadStartParams, ThreadUnsubscribeParams, TransportDescriptor, TurnInterruptParams,
-    TurnStartParams, TurnSteerParams, WorkspaceBootstrapParams, WorkspaceListParams,
-    WorkspaceSwitchParams, error_codes, parse_initialize_params, parse_initialized_params,
+    ThreadListParams, ThreadPinnedSetParams, ThreadProjectSetParams, ThreadReadParams,
+    ThreadResumeParams, ThreadSectionDeleteParams, ThreadSectionSetParams,
+    ThreadSectionUpsertParams, ThreadStartParams, ThreadUnreadSetParams, ThreadUnsubscribeParams,
+    TransportDescriptor, TurnInterruptParams, TurnStartParams, TurnSteerParams,
+    WorkspaceBootstrapParams, WorkspaceListParams, WorkspaceSwitchParams, error_codes,
+    parse_initialize_params, parse_initialized_params,
 };
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
@@ -458,13 +461,57 @@ async fn route_ready_request(
 
         "thread/list" => {
             let p: ThreadListParams = parse_params_optional(method, req.params.as_ref())?;
-            let cwd = runtime
+            let mut cwd = runtime
                 .resolve_workspace_path(p.cwd.as_deref(), method)
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            if let Some(project_id) = p.project_id.as_deref() {
+                let (workspaces, _) = build_workspace_summaries(
+                    &runtime.working_directory,
+                    &runtime.homedir,
+                    runtime.desktop_service.as_deref(),
+                );
+                let project = workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == project_id)
+                    .ok_or_else(|| {
+                        JsonRpcLiteError::new(
+                            error_codes::INVALID_PARAMS,
+                            format!("Unknown project: {project_id}"),
+                        )
+                    })?;
+                cwd = std::path::PathBuf::from(&project.path);
+            }
             let (threads, total) = runtime.list_workspace_threads(&cwd, p.offset, p.limit);
+            let response_project_id = if let Some(project_id) = p.project_id.clone() {
+                Some(project_id)
+            } else {
+                let (workspaces, _) = build_workspace_summaries(
+                    &runtime.working_directory,
+                    &runtime.homedir,
+                    runtime.desktop_service.as_deref(),
+                );
+                workspaces
+                    .iter()
+                    .find(|workspace| same_workspace_path(&workspace.path, &cwd.to_string_lossy()))
+                    .map(|workspace| workspace.id.clone())
+            };
+            let sections: Vec<JsonRpcThreadSection> = runtime
+                .session_db
+                .list_thread_sections(&cwd.to_string_lossy())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|section| JsonRpcThreadSection {
+                    id: section.section_id,
+                    project_id: response_project_id.clone().unwrap_or_default(),
+                    name: section.name,
+                    position: section.position.max(0) as u64,
+                })
+                .collect();
             Ok(json!({
                 "threads": threads,
                 "total": total,
+                "projectId": response_project_id,
+                "sections": sections,
             }))
         }
 
@@ -506,6 +553,9 @@ async fn route_ready_request(
         "thread/fork" => {
             let p: ThreadForkParams = parse_params_required(method, req.params.as_ref())?;
             runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime
                 .handle_thread_fork(Some(&conn.connection_id), &p)
                 .await
         }
@@ -526,6 +576,136 @@ async fn route_ready_request(
                 .await
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             Ok(json!({ "thread": thread }))
+        }
+
+        "thread/project/set" => {
+            let p: ThreadProjectSetParams = parse_params_required(method, req.params.as_ref())?;
+            let thread = runtime
+                .manageable_thread_snapshot(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            let (workspaces, _) = build_workspace_summaries(
+                &runtime.working_directory,
+                &runtime.homedir,
+                runtime.desktop_service.as_deref(),
+            );
+            let project = workspaces
+                .iter()
+                .find(|workspace| workspace.id == p.project_id)
+                .ok_or_else(|| {
+                    JsonRpcLiteError::new(
+                        error_codes::INVALID_PARAMS,
+                        format!("Unknown project: {}", p.project_id),
+                    )
+                })?;
+            if project.workspace_kind != "project" {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    "Chats can only be moved into a project",
+                ));
+            }
+            let clear_override = same_workspace_path(&thread.cwd, &project.path);
+            let updated = runtime
+                .set_thread_project(
+                    &p.thread_id,
+                    (!clear_override).then(|| p.project_id.clone()),
+                    (!clear_override).then(|| project.path.clone()),
+                )
+                .await
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.broadcast_workspace_list_changed();
+            Ok(json!({
+                "thread": updated,
+                "previousProjectId": thread.project_id,
+            }))
+        }
+
+        "thread/unread/set" => {
+            let p: ThreadUnreadSetParams = parse_params_required(method, req.params.as_ref())?;
+            let thread = runtime
+                .set_thread_unread(&p.thread_id, p.unread)
+                .await
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.broadcast_workspace_list_changed();
+            Ok(json!({ "thread": thread }))
+        }
+
+        "thread/section/set" => {
+            let p: ThreadSectionSetParams = parse_params_required(method, req.params.as_ref())?;
+            let Some(section_id) = p.section_id else {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    "sectionId is required (use null to clear)",
+                ));
+            };
+            let thread = runtime
+                .set_thread_section(&p.thread_id, section_id)
+                .await
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.broadcast_workspace_list_changed();
+            Ok(json!({ "thread": thread }))
+        }
+
+        "thread/section/upsert" => {
+            let p: ThreadSectionUpsertParams = parse_params_required(method, req.params.as_ref())?;
+            let (workspaces, _) = build_workspace_summaries(
+                &runtime.working_directory,
+                &runtime.homedir,
+                runtime.desktop_service.as_deref(),
+            );
+            let project = workspaces
+                .iter()
+                .find(|workspace| workspace.id == p.project_id)
+                .ok_or_else(|| {
+                    JsonRpcLiteError::new(
+                        error_codes::INVALID_PARAMS,
+                        format!("Unknown project: {}", p.project_id),
+                    )
+                })?;
+            let section = runtime
+                .upsert_thread_section(
+                    p.section_id,
+                    project.path.clone(),
+                    p.name,
+                    p.position.map(|position| position as i64),
+                )
+                .await
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.broadcast_workspace_list_changed();
+            Ok(json!({
+                "section": JsonRpcThreadSection {
+                    id: section.section_id,
+                    project_id: p.project_id,
+                    name: section.name,
+                    position: section.position.max(0) as u64,
+                }
+            }))
+        }
+
+        "thread/section/delete" => {
+            let p: ThreadSectionDeleteParams = parse_params_required(method, req.params.as_ref())?;
+            let (workspaces, _) = build_workspace_summaries(
+                &runtime.working_directory,
+                &runtime.homedir,
+                runtime.desktop_service.as_deref(),
+            );
+            let project = workspaces
+                .iter()
+                .find(|workspace| workspace.id == p.project_id)
+                .ok_or_else(|| {
+                    JsonRpcLiteError::new(
+                        error_codes::INVALID_PARAMS,
+                        format!("Unknown project: {}", p.project_id),
+                    )
+                })?;
+            let deleted = runtime
+                .delete_thread_section(&project.path, &p.section_id)
+                .await
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.broadcast_workspace_list_changed();
+            Ok(json!({
+                "sectionId": p.section_id,
+                "deleted": deleted,
+            }))
         }
 
         "cowork/session/title/set" => {
@@ -677,22 +857,69 @@ async fn route_ready_request(
 
         "cowork/workspace/bootstrap" => {
             let p: WorkspaceBootstrapParams = parse_params_optional(method, req.params.as_ref())?;
-            let cwd = runtime
+            let mut cwd = runtime
                 .resolve_workspace_path(p.cwd.as_deref(), method)
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            if let Some(project_id) = p.project_id.as_deref() {
+                let (workspaces, _) = build_workspace_summaries(
+                    &runtime.working_directory,
+                    &runtime.homedir,
+                    runtime.desktop_service.as_deref(),
+                );
+                let project = workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == project_id)
+                    .ok_or_else(|| {
+                        JsonRpcLiteError::new(
+                            error_codes::INVALID_PARAMS,
+                            format!("Unknown project: {project_id}"),
+                        )
+                    })?;
+                cwd = std::path::PathBuf::from(&project.path);
+            }
             runtime.subscribe_workspace_control_bg(&conn.connection_id, &cwd);
             let (threads, _) = runtime.list_workspace_threads(&cwd, None, None);
+            let response_project_id = if let Some(project_id) = p.project_id.clone() {
+                Some(project_id)
+            } else {
+                let (workspaces, _) = build_workspace_summaries(
+                    &runtime.working_directory,
+                    &runtime.homedir,
+                    runtime.desktop_service.as_deref(),
+                );
+                workspaces
+                    .iter()
+                    .find(|workspace| same_workspace_path(&workspace.path, &cwd.to_string_lossy()))
+                    .map(|workspace| workspace.id.clone())
+            };
+            let sections: Vec<JsonRpcThreadSection> = runtime
+                .session_db
+                .list_thread_sections(&cwd.to_string_lossy())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|section| JsonRpcThreadSection {
+                    id: section.section_id,
+                    project_id: response_project_id.clone().unwrap_or_default(),
+                    name: section.name,
+                    position: section.position.max(0) as u64,
+                })
+                .collect();
             let state = runtime
                 .read_workspace_state(&conn.connection_id, &cwd)
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             Ok(json!({
                 "threads": threads,
                 "state": state,
+                "projectId": response_project_id,
+                "sections": sections,
             }))
         }
 
         "command/list" => {
             let p: CommandListParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             let Some(live_arc) = runtime.load_thread(&p.thread_id) else {
                 return Err(JsonRpcLiteError::new(
                     error_codes::INVALID_PARAMS,
@@ -706,6 +933,9 @@ async fn route_ready_request(
 
         "command/execute" => {
             let p: CommandExecuteParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             runtime
                 .execute_command_turn(
                     &conn.connection_id,
@@ -731,18 +961,27 @@ async fn route_ready_request(
         "turn/start" => {
             let p: TurnStartParams = parse_params_required(method, req.params.as_ref())?;
             runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime
                 .handle_turn_start(&conn.connection_id, conn.tool_retry_lineage(), &p)
                 .await
         }
 
         "turn/steer" => {
             let p: TurnSteerParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             runtime.ensure_thread_subscription(&conn.connection_id, &p.thread_id)?;
             runtime.handle_turn_steer(&p)
         }
 
         "turn/interrupt" => {
             let p: TurnInterruptParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             runtime.ensure_thread_subscription(&conn.connection_id, &p.thread_id)?;
             runtime.handle_turn_interrupt(&p)
         }

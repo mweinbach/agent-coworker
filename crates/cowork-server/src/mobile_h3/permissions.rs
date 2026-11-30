@@ -268,7 +268,15 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
 
     if matches!(
         method,
-        "thread/fork" | "thread/pinned/set" | "thread/archived/set" | "command/execute"
+        "thread/fork"
+            | "thread/pinned/set"
+            | "thread/archived/set"
+            | "thread/project/set"
+            | "thread/unread/set"
+            | "thread/section/set"
+            | "thread/section/upsert"
+            | "thread/section/delete"
+            | "command/execute"
     ) {
         return vec![
             MobilePermissionKey::Conversations,

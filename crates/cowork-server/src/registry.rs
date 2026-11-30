@@ -25,6 +25,7 @@ use cowork_storage::{
     PersistedSessionMutation, PersistedSessionRecord, PersistedSessionSnapshotData,
     PersistedThreadMetadata, PersistedThreadMetadataPatch, SessionDb, SessionKind,
     SessionPersistenceStatus, SessionTitleSource, ThreadJournal, ThreadJournalEventInput,
+    ThreadSection, UpsertThreadSectionInput,
 };
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
@@ -1265,6 +1266,10 @@ impl ServerRuntimeState {
                 pinned_at: None,
                 archived: false,
                 archived_at: None,
+                project_id: None,
+                project_path: None,
+                section_id: None,
+                unread: false,
                 updated_at: String::new(),
             })
     }
@@ -1307,6 +1312,9 @@ impl ServerRuntimeState {
             pinned_at: meta.pinned_at,
             archived: meta.archived,
             archived_at: meta.archived_at,
+            project_id: meta.project_id,
+            section_id: meta.section_id,
+            unread: meta.unread,
             turns: None,
         }
     }
@@ -1336,6 +1344,9 @@ impl ServerRuntimeState {
             pinned_at: meta.pinned_at,
             archived: meta.archived,
             archived_at: meta.archived_at,
+            project_id: meta.project_id,
+            section_id: meta.section_id,
+            unread: meta.unread,
             turns: None,
         }
     }
@@ -2729,6 +2740,9 @@ impl ServerRuntimeState {
                 pinned_at: row.metadata.pinned_at,
                 archived: row.metadata.archived,
                 archived_at: row.metadata.archived_at,
+                project_id: row.project_id,
+                section_id: row.section_id,
+                unread: row.unread,
                 turns: None,
             });
         }
@@ -2755,6 +2769,7 @@ impl ServerRuntimeState {
                 archived: None,
                 archived_at: None,
                 updated_at: Some(now),
+                ..Default::default()
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -2786,6 +2801,7 @@ impl ServerRuntimeState {
                 archived: Some(archived),
                 archived_at: Some(archived.then(|| now.clone())),
                 updated_at: Some(now),
+                ..Default::default()
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -2795,6 +2811,123 @@ impl ServerRuntimeState {
         };
         let out = self.build_thread_from_live(&live_arc.lock());
         Ok(out)
+    }
+
+    pub(crate) fn ensure_thread_execution_workspace(&self, thread_id: &str) -> Result<(), String> {
+        let cwd = if let Some(live_arc) = self.try_load_thread(thread_id)? {
+            live_arc.lock().cwd.clone()
+        } else {
+            let record = self
+                .session_db
+                .get_session_record(thread_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
+            record.working_directory
+        };
+        if same_workspace_path(&cwd, &self.working_directory.to_string_lossy()) {
+            return Ok(());
+        }
+        let canonical = canonicalize_sync(Path::new(&cwd));
+        let one_off_root = canonicalize_sync(&get_one_off_chats_root(&self.homedir));
+        let worktree_root = canonicalize_sync(&self.worktree_service.worktrees_root());
+        if is_inside(&one_off_root, &canonical) || is_inside(&worktree_root, &canonical) {
+            Ok(())
+        } else {
+            Err("Chat content must be handled by its execution workspace".to_owned())
+        }
+    }
+
+    pub(crate) fn manageable_thread_snapshot(
+        &self,
+        thread_id: &str,
+    ) -> Result<JsonRpcThread, String> {
+        if self.task_coordinator.is_task_thread(thread_id) {
+            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
+        }
+        if let Some(live_arc) = self.try_load_thread(thread_id)? {
+            return Ok(self.build_thread_from_live(&live_arc.lock()));
+        }
+        let record = self
+            .session_db
+            .get_session_record(thread_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
+        if record.session_kind != SessionKind::Root
+            || record.parent_session_id.is_some()
+            || record.role.is_some()
+        {
+            return Err("Only root chats can be organized".to_owned());
+        }
+        Ok(self.build_thread_from_record(&record))
+    }
+
+    pub async fn set_thread_project(
+        &self,
+        thread_id: &str,
+        project_id: Option<String>,
+        project_path: Option<String>,
+    ) -> Result<JsonRpcThread, String> {
+        self.manageable_thread_snapshot(thread_id)?;
+        self.session_db
+            .set_thread_project_override(thread_id, project_id, project_path)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.manageable_thread_snapshot(thread_id)
+    }
+
+    pub async fn set_thread_unread(
+        &self,
+        thread_id: &str,
+        unread: bool,
+    ) -> Result<JsonRpcThread, String> {
+        self.manageable_thread_snapshot(thread_id)?;
+        self.session_db
+            .set_thread_unread(thread_id, unread)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.manageable_thread_snapshot(thread_id)
+    }
+
+    pub async fn set_thread_section(
+        &self,
+        thread_id: &str,
+        section_id: Option<String>,
+    ) -> Result<JsonRpcThread, String> {
+        self.manageable_thread_snapshot(thread_id)?;
+        self.session_db
+            .set_thread_section(thread_id, section_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.manageable_thread_snapshot(thread_id)
+    }
+
+    pub async fn upsert_thread_section(
+        &self,
+        section_id: String,
+        project_path: String,
+        name: String,
+        position: Option<i64>,
+    ) -> Result<ThreadSection, String> {
+        self.session_db
+            .upsert_thread_section(UpsertThreadSectionInput {
+                section_id,
+                project_path,
+                name,
+                position,
+            })
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn delete_thread_section(
+        &self,
+        project_path: &str,
+        section_id: &str,
+    ) -> Result<bool, String> {
+        self.session_db
+            .delete_thread_section(project_path, section_id)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub async fn set_session_title(&self, thread_id: &str, title: &str) -> Result<Value, String> {

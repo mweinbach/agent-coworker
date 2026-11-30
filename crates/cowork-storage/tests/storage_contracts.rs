@@ -185,8 +185,8 @@ async fn sessions_db_wal_permissions_split_handles_and_corrupt_quarantine() {
 }
 
 #[tokio::test]
-async fn migrations_1_to_28_fresh_and_incremental_with_retired_13_to_15_reconciliation() {
-    // 1. Fresh DB applies all active migrations through 28 and creates all 26 core+task tables.
+async fn migrations_1_to_29_fresh_and_incremental_with_retired_13_to_15_reconciliation() {
+    // 1. Fresh DB applies all active migrations through 29 and creates all core+task tables.
     let fresh_iso = IsolatedStorageEnv::new("fresh-migrations");
     let fresh_db = SessionDb::open(SessionDbOptions {
         root_dir: fresh_iso.cowork_root.clone(),
@@ -197,9 +197,9 @@ async fn migrations_1_to_28_fresh_and_incremental_with_retired_13_to_15_reconcil
     .await
     .unwrap();
     let fresh_versions = fresh_db.applied_migration_versions().unwrap();
-    let expected_fresh: BTreeSet<u32> = (1..=12).chain(16..=28).collect();
+    let expected_fresh: BTreeSet<u32> = (1..=12).chain(16..=29).collect();
     assert_eq!(fresh_versions, expected_fresh);
-    assert_eq!(fresh_versions.iter().copied().max(), Some(28));
+    assert_eq!(fresh_versions.iter().copied().max(), Some(29));
     {
         let raw = Connection::open(fresh_iso.cowork_root.join("sessions.db")).unwrap();
         let mut stmt = raw
@@ -222,6 +222,8 @@ async fn migrations_1_to_28_fresh_and_incremental_with_retired_13_to_15_reconcil
             "thread_creation_keys",
             "external_conversation_imports",
             "thread_metadata",
+            "thread_sections",
+            "thread_organization_revision",
             "tasks",
             "task_threads",
             "task_requirements",
@@ -319,8 +321,8 @@ async fn migrations_1_to_28_fresh_and_incremental_with_retired_13_to_15_reconcil
     .unwrap();
 
     let versions = db.applied_migration_versions().unwrap();
-    // 1..=12, 13 (research table exists), 14 removed (plan_pending missing), 16..=28!
-    let expected: BTreeSet<u32> = (1..=12).chain(std::iter::once(13)).chain(16..=28).collect();
+    // 1..=12, 13 (research table exists), 14 removed (plan_pending missing), 16..=29!
+    let expected: BTreeSet<u32> = (1..=12).chain(std::iter::once(13)).chain(16..=29).collect();
     assert_eq!(versions, expected);
 
     // Pre-existing v1 row upgraded cleanly with defaults populated!

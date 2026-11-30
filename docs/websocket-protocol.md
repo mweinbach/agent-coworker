@@ -7,7 +7,7 @@ Cowork supports one live WebSocket protocol on `/ws`: JSON-RPC-lite. The canonic
 ## Connection
 
 - URL: `ws://127.0.0.1:{port}/ws`
-- Current protocol version: `7.49`
+- Current protocol version: `7.50`
 - WebSocket protocol mode: `jsonrpc`
 
 Loopback listeners (`127.0.0.1`, `localhost`, or `::1`) allow local non-browser clients to
@@ -289,6 +289,11 @@ must remain disabled after that fallback.
 - `thread/fork`
 - `thread/pinned/set`
 - `thread/archived/set`
+- `thread/project/set`
+- `thread/unread/set`
+- `thread/section/set`
+- `thread/section/upsert`
+- `thread/section/delete`
 - `workspace/list`
 - `workspace/switch`
 - `turn/start`
@@ -355,6 +360,10 @@ session-feed limit.
 `turn/start` also accepts optional `tools: "none"` to disable all tool exposure and execution for that single turn only, including built-in tools, MCP tools, deferred tool-search and code-mode meta-tools, and provider-native tools. Any hallucinated tool call emitted by the model during that turn is refused without side effects, while subsequent turns on the same thread retain normal tool availability. Combining `tools: "none"` with `retry` is rejected with `-32602`.
 
 `thread/fork` takes `{ threadId, environment?, title?, prompt?, model?, thinking? }` and returns `{ sourceThreadId, thread, forked, queued, environment }`. The optional environment is `{ type: "local" }` or `{ type: "worktree", ref?, branchName?, startingState? }`; managed worktrees are created under `~/.cowork/worktrees` from `HEAD` unless a safe explicit ref is supplied. `prompt`, when present, is queued as the first follow-up turn in the forked thread. `thread/pinned/set` takes `{ threadId, pinned }` and returns `{ thread }` with `pinned` / `pinnedAt` metadata. `thread/archived/set` takes `{ threadId, archived }` and returns `{ thread }` with `archived` / `archivedAt` metadata. These flags are persisted server-side and mirrored into desktop state when available.
+
+`thread/project/set` takes `{ threadId, projectId }` and returns `{ thread, previousProjectId }`. It changes sidebar project membership only: the chat keeps its execution `cwd`, sandbox, upload, memory, MCP, and tool authority. Moving a chat back to its cwd project clears the stored override. `thread/unread/set` takes `{ threadId, unread }` and persists the manual unread marker; opening a chat clears it without touching transient background-turn unread state. `thread/section/upsert` takes `{ cwd?, projectId, sectionId, name, position? }`, `thread/section/set` takes `{ threadId, sectionId }` (explicit `null` clears it), and `thread/section/delete` takes `{ cwd?, projectId, sectionId }`. Section IDs are client-generated safe strings, names are unique per project, and deleting a section clears its chat assignments.
+
+`thread/list` accepts an optional `projectId` alongside `cwd`. When supplied, the server lists chats whose effective project membership matches that project, even when their execution cwd differs, and returns `{ threads, total, projectId, sections }`. `cowork/workspace/bootstrap` accepts the same optional `projectId` and returns its project's `sections` alongside `threads` and `state`. Thread projections add optional `projectId`, optional `sectionId`, and boolean `unread`.
 
 `command/list` takes `{ threadId }` and returns the server-resolved slash command catalog, including enabled skills. `command/execute` takes `{ threadId, name, arguments?, clientMessageId? }`, expands the command or skill in the harness, and starts a normal projected turn. Clients should send `/task ...` through `command/execute` with `name: "task"` rather than treating it as ordinary message text.
 
@@ -1075,6 +1084,13 @@ The remainder of this document describes the JSON-RPC method and notification pa
 - [Session event payload shapes](#session-event-payload-shapes)
 
 ## Protocol v7 Notes
+
+Changes in `7.50`:
+- Threads add project membership, custom sections, and a persistent manual unread marker.
+  `thread/project/set`, `thread/unread/set`, `thread/section/set`, `thread/section/upsert`,
+  and `thread/section/delete` are registered; project moves never change tool execution cwd.
+- `thread/list` and `cowork/workspace/bootstrap` accept optional `projectId` and return the
+  project's ordered `sections` and thread organization metadata.
 
 Changes in `7.49`:
 - `ping` and the legacy `cowork/mcp/list` alias are now registered methods. `ping` takes no

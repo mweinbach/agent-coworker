@@ -39,12 +39,12 @@ pub use schemas::{
     ConnectorsOpenAiNativeRefreshParams, ConnectorsOpenAiNativeSetEnabledParams,
     CreationPreflightParams, CreationPreflightResult, CreationReadinessCheck, CreationRepairAction,
     ExtractedTurnInput, FileChangeRequestApprovalParams, HarnessContextInput, InitializeParams,
-    InitializeResult, InitializedParams, JsonRpcThread, JsonRpcWorkspaceSummary, MapOrObject,
-    MemoryAdvancedDeleteParams, MemoryAdvancedFolderDeleteParams,
-    MemoryAdvancedFolderGenerateParams, MemoryAdvancedFolderListParams,
-    MemoryAdvancedFolderUpsertParams, MemoryAdvancedGenerateParams, MemoryAdvancedListParams,
-    MemoryAdvancedUpsertParams, MemoryDeleteParams, MemoryListParams, MemoryUpsertParams,
-    NAMESPACE_NAMES, NegotiatedServerCapabilities, ProviderAuthAuthorizeParams,
+    InitializeResult, InitializedParams, JsonRpcThread, JsonRpcThreadSection,
+    JsonRpcWorkspaceSummary, MapOrObject, MemoryAdvancedDeleteParams,
+    MemoryAdvancedFolderDeleteParams, MemoryAdvancedFolderGenerateParams,
+    MemoryAdvancedFolderListParams, MemoryAdvancedFolderUpsertParams, MemoryAdvancedGenerateParams,
+    MemoryAdvancedListParams, MemoryAdvancedUpsertParams, MemoryDeleteParams, MemoryListParams,
+    MemoryUpsertParams, NAMESPACE_NAMES, NegotiatedServerCapabilities, ProviderAuthAuthorizeParams,
     ProviderAuthCallbackParams, ProviderAuthCopyApiKeyParams, ProviderAuthLogoutParams,
     ProviderAuthMethodsReadParams, ProviderAuthSetApiKeyParams, ProviderAuthSetConfigParams,
     ProviderCapabilitiesCheckParams, ProviderCatalogReadParams, ProviderCodexAppServerStatusParams,
@@ -62,16 +62,18 @@ pub use schemas::{
     SessionHarnessContextGetParams, SessionHarnessContextSetParams, SessionModelSetParams,
     SessionStateReadParams, SessionTitleSetParams, SessionUsageBudgetSetParams,
     ThreadArchivedSetParams, ThreadEnvironment, ThreadForkParams, ThreadHydrateParams,
-    ThreadListParams, ThreadPinnedSetParams, ThreadReadParams, ThreadResumeParams,
-    ThreadStartParams, ThreadStatus, ThreadUnsubscribeParams, ToolRequestUserInputParams,
-    TransportDescriptor, TurnAttachmentInputPart, TurnInput, TurnInterruptParams, TurnReference,
-    TurnRetrySpec, TurnStartParams, TurnSteerParams, TurnToolsMode, WorkspaceBootstrapParams,
-    WorkspaceListParams, WorkspaceSwitchParams, WorktreeStartingState,
-    export_protocol_schema_manifest, parse_initialize_params, parse_initialized_params,
+    ThreadListParams, ThreadPinnedSetParams, ThreadProjectSetParams, ThreadReadParams,
+    ThreadResumeParams, ThreadSectionDeleteParams, ThreadSectionSetParams,
+    ThreadSectionUpsertParams, ThreadStartParams, ThreadStatus, ThreadUnreadSetParams,
+    ThreadUnsubscribeParams, ToolRequestUserInputParams, TransportDescriptor,
+    TurnAttachmentInputPart, TurnInput, TurnInterruptParams, TurnReference, TurnRetrySpec,
+    TurnStartParams, TurnSteerParams, TurnToolsMode, WorkspaceBootstrapParams, WorkspaceListParams,
+    WorkspaceSwitchParams, WorktreeStartingState, export_protocol_schema_manifest,
+    parse_initialize_params, parse_initialized_params,
 };
 
 /// Current Cowork WebSocket protocol version (`docs/websocket-protocol.md`).
-pub const WEBSOCKET_PROTOCOL_VERSION: &str = "7.49";
+pub const WEBSOCKET_PROTOCOL_VERSION: &str = "7.50";
 
 /// Current JSON-RPC-lite wire envelope version.
 pub const JSONRPC_PROTOCOL_VERSION: &str = "0.1";
@@ -97,7 +99,7 @@ mod tests {
 
     #[test]
     fn protocol_constants_match_wire_contract() {
-        assert_eq!(WEBSOCKET_PROTOCOL_VERSION, "7.49");
+        assert_eq!(WEBSOCKET_PROTOCOL_VERSION, "7.50");
         assert_eq!(JSONRPC_PROTOCOL_VERSION, "0.1");
         assert_eq!(WEBSOCKET_SUBPROTOCOL, "cowork.jsonrpc.v1");
         assert_eq!(error_codes::PARSE_ERROR, -32700);

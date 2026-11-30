@@ -456,6 +456,26 @@ fn normalize_threads(raw: Option<&Value>, workspace_ids: &HashSet<String>) -> Ve
         record.insert("sessionId".to_owned(), json!(session_id));
         record.insert("messageCount".to_owned(), message_count);
         record.insert("lastEventSeq".to_owned(), last_event_seq);
+        match as_safe_id(item.get("projectId")) {
+            Some(project_id) if workspace_ids.contains(&project_id) => {
+                record.insert("projectId".to_owned(), json!(project_id));
+            }
+            _ => {
+                record.remove("projectId");
+            }
+        }
+        match as_safe_id(item.get("sectionId")) {
+            Some(section_id) => {
+                record.insert("sectionId".to_owned(), json!(section_id));
+            }
+            None => {
+                record.remove("sectionId");
+            }
+        }
+        record.insert(
+            "unread".to_owned(),
+            json!(as_boolean(item.get("unread"), false)),
+        );
         seen.insert(id);
         threads.push(Value::Object(record));
     }

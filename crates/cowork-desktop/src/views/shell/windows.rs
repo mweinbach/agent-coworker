@@ -314,3 +314,123 @@ pub fn build_quick_chat_window(
         super::overlays::build_overlays(s, k, t, chat_subview.overlays),
     )
 }
+
+/// Render a focused single-chat window opened from the sidebar.
+pub fn build_thread_window(
+    s: &AppState,
+    cx: &mut Cx<AppState>,
+    k: &Kit,
+    t: &ThemeTokens,
+    chat_subview: SubviewOutput,
+) -> El {
+    let chrome = cx.chrome_insets();
+    let lead_pad = if chrome.leading > 0.0 {
+        chrome.leading + 12.0
+    } else {
+        14.0
+    };
+    let trail_pad = if chrome.trailing > 0.0 {
+        chrome.trailing + 12.0
+    } else {
+        14.0
+    };
+    let header_h = chrome.height.max(42.0);
+    let active_thread = s
+        .route()
+        .active_thread_id
+        .as_deref()
+        .and_then(|thread_id| s.threads.iter().find(|thread| thread.id == thread_id));
+    let title = active_thread
+        .map(|thread| {
+            if thread.title.trim().is_empty() {
+                "Untitled chat"
+            } else {
+                thread.title.as_str()
+            }
+        })
+        .unwrap_or("Chat unavailable");
+    let project_name = active_thread
+        .map(|thread| thread.effective_project_id())
+        .and_then(|project_id| {
+            s.workspaces
+                .iter()
+                .find(|workspace| workspace.id == project_id)
+        })
+        .filter(|workspace| !workspace.one_off_chat)
+        .map(|workspace| workspace.name.as_str());
+    let thread_for_main = s.route().active_thread_id.clone();
+
+    let header = row()
+        .key("thread-window-header")
+        .w_full()
+        .h(header_h)
+        .pl(lead_pad)
+        .pr(trail_pad)
+        .gap(8.0)
+        .center_y()
+        .window_drag()
+        .fill(t.panel_bg)
+        .child(icon(&icons::MESSAGE, layout::ICON_SM).color(t.accent))
+        .child(
+            text(title)
+                .key("thread-window-title")
+                .font(t.label)
+                .color(t.text_base)
+                .truncate()
+                .grow(1.0)
+                .shrink(),
+        )
+        .children(project_name.map(|name| soft_badge(k, t, name)))
+        .child(
+            ghost_button("Open in main")
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut AppState, _| {
+                    s.dispatch(Action::Shell(ShellAction::FocusMainWindow {
+                        open_new_chat_workspace: None,
+                        open_thread_id: thread_for_main.clone(),
+                    }));
+                })
+                .build(k)
+                .key("thread-window-open-main"),
+        )
+        .child(
+            ToolbarButton::new(&glyphs::CLOSE, "Close chat window")
+                .muted(true)
+                .help("Close chat window")
+                .on_click_tx(|_: &mut AppState, tx| {
+                    tx.close_window();
+                })
+                .build(k, t)
+                .key("thread-window-close"),
+        );
+
+    let body = if active_thread.is_some() {
+        el().grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .w_full()
+            .child(chat_subview.content)
+    } else {
+        EmptyState::new("Chat unavailable")
+            .subtitle("This chat was deleted or is no longer available in this window.")
+            .build(k, t)
+            .key("thread-window-unavailable")
+    };
+
+    let (hover_enter, hover_exit) = s.motion_tokens().hover_motion();
+    let frame = col()
+        .key("thread-window-shell")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(t.app_bg)
+        .hover_motion_within(hover_enter, hover_exit)
+        .child(header)
+        .child(hairline(t))
+        .child(body);
+
+    rune_kit::root(
+        frame,
+        super::overlays::build_overlays(s, k, t, chat_subview.overlays),
+    )
+}

@@ -37,6 +37,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
             let chat_out = crate::views::chat::view(s, cx, k);
             return windows::build_quick_chat_window(s, cx, k, t, chat_out);
         }
+        WindowMode::Thread => {
+            let chat_out = crate::views::chat::view(s, cx, k);
+            return windows::build_thread_window(s, cx, k, t, chat_out);
+        }
         WindowMode::Main => {
             let tb_height = crate::theme::layout::SHELL_TOOLBAR_HEIGHT * s.ui_scale;
             let tl_y = ((tb_height - 14.0) / 2.0).max(0.0).round();

@@ -154,6 +154,25 @@ pub enum ChatAction {
         thread_id: String,
         pinned: bool,
     },
+    SetThreadUnread {
+        thread_id: String,
+        unread: bool,
+    },
+    MoveThreadToProject {
+        thread_id: String,
+        project_id: String,
+    },
+    SetThreadSection {
+        thread_id: String,
+        section_id: Option<String>,
+    },
+    CreateThreadSection {
+        thread_id: String,
+        name: String,
+    },
+    OpenThreadWindow {
+        thread_id: String,
+    },
     ArchiveThread(String),
     RestoreThread(String),
     DeleteThread(String),

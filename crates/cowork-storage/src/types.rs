@@ -189,6 +189,11 @@ pub struct PersistedSessionSummary {
 pub struct RootThreadListRow {
     pub session: PersistedSessionSummary,
     pub working_directory: String,
+    /// Project override path, or the persisted working directory when no override exists.
+    pub project_path: String,
+    pub project_id: Option<String>,
+    pub section_id: Option<String>,
+    pub unread: bool,
     pub last_message_preview: String,
     pub execution_state: Option<AgentExecutionState>,
     pub metadata: PersistedThreadMetadata,
@@ -332,7 +337,7 @@ pub struct PersistedThreadJournalFailure {
     pub last_failure_message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedThreadMetadata {
     pub thread_id: String,
@@ -340,6 +345,10 @@ pub struct PersistedThreadMetadata {
     pub pinned_at: Option<String>,
     pub archived: bool,
     pub archived_at: Option<String>,
+    pub project_id: Option<String>,
+    pub project_path: Option<String>,
+    pub section_id: Option<String>,
+    pub unread: bool,
     pub updated_at: String,
 }
 
@@ -351,7 +360,31 @@ pub struct PersistedThreadMetadataPatch {
     pub pinned_at: Option<Option<String>>,
     pub archived: Option<bool>,
     pub archived_at: Option<Option<String>>,
+    pub project_id: Option<Option<String>>,
+    pub project_path: Option<Option<String>>,
+    pub section_id: Option<Option<String>>,
+    pub unread: Option<bool>,
     pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSection {
+    pub section_id: String,
+    pub project_path: String,
+    pub name: String,
+    pub position: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertThreadSectionInput {
+    pub section_id: String,
+    pub project_path: String,
+    pub name: String,
+    /// Insert at this zero-based position. Omit to append new sections or preserve an existing position.
+    pub position: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

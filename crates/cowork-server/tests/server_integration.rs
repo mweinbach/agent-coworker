@@ -656,6 +656,78 @@ async fn websocket_and_sticky_http_rpc_routes_and_idle_eviction() {
         .as_str()
         .unwrap()
         .to_owned();
+
+    let unarchive = rpc_call(
+        &mut ws,
+        21,
+        "thread/archived/set",
+        json!({ "threadId": thread_id, "archived": false }),
+        &mut notifs,
+    )
+    .await;
+    assert_eq!(unarchive["result"]["thread"]["archived"], false);
+
+    let project_set = rpc_call(
+        &mut ws,
+        26,
+        "thread/project/set",
+        json!({ "threadId": thread_id, "projectId": ws_id }),
+        &mut notifs,
+    )
+    .await;
+    assert!(project_set["result"]["previousProjectId"].is_null());
+
+    let unread = rpc_call(
+        &mut ws,
+        22,
+        "thread/unread/set",
+        json!({ "threadId": thread_id, "unread": true }),
+        &mut notifs,
+    )
+    .await;
+    assert_eq!(unread["result"]["thread"]["unread"], true);
+
+    let section = rpc_call(
+        &mut ws,
+        23,
+        "thread/section/upsert",
+        json!({
+            "projectId": ws_id,
+            "sectionId": "section-research",
+            "name": "Research",
+            "position": 0
+        }),
+        &mut notifs,
+    )
+    .await;
+    assert_eq!(section["result"]["section"]["name"], "Research");
+    let assigned = rpc_call(
+        &mut ws,
+        24,
+        "thread/section/set",
+        json!({ "threadId": thread_id, "sectionId": "section-research" }),
+        &mut notifs,
+    )
+    .await;
+    assert_eq!(
+        assigned["result"]["thread"]["sectionId"],
+        "section-research"
+    );
+    let listed = rpc_call(
+        &mut ws,
+        25,
+        "thread/list",
+        json!({ "projectId": ws_id, "cwd": &cwd_str }),
+        &mut notifs,
+    )
+    .await;
+    assert_eq!(listed["result"]["sections"][0]["id"], "section-research");
+    assert_eq!(
+        listed["result"]["threads"][0]["sectionId"],
+        "section-research"
+    );
+    assert_eq!(listed["result"]["threads"][0]["unread"], true);
+
     let ws_switch = rpc_call(
         &mut ws,
         20,

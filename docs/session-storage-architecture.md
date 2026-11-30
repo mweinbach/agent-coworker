@@ -28,6 +28,9 @@ Core tables:
 - `task_artifact_revisions(...)` owns focused revision work items and task threads, including rollback state
 - `task_checkpoints(...)` stores compact coordinator snapshots for resume
 - `task_directive_receipts(...)` deduplicates retried model directives by idempotency key
+- `thread_metadata(...)` stores pin/archive state plus project membership, unread, and section assignment; project membership is organizational and never changes `sessions.working_directory`
+- `thread_sections(...)` stores ordered, case-insensitively unique custom sections per workspace path
+- `thread_organization_revision(...)` is a singleton revision bumped with every successful chat-organization mutation
 
 Indexes:
 

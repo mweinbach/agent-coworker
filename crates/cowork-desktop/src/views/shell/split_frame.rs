@@ -1020,6 +1020,9 @@ mod tests {
         s.onboarding.completed = true;
         s.shell_ui.viewport_width = 1280.0;
         s.desktop_settings.reduce_motion = false;
+        // This pins the title against the sidebar edge under macOS chrome. Linux and Windows
+        // put the in-window menu strip between the two, so keep it out of this layout.
+        s.desktop_settings.show_menu_bar = false;
 
         let mut rt = Runtime::new(s, shell_test_root, (1280.0, 820.0), Env::new(true, 1.0));
         let mut mac_insets = rune::ChromeInsets::default();

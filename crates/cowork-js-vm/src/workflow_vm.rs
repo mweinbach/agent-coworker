@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::realm::{
     DeterminismMode, InterruptCause, IsolateLimits, VmError, create_isolated_runtime,
-    extract_caught_error, install_realm_seal, race_isolate_deadline,
+    extract_caught_error, extract_job_error, install_realm_seal, race_isolate_deadline,
 };
 use crate::transpile::{CompileIssue, WorkflowCompileResult, compile_workflow_source};
 use crate::{DEFAULT_ISOLATE_HEAP_LIMIT_BYTES, DEFAULT_ISOLATE_MAX_STACK_BYTES};
@@ -209,7 +209,7 @@ pub async fn inspect_workflow_source(
             let deadline =
                 tokio::time::Instant::now() + Duration::from_millis(effective_timeout);
 
-            AsyncContext::async_with(&prepared.ctx, async |ctx| {
+            let async_res = AsyncContext::async_with(&prepared.ctx, async |ctx| {
                 install_realm_seal(
                     &ctx,
                     Arc::clone(&prepared.console),
@@ -263,7 +263,19 @@ pub async fn inspect_workflow_source(
                     .catch(&ctx)
                     .map_err(|e| extract_caught_error(e, &limits, &prepared.interrupt_cause))
             })
-            .await
+            .await;
+            match async_res {
+                Ok(inner) => inner,
+                Err(job_err) => {
+                    Err(extract_job_error(
+                        &prepared.ctx,
+                        job_err,
+                        &limits,
+                        &prepared.interrupt_cause,
+                    )
+                    .await)
+                }
+            }
         })
     })
     .await
@@ -459,7 +471,7 @@ pub async fn execute_workflow_module(
 
             let deadline_tokio = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
-            let result_json: Result<String, VmError> = AsyncContext::async_with(&prepared.ctx, async |ctx| {
+            let async_res = AsyncContext::async_with(&prepared.ctx, async |ctx| {
                 let tx_meta = cmd_tx.clone();
                 let meta_fn = Function::new(
                     ctx.clone(),
@@ -861,6 +873,16 @@ pub async fn execute_workflow_module(
                 .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))
             })
             .await;
+            let result_json: Result<String, VmError> = match async_res {
+                Ok(inner) => inner,
+                Err(job_err) => Err(extract_job_error(
+                    &prepared.ctx,
+                    job_err,
+                    &isolate_limits,
+                    &prepared.interrupt_cause,
+                )
+                .await),
+            };
 
             drop(cmd_tx);
             let payload = result_json?;

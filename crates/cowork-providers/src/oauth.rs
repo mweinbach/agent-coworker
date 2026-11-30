@@ -14,7 +14,6 @@ use cowork_config::{ensure_private_dir_sync, harden_private_file_sync, write_tex
 use cowork_inference::ProviderTransportError;
 use data_encoding::BASE64URL_NOPAD;
 use parking_lot::Mutex;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
@@ -108,7 +107,7 @@ struct TokenEndpointResponse {
 
 pub fn generate_pkce_s256_pair() -> (String, String) {
     let mut verifier_bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut verifier_bytes);
+    rand::fill(&mut verifier_bytes);
     let verifier = BASE64URL_NOPAD.encode(&verifier_bytes);
     let digest = Sha256::digest(verifier.as_bytes());
     let challenge = BASE64URL_NOPAD.encode(&digest);
@@ -117,7 +116,7 @@ pub fn generate_pkce_s256_pair() -> (String, String) {
 
 pub fn generate_oauth_state() -> String {
     let mut state_bytes = [0u8; 24];
-    rand::rng().fill_bytes(&mut state_bytes);
+    rand::fill(&mut state_bytes);
     BASE64URL_NOPAD.encode(&state_bytes)
 }
 

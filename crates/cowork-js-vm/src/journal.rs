@@ -360,7 +360,7 @@ impl SchemaValidation {
 }
 
 /// Validates a child's extracted `<workflow_result>` JSON envelope against a caller-supplied
-/// JSON Schema via `jsonschema 0.60`. Returns `Err(...)` only when the schema itself is malformed.
+/// JSON Schema via `jsonschema`. Returns `Err(...)` only when the schema itself is malformed.
 pub fn validate_against_json_schema(
     schema: &Value,
     raw_envelope: Option<&str>,

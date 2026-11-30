@@ -531,6 +531,7 @@ mod tests {
             full_screen: false,
             restore: None,
             display: Some(((0, 0), (2560, 1440))),
+            work_area: Some(((0, 0), (2560, 1440))),
         };
         let preserved = bounds_from_placement(&max_placement, Some(normal_bounds)).unwrap();
         assert_eq!(preserved.width, 1280);

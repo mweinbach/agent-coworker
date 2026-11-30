@@ -141,6 +141,7 @@ mod macos_tray {
 
     use rune::AppHandle;
     use serde_json::json;
+    use std::sync::Arc;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{
         Icon as TrayIconBitmap, MouseButton, MouseButtonState, TrayIcon as MacOsTrayIcon,
@@ -195,11 +196,12 @@ mod macos_tray {
                     handle_tray_activate(&handle);
                 }
             }));
-            MenuEvent::set_event_handler(Some(|ev: MenuEvent| {
+            // tray-icon 0.27 (muda) takes an Arc'd handler for menu events.
+            MenuEvent::set_event_handler(Some(Arc::new(|ev: MenuEvent| {
                 if let Some(handle) = current_handle() {
                     handle_tray_menu_action(&handle, ev.id.as_ref());
                 }
-            }));
+            })));
         });
     }
 

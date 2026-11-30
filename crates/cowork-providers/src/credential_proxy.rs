@@ -17,7 +17,6 @@ use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
 use axum::routing::any;
-use rand::RngCore;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -52,7 +51,7 @@ impl std::fmt::Debug for UpstreamAuth {
 impl UpstreamAuth {
     fn generate_proxy_token(&self) -> String {
         let mut raw = [0u8; 32];
-        rand::rng().fill_bytes(&mut raw);
+        rand::fill(&mut raw);
         let hex_token = hex::encode(raw);
         match self {
             Self::AnthropicApiKey(_) => format!("sk-ant-api03-cowork-proxy-{hex_token}"),

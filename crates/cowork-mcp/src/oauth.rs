@@ -10,7 +10,6 @@ use axum::routing::get;
 use cowork_config::AgentConfig;
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -526,7 +525,7 @@ async fn discover_oauth_endpoints(
 
 fn random_base64url(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
-    rand::rng().fill_bytes(&mut buf);
+    rand::fill(&mut buf);
     data_encoding::BASE64URL_NOPAD.encode(&buf)
 }
 

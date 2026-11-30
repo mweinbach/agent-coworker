@@ -20,7 +20,6 @@ use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use axum::routing::any;
-use rand::RngCore;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -204,7 +203,7 @@ impl HarnessMcpBridge {
         handler: Arc<dyn DynamicToolHandler>,
     ) -> Result<Self, String> {
         let mut raw = [0u8; 32];
-        rand::rng().fill_bytes(&mut raw);
+        rand::fill(&mut raw);
         let bearer_token = hex::encode(raw);
         let session_id = Uuid::new_v4().to_string();
 

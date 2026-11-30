@@ -1634,6 +1634,8 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
         std::fs::create_dir_all(ws.join("safe")).unwrap();
         std::fs::write(ws.join("safe/ok.rs"), "fn main() {}\n").unwrap();
         symlink(&cred_file, ws.join("credential-link")).unwrap();
+        // One character in a UTF-8 locale, two bytes in the C locale.
+        symlink(&cred_file, ws.join("\u{e9}credential-link")).unwrap();
         // `safe-link/..` is physically `nested`, which holds a credential link; the lexical
         // collapse `~/ws/nestedcred` does not exist.
         std::fs::create_dir_all(ws.join("nested/dir")).unwrap();
@@ -1695,6 +1697,10 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
             "cd\u{0b}safe; cat credential-link".to_owned(),
             "cd\u{0c}safe; cat credential-link".to_owned(),
             "cd\u{a0}safe; cat credential-link".to_owned(),
+            // `?` matches one character in a UTF-8 locale and one byte under `LC_ALL=C`.
+            "cat ?credential-link".to_owned(),
+            "cat ??credential-link".to_owned(),
+            "cat [!a][!a]credential-link".to_owned(),
             // Unmodeled `cd` options and directory-stack operands.
             "cd -x safe; cat credential-link".to_owned(),
             "cd +0; cat credential-link".to_owned(),

@@ -1808,15 +1808,35 @@ fn validate_shell_path_token(
     Ok(Some(canonical))
 }
 
-fn glob_name_matches(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let s: Vec<char> = name.chars().collect();
-    let mut close_positions = Vec::new();
-    for (idx, ch) in p.iter().enumerate() {
-        if *ch == ']' {
-            close_positions.push(idx);
-        }
-    }
+/// How many bytes the UTF-8 character starting at `bytes[at]` spans, or 1 when the bytes there
+/// are not a complete character.
+fn utf8_char_len_at(bytes: &[u8], at: usize) -> usize {
+    let len = match bytes[at] {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    };
+    let complete = bytes
+        .get(at + 1..at + len)
+        .is_some_and(|rest| rest.iter().all(|b| b & 0xC0 == 0x80));
+    if complete { len } else { 1 }
+}
+
+/// Whether a shell could expand the glob `pattern` to the file name `name` (its raw bytes).
+///
+/// A shell matches `?` and a bracket class against one character in a UTF-8 locale and against
+/// one byte in the C locale (`LC_ALL=C`), and the validator cannot know which one the runtime
+/// uses. Both readings are explored: a wildcard may consume a single byte or a whole UTF-8
+/// character.
+fn glob_name_matches(pattern: &str, name: &[u8]) -> bool {
+    let p = pattern.as_bytes();
+    let s = name;
+    let close_positions: Vec<usize> = p
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, b)| (*b == b']').then_some(idx))
+        .collect();
 
     // Shell quote removal happens before this matcher sees the operand, so a `]` in the
     // remaining text may have been either a bracket terminator or escaped class content in
@@ -1834,7 +1854,7 @@ fn glob_name_matches(pattern: &str, name: &str) -> bool {
             }
             continue;
         }
-        if p[pi] == '*' {
+        if p[pi] == b'*' {
             stack.push((pi + 1, si));
             if si < s.len() {
                 stack.push((pi, si + 1));
@@ -1844,16 +1864,27 @@ fn glob_name_matches(pattern: &str, name: &str) -> bool {
         if si == s.len() {
             continue;
         }
-        if p[pi] == '[' {
-            if s[si] == '[' {
+        // Where a single-character wildcard can leave off: after one byte, and after the whole
+        // character when it is longer than that.
+        let char_len = utf8_char_len_at(s, si);
+        let push_wildcard = |next_pi: usize, stack: &mut Vec<(usize, usize)>| {
+            stack.push((next_pi, si + 1));
+            if char_len > 1 {
+                stack.push((next_pi, si + char_len));
+            }
+        };
+        if p[pi] == b'[' {
+            if s[si] == b'[' {
                 stack.push((pi + 1, si + 1));
             }
             for close in close_positions.iter().copied().filter(|close| *close > pi) {
-                stack.push((close + 1, si + 1));
+                push_wildcard(close + 1, &mut stack);
             }
             continue;
         }
-        if p[pi] == '?' || p[pi] == s[si] {
+        if p[pi] == b'?' {
+            push_wildcard(pi + 1, &mut stack);
+        } else if p[pi] == s[si] {
             stack.push((pi + 1, si + 1));
         }
     }
@@ -2156,7 +2187,7 @@ fn validate_shell_glob_operand(
                     })?;
                     let file_name = entry.file_name();
                     let name_str = file_name.to_string_lossy();
-                    if !glob_name_matches(seg, &name_str) {
+                    if !glob_name_matches(seg, file_name.as_encoded_bytes()) {
                         continue;
                     }
                     if idx == 0 && first_component_can_inject_option && name_str.starts_with('-') {

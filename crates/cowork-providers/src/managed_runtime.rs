@@ -799,10 +799,16 @@ const AMBIENT_CREDENTIAL_ENV_PREFIXES: &[&str] = &[
     "LANGFUSE_PUBLIC_KEY",
 ];
 
+/// Environment variables that change where a shell command's relative paths point, which no
+/// runtime's shell tool may inherit. With `CDPATH` set, `cd dir` looks `dir` up there before
+/// the working directory, so a command approved as staying in the workspace could run in a
+/// same-named directory somewhere else.
+const SHELL_PATH_REDIRECT_ENV_VARS: [&str; 1] = ["CDPATH"];
+
 /// Builds a stripped, isolated child environment for a Cowork-managed provider runtime:
 /// creates `<cowork_home>/auth/<provider_dir>` with `0700` permissions, removes any variable
 /// matching `strip_prefixes` or ambient provider credentials (case-insensitive) plus
-/// `COWORK_DESKTOP_PARENT_MANAGED`, and inserts `set_vars`.
+/// `COWORK_DESKTOP_PARENT_MANAGED` and [`SHELL_PATH_REDIRECT_ENV_VARS`], and inserts `set_vars`.
 pub fn build_isolated_runtime_env(
     cowork_home: &Path,
     provider_auth_dir: &str,
@@ -823,6 +829,9 @@ pub fn build_isolated_runtime_env(
                 .iter()
                 .any(|prefix| upper.starts_with(prefix))
             || k.eq_ignore_ascii_case(cowork_sandbox::PARENT_MANAGED_ENV_VAR)
+            || SHELL_PATH_REDIRECT_ENV_VARS
+                .iter()
+                .any(|name| k.eq_ignore_ascii_case(name))
         {
             continue;
         }
@@ -916,6 +925,25 @@ pub async fn kill_managed_process_tree(mut child: Child) {
     }
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+#[cfg(test)]
+mod isolated_env_tests {
+    use super::*;
+
+    #[test]
+    fn isolated_runtime_env_drops_cdpath_and_keeps_the_rest() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = HashMap::from([
+            ("CDPATH".to_owned(), "/Users/someone".to_owned()),
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("SHELL".to_owned(), "/bin/zsh".to_owned()),
+        ]);
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        assert!(!env.contains_key("CDPATH"), "{env:?}");
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(env.get("SHELL").map(String::as_str), Some("/bin/zsh"));
+    }
 }
 
 #[cfg(test)]

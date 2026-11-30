@@ -3,7 +3,7 @@
 
 pub mod installer;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +22,7 @@ use cowork_inference::{
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::codex_app_server::DynamicToolHandler;
@@ -32,6 +32,10 @@ use crate::harness_mcp_bridge::{
     filter_bridged_harness_tools, render_harness_mcp_bridge_instructions,
 };
 use crate::managed_runtime::{kill_managed_process_tree, spawn_managed_stdio_process};
+use crate::native_permission_coordinator::{
+    NativePermissionCoordinator, canonical_tool_accesses_filesystem,
+    canonical_tool_mutates_filesystem,
+};
 use crate::transport::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
     candidate_continuation_splits, request_disables_all_tools,
@@ -692,48 +696,6 @@ impl AcpStdioClient {
     }
 }
 
-/// Serializes native filesystem permission decisions and tracks approved mutating calls until
-/// the ACP runtime reports their completion. Unlike the Claude SDK, Antigravity can keep several
-/// `session/request_permission` calls in flight at once; validating them against independent
-/// filesystem snapshots would allow one approved mutation to expose a target after another read
-/// had already been authorized.
-#[derive(Default)]
-struct AcpPermissionCoordinator {
-    approval_lock: TokioMutex<()>,
-    active_mutations: TokioMutex<HashSet<String>>,
-    mutation_completed: Notify,
-}
-
-impl AcpPermissionCoordinator {
-    async fn wait_for_mutations(&self) {
-        loop {
-            if self.active_mutations.lock().await.is_empty() {
-                return;
-            }
-            self.mutation_completed.notified().await;
-        }
-    }
-
-    async fn track_mutation(&self, tool_call_id: Option<&str>) -> bool {
-        let Some(id) = tool_call_id.map(str::trim).filter(|id| !id.is_empty()) else {
-            return false;
-        };
-        self.active_mutations.lock().await.insert(id.to_owned());
-        true
-    }
-
-    async fn complete_tool(&self, tool_call_id: &str) {
-        if self.active_mutations.lock().await.remove(tool_call_id) {
-            self.mutation_completed.notify_one();
-        }
-    }
-
-    async fn clear(&self) {
-        self.active_mutations.lock().await.clear();
-        self.mutation_completed.notify_waiters();
-    }
-}
-
 fn acp_permission_tool_call_id(params: &Value) -> Option<&str> {
     params
         .get("toolCall")
@@ -776,13 +738,13 @@ fn acp_permission_canonical_tools(params: &Value) -> Vec<&'static str> {
 fn acp_permission_accesses_filesystem(params: &Value) -> bool {
     acp_permission_canonical_tools(params)
         .iter()
-        .any(|tool| matches!(*tool, "bash" | "read" | "write" | "edit" | "grep" | "glob"))
+        .any(|tool| canonical_tool_accesses_filesystem(tool))
 }
 
 fn acp_permission_mutates_filesystem(params: &Value) -> bool {
     acp_permission_canonical_tools(params)
         .iter()
-        .any(|tool| matches!(*tool, "bash" | "write" | "edit"))
+        .any(|tool| canonical_tool_mutates_filesystem(tool))
 }
 
 fn select_permission_option(params: &Value, approved: bool) -> Value {
@@ -1197,7 +1159,7 @@ impl ProviderTransport for AntigravityAcpTransport {
 
         let pending: Arc<Mutex<PendingAcpMap>> = Arc::new(Mutex::new(HashMap::new()));
         let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<(String, Value)>();
-        let permission_coordinator = Arc::new(AcpPermissionCoordinator::default());
+        let permission_coordinator = Arc::new(NativePermissionCoordinator::default());
 
         let authorized_tools_for_reqs = Arc::new(request.authorized_tool_names.clone());
 
@@ -1247,8 +1209,7 @@ impl ProviderTransport for AntigravityAcpTransport {
                                     true
                                 } else if acp_permission_accesses_filesystem(&params) {
                                     let _serialization_permit =
-                                        coordinator.approval_lock.lock().await;
-                                    coordinator.wait_for_mutations().await;
+                                        coordinator.begin_filesystem_decision().await;
                                     let mut approved = if !acp_permission_is_authorized(
                                         &params,
                                         tools_disabled,

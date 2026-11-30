@@ -456,7 +456,7 @@ for line in sys.stdin:
         emit({
             "type": "control_request",
             "request_id": "perm-1",
-            "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "echo hi"}}
+            "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "echo hi"}, "tool_use_id": "tu-1"}
         })
         perm_line = sys.stdin.readline().strip()
         perm = json.loads(perm_line)
@@ -3388,4 +3388,135 @@ for line in sys.stdin:
     assert_eq!(res.usage.completion_tokens, 5);
     assert_eq!(res.usage.cached_prompt_tokens, Some(20));
     assert_eq!(res.usage.cache_write_prompt_tokens, Some(3));
+}
+
+/// Parallel native shell calls are not validated against a filesystem state that an earlier
+/// approved call is about to change: the second `can_use_tool` decision waits until the first
+/// call's `tool_result`, a later sequential call is decided immediately, and a mutating call
+/// without a `tool_use_id` (which cannot be tracked to completion) is denied.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_sdk_serializes_filesystem_approvals_until_the_approved_mutation_completes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let script_path = tmp.path().join("mock-claude-parallel.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, select, sys
+
+buf = b""
+
+def read_line(timeout=None):
+    global buf
+    while b"\n" not in buf:
+        ready, _, _ = select.select([0], [], [], timeout)
+        if not ready:
+            return None
+        chunk = os.read(0, 65536)
+        if not chunk:
+            return None
+        buf += chunk
+    line, buf = buf.split(b"\n", 1)
+    return line.decode().strip()
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def ask(req_id, command, tool_use_id=None):
+    request = {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": command}}
+    if tool_use_id is not None:
+        request["tool_use_id"] = tool_use_id
+    emit({"type": "control_request", "request_id": req_id, "request": request})
+
+def decision(line):
+    resp = json.loads(line)["response"]
+    return f"{resp['request_id']}:{resp['response']['behavior']}"
+
+def tool_result(tool_use_id):
+    emit({"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tool_use_id, "content": "ok", "is_error": False}
+    ]}})
+
+while True:
+    line = read_line()
+    if line is None:
+        break
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        emit({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": {}}})
+    elif msg.get("type") == "user":
+        emit({"type": "system", "subtype": "init", "session_id": "claude-parallel"})
+        ask("perm-1", "sleep 1; mv parked exposed", "tu-1")
+        ask("perm-2", "sleep 2; cat exposed/credential-link", "tu-2")
+        first = decision(read_line(10))
+        early = read_line(0.5)
+        tool_result("tu-1")
+        second = decision(early if early is not None else read_line(10))
+        tool_result("tu-2")
+        ask("perm-3", "echo done", "tu-3")
+        third = decision(read_line(10))
+        tool_result("tu-3")
+        ask("perm-4", "touch untracked")
+        fourth = decision(read_line(10))
+        reply = f"first={first};early={early is not None};second={second};third={third};fourth={fourth}"
+        emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}})
+        emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": reply}}})
+        emit({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+        emit({"type": "result", "subtype": "success", "is_error": False, "session_id": "claude-parallel",
+              "result": reply, "usage": {"input_tokens": 10, "output_tokens": 5}})
+        break
+"#;
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("HOME".into(), tmp.path().to_string_lossy().into_owned());
+    env.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+    let handler = Arc::new(TestApprovalHandler {
+        allow: true,
+        calls: AtomicUsize::new(0),
+    });
+    let mut transport = ClaudeSdkTransport::with_env_and_handler(env, Some(handler.clone()));
+    transport.command_override = Some((script_path.to_string_lossy().into_owned(), Vec::new()));
+
+    let mut provider_options = Map::new();
+    provider_options.insert("cwd".into(), json!(tmp.path().to_string_lossy()));
+    let req = ProviderStepRequest {
+        model_id: "claude-opus-4-8".to_owned(),
+        base_url: None,
+        api_key: Some("sk-ant-test".to_owned()),
+        extra_headers: HashMap::new(),
+        system_prompt: "Be concise.".to_owned(),
+        messages: vec![user_msg("Run both commands")],
+        tools: Vec::new(),
+        authorized_tool_names: None,
+        provider_options,
+        continuation: None,
+        policy: RequestPolicy::default(),
+        turn_id: "turn-parallel".to_owned(),
+    };
+
+    let budget = StepBudget::unbounded(Some(CancellationToken::new()));
+    let res = transport
+        .stream_step(req, &budget, &mut |_| {})
+        .await
+        .expect("Claude SDK parallel-approval turn succeeds");
+    let text = res
+        .assistant
+        .content
+        .iter()
+        .find_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        text,
+        "first=perm-1:allow;early=False;second=perm-2:allow;third=perm-3:allow;fourth=perm-4:deny"
+    );
+    // perm-4 cannot be tracked to completion, so it is denied without prompting.
+    assert_eq!(handler.calls.load(Ordering::Relaxed), 3);
 }

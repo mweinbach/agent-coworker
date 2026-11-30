@@ -29,6 +29,10 @@ use crate::harness_mcp_bridge::{
     filter_bridged_harness_tools, render_harness_mcp_bridge_instructions,
 };
 use crate::managed_runtime::{kill_managed_process_tree, spawn_managed_stdio_process};
+use crate::native_permission_coordinator::{
+    NativePermissionCoordinator, canonical_tool_accesses_filesystem,
+    canonical_tool_mutates_filesystem,
+};
 use crate::transport::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
     candidate_continuation_splits, request_disables_all_tools,
@@ -288,6 +292,115 @@ fn claude_bridged_tool_if_authorized<'a>(
         return None;
     }
     Some(canonical)
+}
+
+fn claude_request_tool_name(req_body: &Value) -> Option<&str> {
+    req_body
+        .get("tool_name")
+        .or_else(|| req_body.get("toolName"))
+        .or_else(|| req_body.get("name"))
+        .and_then(Value::as_str)
+}
+
+/// Everything one `can_use_tool` decision needs, detached from the stdout read loop.
+struct ClaudeCanUseToolDecision {
+    tool_handler: Option<Arc<dyn DynamicToolHandler>>,
+    tools_disabled: bool,
+    authorized_tool_names: Arc<Option<Vec<String>>>,
+    mcp_lookup: Option<Arc<BridgedToolLookup>>,
+    coordinator: Arc<NativePermissionCoordinator>,
+}
+
+impl ClaudeCanUseToolDecision {
+    /// `(approved, deny_message)`. Native filesystem tools are decided one at a time and only
+    /// once every earlier approved mutation has produced its `tool_result`, so a later call is
+    /// never validated against filesystem state an in-flight call is about to change.
+    async fn decide(&self, req_body: &Value) -> (bool, String) {
+        let authorized = self.authorized_tool_names.as_deref();
+        if self.tool_handler.is_some()
+            && claude_bridged_tool_if_authorized(
+                req_body,
+                self.tools_disabled,
+                authorized,
+                self.mcp_lookup.as_deref(),
+            )
+            .is_some()
+        {
+            return (true, String::new());
+        }
+        let canonical =
+            claude_request_tool_name(req_body).and_then(claude_native_tool_canonical_name);
+        if !canonical.is_some_and(canonical_tool_accesses_filesystem) {
+            return self.validate_and_approve(req_body).await;
+        }
+        let mutates = canonical.is_some_and(canonical_tool_mutates_filesystem);
+        let tool_use_id = req_body
+            .get("tool_use_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if mutates && tool_use_id.is_none() {
+            // Completion cannot be correlated, so the call could not be serialized: fail closed
+            // without prompting.
+            return (
+                false,
+                "Tool execution denied: the native runtime did not identify this filesystem tool call."
+                    .to_owned(),
+            );
+        }
+        let _serialization_permit = self.coordinator.begin_filesystem_decision().await;
+        let (approved, deny_message) = self.validate_and_approve(req_body).await;
+        if approved && mutates {
+            self.coordinator.track_mutation(tool_use_id).await;
+        }
+        (approved, deny_message)
+    }
+
+    async fn validate_and_approve(&self, req_body: &Value) -> (bool, String) {
+        if let Err(reason) = claude_tool_is_authorized(
+            req_body,
+            self.tools_disabled,
+            self.authorized_tool_names.as_deref(),
+        ) {
+            return (false, reason);
+        }
+        let ok = match &self.tool_handler {
+            Some(handler) => {
+                handler
+                    .request_approval("claude/can_use_tool", req_body)
+                    .await
+            }
+            None => false,
+        };
+        (
+            ok,
+            "Tool execution denied by Cowork approval policy.".to_owned(),
+        )
+    }
+}
+
+fn claude_can_use_tool_reply(
+    req_id: &str,
+    req_body: &Value,
+    approved: bool,
+    deny_message: &str,
+) -> Value {
+    let response = if approved {
+        json!({
+            "behavior": "allow",
+            "updatedInput": req_body.get("input").cloned().unwrap_or_else(|| json!({})),
+        })
+    } else {
+        json!({ "behavior": "deny", "message": deny_message })
+    };
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": req_id,
+            "response": response,
+        }
+    })
 }
 
 fn claude_tool_is_authorized(
@@ -1053,6 +1166,9 @@ impl ClaudeSdkTransport {
         let cancel = budget.cancellation_token().clone();
         let tool_handler = self.tool_handler.clone();
         let stdin_for_ctrl = stdin_tx.clone();
+        let authorized_tool_names = Arc::new(request.authorized_tool_names.clone());
+        let permission_coordinator = Arc::new(NativePermissionCoordinator::default());
+        let mut approval_tasks = tokio::task::JoinSet::new();
 
         let stream_res = budget
             .run(async {
@@ -1106,72 +1222,26 @@ impl ClaudeSdkTransport {
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
                             if subtype == "can_use_tool" {
-                                let (approved, deny_message) = if tool_handler.is_some()
-                                    && claude_bridged_tool_if_authorized(
-                                        &req_body,
-                                        tools_disabled,
-                                        request.authorized_tool_names.as_deref(),
-                                        mcp_lookup.as_deref(),
-                                    )
-                                    .is_some()
-                                {
-                                    (true, String::new())
-                                } else {
-                                    match claude_tool_is_authorized(
-                                        &req_body,
-                                        tools_disabled,
-                                        request.authorized_tool_names.as_deref(),
-                                    ) {
-                                        Err(reason) => (false, reason),
-                                        Ok(()) => {
-                                            let ok = if let Some(handler) = &tool_handler {
-                                                handler
-                                                    .request_approval(
-                                                        "claude/can_use_tool",
-                                                        &req_body,
-                                                    )
-                                                    .await
-                                            } else {
-                                                false
-                                            };
-                                            (
-                                                ok,
-                                                "Tool execution denied by Cowork approval policy."
-                                                    .to_owned(),
-                                            )
-                                        }
-                                    }
+                                // Decided off the read loop so a filesystem decision can wait
+                                // for an earlier approved mutation's `tool_result` (read below).
+                                let decision = ClaudeCanUseToolDecision {
+                                    tool_handler: tool_handler.clone(),
+                                    tools_disabled,
+                                    authorized_tool_names: Arc::clone(&authorized_tool_names),
+                                    mcp_lookup: mcp_lookup.clone(),
+                                    coordinator: Arc::clone(&permission_coordinator),
                                 };
-                                let reply = if approved {
-                                    let input = req_body
-                                        .get("input")
-                                        .cloned()
-                                        .unwrap_or_else(|| json!({}));
-                                    json!({
-                                        "type": "control_response",
-                                        "response": {
-                                            "subtype": "success",
-                                            "request_id": req_id,
-                                            "response": {
-                                                "behavior": "allow",
-                                                "updatedInput": input,
-                                            }
-                                        }
-                                    })
-                                } else {
-                                    json!({
-                                        "type": "control_response",
-                                        "response": {
-                                            "subtype": "success",
-                                            "request_id": req_id,
-                                            "response": {
-                                                "behavior": "deny",
-                                                "message": deny_message,
-                                            }
-                                        }
-                                    })
-                                };
-                                let _ = stdin_for_ctrl.send(reply.to_string());
+                                let stdin = stdin_for_ctrl.clone();
+                                approval_tasks.spawn(async move {
+                                    let (approved, deny_message) = decision.decide(&req_body).await;
+                                    let reply = claude_can_use_tool_reply(
+                                        &req_id,
+                                        &req_body,
+                                        approved,
+                                        &deny_message,
+                                    );
+                                    let _ = stdin.send(reply.to_string());
+                                });
                             } else if !req_id.is_empty() {
                                 let reply = json!({
                                     "type": "control_response",
@@ -1461,6 +1531,7 @@ impl ClaudeSdkTransport {
                                             .cloned()
                                             .unwrap_or(Value::Null);
                                         if !id.is_empty() {
+                                            permission_coordinator.complete_tool(&id).await;
                                             let name = announced_tools
                                                 .get(&id)
                                                 .cloned()
@@ -1544,6 +1615,10 @@ impl ClaudeSdkTransport {
             })
             .await;
 
+        // Pending decisions are moot once the stream ends: abort them (never let a woken waiter
+        // go on to prompt) before closing stdin.
+        drop(approval_tasks);
+        permission_coordinator.clear().await;
         drop(stdin_tx);
         kill_managed_process_tree(child).await;
         drop(mcp_bridge);

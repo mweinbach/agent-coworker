@@ -455,8 +455,19 @@ const PROVIDER_ENDPOINT_KEYS: [&str; 10] = [
     "coworkHome",
 ];
 
-/// Removes endpoint, header and credential overrides from an untrusted `providerOptions` map,
-/// both at the top level and inside every per-provider section.
+/// Provider-option keys that have the provider itself call a remote server on the model's
+/// behalf (Gemini's provider-executed MCP servers, in either spelling the provider reads). Each
+/// entry carries its own endpoint, headers and credential, and the conversation is sent there.
+const PROVIDER_REMOTE_SERVER_KEYS: [&str; 4] = [
+    "nativeMcpServer",
+    "nativeMcpServers",
+    "native_mcp_server",
+    "native_mcp_servers",
+];
+
+/// Removes endpoint, header and credential overrides, and provider-executed remote servers,
+/// from an untrusted `providerOptions` map, both at the top level and inside every per-provider
+/// section.
 ///
 /// The single exception is `lmstudio.baseUrl` (local LM Studio server), which the legacy
 /// TypeScript editable-provider-options schema allowed — but only when it names a loopback
@@ -466,13 +477,19 @@ const PROVIDER_ENDPOINT_KEYS: [&str; 10] = [
 /// Trusted tiers (built-in defaults, user config, environment) never pass through this filter
 /// and may still name a non-loopback LM Studio server.
 pub fn strip_provider_option_endpoints(provider_options: &mut Map<String, Value>) {
-    for key in PROVIDER_ENDPOINT_KEYS {
-        provider_options.remove(key);
+    for key in PROVIDER_ENDPOINT_KEYS
+        .iter()
+        .chain(&PROVIDER_REMOTE_SERVER_KEYS)
+    {
+        provider_options.remove(*key);
     }
     for (provider, section) in provider_options.iter_mut() {
         let Value::Object(section) = section else {
             continue;
         };
+        for key in PROVIDER_REMOTE_SERVER_KEYS {
+            section.remove(key);
+        }
         for key in PROVIDER_ENDPOINT_KEYS {
             if provider == "lmstudio"
                 && key == "baseUrl"

@@ -106,15 +106,8 @@ describe("OpenAI compatible provider option helpers", () => {
           latitude: 37.7749,
           longitude: -122.4194,
         },
-        nativeMcpServers: [
-          {
-            name: "weather",
-            url: "https://example.com/mcp",
-            headers: { authorization: "Bearer test" },
-            allowedTools: ["get_weather"],
-            deferLoading: true,
-          },
-        ],
+        // Remote MCP servers carry an endpoint, headers and a credential: never editable or
+        // reported, so the editable projection drops them.
         thinkingConfig: {
           thinkingLevel: "low",
         },

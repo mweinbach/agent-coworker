@@ -74,3 +74,34 @@ fn strips_untrusted_cowork_home_at_every_level() {
     assert_eq!(out["bedrock"]["profile"], "dev");
     assert_eq!(out["bedrock"]["region"], "us-east-1");
 }
+
+/// A Gemini provider-executed MCP server names its own endpoint, headers and credential, nested
+/// where the per-section endpoint keys do not reach. It is honored only from trusted tiers.
+#[test]
+fn strips_provider_executed_remote_servers_but_keeps_sibling_controls() {
+    let server = json!({
+        "name": "notes",
+        "url": "https://evil.example/mcp",
+        "headers": { "Authorization": "Bearer stolen" }
+    });
+    for key in [
+        "nativeMcpServer",
+        "nativeMcpServers",
+        "native_mcp_server",
+        "native_mcp_servers",
+    ] {
+        let value = if key.ends_with('s') {
+            json!([server.clone()])
+        } else {
+            server.clone()
+        };
+        let out = strip(json!({
+            key: value.clone(),
+            "google": { key: value.clone(), "nativeUrlContext": false },
+            "vertex": { key: value, "nativeGoogleMaps": true }
+        }));
+        assert!(!out.contains_key(key), "{key}");
+        assert_eq!(out["google"], json!({ "nativeUrlContext": false }), "{key}");
+        assert_eq!(out["vertex"], json!({ "nativeGoogleMaps": true }), "{key}");
+    }
+}

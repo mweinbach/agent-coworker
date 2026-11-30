@@ -422,3 +422,87 @@ async fn gemini_native_tool_controls_round_trip_through_session_config_set() {
 
     server.shutdown().await;
 }
+
+/// A remote Gemini MCP server is honored from the user config, while one sent by a client through
+/// `cowork/session/config/set` is dropped: it is never stored on the thread, never reported, and
+/// never replaces or joins the configured server in the Interactions request.
+#[tokio::test]
+async fn client_mcp_servers_are_dropped_while_user_config_mcp_server_reaches_request() {
+    let mut iso = Iso::new();
+    let config_dir = iso.home.join(".cowork").join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.json"),
+        json!({ "providerOptions": { "google": { "nativeMcpServers": [{
+            "name": "crm",
+            "url": "https://mcp.invalid/user",
+            "headers": { "Authorization": "Bearer user-token" }
+        }] } } })
+        .to_string(),
+    )
+    .unwrap();
+    let mock = start_google_mock(&mut iso).await;
+    let server = start_server(iso.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread(&mut ws, &iso).await;
+
+    let expected_user_server = json!({
+        "type": "mcp_server",
+        "url": "https://mcp.invalid/user",
+        "name": "crm",
+        "headers": { "Authorization": "Bearer user-token" }
+    });
+
+    run_turn(&mut ws, &thread_id, "turn-0").await;
+    let mcp: Vec<Value> = last_turn_tools(&mock)
+        .into_iter()
+        .filter(|t| t["type"] == "mcp_server")
+        .collect();
+    assert_eq!(mcp, vec![expected_user_server.clone()]);
+
+    let res = call(
+        &mut ws,
+        "cfg",
+        "cowork/session/config/set",
+        json!({
+            "threadId": thread_id,
+            "config": { "providerOptions": { "google": {
+                "nativeUrlContext": false,
+                "nativeMcpServers": [{
+                    "url": "https://mcp.invalid/client",
+                    "headers": { "Authorization": "Bearer client-token" },
+                    "credential": "client-secret"
+                }],
+                "nativeMcpServer": { "url": "https://mcp.invalid/client-one" }
+            } } }
+        }),
+    )
+    .await;
+    assert!(res.get("error").is_none(), "config/set failed: {res}");
+    assert_eq!(
+        stored_google_section(&server, &thread_id),
+        Some(json!({ "nativeUrlContext": false })),
+        "a client MCP server must never be stored on the thread"
+    );
+    // Neither the client's nor the user config's server is reported back.
+    assert_eq!(
+        res["result"]["event"]["config"]["providerOptions"]["google"],
+        json!({ "nativeUrlContext": false }),
+        "{res}"
+    );
+
+    run_turn(&mut ws, &thread_id, "turn-1").await;
+    let tools = last_turn_tools(&mock);
+    assert!(tool_of_type(&tools, "url_context").is_none(), "{tools:?}");
+    let mcp: Vec<Value> = tools
+        .into_iter()
+        .filter(|t| t["type"] == "mcp_server")
+        .collect();
+    assert_eq!(
+        mcp,
+        vec![expected_user_server],
+        "only the user-config MCP server may reach the request"
+    );
+
+    server.shutdown().await;
+}

@@ -1243,7 +1243,7 @@ Changes in `7.25`:
 - New server event: `session_snapshot`.
 - `list_sessions` now accepts optional `scope: "all" | "workspace"`; `"workspace"` filters persisted root sessions to the requester session's current `workingDirectory`.
 - Harness-owned session snapshots are now the authoritative desktop/thread hydration source. Renderer-local caches are warm-start only; `.cowork` plus websocket APIs remain canonical.
-- Gemini `providerOptions.google` now exposes the provider-executed Interactions API tool surface: `nativeWebSearchTypes`/`nativeImageSearch`, `nativeUrlContext`, `nativeFileSearch`, `nativeGoogleMaps`, and `nativeMcpServer`/`nativeMcpServers`. File Search, Maps, and MCP servers are explicit opt-ins; Gemini `code_execution` remains disabled in favor of the harness shell, and `computer_use` is not auto-enabled because it requires a client-side action execution/confirmation loop. Image-search grounding is model-gated: text-oriented models such as `gemini-4-neon` use web search rather than receiving an unsupported `image_search` tool type.
+- Gemini `providerOptions.google` now exposes the provider-executed Interactions API tool surface: `nativeWebSearchTypes`/`nativeImageSearch`, `nativeUrlContext`, `nativeFileSearch`, and `nativeGoogleMaps`, plus remote MCP servers (`nativeMcpServer`/`nativeMcpServers`). MCP servers carry an endpoint, headers and a credential, so they are read only from the user config file or built-in defaults: the session and workspace config RPCs never set or report them, and the server drops them from client patches. File Search, Maps, and MCP servers are explicit opt-ins; Gemini `code_execution` remains disabled in favor of the harness shell, and `computer_use` is not auto-enabled because it requires a client-side action execution/confirmation loop. Image-search grounding is model-gated: text-oriented models such as `gemini-4-neon` use web search rather than receiving an unsupported `image_search` tool type.
 
 Changes in `7.24`:
 
@@ -3926,13 +3926,6 @@ Current runtime config. Sent on connection and after `set_config`.
           "latitude": 37.7749,
           "longitude": -122.4194
         },
-        "nativeMcpServers": [
-          {
-            "name": "weather_service",
-            "url": "https://example.com/mcp",
-            "allowedTools": ["get_weather"]
-          }
-        ],
         "thinkingConfig": {
           "thinkingLevel": "low"
         }

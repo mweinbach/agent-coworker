@@ -141,29 +141,9 @@ const googleNativeMapsSchema = z.union([
     .strict(),
 ]);
 
-const googleNativeMcpServerSchema = z
-  .object({
-    name: z.string().trim().min(1).optional(),
-    url: z.string().trim().min(1),
-    headers: z.record(z.string(), z.string()).optional(),
-    allowedTools: z
-      .union([
-        z.array(z.string().trim().min(1)).min(1),
-        z.array(
-          z
-            .object({
-              mode: z.enum(["auto", "any", "none", "validated"]).optional(),
-              tools: z.array(z.string().trim().min(1)).optional(),
-            })
-            .strict(),
-        ),
-      ])
-      .optional(),
-    deferLoading: z.boolean().optional(),
-    credential: z.string().trim().min(1).optional(),
-  })
-  .strict();
-
+// `nativeMcpServer`/`nativeMcpServers` are deliberately absent (and so rejected by `.strict()`):
+// a remote Gemini MCP server carries an endpoint, headers and a credential, so it is honored
+// only from the user config or built-in defaults, never set or reported over the session API.
 const providerOptionsGoogleSchema = z
   .object({
     nativeWebSearch: z.boolean().optional(),
@@ -175,8 +155,6 @@ const providerOptionsGoogleSchema = z
     nativeUrlContext: z.boolean().optional(),
     nativeFileSearch: googleNativeFileSearchSchema.optional(),
     nativeGoogleMaps: googleNativeMapsSchema.optional(),
-    nativeMcpServer: googleNativeMcpServerSchema.optional(),
-    nativeMcpServers: z.array(googleNativeMcpServerSchema).optional(),
     thinkingConfig: z
       .object({
         thinkingLevel: z.enum([...GOOGLE_THINKING_LEVEL_VALUES, "dynamic"]).optional(),

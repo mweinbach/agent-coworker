@@ -5,11 +5,11 @@ use std::time::{Duration, Instant};
 
 use base64_helper::decode_base64_permissive;
 use cowork_config::{
-    AgentConfig, ChildModelRoutingMode, LoadConfigOptions, ModelRegistry, ProjectConfigPatch,
-    ProviderName, ToolCallingPatch, ToolCallingStrategy, canonicalize_sync, get_ai_coworker_paths,
-    get_one_off_chats_root, is_inside, legacy_model_alias, load_config,
-    normalize_child_routing_config, normalize_lexical_path, persist_project_config_patch,
-    reconcile_reasoning_provider_options, same_workspace_path,
+    AgentConfig, ChildModelRoutingMode, EDITABLE_PROVIDER_OPTION_SECTIONS, LoadConfigOptions,
+    ModelRegistry, ProjectConfigPatch, ProviderName, ToolCallingPatch, ToolCallingStrategy,
+    canonicalize_sync, get_ai_coworker_paths, get_one_off_chats_root, is_inside,
+    legacy_model_alias, load_config, normalize_child_routing_config, normalize_lexical_path,
+    persist_project_config_patch, reconcile_reasoning_provider_options, same_workspace_path,
 };
 use cowork_protocol::{
     CommandInfo, CreationPreflightParams, CreationPreflightResult, CreationReadinessCheck,
@@ -4751,23 +4751,6 @@ const EDITABLE_CODEX_WEB_SEARCH_MODE_VALUES: [&str; 3] = ["disabled", "cached", 
 const EDITABLE_CODEX_WEB_SEARCH_CONTEXT_SIZE_VALUES: [&str; 3] = ["low", "medium", "high"];
 const EDITABLE_GOOGLE_THINKING_LEVEL_VALUES: [&str; 4] = ["minimal", "low", "medium", "high"];
 
-/// `EDITABLE_PROVIDER_OPTIONS_PROVIDER_NAMES`, in the order the TS merge walks them.
-const EDITABLE_PROVIDER_OPTION_SECTIONS: [&str; 13] = [
-    "openai",
-    "codex-cli",
-    "claude-sdk",
-    "antigravity-acp",
-    "google",
-    "anthropic",
-    "bedrock",
-    "lmstudio",
-    "together",
-    "fireworks",
-    "firepass",
-    "opencode-go",
-    "opencode-zen",
-];
-
 /// Copies `obj[key]` into `dst` when it is exactly one of `allowed` (TS `is*` enum guards).
 fn pick_enum_into(
     dst: &mut Map<String, Value>,
@@ -5094,6 +5077,8 @@ fn pick_reasoning_effort_section(obj: &Map<String, Value>) -> Option<Map<String,
 }
 
 /// The editable fields of one provider section (`undefined` in TS when nothing is editable).
+/// Callers walk [`EDITABLE_PROVIDER_OPTION_SECTIONS`], the list the config writer persists, so a
+/// section accepted here also reaches the workspace config.
 fn pick_editable_provider_section(provider: &str, section: &Value) -> Option<Map<String, Value>> {
     let obj = section.as_object()?;
     match provider {

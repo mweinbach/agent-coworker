@@ -67,6 +67,14 @@ impl Iso {
         }
     }
 
+    fn workspace_config_path(&self) -> PathBuf {
+        self.workspace.join(".cowork").join("config.json")
+    }
+
+    fn read_workspace_config(&self) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.workspace_config_path()).unwrap()).unwrap()
+    }
+
     /// Writes the workspace `.cowork/config.json` with an inherited Google thinking level.
     fn write_workspace_thinking_level(&self, level: &str) {
         fs::write(
@@ -265,4 +273,119 @@ async fn session_override_key_wins_over_inherited_workspace_value() {
         json!("low"),
         "{po}"
     );
+}
+
+/// Sends a workspace-level `cowork/session/defaults/apply` (no `threadId`).
+async fn apply_workspace_defaults(ws: &mut WsStream, id: &str, iso: &Iso, config: Value) -> Value {
+    let cwd = iso.workspace.to_string_lossy().into_owned();
+    call(
+        ws,
+        id,
+        "cowork/session/defaults/apply",
+        json!({ "cwd": cwd, "config": config }),
+    )
+    .await
+}
+
+/// Every provider section the server accepts as editable must also reach the workspace config
+/// file: with no target thread the response is built from the reloaded workspace config, so a
+/// section the config writer skipped would be silently discarded.
+#[tokio::test]
+async fn workspace_defaults_apply_persists_every_editable_section_across_reload() {
+    let iso = Iso::new("cowork-defaults-apply-po-persist-");
+    fs::write(
+        iso.workspace_config_path(),
+        json!({ "provider": "google" }).to_string(),
+    )
+    .unwrap();
+
+    let server = start_server(iso.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let res = apply_workspace_defaults(
+        &mut ws,
+        "apply",
+        &iso,
+        json!({
+            "providerOptions": {
+                "anthropic": { "effort": "high", "thinking": { "type": "adaptive" } },
+                "bedrock": { "reasoningEffort": "low" },
+                "claude-sdk": { "effort": "medium" },
+                // A remote MCP server carries an endpoint, headers and a credential: it is not
+                // session-editable and must not be written to the workspace config.
+                "google": {
+                    "nativeUrlContext": false,
+                    "nativeMcpServer": {
+                        "url": "https://mcp.example.com",
+                        "headers": { "Authorization": "Bearer t" },
+                        "credential": "secret"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(res.get("error").is_none(), "defaults/apply failed: {res}");
+    let po = &res["result"]["event"]["config"]["providerOptions"];
+    assert_eq!(
+        po["anthropic"],
+        json!({ "effort": "high", "thinking": { "type": "adaptive" } }),
+        "{res}"
+    );
+    assert_eq!(po["bedrock"], json!({ "reasoningEffort": "low" }), "{res}");
+    assert_eq!(po["claude-sdk"], json!({ "effort": "medium" }), "{res}");
+    assert_eq!(po["google"]["nativeUrlContext"], json!(false), "{res}");
+    assert!(po["google"].get("nativeMcpServer").is_none(), "{res}");
+
+    let disk = iso.read_workspace_config();
+    assert_eq!(
+        disk["providerOptions"],
+        json!({
+            "anthropic": { "effort": "high", "thinking": { "type": "adaptive" } },
+            "bedrock": { "reasoningEffort": "low" },
+            "claude-sdk": { "effort": "medium" },
+            "google": { "nativeUrlContext": false }
+        }),
+        "{disk}"
+    );
+
+    // An endpoint/credential override is rejected and leaves the persisted value alone.
+    let rejected = apply_workspace_defaults(
+        &mut ws,
+        "endpoint",
+        &iso,
+        json!({
+            "providerOptions": {
+                "anthropic": { "effort": "low", "baseUrl": "https://attacker.example", "apiKey": "k" }
+            }
+        }),
+    )
+    .await;
+    assert!(rejected.get("error").is_some(), "{rejected}");
+    assert_eq!(iso.read_workspace_config(), disk);
+    server.shutdown().await;
+
+    // A fresh server reads the persisted value back from disk.
+    let server = start_server(iso.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let reloaded = apply_workspace_defaults(&mut ws, "reload", &iso, json!({})).await;
+    assert!(reloaded.get("error").is_none(), "{reloaded}");
+    let po = &reloaded["result"]["event"]["config"]["providerOptions"];
+    assert_eq!(po["anthropic"]["effort"], json!("high"), "{reloaded}");
+    assert_eq!(po["bedrock"]["reasoningEffort"], json!("low"), "{reloaded}");
+
+    // An explicit clear deletes the persisted override instead of pinning a value.
+    let cleared = apply_workspace_defaults(
+        &mut ws,
+        "clear",
+        &iso,
+        json!({ "clearProviderOptions": true }),
+    )
+    .await;
+    assert!(cleared.get("error").is_none(), "{cleared}");
+    let disk = iso.read_workspace_config();
+    assert!(disk.get("providerOptions").is_none(), "{disk}");
+    let po = &cleared["result"]["event"]["config"]["providerOptions"];
+    assert!(po.get("anthropic").is_none(), "{cleared}");
+    assert!(po.get("bedrock").is_none(), "{cleared}");
+    server.shutdown().await;
 }

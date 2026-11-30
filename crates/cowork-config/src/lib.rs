@@ -65,8 +65,8 @@ pub use models::{
     resolve_model_overlay,
 };
 pub use patch_store::{
-    ProjectConfigPatch, ToolCallingPatch, UserProfilePatch, merge_config_patch,
-    persist_project_config_patch,
+    EDITABLE_PROVIDER_OPTION_SECTIONS, ProjectConfigPatch, ToolCallingPatch, UserProfilePatch,
+    merge_config_patch, persist_project_config_patch,
 };
 pub use paths::{
     AiCoworkerPaths, CaseSensitivity, MEMORY_DB_FILE_NAME, PROTECTED_METADATA_DIR_NAMES,

@@ -3963,7 +3963,7 @@ Current runtime config. Sent on connection and after `set_config`.
 | `config.allowedChildModelRefs` | `string[]` | Exact cross-provider child target refs allowed for this workspace |
 | `config.maxSteps` | `number` | Maximum steps per turn |
 | `config.toolCalling` | `{ codeMode: boolean, deferredToolSearch: boolean, strategy: "auto" \| "native" \| "harness" }` | Effective deferred tool-search, programmatic tool-calling (`codeMode`), and execution strategy settings |
-| `config.providerOptions` | `object?` | Editable provider options when configured |
+| `config.providerOptions` | `object?` | Editable provider options when configured. The editable sections are `openai`, `codex-cli`, `google`, `lmstudio`, `anthropic`, `bedrock`, `together`, `fireworks`, `firepass`, `opencode-go`, `opencode-zen`, `claude-sdk` and `antigravity-acp`; the same sections are written to the workspace config when a default is saved, and `clearProviderOptions: true` deletes them. Endpoint, header and credential overrides are never editable (except a loopback `lmstudio.baseUrl`) |
 | `config.userName` | `string` | Effective user name |
 | `config.userProfile` | `object` | Effective user profile metadata used for prompt injection |
 | `config.userProfile.instructions` | `string` | Effective profile instructions |
@@ -3986,8 +3986,7 @@ Current runtime config. Sent on connection and after `set_config`.
 | `config.providerOptions.google.nativeUrlContext` | `boolean` | Gemini built-in URL Context toggle; defaults to the native-search setting when web access is authorized |
 | `config.providerOptions.google.nativeFileSearch` | `string[] \| { enabled?, storeNames?, fileSearchStoreNames?, topK?, metadataFilter? }` | Explicit Gemini File Search store configuration. At least one store name is required before the tool is sent |
 | `config.providerOptions.google.nativeGoogleMaps` | `boolean \| { enabled?, enableWidget?, latitude?, longitude? }` | Explicit Gemini Maps tool configuration. Coordinates are optional user-location context and are only sent when configured |
-| `config.providerOptions.google.nativeMcpServer` | `{ name?, url, headers?, allowedTools?, deferLoading?, credential? }` | One explicit provider-executed remote MCP server |
-| `config.providerOptions.google.nativeMcpServers` | `Array<{ name?, url, headers?, allowedTools?, deferLoading?, credential? }>` | Explicit provider-executed remote MCP servers. These are server-side Gemini tools, distinct from cowork's local MCP client |
+| `config.providerOptions.google.nativeMcpServer(s)` | — | Not editable or reported here: a remote MCP server carries an endpoint, headers and a credential, so it is honored only from the user config or built-in defaults |
 | `config.providerOptions.google.thinkingConfig.thinkingLevel` | `"minimal" \| "low" \| "medium" \| "high" \| "xhigh"` | Current explicit Gemini `thinking_level` override when set. Omitted means the workspace is using Gemini's dynamic default; unsupported levels are dropped or downgraded per model |
 | `config.providerOptions.google.responseFormat` | `unknown` | Optional Gemini Interactions `response_format` payload for structured responses |
 | `config.providerOptions.google.responseMimeType` | `string` | Optional Gemini Interactions `response_mime_type` such as application/json |
@@ -3995,6 +3994,10 @@ Current runtime config. Sent on connection and after `set_config`.
 | `config.providerOptions.lmstudio.contextLength` | `number` | Current requested LM Studio context length override |
 | `config.providerOptions.lmstudio.autoLoad` | `boolean` | Current LM Studio eager-load toggle |
 | `config.providerOptions.lmstudio.reloadOnContextMismatch` | `boolean` | Current LM Studio reload-on-context-mismatch toggle |
+| `config.providerOptions.lmstudio.reasoningEffort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Current LM Studio reasoning effort |
+| `config.providerOptions.anthropic.effort` / `.reasoningEffort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Current Anthropic effort |
+| `config.providerOptions.anthropic.thinking` | `{ type?: "adaptive" \| "enabled" \| "disabled", budgetTokens?: number }` | Current Anthropic thinking mode and budget |
+| `config.providerOptions.<bedrock \| together \| fireworks \| firepass \| opencode-go \| opencode-zen \| claude-sdk \| antigravity-acp>.reasoningEffort` / `.effort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Current reasoning effort for that provider |
 
 ---
 

@@ -235,11 +235,11 @@ impl ThreadEmitGate {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    pub(crate) fn finish_journal_write(&self) {
+    pub(crate) fn finish_journal_writes(&self, count: usize) {
         if self
             .unpersisted
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
-            == 1
+            .fetch_sub(count, std::sync::atomic::Ordering::SeqCst)
+            == count
         {
             self.persisted.notify_waiters();
         }
@@ -717,7 +717,7 @@ pub struct ServerRuntimeState {
     pub(crate) codex_pool: Arc<cowork_providers::codex_app_server::CodexAppServerPool>,
     pub(crate) pending_codex_logins:
         DashMap<(ProviderName, String), crate::provider_routes::PendingCodexLogin>,
-    pub(crate) active_turns: DashMap<String, crate::turn_runner::ActiveTurnControl>,
+    pub(crate) active_turns: DashMap<String, crate::jsonrpc_turn::ActiveTurnControl>,
     /// Sessions deleted (or being deleted) by `cowork/session/delete`. Session ids are never
     /// reused, so a tombstone makes late writers (a cancelled turn's final persist, title or
     /// memory jobs) no-ops instead of resurrecting the deleted rows.
@@ -1279,7 +1279,15 @@ impl ServerRuntimeState {
 
     pub fn build_thread_from_live(&self, live: &LiveSession) -> JsonRpcThread {
         let meta = self.thread_metadata_or_default(&live.id);
-        let effective_seq = live.last_event_seq.max(self.journal_tail_seq(&live.id));
+        Self::live_thread_summary(live, meta, self.journal_tail_seq(&live.id))
+    }
+
+    fn live_thread_summary(
+        live: &LiveSession,
+        meta: PersistedThreadMetadata,
+        journal_tail: u64,
+    ) -> JsonRpcThread {
+        let effective_seq = live.last_event_seq.max(journal_tail);
         JsonRpcThread {
             id: live.id.clone(),
             title: live.title.clone(),
@@ -1982,7 +1990,8 @@ impl ServerRuntimeState {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let mut subscribers = HashSet::new();
         subscribers.insert(connection_id.to_owned());
-        let (output_directory, uploads_directory) = crate::turn_runner::config_io_dir_strings(&cfg);
+        let (output_directory, uploads_directory) =
+            crate::jsonrpc_turn::config_io_dir_strings(&cfg);
 
         let live = LiveSession {
             id: winning_id.clone(),
@@ -2148,7 +2157,7 @@ impl ServerRuntimeState {
     /// `localThreadHost.forkThread` parity).
     pub(crate) fn new_session_io_dirs(&self, cwd: &Path) -> (Option<String>, Option<String>) {
         self.load_workspace_config(cwd)
-            .map(|cfg| crate::turn_runner::config_io_dir_strings(&cfg))
+            .map(|cfg| crate::jsonrpc_turn::config_io_dir_strings(&cfg))
             .unwrap_or_default()
     }
 
@@ -2400,7 +2409,7 @@ impl ServerRuntimeState {
                     .map(|im| Arc::clone(im.value()))
                 {
                     for (request_id, method, params) in
-                        crate::turn_runner::capture_pending_server_requests(&im)
+                        crate::jsonrpc_turn::capture_pending_server_requests(&im)
                     {
                         if replayed_request_ids.contains(&request_id)
                             || !emitted.emitted_requests.contains(&request_id)
@@ -2615,76 +2624,96 @@ impl ServerRuntimeState {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> (Vec<JsonRpcThread>, usize) {
-        let cwd_str = cwd.to_string_lossy().into_owned();
-        let mut by_id: HashMap<String, JsonRpcThread> = HashMap::new();
+        let mut threads = self.list_root_threads(Some(&cwd.to_string_lossy()));
+        threads.sort_unstable_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let total = threads.len();
+        (
+            threads
+                .into_iter()
+                .skip(offset.unwrap_or(0))
+                .take(limit.unwrap_or(usize::MAX))
+                .collect(),
+            total,
+        )
+    }
 
-        if let Ok(summaries) = self.session_db.list_sessions(Some(&cwd_str)) {
-            for sum in summaries {
-                if self.task_coordinator.is_task_thread(&sum.session_id) {
-                    continue;
-                }
-                let Some(record) = self
-                    .session_db
-                    .get_session_record(&sum.session_id)
-                    .ok()
-                    .flatten()
-                else {
-                    continue;
-                };
-                if record.session_kind != SessionKind::Root
-                    || record.parent_session_id.is_some()
-                    || record.role.is_some()
-                {
-                    continue;
-                }
-                let include = matches!(
-                    record.execution_state,
-                    Some(
-                        cowork_storage::AgentExecutionState::Running
-                            | cowork_storage::AgentExecutionState::PendingInit
-                    )
-                ) || record.message_count > 0
-                    || record.title_source != SessionTitleSource::Default
-                    || record.has_pending_ask
-                    || record.has_pending_approval;
-                if include {
-                    by_id.insert(
-                        record.session_id.clone(),
-                        self.build_thread_from_record(&record),
-                    );
-                }
-            }
-        }
-
+    pub(crate) fn list_root_threads(&self, cwd: Option<&str>) -> Vec<JsonRpcThread> {
+        let mut stored: HashMap<_, _> = self
+            .session_db
+            .list_root_thread_summaries(cwd)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.session.session_id.clone(), row))
+            .collect();
+        let mut threads = Vec::with_capacity(stored.len());
         for entry in self.sessions.iter() {
             let live = entry.value().lock();
-            if live.session_kind != SessionKind::Root
+            if cwd.is_some_and(|cwd| live.cwd != cwd)
+                || live.session_kind != SessionKind::Root
                 || live.parent_session_id.is_some()
                 || live.role.is_some()
-                || self.task_coordinator.is_task_thread(&live.id)
             {
                 continue;
             }
-            if live.cwd == cwd_str {
-                let include = live.busy
-                    || live.message_count > 0
-                    || live.title_source != SessionTitleSource::Default
-                    || live.has_pending_ask
-                    || live.has_pending_approval;
-                if include {
-                    by_id.insert(live.id.clone(), self.build_thread_from_live(&live));
-                }
+            if !(live.busy
+                || live.message_count > 0
+                || live.title_source != SessionTitleSource::Default
+                || live.has_pending_ask
+                || live.has_pending_approval)
+            {
+                continue;
+            }
+            if let Some(row) = stored.remove(&live.id) {
+                threads.push(Self::live_thread_summary(
+                    &live,
+                    row.metadata,
+                    row.journal_tail_seq,
+                ));
+            } else if !self.task_coordinator.is_task_thread(&live.id) {
+                // A live thread need not have had a durable session row at the time of the read.
+                threads.push(self.build_thread_from_live(&live));
             }
         }
-
-        let mut threads: Vec<JsonRpcThread> = by_id.into_values().collect();
-        threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        let total = threads.len();
-        let start = offset.unwrap_or(0).min(total);
-        let end = limit
-            .map(|l| start.saturating_add(l).min(total))
-            .unwrap_or(total);
-        (threads[start..end].to_vec(), total)
+        for row in stored.into_values() {
+            let s = row.session;
+            if !(row
+                .execution_state
+                .is_some_and(|state| state.is_transient())
+                || s.message_count > 0
+                || s.title_source != SessionTitleSource::Default
+                || s.has_pending_ask
+                || s.has_pending_approval)
+            {
+                continue;
+            }
+            threads.push(JsonRpcThread {
+                id: s.session_id,
+                title: s.title,
+                preview: row.last_message_preview,
+                model_provider: s.provider.as_str().to_owned(),
+                model: s.model,
+                cwd: row.working_directory,
+                created_at: s.created_at,
+                updated_at: s.updated_at,
+                message_count: s.message_count,
+                last_event_seq: s.last_event_seq.max(row.journal_tail_seq),
+                has_pending_ask: s.has_pending_ask,
+                has_pending_approval: s.has_pending_approval,
+                status: ThreadStatus {
+                    status_type: "notLoaded".to_owned(),
+                },
+                pinned: row.metadata.pinned,
+                pinned_at: row.metadata.pinned_at,
+                archived: row.metadata.archived,
+                archived_at: row.metadata.archived_at,
+                turns: None,
+            });
+        }
+        threads
     }
 
     pub async fn set_thread_pinned(
@@ -3051,11 +3080,11 @@ impl ServerRuntimeState {
                 active.with_tracker(|tracker| {
                     (
                         tracker.get_budget_status(),
-                        crate::turn_runner::session_usage_event(&live.id, tracker),
+                        crate::jsonrpc_turn::session_usage_event(&live.id, tracker),
                     )
                 })
             } else {
-                let mut tracker = crate::turn_runner::rehydrate_session_cost_tracker(
+                let mut tracker = crate::jsonrpc_turn::rehydrate_session_cost_tracker(
                     &live.id,
                     live.cost_tracker_snapshot.clone(),
                     live.warn_at_usd,
@@ -3067,7 +3096,7 @@ impl ServerRuntimeState {
                 }
                 (
                     tracker.get_budget_status(),
-                    crate::turn_runner::session_usage_event(&live.id, &tracker),
+                    crate::jsonrpc_turn::session_usage_event(&live.id, &tracker),
                 )
             };
             live.warn_at_usd = budget.warn_at_usd;
@@ -3250,7 +3279,7 @@ impl ServerRuntimeState {
                 && before["config"] != evt["config"])
                 .then(|| {
                     let mut effective = cfg.clone();
-                    crate::turn_runner::apply_session_config_overrides(
+                    crate::jsonrpc_turn::apply_session_config_overrides(
                         &mut effective,
                         &live.config_overrides,
                     );
@@ -3603,7 +3632,7 @@ impl ServerRuntimeState {
                 }
                 if live.enable_mcp != prev_enable_mcp {
                     let mut effective = refreshed_cfg.clone();
-                    crate::turn_runner::apply_session_config_overrides(
+                    crate::jsonrpc_turn::apply_session_config_overrides(
                         &mut effective,
                         &live.config_overrides,
                     );
@@ -4809,19 +4838,6 @@ fn pick_positive_integer(value: Option<&Value>) -> Option<u64> {
     (floored >= 1.0).then_some(floored as u64)
 }
 
-/// TS `pickBoolean`: a boolean or a yes/no style string.
-fn pick_boolean(value: Option<&Value>) -> Option<bool> {
-    match value? {
-        Value::Bool(b) => Some(*b),
-        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "y" | "on" => Some(true),
-            "0" | "false" | "no" | "n" | "off" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// TS `pickOpenAiCompatibleProviderOptionsSection`, without the empty-section check.
 fn pick_openai_compatible_fields(obj: &Map<String, Value>) -> Map<String, Value> {
     let mut dst = Map::new();
@@ -4928,7 +4944,7 @@ fn pick_google_thinking_config(obj: &Map<String, Value>) -> Option<Map<String, V
 /// defined value) so the Google request never carries `response_format: null`.
 fn pick_google_section(obj: &Map<String, Value>) -> Option<Map<String, Value>> {
     let mut dst = Map::new();
-    if let Some(b) = pick_boolean(obj.get("nativeWebSearch")) {
+    if let Some(b) = cowork_config::web_search_options::pick_boolean(obj.get("nativeWebSearch")) {
         dst.insert("nativeWebSearch".to_owned(), Value::Bool(b));
     }
     if let Some(tc) = obj
@@ -4960,7 +4976,7 @@ fn pick_lmstudio_section(obj: &Map<String, Value>) -> Option<Map<String, Value>>
         dst.insert("contextLength".to_owned(), Value::from(n));
     }
     for key in ["autoLoad", "reloadOnContextMismatch"] {
-        if let Some(b) = pick_boolean(obj.get(key)) {
+        if let Some(b) = cowork_config::web_search_options::pick_boolean(obj.get(key)) {
             dst.insert(key.to_owned(), Value::Bool(b));
         }
     }
@@ -4985,7 +5001,7 @@ fn pick_editable_provider_section(provider: &str, section: &Value) -> Option<Map
 /// Layers a session's stored `providerOptions` override onto the workspace provider options one
 /// provider section deep: a section's keys replace the workspace section's keys, and a
 /// non-object value replaces the entry. This is the merge the root turn runner applies before
-/// a turn (`turn_runner.rs`), so anything reporting the effective session options must use it.
+/// a turn (`jsonrpc_turn.rs`), so anything reporting the effective session options must use it.
 pub(crate) fn overlay_session_provider_options(
     base: &mut Map<String, Value>,
     over: Map<String, Value>,
@@ -5164,7 +5180,7 @@ fn merge_editable_provider_options(
 }
 
 /// Top-level boolean tool-exposure toggles the Rust turn runner reads from session
-/// `providerOptions` (`turn_runner.rs`). They select tools, never endpoints or credentials.
+/// `providerOptions` (`jsonrpc_turn.rs`). They select tools, never endpoints or credentials.
 const SESSION_TOOL_EXPOSURE_KEYS: [&str; 2] = ["deferredToolSearch", "codeMode"];
 
 /// Reduces a client-supplied `providerOptions` map to what a session may store: the editable

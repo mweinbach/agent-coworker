@@ -184,6 +184,17 @@ pub struct PersistedSessionSummary {
     pub has_pending_approval: bool,
 }
 
+/// Root chat fields needed for listing, without loading the transcript or provider state.
+#[derive(Debug)]
+pub struct RootThreadListRow {
+    pub session: PersistedSessionSummary,
+    pub working_directory: String,
+    pub last_message_preview: String,
+    pub execution_state: Option<AgentExecutionState>,
+    pub metadata: PersistedThreadMetadata,
+    pub journal_tail_seq: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedSessionSnapshotData {
@@ -284,20 +295,6 @@ pub struct PersistedSessionRecord {
     pub todos: Vec<Value>,
     pub harness_context: Option<Value>,
     pub cost_tracker: Option<Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PersistedModelStreamChunk {
-    pub session_id: String,
-    pub turn_id: String,
-    pub chunk_index: u64,
-    pub ts: String,
-    pub provider: ProviderName,
-    pub model: String,
-    pub raw_format: String,
-    pub normalizer_version: u32,
-    pub raw_event: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

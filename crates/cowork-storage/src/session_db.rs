@@ -16,15 +16,15 @@ use crate::migrations::{bootstrap_session_db, get_applied_migration_versions};
 use crate::types::{
     AgentExecutionState, ConversationImportPersistResult, CreateTaskInput,
     PersistedExternalConversationImport, PersistedExternalConversationImportMutation,
-    PersistedModelStreamChunk, PersistedSessionMutation, PersistedSessionRecord,
-    PersistedSessionSnapshotData, PersistedSessionSummary, PersistedThreadJournalEvent,
-    PersistedThreadJournalFailure, PersistedThreadMetadata, PersistedThreadMetadataPatch,
-    SessionDbOptions, SessionKind, SessionPersistenceStatus, SessionTitleSource,
-    StartupReconciliationReport, ThreadJournalEventInput,
+    PersistedSessionMutation, PersistedSessionRecord, PersistedSessionSnapshotData,
+    PersistedSessionSummary, PersistedThreadJournalEvent, PersistedThreadJournalFailure,
+    PersistedThreadMetadata, PersistedThreadMetadataPatch, RootThreadListRow, SessionDbOptions,
+    SessionKind, SessionPersistenceStatus, SessionTitleSource, StartupReconciliationReport,
+    ThreadJournalEventInput,
 };
 use crate::write_coordinator::{
     SessionDbWriteCoordinator, SessionDbWriteCoordinatorOptions, SessionDbWriteLockDiagnostics,
-    now_iso_millis,
+    now_iso,
 };
 
 pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -321,7 +321,7 @@ impl SessionDb {
             .get("updatedAt")
             .and_then(|v| v.as_str())
             .map(ToOwned::to_owned)
-            .unwrap_or_else(now_iso_millis);
+            .unwrap_or_else(now_iso);
         let serialized = serde_json::to_string(snapshot)?;
         let sid = session_id.to_string();
 
@@ -623,63 +623,66 @@ impl SessionDb {
                  WHERE session_kind = 'root'
                  ORDER BY updated_at DESC",
             )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, i64>(8)?,
-                    row.get::<_, i64>(9)?,
-                    row.get::<_, i64>(10)?,
-                    row.get::<_, i64>(11)?,
-                    row.get::<_, String>(12)?,
-                ))
-            })?;
-
+            let mut rows = stmt.query([])?;
             let mut out = Vec::new();
-            for item in rows {
-                let (
-                    session_id,
-                    title,
-                    title_source,
-                    title_model,
-                    provider_raw,
-                    model,
-                    created_at,
-                    updated_at,
-                    message_count,
-                    last_event_seq,
-                    has_pending_ask,
-                    has_pending_approval,
-                    wd,
-                ) = item?;
-
-                if let Some(target_ws) = filter_ws
-                    && !same_workspace_path(&wd, target_ws)
+            while let Some(row) = rows.next()? {
+                if let Some(target) = filter_ws
+                    && !same_workspace_path(&row.get::<_, String>("working_directory")?, target)
                 {
                     continue;
                 }
-                let Some(provider) = ProviderName::parse(&provider_raw) else {
-                    continue;
-                };
-                out.push(PersistedSessionSummary {
-                    session_id,
-                    title,
-                    title_source: SessionTitleSource::from_db(&title_source),
-                    title_model,
-                    provider,
-                    model,
-                    created_at,
-                    updated_at,
-                    message_count: message_count.max(0) as usize,
-                    last_event_seq: last_event_seq.max(0) as u64,
-                    has_pending_ask: has_pending_ask != 0,
-                    has_pending_approval: has_pending_approval != 0,
+                if let Some(summary) = read_session_summary(row)? {
+                    out.push(summary);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// List chat summaries in one read. Keep idle roots here: a busy live session may
+    /// override an otherwise unlistable row. The server merges live state before paging.
+    pub fn list_root_thread_summaries(
+        &self,
+        workspace: Option<&str>,
+    ) -> Result<Vec<RootThreadListRow>> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.session_id, s.title, s.title_source, s.title_model, s.provider, s.model,
+                        s.created_at, s.updated_at, s.message_count, s.last_event_seq,
+                        s.has_pending_ask, s.has_pending_approval, s.working_directory,
+                        s.execution_state, s.last_message_preview, m.pinned, m.pinned_at,
+                        m.archived, m.archived_at, m.updated_at AS metadata_updated_at,
+                        (SELECT MAX(seq) FROM thread_journal_events WHERE thread_id = s.session_id) AS journal_tail
+                 FROM sessions s
+                 LEFT JOIN thread_metadata m ON m.thread_id = s.session_id
+                 WHERE s.session_kind = 'root' AND s.parent_session_id IS NULL
+                   AND s.role IS NULL AND s.agent_type IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM task_threads t WHERE t.session_id = s.session_id)
+                   AND EXISTS (SELECT 1 FROM session_state st WHERE st.session_id = s.session_id)",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            let mut path_matches = HashMap::new();
+            while let Some(row) = rows.next()? {
+                let wd: String = row.get("working_directory")?;
+                if let Some(target) = workspace && wd != target
+                    && !*path_matches.entry(wd.clone()).or_insert_with(|| same_workspace_path(&wd, target))
+                { continue; }
+                let Some(session) = read_session_summary(row)? else { continue };
+                out.push(RootThreadListRow {
+                    working_directory: wd,
+                    last_message_preview: row.get::<_, Option<String>>("last_message_preview")?.unwrap_or_default(),
+                    execution_state: row.get::<_, Option<String>>("execution_state")?.as_deref().and_then(AgentExecutionState::from_db),
+                    metadata: PersistedThreadMetadata {
+                        thread_id: session.session_id.clone(),
+                        pinned: row.get::<_, Option<bool>>("pinned")?.unwrap_or(false),
+                        pinned_at: row.get("pinned_at")?,
+                        archived: row.get::<_, Option<bool>>("archived")?.unwrap_or(false),
+                        archived_at: row.get("archived_at")?,
+                        updated_at: row.get::<_, Option<String>>("metadata_updated_at")?.unwrap_or_default(),
+                    },
+                    journal_tail_seq: row.get::<_, Option<i64>>("journal_tail")?.unwrap_or(0).max(0) as u64,
+                    session,
                 });
             }
             Ok(out)
@@ -804,44 +807,6 @@ impl SessionDb {
                 .collect::<Vec<_>>();
             Ok((slice, total))
         })
-    }
-
-    pub async fn persist_model_stream_chunks(
-        &self,
-        chunks: &[PersistedModelStreamChunk],
-    ) -> Result<()> {
-        if chunks.is_empty() {
-            return Ok(());
-        }
-        self.write_coordinator
-            .run_exclusive("persist_model_stream_chunks", || async {
-                self.with_rw_conn_mut(|conn| {
-                    let tx = conn.transaction()?;
-                    for c in chunks {
-                        let raw_json = serde_json::to_string(&c.raw_event)?;
-                        tx.execute(
-                            "INSERT INTO session_model_stream_chunks (
-                               session_id, turn_id, chunk_index, ts, provider, model,
-                               raw_format, normalizer_version, raw_event_json
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                            params![
-                                c.session_id,
-                                c.turn_id,
-                                c.chunk_index as i64,
-                                c.ts,
-                                c.provider.as_str(),
-                                c.model,
-                                c.raw_format,
-                                c.normalizer_version as i64,
-                                raw_json,
-                            ],
-                        )?;
-                    }
-                    tx.commit()?;
-                    Ok(())
-                })
-            })
-            .await
     }
 
     pub async fn append_thread_journal_events(
@@ -1116,16 +1081,16 @@ impl SessionDb {
                     let next_pinned = patch.pinned.unwrap_or(cur_pinned != 0);
                     let next_pinned_at = match patch.pinned_at {
                         Some(val) => val,
-                        None if next_pinned => cur_pinned_at.or_else(|| Some(now_iso_millis())),
+                        None if next_pinned => cur_pinned_at.or_else(|| Some(now_iso())),
                         None => None,
                     };
                     let next_archived = patch.archived.unwrap_or(cur_archived != 0);
                     let next_archived_at = match patch.archived_at {
                         Some(val) => val,
-                        None if next_archived => cur_archived_at.or_else(|| Some(now_iso_millis())),
+                        None if next_archived => cur_archived_at.or_else(|| Some(now_iso())),
                         None => None,
                     };
-                    let updated_at = patch.updated_at.unwrap_or_else(now_iso_millis);
+                    let updated_at = patch.updated_at.unwrap_or_else(now_iso);
 
                     let changed = conn.execute(
                         "INSERT INTO thread_metadata (
@@ -1198,7 +1163,7 @@ impl SessionDb {
         self.write_coordinator
             .run_exclusive("bind_thread_creation_key", || async move {
                 self.with_rw_conn_mut(|conn| {
-                    let now = now_iso_millis();
+                    let now = now_iso();
                     conn.execute(
                         "INSERT OR IGNORE INTO thread_creation_keys (
                            creation_key, thread_id, created_at, updated_at
@@ -1239,7 +1204,7 @@ impl SessionDb {
                     // another process waits on `busy_timeout` instead of reading a stale binding.
                     let tx =
                         conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let now = now_iso_millis();
+                    let now = now_iso();
                     tx.execute(
                         "INSERT OR IGNORE INTO thread_creation_keys (
                            creation_key, thread_id, created_at, updated_at
@@ -1285,70 +1250,6 @@ impl SessionDb {
     ) -> Result<Option<PersistedExternalConversationImport>> {
         self.with_read_conn(|conn| {
             read_external_conversation_import_from_conn(conn, source, fingerprint)
-        })
-    }
-
-    pub fn list_external_conversation_imports(
-        &self,
-        source: Option<&str>,
-        limit: Option<usize>,
-    ) -> Result<Vec<PersistedExternalConversationImport>> {
-        let clamped_limit = limit.unwrap_or(250).clamp(1, 1000) as i64;
-        self.with_read_conn(|conn| {
-            let mut out = Vec::new();
-            let raw_rows: Vec<_> = if let Some(src) = source {
-                let mut stmt = conn.prepare(
-                    "SELECT source, fingerprint, imported_session_id, source_id, source_path,
-                            original_provider, original_model, imported_at, metadata_json
-                     FROM external_conversation_imports
-                     WHERE source = ?1
-                     ORDER BY imported_at DESC
-                     LIMIT ?2",
-                )?;
-                let iter = stmt.query_map(
-                    params![src, clamped_limit],
-                    map_external_conversation_import_row,
-                )?;
-                iter.collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT source, fingerprint, imported_session_id, source_id, source_path,
-                            original_provider, original_model, imported_at, metadata_json
-                     FROM external_conversation_imports
-                     ORDER BY imported_at DESC
-                     LIMIT ?1",
-                )?;
-                let iter =
-                    stmt.query_map(params![clamped_limit], map_external_conversation_import_row)?;
-                iter.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for (
-                src,
-                fingerprint,
-                imported_session_id,
-                source_id,
-                source_path,
-                original_provider,
-                original_model,
-                imported_at,
-                metadata_json,
-            ) in raw_rows
-            {
-                let metadata: Value =
-                    serde_json::from_str(&metadata_json).unwrap_or_else(|_| json!({}));
-                out.push(PersistedExternalConversationImport {
-                    source: src,
-                    fingerprint,
-                    imported_session_id,
-                    source_id,
-                    source_path,
-                    original_provider,
-                    original_model,
-                    imported_at,
-                    metadata,
-                });
-            }
-            Ok(out)
         })
     }
 
@@ -1436,7 +1337,7 @@ impl SessionDb {
                         .get("updatedAt")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned)
-                        .unwrap_or_else(now_iso_millis);
+                        .unwrap_or_else(now_iso);
                     let serialized_snapshot = serde_json::to_string(&full_snapshot)?;
                     tx.execute(
                         "INSERT INTO session_snapshots (session_id, updated_at, snapshot_json)
@@ -1986,11 +1887,17 @@ pub(crate) fn append_thread_journal_events_sync(
     inputs: &[ThreadJournalEventInput],
 ) -> Result<Vec<u64>> {
     let tx = conn.transaction()?;
-    let mut next_seq_by_thread: HashMap<String, u64> = HashMap::new();
+    let mut next_seq_by_thread: HashMap<&str, u64> = HashMap::new();
     let mut inserted = Vec::with_capacity(inputs.len());
 
+    let mut insert = tx.prepare(
+        "INSERT INTO thread_journal_events (
+               thread_id, seq, ts, event_type, turn_id, item_id, request_id, payload_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+
     for input in inputs {
-        let next_seq = match next_seq_by_thread.get(&input.thread_id).copied() {
+        let next_seq = match next_seq_by_thread.get(input.thread_id.as_str()).copied() {
             Some(seq) => seq,
             None => {
                 let latest: Option<i64> = tx
@@ -2007,25 +1914,21 @@ pub(crate) fn append_thread_journal_events_sync(
             }
         };
         let payload_json = serde_json::to_string(&input.payload)?;
-        tx.execute(
-            "INSERT INTO thread_journal_events (
-               thread_id, seq, ts, event_type, turn_id, item_id, request_id, payload_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                input.thread_id,
-                next_seq as i64,
-                input.ts,
-                input.event_type,
-                input.turn_id,
-                input.item_id,
-                input.request_id,
-                payload_json,
-            ],
-        )?;
+        insert.execute(params![
+            input.thread_id,
+            next_seq as i64,
+            input.ts,
+            input.event_type,
+            input.turn_id,
+            input.item_id,
+            input.request_id,
+            payload_json,
+        ])?;
         inserted.push(next_seq);
-        next_seq_by_thread.insert(input.thread_id.clone(), next_seq + 1);
+        next_seq_by_thread.insert(input.thread_id.as_str(), next_seq + 1);
     }
 
+    drop(insert);
     tx.commit()?;
     Ok(inserted)
 }
@@ -2035,7 +1938,7 @@ fn reconcile_stale_execution_states_sync(
     workspace_filter: Option<&str>,
 ) -> Result<StartupReconciliationReport> {
     let tx = conn.transaction()?;
-    let now = now_iso_millis();
+    let now = now_iso();
 
     let candidates: Vec<(String, String)> = {
         let mut stmt = tx.prepare(
@@ -2223,6 +2126,28 @@ fn find_open_journal_turns(conn: &Connection, thread_id: &str) -> Result<Vec<Str
     }
     open_order.retain(|tid| !closed.contains(tid));
     Ok(open_order)
+}
+
+fn read_session_summary(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Option<PersistedSessionSummary>> {
+    let Some(provider) = ProviderName::parse(&row.get::<_, String>("provider")?) else {
+        return Ok(None);
+    };
+    Ok(Some(PersistedSessionSummary {
+        session_id: row.get("session_id")?,
+        title: row.get("title")?,
+        title_source: SessionTitleSource::from_db(&row.get::<_, String>("title_source")?),
+        title_model: row.get("title_model")?,
+        provider,
+        model: row.get("model")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        message_count: row.get::<_, i64>("message_count")?.max(0) as usize,
+        last_event_seq: row.get::<_, i64>("last_event_seq")?.max(0) as u64,
+        has_pending_ask: row.get("has_pending_ask")?,
+        has_pending_approval: row.get("has_pending_approval")?,
+    }))
 }
 
 pub(crate) fn read_session_record_from_conn(

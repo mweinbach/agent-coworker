@@ -445,6 +445,13 @@ pub struct McpRoot {
 /// only see the capabilities the host can actually service.
 #[async_trait::async_trait]
 pub trait McpClientHost: Send + Sync {
+    /// The conversation this host acts for. A connection is shared by every session of a
+    /// workspace, so this scopes what one session's consent covers (skill approvals, resumable
+    /// tasks) and which calls may share a connection whose server requests carry no call
+    /// correlation. `None`: nothing carries over between calls.
+    fn session_id(&self) -> Option<String> {
+        None
+    }
     fn roots(&self) -> Vec<McpRoot> {
         Vec::new()
     }
@@ -471,6 +478,11 @@ pub trait McpClientHost: Send + Sync {
     /// Asks the user to approve loading a skill the server offers (Skills over MCP). The
     /// approval covers this exact manifest; `false` when the session has no user to ask.
     async fn approve_skill(&self, _server: &str, _skill: &McpSkillApproval) -> bool {
+        false
+    }
+    /// Whether this caller may use skills at all (it has a user who could approve one). Checked
+    /// even when its session already approved the skill.
+    fn can_approve_skills(&self) -> bool {
         false
     }
     /// A `notifications/progress` for the call: `progress`, optional `total` and `message`.

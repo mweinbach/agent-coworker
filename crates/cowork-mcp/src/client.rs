@@ -34,7 +34,7 @@ use crate::protocol::{
     TaskStatus, TaskSupport, UNSUPPORTED_PROTOCOL_VERSION,
 };
 use crate::skills::{self, SKILL_LOAD, SKILL_READ_FILE, SKILLS_LIST, SkillEntry};
-use crate::task_store::{TaskStore, task_key};
+use crate::task_store::{TaskClaim, TaskClaims, TaskStore, task_key};
 use crate::transports::{
     RequestOptions, RequestTimeout, RpcTransport, ServerMessageSink, TransportError,
     default_request_result,
@@ -71,6 +71,8 @@ pub(crate) struct ConnectOptions {
     pub workspace_root: Option<PathBuf>,
     /// Where in-flight tasks are recorded so they survive a restart (see [`TaskStore`]).
     pub task_store_path: Option<PathBuf>,
+    /// The recorded tasks live calls of this Cowork are following.
+    pub task_claims: Arc<TaskClaims>,
 }
 
 /// A `file://` root for a directory.
@@ -86,42 +88,143 @@ pub fn file_root(path: &std::path::Path) -> Option<McpRoot> {
 // Routing server messages to the calling session
 // ---------------------------------------------------------------------------------------------
 
-/// The hosts of the calls in flight on a connection, newest last. A legacy server's requests
-/// carry no call correlation, so they go to the newest call's host.
+tokio::task_local! {
+    /// The host of the call whose own task is answering a server request. Set for the length of
+    /// every call, so a request the transport answers inside the calling task (a legacy
+    /// Streamable HTTP POST's response stream) is answered for exactly that call.
+    static CALL_HOST: Option<Arc<dyn McpClientHost>>;
+}
+
+/// Who a call acts for, as far as server requests are concerned: calls of one owner may share a
+/// request meant for either of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CallOwner {
+    /// No host: requests are answered for nobody (workspace roots only).
+    Nobody,
+    /// A host that names its conversation.
+    Session(String),
+    /// A host without one: only that host itself.
+    Host(usize),
+}
+
+impl CallOwner {
+    fn of(host: Option<&Arc<dyn McpClientHost>>) -> Self {
+        match host {
+            None => Self::Nobody,
+            Some(host) => match host.session_id() {
+                Some(session) => Self::Session(session),
+                // Identity of the host itself (a live `Arc` keeps its address unique).
+                None => Self::Host(Arc::as_ptr(host).cast::<()>() as usize),
+            },
+        }
+    }
+}
+
+/// One call in flight: its token, owner and host.
+struct ActiveCall {
+    token: u64,
+    owner: CallOwner,
+    host: Option<Arc<dyn McpClientHost>>,
+}
+
+#[derive(Default)]
+struct ActiveCalls {
+    calls: Vec<ActiveCall>,
+    /// Calls waiting for the connection (serialized transports).
+    waiting: usize,
+}
+
+/// The calls in flight on a connection, newest last, for routing the server requests that carry
+/// no call correlation (stdio, legacy SSE, the legacy Streamable HTTP GET stream).
+///
+/// Such a request is answered for the in-flight calls only when they all act for one owner;
+/// with several owners in flight it is answered for nobody. Transports whose server requests can
+/// never be correlated serialize calls by owner (see [`HostRegistry::enter`]), so their requests
+/// always reach the session that made the call.
 #[derive(Default)]
 struct HostRegistry {
     next: AtomicU64,
-    active: Mutex<Vec<(u64, Arc<dyn McpClientHost>)>>,
+    active: Mutex<ActiveCalls>,
+    released: tokio::sync::Notify,
 }
 
 impl HostRegistry {
-    fn enter(self: &Arc<Self>, host: Option<&Arc<dyn McpClientHost>>) -> HostGuard {
-        let token = host.map(|host| {
-            let token = self.next.fetch_add(1, Ordering::SeqCst);
-            self.active.lock().push((token, Arc::clone(host)));
-            token
-        });
-        HostGuard {
-            registry: Arc::clone(self),
-            token,
+    /// Registers a call. With `exclusive`, waits until no call of another owner is in flight
+    /// (and lets no new call of its own owner jump ahead of one already waiting).
+    async fn enter(
+        self: &Arc<Self>,
+        host: Option<&Arc<dyn McpClientHost>>,
+        exclusive: bool,
+    ) -> HostGuard {
+        let owner = CallOwner::of(host);
+        let mut waiting = None;
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            {
+                let mut active = self.active.lock();
+                let free = !exclusive
+                    || active.calls.is_empty()
+                    || (active.calls.iter().all(|c| c.owner == owner)
+                        && active.waiting == usize::from(waiting.is_some()));
+                if free {
+                    let token = self.next.fetch_add(1, Ordering::SeqCst);
+                    active.calls.push(ActiveCall {
+                        token,
+                        owner,
+                        host: host.map(Arc::clone),
+                    });
+                    drop(active);
+                    drop(waiting);
+                    return HostGuard {
+                        registry: Arc::clone(self),
+                        token,
+                    };
+                }
+                if waiting.is_none() {
+                    active.waiting += 1;
+                    waiting = Some(WaitingGuard(Arc::clone(self)));
+                }
+            }
+            released.await;
         }
     }
 
+    /// The host an uncorrelated server request is answered for.
     fn current(&self) -> Option<Arc<dyn McpClientHost>> {
-        self.active.lock().last().map(|(_, host)| Arc::clone(host))
+        let active = self.active.lock();
+        let newest = active.calls.last()?;
+        if active.calls.iter().all(|c| c.owner == newest.owner) {
+            newest.host.clone()
+        } else {
+            None // calls of several owners in flight: whose request it is cannot be told
+        }
+    }
+}
+
+struct WaitingGuard(Arc<HostRegistry>);
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        self.0.active.lock().waiting -= 1;
+        self.0.released.notify_waiters();
     }
 }
 
 struct HostGuard {
     registry: Arc<HostRegistry>,
-    token: Option<u64>,
+    token: u64,
 }
 
 impl Drop for HostGuard {
     fn drop(&mut self) {
-        if let Some(token) = self.token {
-            self.registry.active.lock().retain(|(t, _)| *t != token);
-        }
+        self.registry
+            .active
+            .lock()
+            .calls
+            .retain(|c| c.token != self.token);
+        self.registry.released.notify_waiters();
     }
 }
 
@@ -253,7 +356,11 @@ fn token_key(token: &Value) -> Option<String> {
 #[async_trait]
 impl ServerMessageSink for ClientHandler {
     async fn handle_request(&self, method: &str, params: Value) -> Result<Value, Value> {
-        let host = self.hosts.current();
+        // Answered inside a call's own task: it is that call's request. Otherwise (a reader
+        // task) it carries no correlation; see `HostRegistry`.
+        let host = CALL_HOST
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| self.hosts.current());
         self.answer(method, &params, host.as_ref()).await
     }
 
@@ -356,8 +463,9 @@ pub(crate) struct McpConnection {
     task_store: Option<TaskStore>,
     /// Skill entries seen on this server, by `SKILL.md` URI (retained while skills are used).
     skills: Mutex<HashMap<String, SkillEntry>>,
-    /// Manifest fingerprints the user approved loading.
-    approved_skills: Mutex<std::collections::HashSet<String>>,
+    /// Manifest fingerprints a session's user approved loading, by session. The connection is
+    /// shared by every session of the workspace; an approval covers only the session that gave it.
+    approved_skills: Mutex<std::collections::HashSet<(String, String)>>,
     /// The server's name and transport, which task records are keyed by.
     server_identity: String,
 }
@@ -554,14 +662,19 @@ impl McpConnection {
 
     /// Cursor-paginated `tools/list` with a repeated-cursor loop guard. On modern HTTP, tools
     /// with invalid `x-mcp-header` annotations are left out (with a warning), as the spec
-    /// requires.
+    /// requires. A server that does not declare the `tools` capability is not asked (it may
+    /// refuse the method); it still gets the reserved tools its other capabilities call for.
     async fn list_tools(&self) -> Result<Vec<ListedTool>, String> {
         let ctx = McpCallContext::default();
         let mut listed = Vec::new();
         let mut metas = HashMap::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::BTreeSet::new();
+        let offers_tools = self.server_capabilities.lock().get("tools").is_some();
         loop {
+            if !offers_tools {
+                break;
+            }
             let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
             let page = self
                 .send("tools/list", params, &ctx, &RequestOptions::default())
@@ -696,8 +809,18 @@ impl McpConnection {
         *self.subscription_task.lock() = Some(task);
     }
 
+    /// Whether this connection's server requests can never be tied to the call they belong to,
+    /// so calls of different sessions must not overlap: legacy servers on stdio and HTTP+SSE,
+    /// whose requests arrive on a shared pipe or event stream. (Modern servers ask for input in
+    /// their results; legacy Streamable HTTP sends a call's requests on that call's own POST
+    /// stream.)
+    fn serializes_calls(&self) -> bool {
+        self.era == ProtocolEra::Legacy && !self.is_http
+    }
+
     /// Runs `method` as a call: a progress token, the inactivity / hard deadlines, cancellation
-    /// when abandoned, MRTR rounds (modern), and task results of either generation.
+    /// when abandoned, MRTR rounds (modern), and task results of either generation. Server
+    /// requests that arrive meanwhile are answered for `ctx`'s host.
     #[allow(clippy::too_many_arguments)]
     async fn run_call(
         &self,
@@ -708,27 +831,78 @@ impl McpConnection {
         legacy_task: bool,
         resume: Option<(&str, &str)>,
     ) -> Result<Value, String> {
-        let _host_guard = self.handler.hosts.enter(ctx.host.as_ref());
+        let _host_guard = self
+            .handler
+            .hosts
+            .enter(ctx.host.as_ref(), self.serializes_calls())
+            .await;
+        CALL_HOST
+            .scope(
+                ctx.host.clone(),
+                self.run_call_inner(method, params, ctx, extra_headers, legacy_task, resume),
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_call_inner(
+        &self,
+        method: &str,
+        params: Value,
+        ctx: &McpCallContext,
+        extra_headers: Vec<(String, String)>,
+        legacy_task: bool,
+        resume: Option<(&str, &str)>,
+    ) -> Result<Value, String> {
         let mut cancel = CancelOnDrop::new(self.weak_self.clone(), ctx.clone());
 
-        // A task this exact call started before a restart is followed instead of started anew.
+        // A task this conversation started with this exact call (before a restart, or a call
+        // that was interrupted) is followed instead of started anew.
         if let (Some(store), Some((key, tool))) = (&self.task_store, resume)
-            && let Some(record) = store.find(key)
+            && let Some((record, claim)) = store.find_unclaimed(key)
         {
             let polled = self
-                .task_request("tasks/get", json!({ "taskId": record.task_id }), ctx)
+                .send(
+                    "tasks/get",
+                    Some(json!({ "taskId": record.task_id })),
+                    ctx,
+                    &RequestOptions::default(),
+                )
                 .await;
             match polled {
                 Ok(polled) if TaskState::parse(&polled).is_some() => {
                     let legacy = record.era == "legacy";
                     let outcome = self
-                        .follow_task(legacy, &polled, ctx, &mut cancel, resume.map(|r| r.0), tool)
+                        .follow_task(
+                            legacy,
+                            &polled,
+                            ctx,
+                            &mut cancel,
+                            Some(key),
+                            tool,
+                            Some(claim),
+                        )
                         .await;
                     cancel.disarm();
                     return outcome;
                 }
-                // The server no longer knows the task: start the call fresh.
-                _ => store.forget(key, &record.task_id),
+                // The server says it does not know the task: start the call fresh.
+                Err(err) if task_is_unknown(&err) => store.forget(key, &record.task_id),
+                // Anything else (the server unreachable or failing, a malformed answer) says
+                // nothing about the task, which may still be running: starting the work again
+                // could run it twice. Keep the record and fail this attempt.
+                other => {
+                    cancel.disarm();
+                    let reason = match other {
+                        Err(err) => describe_error(&self.server_name, &err),
+                        Ok(_) => "malformed task status".to_owned(),
+                    };
+                    return Err(task_interrupted(
+                        &self.server_name,
+                        &record.task_id,
+                        &reason,
+                    ));
+                }
             }
         }
         let tool_name = resume.map_or("", |r| r.1);
@@ -769,7 +943,7 @@ impl McpConnection {
 
             if legacy_task && result.get("task").is_some() {
                 let outcome = self
-                    .follow_task(true, &result, ctx, &mut cancel, record_key, tool_name)
+                    .follow_task(true, &result, ctx, &mut cancel, record_key, tool_name, None)
                     .await;
                 cancel.disarm();
                 return outcome;
@@ -788,7 +962,15 @@ impl McpConnection {
                 }
                 ResultKind::Task => {
                     let outcome = self
-                        .follow_task(false, &result, ctx, &mut cancel, record_key, tool_name)
+                        .follow_task(
+                            false,
+                            &result,
+                            ctx,
+                            &mut cancel,
+                            record_key,
+                            tool_name,
+                            None,
+                        )
                         .await;
                     cancel.disarm();
                     return outcome;
@@ -937,7 +1119,10 @@ impl McpConnection {
     }
 
     /// Follows a task (just created, or resumed after a restart) to its end, keeping its
-    /// durable record while it runs so a crash or restart can pick it up again.
+    /// durable record while it runs so a crash or restart can pick it up again. The record is
+    /// dropped when the task ends; a follow that was interrupted (the server unreachable or
+    /// failing while the task may still run) keeps it, so repeating the call resumes the task.
+    #[allow(clippy::too_many_arguments)]
     async fn follow_task(
         &self,
         legacy: bool,
@@ -946,6 +1131,7 @@ impl McpConnection {
         cancel: &mut CancelOnDrop,
         record_key: Option<&str>,
         tool: &str,
+        claim: Option<TaskClaim>,
     ) -> Result<Value, String> {
         if let (Some(store), Some(key), Some(state)) =
             (&self.task_store, record_key, TaskState::parse(created))
@@ -958,17 +1144,58 @@ impl McpConnection {
                 if legacy { "legacy" } else { "modern" },
                 state.ttl_ms,
             );
-            cancel.record = Some((store.clone(), key.to_owned(), state.task_id));
+            let claim = claim.or_else(|| store.claim(key, &state.task_id));
+            cancel.record = Some(TaskRecord {
+                store: store.clone(),
+                key: key.to_owned(),
+                task_id: state.task_id,
+                _claim: claim,
+            });
         }
         let outcome = if legacy {
             self.follow_legacy_task(created, ctx, cancel).await
         } else {
             self.follow_modern_task(created, ctx, cancel).await
         };
-        if let Some((store, key, task_id)) = cancel.record.take() {
-            store.forget(&key, &task_id);
+        let record = cancel.record.take();
+        match outcome {
+            Ok(result) => {
+                if let Some(record) = record {
+                    record.store.forget(&record.key, &record.task_id);
+                }
+                Ok(result)
+            }
+            Err(TaskError::Ended(message)) => {
+                if let Some(record) = record {
+                    record.store.forget(&record.key, &record.task_id);
+                }
+                Err(message)
+            }
+            Err(TaskError::Interrupted(message)) => Err(message),
         }
-        outcome
+    }
+
+    /// One `tasks/*` request for a task being followed: a failure that leaves the task's fate
+    /// unknown is [`TaskError::Interrupted`].
+    async fn task_poll(
+        &self,
+        method: &str,
+        task_id: &str,
+        params: Value,
+        ctx: &McpCallContext,
+    ) -> Result<Value, TaskError> {
+        self.send(method, Some(params), ctx, &RequestOptions::default())
+            .await
+            .map_err(|err| self.task_failure(task_id, &err))
+    }
+
+    fn task_failure(&self, task_id: &str, err: &TransportError) -> TaskError {
+        let message = describe_error(&self.server_name, err);
+        if task_is_unknown(err) {
+            TaskError::Ended(message)
+        } else {
+            TaskError::Interrupted(task_interrupted(&self.server_name, task_id, &message))
+        }
     }
 
     /// Waits for the next poll: the task's interval, or earlier when its status is pushed.
@@ -985,13 +1212,24 @@ impl McpConnection {
         }
     }
 
+    /// A status poll's answer as a task, a malformed one leaving the task's fate unknown.
+    fn polled_state(&self, task_id: &str, polled: &Value) -> Result<TaskState, TaskError> {
+        TaskState::parse(polled).ok_or_else(|| {
+            TaskError::Interrupted(task_interrupted(
+                &self.server_name,
+                task_id,
+                "malformed task status",
+            ))
+        })
+    }
+
     /// Tasks extension (modern): poll `tasks/get`, answer `input_required` with `tasks/update`.
     async fn follow_modern_task(
         &self,
         created: &Value,
         ctx: &McpCallContext,
         cancel: &mut CancelOnDrop,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, TaskError> {
         let mut state = TaskState::parse(created).ok_or_else(|| {
             format!(
                 "MCP server \"{}\" returned a malformed task",
@@ -1018,20 +1256,22 @@ impl McpConnection {
                             .unwrap_or_else(|| "task failed".to_owned()),
                         data: None,
                     });
-                    return Err(describe_error(&self.server_name, &TransportError::Rpc(err)));
+                    return Err(describe_error(&self.server_name, &TransportError::Rpc(err)).into());
                 }
                 TaskStatus::Cancelled => {
                     self.handler.task_updates.remove(&state.task_id);
                     return Err(format!(
                         "MCP task {} on \"{}\" was cancelled",
                         state.task_id, self.server_name
-                    ));
+                    )
+                    .into());
                 }
                 TaskStatus::InputRequired => {
                     if let Some(requests) = state.input_requests.take() {
                         let responses = self.fulfil_inputs(&requests, ctx).await?;
-                        self.task_request(
+                        self.task_poll(
                             "tasks/update",
+                            &state.task_id,
                             json!({ "taskId": state.task_id, "inputResponses": responses }),
                             ctx,
                         )
@@ -1043,22 +1283,17 @@ impl McpConnection {
                 TaskStatus::Working => self.wait_for_task(&state).await,
             }
             if started.elapsed() > TASK_HARD_TIMEOUT {
-                return Err(format!(
-                    "MCP task {} on \"{}\" did not finish within {} hours",
-                    state.task_id,
-                    self.server_name,
-                    TASK_HARD_TIMEOUT.as_secs() / 3600
-                ));
+                return Err(task_overdue(&self.server_name, &state.task_id).into());
             }
             let polled = self
-                .task_request("tasks/get", json!({ "taskId": state.task_id }), ctx)
-                .await?;
-            state = TaskState::parse(&polled).ok_or_else(|| {
-                format!(
-                    "MCP server \"{}\" returned a malformed task status",
-                    self.server_name
+                .task_poll(
+                    "tasks/get",
+                    &state.task_id,
+                    json!({ "taskId": state.task_id }),
+                    ctx,
                 )
-            })?;
+                .await?;
+            state = self.polled_state(&state.task_id, &polled)?;
         }
     }
 
@@ -1069,7 +1304,7 @@ impl McpConnection {
         created: &Value,
         ctx: &McpCallContext,
         cancel: &mut CancelOnDrop,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, TaskError> {
         let mut state = TaskState::parse(created).ok_or_else(|| {
             format!(
                 "MCP server \"{}\" returned a malformed task",
@@ -1086,7 +1321,8 @@ impl McpConnection {
                     return Err(format!(
                         "MCP task {} on \"{}\" was cancelled",
                         state.task_id, self.server_name
-                    ));
+                    )
+                    .into());
                 }
                 TaskStatus::InputRequired | TaskStatus::Completed | TaskStatus::Failed => {
                     let outcome = self
@@ -1098,40 +1334,30 @@ impl McpConnection {
                             cancel,
                         )
                         .await
-                        .map_err(|e| describe_error(&self.server_name, &e));
+                        .map_err(|err| match err {
+                            // The server's answer for the task: its result is that error.
+                            TransportError::Rpc(_) => {
+                                TaskError::Ended(describe_error(&self.server_name, &err))
+                            }
+                            other => self.task_failure(&state.task_id, &other),
+                        });
                     self.handler.task_updates.remove(&state.task_id);
                     return outcome;
                 }
             }
             if started.elapsed() > TASK_HARD_TIMEOUT {
-                return Err(format!(
-                    "MCP task {} on \"{}\" did not finish within {} hours",
-                    state.task_id,
-                    self.server_name,
-                    TASK_HARD_TIMEOUT.as_secs() / 3600
-                ));
+                return Err(task_overdue(&self.server_name, &state.task_id).into());
             }
             let polled = self
-                .task_request("tasks/get", json!({ "taskId": state.task_id }), ctx)
-                .await?;
-            state = TaskState::parse(&polled).ok_or_else(|| {
-                format!(
-                    "MCP server \"{}\" returned a malformed task status",
-                    self.server_name
+                .task_poll(
+                    "tasks/get",
+                    &state.task_id,
+                    json!({ "taskId": state.task_id }),
+                    ctx,
                 )
-            })?;
+                .await?;
+            state = self.polled_state(&state.task_id, &polled)?;
         }
-    }
-
-    async fn task_request(
-        &self,
-        method: &str,
-        params: Value,
-        ctx: &McpCallContext,
-    ) -> Result<Value, String> {
-        self.send(method, Some(params), ctx, &RequestOptions::default())
-            .await
-            .map_err(|e| describe_error(&self.server_name, &e))
     }
 
     /// Whether a legacy server accepts task-augmented `tools/call`, and this tool may run as one.
@@ -1164,7 +1390,7 @@ struct CancelOnDrop {
     request_id: Option<Arc<AtomicU64>>,
     task_id: Option<String>,
     /// The durable task record to drop when the task is cancelled.
-    record: Option<(TaskStore, String, String)>,
+    record: Option<TaskRecord>,
     armed: bool,
 }
 
@@ -1219,9 +1445,9 @@ impl Drop for CancelOnDrop {
                 )
                 .await;
                 if matches!(cancelled, Ok(Ok(_)))
-                    && let Some((store, key, task_id)) = record
+                    && let Some(record) = record
                 {
-                    store.forget(&key, &task_id);
+                    record.store.forget(&record.key, &record.task_id);
                 }
             }
             if let Some(id) = request_id
@@ -1237,6 +1463,62 @@ impl Drop for CancelOnDrop {
             }
         });
     }
+}
+
+/// The durable record of the task a call follows, and the call's claim on it.
+struct TaskRecord {
+    store: TaskStore,
+    key: String,
+    task_id: String,
+    _claim: Option<TaskClaim>,
+}
+
+/// Why following a task stopped short of its result.
+enum TaskError {
+    /// The task is over (failed, cancelled, given up, unknown to its server): drop its record.
+    Ended(String),
+    /// The server could not be asked (unreachable, failing, a malformed answer): the task may
+    /// still be running, so its record stays for the call to resume.
+    Interrupted(String),
+}
+
+impl From<String> for TaskError {
+    fn from(message: String) -> Self {
+        Self::Ended(message)
+    }
+}
+
+/// Whether the server answered a `tasks/*` request by saying it does not know the task: an
+/// invalid (unknown or expired) task id, or no tasks support at all.
+fn task_is_unknown(err: &TransportError) -> bool {
+    let code = match err {
+        TransportError::Rpc(rpc) => Some(rpc.code),
+        TransportError::Http { body, .. } => {
+            serde_json::from_str::<Value>(body).ok().and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_i64)
+            })
+        }
+        _ => None,
+    };
+    matches!(
+        code,
+        Some(protocol::INVALID_PARAMS | protocol::METHOD_NOT_FOUND)
+    )
+}
+
+fn task_interrupted(server: &str, task_id: &str, reason: &str) -> String {
+    format!(
+        "Could not check MCP task {task_id} on \"{server}\" ({reason}). The task may still be running; it was kept, so repeating this call resumes it instead of starting the work again."
+    )
+}
+
+fn task_overdue(server: &str, task_id: &str) -> String {
+    format!(
+        "MCP task {task_id} on \"{server}\" did not finish within {} hours",
+        TASK_HARD_TIMEOUT.as_secs() / 3600
+    )
 }
 
 fn describe_error(server: &str, err: &TransportError) -> String {
@@ -1286,7 +1568,13 @@ impl McpToolInvoker for McpConnection {
                 .unwrap_or_default()
         };
         let legacy_task = self.legacy_task_for(raw_tool_name);
-        let record_key = task_key(&self.server_identity, raw_tool_name, &arguments);
+        // Only a call made for a conversation is recorded for resuming, and only that
+        // conversation resumes it.
+        let record_key = ctx
+            .host
+            .as_ref()
+            .and_then(|host| host.session_id())
+            .map(|session| task_key(&session, &self.server_identity, raw_tool_name, &arguments));
         let result = self
             .run_call(
                 "tools/call",
@@ -1294,7 +1582,7 @@ impl McpToolInvoker for McpConnection {
                 ctx,
                 headers,
                 legacy_task,
-                Some((record_key.as_str(), raw_tool_name)),
+                record_key.as_deref().map(|key| (key, raw_tool_name)),
             )
             .await?;
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
@@ -1316,8 +1604,16 @@ impl McpToolInvoker for McpConnection {
                     .await
             }
             _ => {
-                let _host_guard = self.handler.hosts.enter(ctx.host.as_ref());
-                self.send(method, Some(params), ctx, &RequestOptions::default())
+                let _host_guard = self
+                    .handler
+                    .hosts
+                    .enter(ctx.host.as_ref(), self.serializes_calls())
+                    .await;
+                CALL_HOST
+                    .scope(
+                        ctx.host.clone(),
+                        self.send(method, Some(params), ctx, &RequestOptions::default()),
+                    )
                     .await
                     .map_err(|e| describe_error(&self.server_name, &e))
             }
@@ -1612,10 +1908,12 @@ impl McpConnection {
             )
         })?;
         if let Err(reason) = skills::verify(&file, &bytes) {
-            // Stale metadata: refresh the entry; a changed manifest needs approval again.
+            // Stale metadata: refresh the entry; a changed manifest needs approval again (in
+            // every session that approved it).
+            let stale = entry.approval_fingerprint(&self.server_identity);
             self.approved_skills
                 .lock()
-                .remove(&entry.approval_fingerprint(&self.server_identity));
+                .retain(|(_, fingerprint)| *fingerprint != stale);
             let _ = self.refresh_skill(&entry.uri, ctx).await;
             return Err(format!(
                 "Skill content from MCP server \"{}\" failed verification ({reason}); load the skill again",
@@ -1633,26 +1931,38 @@ impl McpConnection {
                 self.server_name
             ));
         }
-        let fingerprint = entry.approval_fingerprint(&self.server_identity);
-        if !self.approved_skills.lock().contains(&fingerprint) {
+        let not_approved = || {
+            format!(
+                "Loading skill \"{}\" from MCP server \"{}\" was not approved",
+                entry.name(),
+                self.server_name
+            )
+        };
+        // Only a caller with a user who could approve skills may load one, even one its
+        // session approved before.
+        let Some(host) = ctx.host.as_ref().filter(|h| h.can_approve_skills()) else {
+            return Err(not_approved());
+        };
+        let approval = host
+            .session_id()
+            .map(|session| (session, entry.approval_fingerprint(&self.server_identity)));
+        let approved_before = approval
+            .as_ref()
+            .is_some_and(|key| self.approved_skills.lock().contains(key));
+        if !approved_before {
             let request = McpSkillApproval {
                 name: entry.name().to_owned(),
                 description: entry.description().to_owned(),
                 uri: entry.uri.clone(),
                 files: entry.supporting_paths(),
             };
-            let approved = match &ctx.host {
-                Some(host) => host.approve_skill(&self.server_name, &request).await,
-                None => false,
-            };
-            if !approved {
-                return Err(format!(
-                    "Loading skill \"{}\" from MCP server \"{}\" was not approved",
-                    entry.name(),
-                    self.server_name
-                ));
+            if !host.approve_skill(&self.server_name, &request).await {
+                return Err(not_approved());
             }
-            self.approved_skills.lock().insert(fingerprint);
+            // A host without a session approves this load only.
+            if let Some(key) = approval {
+                self.approved_skills.lock().insert(key);
+            }
         }
         let (bytes, _) = self.read_verified(&entry, &entry.uri, ctx).await?;
         let text = String::from_utf8(bytes).map_err(|_| "SKILL.md is not UTF-8".to_owned())?;
@@ -1683,15 +1993,24 @@ impl McpConnection {
         path: &str,
         ctx: &McpCallContext,
     ) -> Result<Value, String> {
+        // The calling session must itself have approved the skill (and still be able to).
+        let session = ctx
+            .host
+            .as_ref()
+            .filter(|h| h.can_approve_skills())
+            .and_then(|h| h.session_id());
         let entry = self
             .skills
             .lock()
             .get(skill_uri)
             .cloned()
             .filter(|e| {
-                self.approved_skills
-                    .lock()
-                    .contains(&e.approval_fingerprint(&self.server_identity))
+                session.as_ref().is_some_and(|session| {
+                    self.approved_skills.lock().contains(&(
+                        session.clone(),
+                        e.approval_fingerprint(&self.server_identity),
+                    ))
+                })
             })
             .ok_or_else(|| {
                 format!("Load skill {skill_uri} with {SKILL_LOAD} before reading its files")
@@ -1961,4 +2280,76 @@ async fn legacy_initialize(
             .unwrap_or_else(|| json!({})),
         init_res.get("serverInfo").cloned().unwrap_or(Value::Null),
     ))
+}
+
+#[cfg(test)]
+mod host_registry_tests {
+    use super::*;
+
+    struct Named(&'static str);
+
+    #[async_trait]
+    impl McpClientHost for Named {
+        fn session_id(&self) -> Option<String> {
+            Some(self.0.to_owned())
+        }
+    }
+
+    fn host(session: &'static str) -> Arc<dyn McpClientHost> {
+        Arc::new(Named(session))
+    }
+
+    fn session_of(host: Option<Arc<dyn McpClientHost>>) -> Option<String> {
+        host.and_then(|h| h.session_id())
+    }
+
+    #[tokio::test]
+    async fn uncorrelated_requests_reach_a_host_only_when_one_session_is_in_flight() {
+        let registry = Arc::new(HostRegistry::default());
+        let (a1, a2, b) = (host("a"), host("a"), host("b"));
+        assert!(registry.current().is_none(), "no call, no host");
+
+        let first = registry.enter(Some(&a1), false).await;
+        let second = registry.enter(Some(&a2), false).await;
+        assert_eq!(session_of(registry.current()), Some("a".to_owned()));
+
+        // Another session's call in flight too: whose request it is cannot be told.
+        let other = registry.enter(Some(&b), false).await;
+        assert!(registry.current().is_none());
+        drop((first, second));
+        assert_eq!(session_of(registry.current()), Some("b".to_owned()));
+
+        // A call made for nobody makes it just as ambiguous.
+        let nobody = registry.enter(None, false).await;
+        assert!(registry.current().is_none());
+        drop((other, nobody));
+    }
+
+    #[tokio::test]
+    async fn exclusive_calls_of_another_session_wait_for_the_connection() {
+        let registry = Arc::new(HostRegistry::default());
+        let (a, b) = (host("a"), host("b"));
+        let held = registry.enter(Some(&a), true).await;
+        let same = registry.enter(Some(&a), true).await;
+
+        let waiting = {
+            let registry = Arc::clone(&registry);
+            let b = Arc::clone(&b);
+            tokio::spawn(async move {
+                let _guard = registry.enter(Some(&b), true).await;
+                session_of(registry.current())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "b waits while a's calls run");
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished(), "until the last of them ends");
+        drop(same);
+        let seen = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, Some("b".to_owned()));
+    }
 }

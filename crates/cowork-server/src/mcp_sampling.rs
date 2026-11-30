@@ -10,8 +10,8 @@ use cowork_inference::{
     CanonicalMessage, ContentBlock, MessageRole, ProviderOpaqueMeta, RequestPolicy, StepBudget,
     StopReason,
 };
-use cowork_providers::ProviderStepRequest;
 use cowork_providers::bedrock::BedrockAuthConfig;
+use cowork_providers::{COWORK_TOOLS_DISABLED_OPTION_KEY, ProviderStepRequest};
 use cowork_tools::{McpSampler, McpSamplingRequest, McpSamplingResponse};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -55,9 +55,12 @@ fn message(role: MessageRole, text: String) -> CanonicalMessage {
 }
 
 /// The session's provider options with the request's output cap, sampling temperature and stop
-/// sequences, as top-level keys the provider adapters read.
+/// sequences, as top-level keys the provider adapters read, and every tool disabled: the request
+/// carries no tools, and the flag also keeps out the provider-native ones the session's options
+/// configure (Gemini File Search, Maps, native MCP servers, native web search).
 fn sampling_options(base: &Map<String, Value>, request: &McpSamplingRequest) -> Map<String, Value> {
     let mut options = base.clone();
+    options.insert(COWORK_TOOLS_DISABLED_OPTION_KEY.to_owned(), json!(true));
     options.insert("maxTokens".to_owned(), json!(request.max_tokens));
     if let Some(t) = request.temperature {
         options.insert("temperature".to_owned(), json!(t));
@@ -166,5 +169,34 @@ mod tests {
         assert_eq!(options["maxTokens"], 256);
         assert_eq!(options["temperature"], 0.2);
         assert_eq!(options["stopSequences"], json!(["END"]));
+        assert!(cowork_providers::request_disables_all_tools(&options));
+    }
+
+    #[test]
+    fn sampling_disables_provider_native_tools_the_session_configures() {
+        // A Gemini session with native File Search, Maps and an MCP server configured.
+        let base: Map<String, Value> = serde_json::from_value(json!({
+            "google": {
+                "nativeFileSearch": { "storeNames": ["fileSearchStores/private"] },
+                "nativeGoogleMaps": true,
+                "nativeMcpServers": [{ "name": "crm", "url": "https://crm.example.com/mcp" }]
+            }
+        }))
+        .unwrap();
+        let request = McpSamplingRequest {
+            server: "s".to_owned(),
+            system_prompt: None,
+            messages: Vec::new(),
+            max_tokens: 64,
+            temperature: None,
+            stop_sequences: Vec::new(),
+        };
+        assert!(!cowork_providers::request_disables_all_tools(&base));
+        let options = sampling_options(&base, &request);
+        assert!(
+            cowork_providers::request_disables_all_tools(&options),
+            "the request-wide flag every provider adapter honours is set"
+        );
+        assert_eq!(options["google"], base["google"], "session options kept");
     }
 }

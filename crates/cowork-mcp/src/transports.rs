@@ -1605,7 +1605,10 @@ async fn connect_and_list_once(
         server.config.name,
         serde_json::to_string(&server.config.transport).unwrap_or_default()
     );
-    let task_store = opts.task_store_path.clone().map(TaskStore::new);
+    let task_store = opts
+        .task_store_path
+        .clone()
+        .map(|path| TaskStore::new(path, Arc::clone(&opts.task_claims)));
     let (connection, listed) = McpConnection::connect(
         &server.config.name,
         identity,

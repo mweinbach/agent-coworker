@@ -11,6 +11,7 @@ use dashmap::DashMap;
 use crate::client::ConnectOptions;
 use crate::credentials::now_epoch_ms;
 use crate::registry::load_mcp_servers;
+use crate::task_store::TaskClaims;
 use crate::transports::{
     ServerConnectionBundle, assign_collision_safe_tool_names, connect_single_server_with_retries,
 };
@@ -275,6 +276,9 @@ type SharedWorkspaceState = Arc<parking_lot::Mutex<WorkspaceCacheState>>;
 pub struct WorkspaceMcpToolCache {
     workspaces: DashMap<PathBuf, SharedWorkspaceState>,
     session_to_workspace: DashMap<String, PathBuf>,
+    /// The recorded MCP tasks this Cowork's live calls are following, across all its
+    /// connections (see [`TaskClaims`]).
+    task_claims: Arc<TaskClaims>,
 }
 
 impl WorkspaceMcpToolCache {
@@ -348,7 +352,8 @@ impl WorkspaceMcpToolCache {
         }
 
         let (lease, to_retire) =
-            Self::acquire_generation(&ws_state, config, base_env, session_id).await?;
+            Self::acquire_generation(&ws_state, config, base_env, session_id, &self.task_claims)
+                .await?;
 
         if let Some(old_gen) = to_retire {
             Self::mark_retired(&old_gen).await;
@@ -372,10 +377,12 @@ impl WorkspaceMcpToolCache {
         config: &AgentConfig,
         base_env: &HashMap<String, String>,
         session_id: &str,
+        task_claims: &Arc<TaskClaims>,
     ) -> Result<(GenerationLease, Option<Arc<CacheGeneration>>), String> {
         let opts = ConnectOptions {
             workspace_root: Some(config.working_directory.clone()),
             task_store_path: Some(config.user_cowork_dir.join("state").join("mcp-tasks.json")),
+            task_claims: Arc::clone(task_claims),
         };
         loop {
             let desired_servers = load_mcp_servers(config, false, |_| {})?;

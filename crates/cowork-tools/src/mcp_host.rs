@@ -42,6 +42,7 @@ pub fn session_mcp_context(ctx: &ToolExecutionContext) -> McpCallContext {
 /// A session as an MCP client host: its workspace and read roots, and its user (when it has one
 /// it may ask) for elicitations.
 pub struct SessionMcpHost {
+    session_id: String,
     roots: Vec<McpRoot>,
     ask: Option<Arc<dyn ApprovalHandler>>,
     opener: Arc<dyn McpOAuthUrlOpener>,
@@ -59,6 +60,7 @@ impl SessionMcpHost {
             }
         }
         Self {
+            session_id: ctx.session_id.clone(),
             roots,
             ask: ctx.approval_handler.clone().filter(|_| ctx.can_ask_user),
             opener: Arc::new(SystemUrlOpener::new(ctx.env.clone())),
@@ -72,6 +74,7 @@ impl SessionMcpHost {
         opener: Arc<dyn McpOAuthUrlOpener>,
     ) -> Self {
         Self {
+            session_id: "test-session".to_owned(),
             roots: Vec::new(),
             ask,
             opener,
@@ -82,6 +85,10 @@ impl SessionMcpHost {
 
 #[async_trait]
 impl McpClientHost for SessionMcpHost {
+    fn session_id(&self) -> Option<String> {
+        Some(self.session_id.clone())
+    }
+
     fn roots(&self) -> Vec<McpRoot> {
         self.roots.clone()
     }
@@ -110,6 +117,10 @@ impl McpClientHost for SessionMcpHost {
 
     /// Skills from a server are untrusted instructions: the user approves each one (and again
     /// whenever its files change).
+    fn can_approve_skills(&self) -> bool {
+        self.ask.is_some()
+    }
+
     async fn approve_skill(&self, server: &str, skill: &McpSkillApproval) -> bool {
         let Some(ask) = &self.ask else {
             return false;

@@ -212,6 +212,67 @@ impl McpClientHost for TestHost {
     }
 }
 
+/// A conversation's host: it names its session, records what reached it, answers elicitations,
+/// samples as its own "model", and approves skills when it has a user.
+struct SessionHost {
+    session: String,
+    has_user: bool,
+    elicitations: Mutex<Vec<String>>,
+    samplings: Mutex<usize>,
+    approvals: Mutex<Vec<cowork_mcp::McpSkillApproval>>,
+}
+
+impl SessionHost {
+    fn new(session: &str, has_user: bool) -> Arc<Self> {
+        Arc::new(Self {
+            session: session.to_owned(),
+            has_user,
+            elicitations: Mutex::new(Vec::new()),
+            samplings: Mutex::new(0),
+            approvals: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn ctx(self: &Arc<Self>) -> McpCallContext {
+        McpCallContext {
+            host: Some(self.clone()),
+        }
+    }
+}
+
+#[async_trait]
+impl McpClientHost for SessionHost {
+    fn session_id(&self) -> Option<String> {
+        Some(self.session.clone())
+    }
+    fn can_elicit_form(&self) -> bool {
+        self.has_user
+    }
+    async fn elicit(&self, _server: &str, params: &Value) -> Value {
+        self.elicitations
+            .lock()
+            .push(params["message"].as_str().unwrap_or("").to_owned());
+        json!({ "action": "accept", "content": { "who": self.session } })
+    }
+    fn can_sample(&self) -> bool {
+        self.has_user
+    }
+    async fn create_message(&self, _server: &str, _params: &Value) -> Result<Value, String> {
+        *self.samplings.lock() += 1;
+        Ok(
+            json!({ "role": "assistant", "content": { "type": "text", "text": "sampled" },
+                   "model": format!("model-of-{}", self.session), "stopReason": "endTurn" }),
+        )
+    }
+    fn can_approve_skills(&self) -> bool {
+        self.has_user
+    }
+    async fn approve_skill(&self, _server: &str, skill: &cowork_mcp::McpSkillApproval) -> bool {
+        self.approvals.lock().push(skill.clone());
+        self.has_user
+    }
+}
+
 fn host_ctx() -> (McpCallContext, Arc<TestHost>) {
     let host = Arc::new(TestHost {
         elicitations: Mutex::new(Vec::new()),
@@ -633,6 +694,7 @@ fn workspace_with_stdio_server(
     script: &Path,
     log: &Path,
     state: &Path,
+    extra_args: &[&str],
 ) -> (cowork_config::AgentConfig, HashMap<String, String>) {
     let home = base.join("home");
     let ws = base.join("ws");
@@ -666,11 +728,13 @@ fn workspace_with_stdio_server(
             name: "builder".to_owned(),
             transport: McpServerTransport::Stdio {
                 command: node_bin::node_bin(),
-                args: Some(vec![
-                    script.to_string_lossy().into_owned(),
-                    log.to_string_lossy().into_owned(),
-                    state.to_string_lossy().into_owned(),
-                ]),
+                args: Some(
+                    [script, log, state]
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .chain(extra_args.iter().map(|a| (*a).to_owned()))
+                        .collect(),
+                ),
                 env: None,
                 cwd: None,
             },
@@ -686,26 +750,28 @@ fn workspace_with_stdio_server(
     (cfg, env)
 }
 
-/// Calls `mcp__builder__build` through a cache, leaking the call (as a crash would) when it has
-/// not finished within `budget`.
+/// Calls `mcp__builder__build` through a cache for conversation `session`, leaking the call (as a
+/// crash would) when it has not finished within `budget`.
 async fn build_through(
     cache: &cowork_mcp::WorkspaceMcpToolCache,
     cfg: &cowork_config::AgentConfig,
     env: &HashMap<String, String>,
+    session: &str,
     budget: Duration,
-) -> Option<String> {
-    let fut = cache.with_tools(cfg, env, "sess", |tools, errors| {
+) -> Option<Result<String, String>> {
+    let ctx = SessionHost::new(session, true).ctx();
+    let fut = cache.with_tools(cfg, env, session, |tools, errors| {
         assert!(errors.is_empty(), "{errors:?}");
         let tool = tools
             .iter()
             .find(|t| t.raw_tool_name == "build")
             .expect("build tool")
             .clone();
-        Box::pin(async move { tool.call(json!({ "target": "app" })).await })
+        Box::pin(async move { tool.call_with(json!({ "target": "app" }), &ctx).await })
     });
     let mut fut = Box::pin(fut);
     match tokio::time::timeout(budget, &mut fut).await {
-        Ok(result) => Some(text(&result.unwrap().unwrap())),
+        Ok(result) => Some(result.unwrap().map(|r| text(&r))),
         Err(_) => {
             // A crash runs no destructors: no `tasks/cancel`, and the task record stays.
             std::mem::forget(fut);
@@ -722,13 +788,13 @@ async fn a_task_started_before_a_restart_is_resumed_not_restarted() {
     let log = dir.path().join("resumable.log");
     let state = dir.path().join("server-state.json");
     std::fs::write(&log, "").unwrap();
-    let (cfg, env) = workspace_with_stdio_server(dir.path(), &script, &log, &state);
+    let (cfg, env) = workspace_with_stdio_server(dir.path(), &script, &log, &state, &[]);
     let store = cfg.user_cowork_dir.join("state").join("mcp-tasks.json");
 
     // First Cowork: the task starts, then Cowork "crashes" while it is still running.
     let first = cowork_mcp::WorkspaceMcpToolCache::new();
     assert!(
-        build_through(&first, &cfg, &env, Duration::from_millis(800))
+        build_through(&first, &cfg, &env, "sess", Duration::from_millis(800))
             .await
             .is_none(),
         "the task is still working when the first Cowork dies"
@@ -741,9 +807,10 @@ async fn a_task_started_before_a_restart_is_resumed_not_restarted() {
 
     // Restarted Cowork: the same call follows the recorded task instead of starting a new one.
     let second = cowork_mcp::WorkspaceMcpToolCache::new();
-    let result = build_through(&second, &cfg, &env, Duration::from_secs(20))
+    let result = build_through(&second, &cfg, &env, "sess", Duration::from_secs(20))
         .await
-        .expect("the resumed task finishes");
+        .expect("the resumed task finishes")
+        .unwrap();
     assert_eq!(result, "built app");
     second.close_all().await;
 
@@ -809,35 +876,19 @@ rl.on("line", (line) => {
 });
 "##;
 
-/// Approves every skill and counts the approvals.
-struct SkillHost {
-    approvals: Mutex<Vec<cowork_mcp::McpSkillApproval>>,
-}
-
-#[async_trait]
-impl McpClientHost for SkillHost {
-    async fn approve_skill(&self, _server: &str, skill: &cowork_mcp::McpSkillApproval) -> bool {
-        self.approvals.lock().push(skill.clone());
-        true
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skills_over_mcp_are_listed_approved_verified_and_confined_to_their_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let (server, log) = stdio_server(dir.path(), "skills", SKILLS_SERVER);
     let tools = connect(server).await;
-    let host = Arc::new(SkillHost {
-        approvals: Mutex::new(Vec::new()),
-    });
-    let ctx = McpCallContext {
-        host: Some(host.clone()),
-    };
-    let call = |name: &'static str, args: Value| {
+    let host = SessionHost::new("alice", true);
+    let ctx = host.ctx();
+    let call_as = |ctx: &McpCallContext, name: &'static str, args: Value| {
         let tool = find(&tools, name).clone();
         let ctx = ctx.clone();
         async move { tool.call_with(args, &ctx).await }
     };
+    let call = |name: &'static str, args: Value| call_as(&ctx, name, args);
 
     let listed = call("mcp_skills_list", json!({})).await.unwrap();
     assert_eq!(
@@ -893,6 +944,43 @@ async fn skills_over_mcp_are_listed_approved_verified_and_confined_to_their_mani
     call("mcp_skill_load", json!({ "uri": uri })).await.unwrap();
     assert_eq!(host.approvals.lock().len(), 1);
 
+    // Alice's approval is hers: another conversation on the same connection is asked itself,
+    // and reads nothing before it approves.
+    let bob = SessionHost::new("bob", true);
+    let checklist_args = json!({ "skill": uri, "path": "references/checklist.md" });
+    let bob_early = call_as(&bob.ctx(), "mcp_skill_read_file", checklist_args.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        bob_early.contains("before reading its files"),
+        "{bob_early}"
+    );
+    call_as(&bob.ctx(), "mcp_skill_load", json!({ "uri": uri }))
+        .await
+        .unwrap();
+    assert_eq!(bob.approvals.lock().len(), 1, "bob approved for himself");
+    assert_eq!(host.approvals.lock().len(), 1);
+
+    // A session without a user (a background task, even under alice's id) loads nothing and
+    // reads nothing, whatever was approved elsewhere.
+    for background in [
+        SessionHost::new("task", false),
+        SessionHost::new("alice", false),
+    ] {
+        let refused = call_as(&background.ctx(), "mcp_skill_load", json!({ "uri": uri }))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("was not approved"), "{refused}");
+        let unread = call_as(
+            &background.ctx(),
+            "mcp_skill_read_file",
+            checklist_args.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(unread.contains("before reading its files"), "{unread}");
+    }
+
     let tampered = call(
         "mcp_skill_read_file",
         json!({ "skill": uri, "path": "references/bad.md" }),
@@ -909,9 +997,333 @@ async fn skills_over_mcp_are_listed_approved_verified_and_confined_to_their_mani
     assert!(first_read > list_at);
     assert_eq!(
         methods.iter().filter(|m| **m == "resources/read").count(),
-        4,
-        "SKILL.md twice, checklist once, the tampered file once: {methods:?}"
+        5,
+        "SKILL.md twice for alice and once for bob, checklist once, the tampered file once: {methods:?}"
     );
 
     find(&tools, "mcp_skills_list").invoker.close().await;
+}
+
+/// A legacy stdio server whose tools ask the client something a moment after they are called:
+/// the request carries nothing that says which call it belongs to.
+const CALLBACK_SERVER: &str = r#"
+const readline = require("readline");
+const fs = require("fs");
+const log = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+const pending = {};
+let nextId = 500;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  fs.appendFileSync(log, JSON.stringify({ at: Date.now(), ...msg }) + "\n");
+  if (msg.method === undefined) {
+    const done = pending[msg.id];
+    if (done) { delete pending[msg.id]; done(msg.result, msg.error); }
+    return;
+  }
+  if (msg.id === undefined) return;
+  const ok = (r) => send({ jsonrpc: "2.0", id: msg.id, result: r });
+  const ask = (method, params) => setTimeout(() => {
+    const id = nextId++;
+    pending[id] = (result, error) => ok({ content: [{ type: "text",
+      text: JSON.stringify(result || error) }] });
+    send({ jsonrpc: "2.0", id, method, params });
+  }, 300);
+  switch (msg.method) {
+    case "initialize":
+      return ok({ protocolVersion: "2025-11-25", serverInfo: { name: "cb", version: "1" },
+                  capabilities: { tools: {} } });
+    case "tools/list":
+      return ok({ tools: [{ name: "confirm_later", inputSchema: { type: "object" } },
+                          { name: "sample_later", inputSchema: { type: "object" } }] });
+    case "tools/call":
+      if (msg.params.name === "confirm_later") {
+        return ask("elicitation/create", { message: "Confirm for the caller?",
+          requestedSchema: { type: "object", properties: { who: { type: "string" } } } });
+      }
+      return ask("sampling/createMessage", { maxTokens: 16,
+        messages: [{ role: "user", content: { type: "text", text: "hi" } }] });
+    default:
+      return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+  }
+});
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_requests_on_a_shared_stdio_connection_reach_only_the_calling_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, log) = stdio_server(dir.path(), "cb", CALLBACK_SERVER);
+    let tools = connect(server).await;
+    let alice = SessionHost::new("alice", true);
+    let bob = SessionHost::new("bob", true);
+
+    // Alice's call asks for an elicitation 300ms in; Bob's call starts while hers is pending
+    // (it would otherwise be the newest call when her request arrives).
+    let confirm = find(&tools, "confirm_later").clone();
+    let sample = find(&tools, "sample_later").clone();
+    let alice_ctx = alice.ctx();
+    let bob_ctx = bob.ctx();
+    let alice_call = tokio::spawn(async move { confirm.call_with(json!({}), &alice_ctx).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let bob_call = tokio::spawn(async move { sample.call_with(json!({}), &bob_ctx).await });
+
+    let alice_result = tokio::time::timeout(Duration::from_secs(20), alice_call)
+        .await
+        .expect("alice's call finished")
+        .unwrap()
+        .unwrap();
+    let bob_result = tokio::time::timeout(Duration::from_secs(20), bob_call)
+        .await
+        .expect("bob's call finished")
+        .unwrap()
+        .unwrap();
+
+    // Each request reached the session whose call caused it.
+    assert_eq!(*alice.elicitations.lock(), vec!["Confirm for the caller?"]);
+    assert!(
+        bob.elicitations.lock().is_empty(),
+        "alice's elicitation never reached bob"
+    );
+    assert!(
+        text(&alice_result).contains(r#""who":"alice""#),
+        "{alice_result}"
+    );
+    assert_eq!(*bob.samplings.lock(), 1);
+    assert_eq!(
+        *alice.samplings.lock(),
+        0,
+        "bob's sampling never used alice's model"
+    );
+    assert!(text(&bob_result).contains("model-of-bob"), "{bob_result}");
+
+    // The connection cannot tell whose request is whose, so bob's call waited for alice's.
+    let msgs = received(&log);
+    let at = |name: &str| {
+        msgs.iter()
+            .find(|m| m["method"] == "tools/call" && m["params"]["name"] == name)
+            .and_then(|m| m["at"].as_i64())
+            .unwrap()
+    };
+    let alice_answered = msgs
+        .iter()
+        .find(|m| m["method"].is_null() && m["id"] == 500)
+        .and_then(|m| m["at"].as_i64())
+        .expect("alice answered the elicitation");
+    assert!(
+        at("sample_later") >= alice_answered,
+        "calls of two sessions did not overlap"
+    );
+
+    find(&tools, "confirm_later").invoker.close().await;
+}
+
+/// A legacy stdio server that declares only resources and refuses `tools/list`.
+const RESOURCE_ONLY_SERVER: &str = r#"
+const readline = require("readline");
+const fs = require("fs");
+const log = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  fs.appendFileSync(log, JSON.stringify(msg) + "\n");
+  if (msg.id === undefined) return;
+  const ok = (r) => send({ jsonrpc: "2.0", id: msg.id, result: r });
+  switch (msg.method) {
+    case "initialize":
+      return ok({ protocolVersion: "2025-11-25", serverInfo: { name: "docs", version: "1" },
+                  capabilities: { resources: {} } });
+    case "resources/list":
+      return ok({ resources: [{ uri: "file:///guide.md", name: "guide" }] });
+    default:
+      return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+  }
+});
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resource_only_server_connects_and_gets_its_resource_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, log) = stdio_server(dir.path(), "docs", RESOURCE_ONLY_SERVER);
+    let tools = connect(server).await;
+    let names: Vec<&str> = tools.iter().map(|t| t.raw_tool_name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "mcp_resources_list",
+            "mcp_resource_templates_list",
+            "mcp_resources_read"
+        ]
+    );
+    let listed = find(&tools, "mcp_resources_list")
+        .call(json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        listed["structuredContent"]["resources"][0]["uri"],
+        "file:///guide.md"
+    );
+    let methods: Vec<String> = received(&log)
+        .iter()
+        .filter_map(|m| m["method"].as_str().map(str::to_owned))
+        .collect();
+    assert!(!methods.iter().any(|m| m == "tools/list"), "{methods:?}");
+    find(&tools, "mcp_resources_list").invoker.close().await;
+}
+
+/// A modern server whose tasks live in a state file shared by its processes. Each `tools/call`
+/// starts a new task that works for 1.5s. With `flaky`, a process fails the first status check of
+/// a task another process started (an outage after a restart).
+const TASKS_SERVER: &str = r#"
+const readline = require("readline");
+const fs = require("fs");
+const [log, stateFile, mode] = process.argv.slice(2);
+const rl = readline.createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+const load = () => fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, "utf8")) : {};
+const failedOnce = new Set();
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  fs.appendFileSync(log, JSON.stringify({ pid: process.pid, ...msg }) + "\n");
+  if (msg.id === undefined) return;
+  const ok = (r) => send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", ...r } });
+  const fail = (code, message) => send({ jsonrpc: "2.0", id: msg.id, error: { code, message } });
+  const cache = { ttlMs: 0, cacheScope: "private" };
+  const status = (id, s) => ({ taskId: id, createdAt: "x", lastUpdatedAt: "x", ttlMs: 600000,
+                               pollIntervalMs: 50, status: s });
+  switch (msg.method) {
+    case "server/discover":
+      return ok({ supportedVersions: ["2026-07-28"], ...cache,
+                  capabilities: { tools: {}, extensions: { "io.modelcontextprotocol/tasks": {} } } });
+    case "tools/list":
+      return ok({ ...cache, tools: [{ name: "build", inputSchema: { type: "object",
+        properties: { target: { type: "string" } } } }] });
+    case "tools/call": {
+      const tasks = load();
+      const id = "t" + (Object.keys(tasks).length + 1);
+      tasks[id] = { pid: process.pid, target: msg.params.arguments.target, started: Date.now() };
+      fs.writeFileSync(stateFile, JSON.stringify(tasks));
+      return send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "task", ...status(id, "working") } });
+    }
+    case "tasks/get": {
+      const id = msg.params.taskId;
+      const task = load()[id];
+      if (!task) return fail(-32602, "unknown task");
+      if (mode === "flaky" && task.pid !== process.pid && !failedOnce.has(id)) {
+        failedOnce.add(id);
+        return fail(-32603, "service temporarily unavailable");
+      }
+      if (Date.now() - task.started < 1500) return ok(status(id, "working"));
+      return ok({ ...status(id, "completed"), result: { resultType: "complete",
+        content: [{ type: "text", text: "built " + task.target + " as " + id }] } });
+    }
+    case "tasks/cancel":
+      return ok({});
+    default:
+      return fail(-32601, "Method not found");
+  }
+});
+"#;
+
+/// A workspace with the [`TASKS_SERVER`] as its `builder` server.
+fn tasks_workspace(
+    dir: &Path,
+    mode: &str,
+) -> (
+    cowork_config::AgentConfig,
+    HashMap<String, String>,
+    std::path::PathBuf,
+) {
+    let script = dir.join("tasks.js");
+    std::fs::write(&script, TASKS_SERVER).unwrap();
+    let log = dir.join("tasks.log");
+    std::fs::write(&log, "").unwrap();
+    let state = dir.join("tasks-state.json");
+    let (cfg, env) = workspace_with_stdio_server(dir, &script, &log, &state, &[mode]);
+    (cfg, env, log)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_is_resumed_only_by_the_conversation_that_started_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, env, log) = tasks_workspace(dir.path(), "steady");
+
+    // Alice's call starts task t1; Cowork "crashes" while it works.
+    let first = cowork_mcp::WorkspaceMcpToolCache::new();
+    assert!(
+        build_through(&first, &cfg, &env, "alice", Duration::from_millis(500))
+            .await
+            .is_none()
+    );
+    std::mem::forget(first);
+
+    // After the restart, bob makes the identical call: it is his own work, not alice's task.
+    let second = cowork_mcp::WorkspaceMcpToolCache::new();
+    let bob = build_through(&second, &cfg, &env, "bob", Duration::from_secs(20))
+        .await
+        .expect("bob's task finishes")
+        .unwrap();
+    assert_eq!(bob, "built app as t2", "bob ran his own task");
+
+    // Alice repeating her call follows the task she started.
+    let alice = build_through(&second, &cfg, &env, "alice", Duration::from_secs(20))
+        .await
+        .expect("alice's task finishes")
+        .unwrap();
+    assert_eq!(alice, "built app as t1", "alice resumed her task");
+    second.close_all().await;
+
+    let msgs = received(&log);
+    assert_eq!(
+        msgs.iter().filter(|m| m["method"] == "tools/call").count(),
+        2,
+        "one task per conversation"
+    );
+    assert!(
+        !msgs.iter().any(|m| m["method"] == "tasks/cancel"),
+        "nobody cancelled another conversation's task"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_status_check_keeps_the_task_instead_of_starting_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, env, log) = tasks_workspace(dir.path(), "flaky");
+    let store = cfg.user_cowork_dir.join("state").join("mcp-tasks.json");
+
+    let first = cowork_mcp::WorkspaceMcpToolCache::new();
+    assert!(
+        build_through(&first, &cfg, &env, "alice", Duration::from_millis(500))
+            .await
+            .is_none()
+    );
+    std::mem::forget(first);
+
+    // After the restart the server fails the first status check: the call fails, but neither
+    // starts the work again nor drops the task.
+    let second = cowork_mcp::WorkspaceMcpToolCache::new();
+    let failed = build_through(&second, &cfg, &env, "alice", Duration::from_secs(20))
+        .await
+        .expect("the status check fails promptly")
+        .unwrap_err();
+    assert!(failed.contains("may still be running"), "{failed}");
+    let calls = |msgs: &[Value]| msgs.iter().filter(|m| m["method"] == "tools/call").count();
+    assert_eq!(calls(&received(&log)), 1, "the work was not started again");
+    assert!(
+        std::fs::read_to_string(&store)
+            .unwrap()
+            .contains("\"taskId\": \"t1\""),
+        "the task record was kept"
+    );
+
+    // Repeating the call follows the same task to its end.
+    let done = build_through(&second, &cfg, &env, "alice", Duration::from_secs(20))
+        .await
+        .expect("the resumed task finishes")
+        .unwrap();
+    assert_eq!(done, "built app as t1");
+    second.close_all().await;
+    assert_eq!(calls(&received(&log)), 1);
+    assert!(!std::fs::read_to_string(&store).unwrap().contains("t1"));
 }

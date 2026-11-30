@@ -2,8 +2,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use cowork_inference::ToolResultPart;
 use cowork_sandbox::SandboxPolicy;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::context::{
     ToolError, ToolExecutionContext, ToolOutput, ToolResult, assert_spill_path_allowed,
@@ -205,12 +206,32 @@ pub fn maybe_spill_tool_output_with_inner(
     let Some(threshold) = threshold_chars else {
         return Ok(output);
     };
-    if threshold == 0
-        || is_overflow_exempt_tool(tool_name, inner_tool_name)
-        || output.contains_media()
-    {
+    if threshold == 0 || is_overflow_exempt_tool(tool_name, inner_tool_name) {
         return Ok(output);
     }
+    // Media is never spilled. The text beside it (an MCP tool's text blocks and
+    // `structuredContent`) is bounded like any other result, and the media is kept after the
+    // overflow notice.
+    let media: Option<Vec<ToolResultPart>> = match &output {
+        ToolOutput::Content(parts) if output.contains_media() => Some(
+            parts
+                .iter()
+                .filter(|p| matches!(p, ToolResultPart::Media { .. }))
+                .cloned()
+                .collect(),
+        ),
+        _ => None,
+    };
+    let overflowed = move |notice: Value| match media {
+        Some(media) => ToolOutput::Content(
+            std::iter::once(ToolResultPart::Text {
+                text: notice.to_string(),
+            })
+            .chain(media)
+            .collect(),
+        ),
+        None => ToolOutput::Json(notice),
+    };
 
     let (serialized, ext) = match &output {
         ToolOutput::Text(s) => (s.clone(), "txt"),
@@ -256,7 +277,7 @@ pub fn maybe_spill_tool_output_with_inner(
         match write_spill_file(ctx, &target, &serialized) {
             Ok(spilled_path) => {
                 let total_lines = serialized.lines().count();
-                return Ok(ToolOutput::Json(json!({
+                return Ok(overflowed(json!({
                     "overflow": true,
                     "tool": inner_tool_name.unwrap_or(tool_name),
                     "totalChars": char_count,
@@ -292,7 +313,7 @@ pub fn maybe_spill_tool_output_with_inner(
         }
     }
 
-    Ok(ToolOutput::Json(json!({
+    Ok(overflowed(json!({
         "overflow": true,
         "spilledToDisk": false,
         "tool": inner_tool_name.unwrap_or(tool_name),

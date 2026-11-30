@@ -655,7 +655,9 @@ fn coerce(kind: &FieldKind, answer: &str) -> Option<Value> {
 
 /// A `CallToolResult` as tool output: images become native media (for models that read
 /// images), text and resources become text, and a result with `structuredContent` and no media
-/// is that structured data. Anything that is not a `CallToolResult` stays raw JSON.
+/// is that structured data. With media, `structuredContent` is added as a JSON text part unless
+/// a text block already holds the same value. Anything that is not a `CallToolResult` stays raw
+/// JSON.
 pub fn mcp_call_result_output(result: Value, ctx: &ToolExecutionContext) -> ToolOutput {
     mcp_result_to_output(result, model_supports_image_input(ctx))
 }
@@ -743,6 +745,20 @@ fn mcp_result_to_output(result: Value, images_ok: bool) -> ToolOutput {
         }
     }
     if has_media {
+        // Media results stay rich content, so `structuredContent` rides along as compact JSON
+        // text — unless a text block already carries that same value (the spec asks servers to
+        // include the serialized JSON as text), which would only repeat it.
+        if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
+            let already_present = parts.iter().any(|p| {
+                matches!(p, ToolResultPart::Text { text }
+                    if serde_json::from_str::<Value>(text).is_ok_and(|v| &v == structured))
+            });
+            if !already_present {
+                parts.push(ToolResultPart::Text {
+                    text: structured.to_string(),
+                });
+            }
+        }
         return ToolOutput::Content(parts);
     }
     if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
@@ -1272,5 +1288,186 @@ mod tests {
             mcp_result_to_output(json!({ "weird": true }), true).to_json_value(),
             json!({ "weird": true })
         );
+    }
+
+    fn png() -> Value {
+        json!({ "type": "image", "data": "aGk=", "mimeType": "image/png" })
+    }
+
+    /// The text parts of a media result, and whether its media survived.
+    fn split_media_output(out: ToolOutput) -> (Vec<String>, usize) {
+        let ToolOutput::Content(parts) = out else {
+            panic!("expected media content, got {out:?}");
+        };
+        let mut texts = Vec::new();
+        let mut media = 0;
+        for part in parts {
+            match part {
+                ToolResultPart::Text { text } => texts.push(text),
+                ToolResultPart::Media {
+                    kind: MediaKind::Image,
+                    ..
+                } => media += 1,
+                other => panic!("unexpected part {other:?}"),
+            }
+        }
+        (texts, media)
+    }
+
+    #[test]
+    fn media_results_keep_structured_content_as_json_text() {
+        let structured = json!({ "recordId": "rec_42", "box": [10, 20, 30, 40] });
+
+        let out = mcp_result_to_output(
+            json!({ "content": [png()], "structuredContent": structured }),
+            true,
+        );
+        let (texts, media) = split_media_output(out);
+        assert_eq!(media, 1);
+        assert_eq!(texts, vec![structured.to_string()], "compact JSON text");
+
+        // A text block that is not the structured value is kept, and the value is added.
+        let out = mcp_result_to_output(
+            json!({ "content": [{ "type": "text", "text": "Found one record." }, png()],
+                    "structuredContent": structured }),
+            true,
+        );
+        let (texts, media) = split_media_output(out);
+        assert_eq!(media, 1);
+        assert_eq!(
+            texts,
+            vec!["Found one record.".to_owned(), structured.to_string()]
+        );
+    }
+
+    #[test]
+    fn media_results_do_not_repeat_structured_content_already_in_text() {
+        // The spec's serialized-JSON text block, formatted differently from the compact form:
+        // parsed values are compared, so it still counts as the same value.
+        let out = mcp_result_to_output(
+            json!({ "content": [{ "type": "text", "text": "{ \"b\": [1, 2],\n  \"a\": 1 }" }, png()],
+                    "structuredContent": { "a": 1, "b": [1, 2] } }),
+            true,
+        );
+        let (texts, media) = split_media_output(out);
+        assert_eq!(media, 1);
+        assert_eq!(texts.len(), 1, "the JSON appears once: {texts:?}");
+    }
+
+    #[test]
+    fn media_without_structured_content_and_text_only_results_are_unchanged() {
+        // Image only: just the image.
+        let (texts, media) =
+            split_media_output(mcp_result_to_output(json!({ "content": [png()] }), true));
+        assert_eq!((texts.len(), media), (0, 1));
+        // A null `structuredContent` adds nothing either.
+        let (texts, media) = split_media_output(mcp_result_to_output(
+            json!({ "content": [png()], "structuredContent": null }),
+            true,
+        ));
+        assert_eq!((texts.len(), media), (0, 1));
+
+        // No media: the result is the structured value itself, as before.
+        let text_and_structured = json!({
+            "content": [{ "type": "text", "text": "Found one record." }],
+            "structuredContent": { "recordId": "rec_42" }
+        });
+        assert!(matches!(
+            mcp_result_to_output(text_and_structured.clone(), true),
+            ToolOutput::Json(v) if v == json!({ "recordId": "rec_42" })
+        ));
+        // A model that does not read images gets no media, so also the structured value.
+        let image_and_structured = json!({
+            "content": [png()],
+            "structuredContent": { "recordId": "rec_42" }
+        });
+        assert!(matches!(
+            mcp_result_to_output(image_and_structured, false),
+            ToolOutput::Json(v) if v == json!({ "recordId": "rec_42" })
+        ));
+    }
+
+    #[test]
+    fn oversized_structured_content_beside_an_image_is_bounded_and_keeps_the_image() {
+        use crate::overflow::{
+            DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS, TOOL_OUTPUT_PREVIEW_CHARS, maybe_spill_tool_output,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut ctx = ToolExecutionContext::new_for_tests(
+            root.join("home"),
+            ws.clone(),
+            cowork_config::ProviderName::Openai,
+            "gpt-5.4",
+        );
+        let rows: Vec<Value> = (0..2000)
+            .map(|i| json!({ "id": format!("rec_{i}"), "label": "detected object" }))
+            .collect();
+        let structured = json!({ "rows": rows });
+        let big = structured.to_string();
+        assert!(big.chars().count() > DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS);
+        let converted = || {
+            mcp_result_to_output(
+                json!({ "content": [png()], "structuredContent": structured }),
+                true,
+            )
+        };
+
+        // A turn that may write the scratchpad spills the text; the image stays native media.
+        ctx.sandbox_policy = cowork_sandbox::SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![ws.clone()],
+            writable_root_kinds: Default::default(),
+            network: true,
+        };
+        let out = maybe_spill_tool_output(
+            "mcpCall",
+            "call-1",
+            converted(),
+            &ctx,
+            Some(DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS),
+        )
+        .unwrap();
+        let (texts, media) = split_media_output(out);
+        assert_eq!((texts.len(), media), (1, 1), "{texts:?}");
+        let notice: Value = serde_json::from_str(&texts[0]).unwrap();
+        assert_eq!(notice["overflow"], true, "{notice}");
+        let spilled = std::fs::read_to_string(notice["filePath"].as_str().unwrap()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&spilled).unwrap(), structured);
+
+        // A turn that may not write gets the inline preview instead, still with the image.
+        ctx.sandbox_policy = cowork_sandbox::SandboxPolicy::ReadOnly { network: false };
+        let out = maybe_spill_tool_output(
+            "mcpCall",
+            "call-2",
+            converted(),
+            &ctx,
+            Some(DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS),
+        )
+        .unwrap();
+        let (texts, media) = split_media_output(out);
+        assert_eq!((texts.len(), media), (1, 1));
+        let notice: Value = serde_json::from_str(&texts[0]).unwrap();
+        assert_eq!(notice["spilledToDisk"], false, "{notice}");
+        assert_eq!(
+            notice["preview"].as_str().unwrap().chars().count(),
+            TOOL_OUTPUT_PREVIEW_CHARS
+        );
+
+        // Under the bound, the media result passes through untouched.
+        let small = mcp_result_to_output(
+            json!({ "content": [png()], "structuredContent": { "recordId": "rec_42" } }),
+            true,
+        );
+        let kept = maybe_spill_tool_output(
+            "mcpCall",
+            "call-3",
+            small.clone(),
+            &ctx,
+            Some(DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS),
+        )
+        .unwrap();
+        assert_eq!(kept.to_json_value(), small.to_json_value());
     }
 }

@@ -1655,6 +1655,11 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
             std::fs::create_dir_all(&dir).unwrap();
             symlink(&cred_file, dir.join("README.md")).unwrap();
         }
+        // A directory whose `auth.json` entry leads to the credential file: `cp auth.json
+        // dropbox` writes through it.
+        std::fs::write(ws.join("auth.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(ws.join("dropbox")).unwrap();
+        symlink(&cred_file, ws.join("dropbox/auth.json")).unwrap();
         // A zsh directory-stack spelling and a directory `cd` cannot enter.
         std::fs::create_dir_all(ws.join("+0")).unwrap();
         std::fs::create_dir_all(ws.join("locked")).unwrap();
@@ -1701,6 +1706,16 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
             "cat ?credential-link".to_owned(),
             "cat ??credential-link".to_owned(),
             "cat [!a][!a]credential-link".to_owned(),
+            // A copy into a directory writes `DIRECTORY/NAME` and follows a link found there.
+            "cp auth.json dropbox".to_owned(),
+            "cp auth.json dropbox/".to_owned(),
+            "cp -- auth.json dropbox".to_owned(),
+            "cp README.md auth.json dropbox".to_owned(),
+            "cp src/../auth.json dropbox".to_owned(),
+            "cp a*.json dropbox".to_owned(),
+            "cp {auth.json,README.md} dropbox".to_owned(),
+            "cd dropbox && cp ../auth.json .".to_owned(),
+            "mv auth.json dropbox".to_owned(),
             // Unmodeled `cd` options and directory-stack operands.
             "cd -x safe; cat credential-link".to_owned(),
             "cd +0; cat credential-link".to_owned(),
@@ -1746,6 +1761,12 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
             "echo 'a\u{0b}b'",
             "cat.exe README.md",
             "cp.exe README.md copy.md",
+            // Nothing in these directories redirects the names being written.
+            "cp README.md dropbox",
+            "cp README.md safe",
+            "cp auth.json safe/",
+            "cp *.md safe",
+            "mv README.md safe",
         ] {
             let req = claude_tool("Bash", json!({ "command": ok_cmd }));
             if yolo {

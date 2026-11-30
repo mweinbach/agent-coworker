@@ -2315,6 +2315,80 @@ fn validate_shell_operand_candidate(
     Ok(())
 }
 
+/// Utilities whose last operand may be a directory that receives the other operands under
+/// their own names (`cp SOURCE... DIRECTORY`).
+fn places_operands_into_directory(cmd_basename: &str) -> bool {
+    matches!(cmd_basename, "cp" | "mv" | "ln" | "install")
+}
+
+/// One positional operand of a directory-targeting utility. `names_known` is false when the
+/// shell expands the word (glob or brace), so the names it yields cannot be read from the text.
+struct PlacedOperand {
+    text: String,
+    names_known: bool,
+}
+
+/// Authorizes the files a directory-targeting utility really writes. `cp a dir` writes
+/// `dir/a`, and follows it when it is a symlink, so authorizing `a` and `dir` alone lets an
+/// entry inside `dir` redirect the write to a protected file. The destination is the last
+/// operand, which is not known until the command ends, so every operand that is an existing
+/// directory is treated as a possible destination for every other operand.
+fn authorize_directory_placements(
+    operands: &[PlacedOperand],
+    newest: usize,
+    base_dir: &Path,
+    ctx: &ToolExecutionContext,
+) -> Result<(), String> {
+    let existing_dir = |operand: &PlacedOperand| -> Option<PathBuf> {
+        let resolved = expand_shell_tilde_prefix(&operand.text, &ctx.homedir)
+            .or_else(|| exact_lexical_path(&operand.text, base_dir).ok())?;
+        std::fs::metadata(&resolved)
+            .is_ok_and(|m| m.is_dir())
+            .then_some(resolved)
+    };
+    for (dir_idx, dir_operand) in operands.iter().enumerate() {
+        let Some(dir) = existing_dir(dir_operand) else {
+            continue;
+        };
+        for (src_idx, source) in operands.iter().enumerate() {
+            if src_idx == dir_idx || (src_idx != newest && dir_idx != newest) {
+                continue;
+            }
+            if source.names_known {
+                let Some(name) = Path::new(&source.text).file_name() else {
+                    return Err(format!(
+                        "Placing '{}' into directory '{}' is blocked in unsandboxed native shell execution because its destination name cannot be determined.",
+                        source.text, dir_operand.text
+                    ));
+                };
+                assert_write_path_allowed(&dir.join(name), ctx).map_err(|e| e.to_string())?;
+                continue;
+            }
+            // Expanded names are unknown: no existing link in the directory may lead anywhere
+            // the command could not write directly.
+            let entries = std::fs::read_dir(&dir).map_err(|e| {
+                format!(
+                    "Cannot inspect destination directory '{}' for unsandboxed native shell execution: {e}",
+                    dir_operand.text
+                )
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    format!(
+                        "Cannot inspect destination directory '{}' for unsandboxed native shell execution: {e}",
+                        dir_operand.text
+                    )
+                })?;
+                if entry.file_type().is_ok_and(|kind| !kind.is_symlink()) {
+                    continue;
+                }
+                assert_write_path_allowed(&entry.path(), ctx).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn contains_identifier_token(haystack_upper: &str, needle_upper: &str) -> bool {
     let bytes = haystack_upper.as_bytes();
     let mut start = 0usize;
@@ -3600,6 +3674,7 @@ fn validate_native_shell_command_text(
     // redirected `cd` may leave the shell where it started.
     let mut cmd_has_redirect = false;
     let mut option_state = SimpleCommandOptionState::default();
+    let mut placed_operands: Vec<PlacedOperand> = Vec::new();
 
     let is_fd_dup_spec = |s: &str| -> bool {
         s == "-"
@@ -4035,6 +4110,7 @@ fn validate_native_shell_command_text(
                     cd_saw_end_of_options = false;
                     cd_updated_this_cmd = false;
                     option_state.reset();
+                    placed_operands.clear();
                     continue;
                 }
 
@@ -4131,6 +4207,7 @@ fn validate_native_shell_command_text(
                 // GNU getopt_long abbreviated unsafe flags and unreviewed options) and update
                 // implicit-cwd search tracking in lockstep.
                 let lower_arg = text.to_ascii_lowercase();
+                let options_ended = option_state.saw_end_of_options;
                 let arg_outcome =
                     option_state.validate_and_observe(&current_cmd, text, &lower_arg)?;
 
@@ -4202,6 +4279,23 @@ fn validate_native_shell_command_text(
                         is_mut,
                         arg_outcome.force_write_operand,
                     )?;
+                }
+                if places_operands_into_directory(&current_cmd)
+                    && (options_ended || !text.starts_with('-'))
+                {
+                    placed_operands.push(PlacedOperand {
+                        text: text.to_owned(),
+                        names_known: !(*has_unquoted_glob && segment_has_glob_meta(text))
+                            && !*has_unquoted_brace,
+                    });
+                    for dir in &possible_dirs {
+                        authorize_directory_placements(
+                            &placed_operands,
+                            placed_operands.len() - 1,
+                            dir,
+                            ctx,
+                        )?;
+                    }
                 }
             }
         }

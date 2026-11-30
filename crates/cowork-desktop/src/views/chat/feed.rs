@@ -11,7 +11,7 @@ use rune::{El, ImageCache, ScrollSpec, Tx, col, memo, row};
 use rune_kit::{ControlSize, Kit, scroll_bar};
 
 use crate::state::{AppState, ChatInteraction, FeedItem, FeedMessageRole, ThreadAgentSummary};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
 
 use super::activity::{ActivityCardContext, build_activity_group_card};
 use super::components::{
@@ -780,9 +780,9 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         .key("chat-feed-rows")
         .w_full()
         .items_center()
-        .px(24.0)
+        .px(layout::TRANSCRIPT_PX)
         .pt(20.0)
-        .pb(20.0)
+        .pb(layout::TRANSCRIPT_BOTTOM_GAP)
         .gap(14.0)
         .growth(s.motion_tokens().growth_spec())
         .virtual_rows(

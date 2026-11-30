@@ -241,6 +241,7 @@ fn scene_primitives(state: &mut AppState) {
 fn scene_chat(state: &mut AppState) {
     apply_scene_env_overrides(state);
     state.dispatch(Action::Navigate(NavAction::OpenView(ViewId::Chat)));
+    apply_scene_composer(state);
 }
 
 /// A populated chat: a user prompt, a long activity trace split by interim notes, a final
@@ -565,6 +566,31 @@ fn scene_chat_demo(state: &mut AppState) {
             }
             _ => {}
         }
+    }
+    apply_scene_composer(state);
+}
+
+/// Seeds the composer of a headless scene (`chat`, `chat-demo`, `quick-chat`) for snapshots:
+/// `COWORK_SCENE_COMPOSER_TEXT` is typed into it (a literal `\n` makes a new line), and
+/// `COWORK_SCENE_COMPOSER_ATTACHMENT` (any value) adds a file attachment to the draft.
+fn apply_scene_composer(state: &mut AppState) {
+    let key = state.composer_key();
+    if let Ok(raw) = std::env::var("COWORK_SCENE_COMPOSER_TEXT") {
+        let text = raw.replace("\\n", "\n");
+        state.composer_edit = rune::TextEdit::new(&text);
+        state.composer_drafts.entry(key.clone()).or_default().text = text;
+    }
+    if std::env::var("COWORK_SCENE_COMPOSER_ATTACHMENT").is_ok() {
+        state
+            .composer_drafts
+            .entry(key)
+            .or_default()
+            .attachments
+            .push(cowork_protocol::TurnAttachmentInputPart::UploadedFile {
+                filename: "release-notes.md".to_string(),
+                path: "/tmp/cowork-demo/release-notes.md".to_string(),
+                mime_type: "text/markdown".to_string(),
+            });
     }
 }
 
@@ -960,6 +986,7 @@ fn scene_quick_chat(state: &mut AppState) {
     state.dispatch(Action::Shell(ShellAction::SetWindowMode(
         state::WindowMode::QuickChat,
     )));
+    apply_scene_composer(state);
 }
 
 fn scene_utility(state: &mut AppState) {

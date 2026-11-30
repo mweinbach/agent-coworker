@@ -2717,3 +2717,136 @@ fn long_transcript_builds_only_the_rows_near_the_viewport() {
     );
     assert!(built.len() < 60, "built {} transcript rows", built.len());
 }
+
+fn rect_of(rt: &Runtime<AppState>, key: &str) -> Option<[f32; 4]> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .map(|e| e.rect)
+}
+
+/// The composer bar shares the transcript's content column, holds only the text and the send
+/// slot, and grows with the draft up to a cap; everything else sits in the row under it.
+#[test]
+fn composer_bar_aligns_with_transcript_grows_with_text_and_caps() {
+    let s = build_populated_thread_state(false);
+    let mut rt = Runtime::new(s, test_chat_root, SNAP_VIEWPORT, Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let card = rect_of(&rt, "chat-composer-card").expect("composer card");
+    let user_row = rect_of(&rt, "row:msg-u1").expect("transcript row");
+    assert!(
+        (card[0] - user_row[0]).abs() < 0.5 && (card[2] - user_row[2]).abs() < 0.5,
+        "bar {card:?} must span the transcript column {user_row:?}"
+    );
+    let under = rect_of(&rt, "composer-under-bar").expect("under-bar row");
+    assert!(
+        under[1] >= card[1] + card[3] - 0.5,
+        "model/effort row {under:?} must sit under the bar {card:?}"
+    );
+    for key in [
+        "composer-model-picker-button",
+        "composer-reasoning-select-trigger",
+        "composer-attach-btn",
+    ] {
+        let r = rect_of(&rt, key).unwrap_or_else(|| panic!("{key} mounted"));
+        assert!(
+            r[1] >= card[1] + card[3] - 0.5,
+            "{key} {r:?} must sit under the bar, not inside it"
+        );
+    }
+
+    let set_text = |rt: &mut Runtime<AppState>, text: &str| {
+        let text = text.to_string();
+        rt.update(move |st, _| {
+            st.composer_edit = TextEdit::new(&text);
+        });
+        for _ in 0..30 {
+            rt.frame(1.0);
+        }
+        rect_of(rt, "chat-composer-card").expect("composer card")[3]
+    };
+    let empty = set_text(&mut rt, "");
+    let one = set_text(&mut rt, "One line");
+    let three = set_text(&mut rt, "one\ntwo\nthree");
+    let many = set_text(&mut rt, &"line\n".repeat(30));
+    let more = set_text(&mut rt, &"line\n".repeat(60));
+    let back = set_text(&mut rt, "");
+    assert!(
+        (empty - one).abs() < 0.5,
+        "one line fits the empty bar: {empty} vs {one}"
+    );
+    assert!(
+        three > one + 30.0,
+        "the bar grows line by line: {one} -> {three}"
+    );
+    assert!(
+        many > three,
+        "the bar keeps growing to its cap: {three} -> {many}"
+    );
+    assert!(
+        (many - more).abs() < 0.5,
+        "past the cap the bar scrolls instead of growing: {many} vs {more}"
+    );
+    assert!(
+        (back - empty).abs() < 0.5,
+        "clearing the draft shrinks the bar back: {back} vs {empty}"
+    );
+}
+
+/// In a narrow window the status hint gives way first, then the model name truncates; the
+/// controls under the bar never overlap one another or leave the row.
+#[test]
+fn composer_under_bar_yields_hint_then_model_name_when_narrow() {
+    let layout_at = |width: f32| {
+        let mut s = build_populated_thread_state(false);
+        // Disconnected: the row shows the status hint and the Reconnect action.
+        s.workspace_socket_by_id.remove("ws-demo");
+        // A model name long enough to hit the trigger's width cap.
+        s.provider_catalog[0].models[0].name =
+            "GPT-5 Extended Reasoning Preview With A Very Long Display Name".into();
+        let mut rt = Runtime::new(s, test_chat_root, (width, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let get = |key: &str| rect_of(&rt, key).unwrap_or_else(|| panic!("{key} at {width}"));
+        let row = get("composer-under-bar");
+        let hint = get("composer-status-hint");
+        let controls = [
+            get("composer-attach-btn"),
+            get("composer-model-picker-button"),
+            get("composer-reasoning-select-trigger"),
+            get("composer-reconnect-btn"),
+        ];
+        let model_label = get("composer-model-picker-label");
+        for pair in controls.windows(2) {
+            assert!(
+                pair[0][0] + pair[0][2] <= pair[1][0] + 0.5,
+                "controls overlap at {width}: {:?} / {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for c in controls {
+            assert!(
+                c[0] >= row[0] - 0.5 && c[0] + c[2] <= row[0] + row[2] + 0.5,
+                "control {c:?} leaves the row {row:?} at {width}"
+            );
+        }
+        (hint[2], model_label[2])
+    };
+
+    let (wide_hint, wide_model) = layout_at(1280.0);
+    let (mid_hint, mid_model) = layout_at(520.0);
+    let (tight_hint, tight_model) = layout_at(360.0);
+    assert!(
+        wide_hint > 200.0,
+        "a wide window shows the hint: {wide_hint}"
+    );
+    assert!(
+        mid_hint < wide_hint && (mid_model - wide_model).abs() < 0.5,
+        "the hint yields before the model name: hint {wide_hint} -> {mid_hint}, model {wide_model} -> {mid_model}"
+    );
+    assert!(
+        tight_hint < 1.0 && tight_model < wide_model,
+        "once the hint is gone the model name truncates: hint {tight_hint}, model {wide_model} -> {tight_model}"
+    );
+}

@@ -5746,10 +5746,12 @@ impl AppState {
                         yolo,
                     });
                 }
+                // Archived chats keep their drafts: archiving is reversible, and a deleted or
+                // expired chat drops its draft when it is removed.
                 let valid_draft_threads: HashSet<String> = self
                     .threads
                     .iter()
-                    .filter(|t| !t.draft && !t.archived && t.source_task_id.is_none())
+                    .filter(|t| !t.draft && t.source_task_id.is_none())
                     .map(|t| t.id.clone())
                     .collect();
                 let valid_project_workspaces: HashSet<String> = self
@@ -16714,10 +16716,11 @@ impl AppState {
         if !live_text.is_empty() || drafts.contains_key(&active_key) {
             drafts.entry(active_key).or_default().text = live_text;
         }
+        // An archived chat can be restored, so its unsent draft is saved with it.
         let valid_threads: HashSet<&str> = self
             .threads
             .iter()
-            .filter(|t| !t.draft && !t.archived && t.source_task_id.is_none())
+            .filter(|t| !t.draft && t.source_task_id.is_none())
             .map(|t| t.id.as_str())
             .collect();
         let valid_project_workspaces: HashSet<&str> = self
@@ -27814,6 +27817,95 @@ mod tests {
                 .map(|d| d.text.as_str()),
             Some("new chat draft")
         );
+    }
+
+    #[test]
+    fn archived_chat_keeps_its_unsent_draft_across_a_restart_until_deleted() {
+        let doc = json!({
+            "version": 2,
+            "workspaces": [{
+                "id": "ws-1",
+                "name": "Alpha",
+                "path": "/tmp/alpha",
+                "workspaceKind": "project",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "lastOpenedAt": "2026-01-01T00:00:00Z"
+            }],
+            "threads": [
+                {
+                    "id": "th-1",
+                    "workspaceId": "ws-1",
+                    "title": "Existing chat",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "lastMessageAt": "2026-01-01T00:00:01Z"
+                },
+                {
+                    "id": "th-2",
+                    "workspaceId": "ws-1",
+                    "title": "Other chat",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "lastMessageAt": "2026-01-01T00:00:02Z"
+                }
+            ],
+            "activeWorkspaceId": "ws-1",
+            "activeThreadId": "th-2",
+            "composerDrafts": {
+                "thread:th-1": {
+                    "text": "half-written reply",
+                    "attachments": [{
+                        "filename": "note.txt",
+                        "mimeType": "text/plain",
+                        "contentBase64": "aGVsbG8="
+                    }],
+                    "references": []
+                }
+            }
+        });
+        let boot = |doc: &Value| {
+            let mut state = AppState::default();
+            state.apply_store_event(StoreEvent::NativeReady {
+                persisted: Box::new(crate::native::persistence::core_state_from_document(doc)),
+                is_packaged: false,
+                system_dark: None,
+            });
+            state
+        };
+        let save = |state: &mut AppState, doc: Value| {
+            state.persist_state_for_shutdown();
+            let snapshot = state
+                .services
+                .emitted_native_commands
+                .iter()
+                .rev()
+                .find_map(|cmd| match cmd {
+                    NativeCommand::SavePersistedState(snap) => Some(snap.as_ref().clone()),
+                    _ => None,
+                })
+                .expect("expected SavePersistedState");
+            crate::native::persistence::merge_core_snapshot_into_document(doc, &snapshot)
+        };
+
+        // Archive the chat that holds the draft, then quit.
+        let mut state = boot(&doc);
+        state.dispatch(Action::Chat(ChatAction::ArchiveThread("th-1".to_string())));
+        let archived_doc = save(&mut state, doc);
+        assert_eq!(
+            archived_doc["composerDrafts"]["thread:th-1"]["text"],
+            "half-written reply"
+        );
+
+        // Relaunch and restore it: the text and attachment are still there.
+        let mut state = boot(&archived_doc);
+        assert!(state.threads.iter().any(|t| t.id == "th-1" && t.archived));
+        state.dispatch(Action::Chat(ChatAction::RestoreThread("th-1".to_string())));
+        let draft = state.composer_drafts.get("th-1").expect("restored draft");
+        assert_eq!(draft.text, "half-written reply");
+        assert_eq!(draft.attachments.len(), 1);
+
+        // Deleting the chat is what discards its draft.
+        state.reconcile_deleted_thread("ws-1", "th-1");
+        let deleted_doc = save(&mut state, archived_doc);
+        assert!(deleted_doc["composerDrafts"].get("thread:th-1").is_none());
     }
 
     /// An upgraded profile whose only unfinished prompt is the old app's

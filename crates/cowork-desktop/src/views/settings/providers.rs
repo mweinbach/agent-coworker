@@ -554,16 +554,27 @@ fn lmstudio_section(
             ),
     );
 
-    if !summary.models.is_empty() {
+    let picker_models =
+        lmstudio_picker_model_rows(summary, &s.desktop_settings.lmstudio_hidden_models);
+    if !picker_models.is_empty() {
         let mut models_list = col().w_full().gap(6.0);
         models_list = models_list.child(
             text("Discovered local models")
                 .font(t.ui_small)
                 .color(t.text_muted),
         );
-        for model in &summary.models {
+        for model in picker_models {
+            let detail = if model.reported {
+                text(model.id.clone()).font(t.code)
+            } else {
+                text("Not currently reported by LM Studio").font(t.body)
+            };
+            let switch_label = format!("Show {} in model picker", model.label);
+            let toggle_id = model.id.clone();
+            let visible = model.visible;
             models_list = models_list.child(
                 row()
+                    .key(format!("lmstudio-model-{}", model.id))
                     .w_full()
                     .justify_between()
                     .items_center()
@@ -576,18 +587,20 @@ fn lmstudio_section(
                         col()
                             .grow(1.0)
                             .min_w(0.0)
-                            .child(
-                                text(model_display_name(model))
-                                    .font(t.body)
-                                    .color(t.text_base)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(model.id.as_str())
-                                    .font(t.code)
-                                    .color(t.text_muted)
-                                    .truncate(),
-                            ),
+                            .child(text(model.label).font(t.body).color(t.text_base).truncate())
+                            .child(detail.color(t.text_muted).truncate()),
+                    )
+                    .child(
+                        settings_switch(visible, switch_label)
+                            .on_toggle(move |s: &mut AppState| {
+                                s.dispatch(Action::Settings(
+                                    SettingsAction::SetLmStudioModelVisible {
+                                        model_id: toggle_id.clone(),
+                                        visible: !visible,
+                                    },
+                                ));
+                            })
+                            .build(k),
                     ),
             );
         }
@@ -595,6 +608,50 @@ fn lmstudio_section(
     }
 
     col_el
+}
+
+/// One row of the LM Studio "Show in model picker" list.
+#[derive(Debug, PartialEq)]
+pub(super) struct LmStudioPickerModelRow {
+    pub(super) id: String,
+    pub(super) label: String,
+    pub(super) visible: bool,
+    /// Whether LM Studio currently reports this model (a hidden id it no longer reports is
+    /// still listed so it can be shown again).
+    pub(super) reported: bool,
+}
+
+/// The LM Studio chat models the user can show or hide in the model picker: those LM Studio
+/// reports (minus the embedding/rerank/speech ids the picker always leaves out), then hidden
+/// ids it does not currently report.
+pub(super) fn lmstudio_picker_model_rows(
+    summary: &ProviderSummary,
+    hidden: &[String],
+) -> Vec<LmStudioPickerModelRow> {
+    let chat_model = |id: &str| !crate::state::is_hidden_lmstudio_model_id(&summary.id, id);
+    let mut rows: Vec<LmStudioPickerModelRow> = summary
+        .models
+        .iter()
+        .filter(|model| chat_model(&model.id))
+        .map(|model| LmStudioPickerModelRow {
+            id: model.id.clone(),
+            label: model_display_name(model).to_string(),
+            visible: !hidden.contains(&model.id),
+            reported: true,
+        })
+        .collect();
+    let unreported: Vec<LmStudioPickerModelRow> = hidden
+        .iter()
+        .filter(|id| chat_model(id) && !summary.models.iter().any(|m| &m.id == *id))
+        .map(|id| LmStudioPickerModelRow {
+            id: id.clone(),
+            label: id.clone(),
+            visible: false,
+            reported: false,
+        })
+        .collect();
+    rows.extend(unreported);
+    rows
 }
 
 fn expanded_provider_body(

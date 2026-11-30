@@ -1849,6 +1849,11 @@ pub struct DesktopSettings {
     pub archived_chats_auto_delete_days: u32,
     pub sidebar_section_order: Vec<SidebarSectionKey>,
     pub privacy_telemetry: PrivacyTelemetrySettings,
+    /// LM Studio model ids the user hid from the model picker, de-duplicated. Stored
+    /// at `providerUiState.lmstudio.hiddenModels`, as the previous desktop app did; global, not
+    /// per workspace, and not part of cloud sync.
+    #[serde(default)]
+    pub lmstudio_hidden_models: Vec<String>,
 }
 
 impl Default for DesktopSettings {
@@ -1876,6 +1881,7 @@ impl Default for DesktopSettings {
                 SidebarSectionKey::Workspaces,
             ],
             privacy_telemetry: PrivacyTelemetrySettings::default(),
+            lmstudio_hidden_models: Vec::new(),
         }
     }
 }
@@ -9055,6 +9061,9 @@ impl AppState {
             return Some((pid.to_string(), mid.to_string()));
         }
 
+        // Fallbacks skip models the picker hides (an explicitly selected one is kept above).
+        let user_hidden = self.desktop_settings.lmstudio_hidden_models.as_slice();
+
         if let Some(pid) = preferred_provider
             && let Some(prov) = self.provider_catalog.iter().find(|p| p.id == pid)
         {
@@ -9062,10 +9071,13 @@ impl AppState {
                 .default_model_by_provider
                 .get(pid)
                 .map(String::as_str)
+                .filter(|mid| !is_model_hidden_from_picker(pid, mid, user_hidden))
                 .or_else(|| {
                     prov.models
                         .iter()
-                        .find(|m| m.enabled && !is_hidden_lmstudio_model_id(&prov.id, &m.id))
+                        .find(|m| {
+                            m.enabled && !is_model_hidden_from_picker(&prov.id, &m.id, user_hidden)
+                        })
                         .map(|m| m.id.as_str())
                 });
             if let Some(mid) = fallback_mid {
@@ -9080,16 +9092,16 @@ impl AppState {
         {
             if let Some(mid) = self.default_model_by_provider.get(&provider.id)
                 && provider.models.iter().any(|m| {
-                    m.id == *mid && m.enabled && !is_hidden_lmstudio_model_id(&provider.id, &m.id)
+                    m.id == *mid
+                        && m.enabled
+                        && !is_model_hidden_from_picker(&provider.id, &m.id, user_hidden)
                 })
             {
                 return Some((provider.id.clone(), mid.clone()));
             }
-            if let Some(m) = provider
-                .models
-                .iter()
-                .find(|m| m.enabled && !is_hidden_lmstudio_model_id(&provider.id, &m.id))
-            {
+            if let Some(m) = provider.models.iter().find(|m| {
+                m.enabled && !is_model_hidden_from_picker(&provider.id, &m.id, user_hidden)
+            }) {
                 return Some((provider.id.clone(), m.id.clone()));
             }
         }
@@ -9168,7 +9180,14 @@ impl AppState {
             && let Some(m) = prov
                 .models
                 .iter()
-                .find(|m| m.enabled && !is_hidden_lmstudio_model_id(&prov.id, &m.id))
+                .find(|m| {
+                    m.enabled
+                        && !is_model_hidden_from_picker(
+                            &prov.id,
+                            &m.id,
+                            &self.desktop_settings.lmstudio_hidden_models,
+                        )
+                })
                 .or_else(|| prov.models.first())
         {
             return Some(m.id.clone());
@@ -9824,17 +9843,15 @@ impl AppState {
                     defaults: json!({ "lmStudioEnabled": enabled }),
                 }));
             }
-            SettingsAction::SetLmStudioModelVisible {
-                workspace_id,
-                model,
-                visible,
-            } => {
-                self.dispatch(Action::Settings(SettingsAction::SetModelEnabled {
-                    workspace_id,
-                    provider: "lmstudio".to_string(),
-                    model,
-                    enabled: visible,
-                }));
+            SettingsAction::SetLmStudioModelVisible { model_id, visible } => {
+                if crate::native::persistence::set_lmstudio_model_hidden(
+                    &mut self.desktop_settings.lmstudio_hidden_models,
+                    &model_id,
+                    !visible,
+                ) {
+                    self.bump_settings_rev();
+                    self.persist_state();
+                }
             }
             SettingsAction::CheckCodexAppServer { workspace_id } => {
                 let cwd = self.workspace_path(&workspace_id);
@@ -17314,6 +17331,19 @@ pub(crate) fn is_hidden_lmstudio_model_id(provider_id: &str, model_id: &str) -> 
     }
     let lower = model_id.to_ascii_lowercase();
     lower.contains("embed") || lower.contains("rerank") || lower.contains("whisper")
+}
+
+/// Whether the model picker and default-model fallback leave out `model_id`: the built-in
+/// LM Studio heuristic, or an LM Studio model the user hid in Settings (`user_hidden`, the
+/// saved `providerUiState.lmstudio.hiddenModels`, matched by exact id).
+pub(crate) fn is_model_hidden_from_picker(
+    provider_id: &str,
+    model_id: &str,
+    user_hidden: &[String],
+) -> bool {
+    is_hidden_lmstudio_model_id(provider_id, model_id)
+        || (provider_id.eq_ignore_ascii_case("lmstudio")
+            && user_hidden.iter().any(|hidden| hidden == model_id))
 }
 
 fn inject_cwd(params: &mut Value, cwd: Option<String>) {
@@ -27665,6 +27695,142 @@ mod tests {
         assert_eq!(
             state.resolve_submission_model(None, None, Some(&ws)),
             Some(("lmstudio".to_string(), "llama-3.1-8b".to_string()))
+        );
+    }
+
+    #[test]
+    fn user_hidden_lmstudio_models_are_skipped_by_fallback_but_keep_explicit_selections() {
+        let model = |id: &str| ProviderModelSummary {
+            id: id.to_string(),
+            name: id.to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut state = AppState::default();
+        let mut ws = WorkspaceRecord::new("ws-1", "Alpha", "/tmp/a", 1);
+        ws.defaults = json!({ "lmStudioEnabled": true });
+        state.workspaces.push(ws.clone());
+        state.active_workspace_id = Some("ws-1".to_string());
+        state.provider_catalog = vec![
+            ProviderSummary {
+                id: "lmstudio".to_string(),
+                name: "LM Studio".to_string(),
+                configured: true,
+                models: vec![model("llama-3.1-8b"), model("qwen2.5-coder")],
+                ..Default::default()
+            },
+            ProviderSummary {
+                id: "openai".to_string(),
+                name: "OpenAI".to_string(),
+                configured: true,
+                models: vec![model("gpt-5.4")],
+                ..Default::default()
+            },
+        ];
+        state
+            .default_model_by_provider
+            .insert("lmstudio".to_string(), "llama-3.1-8b".to_string());
+        assert_eq!(
+            state.resolve_submission_model(None, None, Some(&ws)),
+            Some(("lmstudio".to_string(), "llama-3.1-8b".to_string()))
+        );
+
+        let hide = |state: &mut AppState, id: &str, visible: bool| {
+            state.dispatch(Action::Settings(SettingsAction::SetLmStudioModelVisible {
+                model_id: id.to_string(),
+                visible,
+            }));
+        };
+        hide(&mut state, "llama-3.1-8b", false);
+        assert_eq!(
+            state.resolve_submission_model(None, None, Some(&ws)),
+            Some(("lmstudio".to_string(), "qwen2.5-coder".to_string()))
+        );
+
+        hide(&mut state, "qwen2.5-coder", false);
+        assert_eq!(
+            state.resolve_submission_model(None, None, Some(&ws)),
+            Some(("openai".to_string(), "gpt-5.4".to_string()))
+        );
+        // A workspace that only names LM Studio also falls back past its hidden models.
+        ws.default_provider = Some("lmstudio".to_string());
+        assert_eq!(
+            state.resolve_submission_model(None, None, Some(&ws)),
+            Some(("openai".to_string(), "gpt-5.4".to_string()))
+        );
+
+        // A thread (or workspace) that already selected a hidden model keeps using it.
+        ws.default_model = Some("llama-3.1-8b".to_string());
+        assert_eq!(
+            state.resolve_submission_model(None, None, Some(&ws)),
+            Some(("lmstudio".to_string(), "llama-3.1-8b".to_string()))
+        );
+        let thread = ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            provider: Some("lmstudio".to_string()),
+            model: Some("qwen2.5-coder".to_string()),
+            ..ThreadRecord::default()
+        };
+        assert_eq!(
+            state.resolve_submission_model(Some(&thread), None, Some(&ws)),
+            Some(("lmstudio".to_string(), "qwen2.5-coder".to_string()))
+        );
+
+        // Showing a model again makes it eligible again.
+        ws.default_provider = None;
+        ws.default_model = None;
+        hide(&mut state, "llama-3.1-8b", true);
+        assert_eq!(
+            state.resolve_submission_model(None, None, Some(&ws)),
+            Some(("lmstudio".to_string(), "llama-3.1-8b".to_string()))
+        );
+    }
+
+    #[test]
+    fn set_lmstudio_model_visible_updates_the_hidden_list_and_saves_desktop_state() {
+        let mut state = AppState::default();
+        let saved_hidden = |state: &AppState| match state.services.emitted_native_commands.last() {
+            Some(NativeCommand::SavePersistedState(snapshot)) => {
+                snapshot.settings.lmstudio_hidden_models.clone()
+            }
+            other => panic!("expected a desktop-state save, got {other:?}"),
+        };
+
+        state.dispatch(Action::Settings(SettingsAction::SetLmStudioModelVisible {
+            model_id: "qwen2.5-coder".to_string(),
+            visible: false,
+        }));
+        state.dispatch(Action::Settings(SettingsAction::SetLmStudioModelVisible {
+            model_id: "llama-3.2-vision".to_string(),
+            visible: false,
+        }));
+        let expected = vec!["llama-3.2-vision".to_string(), "qwen2.5-coder".to_string()];
+        assert_eq!(state.desktop_settings.lmstudio_hidden_models, expected);
+        assert_eq!(saved_hidden(&state), expected);
+
+        state.services.emitted_native_commands.clear();
+        state.dispatch(Action::Settings(SettingsAction::SetLmStudioModelVisible {
+            model_id: "qwen2.5-coder".to_string(),
+            visible: false,
+        }));
+        assert!(
+            state.services.emitted_native_commands.is_empty(),
+            "hiding an already hidden model changes nothing and saves nothing"
+        );
+
+        state.dispatch(Action::Settings(SettingsAction::SetLmStudioModelVisible {
+            model_id: "qwen2.5-coder".to_string(),
+            visible: true,
+        }));
+        assert_eq!(
+            state.desktop_settings.lmstudio_hidden_models,
+            vec!["llama-3.2-vision".to_string()]
+        );
+        assert_eq!(saved_hidden(&state), vec!["llama-3.2-vision".to_string()]);
+        assert!(
+            state.services.emitted_ws_commands.is_empty(),
+            "visibility is a desktop preference, not a server model setting"
         );
     }
 

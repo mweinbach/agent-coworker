@@ -458,9 +458,9 @@ pub enum SettingsAction {
         workspace_id: String,
         enabled: bool,
     },
+    /// Shows or hides an LM Studio model in the model picker (a desktop-state preference).
     SetLmStudioModelVisible {
-        workspace_id: String,
-        model: String,
+        model_id: String,
         visible: bool,
     },
     CheckCodexAppServer {

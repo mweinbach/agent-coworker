@@ -887,6 +887,7 @@ struct ProviderModelGroup<'a> {
 fn configured_provider_groups<'a>(
     providers: &'a [ProviderSummary],
     ws: Option<&WorkspaceRecord>,
+    hidden_lmstudio_models: &[String],
 ) -> Vec<ProviderModelGroup<'a>> {
     providers
         .iter()
@@ -900,7 +901,9 @@ fn configured_provider_groups<'a>(
             let models: Vec<&ProviderModelSummary> = p
                 .models
                 .iter()
-                .filter(|m| m.enabled && !is_hidden_lmstudio_model(&p.id, m))
+                .filter(|m| {
+                    m.enabled && !is_hidden_lmstudio_model(&p.id, m, hidden_lmstudio_models)
+                })
                 .collect();
             (!models.is_empty()).then_some(ProviderModelGroup {
                 provider: p,
@@ -1536,7 +1539,11 @@ fn build_model_selector(
     }
 
     let settings_ws = s.resolve_provider_settings_workspace(ctx.ws);
-    let groups = configured_provider_groups(&s.provider_catalog, settings_ws);
+    let groups = configured_provider_groups(
+        &s.provider_catalog,
+        settings_ws,
+        &s.desktop_settings.lmstudio_hidden_models,
+    );
 
     let placement = if ctx.is_landing {
         Placement::BottomStart
@@ -2556,18 +2563,25 @@ pub fn resolve_composer_workspace<'a>(
         .or_else(|| s.resolve_workspace_display_targets().into_iter().next())
 }
 
-pub fn is_hidden_lmstudio_model(provider_id: &str, model: &ProviderModelSummary) -> bool {
-    crate::state::is_hidden_lmstudio_model_id(provider_id, &model.id)
+/// Whether the picker leaves `model` out: the built-in LM Studio heuristic or a model the user
+/// hid in Settings → Providers → LM Studio (`hidden_lmstudio_models`).
+pub fn is_hidden_lmstudio_model(
+    provider_id: &str,
+    model: &ProviderModelSummary,
+    hidden_lmstudio_models: &[String],
+) -> bool {
+    crate::state::is_model_hidden_from_picker(provider_id, &model.id, hidden_lmstudio_models)
 }
 
-pub fn build_model_options(providers: &[ProviderSummary]) -> Vec<ComboboxOption> {
+pub fn build_model_options(
+    providers: &[ProviderSummary],
+    hidden_lmstudio_models: &[String],
+) -> Vec<ComboboxOption> {
     let mut out = Vec::new();
     for provider in providers.iter().filter(|p| p.configured) {
-        for model in provider
-            .models
-            .iter()
-            .filter(|m| m.enabled && !is_hidden_lmstudio_model(&provider.id, m))
-        {
+        for model in provider.models.iter().filter(|m| {
+            m.enabled && !is_hidden_lmstudio_model(&provider.id, m, hidden_lmstudio_models)
+        }) {
             let label = if model.name.trim().is_empty() {
                 model.id.clone()
             } else {
@@ -2844,7 +2858,7 @@ mod tests {
             },
         ];
 
-        let opts = build_model_options(&providers);
+        let opts = build_model_options(&providers, &[]);
         let ids: Vec<&str> = opts.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&"openai\x1fgpt-5"));
@@ -3052,7 +3066,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let groups = configured_provider_groups(&providers, None);
+        let groups = configured_provider_groups(&providers, None, &[]);
         assert_eq!(groups.len(), 2);
 
         let only_anthropic = filter_provider_groups(&groups, Some("anthropic"), "");
@@ -3085,14 +3099,57 @@ mod tests {
 
         let mut ws_disabled = WorkspaceRecord::new("ws-1", "Alpha", "/tmp/a", 1);
         ws_disabled.defaults = serde_json::json!({ "lmStudioEnabled": false });
-        let disabled_groups = configured_provider_groups(&providers, Some(&ws_disabled));
+        let disabled_groups = configured_provider_groups(&providers, Some(&ws_disabled), &[]);
         assert_eq!(disabled_groups.len(), 1);
         assert_eq!(disabled_groups[0].provider.id, "openai");
 
         let mut ws_enabled = WorkspaceRecord::new("ws-1", "Alpha", "/tmp/a", 1);
         ws_enabled.defaults = serde_json::json!({ "lmStudioEnabled": true });
-        let enabled_groups = configured_provider_groups(&providers, Some(&ws_enabled));
+        let enabled_groups = configured_provider_groups(&providers, Some(&ws_enabled), &[]);
         assert_eq!(enabled_groups.len(), 2);
         assert!(enabled_groups.iter().any(|g| g.provider.id == "lmstudio"));
+    }
+
+    #[test]
+    fn user_hidden_lmstudio_models_leave_the_picker_and_combobox_until_shown_again() {
+        let lm_model = |id: &str| ProviderModelSummary {
+            id: id.into(),
+            name: id.into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let providers = vec![
+            sample_provider(),
+            ProviderSummary {
+                id: "lmstudio".into(),
+                name: "LM Studio".into(),
+                configured: true,
+                models: vec![lm_model("qwen2.5-coder"), lm_model("llama-3.2-vision")],
+                ..Default::default()
+            },
+        ];
+        let lm_ids = |groups: &[ProviderModelGroup<'_>]| -> Vec<String> {
+            groups
+                .iter()
+                .filter(|g| g.provider.id == "lmstudio")
+                .flat_map(|g| g.models.iter().map(|m| m.id.clone()))
+                .collect()
+        };
+        // The list only applies to LM Studio, so an equal id elsewhere is unaffected.
+        let hidden = vec!["llama-3.2-vision".to_string(), "gpt-5".to_string()];
+
+        let groups = configured_provider_groups(&providers, None, &hidden);
+        assert_eq!(lm_ids(&groups), vec!["qwen2.5-coder".to_string()]);
+        assert!(groups.iter().any(|g| g.provider.id == "openai"));
+        let opts = build_model_options(&providers, &hidden);
+        let ids: Vec<&str> = opts.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, vec!["openai\x1fgpt-5", "lmstudio\x1fqwen2.5-coder"]);
+
+        let groups = configured_provider_groups(&providers, None, &[]);
+        assert_eq!(
+            lm_ids(&groups),
+            vec!["qwen2.5-coder".to_string(), "llama-3.2-vision".to_string()]
+        );
+        assert_eq!(build_model_options(&providers, &[]).len(), 3);
     }
 }

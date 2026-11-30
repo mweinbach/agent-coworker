@@ -16,7 +16,10 @@ use super::primitives::{
     entity_palette_index, format_byte_size, management_targets, name_initials,
 };
 use super::privacy_telemetry::apply_privacy_patch;
-use super::providers::{fallback_providers, is_provider_connected, provider_model_preview};
+use super::providers::{
+    LmStudioPickerModelRow, fallback_providers, is_provider_connected, lmstudio_picker_model_rows,
+    provider_model_preview,
+};
 use super::providers_utils::{
     extract_rate_limit_hint, provider_status_badge, sort_and_filter_providers,
 };
@@ -938,6 +941,57 @@ fn providers_and_manage_models_helpers_filter_and_detect_connection() {
     assert!(!can_add_custom_model("codex-cli"));
     assert!(!can_add_custom_model("lmstudio"));
     assert!(!can_add_custom_model("openrouter"));
+}
+
+#[test]
+fn lmstudio_picker_rows_list_chat_models_then_hidden_ids_lm_studio_no_longer_reports() {
+    let model = |id: &str, name: &str| ProviderModelSummary {
+        id: id.to_string(),
+        name: name.to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let lm = ProviderSummary {
+        id: "lmstudio".to_string(),
+        name: "LM Studio".to_string(),
+        configured: true,
+        models: vec![
+            model("qwen2.5-coder", "Qwen 2.5 Coder"),
+            model("nomic-embed-text-v1.5", "Nomic Embed"),
+            model("llama-3.2-vision", ""),
+        ],
+        ..Default::default()
+    };
+    let row = |id: &str, label: &str, visible: bool, reported: bool| LmStudioPickerModelRow {
+        id: id.to_string(),
+        label: label.to_string(),
+        visible,
+        reported,
+    };
+
+    assert_eq!(
+        lmstudio_picker_model_rows(&lm, &[]),
+        vec![
+            row("qwen2.5-coder", "Qwen 2.5 Coder", true, true),
+            row("llama-3.2-vision", "llama-3.2-vision", true, true),
+        ]
+    );
+
+    let hidden = vec!["llama-3.2-vision".to_string(), "old-model.gguf".to_string()];
+    assert_eq!(
+        lmstudio_picker_model_rows(&lm, &hidden),
+        vec![
+            row("qwen2.5-coder", "Qwen 2.5 Coder", true, true),
+            row("llama-3.2-vision", "llama-3.2-vision", false, true),
+            row("old-model.gguf", "old-model.gguf", false, false),
+        ]
+    );
+
+    let no_models = ProviderSummary {
+        models: Vec::new(),
+        ..lm
+    };
+    assert!(lmstudio_picker_model_rows(&no_models, &[]).is_empty());
 }
 
 #[test]

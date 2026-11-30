@@ -1575,6 +1575,7 @@ pub fn merge_core_snapshot_into_document(base: Value, snapshot: &PersistedDeskto
     if let Ok(privacy_val) = serde_json::to_value(&snapshot.settings.privacy_telemetry) {
         doc.insert("privacyTelemetrySettings".to_string(), privacy_val);
     }
+    sync_lmstudio_hidden_models_into_document(&mut doc, &snapshot.settings.lmstudio_hidden_models);
     let onboarding_doc = onboarding_document_value(&snapshot.onboarding, doc.get("onboarding"));
     doc.insert("onboarding".to_string(), onboarding_doc);
 
@@ -2716,7 +2717,93 @@ fn core_desktop_settings_from_document(obj: &Map<String, Value>) -> DesktopSetti
         settings.privacy_telemetry = parsed;
     }
 
+    settings.lmstudio_hidden_models = normalize_lmstudio_hidden_models(
+        obj.get("providerUiState")
+            .and_then(|v| v.get("lmstudio"))
+            .and_then(|v| v.get("hiddenModels")),
+    );
+
     settings
+}
+
+/// Bounds on the saved `providerUiState.lmstudio.hiddenModels` list, which is only a picker
+/// display preference: entries past these limits are dropped rather than loaded or saved.
+const LMSTUDIO_HIDDEN_MODELS_MAX: usize = 1000;
+const LMSTUDIO_HIDDEN_MODEL_ID_MAX_CHARS: usize = 512;
+
+fn lmstudio_hidden_model_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && trimmed.chars().count() <= LMSTUDIO_HIDDEN_MODEL_ID_MAX_CHARS)
+        .then_some(trimmed)
+}
+
+/// Reads the previous app's hidden LM Studio model list: trimmed, non-empty strings in saved
+/// order with duplicates removed; anything else in the array is ignored.
+fn normalize_lmstudio_hidden_models(value: Option<&Value>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(lmstudio_hidden_model_id)
+        .filter(|id| seen.insert(*id))
+        .take(LMSTUDIO_HIDDEN_MODELS_MAX)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Adds `model_id` to (or removes it from) the hidden LM Studio model list, keeping it sorted
+/// as the previous app did. Returns whether the list changed.
+pub(crate) fn set_lmstudio_model_hidden(
+    hidden_models: &mut Vec<String>,
+    model_id: &str,
+    hidden: bool,
+) -> bool {
+    let Some(model_id) = lmstudio_hidden_model_id(model_id) else {
+        return false;
+    };
+    let present = hidden_models.iter().any(|id| id == model_id);
+    if hidden == present || (hidden && hidden_models.len() >= LMSTUDIO_HIDDEN_MODELS_MAX) {
+        return false;
+    }
+    if hidden {
+        hidden_models.push(model_id.to_owned());
+    } else {
+        hidden_models.retain(|id| id != model_id);
+    }
+    hidden_models.sort();
+    true
+}
+
+/// Writes the hidden LM Studio model list to `providerUiState.lmstudio.hiddenModels`, keeping
+/// every sibling key (`enabled`, other providers) the document already has.
+fn sync_lmstudio_hidden_models_into_document(doc: &mut Map<String, Value>, hidden: &[String]) {
+    let has_lmstudio_state = doc
+        .get("providerUiState")
+        .and_then(|v| v.get("lmstudio"))
+        .is_some_and(Value::is_object);
+    if hidden.is_empty() && !has_lmstudio_state {
+        return;
+    }
+    let provider_ui_state = doc
+        .entry("providerUiState")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !provider_ui_state.is_object() {
+        *provider_ui_state = Value::Object(Map::new());
+    }
+    let Some(provider_ui_state) = provider_ui_state.as_object_mut() else {
+        return;
+    };
+    let lmstudio = provider_ui_state
+        .entry("lmstudio")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !lmstudio.is_object() {
+        *lmstudio = Value::Object(Map::new());
+    }
+    if let Some(lmstudio) = lmstudio.as_object_mut() {
+        lmstudio.insert("hiddenModels".to_string(), json!(hidden));
+    }
 }
 
 const WORKSPACE_DEFAULT_KEY_PAIRS: &[(&str, &str)] = &[
@@ -4120,6 +4207,129 @@ mod tests {
         let saved = service.merge_and_save_core_snapshot(&loaded).unwrap();
         assert_eq!(saved["workspaces"][0]["lmStudioEnabled"], false);
         assert_eq!(saved["workspaces"][1]["lmStudioEnabled"], true);
+    }
+
+    #[test]
+    fn legacy_lmstudio_hidden_models_load_and_survive_save_and_reload() {
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("Cowork");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            data_dir.join("state.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 2,
+                "providerUiState": {
+                    "lmstudio": {
+                        "enabled": true,
+                        "hiddenModels": [
+                            " llama/llama-3.2-vision ",
+                            "local-model.gguf",
+                            "",
+                            "   ",
+                            42,
+                            null,
+                            { "id": "object-entry" },
+                            "local-model.gguf",
+                            "x".repeat(LMSTUDIO_HIDDEN_MODEL_ID_MAX_CHARS + 1)
+                        ]
+                    },
+                    "futureProvider": { "keep": true }
+                },
+                "workspaces": [],
+                "threads": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let service = PersistenceService::new(data_dir, None, true, None);
+        let loaded = service.load_core_state().unwrap();
+        assert_eq!(
+            loaded.settings.lmstudio_hidden_models,
+            vec![
+                "llama/llama-3.2-vision".to_string(),
+                "local-model.gguf".to_string()
+            ]
+        );
+
+        let saved = service.merge_and_save_core_snapshot(&loaded).unwrap();
+        assert_eq!(
+            saved["providerUiState"],
+            json!({
+                "lmstudio": {
+                    "enabled": true,
+                    "hiddenModels": ["llama/llama-3.2-vision", "local-model.gguf"]
+                },
+                "futureProvider": { "keep": true }
+            })
+        );
+
+        // A change made in the app is written back and read again on the next launch.
+        let mut changed = service.load_core_state().unwrap();
+        assert_eq!(changed.settings, loaded.settings);
+        assert!(set_lmstudio_model_hidden(
+            &mut changed.settings.lmstudio_hidden_models,
+            "local-model.gguf",
+            false,
+        ));
+        assert!(set_lmstudio_model_hidden(
+            &mut changed.settings.lmstudio_hidden_models,
+            "aaa-model",
+            true,
+        ));
+        let saved = service.merge_and_save_core_snapshot(&changed).unwrap();
+        assert_eq!(saved["providerUiState"]["lmstudio"]["enabled"], true);
+        assert_eq!(
+            saved["providerUiState"]["lmstudio"]["hiddenModels"],
+            json!(["aaa-model", "llama/llama-3.2-vision"])
+        );
+        assert_eq!(
+            service
+                .load_core_state()
+                .unwrap()
+                .settings
+                .lmstudio_hidden_models,
+            vec![
+                "aaa-model".to_string(),
+                "llama/llama-3.2-vision".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn lmstudio_hidden_models_are_not_written_for_profiles_that_never_had_them() {
+        let doc = merge_core_snapshot_into_document(
+            json!({ "version": 2 }),
+            &PersistedDesktopState::default(),
+        );
+        assert!(doc.get("providerUiState").is_none());
+
+        let mut snapshot = PersistedDesktopState::default();
+        snapshot.settings.lmstudio_hidden_models = vec!["qwen".to_string()];
+        let doc = merge_core_snapshot_into_document(json!({ "version": 2 }), &snapshot);
+        assert_eq!(
+            doc["providerUiState"],
+            json!({ "lmstudio": { "hiddenModels": ["qwen"] } })
+        );
+    }
+
+    #[test]
+    fn set_lmstudio_model_hidden_trims_dedupes_sorts_and_bounds_the_list() {
+        let mut hidden = Vec::new();
+        assert!(set_lmstudio_model_hidden(&mut hidden, " zeta ", true));
+        assert!(set_lmstudio_model_hidden(&mut hidden, "alpha", true));
+        assert!(!set_lmstudio_model_hidden(&mut hidden, "alpha", true));
+        assert!(!set_lmstudio_model_hidden(&mut hidden, "   ", true));
+        assert!(!set_lmstudio_model_hidden(&mut hidden, "missing", false));
+        assert_eq!(hidden, vec!["alpha".to_string(), "zeta".to_string()]);
+        assert!(set_lmstudio_model_hidden(&mut hidden, "zeta", false));
+        assert_eq!(hidden, vec!["alpha".to_string()]);
+
+        let mut full: Vec<String> = (0..LMSTUDIO_HIDDEN_MODELS_MAX)
+            .map(|i| format!("m{i:05}"))
+            .collect();
+        assert!(!set_lmstudio_model_hidden(&mut full, "one-more", true));
+        assert!(set_lmstudio_model_hidden(&mut full, "m00000", false));
     }
 
     #[test]

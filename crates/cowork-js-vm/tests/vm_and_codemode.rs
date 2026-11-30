@@ -818,11 +818,15 @@ fn code_mode_options(timeout_ms: u64, cancel_token: Option<CancellationToken>) -
 /// A catalog whose tools never return until cancelled; records that cancellation reached them.
 struct HungCatalog {
     saw_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Signalled when a call starts, so a test can cancel a call that is really in flight
+    /// instead of guessing how long the VM takes to reach it.
+    entered: Arc<Notify>,
 }
 
 #[async_trait]
 impl CodeModeCatalog for HungCatalog {
     async fn search(&self, _query: &str, cancel: CancellationToken) -> Result<Value, String> {
+        self.entered.notify_one();
         cancel.cancelled().await;
         self.saw_cancel.store(true, Ordering::SeqCst);
         Err("cancelled".to_owned())
@@ -834,6 +838,7 @@ impl CodeModeCatalog for HungCatalog {
         _arguments: Value,
         cancel: CancellationToken,
     ) -> Result<Value, String> {
+        self.entered.notify_one();
         cancel.cancelled().await;
         self.saw_cancel.store(true, Ordering::SeqCst);
         Err("cancelled".to_owned())
@@ -880,19 +885,21 @@ async fn code_mode_times_out_on_a_hung_tool_and_cancels_it() {
             r#"return await tools.call("hang", {});"#,
             Arc::new(HungCatalog {
                 saw_cancel: Arc::clone(&saw_cancel),
+                entered: Arc::default(),
             }),
-            code_mode_options(300, None),
+            // Long enough for a loaded machine's VM to reach the call before the deadline.
+            code_mode_options(1_500, None),
         ),
     )
     .await
     .expect("code mode must honour its timeout on a pending tool call");
 
     assert!(
-        matches!(res, Err(VmError::TimedOut { timeout_ms: 300 })),
+        matches!(res, Err(VmError::TimedOut { timeout_ms: 1_500 })),
         "expected TimedOut, got {res:?}"
     );
     assert!(
-        started.elapsed() >= Duration::from_millis(250),
+        started.elapsed() >= Duration::from_millis(1_400),
         "returned before the deadline: {:?}",
         started.elapsed()
     );
@@ -905,14 +912,27 @@ async fn code_mode_times_out_on_a_hung_tool_and_cancels_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_mode_cancellation_interrupts_a_hung_tool() {
     let saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Cancel once the tool call is in flight. A fixed delay can fire before a slow machine's VM
+    // reaches the call, and a call that never started has nothing to observe.
+    let entered = Arc::new(Notify::new());
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+        let entered = Arc::clone(&entered);
+        let trigger = cancel.clone();
+        async move {
+            entered.notified().await;
+            trigger.cancel();
+        }
+    });
     let res = tokio::time::timeout(
         PENDING_PROMISE_RETURN_BOUND,
         execute_code_mode(
             r#"return await tools.search("anything");"#,
             Arc::new(HungCatalog {
                 saw_cancel: Arc::clone(&saw_cancel),
+                entered,
             }),
-            code_mode_options(30_000, Some(cancel_after(Duration::from_millis(200)))),
+            code_mode_options(30_000, Some(cancel)),
         ),
     )
     .await

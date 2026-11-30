@@ -409,6 +409,105 @@ async fn google_fork_thinking_overrides_workspace_thinking_level() {
     server.shutdown().await;
 }
 
+/// Choosing Dynamic after a `thinking: "high"` fork stores `google.thinkingConfig: {}` (the
+/// composer's "let Gemini choose"). That empty object is the thread's own, newer selection, so
+/// the fork's stale requested effort must not re-insert High on the next turn.
+#[tokio::test]
+async fn google_dynamic_after_fork_thinking_sends_no_thinking_level() {
+    let mut iso = Iso::new();
+    let mock = start_google_mock(&mut iso).await;
+    let server = start_server(iso.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let cwd = iso.cwd();
+
+    let source = start_thread(&mut ws, &cwd, "google", GOOGLE_MODEL).await;
+    let fork_id = forked_id(&fork(&mut ws, &source, "high").await);
+    run_turn(&mut ws, &fork_id, "hello", "turn-high").await;
+    assert_eq!(
+        last_turn_body(&mock)["generation_config"]["thinking_level"],
+        "high",
+        "precondition: the fork's thinking applies"
+    );
+
+    let cfg = call(
+        &mut ws,
+        "cfg",
+        "cowork/session/config/set",
+        json!({
+            "threadId": fork_id,
+            "config": { "providerOptions": { "google": { "thinkingConfig": {} } } }
+        }),
+    )
+    .await;
+    assert!(cfg.get("error").is_none(), "config/set failed: {cfg}");
+    let stored = stored_provider_section(&server, &fork_id, "google");
+    assert!(
+        stored
+            .as_ref()
+            .and_then(|g| g["thinkingConfig"].as_object())
+            .is_some_and(|tc| !tc.contains_key("thinkingLevel")),
+        "Dynamic keeps the session thinkingConfig and clears only its level: {stored:?}"
+    );
+    assert_eq!(
+        server
+            .runtime()
+            .load_thread(&fork_id)
+            .unwrap()
+            .lock()
+            .requested_reasoning_effort
+            .as_deref(),
+        Some("high"),
+        "precondition: the fork's requested effort is still recorded"
+    );
+
+    run_turn(&mut ws, &fork_id, "hello again", "turn-dynamic").await;
+    let body = last_turn_body(&mock);
+    assert!(
+        body["generation_config"].get("thinking_level").is_none(),
+        "Dynamic must send no thinking level: {body}"
+    );
+    server.shutdown().await;
+}
+
+/// With no session-level `thinkingConfig` at all, the thread's requested effort still overrides
+/// an inherited workspace level (the resumed child-agent case).
+#[tokio::test]
+async fn google_requested_effort_overrides_workspace_level_without_session_thinking_config() {
+    let mut iso = Iso::new();
+    iso.write_workspace_config(json!({
+        "provider": "google",
+        "model": GOOGLE_MODEL,
+        "providerOptions": { "google": { "thinkingConfig": { "thinkingLevel": "low" } } }
+    }));
+    let mock = start_google_mock(&mut iso).await;
+    let server = start_server(iso.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let cwd = iso.cwd();
+
+    let thread = start_thread(&mut ws, &cwd, "google", GOOGLE_MODEL).await;
+    {
+        let live = server.runtime().load_thread(&thread).unwrap();
+        let mut live = live.lock();
+        assert!(
+            live.config_overrides
+                .get("providerOptions")
+                .and_then(|po| po.get("google"))
+                .and_then(|g| g.get("thinkingConfig"))
+                .is_none(),
+            "precondition: no session thinkingConfig"
+        );
+        live.requested_reasoning_effort = Some("high".to_owned());
+    }
+
+    run_turn(&mut ws, &thread, "hello", "turn-1").await;
+    let body = last_turn_body(&mock);
+    assert_eq!(
+        body["generation_config"]["thinking_level"], "high",
+        "the requested effort must override the workspace level: {body}"
+    );
+    server.shutdown().await;
+}
+
 /// OpenAI keeps `reasoningEffort`; unsupported levels and providers are rejected before the
 /// fork is created.
 #[tokio::test]

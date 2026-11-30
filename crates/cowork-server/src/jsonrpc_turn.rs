@@ -3473,6 +3473,10 @@ fn collect_completed_turn_skill_usage(
 /// reasoning selection. `requested_reasoning_effort` must override inherited workspace defaults
 /// for resumed child agents, but it must not overwrite a deliberate per-session override written
 /// through `cowork/session/config/set` / thread thinking controls.
+///
+/// For Google any session `thinkingConfig` object counts, including one without a
+/// `thinkingLevel`: that is how Dynamic is stored (`merge_google_section` keeps the object and
+/// clears only the level), so it is a selection, not an absence of one.
 fn session_options_have_reasoning_override(
     session_provider_opts: Option<&Map<String, Value>>,
     provider: ProviderName,
@@ -3484,10 +3488,7 @@ fn session_options_have_reasoning_override(
         return false;
     };
     match provider {
-        ProviderName::Google => section
-            .get("thinkingConfig")
-            .and_then(Value::as_object)
-            .is_some_and(|tc| tc.contains_key("thinkingLevel")),
+        ProviderName::Google => section.get("thinkingConfig").is_some_and(Value::is_object),
         ProviderName::Anthropic => {
             section.contains_key("effort")
                 || section.contains_key("reasoningEffort")
@@ -3644,6 +3645,44 @@ mod tests {
         assert!(!session_options_have_reasoning_override(
             None,
             ProviderName::Anthropic
+        ));
+    }
+
+    #[test]
+    fn google_session_dynamic_thinking_config_is_an_explicit_reasoning_override() {
+        let dynamic: Map<String, Value> = serde_json::json!({
+            "google": { "thinkingConfig": {} }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(session_options_have_reasoning_override(
+            Some(&dynamic),
+            ProviderName::Google
+        ));
+        let level: Map<String, Value> = serde_json::json!({
+            "google": { "thinkingConfig": { "thinkingLevel": "low" } }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(session_options_have_reasoning_override(
+            Some(&level),
+            ProviderName::Google
+        ));
+        let unrelated: Map<String, Value> = serde_json::json!({
+            "google": { "webSearch": true }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(!session_options_have_reasoning_override(
+            Some(&unrelated),
+            ProviderName::Google
+        ));
+        assert!(!session_options_have_reasoning_override(
+            None,
+            ProviderName::Google
         ));
     }
 

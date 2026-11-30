@@ -1634,6 +1634,16 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
         std::fs::create_dir_all(ws.join("safe")).unwrap();
         std::fs::write(ws.join("safe/ok.rs"), "fn main() {}\n").unwrap();
         symlink(&cred_file, ws.join("credential-link")).unwrap();
+        // Credential links whose names hold brace-expansion syntax that the shell reads
+        // literally when it is quoted or escaped.
+        for name in [
+            "cred,ential-link",
+            "}credential-link",
+            "{credential-link",
+            "{1..3}",
+        ] {
+            symlink(&cred_file, ws.join(name)).unwrap();
+        }
         // One character in a UTF-8 locale, two bytes in the C locale.
         symlink(&cred_file, ws.join("\u{e9}credential-link")).unwrap();
         // `safe-link/..` is physically `nested`, which holds a credential link; the lexical
@@ -1736,6 +1746,19 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
             // Unmodeled `cd` options and directory-stack operands.
             "cd -x safe; cat credential-link".to_owned(),
             "cd +0; cat credential-link".to_owned(),
+            // Brace expansion precedes quote removal, so a quoted or escaped `,`, `{`, `}` or
+            // `..` is part of a file name, not brace syntax: Bash reads `cred,ential-link`,
+            // `}credential-link`, `{credential-link` and `{1..3}` here.
+            r#"cat {safe,"cred,ential-link"}"#.to_owned(),
+            "cat {safe,'cred,ential-link'}".to_owned(),
+            r"cat {safe,cred\,ential-link}".to_owned(),
+            r#"cat {README.md,"}"credential-link}"#.to_owned(),
+            "cat {README.md,'}'credential-link}".to_owned(),
+            r"cat {README.md,\}credential-link}".to_owned(),
+            r#"cat {README.md,"{"credential-link}"#.to_owned(),
+            r"cat {README.md,\{credential-link}".to_owned(),
+            r#"cat {1".."3}"#.to_owned(),
+            r#"cat {README.md,{1".."3}}"#.to_owned(),
         ];
         if !running_as_root {
             blocked.push("cd locked; cat credential-link".to_owned());
@@ -1768,6 +1791,9 @@ async fn unsandboxed_native_shell_matches_shell_expansion_and_cd_semantics() {
             "cat ~/ws/src/ok.rs",
             "cat ~/ws/safe-link/../ok.txt",
             "ls ~/ws/{src,docs}",
+            "cat {README.md,src/ok.rs}",
+            r#"cat {README.md,"src/ok.rs"}"#,
+            r#"cat "{README.md}""#,
             "cd safe; cat ok.rs",
             "cd safe && cat ok.rs",
             "cd -- safe && cat ok.rs",

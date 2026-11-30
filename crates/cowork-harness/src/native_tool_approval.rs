@@ -1243,6 +1243,7 @@ enum ShellToken {
 fn push_shell_word_token(
     tokens: &mut Vec<ShellToken>,
     word: String,
+    literal: &[bool],
     quoted: bool,
     has_unquoted_glob: bool,
     has_unquoted_brace: bool,
@@ -1251,8 +1252,16 @@ fn push_shell_word_token(
     tilde_expandable: bool,
 ) -> Result<(), String> {
     if has_unquoted_brace && word.contains('{') && word.contains('}') {
+        let chars: Vec<char> = word.chars().collect();
+        if chars.len() != literal.len() {
+            return Err(
+                "Native shell brace expansion could not determine which characters are quoted."
+                    .to_owned(),
+            );
+        }
+        let marked: Vec<ShellWordChar> = chars.into_iter().zip(literal.iter().copied()).collect();
         let mut expanded = Vec::new();
-        expand_shell_braces_inner(&word, &mut expanded)?;
+        expand_shell_braces_inner(&marked, &mut expanded)?;
         if expanded.len() > 1 || expanded.first().map(String::as_str) != Some(word.as_str()) {
             for variant in expanded {
                 if variant.is_empty() && !quoted {
@@ -1388,6 +1397,8 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
         }
 
         let mut word = String::new();
+        // Parallel to `word`'s characters: whether each one was quoted or backslash-escaped.
+        let mut literal: Vec<bool> = Vec::new();
         let mut quoted = false;
         let mut has_unquoted_glob = false;
         let mut has_unquoted_brace = false;
@@ -1409,6 +1420,7 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
                         break;
                     }
                     word.push(chars[i]);
+                    literal.push(true);
                     i += 1;
                 }
                 if !closed {
@@ -1436,10 +1448,12 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
                         }
                         if matches!(next, '$' | '`' | '"' | '\\') {
                             word.push(next);
+                            literal.push(true);
                         } else {
                             // In POSIX shells, `\` inside `"..."` stays literal before other chars.
                             word.push('\\');
                             word.push(next);
+                            literal.extend([true, true]);
                         }
                         i += 2;
                         continue;
@@ -1450,6 +1464,7 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
                         has_unquoted_backtick = true;
                     }
                     word.push(chars[i]);
+                    literal.push(true);
                     i += 1;
                 }
                 if !closed {
@@ -1466,6 +1481,7 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
                     continue;
                 }
                 word.push(next);
+                literal.push(true);
                 i += 2;
             } else if is_shell_blank(c)
                 || c == '\n'
@@ -1490,6 +1506,7 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
                     has_unquoted_dollar = true;
                 }
                 word.push(c);
+                literal.push(false);
                 i += 1;
             }
         }
@@ -1498,6 +1515,7 @@ fn tokenize_shell_command(command: &str) -> Result<Vec<ShellToken>, String> {
             push_shell_word_token(
                 &mut tokens,
                 word,
+                &literal,
                 quoted,
                 has_unquoted_glob,
                 has_unquoted_brace,
@@ -1898,33 +1916,48 @@ fn segment_has_glob_meta(seg: &str) -> bool {
     seg.contains('*') || seg.contains('?') || seg.contains('[')
 }
 
-fn expand_shell_braces_inner(raw: &str, out: &mut Vec<String>) -> Result<(), String> {
+/// One character of a shell word, paired with whether it was quoted or backslash-escaped.
+type ShellWordChar = (char, bool);
+
+/// Whether `inner` holds an unquoted `..`, the separator of a `{x..y}` sequence expression.
+fn has_unquoted_brace_range(inner: &[ShellWordChar]) -> bool {
+    inner
+        .windows(2)
+        .any(|pair| pair[0] == ('.', false) && pair[1] == ('.', false))
+}
+
+/// Expands the brace expressions of a word the way the shell does. Brace expansion runs before
+/// quote removal, so only unquoted `{`, `,`, `}` and `..` are brace syntax: in
+/// `{a,"b,c"}` the quoted comma is part of the single operand `b,c`.
+fn expand_shell_braces_inner(raw: &[ShellWordChar], out: &mut Vec<String>) -> Result<(), String> {
     if out.len() >= MAX_BRACE_EXPANSIONS {
         return Err("Native shell brace expansion exceeded safety limit.".to_owned());
     }
-    let bytes = raw.as_bytes();
     let mut open_idx = None;
     let mut close_idx = None;
     let mut depth = 0usize;
     let mut comma_positions = Vec::new();
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'{' => {
+    for (i, &(c, literal)) in raw.iter().enumerate() {
+        if literal {
+            continue;
+        }
+        match c {
+            '{' => {
                 if depth == 0 {
                     open_idx = Some(i);
                     comma_positions.clear();
                 }
                 depth += 1;
             }
-            b',' if depth == 1 => {
+            ',' if depth == 1 => {
                 comma_positions.push(i);
             }
-            b'}' if depth > 0 => {
+            '}' if depth > 0 => {
                 depth -= 1;
                 if depth == 0 {
                     if let Some(start) = open_idx {
                         let inner = &raw[start + 1..i];
-                        if !comma_positions.is_empty() || inner.contains("..") {
+                        if !comma_positions.is_empty() || has_unquoted_brace_range(inner) {
                             close_idx = Some(i);
                             break;
                         }
@@ -1938,7 +1971,7 @@ fn expand_shell_braces_inner(raw: &str, out: &mut Vec<String>) -> Result<(), Str
     }
 
     let (Some(start), Some(end)) = (open_idx, close_idx) else {
-        out.push(raw.to_owned());
+        out.push(raw.iter().map(|&(c, _)| c).collect());
         return Ok(());
     };
 
@@ -1959,7 +1992,8 @@ fn expand_shell_braces_inner(raw: &str, out: &mut Vec<String>) -> Result<(), Str
     parts.push(&raw[seg_start..end]);
 
     for part in parts {
-        let candidate = format!("{prefix}{part}{suffix}");
+        let candidate: Vec<ShellWordChar> =
+            prefix.iter().chain(part).chain(suffix).copied().collect();
         expand_shell_braces_inner(&candidate, out)?;
         if out.len() > MAX_BRACE_EXPANSIONS {
             return Err("Native shell brace expansion exceeded safety limit.".to_owned());

@@ -1406,12 +1406,13 @@ impl NativeWorkerContext {
                                 .map_err(|err| err.to_string())?;
                             (guard.approved_roots(), ws)
                         };
-                        let mut reg = uploads.lock().unwrap_or_else(|e| e.into_inner());
                         let token = match upload_token {
                             Some(token) => token,
-                            None => reg
-                                .authorize_file(&source_path)
-                                .map_err(|err| err.to_string())?,
+                            None => {
+                                let mut reg = uploads.lock().unwrap_or_else(|e| e.into_inner());
+                                reg.authorize_file(&source_path)
+                                    .map_err(|err| err.to_string())?
+                            }
                         };
                         let uploads_override = uploads_directory
                             .as_deref()
@@ -1419,7 +1420,7 @@ impl NativeWorkerContext {
                             .filter(|s| !s.is_empty())
                             .map(PathBuf::from);
                         explorer::copy_authorized_upload_to_workspace(
-                            &mut reg,
+                            &uploads,
                             &approved_roots,
                             &authorized_ws,
                             &source_path,

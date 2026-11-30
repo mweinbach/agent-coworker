@@ -238,6 +238,7 @@ async fn turn_runner_composes_code_mode_with_deferred_tool_search_and_rolls_up_w
                 },
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
         Box::new(|req| {
@@ -271,6 +272,7 @@ async fn turn_runner_composes_code_mode_with_deferred_tool_search_and_rolls_up_w
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
     ]));
@@ -412,6 +414,7 @@ async fn turn_runner_composes_code_mode_with_deferred_tool_search_and_rolls_up_w
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
         Box::new(|_req| {
@@ -426,6 +429,7 @@ async fn turn_runner_composes_code_mode_with_deferred_tool_search_and_rolls_up_w
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
     ]));
@@ -648,6 +652,7 @@ async fn turn_runner_keeps_mcp_tools_deferred_under_non_deferred_code_mode_and_e
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
         Box::new(|req| {
@@ -687,6 +692,7 @@ async fn turn_runner_keeps_mcp_tools_deferred_under_non_deferred_code_mode_and_e
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
     ]));
@@ -785,6 +791,7 @@ async fn turn_runner_keeps_mcp_tools_deferred_under_non_deferred_code_mode_and_e
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
         Box::new(|req| {
@@ -821,6 +828,7 @@ async fn turn_runner_keeps_mcp_tools_deferred_under_non_deferred_code_mode_and_e
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
     ]));
@@ -1038,6 +1046,7 @@ async fn turn_runner_exposes_profile_allowed_mcp_servers_to_read_only_roles() {
                         usage: TurnUsage::default(),
                         continuation: None,
                         raw_events: Vec::new(),
+                        model_usages: Vec::new(),
                     })
                 }),
                 Box::new(move |req| {
@@ -1067,6 +1076,7 @@ async fn turn_runner_exposes_profile_allowed_mcp_servers_to_read_only_roles() {
                         usage: TurnUsage::default(),
                         continuation: None,
                         raw_events: Vec::new(),
+                        model_usages: Vec::new(),
                     })
                 }),
             ]));

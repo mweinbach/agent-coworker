@@ -934,6 +934,7 @@ impl ProviderTransport for CodexAppServerTransport {
             usage,
             continuation,
             raw_events,
+            model_usages: Vec::new(),
         })
     }
 }

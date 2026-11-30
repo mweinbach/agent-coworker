@@ -3440,6 +3440,7 @@ impl GoogleStreamState {
             usage: self.usage,
             continuation,
             raw_events: self.raw_events,
+            model_usages: Vec::new(),
         })
     }
 }

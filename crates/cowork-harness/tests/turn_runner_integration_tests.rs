@@ -431,6 +431,7 @@ async fn turn_step_runner_drives_multi_step_tools_mid_turn_steer_deferred_search
                     request_fingerprint: String::new(),
                 }),
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
         // Step 2: Sees `read` dynamically activated in `req.tools`, sees tool result + injected steer message!
@@ -466,6 +467,7 @@ async fn turn_step_runner_drives_multi_step_tools_mid_turn_steer_deferred_search
                 },
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
     ]));
@@ -650,6 +652,7 @@ async fn turn_interrupt_kills_child_process_tree_and_interactions_emit_receipts_
                     request_fingerprint: String::new(),
                 }),
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         },
     )]));
@@ -1003,6 +1006,7 @@ async fn canonical_interactions_sequential_ask_budget_events_and_strict_steer_co
             },
             continuation: None,
             raw_events: Vec::new(),
+            model_usages: Vec::new(),
         })
     })]));
     let mut b_ctx = ToolExecutionContext::new_for_tests(
@@ -1187,6 +1191,7 @@ async fn turn_runner_with_tools_disabled_exposes_no_tools_and_refuses_hallucinat
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
         Box::new(|req, emit| {
@@ -1233,6 +1238,7 @@ async fn turn_runner_with_tools_disabled_exposes_no_tools_and_refuses_hallucinat
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }),
     ]));

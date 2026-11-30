@@ -2175,6 +2175,7 @@ impl AnthropicStreamState {
             usage,
             continuation: None,
             raw_events: self.raw_events,
+            model_usages: Vec::new(),
         })
     }
 }

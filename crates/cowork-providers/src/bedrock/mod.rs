@@ -1740,6 +1740,7 @@ impl ProviderTransport for BedrockConverseTransport {
                         usage,
                         continuation: None,
                         raw_events,
+                        model_usages: Vec::new(),
                     })
                 }
             },

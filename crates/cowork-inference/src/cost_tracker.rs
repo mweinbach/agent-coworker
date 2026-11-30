@@ -27,6 +27,14 @@ pub struct TurnUsage {
     pub estimated_cost_usd: Option<f64>,
 }
 
+/// One model's share of a step's usage, for a step that ran several models (for example a
+/// parent agent plus native subagents on a cheaper model).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelTurnUsage {
+    pub model: String,
+    pub usage: TurnUsage,
+}
+
 /// Session/turn USD cost breakdown including unattributed (`otherCostUsd`) costs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -203,6 +211,8 @@ pub struct SessionCostTracker {
     turns: Vec<TurnCostEntry>,
     model_order: Vec<String>,
     model_summaries: std::collections::HashMap<String, ModelUsageSummary>,
+    /// `provider:model` keys that have already counted the latest turn in their summary.
+    current_turn_model_keys: Vec<String>,
     listeners: Vec<ListenerFn>,
     lifetime_turn_count: usize,
     total_prompt_tokens: u64,
@@ -231,6 +241,7 @@ impl SessionCostTracker {
             turns: Vec::new(),
             model_order: Vec::new(),
             model_summaries: std::collections::HashMap::new(),
+            current_turn_model_keys: Vec::new(),
             listeners: Vec::new(),
             lifetime_turn_count: 0,
             total_prompt_tokens: 0,
@@ -260,6 +271,11 @@ impl SessionCostTracker {
             }),
         );
         tracker.turns = snapshot.turns.clone();
+        tracker.current_turn_model_keys = snapshot
+            .turns
+            .last()
+            .map(|t| vec![format!("{}:{}", t.provider.as_str(), t.model)])
+            .unwrap_or_default();
         for summary in &snapshot.by_model {
             let key = format!("{}:{}", summary.provider.as_str(), summary.model);
             tracker.model_order.push(key.clone());
@@ -359,20 +375,105 @@ impl SessionCostTracker {
         request_usages: Option<Option<&[TurnUsage]>>,
         engine: &PricingEngine,
     ) -> TurnCostEntry {
+        let entry = self.record_usage(
+            turn_id.into(),
+            provider,
+            model.into(),
+            usage,
+            request_usages,
+            engine,
+        );
+        self.finish_recording(entry)
+    }
+
+    /// Records one step whose `usage` may span several models, using the process environment's
+    /// `PricingEngine`. See [`Self::record_turn_by_model_with_engine`].
+    pub fn record_turn_by_model(
+        &mut self,
+        turn_id: impl Into<String>,
+        provider: ProviderName,
+        model: impl Into<String>,
+        usage: TurnUsage,
+        model_usages: &[ModelTurnUsage],
+    ) -> TurnCostEntry {
+        let engine = PricingEngine::from_process_env();
+        self.record_turn_by_model_with_engine(
+            turn_id,
+            provider,
+            model,
+            usage,
+            model_usages,
+            &engine,
+        )
+    }
+
+    /// Records one step whose `usage` may span several models. `model_usages` splits `usage` by
+    /// model; each model's tokens are priced at that model's rates and summed into its own
+    /// `byModel` entry, while the step still folds into one turn entry labelled `model`, and the
+    /// budget is checked once on the combined cost.
+    ///
+    /// An empty split, one that does not add up to `usage`, or one with no other model this
+    /// engine can price records exactly like [`Self::record_turn_with_engine`]. A model without
+    /// a price is charged at `model`'s rates rather than leaving the session cost unknown.
+    pub fn record_turn_by_model_with_engine(
+        &mut self,
+        turn_id: impl Into<String>,
+        provider: ProviderName,
+        model: impl Into<String>,
+        usage: TurnUsage,
+        model_usages: &[ModelTurnUsage],
+        engine: &PricingEngine,
+    ) -> TurnCostEntry {
         let turn_id = turn_id.into();
         let model = model.into();
+        let Some(slices) =
+            split_usage_by_priced_model(provider, &model, &usage, model_usages, engine)
+        else {
+            return self.record_turn_with_engine(turn_id, provider, model, usage, None, engine);
+        };
+        let mut entry = None;
+        for (slice_model, slice_usage) in slices {
+            entry = Some(self.record_usage(
+                turn_id.clone(),
+                provider,
+                slice_model,
+                slice_usage,
+                None,
+                engine,
+            ));
+        }
+        let entry = entry.expect("a model split always has a primary slice");
+        self.finish_recording(entry)
+    }
+
+    /// Folds one usage record into the turn entry, session totals and per-model summary,
+    /// without emitting events or checking the budget.
+    fn record_usage(
+        &mut self,
+        turn_id: String,
+        provider: ProviderName,
+        model: String,
+        usage: TurnUsage,
+        request_usages: Option<Option<&[TurnUsage]>>,
+        engine: &PricingEngine,
+    ) -> TurnCostEntry {
         let pricing = engine.resolve(provider, &model);
         let (cost_usd, cost_breakdown) =
             calculate_turn_usage_cost(&usage, pricing.as_ref(), request_usages);
 
         let now = Utc::now().to_rfc3339();
+        let model_key = format!("{}:{model}", provider.as_str());
         // A multi-step turn reports usage once per provider step under the same turn id. The
         // budget is charged per step, but the steps fold into one logical turn entry so
         // `totalTurns` / per-model `turns` / history are not inflated
-        // (`turnUsageAggregator.ts` records one aggregated entry per turn).
+        // (`turnUsageAggregator.ts` records one aggregated entry per turn). A model counts the
+        // turn once, however many of the turn's records it appears in.
         let (entry, counts_model_turn) = match self.turns.last_mut() {
             Some(existing) if existing.turn_id == turn_id => {
-                let same_model = existing.provider == provider && existing.model == model;
+                let first_for_model = !self.current_turn_model_keys.contains(&model_key);
+                if first_for_model {
+                    self.current_turn_model_keys.push(model_key);
+                }
                 existing.usage = merge_turn_usage(&existing.usage, &usage);
                 existing.estimated_cost_usd = match (existing.estimated_cost_usd, cost_usd) {
                     (Some(prev), Some(cur)) => Some(prev + cur),
@@ -383,7 +484,7 @@ impl SessionCostTracker {
                     _ => None,
                 };
                 existing.timestamp = now.clone();
-                (existing.clone(), !same_model)
+                (existing.clone(), first_for_model)
             }
             _ => {
                 let entry = TurnCostEntry {
@@ -399,6 +500,7 @@ impl SessionCostTracker {
                 };
                 self.turns.push(entry.clone());
                 self.lifetime_turn_count += 1;
+                self.current_turn_model_keys = vec![model_key];
                 (entry, true)
             }
         };
@@ -426,6 +528,11 @@ impl SessionCostTracker {
         }
 
         self.updated_at = now;
+        entry
+    }
+
+    /// Announces a recorded turn entry and evaluates the budget on the new session cost.
+    fn finish_recording(&mut self, entry: TurnCostEntry) -> TurnCostEntry {
         let cumulative = self.get_snapshot();
         self.emit(&CostTrackerEvent::TurnRecorded {
             entry: Box::new(entry.clone()),
@@ -720,6 +827,40 @@ fn merge_turn_usage(total: &TurnUsage, next: &TurnUsage) -> TurnUsage {
             _ => None,
         },
     }
+}
+
+/// Splits `usage` into `(model, usage)` slices to record, the primary `model` first. Slices of
+/// models `engine` cannot price fold into the primary. `None` means record `usage` whole under
+/// `model`: no split, a split that does not add up to `usage`, or nothing left to split out.
+fn split_usage_by_priced_model(
+    provider: ProviderName,
+    model: &str,
+    usage: &TurnUsage,
+    model_usages: &[ModelTurnUsage],
+    engine: &PricingEngine,
+) -> Option<Vec<(String, TurnUsage)>> {
+    let parts: Vec<TurnUsage> = model_usages.iter().map(|m| m.usage.clone()).collect();
+    if parts.is_empty() || !has_matching_token_usage(usage, &parts) {
+        return None;
+    }
+    let mut primary = TurnUsage::default();
+    let mut others: Vec<(String, TurnUsage)> = Vec::new();
+    for part in model_usages {
+        if part.model == model || engine.resolve(provider, &part.model).is_none() {
+            primary = merge_turn_usage(&primary, &part.usage);
+        } else if let Some((_, existing)) = others.iter_mut().find(|(m, _)| *m == part.model) {
+            *existing = merge_turn_usage(existing, &part.usage);
+        } else {
+            others.push((part.model.clone(), part.usage.clone()));
+        }
+    }
+    if others.is_empty() {
+        return None;
+    }
+    let mut slices = Vec::with_capacity(others.len() + 1);
+    slices.push((model.to_owned(), primary));
+    slices.extend(others);
+    Some(slices)
 }
 
 fn validate_budget_thresholds(thresholds: BudgetThresholds) -> Result<(), InferenceError> {

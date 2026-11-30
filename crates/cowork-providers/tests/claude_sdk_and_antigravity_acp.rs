@@ -3220,6 +3220,38 @@ for line in sys.stdin:
     assert_eq!(res1.usage.completion_tokens, 23);
     assert_eq!(res1.usage.cached_prompt_tokens, Some(30));
     assert_eq!(res1.usage.cache_write_prompt_tokens, Some(4));
+    // The Opus parent and its Haiku subagent stay separate so each is priced at its own rates;
+    // the request model's share is labelled with the request's model id.
+    let mut split: Vec<_> = res1
+        .model_usages
+        .iter()
+        .map(|m| (m.model.as_str(), &m.usage))
+        .collect();
+    split.sort_by_key(|(model, _)| *model);
+    assert_eq!(split.len(), 2);
+    let (haiku_model, haiku) = split[0];
+    let (opus_model, opus) = split[1];
+    assert_eq!(haiku_model, "claude-haiku-4-5");
+    assert_eq!(
+        (
+            haiku.prompt_tokens,
+            haiku.completion_tokens,
+            haiku.total_tokens
+        ),
+        (7, 3, 10)
+    );
+    assert_eq!(haiku.cached_prompt_tokens, None);
+    assert_eq!(opus_model, "claude-opus-4-8");
+    assert_eq!(
+        (
+            opus.prompt_tokens,
+            opus.completion_tokens,
+            opus.total_tokens
+        ),
+        (100 + 30 + 4, 20, 154)
+    );
+    assert_eq!(opus.cached_prompt_tokens, Some(30));
+    assert_eq!(opus.cache_write_prompt_tokens, Some(4));
 
     // The stored session is gone: the resumed run fails before any output and is retried once
     // without --resume, replaying the full history.

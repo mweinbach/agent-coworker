@@ -844,12 +844,14 @@ impl TurnStepRunner {
                 let budget_before = guard.0.get_budget_status();
                 let warn_before = budget_before.warning_triggered;
                 let stop_before = budget_before.stop_triggered;
-                guard.0.record_turn(
+                // A step that ran several models (native subagents on another model) prices
+                // each model's tokens at its own rates; otherwise this records as one model.
+                guard.0.record_turn_by_model(
                     &self.cfg.turn_id,
                     self.cfg.provider,
                     &self.cfg.model_id,
                     step_ok.usage.clone(),
-                    None,
+                    &step_ok.model_usages,
                 );
                 let budget_now = guard.0.get_budget_status();
                 let warn_evt = (!warn_before && budget_now.warning_triggered).then(|| {
@@ -2557,6 +2559,7 @@ mod tests {
                     request_fingerprint: String::new(),
                 }),
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }
     }
@@ -2619,6 +2622,7 @@ mod tests {
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }
     }
@@ -2740,6 +2744,7 @@ mod tests {
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }
     }
@@ -2840,6 +2845,7 @@ mod tests {
                     usage: TurnUsage::default(),
                     continuation: None,
                     raw_events: Vec::new(),
+                    model_usages: Vec::new(),
                 });
             }
             if self.ending == PartialStepEnding::SilentError {
@@ -3050,6 +3056,7 @@ mod tests {
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }
     }
@@ -3212,6 +3219,7 @@ mod tests {
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }
     }
@@ -3318,6 +3326,7 @@ mod tests {
                 },
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }
     }
@@ -3364,6 +3373,128 @@ mod tests {
         assert_eq!(snap.turns[0].usage.total_tokens, 330);
         assert_eq!(snap.total_tokens, 330);
         assert_eq!(snap.by_model[0].turns, 1);
+    }
+
+    /// One final-answer step that ran an Opus parent and a Haiku subagent.
+    struct MixedModelStepTransport;
+
+    fn usage_of(prompt: u64, completion: u64) -> TurnUsage {
+        TurnUsage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            ..TurnUsage::default()
+        }
+    }
+
+    #[async_trait]
+    impl ProviderTransport for MixedModelStepTransport {
+        async fn stream_step(
+            &self,
+            _req: ProviderStepRequest,
+            _budget: &StepBudget,
+            _on_event: &mut cowork_providers::StreamEventCallback<'_>,
+        ) -> Result<cowork_providers::ProviderStepResult, cowork_inference::ProviderTransportError>
+        {
+            let mut assistant = new_user_text_message("");
+            assistant.role = MessageRole::Assistant;
+            assistant.content = vec![ContentBlock::Text {
+                text: "done".to_owned(),
+                phase: None,
+                citations: Vec::new(),
+                provider_meta: ProviderOpaqueMeta::default(),
+            }];
+            Ok(cowork_providers::ProviderStepResult {
+                assistant,
+                persisted_assistant: None,
+                usage: usage_of(1_100_000, 110_000),
+                model_usages: vec![
+                    cowork_inference::ModelTurnUsage {
+                        model: "claude-opus-4-8".to_owned(),
+                        usage: usage_of(100_000, 10_000),
+                    },
+                    cowork_inference::ModelTurnUsage {
+                        model: "claude-haiku-4-5".to_owned(),
+                        usage: usage_of(1_000_000, 100_000),
+                    },
+                ],
+                continuation: None,
+                raw_events: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_model_step_is_priced_per_model_for_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = "claude-opus-4-8";
+        let runner = TurnStepRunner::new(test_config(ProviderName::ClaudeSdk, model, 4));
+        let mut ctx = ToolExecutionContext::new_for_tests(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            ProviderName::ClaudeSdk,
+            model,
+        );
+        let recording = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn HarnessEventSink> = recording.clone();
+        let im = Arc::new(InteractionManager::new("t", Arc::clone(&sink)));
+        let steer = Arc::new(SteerCoordinator::new("t", "turn", Arc::clone(&sink), None));
+        // Built-in rates: Opus $5/$25 and Haiku $1/$5 per million tokens, so the step costs
+        // $0.75 + $1.50 = $2.25. Pricing every token as Opus would be $8.25, past the hard cap.
+        let mut cost = SessionCostTracker::new(
+            "t",
+            Some(cowork_inference::BudgetThresholds {
+                warn_at_usd: Some(2.0),
+                stop_at_usd: Some(3.0),
+            }),
+        );
+        let outcome = runner
+            .run_turn(
+                Arc::new(MixedModelStepTransport),
+                vec![new_user_text_message("hi")],
+                &mut ctx,
+                &im,
+                &steer,
+                &mut cost,
+                None,
+                sink,
+            )
+            .await;
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.usage.total_tokens, 1_210_000);
+
+        let snap = cost.get_snapshot();
+        assert_eq!(snap.total_turns, 1);
+        assert_eq!(snap.turns[0].model, model);
+        assert_eq!(snap.total_tokens, 1_210_000);
+        let models: Vec<_> = snap
+            .by_model
+            .iter()
+            .map(|m| (m.model.as_str(), m.turns, m.total_tokens))
+            .collect();
+        assert_eq!(
+            models,
+            [
+                ("claude-opus-4-8", 1, 110_000),
+                ("claude-haiku-4-5", 1, 1_100_000)
+            ]
+        );
+        let total = snap.estimated_total_cost_usd.unwrap();
+        assert!((total - 2.25).abs() < 1e-9, "{total}");
+
+        let notifications = recording.notifications.lock();
+        let warning: Vec<_> = notifications
+            .iter()
+            .filter(|(method, _)| method == "cowork/session/budgetWarning")
+            .map(|(_, params)| params["currentCostUsd"].as_f64().unwrap())
+            .collect();
+        assert_eq!(warning.len(), 1);
+        assert!((warning[0] - 2.25).abs() < 1e-9);
+        assert!(
+            !notifications
+                .iter()
+                .any(|(method, _)| method == "cowork/session/budgetExceeded")
+        );
     }
 
     #[derive(Default)]
@@ -3499,6 +3630,7 @@ mod tests {
                         usage: TurnUsage::default(),
                         continuation: None,
                         raw_events: Vec::new(),
+                        model_usages: Vec::new(),
                     })
                 }
             }
@@ -3734,6 +3866,7 @@ mod tests {
                 usage: TurnUsage::default(),
                 continuation: None,
                 raw_events: Vec::new(),
+                model_usages: Vec::new(),
             })
         }
     }

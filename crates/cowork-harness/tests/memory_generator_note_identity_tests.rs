@@ -241,6 +241,7 @@ impl ProviderTransport for ScriptedModel {
             usage: TurnUsage::default(),
             continuation: None,
             raw_events: Vec::new(),
+            model_usages: Vec::new(),
         })
     }
 }

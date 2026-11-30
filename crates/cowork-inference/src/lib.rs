@@ -37,8 +37,8 @@ pub use continuation::{
 };
 pub use cost_tracker::{
     BudgetStatus, BudgetThresholdUpdate, BudgetThresholds, COMPACT_SNAPSHOT_TURNS_LIMIT,
-    CostTrackerEvent, ModelUsageSummary, SessionCostTracker, SessionUsageSnapshot, TurnCostEntry,
-    TurnUsage, UsageCostBreakdown,
+    CostTrackerEvent, ModelTurnUsage, ModelUsageSummary, SessionCostTracker, SessionUsageSnapshot,
+    TurnCostEntry, TurnUsage, UsageCostBreakdown,
 };
 pub use error::InferenceError;
 pub use legacy_messages::migrate_stored_message;

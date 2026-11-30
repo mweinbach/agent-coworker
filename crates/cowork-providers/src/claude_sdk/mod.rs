@@ -12,8 +12,8 @@ use chrono::Utc;
 use cowork_config::{cowork_home, env_map_from_process};
 use cowork_inference::{
     CanonicalMessage, ContentBlock, ContinuationFingerprintInput, MediaKind, MediaSource,
-    MessageRole, ProviderContinuationState, ProviderOpaqueMeta, ProviderTransportError,
-    ReasoningStreamMode, StepBudget, StopReason, StreamEvent, TurnUsage,
+    MessageRole, ModelTurnUsage, ProviderContinuationState, ProviderOpaqueMeta,
+    ProviderTransportError, ReasoningStreamMode, StepBudget, StopReason, StreamEvent, TurnUsage,
     compute_continuation_fingerprint, filter_persisted_assistant_history,
     validate_continuation_state,
 };
@@ -700,25 +700,70 @@ fn parse_claude_usage(usage_val: &Value) -> TurnUsage {
     }
 }
 
-/// Sums the result message's per-model `modelUsage` totals, which (unlike `usage`) also cover
+/// Reads the result message's per-model `modelUsage` totals, which (unlike `usage`) also cover
 /// subagent and compaction calls. Claude Code restores a resumed session's earlier totals into
 /// `modelUsage`, so callers only use it for runs that did not `--resume`.
-fn parse_claude_model_usage(model_usage: &Value) -> Option<TurnUsage> {
+///
+/// Returns the sum over all models and, when more than one model ran, each model's share with
+/// the request model's share listed under `primary_model`. The split is left empty when no entry
+/// is recognisably the request model, so the sum is then attributed to it as a whole.
+fn parse_claude_model_usage(
+    model_usage: &Value,
+    primary_model: &str,
+) -> Option<(TurnUsage, Vec<ModelTurnUsage>)> {
     let models = model_usage.as_object().filter(|m| !m.is_empty())?;
     let field = |entry: &Value, key: &str| entry.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let counts = |input: u64, output: u64, cache_read: u64, cache_write: u64| {
+        parse_claude_usage(&json!({
+            "input_tokens": input,
+            "output_tokens": output,
+            "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_write,
+        }))
+    };
     let (mut input, mut output, mut cache_read, mut cache_write) = (0u64, 0u64, 0u64, 0u64);
-    for entry in models.values() {
-        input = input.saturating_add(field(entry, "inputTokens"));
-        output = output.saturating_add(field(entry, "outputTokens"));
-        cache_read = cache_read.saturating_add(field(entry, "cacheReadInputTokens"));
-        cache_write = cache_write.saturating_add(field(entry, "cacheCreationInputTokens"));
+    let mut per_model = Vec::with_capacity(models.len());
+    for (name, entry) in models {
+        let (i, o, cr, cw) = (
+            field(entry, "inputTokens"),
+            field(entry, "outputTokens"),
+            field(entry, "cacheReadInputTokens"),
+            field(entry, "cacheCreationInputTokens"),
+        );
+        input = input.saturating_add(i);
+        output = output.saturating_add(o);
+        cache_read = cache_read.saturating_add(cr);
+        cache_write = cache_write.saturating_add(cw);
+        per_model.push(ModelTurnUsage {
+            model: name.clone(),
+            usage: counts(i, o, cr, cw),
+        });
     }
-    Some(parse_claude_usage(&json!({
-        "input_tokens": input,
-        "output_tokens": output,
-        "cache_read_input_tokens": cache_read,
-        "cache_creation_input_tokens": cache_write,
-    })))
+    let total = counts(input, output, cache_read, cache_write);
+    if per_model.len() < 2 {
+        return Some((total, Vec::new()));
+    }
+    // Claude Code keys `modelUsage` by the model it called: the `--model` id, possibly with a
+    // dated or context-window suffix.
+    let primary = per_model
+        .iter()
+        .position(|m| m.model == primary_model)
+        .or_else(|| {
+            let mut suffixed = per_model.iter().enumerate().filter(|(_, m)| {
+                m.model
+                    .strip_prefix(primary_model)
+                    .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('['))
+            });
+            match (suffixed.next(), suffixed.next()) {
+                (Some((idx, _)), None) => Some(idx),
+                _ => None,
+            }
+        });
+    let Some(primary) = primary else {
+        return Some((total, Vec::new()));
+    };
+    per_model[primary].model = primary_model.to_owned();
+    Some((total, per_model))
 }
 
 /// Maps a Claude Code `result` message to a canonical stop reason. `stop_reason` is the final
@@ -1159,6 +1204,7 @@ impl ClaudeSdkTransport {
         let mut final_text = String::new();
         let mut final_thinking = String::new();
         let mut usage = TurnUsage::default();
+        let mut model_usages: Vec<ModelTurnUsage> = Vec::new();
         let mut saw_result = false;
         let mut result_error: Option<String> = None;
         let mut stop_reason = StopReason::Stop;
@@ -1555,9 +1601,12 @@ impl ClaudeSdkTransport {
                                 usage = parse_claude_usage(u);
                             }
                             if resume_plan.is_none()
-                                && let Some(u) = msg.get("modelUsage").and_then(parse_claude_model_usage)
+                                && let Some((u, split)) = msg
+                                    .get("modelUsage")
+                                    .and_then(|m| parse_claude_model_usage(m, &request.model_id))
                             {
                                 usage = u;
+                                model_usages = split;
                             }
                             stop_reason = claude_result_stop_reason(&msg);
                             if let Some(res_text) = msg.get("result").and_then(Value::as_str)
@@ -1700,8 +1749,57 @@ impl ClaudeSdkTransport {
             assistant,
             persisted_assistant,
             usage,
+            model_usages,
             continuation,
             raw_events,
         })
+    }
+}
+
+#[cfg(test)]
+mod model_usage_tests {
+    use super::*;
+
+    fn entry(input: u64, output: u64) -> Value {
+        json!({"inputTokens": input, "outputTokens": output})
+    }
+
+    #[test]
+    fn one_model_reports_no_split() {
+        let (total, split) =
+            parse_claude_model_usage(&json!({"claude-opus-4-8": entry(10, 2)}), "claude-opus-4-8")
+                .unwrap();
+        assert_eq!(total.total_tokens, 12);
+        assert!(split.is_empty());
+    }
+
+    #[test]
+    fn suffixed_primary_key_is_labelled_with_the_request_model() {
+        let (total, split) = parse_claude_model_usage(
+            &json!({
+                "claude-opus-4-8-20260101": entry(10, 2),
+                "claude-haiku-4-5": entry(5, 1),
+            }),
+            "claude-opus-4-8",
+        )
+        .unwrap();
+        assert_eq!(total.total_tokens, 18);
+        let mut models: Vec<_> = split
+            .iter()
+            .map(|m| (m.model.as_str(), m.usage.total_tokens))
+            .collect();
+        models.sort_unstable();
+        assert_eq!(models, [("claude-haiku-4-5", 6), ("claude-opus-4-8", 12)]);
+    }
+
+    #[test]
+    fn unrecognised_primary_keeps_the_sum_whole() {
+        let (total, split) = parse_claude_model_usage(
+            &json!({"claude-sonnet-4-6": entry(10, 2), "claude-haiku-4-5": entry(5, 1)}),
+            "claude-opus-4-8",
+        )
+        .unwrap();
+        assert_eq!(total.total_tokens, 18);
+        assert!(split.is_empty());
     }
 }

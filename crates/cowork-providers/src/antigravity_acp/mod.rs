@@ -1992,6 +1992,7 @@ impl ProviderTransport for AntigravityAcpTransport {
             usage,
             continuation,
             raw_events,
+            model_usages: Vec::new(),
         })
     }
 }

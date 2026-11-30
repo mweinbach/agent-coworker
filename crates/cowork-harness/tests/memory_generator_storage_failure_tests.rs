@@ -193,6 +193,7 @@ impl ProviderTransport for MockMemoryModel {
             usage: TurnUsage::default(),
             continuation: None,
             raw_events: Vec::new(),
+            model_usages: Vec::new(),
         })
     }
 }

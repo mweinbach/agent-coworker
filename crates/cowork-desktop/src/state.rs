@@ -935,6 +935,31 @@ pub struct ComposerDraft {
     pub submission_error: Option<String>,
 }
 
+impl ComposerDraft {
+    /// True when nothing in the draft would be saved (no text, files, references or picks).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty()
+            && self.attachments.is_empty()
+            && self.references.is_empty()
+            && self.provider.is_none()
+            && self.model.is_none()
+            && self.reasoning_effort.is_none()
+    }
+}
+
+/// An unfinished new-chat prompt the previous desktop app saved under
+/// `creationDrafts.research`. It is read on load only: `NativeReady` moves it into the landing
+/// new-chat composer unless that composer already holds a draft, and the next save drops the
+/// legacy entry so it cannot come back.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LegacyResearchDraft {
+    /// The prompt with only the attachments that can be sent as saved.
+    pub draft: ComposerDraft,
+    /// File names of saved attachments that were left out: no readable bytes, a kind the
+    /// composer cannot hold, or over the per-message attachment limits.
+    pub dropped_attachments: Vec<String>,
+}
+
 /// The task-creation draft the native task form owns: workspace, title, objective and
 /// idempotency key. When a draft saved by the old task form is loaded, its extra brief sections
 /// (context, requirements, constraints, acceptance criteria, decisions, work plan) are folded into
@@ -1823,6 +1848,9 @@ pub struct PersistedDesktopState {
     pub composer_drafts: HashMap<String, ComposerDraft>,
     #[serde(default)]
     pub task_creation_draft: TaskCreationDraftState,
+    /// Load-only: the previous app's pending new-chat prompt (`creationDrafts.research`).
+    #[serde(skip)]
+    pub legacy_research_draft: Option<LegacyResearchDraft>,
     /// When true, `merge_core_snapshot_into_document` preserves server-added on-disk workspaces
     /// not yet reconciled into the UI snapshot unless explicitly listed in `removed_workspace_ids`.
     #[serde(skip)]
@@ -5319,6 +5347,40 @@ impl AppState {
         Some((ws_id, ws_root, uploads_directory))
     }
 
+    /// Tells the user which attachments of a restored legacy prompt were left out.
+    fn report_unrestored_legacy_attachments(
+        &mut self,
+        filenames: &[String],
+        prompt_restored: bool,
+    ) {
+        let noun = if filenames.len() == 1 {
+            "attachment"
+        } else {
+            "attachments"
+        };
+        let lead = if prompt_restored {
+            "Your unfinished prompt was restored without"
+        } else {
+            "Your unfinished prompt could not be restored because it only had"
+        };
+        let message = format!(
+            "{lead} {} {noun} that could not be kept (missing data or over the attachment \
+             limits): {}. Attach them again before sending.",
+            filenames.len(),
+            filenames.join(", ")
+        );
+        let toast_ts = self.wall_clock_secs();
+        self.toasts.retain(|t| t.key != "legacy-draft-attachments");
+        self.toasts.push(NotificationRecord {
+            key: "legacy-draft-attachments".to_string(),
+            title: "Some draft attachments were not restored".to_string(),
+            description: Some(message),
+            tone: NotificationTone::Warning,
+            created_at_secs: toast_ts,
+            link: None,
+        });
+    }
+
     fn report_composer_attachment_error(&mut self, key: &str, message: String) {
         self.composer_drafts
             .entry(key.to_string())
@@ -5603,6 +5665,27 @@ impl AppState {
                     let landing_key = self.landing_composer_key();
                     restored_drafts.entry(landing_key).or_insert(draft);
                 }
+                // The previous app's pending new-chat prompt goes into the landing composer, but a
+                // draft that composer already holds is newer and wins. Either way the next save
+                // drops the legacy entry, so the migration happens once.
+                let legacy_research_migrated = match persisted.legacy_research_draft {
+                    Some(legacy) => {
+                        let landing_key = self.landing_composer_key();
+                        let vacant = !restored_drafts.contains_key(&landing_key);
+                        let restorable = !legacy.draft.is_empty();
+                        if vacant && restorable {
+                            restored_drafts.insert(landing_key, legacy.draft);
+                        }
+                        if vacant && !legacy.dropped_attachments.is_empty() {
+                            self.report_unrestored_legacy_attachments(
+                                &legacy.dropped_attachments,
+                                restorable,
+                            );
+                        }
+                        true
+                    }
+                    None => false,
+                };
                 if !persisted_task_creation_draft.is_empty() {
                     let target = persisted_task_creation_draft.workspace_id.as_str();
                     if target.is_empty() || self.active_workspace_id.as_deref() == Some(target) {
@@ -5621,6 +5704,10 @@ impl AppState {
                     self.composer_edit = TextEdit::new(&draft.text);
                 }
                 self.sync_active_explorer_dir();
+                if legacy_research_migrated {
+                    // Commit the migration (and drop the legacy entry) without waiting for an edit.
+                    self.persist_state();
+                }
             }
             StoreEvent::SystemAppearanceChanged { system_dark } => {
                 self.system_dark_override = Some(system_dark);
@@ -16675,6 +16762,7 @@ impl AppState {
             product_analytics: self.product_analytics.clone(),
             composer_drafts: self.persistable_composer_drafts(),
             task_creation_draft: self.current_task_creation_draft(),
+            legacy_research_draft: None,
             preserve_unlisted_workspaces: true,
             removed_workspace_ids: self.pending_removed_workspace_ids.drain().collect(),
         };
@@ -27343,6 +27431,211 @@ mod tests {
                 .map(|d| d.text.as_str()),
             Some("new chat draft")
         );
+    }
+
+    /// An upgraded profile whose only unfinished prompt is the old app's
+    /// `creationDrafts.research`, optionally next to native `composerDrafts`.
+    fn legacy_research_profile(composer_drafts: Option<Value>, research: Value) -> Value {
+        let mut doc = json!({
+            "version": 2,
+            "workspaces": [{
+                "id": "ws-1",
+                "name": "Alpha",
+                "path": "/tmp/alpha",
+                "workspaceKind": "project",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "lastOpenedAt": "2026-01-01T00:00:00Z"
+            }],
+            "threads": [],
+            "activeWorkspaceId": "ws-1",
+            "creationDrafts": { "research": research }
+        });
+        if let Some(drafts) = composer_drafts {
+            doc["composerDrafts"] = drafts;
+        }
+        doc
+    }
+
+    fn legacy_research_value(attachments: Value) -> Value {
+        json!({
+            "revision": 2,
+            "generation": 0,
+            "updatedAt": "2026-01-02T00:00:00.000Z",
+            "text": "draft from the old app",
+            "attachments": attachments,
+            "references": [],
+            "provider": null,
+            "model": null,
+            "reasoningEffort": null
+        })
+    }
+
+    fn hydrate_from_doc(doc: &Value) -> AppState {
+        let mut state = AppState::default();
+        state.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(crate::native::persistence::core_state_from_document(doc)),
+            is_packaged: false,
+            system_dark: None,
+        });
+        state
+    }
+
+    fn last_saved_snapshot(state: &AppState) -> PersistedDesktopState {
+        state
+            .services
+            .emitted_native_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                NativeCommand::SavePersistedState(snap) => Some(snap.as_ref().clone()),
+                _ => None,
+            })
+            .expect("expected SavePersistedState")
+    }
+
+    #[test]
+    fn legacy_research_draft_restores_into_landing_composer_once() {
+        let legacy_doc = legacy_research_profile(
+            None,
+            legacy_research_value(json!([{
+                "filename": "notes.txt",
+                "mimeType": "text/plain",
+                "size": 5,
+                "contentBase64": "aGVsbG8="
+            }])),
+        );
+        let state = hydrate_from_doc(&legacy_doc);
+        assert_eq!(state.composer_key(), "new:project:ws-1");
+        assert_eq!(state.composer_edit.text, "draft from the old app");
+        let draft = state.composer_drafts.get("new:project:ws-1").unwrap();
+        assert_eq!(draft.attachments.len(), 1);
+        assert!(
+            !state
+                .toasts
+                .iter()
+                .any(|t| t.key == "legacy-draft-attachments")
+        );
+
+        // The migration is saved right away and the legacy entry is gone from that save.
+        let saved_doc = crate::native::persistence::merge_core_snapshot_into_document(
+            legacy_doc,
+            &last_saved_snapshot(&state),
+        );
+        assert!(saved_doc["creationDrafts"].get("research").is_none());
+        assert_eq!(
+            saved_doc["composerDrafts"]["new:project:ws-1"]["text"],
+            json!("draft from the old app")
+        );
+
+        // A second launch restores the same single draft and has nothing left to migrate.
+        let reloaded_core = crate::native::persistence::core_state_from_document(&saved_doc);
+        assert!(reloaded_core.legacy_research_draft.is_none());
+        let reloaded = hydrate_from_doc(&saved_doc);
+        assert_eq!(reloaded.composer_edit.text, "draft from the old app");
+        let new_chat_drafts: Vec<&String> = reloaded
+            .composer_drafts
+            .keys()
+            .filter(|k| k.starts_with("new:"))
+            .collect();
+        assert_eq!(new_chat_drafts, vec!["new:project:ws-1"]);
+        assert_eq!(
+            reloaded.composer_drafts.get("new:project:ws-1"),
+            Some(draft)
+        );
+    }
+
+    #[test]
+    fn newer_native_new_chat_draft_wins_over_legacy_research_draft() {
+        let legacy_doc = legacy_research_profile(
+            Some(json!({
+                "new:project:ws-1": {
+                    "text": "typed in the native app",
+                    "attachments": [],
+                    "references": []
+                }
+            })),
+            legacy_research_value(json!([{ "filename": "lost.pdf" }])),
+        );
+        let state = hydrate_from_doc(&legacy_doc);
+        assert_eq!(state.composer_edit.text, "typed in the native app");
+        assert_eq!(
+            state
+                .composer_drafts
+                .get("new:project:ws-1")
+                .map(|d| (d.text.as_str(), d.attachments.len())),
+            Some(("typed in the native app", 0))
+        );
+        // The superseded legacy draft is not announced either.
+        assert!(
+            !state
+                .toasts
+                .iter()
+                .any(|t| t.key == "legacy-draft-attachments")
+        );
+
+        let saved_doc = crate::native::persistence::merge_core_snapshot_into_document(
+            legacy_doc,
+            &last_saved_snapshot(&state),
+        );
+        assert!(saved_doc["creationDrafts"].get("research").is_none());
+        assert_eq!(
+            saved_doc["composerDrafts"]["new:project:ws-1"]["text"],
+            json!("typed in the native app")
+        );
+    }
+
+    #[test]
+    fn sent_or_cleared_legacy_research_draft_leaves_nothing_to_resurrect() {
+        let legacy_doc = legacy_research_profile(None, legacy_research_value(json!([])));
+        let mut state = hydrate_from_doc(&legacy_doc);
+        assert_eq!(state.composer_edit.text, "draft from the old app");
+        // What a send (or clearing the composer) leaves behind for the landing composer.
+        state.composer_drafts.remove("new:project:ws-1");
+        state.composer_edit = TextEdit::new("");
+        state.persist_state_for_shutdown();
+
+        // Even against the on-disk document that still holds the legacy entry.
+        let saved_doc = crate::native::persistence::merge_core_snapshot_into_document(
+            legacy_doc,
+            &last_saved_snapshot(&state),
+        );
+        assert!(saved_doc["creationDrafts"].get("research").is_none());
+        assert!(saved_doc.get("composerDrafts").is_none());
+        let reloaded = hydrate_from_doc(&saved_doc);
+        assert!(reloaded.composer_edit.text.is_empty());
+        assert!(!reloaded.composer_drafts.contains_key("new:project:ws-1"));
+    }
+
+    #[test]
+    fn legacy_research_draft_names_attachments_it_could_not_restore() {
+        let legacy_doc = legacy_research_profile(
+            None,
+            legacy_research_value(json!([
+                { "filename": "kept.txt", "mimeType": "text/plain", "contentBase64": "aGk=" },
+                { "filename": "missing.pdf", "mimeType": "application/pdf", "size": 2048 }
+            ])),
+        );
+        let state = hydrate_from_doc(&legacy_doc);
+        assert_eq!(state.composer_edit.text, "draft from the old app");
+        assert_eq!(
+            state
+                .composer_drafts
+                .get("new:project:ws-1")
+                .map(|d| d.attachments.clone()),
+            Some(vec![TurnAttachmentInputPart::InlineFile {
+                filename: "kept.txt".to_string(),
+                content_base64: "aGk=".to_string(),
+                mime_type: "text/plain".to_string(),
+            }])
+        );
+        let toast = state
+            .toasts
+            .iter()
+            .find(|t| t.key == "legacy-draft-attachments")
+            .expect("user is told which attachments were left out");
+        let description = toast.description.as_deref().unwrap_or_default();
+        assert!(description.contains("missing.pdf"), "{description}");
+        assert!(!description.contains("kept.txt"), "{description}");
     }
 
     #[test]

@@ -20,7 +20,7 @@ use super::validation::{assert_direction, assert_safe_id, assert_within_transcri
 use crate::actions::SidebarSectionKey;
 use crate::motion::MotionStyle;
 use crate::state::{
-    ComposerDraft, DesktopSettings, OnboardingState, PersistedDesktopState,
+    ComposerDraft, DesktopSettings, LegacyResearchDraft, OnboardingState, PersistedDesktopState,
     PrivacyTelemetrySettings, ReasoningEffortValue, TaskCreationDraftState, ThreadBusyPolicy,
     ThreadRecord, ThreadStatus, WorkspaceRecord,
 };
@@ -390,7 +390,8 @@ impl PersistenceService {
     /// Merges the UI-owned `PersistedDesktopState` into preserved on-disk `state.json`,
     /// keeping task-scoped threads and server-owned fields (`providerState`, per-workspace
     /// routing, `creationDrafts`) intact while round-tripping `composerDrafts`, then writes
-    /// atomically with `0o600`.
+    /// atomically with `0o600`. A restorable legacy `creationDrafts.research` prompt is dropped:
+    /// loading handed it to the UI, whose composer drafts now own it.
     pub fn merge_and_save_core_snapshot(
         &self,
         snapshot: &PersistedDesktopState,
@@ -398,9 +399,14 @@ impl PersistenceService {
         let _guard = self.lock_state()?;
         self.ensure_storage_ready_locked()?;
 
-        let previous = self.read_raw_json_object_locked().unwrap_or(None);
+        let mut previous = self.read_raw_json_object_locked().unwrap_or(None);
         let base_doc = previous.clone().unwrap_or_else(default_state_document);
         let merged = merge_core_snapshot_into_document(base_doc, snapshot);
+        // The merge consumed a restorable legacy research draft; keep the write-time
+        // preservation of unknown drafts from carrying it forward again.
+        if let Some(prev) = previous.as_mut() {
+            drop_restorable_legacy_research_draft(prev);
+        }
         self.write_state_document_locked(merged, previous.as_ref())
     }
 
@@ -1154,6 +1160,7 @@ pub fn core_state_from_document(doc: &Value) -> PersistedDesktopState {
         &out.workspaces,
         out.active_workspace_id.as_deref(),
     );
+    out.legacy_research_draft = legacy_research_draft_from_document(obj);
 
     out
 }
@@ -1600,9 +1607,95 @@ pub fn merge_core_snapshot_into_document(base: Value, snapshot: &PersistedDeskto
         "task".to_string(),
         task_creation_draft_to_value(&snapshot.task_creation_draft),
     );
+    // The UI was handed any restorable legacy research draft when it loaded this document, so
+    // its composer drafts are now the source of truth for it (including a send or clear).
+    if legacy_research_draft_from_value(creation_drafts.get("research")).is_some() {
+        creation_drafts.remove("research");
+    }
     doc.insert("creationDrafts".to_string(), Value::Object(creation_drafts));
 
     Value::Object(doc)
+}
+
+/// Limits a restored legacy draft's attachments must meet to be sent as saved: the per-message
+/// count and the 25 MB per-file / combined inline limits the harness enforces on a turn.
+const LEGACY_DRAFT_MAX_ATTACHMENTS: usize = 8;
+const LEGACY_DRAFT_MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+
+fn legacy_research_draft_from_document(doc: &Map<String, Value>) -> Option<LegacyResearchDraft> {
+    legacy_research_draft_from_value(doc.get("creationDrafts").and_then(|d| d.get("research")))
+}
+
+/// Reads the previous app's pending new-chat prompt (`creationDrafts.research`, saved in the
+/// composer-draft shape). Returns `None` when there is nothing in it to restore.
+fn legacy_research_draft_from_value(value: Option<&Value>) -> Option<LegacyResearchDraft> {
+    use base64::Engine as _;
+
+    let map = value?.as_object()?;
+    let without_attachments: Map<String, Value> = map
+        .iter()
+        .filter(|(key, _)| key.as_str() != "attachments")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let base = core_composer_draft_from_value(&Value::Object(without_attachments)).map(|(d, _)| d);
+
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    let mut total_bytes = 0usize;
+    for raw in map
+        .get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = raw
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or("attachment")
+            .to_string();
+        // The old app saved file bytes inline; anything else has nothing the composer can send.
+        let part = parse_persisted_composer_attachment(raw);
+        let decoded_len = match &part {
+            Some(TurnAttachmentInputPart::InlineFile { content_base64, .. }) => {
+                base64::engine::general_purpose::STANDARD
+                    .decode(content_base64.as_bytes())
+                    .ok()
+                    .map(|bytes| bytes.len())
+            }
+            _ => None,
+        };
+        match (part, decoded_len) {
+            (Some(part), Some(len))
+                if kept.len() < LEGACY_DRAFT_MAX_ATTACHMENTS
+                    && total_bytes + len <= LEGACY_DRAFT_MAX_ATTACHMENT_BYTES =>
+            {
+                total_bytes += len;
+                kept.push(part);
+            }
+            _ => dropped.push(name),
+        }
+    }
+
+    if base.is_none() && kept.is_empty() && dropped.is_empty() {
+        return None;
+    }
+    let mut draft = base.unwrap_or_default();
+    draft.attachments = kept;
+    Some(LegacyResearchDraft {
+        draft,
+        dropped_attachments: dropped,
+    })
+}
+
+/// Drops a restorable legacy research draft from `doc` (see `merge_core_snapshot_into_document`).
+fn drop_restorable_legacy_research_draft(doc: &mut Value) {
+    if let Some(drafts) = doc.get_mut("creationDrafts").and_then(Value::as_object_mut)
+        && legacy_research_draft_from_value(drafts.get("research")).is_some()
+    {
+        drafts.remove("research");
+    }
 }
 
 fn is_empty_composer_draft(draft: &ComposerDraft) -> bool {
@@ -3310,6 +3403,192 @@ mod tests {
         });
         let restored = task_creation_draft_from_value(Some(&draft));
         assert_eq!(restored.objective, "Just this");
+    }
+
+    /// A pending new-chat prompt as the old app saved it under `creationDrafts.research`.
+    fn legacy_research_draft_value() -> Value {
+        json!({
+            "revision": 3,
+            "generation": 0,
+            "updatedAt": "2026-01-03T00:00:00.000Z",
+            "text": "Summarize the attached notes",
+            "attachments": [{
+                "filename": "notes.txt",
+                "mimeType": "text/plain",
+                "size": 5,
+                "lastModified": 1,
+                "signature": "notes.txt\u{0}text/plain\u{0}5\u{0}1",
+                "contentBase64": "aGVsbG8="
+            }],
+            "references": [],
+            "provider": "openai",
+            "model": "gpt-5.4",
+            "reasoningEffort": "high"
+        })
+    }
+
+    fn research_draft_test_service() -> (tempfile::TempDir, PersistenceService) {
+        let tmp = tempdir().unwrap();
+        let user_data = tmp.path().join("Cowork");
+        let chats_root = tmp.path().join("chats");
+        let proj_a = tmp.path().join("project-a");
+        for dir in [&chats_root, &proj_a] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let service = PersistenceService::new(user_data, None, true, None)
+            .with_one_off_chats_root(chats_root);
+        service
+            .save_state_value(json!({
+                "version": 2,
+                "workspaces": [{
+                    "id": "ws-a",
+                    "name": "Project A",
+                    "path": proj_a,
+                    "workspaceKind": "project",
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "lastOpenedAt": "2026-01-02T00:00:00.000Z"
+                }],
+                "activeWorkspaceId": "ws-a",
+                "creationDrafts": { "research": legacy_research_draft_value() }
+            }))
+            .unwrap();
+        (tmp, service)
+    }
+
+    #[test]
+    fn legacy_research_draft_loads_and_is_dropped_once_the_composer_owns_it() {
+        let (_tmp, service) = research_draft_test_service();
+        let loaded = core_state_from_document(&service.load_state_value().unwrap());
+        assert!(loaded.composer_drafts.is_empty());
+        let legacy = loaded
+            .legacy_research_draft
+            .clone()
+            .expect("pending research draft is offered to the UI");
+        assert_eq!(legacy.draft.text, "Summarize the attached notes");
+        assert_eq!(legacy.draft.provider.as_deref(), Some("openai"));
+        assert_eq!(legacy.draft.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(
+            legacy.draft.reasoning_effort,
+            Some(ReasoningEffortValue::High)
+        );
+        assert_eq!(
+            legacy.draft.attachments,
+            vec![TurnAttachmentInputPart::InlineFile {
+                filename: "notes.txt".to_string(),
+                content_base64: "aGVsbG8=".to_string(),
+                mime_type: "text/plain".to_string(),
+            }]
+        );
+        assert!(legacy.dropped_attachments.is_empty());
+
+        // The UI placed it in the landing composer; that save replaces the legacy entry.
+        let mut snapshot = loaded.clone();
+        snapshot
+            .composer_drafts
+            .insert("new:project:ws-a".to_string(), legacy.draft.clone());
+        let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+        assert!(saved["creationDrafts"].get("research").is_none());
+        assert_eq!(
+            saved["composerDrafts"]["new:project:ws-a"]["text"],
+            "Summarize the attached notes"
+        );
+
+        let reloaded = core_state_from_document(&service.load_state_value().unwrap());
+        assert!(reloaded.legacy_research_draft.is_none());
+        assert_eq!(
+            reloaded.composer_drafts.get("new:project:ws-a"),
+            Some(&legacy.draft)
+        );
+
+        // A later whole-document write cannot bring the migrated entry back either.
+        let mut doc = service.load_state_value().unwrap();
+        doc.as_object_mut().unwrap().remove("creationDrafts");
+        let rewritten = service.save_state_value(doc).unwrap();
+        assert!(
+            rewritten
+                .get("creationDrafts")
+                .and_then(|d| d.get("research"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sent_or_cleared_legacy_research_draft_is_not_restored_again() {
+        let (_tmp, service) = research_draft_test_service();
+        let mut snapshot = core_state_from_document(&service.load_state_value().unwrap());
+        assert!(snapshot.legacy_research_draft.is_some());
+        // The prompt was sent (or cleared) before any save: no composer draft is left.
+        snapshot.composer_drafts.clear();
+        let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+        assert!(saved["creationDrafts"].get("research").is_none());
+        assert!(saved.get("composerDrafts").is_none());
+
+        let reloaded = core_state_from_document(&service.load_state_value().unwrap());
+        assert!(reloaded.legacy_research_draft.is_none());
+        assert!(reloaded.composer_drafts.is_empty());
+    }
+
+    #[test]
+    fn legacy_research_draft_keeps_only_attachments_it_can_send() {
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let inline = |name: &str, content: String| json!({ "filename": name, "mimeType": "application/octet-stream", "contentBase64": content });
+        let big = b64(&vec![7u8; 13 * 1024 * 1024]);
+        let mut attachments = vec![
+            inline("a.txt", b64(b"a")),
+            json!({ "filename": "missing.pdf", "mimeType": "application/pdf", "size": 10 }),
+            inline("broken.png", "not base64!".to_string()),
+            inline("big-1.bin", big.clone()),
+            // Over the 25 MB combined limit once big-1.bin is kept.
+            inline("big-2.bin", big),
+        ];
+        // Six fit under the eight-attachment limit; the seventh does not.
+        for i in 1..=7 {
+            attachments.push(inline(&format!("t{i}.txt"), b64(b"t")));
+        }
+        let restored = legacy_research_draft_from_value(Some(&json!({
+            "text": "Compare these files",
+            "attachments": attachments,
+        })))
+        .expect("draft with text is restorable");
+
+        assert_eq!(restored.draft.text, "Compare these files");
+        let kept: Vec<&str> = restored
+            .draft
+            .attachments
+            .iter()
+            .map(|part| match part {
+                TurnAttachmentInputPart::InlineFile { filename, .. }
+                | TurnAttachmentInputPart::UploadedFile { filename, .. } => filename.as_str(),
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "a.txt",
+                "big-1.bin",
+                "t1.txt",
+                "t2.txt",
+                "t3.txt",
+                "t4.txt",
+                "t5.txt",
+                "t6.txt"
+            ]
+        );
+        assert_eq!(
+            restored.dropped_attachments,
+            ["missing.pdf", "broken.png", "big-2.bin", "t7.txt"]
+        );
+
+        // Nothing to restore at all: not offered, and left on disk as it was.
+        assert!(legacy_research_draft_from_value(Some(&json!({ "prompt": "keep me" }))).is_none());
+        // Attachments alone, none restorable: still reported so the user learns about them.
+        let only_lost = legacy_research_draft_from_value(Some(&json!({
+            "attachments": [{ "filename": "gone.pdf" }]
+        })))
+        .expect("lost attachments are reported");
+        assert!(only_lost.draft.is_empty());
+        assert_eq!(only_lost.dropped_attachments, ["gone.pdf"]);
     }
 
     #[test]

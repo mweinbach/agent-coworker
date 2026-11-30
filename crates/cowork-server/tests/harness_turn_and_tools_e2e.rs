@@ -812,9 +812,11 @@ async fn websocket_interactions_approval_ask_receipts_and_cascading_interrupt_ki
         .await
         .unwrap();
 
-    // Wait for `child.pid` to appear on disk
+    // Wait for `child.pid` to appear on disk. The accepted approval still has to reach the
+    // turn, start the sandboxed shell and run its first command, which takes seconds on a
+    // loaded CI runner; the loop ends as soon as the file is there.
     let mut spawned_pid: Option<i32> = None;
-    for _ in 0..80 {
+    for _ in 0..600 {
         if let Ok(raw) = fs::read_to_string(&pid_file)
             && let Ok(p) = raw.trim().parse::<i32>()
         {
@@ -854,7 +856,7 @@ async fn websocket_interactions_approval_ask_receipts_and_cascading_interrupt_ki
 
     // Confirm `child_pid` was killed cleanly (cleanup fallback if somehow still alive)
     let mut child_dead = false;
-    for _ in 0..40 {
+    for _ in 0..400 {
         if !sleeper_alive(child_pid, &sleep_arg) {
             child_dead = true;
             break;

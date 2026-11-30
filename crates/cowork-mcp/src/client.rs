@@ -1163,10 +1163,12 @@ impl McpConnection {
         } else {
             self.follow_modern_task(created, ctx, cancel).await
         };
-        // The record stays in `cancel` while an overdue task is cancelled, so a call dropped
+        // The record stays in `cancel` while a task given up on is cancelled, so a call dropped
         // meanwhile still cancels it on drop (and keeps the record unless that is confirmed).
         let outcome = match outcome {
-            Err(TaskError::Overdue(task_id)) => Err(self.cancel_overdue_task(&task_id, ctx).await),
+            Err(TaskError::GivenUp { task_id, why }) => {
+                Err(self.cancel_given_up_task(&task_id, &why, ctx).await)
+            }
             other => other,
         };
         let record = cancel.record.take();
@@ -1185,7 +1187,7 @@ impl McpConnection {
             }
             Err(TaskError::Interrupted(message)) => Err(message),
             // Resolved by the cancel above; were one left, its record would be kept.
-            Err(TaskError::Overdue(task_id)) => Err(task_overdue(&self.server_name, &task_id)),
+            Err(TaskError::GivenUp { why, .. }) => Err(why),
         }
     }
 
@@ -1219,15 +1221,21 @@ impl McpConnection {
         }
     }
 
-    /// A task still running at [`TASK_HARD_TIMEOUT`] is cancelled. Only a cancel the server
-    /// confirms ends it (and drops its record); otherwise the task may go on running, so the
-    /// record stays and repeating the call resumes the task instead of starting the work again.
-    async fn cancel_overdue_task(&self, task_id: &str, ctx: &McpCallContext) -> TaskError {
-        let overdue = task_overdue(&self.server_name, task_id);
+    /// A task this client stops following while the server still has it (overdue at
+    /// [`TASK_HARD_TIMEOUT`], or waiting for input that could not be given) is cancelled. Only a
+    /// cancel the server confirms ends it (and drops its record); otherwise the task may go on,
+    /// so the record stays and repeating the call resumes the task instead of starting the work
+    /// again.
+    async fn cancel_given_up_task(
+        &self,
+        task_id: &str,
+        why: &str,
+        ctx: &McpCallContext,
+    ) -> TaskError {
         match self.cancel_task(task_id, ctx).await {
-            Ok(()) => TaskError::Ended(format!("{overdue}; it was cancelled.")),
+            Ok(()) => TaskError::Ended(format!("{why}; it was cancelled.")),
             Err(reason) => TaskError::Interrupted(format!(
-                "{overdue}, and could not be cancelled ({reason}). The task may still be running; it was kept, so repeating this call resumes it instead of starting the work again."
+                "{why}, and could not be cancelled ({reason}). The task may still be running; it was kept, so repeating this call resumes it instead of starting the work again."
             )),
         }
     }
@@ -1325,7 +1333,20 @@ impl McpConnection {
                 }
                 TaskStatus::InputRequired => {
                     if let Some(requests) = state.input_requests.take() {
-                        let responses = self.fulfil_inputs(&requests, ctx).await?;
+                        // Nothing told the server its request went unanswered, so the task
+                        // is still waiting there: it is not over until it is cancelled.
+                        let responses = match self.fulfil_inputs(&requests, ctx).await {
+                            Ok(responses) => responses,
+                            Err(err) => {
+                                return Err(TaskError::GivenUp {
+                                    why: format!(
+                                        "MCP task {} on \"{}\" is waiting for input it was not given ({err})",
+                                        state.task_id, self.server_name
+                                    ),
+                                    task_id: state.task_id,
+                                });
+                            }
+                        };
                         self.task_poll(
                             "tasks/update",
                             &state.task_id,
@@ -1340,7 +1361,10 @@ impl McpConnection {
                 TaskStatus::Working => self.wait_for_task(&state).await,
             }
             if started.elapsed() > TASK_HARD_TIMEOUT {
-                return Err(TaskError::Overdue(state.task_id));
+                return Err(TaskError::GivenUp {
+                    why: task_overdue(&self.server_name, &state.task_id),
+                    task_id: state.task_id,
+                });
             }
             let polled = self
                 .task_poll(
@@ -1403,7 +1427,10 @@ impl McpConnection {
                 }
             }
             if started.elapsed() > TASK_HARD_TIMEOUT {
-                return Err(TaskError::Overdue(state.task_id));
+                return Err(TaskError::GivenUp {
+                    why: task_overdue(&self.server_name, &state.task_id),
+                    task_id: state.task_id,
+                });
             }
             let polled = self
                 .task_poll(
@@ -1526,9 +1553,10 @@ enum TaskError {
     /// The server could not be asked (unreachable, failing, a malformed answer): the task may
     /// still be running, so its record stays for the call to resume.
     Interrupted(String),
-    /// The task (this id) was still running at [`TASK_HARD_TIMEOUT`]: it is cancelled, and
-    /// becomes `Ended` only if the server confirms that, else `Interrupted`.
-    Overdue(String),
+    /// This client stops following the task while the server still has it (`why`: overdue at
+    /// [`TASK_HARD_TIMEOUT`], or waiting for input that could not be given). It is cancelled,
+    /// and becomes `Ended` only if the server confirms that, else `Interrupted`.
+    GivenUp { task_id: String, why: String },
 }
 
 impl From<String> for TaskError {
@@ -2509,6 +2537,13 @@ mod overdue_task_tests {
                     task["result"] = json!({ "resultType": "complete",
                                              "content": [{ "type": "text", "text": "built" }] });
                 }
+                if status == "input_required" {
+                    // A request this session cannot answer: it lends no sampler.
+                    task["inputRequests"] = json!({ "ask": {
+                        "method": "sampling/createMessage",
+                        "params": { "messages": [], "maxTokens": 16 }
+                    } });
+                }
             }
             task
         }
@@ -2587,10 +2622,28 @@ mod overdue_task_tests {
 
     const IDENTITY: &str = "builder\u{0}{}";
 
+    type TaskCall = (
+        Arc<McpConnection>,
+        Arc<TaskServer>,
+        TaskStore,
+        String,
+        tempfile::TempDir,
+        Result<Value, String>,
+    );
+
     /// Connects to a [`TaskServer`] and calls `build` until the task is overdue.
-    async fn overdue_call(
+    async fn overdue_call(legacy: bool, cancel: CancelAnswer) -> TaskCall {
+        let call = task_call(legacy, cancel, "working").await;
+        assert!(call.6 > TASK_HARD_TIMEOUT, "followed until the deadline");
+        (call.0, call.1, call.2, call.3, call.4, call.5)
+    }
+
+    /// Connects to a [`TaskServer`] whose task polls as `status`, calls `build`, and returns
+    /// the outcome with how long the call was followed.
+    async fn task_call(
         legacy: bool,
         cancel: CancelAnswer,
+        status: &'static str,
     ) -> (
         Arc<McpConnection>,
         Arc<TaskServer>,
@@ -2598,13 +2651,14 @@ mod overdue_task_tests {
         String,
         tempfile::TempDir,
         Result<Value, String>,
+        Duration,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let store = TaskStore::new(dir.path().join("mcp-tasks.json"), Arc::default());
         let server = Arc::new(TaskServer {
             legacy,
             cancel,
-            status: Mutex::new("working"),
+            status: Mutex::new(status),
             methods: Mutex::new(Vec::new()),
         });
         let (conn, _) = McpConnection::connect(
@@ -2621,13 +2675,10 @@ mod overdue_task_tests {
         let key = task_key("conversation", IDENTITY, "build", &json!({}));
         let started = tokio::time::Instant::now();
         let outcome = conn.call_tool_with("build", json!({}), &ctx()).await;
-        assert!(
-            started.elapsed() > TASK_HARD_TIMEOUT,
-            "followed until the deadline"
-        );
+        let followed = started.elapsed();
         // Anything a dropped guard would still send has gone out by now.
         tokio::time::sleep(Duration::from_secs(60)).await;
-        (conn, server, store, key, dir, outcome)
+        (conn, server, store, key, dir, outcome, followed)
     }
 
     fn ctx() -> McpCallContext {
@@ -2665,6 +2716,57 @@ mod overdue_task_tests {
 
         // The task finishes later; repeating the call fetches its result instead of starting
         // the work again.
+        *server.status.lock() = "completed";
+        let result = conn
+            .call_tool_with("build", json!({}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "built");
+        assert_eq!(server.count("tools/call"), 1, "the work was started once");
+        assert!(
+            store.find(&key).is_none(),
+            "the finished task's record is gone"
+        );
+    }
+
+    /// The task asks for input this client cannot give. Nothing tells the server so, so the
+    /// task is still waiting there.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_whose_input_is_not_given_is_cancelled_and_ended_once_confirmed() {
+        let (_conn, server, store, key, _dir, outcome, followed) =
+            task_call(false, CancelAnswer::Confirmed, "input_required").await;
+        let err = outcome.unwrap_err();
+        assert!(err.contains("waiting for input it was not given"), "{err}");
+        assert!(err.contains("it was cancelled"), "{err}");
+        assert!(
+            followed < TASK_HARD_TIMEOUT,
+            "ended on the refusal, not the deadline"
+        );
+        assert_eq!(server.count("tasks/update"), 0, "no input was sent");
+        assert_eq!(
+            server.count("tasks/cancel"),
+            1,
+            "the task was cancelled once"
+        );
+        assert!(store.find(&key).is_none(), "its record is gone");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_whose_input_is_not_given_is_kept_when_the_cancel_is_not_confirmed() {
+        let (conn, server, store, key, _dir, outcome, _) =
+            task_call(false, CancelAnswer::Fails, "input_required").await;
+        let err = outcome.unwrap_err();
+        assert!(err.contains("waiting for input it was not given"), "{err}");
+        assert!(err.contains("could not be cancelled"), "{err}");
+        assert_eq!(server.count("tasks/cancel"), 1, "a cancel was attempted");
+        assert_eq!(
+            store.find(&key).map(|t| t.task_id).as_deref(),
+            Some("t1"),
+            "the record is kept"
+        );
+
+        // The server finishes the task some other way; repeating the call resumes it instead
+        // of starting the work again.
         *server.status.lock() = "completed";
         let result = conn
             .call_tool_with("build", json!({}), &ctx())

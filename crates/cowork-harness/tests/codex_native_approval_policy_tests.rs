@@ -1939,6 +1939,19 @@ async fn unsandboxed_native_shell_authorizes_every_shell_reading_of_a_command() 
             // nullglob drops an unmatched pattern, leaving `grep -r` to search the workspace
             // (and its `.cowork/auth`).
             "grep -r secret *.nomatch",
+            // Bash and zsh `printf %n VAR` assign to a shell variable: with `CDPATH`, `HOME`
+            // or `PATH` rewritten, every later word of the command points somewhere else.
+            "printf %n CDPATH; cd clean; cat x.md",
+            "printf '%n' HOME",
+            "printf \"%5n\" PATH",
+            "printf '%1$n' PATH",
+            "printf '%s%n' x CDPATH",
+            "printf '%-*.3ln' 1 CDPATH",
+            "printf -- %n CDPATH",
+            "printf hello %n",
+            // A glob or brace as the format can expand to a file named `%n`, or to nothing.
+            "printf * CDPATH",
+            "printf {%s,%d} CDPATH",
         ];
         let mut allowed = Vec::new();
         for cmd in blocked {
@@ -1974,6 +1987,10 @@ async fn unsandboxed_native_shell_authorizes_every_shell_reading_of_a_command() 
             "echo foo#bar",
             "echo hi > out.txt",
             "grep -r secret README.md",
+            "printf '%s\\n' hello",
+            "printf '%d items, 100%%n\\n' 3",
+            "printf done",
+            "printf '%s\\n' clean/*.md",
         ] {
             let req = claude_tool("Bash", json!({ "command": ok_cmd }));
             if yolo {

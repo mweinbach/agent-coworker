@@ -2969,6 +2969,35 @@ fn is_unsandboxed_allowed_command(cmd_basename: &str) -> bool {
     )
 }
 
+/// Whether `text`, read as a `printf` format, holds a `%n` conversion (with any flags, width,
+/// precision, length or `N$` argument selector between the `%` and the `n`). Bash and zsh store
+/// the number of bytes written so far in the shell variable that conversion's argument names.
+/// Every `printf` word is checked, not only the format, so the answer does not depend on which
+/// word the shell takes as the format.
+fn printf_text_has_assigning_conversion(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        if chars.peek() == Some(&'%') {
+            chars.next();
+            continue;
+        }
+        while chars.peek().is_some_and(|m| {
+            m.is_ascii_digit()
+                || matches!(m, '-' | '+' | ' ' | '#' | '\'' | '*' | '.' | '$')
+                || matches!(m, 'h' | 'l' | 'L' | 'q' | 'j' | 'z' | 't')
+        }) {
+            chars.next();
+        }
+        if chars.peek() == Some(&'n') {
+            return true;
+        }
+    }
+    false
+}
+
 const MAX_SHELL_POSSIBLE_DIRS: usize = 16;
 
 /// Strict audited option allowlist for an unsandboxed native shell utility.
@@ -4106,6 +4135,8 @@ fn validate_native_shell_tokens(
     let mut nested_shell_got_script = false;
     let mut saw_cd_arg = false;
     let mut cd_saw_end_of_options = false;
+    // Whether the current `printf` has been given its format (its first operand).
+    let mut printf_saw_format = false;
     let mut cd_updated_this_cmd = false;
     // Any redirection on the current simple command; a failed redirection skips the command, so a
     // redirected `cd` may leave the shell where it started.
@@ -4246,6 +4277,7 @@ fn validate_native_shell_tokens(
                     nested_shell_got_script = false;
                     saw_cd_arg = false;
                     cd_saw_end_of_options = false;
+                    printf_saw_format = false;
                     cd_updated_this_cmd = false;
                     cmd_has_redirect = false;
                     option_state.reset();
@@ -4287,6 +4319,7 @@ fn validate_native_shell_tokens(
                     nested_shell_got_script = false;
                     saw_cd_arg = false;
                     cd_saw_end_of_options = false;
+                    printf_saw_format = false;
                     cd_updated_this_cmd = false;
                     cmd_has_redirect = false;
                     option_state.reset();
@@ -4368,6 +4401,7 @@ fn validate_native_shell_tokens(
                     nested_shell_got_script = false;
                     saw_cd_arg = false;
                     cd_saw_end_of_options = false;
+                    printf_saw_format = false;
                     cd_updated_this_cmd = false;
                     cmd_has_redirect = false;
                     option_state.reset();
@@ -4550,6 +4584,7 @@ fn validate_native_shell_tokens(
                     nested_shell_got_script = false;
                     saw_cd_arg = false;
                     cd_saw_end_of_options = false;
+                    printf_saw_format = false;
                     cd_updated_this_cmd = false;
                     option_state.reset();
                     placed_operands.clear();
@@ -4577,6 +4612,30 @@ fn validate_native_shell_tokens(
                     return Err(format!(
                         "Tilde in assignment-shaped argument '{text}' is blocked in unsandboxed native shell execution because the shell may expand it."
                     ));
+                }
+
+                if current_cmd == "printf" {
+                    // Bash and zsh `printf` write to shell variables: `%n` stores a count in
+                    // the variable its argument names, so `printf %n CDPATH` (or `PATH`,
+                    // `HOME`) changes where every later word of the command points.
+                    if printf_text_has_assigning_conversion(text) {
+                        return Err(format!(
+                            "'printf' argument '{text}' is blocked in unsandboxed native shell execution because a '%n' conversion assigns to a shell variable."
+                        ));
+                    }
+                    // The format is the first operand. It has to be the word as written: a glob
+                    // or brace could expand to a file named `%n`, or to nothing, which makes
+                    // the next word the format.
+                    if !printf_saw_format && text != "--" {
+                        if (*has_unquoted_glob && segment_has_glob_meta(text))
+                            || (*has_unquoted_brace && text.contains('{') && text.contains('}'))
+                        {
+                            return Err(format!(
+                                "Dynamic glob/brace 'printf' format '{text}' is blocked in unsandboxed native shell execution."
+                            ));
+                        }
+                        printf_saw_format = true;
+                    }
                 }
 
                 if current_cmd == "cd" {

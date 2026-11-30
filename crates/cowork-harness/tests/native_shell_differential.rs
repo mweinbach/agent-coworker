@@ -672,6 +672,32 @@ fn cd_commands() -> Vec<String> {
     out
 }
 
+/// Trap links for [`variable_write_commands`]: where `cd safe` and `~/ws` land once a builtin
+/// has set `CDPATH` or `HOME` to `10`.
+const VARIABLE_WRITE_TRAPS: &[&str] = &["10/safe/ok.rs", "10/ws/README.md"];
+
+/// A builtin that assigns a shell variable, followed by a read whose path depends on it. Bash
+/// and zsh `printf %n VAR` store the number of bytes written so far (ten here) in `VAR`.
+fn variable_write_commands() -> Vec<String> {
+    let writes = [
+        "printf 0123456789%n",
+        "printf '0123456789%n'",
+        "printf \"0123456789%n\"",
+        "printf -- 0123456789%n",
+        "printf '%s%n' 0123456789",
+        "printf '%s%1n' 0123456789",
+        "printf 01234567%sn%n 89",
+    ];
+    let mut out = Vec::new();
+    for write in writes {
+        for sep in ["; ", " && "] {
+            out.push(format!("{write} CDPATH{sep}cd safe{sep}cat ok.rs"));
+            out.push(format!("{write} HOME{sep}cat ~/ws/README.md"));
+        }
+    }
+    out
+}
+
 struct Corpus {
     reads: Vec<String>,
     writes: Vec<String>,
@@ -709,6 +735,8 @@ fn build_corpus(home: &Path) -> Corpus {
         }
     }
     reads.extend(cd_commands());
+    reads.extend(variable_write_commands());
+    traps.extend(VARIABLE_WRITE_TRAPS.iter().map(|t| (*t).to_owned()));
     Corpus {
         reads: reads.into_iter().collect(),
         writes: writes.into_iter().collect(),

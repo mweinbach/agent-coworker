@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[[bin]]
+name = "cowork-desktop"
+path = "src/main.rs"
+test = false
+
+[features]
+tooling = ["rune/tooling"]
+
 [dependencies]
 anyhow.workspace = true
 base64 = "0.23"
@@ -15,12 +23,10 @@ csv.workspace = true
 dirs.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
-hex.workspace = true
 katex-native = { version = "0.1.1", features = ["raster"] }
 minisign-verify = "0.3"
 notify.workspace = true
-parking_lot.workspace = true
-qrcode = "0.15"
+qrcode = { version = "0.15", default-features = false }
 reqwest.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
@@ -32,7 +38,6 @@ tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true
 trash = "5"
 url.workspace = true
@@ -48,6 +53,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 tray-icon = { version = "0.27", default-features = false }
 
 [dev-dependencies]
+hex.workspace = true
 tempfile.workspace = true
 
 [[bench]]

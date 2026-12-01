@@ -6,7 +6,7 @@ use std::sync::Arc;
 use cowork_config::ProviderName;
 use cowork_inference::ToolDefinition;
 use cowork_storage::SessionKind;
-use futures::stream::{self, StreamExt};
+use futures_util::stream::{self, StreamExt};
 use serde_json::{Map, Value, json};
 
 use crate::agent_tools::all_subagent_tools;

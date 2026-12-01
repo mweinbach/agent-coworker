@@ -225,10 +225,10 @@ async fn stalled_response(stall: Stall) -> Response {
     match stall {
         Stall::Headers => std::future::pending().await,
         Stall::Body => {
-            let body = futures::stream::once(async {
+            let body = futures_util::stream::once(async {
                 Ok::<_, std::convert::Infallible>(Bytes::from_static(b"{\"jsonrpc\":\"2.0\","))
             })
-            .chain(futures::stream::pending());
+            .chain(futures_util::stream::pending());
             Response::builder()
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(axum::body::Body::from_stream(body))
@@ -278,7 +278,7 @@ fn legacy_sse_app() -> Router {
                     tx.send("event: endpoint\ndata: /messages\n\n".to_owned())
                         .unwrap();
                     *events.lock() = Some(tx);
-                    let body = futures::stream::unfold(rx, |mut rx| async move {
+                    let body = futures_util::stream::unfold(rx, |mut rx| async move {
                         let chunk = rx.recv().await?;
                         Some((Ok::<_, std::convert::Infallible>(Bytes::from(chunk)), rx))
                     });
@@ -747,11 +747,12 @@ fn sse_lifecycle_app(stream_dropped: Arc<std::sync::atomic::AtomicBool>) -> Rout
         .route(
             "/sse-end",
             get(move || async move {
-                let body =
-                    futures::stream::iter([endpoint()]).chain(futures::stream::once(async {
+                let body = futures_util::stream::iter([endpoint()]).chain(
+                    futures_util::stream::once(async {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         Ok(Bytes::new())
-                    }));
+                    }),
+                );
                 Response::builder()
                     .header(header::CONTENT_TYPE, "text/event-stream")
                     .body(axum::body::Body::from_stream(body))
@@ -763,13 +764,12 @@ fn sse_lifecycle_app(stream_dropped: Arc<std::sync::atomic::AtomicBool>) -> Rout
             get(move || {
                 let flag = DropFlag(Arc::clone(&stream_dropped));
                 async move {
-                    let body = futures::stream::iter([endpoint()]).chain(futures::stream::unfold(
-                        flag,
-                        |flag| async move {
+                    let body = futures_util::stream::iter([endpoint()]).chain(
+                        futures_util::stream::unfold(flag, |flag| async move {
                             std::future::pending::<()>().await;
                             Some((Ok(Bytes::new()), flag))
-                        },
-                    ));
+                        }),
+                    );
                     Response::builder()
                         .header(header::CONTENT_TYPE, "text/event-stream")
                         .body(axum::body::Body::from_stream(body))

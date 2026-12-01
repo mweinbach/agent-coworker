@@ -470,7 +470,7 @@ impl WorkspaceMcpToolCache {
             .iter()
             .filter(|srv| !refs.0.contains_key(&srv.config.name))
             .collect();
-        let results = futures::future::join_all(
+        let results = futures_util::future::join_all(
             to_connect
                 .iter()
                 .map(|srv| connect_single_server_with_retries(srv, base_env, opts)),

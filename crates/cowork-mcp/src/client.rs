@@ -53,6 +53,27 @@ const TASK_CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_TASK_POLL: Duration = Duration::from_secs(1);
 const MIN_TASK_POLL: Duration = Duration::from_millis(100);
 const MAX_TASK_POLL: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_TASK_TIMING: (Duration, Duration);
+}
+
+fn effective_task_hard_timeout() -> Duration {
+    #[cfg(test)]
+    if let Ok((hard_timeout, _)) = TEST_TASK_TIMING.try_with(|v| *v) {
+        return hard_timeout;
+    }
+    TASK_HARD_TIMEOUT
+}
+
+fn effective_min_task_poll() -> Duration {
+    #[cfg(test)]
+    if let Ok((_, min_poll)) = TEST_TASK_TIMING.try_with(|v| *v) {
+        return min_poll;
+    }
+    MIN_TASK_POLL
+}
 /// Most `input_required` rounds one request may take.
 const MAX_INPUT_ROUNDS: usize = 8;
 /// How long a stdio server has to answer the `server/discover` probe before it is treated as
@@ -1269,7 +1290,7 @@ impl McpConnection {
             .poll_interval_ms
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_TASK_POLL)
-            .clamp(MIN_TASK_POLL, MAX_TASK_POLL);
+            .clamp(effective_min_task_poll(), MAX_TASK_POLL);
         let notify = self.handler.task_notifier(&state.task_id);
         tokio::select! {
             () = tokio::time::sleep(interval) => {}
@@ -1360,7 +1381,7 @@ impl McpConnection {
                 }
                 TaskStatus::Working => self.wait_for_task(&state).await,
             }
-            if started.elapsed() > TASK_HARD_TIMEOUT {
+            if started.elapsed() > effective_task_hard_timeout() {
                 return Err(TaskError::GivenUp {
                     why: task_overdue(&self.server_name, &state.task_id),
                     task_id: state.task_id,
@@ -1426,7 +1447,7 @@ impl McpConnection {
                     return outcome;
                 }
             }
-            if started.elapsed() > TASK_HARD_TIMEOUT {
+            if started.elapsed() > effective_task_hard_timeout() {
                 return Err(TaskError::GivenUp {
                     why: task_overdue(&self.server_name, &state.task_id),
                     task_id: state.task_id,
@@ -2528,10 +2549,10 @@ mod overdue_task_tests {
                                    "lastUpdatedAt": "x" });
             if self.legacy {
                 task["ttl"] = json!(86_400_000);
-                task["pollInterval"] = json!(60_000);
+                task["pollInterval"] = json!(5);
             } else {
                 task["ttlMs"] = json!(86_400_000);
-                task["pollIntervalMs"] = json!(60_000);
+                task["pollIntervalMs"] = json!(5);
                 task["resultType"] = json!("complete");
                 if status == "completed" {
                     task["result"] = json!({ "resultType": "complete",
@@ -2621,6 +2642,9 @@ mod overdue_task_tests {
     }
 
     const IDENTITY: &str = "builder\u{0}{}";
+    const TEST_OVERDUE_HARD_TIMEOUT: Duration = Duration::from_millis(120);
+    const TEST_REFUSAL_HARD_TIMEOUT: Duration = Duration::from_secs(5);
+    const TEST_MIN_POLL: Duration = Duration::from_millis(5);
 
     type TaskCall = (
         Arc<McpConnection>,
@@ -2633,8 +2657,11 @@ mod overdue_task_tests {
 
     /// Connects to a [`TaskServer`] and calls `build` until the task is overdue.
     async fn overdue_call(legacy: bool, cancel: CancelAnswer) -> TaskCall {
-        let call = task_call(legacy, cancel, "working").await;
-        assert!(call.6 > TASK_HARD_TIMEOUT, "followed until the deadline");
+        let call = task_call(legacy, cancel, "working", TEST_OVERDUE_HARD_TIMEOUT).await;
+        assert!(
+            call.6 > TEST_OVERDUE_HARD_TIMEOUT,
+            "followed until the deadline"
+        );
         (call.0, call.1, call.2, call.3, call.4, call.5)
     }
 
@@ -2644,6 +2671,7 @@ mod overdue_task_tests {
         legacy: bool,
         cancel: CancelAnswer,
         status: &'static str,
+        hard_timeout: Duration,
     ) -> (
         Arc<McpConnection>,
         Arc<TaskServer>,
@@ -2653,32 +2681,36 @@ mod overdue_task_tests {
         Result<Value, String>,
         Duration,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = TaskStore::new(dir.path().join("mcp-tasks.json"), Arc::default());
-        let server = Arc::new(TaskServer {
-            legacy,
-            cancel,
-            status: Mutex::new(status),
-            methods: Mutex::new(Vec::new()),
-        });
-        let (conn, _) = McpConnection::connect(
-            "builder",
-            IDENTITY.to_owned(),
-            Arc::clone(&server) as Arc<dyn RpcTransport>,
-            ClientHandler::new("builder", &ConnectOptions::default()),
-            legacy,
-            false,
-            Some(store.clone()),
-        )
-        .await
-        .unwrap();
-        let key = task_key("conversation", IDENTITY, "build", &json!({}));
-        let started = tokio::time::Instant::now();
-        let outcome = conn.call_tool_with("build", json!({}), &ctx()).await;
-        let followed = started.elapsed();
-        // Anything a dropped guard would still send has gone out by now.
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        (conn, server, store, key, dir, outcome, followed)
+        TEST_TASK_TIMING
+            .scope((hard_timeout, TEST_MIN_POLL), async move {
+                let dir = tempfile::tempdir().unwrap();
+                let store = TaskStore::new(dir.path().join("mcp-tasks.json"), Arc::default());
+                let server = Arc::new(TaskServer {
+                    legacy,
+                    cancel,
+                    status: Mutex::new(status),
+                    methods: Mutex::new(Vec::new()),
+                });
+                let (conn, _) = McpConnection::connect(
+                    "builder",
+                    IDENTITY.to_owned(),
+                    Arc::clone(&server) as Arc<dyn RpcTransport>,
+                    ClientHandler::new("builder", &ConnectOptions::default()),
+                    legacy,
+                    false,
+                    Some(store.clone()),
+                )
+                .await
+                .unwrap();
+                let key = task_key("conversation", IDENTITY, "build", &json!({}));
+                let started = tokio::time::Instant::now();
+                let outcome = conn.call_tool_with("build", json!({}), &ctx()).await;
+                let followed = started.elapsed();
+                // Anything a dropped guard would still send has gone out by now.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                (conn, server, store, key, dir, outcome, followed)
+            })
+            .await
     }
 
     fn ctx() -> McpCallContext {
@@ -2731,15 +2763,20 @@ mod overdue_task_tests {
 
     /// The task asks for input this client cannot give. Nothing tells the server so, so the
     /// task is still waiting there.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_task_whose_input_is_not_given_is_cancelled_and_ended_once_confirmed() {
-        let (_conn, server, store, key, _dir, outcome, followed) =
-            task_call(false, CancelAnswer::Confirmed, "input_required").await;
+        let (_conn, server, store, key, _dir, outcome, followed) = task_call(
+            false,
+            CancelAnswer::Confirmed,
+            "input_required",
+            TEST_REFUSAL_HARD_TIMEOUT,
+        )
+        .await;
         let err = outcome.unwrap_err();
         assert!(err.contains("waiting for input it was not given"), "{err}");
         assert!(err.contains("it was cancelled"), "{err}");
         assert!(
-            followed < TASK_HARD_TIMEOUT,
+            followed < TEST_REFUSAL_HARD_TIMEOUT,
             "ended on the refusal, not the deadline"
         );
         assert_eq!(server.count("tasks/update"), 0, "no input was sent");
@@ -2751,10 +2788,15 @@ mod overdue_task_tests {
         assert!(store.find(&key).is_none(), "its record is gone");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_task_whose_input_is_not_given_is_kept_when_the_cancel_is_not_confirmed() {
-        let (conn, server, store, key, _dir, outcome, _) =
-            task_call(false, CancelAnswer::Fails, "input_required").await;
+        let (conn, server, store, key, _dir, outcome, _) = task_call(
+            false,
+            CancelAnswer::Fails,
+            "input_required",
+            TEST_REFUSAL_HARD_TIMEOUT,
+        )
+        .await;
         let err = outcome.unwrap_err();
         assert!(err.contains("waiting for input it was not given"), "{err}");
         assert!(err.contains("could not be cancelled"), "{err}");
@@ -2780,22 +2822,22 @@ mod overdue_task_tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_confirmed_cancel_ends_an_overdue_task() {
         a_confirmed_cancel_ends_the_overdue_task(false).await;
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_confirmed_cancel_ends_an_overdue_legacy_task() {
         a_confirmed_cancel_ends_the_overdue_task(true).await;
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn an_unconfirmed_cancel_keeps_an_overdue_task_to_resume() {
         an_unconfirmed_cancel_keeps_the_overdue_task_to_resume(false).await;
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn an_unconfirmed_cancel_keeps_an_overdue_legacy_task_to_resume() {
         an_unconfirmed_cancel_keeps_the_overdue_task_to_resume(true).await;
     }

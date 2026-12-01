@@ -48,5 +48,5 @@ zip.workspace = true
 [dev-dependencies]
 axum.workspace = true
 ed25519-dalek.workspace = true
-futures.workspace = true
+futures-util.workspace = true
 walkdir.workspace = true

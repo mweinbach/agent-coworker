@@ -196,8 +196,8 @@ scratch roots, preventing a temp-based checkout from regaining blanket temp writ
 ## Verification
 
 - Unit & Rust integration: `cargo test -p cowork-sandbox -p cowork-server` asserts exact argv / policy text per policy × platform, cached `.git`/`.cowork` discovery, credential read-deny masks, escalate-on-failure detection, and the `__sandbox-exec` CLI (including `--print-command`, which prints the transformed backend launch as one JSON line without executing it).
-- **Enforcement (real OS sandbox):** `crates/cowork-sandbox/tests/backends_and_seccomp.rs`,
-  `seatbelt_live_macos.rs`, `windows_mxc_live.rs`, and `crates/cowork-server/tests/sandbox_exec_e2e.rs` spawn the
+- **Enforcement (real OS sandbox):** `crates/cowork-sandbox/tests/integration/backends_and_seccomp.rs`,
+  `crates/cowork-sandbox/tests/integration/seatbelt_live_macos.rs`, `windows_mxc_live.rs`, and `crates/cowork-server/tests/integration/sandbox_exec_e2e.rs` spawn the
   actual backend and assert allow/deny on a real kernel. Dedicated GitHub Linux x64/ARM64,
   macOS ARM64, and Windows x64/ARM64 jobs run `cargo test -p cowork-sandbox` natively.
   - Linux: production `cowork-server __sandbox-exec` uses native Rust seccomp-BPF (`crates/cowork-sandbox/src/linux_seccomp.rs`) with zero Python runtime dependency; install `bubblewrap` and enable usable user namespaces.

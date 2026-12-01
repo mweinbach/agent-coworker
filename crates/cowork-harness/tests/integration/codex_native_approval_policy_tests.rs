@@ -2123,6 +2123,99 @@ async fn unsandboxed_native_shell_refuses_a_utility_the_workspace_shadows_on_pat
     }
 }
 
+/// `rm -r DIR` deletes everything below DIR and `mv DIR elsewhere` relocates it, so naming a
+/// writable directory must not authorize losing the `.git` / `.cowork` entries inside it, which
+/// direct writes always refuse. A directory that only receives files is unaffected.
+#[cfg(unix)]
+#[tokio::test]
+async fn unsandboxed_native_shell_refuses_deleting_or_moving_protected_descendants() {
+    for yolo in [true, false] {
+        let h = Harness::new(Turn {
+            yolo,
+            mode: Some(SandboxMode::DangerFullAccess),
+            network: Some(true),
+            ..Turn::default()
+        });
+        let ws = &h.ws;
+        std::fs::create_dir_all(ws.join("build/obj")).unwrap();
+        std::fs::write(ws.join("build/obj/a.o"), "object\n").unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(ws.join("vendor/lib/.git")).unwrap();
+        std::fs::write(ws.join("vendor/lib/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(ws.join("pkg/.cowork/auth")).unwrap();
+        std::fs::write(ws.join("pkg/.cowork/auth/token.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(ws.join("dest")).unwrap();
+        std::fs::write(ws.join("note.txt"), "note\n").unwrap();
+        std::fs::write(ws.join("other.txt"), "other\n").unwrap();
+        std::os::unix::fs::symlink(ws.join("vendor"), ws.join("vendor-link")).unwrap();
+
+        let mut allowed = Vec::new();
+        for cmd in [
+            format!("rm -rf {}", ws.display()),
+            "rm -rf .".to_owned(),
+            "rm -rf vendor".to_owned(),
+            "rm -r vendor/lib".to_owned(),
+            "rm -rf pkg".to_owned(),
+            // Options after the operand, as GNU utilities read them.
+            "rm vendor -rf".to_owned(),
+            // With a trailing slash the link's target is the operand.
+            "rm -rf vendor-link/".to_owned(),
+            "rm -rf v*".to_owned(),
+            "rm -rf ./*".to_owned(),
+            "cd vendor && rm -rf lib".to_owned(),
+            "mv vendor dest".to_owned(),
+            "mv vendor moved".to_owned(),
+            "mv build pkg dest".to_owned(),
+            "mv -t dest vendor".to_owned(),
+            "mv --target-directory=dest vendor".to_owned(),
+            "mv v* dest".to_owned(),
+        ] {
+            if h.decide_silently(CLAUDE_TOOL, claude_tool("Bash", json!({ "command": cmd })))
+                .await
+            {
+                allowed.push(format!("Bash {cmd:?}"));
+            }
+            let acp = json!({
+                "toolCall": { "title": "run_cmd", "kind": "execute", "rawInput": { "command": cmd } }
+            });
+            if h.decide_silently(ACP_PERMISSION, acp).await {
+                allowed.push(format!("ACP {cmd:?}"));
+            }
+        }
+        assert!(
+            allowed.is_empty(),
+            "yolo={yolo}: protected entries below a directory operand must survive: {allowed:#?}"
+        );
+
+        // Trees without protected entries, a link itself, and directories that only receive
+        // files (even ones holding `.git`) stay available.
+        for ok_cmd in [
+            "rm -rf build",
+            "rm -r build/obj",
+            "rm note.txt",
+            "rm vendor-link",
+            "mv build dest",
+            "mv note.txt vendor",
+            "mv note.txt other.txt .",
+            "mv -t vendor note.txt",
+        ] {
+            let req = claude_tool("Bash", json!({ "command": ok_cmd }));
+            if yolo {
+                assert!(
+                    h.decide_silently(CLAUDE_TOOL, req).await,
+                    "unprotected mutation must pass under YOLO: {ok_cmd:?}"
+                );
+            } else {
+                assert!(
+                    h.decide_interactively(CLAUDE_TOOL, req, true).await,
+                    "unprotected mutation must remain approvable interactively: {ok_cmd:?}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn unsandboxed_native_shell_denies_implicit_patch_git_and_archive_writes() {
     for yolo in [true, false] {

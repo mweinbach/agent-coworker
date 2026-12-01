@@ -702,6 +702,112 @@ fn assert_search_root_has_no_protected_descendant(
     Ok(())
 }
 
+/// Most entries below one directory operand that [`assert_directory_tree_is_mutable`] inspects.
+/// A larger tree is refused, since nothing shows that it holds no protected entry.
+const MAX_MUTATED_TREE_ENTRIES: usize = 1_000_000;
+
+/// Utilities that delete or relocate everything below a directory operand.
+fn mutates_whole_directory_tree(cmd_basename: &str) -> bool {
+    matches!(cmd_basename, "rm" | "mv")
+}
+
+/// Refuses `rm -r DIR` / `mv DIR elsewhere` when the tree below `canonical_dir` holds an entry
+/// that direct writes refuse: a `.git` or `.cowork` entry at any depth, a credential store, the
+/// Cowork home, or the read-only workflow inputs. Authorizing the operand alone is not enough,
+/// because the utility then deletes or relocates those entries without naming them.
+fn assert_directory_tree_is_mutable(
+    canonical_dir: &Path,
+    cmd: &str,
+    ctx: &ToolExecutionContext,
+) -> Result<(), String> {
+    let blocked = |inner: &Path| -> String {
+        format!(
+            "'{cmd}' on directory '{}' is blocked in unsandboxed native shell execution because it holds protected path '{}'; name the unprotected entries inside it instead.",
+            canonical_dir.display(),
+            inner.display()
+        )
+    };
+
+    // Protected locations known by path, whatever their names are.
+    let mut fixed_roots = protected_credential_roots(ctx);
+    fixed_roots.push(ctx.cowork_home.clone());
+    fixed_roots.push(
+        ctx.working_directory
+            .join(".ModelScratchpad")
+            .join("workflows")
+            .join("inputs"),
+    );
+    for root in fixed_roots {
+        for form in [
+            normalize_lexical_path(&root),
+            canonicalize_with_missing_tail(&root),
+        ] {
+            if form.starts_with(canonical_dir) && std::fs::symlink_metadata(&form).is_ok() {
+                return Err(blocked(&form));
+            }
+        }
+    }
+
+    // `.git` / `.cowork` entries are protected wherever they sit, so every level is listed.
+    // Links are not followed: the utility unlinks or moves a link itself, never its target.
+    let cannot_inspect = |dir: &Path, err: std::io::Error| -> String {
+        format!(
+            "'{cmd}' on directory '{}' is blocked in unsandboxed native shell execution because '{}' cannot be inspected for protected entries: {err}",
+            canonical_dir.display(),
+            dir.display()
+        )
+    };
+    let mut pending = vec![canonical_dir.to_path_buf()];
+    let mut inspected = 0usize;
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| cannot_inspect(&dir, e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| cannot_inspect(&dir, e))?;
+            inspected += 1;
+            if inspected > MAX_MUTATED_TREE_ENTRIES {
+                return Err(format!(
+                    "'{cmd}' on directory '{}' is blocked in unsandboxed native shell execution because it holds more than {MAX_MUTATED_TREE_ENTRIES} entries, too many to inspect for protected ones; name smaller directories inside it instead.",
+                    canonical_dir.display()
+                ));
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if (name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".cowork"))
+                && assert_write_path_allowed(&path, ctx).is_err()
+            {
+                return Err(blocked(&path));
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies [`assert_directory_tree_is_mutable`] to the shell word `text` when it names an
+/// existing directory. Without a trailing slash a symlink operand is itself unlinked or renamed,
+/// so the directory it points at is left alone and is not inspected.
+fn assert_shell_operand_tree_is_mutable(
+    text: &str,
+    base_dir: &Path,
+    cmd: &str,
+    ctx: &ToolExecutionContext,
+) -> Result<(), String> {
+    let Some(resolved) = expand_shell_tilde_prefix(text, &ctx.homedir)
+        .or_else(|| exact_lexical_path(text, base_dir).ok())
+    else {
+        return Ok(());
+    };
+    let names_a_link = !text.ends_with('/')
+        && std::fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink());
+    if names_a_link || !std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
+    assert_directory_tree_is_mutable(&canonicalize_with_missing_tail(&resolved), cmd, ctx)
+}
+
 fn validate_read_dir_or_search(
     parsed: &ParsedNativeRequest<'_>,
     ctx: &ToolExecutionContext,
@@ -2384,10 +2490,14 @@ fn authorize_glob_target(
     } else {
         assert_read_path_allowed(path, ctx).map_err(|e| e.to_string())?
     };
-    if is_directory_reading_shell_command(current_cmd)
-        && std::fs::metadata(&canonical).is_ok_and(|m| m.is_dir())
-    {
+    let is_dir = std::fs::metadata(&canonical).is_ok_and(|m| m.is_dir());
+    if is_dir && is_directory_reading_shell_command(current_cmd) {
         assert_search_root_has_no_protected_descendant(&canonical, ctx)?;
+    }
+    // A pattern's matches are not known by position, so a matched directory is treated as one
+    // the utility deletes or moves even where it would only be `mv`'s destination.
+    if is_dir && require_write && mutates_whole_directory_tree(current_cmd) {
+        assert_directory_tree_is_mutable(&canonical, current_cmd, ctx)?;
     }
     Ok(canonical)
 }
@@ -2760,6 +2870,12 @@ fn validate_shell_operand_candidate(
     {
         assert_search_root_has_no_protected_descendant(&canonical, ctx)?;
     }
+    // `rm -r DIR` deletes everything below DIR. Every directory operand of `rm` is checked
+    // whatever its options, which may follow the operand. `mv` is checked where its operands
+    // are recorded, since only the directories it moves matter, not the one that receives them.
+    if current_cmd == "rm" {
+        assert_shell_operand_tree_is_mutable(candidate, base_dir, current_cmd, ctx)?;
+    }
     Ok(())
 }
 
@@ -2774,6 +2890,10 @@ fn places_operands_into_directory(cmd_basename: &str) -> bool {
 struct PlacedOperand {
     text: String,
     names_known: bool,
+    /// The word is the value of a target-directory option, so it only receives the others.
+    target_option_value: bool,
+    /// Already checked as a directory that `mv` relocates.
+    moved_tree_checked: bool,
 }
 
 /// Authorizes the files a directory-targeting utility really writes. `cp a dir` writes
@@ -2840,12 +2960,14 @@ fn authorize_directory_placements(
 /// Adds `text` to a directory-targeting command's operands (a positional operand, or an option
 /// value such as `--target-directory=DIR` and `-tDIR`, which may name the destination) and
 /// authorizes the placements it makes possible.
+#[allow(clippy::too_many_arguments)]
 fn record_placed_operand(
     operands: &mut Vec<PlacedOperand>,
     current_cmd: &str,
     text: &str,
     has_unquoted_glob: bool,
     has_unquoted_brace: bool,
+    target_option_value: bool,
     possible_dirs: &[PathBuf],
     ctx: &ToolExecutionContext,
 ) -> Result<(), String> {
@@ -2855,9 +2977,32 @@ fn record_placed_operand(
     operands.push(PlacedOperand {
         text: text.to_owned(),
         names_known: !(has_unquoted_glob && segment_has_glob_meta(text)) && !has_unquoted_brace,
+        target_option_value,
+        moved_tree_checked: false,
     });
     for dir in possible_dirs {
         authorize_directory_placements(operands, operands.len() - 1, dir, ctx)?;
+    }
+    if current_cmd == "mv" {
+        // `mv` relocates every operand except its destination: the last word, or the value of
+        // a target-directory option, in which case every operand is moved. A word stops being
+        // the possible destination as soon as another follows it. Pattern operands are checked
+        // match by match in `authorize_glob_target`.
+        let target_named = operands.iter().any(|o| o.target_option_value);
+        let last = operands.len() - 1;
+        for (idx, operand) in operands.iter_mut().enumerate() {
+            if operand.moved_tree_checked
+                || operand.target_option_value
+                || !operand.names_known
+                || (idx == last && !target_named)
+            {
+                continue;
+            }
+            for dir in possible_dirs {
+                assert_shell_operand_tree_is_mutable(&operand.text, dir, current_cmd, ctx)?;
+            }
+            operand.moved_tree_checked = true;
+        }
     }
     Ok(())
 }
@@ -4848,6 +4993,7 @@ fn validate_native_shell_tokens(
                         text,
                         *has_unquoted_glob,
                         *has_unquoted_brace,
+                        false,
                         &possible_dirs,
                         ctx,
                     )?;
@@ -4881,6 +5027,7 @@ fn validate_native_shell_tokens(
                         rhs,
                         *has_unquoted_glob,
                         *has_unquoted_brace,
+                        arg_outcome.force_write_operand,
                         &possible_dirs,
                         ctx,
                     )?;
@@ -4919,6 +5066,7 @@ fn validate_native_shell_tokens(
                         attached,
                         *has_unquoted_glob,
                         *has_unquoted_brace,
+                        arg_outcome.force_write_operand,
                         &possible_dirs,
                         ctx,
                     )?;
@@ -4947,6 +5095,7 @@ fn validate_native_shell_tokens(
                         text,
                         *has_unquoted_glob,
                         *has_unquoted_brace,
+                        arg_outcome.force_write_operand,
                         &possible_dirs,
                         ctx,
                     )?;

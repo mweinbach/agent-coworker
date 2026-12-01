@@ -3,18 +3,19 @@
 
 pub mod installer;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use cowork_config::{cowork_home, env_map_from_process};
 use cowork_inference::{
-    CanonicalMessage, ContentBlock, ContinuationFingerprintInput, MediaKind, MediaSource,
-    MessageRole, ModelTurnUsage, ProviderContinuationState, ProviderOpaqueMeta,
-    ProviderTransportError, ReasoningStreamMode, StepBudget, StopReason, StreamEvent, TurnUsage,
-    compute_continuation_fingerprint, filter_persisted_assistant_history,
+    CanonicalMessage, ClaudeSdkModelUsageTotals, ContentBlock, ContinuationFingerprintInput,
+    MediaKind, MediaSource, MessageRole, ModelTurnUsage, ProviderContinuationState,
+    ProviderOpaqueMeta, ProviderTransportError, ReasoningStreamMode, StepBudget, StopReason,
+    StreamEvent, TurnUsage, compute_continuation_fingerprint, filter_persisted_assistant_history,
     validate_continuation_state,
 };
 use serde_json::{Map, Value, json};
@@ -28,7 +29,9 @@ use crate::harness_mcp_bridge::{
     BridgedToolLookup, HarnessMcpBridge, bridged_tools_fingerprint_values,
     filter_bridged_harness_tools, render_harness_mcp_bridge_instructions,
 };
-use crate::managed_runtime::{kill_managed_process_tree, spawn_managed_stdio_process};
+use crate::managed_runtime::{
+    format_stderr_tail, kill_managed_process_tree, push_stderr_tail, spawn_managed_stdio_process,
+};
 use crate::native_permission_coordinator::{
     NativePermissionCoordinator, canonical_tool_accesses_filesystem,
     canonical_tool_mutates_filesystem,
@@ -46,6 +49,8 @@ pub use installer::{
 };
 
 const DEFAULT_ANTHROPIC_API_BASE_URL: &str = "https://api.anthropic.com";
+/// How long a run that ended without a result waits for the stderr drain to catch the last lines.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// CLI-precedence inline settings passed to the managed `claude` subprocess so
 /// repository/user hooks (`SessionStart`, `PreToolUse`, etc.), custom status lines,
@@ -670,99 +675,183 @@ fn resolve_resume_session<'a>(
 }
 
 fn parse_claude_usage(usage_val: &Value) -> TurnUsage {
-    let input = usage_val
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = usage_val
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_read = usage_val
-        .get("cache_read_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write = usage_val
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    turn_usage_from_totals(&claude_usage_totals(usage_val))
+}
+
+/// Raw token counts of a Messages API `usage` object (Claude Code's main-loop `usage`).
+fn claude_usage_totals(usage_val: &Value) -> ClaudeSdkModelUsageTotals {
+    let field = |key: &str| usage_val.get(key).and_then(Value::as_u64).unwrap_or(0);
+    ClaudeSdkModelUsageTotals {
+        input_tokens: field("input_tokens"),
+        output_tokens: field("output_tokens"),
+        cache_read_input_tokens: field("cache_read_input_tokens"),
+        cache_creation_input_tokens: field("cache_creation_input_tokens"),
+    }
+}
+
+fn turn_usage_from_totals(t: &ClaudeSdkModelUsageTotals) -> TurnUsage {
+    let prompt = t
+        .input_tokens
+        .saturating_add(t.cache_read_input_tokens)
+        .saturating_add(t.cache_creation_input_tokens);
     TurnUsage {
-        prompt_tokens: input.saturating_add(cache_read).saturating_add(cache_write),
-        completion_tokens: output,
-        total_tokens: input
-            .saturating_add(cache_read)
-            .saturating_add(cache_write)
-            .saturating_add(output),
-        cached_prompt_tokens: (cache_read > 0).then_some(cache_read),
-        cache_write_prompt_tokens: (cache_write > 0).then_some(cache_write),
+        prompt_tokens: prompt,
+        completion_tokens: t.output_tokens,
+        total_tokens: prompt.saturating_add(t.output_tokens),
+        cached_prompt_tokens: (t.cache_read_input_tokens > 0).then_some(t.cache_read_input_tokens),
+        cache_write_prompt_tokens: (t.cache_creation_input_tokens > 0)
+            .then_some(t.cache_creation_input_tokens),
         reasoning_output_tokens: None,
         estimated_cost_usd: None,
     }
 }
 
-/// Reads the result message's per-model `modelUsage` totals, which (unlike `usage`) also cover
-/// subagent and compaction calls. Claude Code restores a resumed session's earlier totals into
-/// `modelUsage`, so callers only use it for runs that did not `--resume`.
-///
-/// Returns the sum over all models and, when more than one model ran, each model's share with
-/// the request model's share listed under `primary_model`. The split is left empty when no entry
-/// is recognisably the request model, so the sum is then attributed to it as a whole.
-fn parse_claude_model_usage(
-    model_usage: &Value,
-    primary_model: &str,
-) -> Option<(TurnUsage, Vec<ModelTurnUsage>)> {
+/// Per-model token counts, keyed by the model name Claude Code reports.
+type ClaudeModelTotals = BTreeMap<String, ClaudeSdkModelUsageTotals>;
+
+/// Reads the result message's per-model `modelUsage`, which (unlike the main-loop `usage`) also
+/// covers subagent and compaction calls. The totals are cumulative for the Claude Code session:
+/// a `--resume` run starts from the session's earlier totals, so a resumed run is charged only
+/// their growth (see [`claude_resumed_run_totals`]).
+fn parse_claude_model_usage_totals(model_usage: &Value) -> Option<ClaudeModelTotals> {
     let models = model_usage.as_object().filter(|m| !m.is_empty())?;
     let field = |entry: &Value, key: &str| entry.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let counts = |input: u64, output: u64, cache_read: u64, cache_write: u64| {
-        parse_claude_usage(&json!({
-            "input_tokens": input,
-            "output_tokens": output,
-            "cache_read_input_tokens": cache_read,
-            "cache_creation_input_tokens": cache_write,
-        }))
-    };
-    let (mut input, mut output, mut cache_read, mut cache_write) = (0u64, 0u64, 0u64, 0u64);
-    let mut per_model = Vec::with_capacity(models.len());
-    for (name, entry) in models {
-        let (i, o, cr, cw) = (
-            field(entry, "inputTokens"),
-            field(entry, "outputTokens"),
-            field(entry, "cacheReadInputTokens"),
-            field(entry, "cacheCreationInputTokens"),
-        );
-        input = input.saturating_add(i);
-        output = output.saturating_add(o);
-        cache_read = cache_read.saturating_add(cr);
-        cache_write = cache_write.saturating_add(cw);
-        per_model.push(ModelTurnUsage {
-            model: name.clone(),
-            usage: counts(i, o, cr, cw),
-        });
+    Some(
+        models
+            .iter()
+            .map(|(name, entry)| {
+                let totals = ClaudeSdkModelUsageTotals {
+                    input_tokens: field(entry, "inputTokens"),
+                    output_tokens: field(entry, "outputTokens"),
+                    cache_read_input_tokens: field(entry, "cacheReadInputTokens"),
+                    cache_creation_input_tokens: field(entry, "cacheCreationInputTokens"),
+                };
+                (name.clone(), totals)
+            })
+            .collect(),
+    )
+}
+
+/// The `modelUsage` key of the request model. Claude Code keys `modelUsage` by the model it
+/// called: the `--model` id, possibly with a dated or context-window suffix.
+fn claude_primary_model_key<'a>(
+    totals: &'a ClaudeModelTotals,
+    primary_model: &str,
+) -> Option<&'a str> {
+    if let Some((key, _)) = totals.get_key_value(primary_model) {
+        return Some(key);
     }
-    let total = counts(input, output, cache_read, cache_write);
-    if per_model.len() < 2 {
+    let mut suffixed = totals.keys().filter(|key| {
+        key.strip_prefix(primary_model)
+            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('['))
+    });
+    match (suffixed.next(), suffixed.next()) {
+        (Some(key), None) => Some(key),
+        _ => None,
+    }
+}
+
+/// What a resumed run added to the session's cumulative `modelUsage` totals.
+///
+/// Claude Code restores the session's earlier totals on `--resume`, so the run's usage is the
+/// growth over `baseline`, the totals stored at the end of the previous run, and a model first
+/// used in this run counts in full. When a stored model's count shrank or the model is gone,
+/// Claude Code started the count over instead of restoring it, so `current` is this run's usage
+/// alone and is charged as is. Either way the request model's share never drops below the run's
+/// own main-loop `usage`, which is this run's alone.
+fn claude_resumed_run_totals(
+    current: &ClaudeModelTotals,
+    baseline: &ClaudeModelTotals,
+    main_loop: ClaudeSdkModelUsageTotals,
+    primary_model: &str,
+) -> ClaudeModelTotals {
+    let restored = baseline.iter().all(|(model, before)| {
+        current.get(model).is_some_and(|now| {
+            now.input_tokens >= before.input_tokens
+                && now.output_tokens >= before.output_tokens
+                && now.cache_read_input_tokens >= before.cache_read_input_tokens
+                && now.cache_creation_input_tokens >= before.cache_creation_input_tokens
+        })
+    });
+    let mut run: ClaudeModelTotals = if restored {
+        current
+            .iter()
+            .map(|(model, now)| {
+                let before = baseline.get(model).copied().unwrap_or_default();
+                let grown = ClaudeSdkModelUsageTotals {
+                    input_tokens: now.input_tokens - before.input_tokens,
+                    output_tokens: now.output_tokens - before.output_tokens,
+                    cache_read_input_tokens: now.cache_read_input_tokens
+                        - before.cache_read_input_tokens,
+                    cache_creation_input_tokens: now.cache_creation_input_tokens
+                        - before.cache_creation_input_tokens,
+                };
+                (model.clone(), grown)
+            })
+            .collect()
+    } else {
+        current.clone()
+    };
+    let primary_key = claude_primary_model_key(current, primary_model).or_else(|| {
+        match current.keys().collect::<Vec<_>>()[..] {
+            [only] => Some(only.as_str()),
+            _ => None,
+        }
+    });
+    if let Some(key) = primary_key {
+        let share = run.entry(key.to_owned()).or_default();
+        share.input_tokens = share.input_tokens.max(main_loop.input_tokens);
+        share.output_tokens = share.output_tokens.max(main_loop.output_tokens);
+        share.cache_read_input_tokens = share
+            .cache_read_input_tokens
+            .max(main_loop.cache_read_input_tokens);
+        share.cache_creation_input_tokens = share
+            .cache_creation_input_tokens
+            .max(main_loop.cache_creation_input_tokens);
+    }
+    run.retain(|_, t| *t != ClaudeSdkModelUsageTotals::default());
+    run
+}
+
+/// Sums per-model counts and, when more than one model ran, returns each model's share with the
+/// request model's share listed under `primary_model`. The split is left empty when no entry is
+/// recognisably the request model, so the sum is then attributed to it as a whole.
+fn claude_model_usage_split(
+    totals: &ClaudeModelTotals,
+    primary_model: &str,
+) -> Option<(TurnUsage, Vec<ModelTurnUsage>)> {
+    if totals.is_empty() {
+        return None;
+    }
+    let mut sum = ClaudeSdkModelUsageTotals::default();
+    for t in totals.values() {
+        sum.input_tokens = sum.input_tokens.saturating_add(t.input_tokens);
+        sum.output_tokens = sum.output_tokens.saturating_add(t.output_tokens);
+        sum.cache_read_input_tokens = sum
+            .cache_read_input_tokens
+            .saturating_add(t.cache_read_input_tokens);
+        sum.cache_creation_input_tokens = sum
+            .cache_creation_input_tokens
+            .saturating_add(t.cache_creation_input_tokens);
+    }
+    let total = turn_usage_from_totals(&sum);
+    if totals.len() < 2 {
         return Some((total, Vec::new()));
     }
-    // Claude Code keys `modelUsage` by the model it called: the `--model` id, possibly with a
-    // dated or context-window suffix.
-    let primary = per_model
+    let Some(primary_key) = claude_primary_model_key(totals, primary_model) else {
+        return Some((total, Vec::new()));
+    };
+    let per_model = totals
         .iter()
-        .position(|m| m.model == primary_model)
-        .or_else(|| {
-            let mut suffixed = per_model.iter().enumerate().filter(|(_, m)| {
-                m.model
-                    .strip_prefix(primary_model)
-                    .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('['))
-            });
-            match (suffixed.next(), suffixed.next()) {
-                (Some((idx, _)), None) => Some(idx),
-                _ => None,
-            }
-        });
-    let Some(primary) = primary else {
-        return Some((total, Vec::new()));
-    };
-    per_model[primary].model = primary_model.to_owned();
+        .map(|(name, t)| ModelTurnUsage {
+            model: if name == primary_key {
+                primary_model.to_owned()
+            } else {
+                name.clone()
+            },
+            usage: turn_usage_from_totals(t),
+        })
+        .collect();
     Some((total, per_model))
 }
 
@@ -1145,24 +1234,16 @@ impl ClaudeSdkTransport {
         })?;
         let child_stderr = child.stderr.take();
 
-        let stderr_tail = Arc::new(parking_lot::Mutex::new(String::new()));
-        if let Some(stderr) = child_stderr {
+        let stderr_tail: Arc<parking_lot::Mutex<VecDeque<String>>> = Arc::default();
+        let stderr_task = child_stderr.map(|stderr| {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let mut guard = tail.lock();
-                    if guard.len() > 4096 {
-                        let keep = guard.len().saturating_sub(2048);
-                        guard.drain(..keep);
-                    }
-                    if !guard.is_empty() {
-                        guard.push('\n');
-                    }
-                    guard.push_str(&line);
+                    push_stderr_tail(&mut tail.lock(), line);
                 }
-            });
-        }
+            })
+        });
 
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
@@ -1205,6 +1286,16 @@ impl ClaudeSdkTransport {
         let mut final_thinking = String::new();
         let mut usage = TurnUsage::default();
         let mut model_usages: Vec<ModelTurnUsage> = Vec::new();
+        let mut model_usage_totals: Option<ClaudeModelTotals> = None;
+        let resume_baseline = match (resume_plan, &request.continuation) {
+            (
+                Some(_),
+                Some(ProviderContinuationState::ClaudeSdk {
+                    model_usage_totals, ..
+                }),
+            ) => model_usage_totals.as_ref(),
+            _ => None,
+        };
         let mut saw_result = false;
         let mut result_error: Option<String> = None;
         let mut stop_reason = StopReason::Stop;
@@ -1597,14 +1688,33 @@ impl ClaudeSdkTransport {
                         }
                         "result" => {
                             saw_result = true;
-                            if let Some(u) = msg.get("usage") {
-                                usage = parse_claude_usage(u);
+                            let main_loop = msg.get("usage").map(claude_usage_totals);
+                            if let Some(u) = &main_loop {
+                                usage = turn_usage_from_totals(u);
                             }
-                            if resume_plan.is_none()
-                                && let Some((u, split)) = msg
-                                    .get("modelUsage")
-                                    .and_then(|m| parse_claude_model_usage(m, &request.model_id))
-                            {
+                            model_usage_totals =
+                                msg.get("modelUsage").and_then(parse_claude_model_usage_totals);
+                            let run_usage = match (&model_usage_totals, resume_plan) {
+                                (Some(current), None) => {
+                                    claude_model_usage_split(current, &request.model_id)
+                                }
+                                (Some(current), Some(_)) => resume_baseline.and_then(|baseline| {
+                                    claude_model_usage_split(
+                                        &claude_resumed_run_totals(
+                                            current,
+                                            baseline,
+                                            main_loop.unwrap_or_default(),
+                                            &request.model_id,
+                                        ),
+                                        &request.model_id,
+                                    )
+                                }),
+                                // Without a stored baseline (state from before it was kept) the
+                                // cumulative totals would bill the whole session again, so a
+                                // resumed run keeps its main-loop `usage`.
+                                (None, _) => None,
+                            };
+                            if let Some((u, split)) = run_usage {
                                 usage = u;
                                 model_usages = split;
                             }
@@ -1690,11 +1800,15 @@ impl ClaudeSdkTransport {
             });
         }
         if !saw_result {
-            let detail = stderr_tail.lock().trim().to_owned();
-            let msg = if detail.is_empty() {
-                "Claude SDK exited before returning a result event.".to_owned()
-            } else {
-                format!("Claude SDK exited before returning a result event: {detail}")
+            // The process tree is gone, so the drain ends at EOF once it has read the last lines.
+            if let Some(task) = stderr_task {
+                let _ = tokio::time::timeout(STDERR_DRAIN_GRACE, task).await;
+            }
+            let msg = match format_stderr_tail(&stderr_tail.lock()) {
+                Some(detail) => {
+                    format!("Claude SDK exited before returning a result event: {detail}")
+                }
+                None => "Claude SDK exited before returning a result event.".to_owned(),
             };
             return Err(ClaudeAttemptError {
                 stale_resume: resume_failed_silently,
@@ -1743,6 +1857,7 @@ impl ClaudeSdkTransport {
             session_id: sid,
             updated_at: Utc::now().to_rfc3339(),
             request_fingerprint: Some(fp),
+            model_usage_totals,
         });
 
         Ok(ProviderStepResult {
@@ -1762,6 +1877,84 @@ mod model_usage_tests {
 
     fn entry(input: u64, output: u64) -> Value {
         json!({"inputTokens": input, "outputTokens": output})
+    }
+
+    fn parse_claude_model_usage(
+        model_usage: &Value,
+        primary_model: &str,
+    ) -> Option<(TurnUsage, Vec<ModelTurnUsage>)> {
+        claude_model_usage_split(
+            &parse_claude_model_usage_totals(model_usage)?,
+            primary_model,
+        )
+    }
+
+    fn totals(models: &[(&str, u64, u64)]) -> ClaudeModelTotals {
+        models
+            .iter()
+            .map(|(name, input, output)| {
+                let counts = ClaudeSdkModelUsageTotals {
+                    input_tokens: *input,
+                    output_tokens: *output,
+                    ..Default::default()
+                };
+                ((*name).to_owned(), counts)
+            })
+            .collect()
+    }
+
+    fn main_loop(input: u64, output: u64) -> ClaudeSdkModelUsageTotals {
+        ClaudeSdkModelUsageTotals {
+            input_tokens: input,
+            output_tokens: output,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resumed_run_is_charged_the_growth_including_a_model_new_this_run() {
+        let baseline = totals(&[("claude-opus-4-8", 100, 20)]);
+        let current = totals(&[("claude-opus-4-8", 160, 32), ("claude-haiku-4-5", 7, 3)]);
+        let run =
+            claude_resumed_run_totals(&current, &baseline, main_loop(40, 8), "claude-opus-4-8");
+        assert_eq!(
+            run,
+            totals(&[("claude-opus-4-8", 60, 12), ("claude-haiku-4-5", 7, 3)])
+        );
+    }
+
+    #[test]
+    fn models_idle_this_run_are_dropped() {
+        let baseline = totals(&[("claude-opus-4-8", 100, 20), ("claude-haiku-4-5", 7, 3)]);
+        let current = totals(&[("claude-opus-4-8", 130, 25), ("claude-haiku-4-5", 7, 3)]);
+        let run =
+            claude_resumed_run_totals(&current, &baseline, main_loop(30, 5), "claude-opus-4-8");
+        assert_eq!(run, totals(&[("claude-opus-4-8", 30, 5)]));
+    }
+
+    #[test]
+    fn totals_that_shrank_or_lost_a_model_are_this_runs_alone() {
+        let baseline = totals(&[("claude-opus-4-8", 100, 20), ("claude-haiku-4-5", 7, 3)]);
+        let shrank = totals(&[("claude-opus-4-8", 50, 9), ("claude-haiku-4-5", 9, 4)]);
+        assert_eq!(
+            claude_resumed_run_totals(&shrank, &baseline, main_loop(40, 8), "claude-opus-4-8"),
+            shrank
+        );
+        let lost_model = totals(&[("claude-opus-4-8", 150, 30)]);
+        assert_eq!(
+            claude_resumed_run_totals(&lost_model, &baseline, main_loop(40, 8), "claude-opus-4-8"),
+            lost_model
+        );
+    }
+
+    #[test]
+    fn request_model_share_never_drops_below_the_main_loop_usage() {
+        // Counts that grew but by less than this run's own main loop were not restored either.
+        let baseline = totals(&[("claude-opus-4-8-20260101", 100, 20)]);
+        let current = totals(&[("claude-opus-4-8-20260101", 110, 24)]);
+        let run =
+            claude_resumed_run_totals(&current, &baseline, main_loop(40, 8), "claude-opus-4-8");
+        assert_eq!(run, totals(&[("claude-opus-4-8-20260101", 40, 8)]));
     }
 
     #[test]

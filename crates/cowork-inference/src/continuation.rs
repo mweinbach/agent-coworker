@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -48,6 +50,14 @@ pub enum ProviderContinuationState {
         updated_at: String,
         #[serde(skip_serializing_if = "Option::is_none", rename = "requestFingerprint")]
         request_fingerprint: Option<String>,
+        /// The session's cumulative per-model token totals at the end of the last run, so a
+        /// resumed run is charged only what it added. Absent in state stored before it was kept.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "modelUsageTotals"
+        )]
+        model_usage_totals: Option<BTreeMap<String, ClaudeSdkModelUsageTotals>>,
     },
     #[serde(rename = "antigravity-acp")]
     AntigravityAcp {
@@ -59,6 +69,20 @@ pub enum ProviderContinuationState {
         #[serde(skip_serializing_if = "Option::is_none", rename = "requestFingerprint")]
         request_fingerprint: Option<String>,
     },
+}
+
+/// Token counts Claude Code reported for one model in its `result` message's `modelUsage`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeSdkModelUsageTotals {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
 }
 
 impl ProviderContinuationState {

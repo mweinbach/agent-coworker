@@ -17,7 +17,7 @@
 //!    `~/.cowork/auth/<provider>`, strips inherited provider env vars, and spawns in its own
 //!    process group so cancellation/close cleans up all descendants.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -871,6 +871,32 @@ pub fn spawn_managed_stdio_process(
         .map_err(|err| format!("Failed to spawn {label} ({command}): {err}"))
 }
 
+/// Bounds of the stderr tail a managed runtime keeps for diagnosing an unexpected exit.
+const STDERR_TAIL_LINES: usize = 20;
+const STDERR_TAIL_LINE_CHARS: usize = 400;
+
+/// Appends one stderr line to a runtime's bounded diagnostic tail: blank lines are skipped, a
+/// long line is cut at a character boundary, and only the newest lines are kept.
+pub(crate) fn push_stderr_tail(tail: &mut VecDeque<String>, line: String) {
+    let line = line.trim_end();
+    if line.is_empty() {
+        return;
+    }
+    let line = match line.char_indices().nth(STDERR_TAIL_LINE_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_owned(),
+    };
+    if tail.len() == STDERR_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(line);
+}
+
+/// The retained stderr lines, oldest first, or `None` when nothing was written.
+pub(crate) fn format_stderr_tail(tail: &VecDeque<String>) -> Option<String> {
+    (!tail.is_empty()).then(|| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
+}
+
 #[cfg(any(windows, test))]
 fn windows_taskkill_args(pid: u32) -> [String; 4] {
     [
@@ -986,5 +1012,38 @@ mod kill_tree_tests {
             !alive,
             "grandchild pid {grandchild_pid} must be terminated with its process group"
         );
+    }
+}
+
+#[cfg(test)]
+mod stderr_tail_tests {
+    use super::*;
+
+    #[test]
+    fn non_ascii_lines_are_cut_at_a_character_boundary_and_the_newest_line_is_kept() {
+        let mut tail = VecDeque::new();
+        push_stderr_tail(&mut tail, "€".repeat(1366));
+        push_stderr_tail(&mut tail, "final diagnostic".to_owned());
+        let text = format_stderr_tail(&tail).unwrap();
+        assert_eq!(
+            text,
+            format!("{}…\nfinal diagnostic", "€".repeat(STDERR_TAIL_LINE_CHARS))
+        );
+    }
+
+    #[test]
+    fn ascii_tail_keeps_the_newest_lines_and_skips_blank_ones() {
+        let mut tail = VecDeque::new();
+        assert_eq!(format_stderr_tail(&tail), None);
+        push_stderr_tail(&mut tail, "x".repeat(STDERR_TAIL_LINE_CHARS + 5));
+        assert_eq!(tail[0], format!("{}…", "x".repeat(STDERR_TAIL_LINE_CHARS)));
+        for i in 0..STDERR_TAIL_LINES + 3 {
+            push_stderr_tail(&mut tail, format!("line {i}  "));
+            push_stderr_tail(&mut tail, "   ".to_owned());
+        }
+        let lines: Vec<String> = (3..STDERR_TAIL_LINES + 3)
+            .map(|i| format!("line {i}"))
+            .collect();
+        assert_eq!(format_stderr_tail(&tail).unwrap(), lines.join("\n"));
     }
 }

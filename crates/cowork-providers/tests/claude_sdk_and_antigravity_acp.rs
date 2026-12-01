@@ -3558,3 +3558,240 @@ while True:
     // perm-4 cannot be tracked to completion, so it is denied without prompting.
     assert_eq!(handler.calls.load(Ordering::Relaxed), 3);
 }
+
+#[cfg(unix)]
+fn write_mock_claude(dir: &std::path::Path, name: &str, script: &str) -> ClaudeSdkTransport {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script_path = dir.join(name);
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut env = HashMap::new();
+    env.insert("HOME".into(), dir.to_string_lossy().into_owned());
+    env.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+    let mut transport = ClaudeSdkTransport::with_env(env);
+    transport.command_override = Some((script_path.to_string_lossy().into_owned(), Vec::new()));
+    transport
+}
+
+#[cfg(unix)]
+fn claude_request(
+    dir: &std::path::Path,
+    messages: Vec<CanonicalMessage>,
+    continuation: Option<ProviderContinuationState>,
+) -> ProviderStepRequest {
+    let mut provider_options = Map::new();
+    provider_options.insert("cwd".into(), json!(dir.to_string_lossy()));
+    ProviderStepRequest {
+        model_id: "claude-opus-4-8".to_owned(),
+        base_url: None,
+        api_key: Some("sk-ant-api03-test".to_owned()),
+        extra_headers: HashMap::new(),
+        system_prompt: "Be concise.".to_owned(),
+        messages,
+        tools: Vec::new(),
+        authorized_tool_names: None,
+        provider_options,
+        continuation,
+        policy: RequestPolicy::default(),
+        turn_id: "turn-usage".to_owned(),
+    }
+}
+
+/// Claude Code's `modelUsage` is cumulative for the session and restored on `--resume`, while
+/// `usage` covers only the run's main loop. A resumed run is charged what it added per model,
+/// including subagent models that never appear in `usage`.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_sdk_resumed_runs_are_charged_only_the_model_usage_they_added() {
+    let tmp = TempDir::new().unwrap();
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+runs_log = os.path.join(here, "runs.log")
+run = len(open(runs_log).read().splitlines()) if os.path.exists(runs_log) else 0
+with open(runs_log, "a") as fh:
+    fh.write(("resume" if "--resume" in sys.argv[1:] else "fresh") + "\n")
+
+def model(i, o, cr=0, cw=0):
+    return {"inputTokens": i, "outputTokens": o, "cacheReadInputTokens": cr, "cacheCreationInputTokens": cw, "costUSD": 0.5}
+
+# (main-loop usage, cumulative per-model session totals) for each run.
+RUNS = [
+    ({"input_tokens": 50, "output_tokens": 10}, {"claude-opus-4-8": model(100, 20, 30, 4)}),
+    ({"input_tokens": 40, "output_tokens": 8}, {"claude-opus-4-8": model(160, 32, 80, 6), "claude-haiku-4-5": model(7, 3)}),
+    ({"input_tokens": 20, "output_tokens": 4}, {"claude-opus-4-8": model(185, 37, 150, 6), "claude-haiku-4-5": model(18, 5)}),
+    ({"input_tokens": 9, "output_tokens": 1}, {"claude-opus-4-8": model(194, 38, 150, 6), "claude-haiku-4-5": model(18, 5)}),
+    ({"input_tokens": 25, "output_tokens": 5}, {"claude-opus-4-8": model(30, 6)}),
+]
+usage, model_usage = RUNS[run]
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "control_request" and msg.get("request", {}).get("subtype") == "initialize":
+        emit({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": {}}})
+    elif msg.get("type") == "user":
+        emit({"type": "system", "subtype": "init", "session_id": "claude-cumulative-1"})
+        emit({"type": "result", "subtype": "success", "is_error": False, "session_id": "claude-cumulative-1",
+              "result": "run %d" % run, "usage": usage, "modelUsage": model_usage})
+        break
+"#;
+    let transport = write_mock_claude(tmp.path(), "mock-claude-usage.py", script);
+    let budget = StepBudget::unbounded(Some(CancellationToken::new()));
+    let mut messages = vec![user_msg("Turn 0")];
+    let mut continuation = None;
+    // (prompt, completion) of the whole run, then each model's (prompt, completion) when the
+    // run used more than one model.
+    type Charge = ((u64, u64), Vec<(String, u64, u64)>);
+    let run = async |messages: &mut Vec<CanonicalMessage>,
+                     continuation: Option<ProviderContinuationState>|
+           -> (Charge, Option<ProviderContinuationState>) {
+        let res = transport
+            .stream_step(
+                claude_request(tmp.path(), messages.clone(), continuation),
+                &budget,
+                &mut |_| {},
+            )
+            .await
+            .expect("Claude SDK run succeeds");
+        messages.push(res.assistant.clone());
+        messages.push(user_msg(&format!("Turn {}", messages.len() / 2)));
+        let mut split: Vec<_> = res
+            .model_usages
+            .iter()
+            .map(|m| {
+                (
+                    m.model.clone(),
+                    m.usage.prompt_tokens,
+                    m.usage.completion_tokens,
+                )
+            })
+            .collect();
+        split.sort_unstable();
+        (
+            (
+                (res.usage.prompt_tokens, res.usage.completion_tokens),
+                split,
+            ),
+            res.continuation,
+        )
+    };
+
+    // A fresh run's totals are all its own.
+    let (charge, cont) = run(&mut messages, continuation.take()).await;
+    assert_eq!(charge, ((100 + 30 + 4, 20), vec![]));
+
+    // Resumed: Opus grew by (60, 12, 50, 2) and the Haiku subagent appeared with (7, 3).
+    let (charge, cont) = run(&mut messages, cont).await;
+    assert_eq!(
+        charge,
+        (
+            (60 + 50 + 2 + 7, 12 + 3),
+            vec![
+                ("claude-haiku-4-5".to_owned(), 7, 3),
+                ("claude-opus-4-8".to_owned(), 60 + 50 + 2, 12)
+            ]
+        )
+    );
+
+    // Resumed again: only the further growth, Opus (25, 5, 70, 0) and Haiku (11, 2).
+    let (charge, cont) = run(&mut messages, cont).await;
+    assert_eq!(
+        charge,
+        (
+            (25 + 70 + 11, 5 + 2),
+            vec![
+                ("claude-haiku-4-5".to_owned(), 11, 2),
+                ("claude-opus-4-8".to_owned(), 25 + 70, 5)
+            ]
+        )
+    );
+
+    // State stored before totals were kept has no baseline: charging the cumulative totals
+    // would bill the whole session again, so the run keeps its main-loop usage.
+    let Some(ProviderContinuationState::ClaudeSdk {
+        model,
+        session_id,
+        updated_at,
+        request_fingerprint,
+        model_usage_totals: Some(_),
+    }) = cont
+    else {
+        panic!("resumed run stores the session's totals: {cont:?}");
+    };
+    let legacy = ProviderContinuationState::ClaudeSdk {
+        model,
+        session_id,
+        updated_at,
+        request_fingerprint,
+        model_usage_totals: None,
+    };
+    let (charge, cont) = run(&mut messages, Some(legacy)).await;
+    assert_eq!(charge, ((9, 1), vec![]));
+
+    // Totals below the stored baseline (Opus shrank, Haiku gone) were started over rather than
+    // restored, so they are this run's alone and charged in full.
+    let (charge, cont) = run(&mut messages, cont).await;
+    assert_eq!(charge, ((30, 6), vec![]));
+    let Some(ProviderContinuationState::ClaudeSdk {
+        model_usage_totals: Some(totals),
+        ..
+    }) = cont
+    else {
+        panic!("resumed run stores the session's totals: {cont:?}");
+    };
+    assert_eq!(totals.len(), 1);
+    assert_eq!(
+        (
+            totals["claude-opus-4-8"].input_tokens,
+            totals["claude-opus-4-8"].output_tokens
+        ),
+        (30, 6)
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("runs.log")).unwrap(),
+        "fresh\nresume\nresume\nresume\nresume\n"
+    );
+}
+
+/// A long non-ASCII stderr line followed by another line must not kill the stderr reader: the
+/// failure reports a bounded tail that ends with the newest line.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_sdk_keeps_the_newest_stderr_after_a_long_non_ascii_line() {
+    let tmp = TempDir::new().unwrap();
+    let script = r#"#!/usr/bin/env python3
+import sys
+
+sys.stderr.write("€" * 1366 + "\n")
+sys.stderr.write("final diagnostic line\n")
+sys.stderr.flush()
+sys.exit(1)
+"#;
+    let transport = write_mock_claude(tmp.path(), "mock-claude-stderr.py", script);
+    let budget = StepBudget::unbounded(Some(CancellationToken::new()));
+    let err = transport
+        .stream_step(
+            claude_request(tmp.path(), vec![user_msg("Hello")], None),
+            &budget,
+            &mut |_| {},
+        )
+        .await
+        .expect_err("a run without a result fails");
+    let detail = err
+        .message
+        .strip_prefix("Claude SDK exited before returning a result event: ")
+        .unwrap_or_else(|| panic!("unexpected error: {}", err.message));
+    let (first, last) = detail.split_once('\n').expect("two stderr lines");
+    assert_eq!(last, "final diagnostic line");
+    assert_eq!(first, format!("{}…", "€".repeat(400)));
+}

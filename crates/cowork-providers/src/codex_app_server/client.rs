@@ -17,16 +17,13 @@ use tokio_util::sync::CancellationToken;
 use crate::codex_app_server::installer::CodexRuntimeInstallOptions;
 use crate::codex_app_server::isolation::{build_codex_spawn_env, resolve_codex_home};
 use crate::codex_app_server::policy::from_codex_mcp_tool_name;
-use crate::managed_runtime::kill_managed_process_tree;
+use crate::managed_runtime::{format_stderr_tail, kill_managed_process_tree, push_stderr_tail};
 
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 30_000;
 /// How long `close` waits for the app-server to exit on stdin EOF before signalling its tree.
 const CLOSE_EOF_GRACE: Duration = Duration::from_millis(1_000);
 /// How long an unexpected stdout close waits for the stderr drain to catch the last lines.
 const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(250);
-/// Bounds of the retained stderr tail.
-const STDERR_TAIL_LINES: usize = 20;
-const STDERR_TAIL_LINE_CHARS: usize = 400;
 
 #[derive(Debug, Clone)]
 pub struct DynamicToolCallOutput {
@@ -112,25 +109,6 @@ pub struct CodexAppServerClient {
     accepted_steers: Arc<Mutex<Vec<AcceptedNativeSteer>>>,
     /// The last few stderr lines, for diagnosing an unexpected exit.
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
-}
-
-fn push_stderr_tail(tail: &mut VecDeque<String>, line: String) {
-    let line = line.trim_end();
-    if line.is_empty() {
-        return;
-    }
-    let line = match line.char_indices().nth(STDERR_TAIL_LINE_CHARS) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
-        None => line.to_owned(),
-    };
-    if tail.len() == STDERR_TAIL_LINES {
-        tail.pop_front();
-    }
-    tail.push_back(line);
-}
-
-fn format_stderr_tail(tail: &VecDeque<String>) -> Option<String> {
-    (!tail.is_empty()).then(|| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
 }
 
 impl CodexAppServerClient {

@@ -54,6 +54,84 @@ fn new_req(
     req
 }
 
+/// The first sandbox launch has failed now and then on Windows arm64 runners with
+/// `CreateProcessSecurityEnvironment failed (HRESULT = 0x8007000F)` (`ERROR_INVALID_DRIVE`), on
+/// code and a runner image that pass on other runs. This prints what is needed to tell the two
+/// apart: the locations the policy is built from, which drive roots exist, `PATH` entries that
+/// are not existing directories on a drive letter, and whether the same launch succeeds when it
+/// is repeated. It changes no result: the caller still fails on the first launch.
+async fn report_first_launch_failure(
+    first: &cowork_sandbox::SandboxExecutionResult,
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+) {
+    let tag = "[windows_mxc_live] first launch failed:";
+    eprintln!("{tag} {first:?}");
+    eprintln!(
+        "{tag} cwd={cwd:?} current_dir={:?}",
+        std::env::current_dir()
+    );
+    let get = |name: &str| {
+        env.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+    for name in [
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "SystemRoot",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "COWORK_HOME",
+    ] {
+        eprintln!("{tag} {name}={:?}", get(name));
+    }
+    let drive_roots: Vec<String> = (b'A'..=b'Z')
+        .map(|letter| format!("{}:\\", letter as char))
+        .filter(|root| Path::new(root).exists())
+        .collect();
+    eprintln!("{tag} existing drive roots: {drive_roots:?}");
+    let path_entries: Vec<&str> = get("PATH")
+        .unwrap_or("")
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    let odd_entries: Vec<&str> = path_entries
+        .iter()
+        .copied()
+        .filter(|entry| {
+            let bytes = entry.as_bytes();
+            let on_drive_letter = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/');
+            !on_drive_letter || !Path::new(entry).is_dir()
+        })
+        .collect();
+    eprintln!(
+        "{tag} PATH has {} entries; not an existing directory on a drive letter: {odd_entries:?}",
+        path_entries.len()
+    );
+    for attempt in 2..=4 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let again = run_req(new_req(
+            "Write-Output 'repeat-launch'",
+            policy.clone(),
+            cwd,
+            env,
+        ))
+        .await;
+        eprintln!(
+            "{tag} launch {attempt}: exit_code={} error_code={:?} stdout={:?} stderr={:?}",
+            again.exit_code, again.error_code, again.stdout, again.stderr
+        );
+    }
+}
+
 #[tokio::test]
 async fn windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -128,6 +206,9 @@ async fn windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent() {
         &env,
     ))
     .await;
+    if ok.exit_code != 0 {
+        report_first_launch_failure(&ok, &ww_no_net, &ws, &env).await;
+    }
     assert_eq!(ok.exit_code, 0, "{ok:?}");
     assert_eq!(ok.sandbox, SandboxType::Windows);
     assert!(!ok.unsandboxed);

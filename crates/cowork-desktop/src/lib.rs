@@ -195,6 +195,8 @@ static SCENES: &[SceneEntry] = &[
     ("settings", scene_settings),
     ("chat", scene_chat),
     ("chat-demo", scene_chat_demo),
+    ("handoff", scene_handoff),
+    ("file-starters", scene_file_starters),
     ("quick-chat", scene_quick_chat),
     ("thread-window", scene_thread_window),
     ("utility", scene_utility),
@@ -259,10 +261,7 @@ fn scene_chat(state: &mut AppState) {
     apply_scene_composer(state);
 }
 
-/// A populated chat: a user prompt, a long activity trace split by interim notes, a final
-/// reply, generative UI and a pending approval. `COWORK_SCENE_POPUP` opens a composer popover;
-/// `COWORK_SCENE_TRACE` sets the trace's state (see [`apply_scene_trace`]).
-fn scene_chat_demo(state: &mut AppState) {
+fn seed_demo_workspace(state: &mut AppState, name: &str, path: &str) {
     apply_scene_env_overrides(state);
     state.provider_catalog = vec![
         state::ProviderSummary {
@@ -332,17 +331,88 @@ fn scene_chat_demo(state: &mut AppState) {
             ..Default::default()
         },
     ];
-    let mut demo_ws = state::WorkspaceRecord::new(
-        "ws-demo",
-        "Demo Project",
-        "/tmp/cowork-demo",
-        1_700_000_000_000,
-    );
+    let mut demo_ws = state::WorkspaceRecord::new("ws-demo", name, path, 1_700_000_000_000);
     demo_ws.default_provider = Some("anthropic".to_string());
     demo_ws.default_model = Some("claude-sonnet-4-5".to_string());
     state.workspaces.push(demo_ws);
     state.workspace_order.push("ws-demo".to_string());
     state.active_workspace_id = Some("ws-demo".to_string());
+}
+
+/// A repo-local example folder people can also open as a real workspace.
+fn seed_vendor_review(state: &mut AppState) {
+    let path = std::path::absolute("crates/cowork-desktop/examples/vendor-review")
+        .expect("scene needs a working directory");
+    seed_demo_workspace(state, "Vendor review", &path.to_string_lossy());
+}
+
+fn scene_file_starters(state: &mut AppState) {
+    seed_vendor_review(state);
+    state.dispatch(Action::Navigate(NavAction::OpenNewChat {
+        workspace_id: Some("ws-demo".into()),
+    }));
+    state.chat_ui.landing_starter_files = Some((
+        "ws-demo".into(),
+        vec!["Alder.txt".into(), "Finch.txt".into()],
+    ));
+}
+
+fn scene_handoff(state: &mut AppState) {
+    seed_vendor_review(state);
+    let thread_id = "vendor-review";
+    state.threads.push(state::ThreadRecord {
+        id: thread_id.into(),
+        workspace_id: "ws-demo".into(),
+        title: "Compare production quotes".into(),
+        status: state::ThreadStatus::Active,
+        session_id: Some(thread_id.into()),
+        ..Default::default()
+    });
+    let rt = state
+        .thread_runtime_by_id
+        .entry(thread_id.into())
+        .or_default();
+    rt.hydrated = true;
+    let card = serde_json::json!({
+        "type": "handoff",
+        "title": "Two quotes for the event film",
+        "summary": "Finch costs $700 more for an earlier first cut and a second round of revisions.",
+        "artifact": {"path": "Comparison.csv", "label": "Open comparison"},
+        "options": ["Alder Studio", "Finch Films"],
+        "comparison": [
+            {"criterion": "Production fee", "left": "$6,500", "right": "$7,200"},
+            {"criterion": "First cut", "left": "10 business days", "right": "5 business days"},
+            {"criterion": "Revisions", "left": "1 round", "right": "2 rounds"}
+        ],
+        "sources": [
+            {"path": "Alder.txt", "label": "Alder quote"},
+            {"path": "Finch.txt", "label": "Finch quote"}
+        ],
+        "question": "Do we need the first cut within a week?"
+    });
+    rt.feed = vec![
+        demo_text(
+            "request",
+            state::FeedMessageRole::User,
+            "Compare the two production quotes. What does the extra money buy us?",
+            1,
+        ),
+        demo_text(
+            "result",
+            state::FeedMessageRole::Assistant,
+            &format!("```ui\n{card}\n```"),
+            2,
+        ),
+    ];
+    rt.sync_item_revs();
+    state.dispatch(Action::Navigate(NavAction::OpenThread(thread_id.into())));
+}
+
+/// A populated chat: a user prompt, a long activity trace split by interim notes, a final
+/// reply, generative UI and a pending approval. `COWORK_SCENE_POPUP` opens a composer popover;
+/// `COWORK_SCENE_TRACE` sets the trace's state (see [`apply_scene_trace`]).
+fn scene_chat_demo(state: &mut AppState) {
+    seed_demo_workspace(state, "Demo Project", "/tmp/cowork-demo");
     state.threads.push(state::ThreadRecord {
         id: "th-demo".to_string(),
         workspace_id: "ws-demo".to_string(),

@@ -1,0 +1,311 @@
+//! Agent-authored handoffs are plain text and local file references, not executable Markdown.
+
+use rune::{El, col, icon, row, text};
+use rune_kit::Kit;
+use serde_json::Value;
+
+use super::{icons, spec_str};
+use crate::actions::{Action, NativeAction};
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base;
+
+pub(super) fn render(
+    k: &Kit,
+    t: &ThemeTokens,
+    spec: &Value,
+    key: &str,
+    workspace_id: Option<&str>,
+) -> El {
+    let mut card = col()
+        .key(format!("{key}:ui-handoff"))
+        .w_full()
+        .min_w(0.0)
+        .padding(layout::SPACE_LG)
+        .gap(layout::SPACE_MD)
+        .child(
+            col()
+                .w_full()
+                .gap(layout::SPACE_XS)
+                .child(caption(t, "Agent handoff"))
+                .child(
+                    text(
+                        spec_str(spec, "title")
+                            .unwrap_or("Untitled handoff")
+                            .to_owned(),
+                    )
+                    .font(t.title_sm)
+                    .color(t.text_base)
+                    .role("heading")
+                    .wrap(),
+                )
+                .child(body(
+                    t,
+                    spec_str(spec, "summary").unwrap_or("No summary provided."),
+                )),
+        );
+
+    if let Some(file) = spec.get("artifact").filter(|v| !v.is_null()) {
+        card = card.child(section(t, "Deliverable").child(base::soft_well(
+            t,
+            file_row(k, t, file, workspace_id).key(format!("{key}:artifact")),
+        )));
+    }
+    if let Some(rows) = spec.get("comparison").filter(|v| !v.is_null())
+        && !rows.as_array().is_some_and(Vec::is_empty)
+    {
+        card = card.child(section(t, "Comparison").child(comparison(t, rows, spec.get("options"))));
+    }
+    if let Some(files) = spec.get("sources").filter(|v| !v.is_null()) {
+        match files.as_array() {
+            Some(files) if !files.is_empty() => {
+                let rows = files.iter().enumerate().map(|(i, file)| {
+                    file_row(k, t, file, workspace_id).key(format!("{key}:source:{i}"))
+                });
+                card = card.child(section(t, "Cited files").child(base::setting_group(t, rows)));
+            }
+            None => card = card.child(caption(t, "The cited file list could not be read.")),
+            _ => {}
+        }
+    }
+    if let Some(question) = spec_str(spec, "question") {
+        card = card
+            .child(base::hairline(t))
+            .child(section(t, "Open question").child(body(t, question)));
+    }
+    base::content_card(t, card)
+}
+
+fn caption(t: &ThemeTokens, s: &str) -> El {
+    text(s.to_owned())
+        .font(t.caption)
+        .color(t.text_muted)
+        .wrap()
+}
+
+fn body(t: &ThemeTokens, s: &str) -> El {
+    text(s.to_owned()).font(t.body).color(t.text_base).wrap()
+}
+
+fn section(t: &ThemeTokens, name: &str) -> El {
+    col().w_full().min_w(0.0).gap(layout::SPACE_XS).child(
+        text(name.to_owned())
+            .font(t.label)
+            .color(t.text_muted)
+            .role("heading"),
+    )
+}
+
+// Accept portable workspace-relative filenames only. In particular, never interpret a
+// model-supplied path as a URI, drive prefix, UNC path, or parent traversal on any host.
+// This is a view-time syntax check, not authorization: the native preview reader resolves
+// the workspace and checks containment and symlinks afresh when the user activates the row.
+fn relative_file(path: &str) -> Option<&str> {
+    let path = path.trim_start_matches("./");
+    let mut parts = path.split(std::path::is_separator);
+    let filename = parts.next_back()?;
+    (!matches!(filename, "" | "." | "..")
+        && !parts.any(|p| matches!(p, "" | ".."))
+        && !path.contains(':')
+        && (cfg!(windows) || !path.contains('\\'))
+        && !path.chars().any(char::is_control))
+    .then_some(path)
+}
+
+fn file_row(k: &Kit, t: &ThemeTokens, file: &Value, workspace_id: Option<&str>) -> El {
+    let label = spec_str(file, "label");
+    let path = spec_str(file, "path").and_then(relative_file);
+    let mut item = base::ListRow::new(label.or(path).unwrap_or("File reference"))
+        .leading(icon(&icons::FILE_TEXT, layout::ICON_SM).color(t.text_muted));
+    match (path, workspace_id) {
+        (Some(path), Some(ws)) => {
+            if label.is_some_and(|name| name != path) {
+                item = item.subtitle(path);
+            }
+            let path = path.to_owned();
+            let ws = ws.to_owned();
+            item = item
+                .trailing(base::Trailing::Detail("Preview".into()))
+                .trailing(base::Trailing::Chevron)
+                .on_click(move |s| {
+                    s.dispatch(Action::Native(NativeAction::LoadFilePreview {
+                        workspace_id: ws.clone(),
+                        path: path.clone(),
+                    }));
+                });
+        }
+        (None, _) => {
+            item = item.subtitle("Preview unavailable: expected a workspace-relative file path.")
+        }
+        (_, None) => item = item.subtitle("Preview unavailable: this chat has no workspace."),
+    }
+    item.build(k, t)
+}
+
+fn option_names(options: &Value) -> Option<[&str; 2]> {
+    let [left, right] = options.as_array()?.as_slice() else {
+        return None;
+    };
+    let [left, right] = [left.as_str()?.trim(), right.as_str()?.trim()];
+    (!left.is_empty() && !right.is_empty()).then_some([left, right])
+}
+
+fn comparison(t: &ThemeTokens, rows: &Value, options: Option<&Value>) -> El {
+    let Some(rows) = rows.as_array() else {
+        return caption(t, "Comparison rows could not be read.");
+    };
+    let Some([left, right]) = options.and_then(option_names) else {
+        return caption(t, "Comparison unavailable: two option names are needed.");
+    };
+    let header = comparison_row(t, ["Criterion", left, right], true);
+    let rows = rows.iter().map(|r| {
+        if let Some(criterion) = spec_str(r, "criterion") {
+            comparison_row(
+                t,
+                [
+                    criterion,
+                    spec_str(r, "left").unwrap_or("Not provided"),
+                    spec_str(r, "right").unwrap_or("Not provided"),
+                ],
+                false,
+            )
+        } else {
+            caption(t, "A comparison row is missing its criterion.").py(layout::SPACE_XS)
+        }
+    });
+    base::setting_group(t, std::iter::once(header).chain(rows))
+}
+
+fn comparison_row(t: &ThemeTokens, values: [&str; 3], header: bool) -> El {
+    let mut r = row()
+        .w_full()
+        .gap(layout::SPACE_SM)
+        .px(layout::SPACE_SM)
+        .py(layout::SPACE_XS);
+    if header {
+        r = base::soft_well(t, r);
+    }
+    for value in values {
+        let cell = text(value.to_owned())
+            .font(if header { t.label } else { t.body })
+            .color(t.text_base)
+            .wrap();
+        // Zero basis prevents long values from pushing adjacent columns out of alignment.
+        r = r.child(col().w(0.0).min_w(0.0).grow(1.0).child(cell));
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::NativeCommand;
+    use crate::state::{AppState, WorkspaceRecord};
+    use rune::{Cx, Env, Runtime};
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn handoff_rejects_nonportable_and_escaping_file_references() {
+        for path in [
+            "/tmp/notes.txt",
+            "../other.txt",
+            "nested/../other.txt",
+            "././/other.txt",
+            "https://example.org/proposal.pdf",
+            "file:///tmp/notes.txt",
+            "data:text/plain,private",
+            r"C:\notes.txt",
+            r"\\share\notes.txt",
+            r"nested\..\other.txt",
+            "notes\0.txt",
+        ] {
+            assert!(relative_file(path).is_none(), "{path:?}");
+        }
+        assert_eq!(relative_file("./Q1/报价 1.txt"), Some("Q1/报价 1.txt"));
+    }
+
+    #[test]
+    fn handoff_file_rows_request_only_the_clicked_workspace_previews() {
+        fn root(_: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            let spec = json!({
+                "type": "handoff", "title": "Quotes", "summary": "Both quotes include shipping.",
+                "artifact": {"label": "Comparison", "path": "review/Comparison.csv"},
+                "sources": [
+                    {"label": "Blocked", "path": "../other.txt"},
+                    {"label": "Supplier terms", "path": "Quote B.txt"}
+                ],
+                "options": ["A", "B"],
+                "comparison": [{"criterion": "Renewal", "left": "Annual"}],
+                "question": "Is the second quote renewable?"
+            });
+            super::super::render_ui_spec(
+                &k,
+                &t,
+                &spec,
+                "reply",
+                false,
+                false,
+                Some("quoted"),
+                None,
+                None,
+                &|_, _| panic!("handoff fields must not be interpreted as Markdown"),
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::default();
+        state.workspaces.push(WorkspaceRecord::new(
+            "quoted",
+            "Quoted",
+            dir.path().to_str().unwrap(),
+            1,
+        ));
+        let mut rt = Runtime::new(state, root, (560.0, 720.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let els = rt.elements();
+        assert!(
+            els.iter()
+                .any(|e| e.text.as_deref() == Some("Not provided"))
+        );
+        assert!(
+            els.iter()
+                .any(|e| e.text.as_deref() == Some("Is the second quote renewable?"))
+        );
+        for (key, enabled) in [
+            ("reply:source:0", false),
+            ("reply:artifact", true),
+            ("reply:source:1", true),
+        ] {
+            let el = els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+            assert_eq!(el.focusable, enabled);
+            let [x, y, w, h] = el.rect;
+            rt.pointer_move(x + w / 2.0, y + h / 2.0);
+            rt.pointer_down(x + w / 2.0, y + h / 2.0);
+            rt.pointer_up(x + w / 2.0, y + h / 2.0);
+            rt.frame(0.0);
+            if !enabled {
+                assert!(rt.state.services.emitted_native_commands.is_empty());
+            }
+        }
+        let requests: Vec<_> = rt
+            .state
+            .services
+            .emitted_native_commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                NativeCommand::ReadFilePreview {
+                    workspace_id, path, ..
+                } => Some((workspace_id.as_str(), Path::new(path))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                ("quoted", dir.path().join("review/Comparison.csv").as_path()),
+                ("quoted", dir.path().join("Quote B.txt").as_path()),
+            ]
+        );
+    }
+}

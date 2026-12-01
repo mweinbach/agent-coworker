@@ -10,9 +10,11 @@
 //! ````
 //!
 //! Supported types: `image` (hero image with caption), `gallery` (image grid), `card`
-//! (titled card with Markdown body), `stats` (label/value grid), `callout` (accented
-//! info/success/warning/error banner with Markdown body). Unknown or invalid specs degrade
-//! to an explanatory frame instead of breaking the surrounding Markdown.
+//! (titled card with Markdown body), `stats` (label/value grid), `callout` (accented banner),
+//! and `handoff` (an agent's result, workspace file previews, comparison, and open question).
+//! Unknown or invalid specs degrade to an explanatory frame instead of breaking the Markdown.
+
+mod handoff;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -249,8 +251,9 @@ pub fn render_ui_spec(
     render_md: &dyn Fn(&str, &str) -> El,
 ) -> El {
     let kind = spec_str(spec, "type").unwrap_or("").to_ascii_lowercase();
-    let _ = (k, streaming, reduce_motion, workspace_id);
+    let _ = (streaming, reduce_motion);
     match kind.as_str() {
+        "handoff" => handoff::render(k, t, spec, key_prefix, workspace_id),
         "image" => {
             let src = spec_str(spec, "src").unwrap_or("");
             let alt = spec_str(spec, "alt");

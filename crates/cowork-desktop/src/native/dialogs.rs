@@ -1,7 +1,7 @@
 //! Native file/folder/save dialog options and platform-consistent confirmation prompt
 //! builders matching `apps/desktop/electron/services/dialogs.ts` and `ipc/files.ts`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cowork_config::host_platform;
 use rune::FileDialogOptions;
@@ -49,6 +49,42 @@ pub fn build_open_files_dialog(title: Option<&str>, allow_multiple: bool) -> Fil
             .to_string(),
         ..Default::default()
     }
+}
+
+/// Convert an explicit native selection to workspace-relative text references. Resolve
+/// symlinks for confinement, but never open, copy or authorize an upload of a selected file.
+pub(crate) fn workspace_file_references(
+    root: &Path,
+    picked: Vec<PathBuf>,
+) -> Result<Vec<String>, &'static str> {
+    let root = root
+        .canonicalize()
+        .map_err(|_| "The workspace folder is unavailable.")?;
+    let mut files = Vec::with_capacity(picked.len());
+    for path in picked {
+        let target = path
+            .canonicalize()
+            .map_err(|_| "A selected file is unavailable.")?;
+        let relative = target
+            .strip_prefix(&root)
+            .ok()
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .ok_or("Choose files inside the current workspace folder.")?;
+        let mut reference = String::new();
+        for part in relative.iter() {
+            if !reference.is_empty() {
+                reference.push('/');
+            }
+            reference.push_str(
+                part.to_str()
+                    .ok_or("A filename cannot be represented in chat text.")?,
+            );
+        }
+        files.push(reference);
+    }
+    files.sort_unstable();
+    files.dedup();
+    Ok(files)
 }
 
 pub fn build_save_canvas_dialog(source_path: &Path) -> FileDialogOptions {
@@ -167,6 +203,28 @@ pub fn build_launchable_file_confirm(file_path: &Path) -> ConfirmDialogSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_references_reject_a_mixed_selection_outside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let inside = root.join("meeting notes.md");
+        let outside = dir.path().join("private.md");
+        std::fs::write(&inside, []).unwrap();
+        std::fs::write(&outside, []).unwrap();
+        assert!(workspace_file_references(&root, vec![inside.clone(), outside.clone()]).is_err());
+        assert_eq!(
+            workspace_file_references(&root, vec![inside]).unwrap(),
+            ["meeting notes.md"]
+        );
+        #[cfg(unix)]
+        {
+            let link = root.join("linked notes.md");
+            std::os::unix::fs::symlink(outside, &link).unwrap();
+            assert!(workspace_file_references(&root, vec![link]).is_err());
+        }
+    }
 
     #[test]
     fn button_order_matches_platform_conventions() {

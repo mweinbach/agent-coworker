@@ -4684,6 +4684,13 @@ impl AppState {
                             && preview.path == path
                         {
                             preview.error = Some(err);
+                        } else {
+                            self.dispatch(Action::Shell(ShellAction::PushToast {
+                                key: "file-preview-failed".into(),
+                                title: "Could not open preview".into(),
+                                description: Some(err),
+                                tone: NotificationTone::Error,
+                            }));
                         }
                     }
                 }
@@ -23446,6 +23453,25 @@ mod tests {
                 .defaults
                 .get("defaultToolOutputOverflowChars")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn missing_file_preview_reports_the_read_failure() {
+        let mut state = AppState {
+            active_file_preview_request_id: Some("preview-1".into()),
+            ..Default::default()
+        };
+        state.apply_store_event(StoreEvent::FilePreviewLoaded {
+            workspace_id: "workspace".into(),
+            request_id: "preview-1".into(),
+            path: "missing.txt".into(),
+            result: Err("missing.txt does not exist".into()),
+        });
+        assert!(state.active_file_preview.is_none());
+        assert_eq!(
+            state.toasts.last().and_then(|t| t.description.as_deref()),
+            Some("missing.txt does not exist")
         );
     }
 

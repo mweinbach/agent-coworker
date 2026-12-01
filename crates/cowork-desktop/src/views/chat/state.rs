@@ -84,6 +84,9 @@ pub struct ChatUiState {
     pub reasoning_open: bool,
     /// Landing workspace/project target popover open flag.
     pub landing_target_open: bool,
+    /// Explicit local file selection for starter suggestions (workspace ID, relative paths).
+    /// Not part of the composer or sent with a turn.
+    pub landing_starter_files: Option<(String, Vec<String>)>,
     /// Developer-mode vertical composer resize override (points).
     pub composer_height_override: Option<f32>,
     /// Starting height captured on drag start of the developer composer resizer bar.
@@ -150,6 +153,7 @@ impl Default for ChatUiState {
             model_provider_filter: None,
             reasoning_open: false,
             landing_target_open: false,
+            landing_starter_files: None,
             composer_height_override: None,
             composer_resize_start_height: None,
             composer_rubber_band_height: None,

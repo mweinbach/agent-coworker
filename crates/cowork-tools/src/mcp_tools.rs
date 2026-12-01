@@ -167,6 +167,26 @@ pub fn mcp_server_allowed(
     }
 }
 
+/// Whether a provider-executed MCP server (a remote endpoint the model provider calls on the
+/// model's behalf, such as a Gemini native MCP server) may be declared to the provider for a
+/// session. These calls never pass through Cowork, so the session's MCP permissions are applied
+/// to the declaration instead, by the same rule as Cowork-executed MCP tools: nothing when the
+/// session has MCP disabled (`enable_mcp`), otherwise [`mcp_server_allowed`] on the server's
+/// declared name. A server without a name cannot match a profile allowlist, so it is allowed only
+/// where every server is (no allowlist and not a read-only role).
+pub fn native_mcp_server_allowed(
+    enable_mcp: bool,
+    read_only_role: bool,
+    allowed_mcp_servers: Option<&BTreeSet<String>>,
+    server_name: Option<&str>,
+) -> bool {
+    enable_mcp
+        && match server_name {
+            Some(name) => mcp_server_allowed(read_only_role, allowed_mcp_servers, name),
+            None => allowed_mcp_servers.is_none() && !read_only_role,
+        }
+}
+
 /// Whether `ctx` can reach any MCP server at all (see [`mcp_server_allowed`]); used to decide
 /// whether MCP tools are registered for the session in the first place.
 pub fn mcp_access_enabled(ctx: &ToolExecutionContext) -> bool {
@@ -643,6 +663,55 @@ mod profile_mcp_allowlist_tests {
         let allowed: BTreeSet<String> = ["GitHub".to_owned()].into();
         assert!(mcp_server_allowed(true, Some(&allowed), "GitHub"));
         assert!(!mcp_server_allowed(true, Some(&allowed), "github"));
+    }
+
+    #[test]
+    fn native_mcp_servers_follow_the_session_mcp_permissions() {
+        let crm: BTreeSet<String> = ["crm".to_owned()].into();
+        let none: BTreeSet<String> = BTreeSet::new();
+        // Unrestricted session: every server, named or not.
+        assert!(native_mcp_server_allowed(true, false, None, Some("crm")));
+        assert!(native_mcp_server_allowed(true, false, None, None));
+        // MCP disabled for the session: nothing, whatever the role or allowlist.
+        assert!(!native_mcp_server_allowed(false, false, None, Some("crm")));
+        assert!(!native_mcp_server_allowed(false, false, None, None));
+        assert!(!native_mcp_server_allowed(
+            false,
+            true,
+            Some(&crm),
+            Some("crm")
+        ));
+        // Read-only role without a profile: nothing.
+        assert!(!native_mcp_server_allowed(true, true, None, Some("crm")));
+        assert!(!native_mcp_server_allowed(true, true, None, None));
+        // Profile allowlist: only listed names (normalized like Cowork MCP), on any base role;
+        // an unnamed server never matches.
+        for read_only in [false, true] {
+            assert!(native_mcp_server_allowed(
+                true,
+                read_only,
+                Some(&crm),
+                Some(" crm ")
+            ));
+            assert!(!native_mcp_server_allowed(
+                true,
+                read_only,
+                Some(&crm),
+                Some("billing")
+            ));
+            assert!(!native_mcp_server_allowed(
+                true,
+                read_only,
+                Some(&crm),
+                None
+            ));
+            assert!(!native_mcp_server_allowed(
+                true,
+                read_only,
+                Some(&none),
+                Some("crm")
+            ));
+        }
     }
 
     #[tokio::test]

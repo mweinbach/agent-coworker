@@ -100,6 +100,8 @@ Discovery and execution both apply workspace trust, per-server enablement, role 
 
 MCP configuration, validation, and authentication can run while a model turn is active. They use a separate MCP operation lock and do not alter provider-connection state. The session-level `enableMcp` setting still changes between turns; a turn started with MCP disabled does not gain the search/call interface mid-turn.
 
+Gemini native MCP servers (`providerOptions.google.nativeMcpServer` / `nativeMcpServers`, read only from the user config file or built-in defaults) are remote endpoints that Google calls on the model's behalf, outside Cowork's MCP client and its approvals. A turn therefore declares them to Gemini only as far as that session's MCP permissions allow, by the same rule as Cowork's MCP tools: none when the session has `enableMcp` off or runs as a read-only role (explorer, research, reviewer) without a profile, and under a profile's `allowedMcpServers` only the servers whose `name` is listed. A server with no `name` cannot match an allowlist, so it is declared only to sessions without one.
+
 ## Protocol support
 
 Cowork's client (`crates/cowork-mcp/src/client.rs`, wire rules in `protocol.rs`) speaks both MCP eras and picks per server:

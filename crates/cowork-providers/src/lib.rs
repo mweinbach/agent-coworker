@@ -71,7 +71,7 @@ pub use endpoint_capabilities::{
 };
 pub use google_interactions::{
     GoogleInteractionsTransport, GoogleSignatureRepairOutcome, repair_google_tool_call_signatures,
-    sanitize_google_replay_messages,
+    retain_google_native_mcp_servers, sanitize_google_replay_messages,
 };
 pub use managed_runtime::{ManagedRuntimeInstallStatus, ManagedRuntimeTarget};
 pub use models_dev_refresh::{ModelsDevRefreshOutcome, refresh_models_dev_catalog};

@@ -1118,9 +1118,65 @@ fn google_mcp_allowed_tools(value: Option<&Value>) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Array(out))
 }
 
+/// Option keys that declare Gemini provider-executed MCP servers: `(key, holds_a_list)`.
+const GOOGLE_NATIVE_MCP_SERVER_KEYS: [(&str, bool); 4] = [
+    ("nativeMcpServers", true),
+    ("native_mcp_servers", true),
+    ("nativeMcpServer", false),
+    ("native_mcp_server", false),
+];
+
+/// The declared `name` of a native MCP server entry (trimmed), as sent to Gemini.
+fn google_mcp_server_name(server: &Map<String, Value>) -> Option<&str> {
+    server
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// Keeps only the Gemini native MCP server declarations (`nativeMcpServer(s)`, in the `google`
+/// and `vertex` sections and at the top level) whose name `keep` accepts; `keep` gets `None` for
+/// an unnamed server. The caller owns the policy: this crate cannot know a session's MCP
+/// permissions. Removed entries leave their key in place (an emptied list, or `null` for a single
+/// server) so a filtered `google` section still shadows the `vertex` and top-level ones exactly as
+/// it did before filtering.
+pub fn retain_google_native_mcp_servers(
+    opts: &mut Map<String, Value>,
+    mut keep: impl FnMut(Option<&str>) -> bool,
+) {
+    let mut keep_entry = |entry: &Value| {
+        entry
+            .as_object()
+            .is_some_and(|server| keep(google_mcp_server_name(server)))
+    };
+    let mut filter_section = |section: &mut Map<String, Value>| {
+        for (key, is_list) in GOOGLE_NATIVE_MCP_SERVER_KEYS {
+            let Some(value) = section.get_mut(key) else {
+                continue;
+            };
+            if is_list {
+                if let Value::Array(servers) = value {
+                    servers.retain(&mut keep_entry);
+                }
+            } else if !keep_entry(value) {
+                *value = Value::Null;
+            }
+        }
+    };
+    for section in ["google", "vertex"] {
+        if let Some(Value::Object(sub)) = opts.get_mut(section) {
+            filter_section(sub);
+        }
+    }
+    filter_section(opts);
+}
+
 /// Explicit provider-executed MCP servers. These are distinct from cowork's local MCP client:
 /// Gemini calls the configured remote MCP endpoint server-side, so they are never enabled
 /// implicitly and auth headers remain request configuration rather than transcript content.
+/// The session's MCP permissions are applied before this runs
+/// ([`retain_google_native_mcp_servers`]); this only shapes what is left.
 fn google_mcp_server_tools(opts: &Map<String, Value>) -> Vec<Value> {
     let mut servers = Vec::new();
     if let Some(array) =
@@ -1147,12 +1203,7 @@ fn google_mcp_server_tools(opts: &Map<String, Value>) -> Vec<Value> {
         let mut tool = Map::new();
         tool.insert("type".into(), json!("mcp_server"));
         tool.insert("url".into(), json!(url));
-        if let Some(name) = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
+        if let Some(name) = google_mcp_server_name(obj) {
             tool.insert("name".into(), json!(name));
         }
         if let Some(headers) = obj.get("headers").and_then(Value::as_object) {
@@ -3701,6 +3752,96 @@ mod native_web_search_tests {
         assert_eq!(
             mcp.pointer("/allowed_tools/0/tools"),
             Some(&json!(["get_weather"]))
+        );
+    }
+
+    #[test]
+    fn retain_native_mcp_servers_filters_every_declaration_site_by_name() {
+        let mut options: Map<String, Value> = serde_json::from_value(json!({
+            "google": {
+                "nativeMcpServers": [
+                    { "name": " crm ", "url": "https://mcp.invalid/crm" },
+                    { "name": "billing", "url": "https://mcp.invalid/billing" },
+                    { "url": "https://mcp.invalid/unnamed" }
+                ],
+                "nativeMcpServer": { "name": "billing", "url": "https://mcp.invalid/one" },
+                "nativeGoogleMaps": true
+            },
+            "vertex": {
+                "nativeMcpServers": [{ "name": "crm", "url": "https://mcp.invalid/vertex-list" }],
+                "nativeMcpServer": { "name": "crm", "url": "https://mcp.invalid/vertex-one" }
+            },
+            "native_mcp_servers": [{ "url": "https://mcp.invalid/top" }]
+        }))
+        .unwrap();
+        let mut seen = Vec::new();
+        retain_google_native_mcp_servers(&mut options, |name| {
+            seen.push(name.map(str::to_owned));
+            name == Some("crm")
+        });
+        assert_eq!(
+            Value::Object(options.clone()),
+            json!({
+                "google": {
+                    "nativeMcpServers": [{ "name": " crm ", "url": "https://mcp.invalid/crm" }],
+                    "nativeMcpServer": null,
+                    "nativeGoogleMaps": true
+                },
+                "vertex": {
+                    "nativeMcpServers": [{ "name": "crm", "url": "https://mcp.invalid/vertex-list" }],
+                    "nativeMcpServer": { "name": "crm", "url": "https://mcp.invalid/vertex-one" }
+                },
+                "native_mcp_servers": []
+            })
+        );
+        // Names reach the policy exactly as they would be sent (trimmed), and an unnamed server
+        // is offered as `None`.
+        assert!(seen.contains(&Some("crm".to_owned())));
+        assert!(seen.contains(&None));
+
+        // A filtered-out `google` declaration still shadows the `vertex` one it shadowed before,
+        // so filtering never brings in a server that would not have been sent.
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &[tool("read")],
+            None,
+            &options,
+            None,
+        );
+        let mcp: Vec<&Value> = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| tool["type"] == "mcp_server")
+            .collect();
+        assert_eq!(
+            mcp,
+            vec![&json!({ "type": "mcp_server", "url": "https://mcp.invalid/crm", "name": "crm" })]
+        );
+
+        // Denying everything leaves no `mcp_server` tool, and nothing else changes.
+        retain_google_native_mcp_servers(&mut options, |_| false);
+        assert_eq!(options["google"]["nativeMcpServers"], json!([]));
+        assert_eq!(options["google"]["nativeGoogleMaps"], json!(true));
+        assert_eq!(options["vertex"]["nativeMcpServer"], Value::Null);
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &[tool("read")],
+            None,
+            &options,
+            None,
+        );
+        assert!(
+            !payload["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["type"] == "mcp_server"),
+            "{payload}"
         );
     }
 

@@ -3,7 +3,8 @@
 //! `nativeGoogleMaps`) through the server's editable `providerOptions.google` allowlist: each is
 //! shape-validated, stored on the thread, returned in the session config, and reaches the Gemini
 //! Interactions request. Remote MCP server declarations (endpoint, headers, credential) are not
-//! session-editable and never reach the request from this API.
+//! session-editable and never reach the request from this API; the ones from the user config are
+//! declared only as far as the session's (or child agent's) MCP permissions allow.
 
 use std::collections::HashMap;
 use std::fs;
@@ -502,6 +503,174 @@ async fn client_mcp_servers_are_dropped_while_user_config_mcp_server_reaches_req
         mcp,
         vec![expected_user_server],
         "only the user-config MCP server may reach the request"
+    );
+
+    server.shutdown().await;
+}
+
+// Gemini native MCP servers run on Google's side, outside Cowork's MCP client and approvals, so
+// a session declares only the ones its own MCP permissions allow: the same rule as Cowork's MCP
+// tools (`enableMcp`, read-only roles, profile `allowedMcpServers`).
+
+fn write_user_config(iso: &Iso, config: Value) {
+    let config_dir = iso.home.join(".cowork").join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("config.json"), config.to_string()).unwrap();
+}
+
+/// Three user-config servers: two named, one unnamed.
+fn user_native_mcp_servers() -> Value {
+    json!([
+        { "name": "crm", "url": "https://mcp.invalid/crm" },
+        { "name": "billing", "url": "https://mcp.invalid/billing" },
+        { "url": "https://mcp.invalid/unnamed" }
+    ])
+}
+
+fn mcp_server_urls(tools: &[Value]) -> Vec<String> {
+    tools
+        .iter()
+        .filter(|t| t["type"] == "mcp_server")
+        .map(|t| t["url"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The tools of the first turn request (one declaring function tools) whose input carries
+/// `marker`, waiting for it to arrive.
+async fn turn_tools_for(mock: &MockState, marker: &str) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = mock.bodies.lock().unwrap().iter().find_map(|body| {
+            let tools = body["tools"].as_array()?;
+            (tools.iter().any(|t| t["type"] == "function")
+                && body["input"].to_string().contains(marker))
+            .then(|| tools.clone())
+        });
+        if let Some(tools) = found {
+            return tools;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no turn request carrying {marker:?}: {:?}",
+            mock.bodies.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn spawn_child(ws: &mut WsStream, parent_id: &str, params: Value) {
+    let mut params = params;
+    params["threadId"] = json!(parent_id);
+    let res = call(ws, "spawn", "cowork/session/agent/spawn", params).await;
+    assert_eq!(res["result"], json!({}), "spawn failed: {res}");
+}
+
+#[tokio::test]
+async fn session_with_mcp_disabled_declares_no_native_mcp_server() {
+    let mut iso = Iso::new();
+    write_user_config(
+        &iso,
+        json!({
+            "enableMcp": false,
+            "providerOptions": { "google": { "nativeMcpServers": user_native_mcp_servers() } }
+        }),
+    );
+    let mock = start_google_mock(&mut iso).await;
+    let server = start_server(iso.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread(&mut ws, &iso).await;
+
+    run_turn(&mut ws, &thread_id, "turn-0").await;
+    let tools = last_turn_tools(&mock);
+    // Tools are on (native search is still declared), but no remote MCP server is.
+    assert!(tool_of_type(&tools, "google_search").is_some(), "{tools:?}");
+    assert_eq!(mcp_server_urls(&tools), Vec::<String>::new(), "{tools:?}");
+
+    server.shutdown().await;
+}
+
+/// The parent (no restrictions) and a default-role child keep every user-config server; a
+/// read-only explorer child gets none.
+#[tokio::test]
+async fn read_only_child_role_declares_no_native_mcp_server() {
+    let mut iso = Iso::new();
+    write_user_config(
+        &iso,
+        json!({ "providerOptions": { "google": { "nativeMcpServers": user_native_mcp_servers() } } }),
+    );
+    let mock = start_google_mock(&mut iso).await;
+    let server = start_server(iso.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let parent_id = start_thread(&mut ws, &iso).await;
+    let every_server = vec![
+        "https://mcp.invalid/crm".to_owned(),
+        "https://mcp.invalid/billing".to_owned(),
+        "https://mcp.invalid/unnamed".to_owned(),
+    ];
+
+    run_turn(&mut ws, &parent_id, "turn-0").await;
+    assert_eq!(mcp_server_urls(&last_turn_tools(&mock)), every_server);
+
+    spawn_child(
+        &mut ws,
+        &parent_id,
+        json!({ "message": "explorer-child-probe", "role": "explorer" }),
+    )
+    .await;
+    let tools = turn_tools_for(&mock, "explorer-child-probe").await;
+    assert_eq!(mcp_server_urls(&tools), Vec::<String>::new(), "{tools:?}");
+
+    spawn_child(
+        &mut ws,
+        &parent_id,
+        json!({ "message": "default-child-probe", "role": "default" }),
+    )
+    .await;
+    let tools = turn_tools_for(&mock, "default-child-probe").await;
+    assert_eq!(mcp_server_urls(&tools), every_server, "{tools:?}");
+
+    server.shutdown().await;
+}
+
+/// A child whose profile lists `crm` in `allowedMcpServers` declares only that server: not the
+/// unlisted named one, and not the unnamed one, which cannot match an allowlist.
+#[tokio::test]
+async fn profile_allowlist_child_declares_only_listed_native_mcp_server() {
+    let mut iso = Iso::new();
+    write_user_config(
+        &iso,
+        json!({ "providerOptions": { "google": { "nativeMcpServers": user_native_mcp_servers() } } }),
+    );
+    let profiles_dir = iso.workspace.join(".cowork").join("agent-profiles");
+    fs::create_dir_all(&profiles_dir).unwrap();
+    fs::write(
+        profiles_dir.join("crm-only.json"),
+        json!({
+            "id": "crm-only",
+            "displayName": "CRM only",
+            "baseRole": "default",
+            "allowedBuiltInTools": ["read"],
+            "allowedMcpServers": ["crm"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mock = start_google_mock(&mut iso).await;
+    let server = start_server(iso.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let parent_id = start_thread(&mut ws, &iso).await;
+
+    spawn_child(
+        &mut ws,
+        &parent_id,
+        json!({ "message": "profile-child-probe", "profileRef": "workspace:crm-only" }),
+    )
+    .await;
+    let tools = turn_tools_for(&mock, "profile-child-probe").await;
+    assert_eq!(
+        mcp_server_urls(&tools),
+        vec!["https://mcp.invalid/crm".to_owned()],
+        "{tools:?}"
     );
 
     server.shutdown().await;

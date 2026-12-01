@@ -17,7 +17,7 @@ use cowork_providers::codex_app_server::{DynamicToolCallOutput, DynamicToolHandl
 use cowork_providers::{
     COWORK_TOOLS_DISABLED_OPTION_KEY, NATIVE_EAGER_CORE_TOOLS, NativeProgrammaticToolCallingKind,
     NativeToolCallingPlan, ProviderStepRequest, ProviderTransport, is_programmatic_eligible_tool,
-    write_native_tool_calling_plan,
+    retain_google_native_mcp_servers, write_native_tool_calling_plan,
 };
 use cowork_sandbox::{SandboxPolicy, policy_allows_network};
 use cowork_tools::{
@@ -25,6 +25,7 @@ use cowork_tools::{
     CostTrackerBridge, DeferredToolCatalog, StructuredQuestionOption, StructuredUserQuestion,
     ToolBatchCall, ToolExecutionContext, ToolMap, ToolOutput, assert_write_path_allowed,
     create_builtin_tools, execute_tool_batch, maybe_spill_tool_output_with_inner,
+    native_mcp_server_allowed,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -559,6 +560,18 @@ impl TurnStepRunner {
                 write_native_tool_calling_plan(&mut step_provider_options, &native_plan);
             }
         }
+        // Provider-executed MCP servers (Gemini `nativeMcpServer(s)`) are called by the provider,
+        // never by Cowork, so this session's MCP permissions decide which ones are declared at
+        // all: the same rule as the Cowork-executed MCP tools registered above.
+        let enable_mcp = tool_ctx.agent_config.as_ref().is_some_and(|c| c.enable_mcp);
+        retain_google_native_mcp_servers(&mut step_provider_options, |server| {
+            native_mcp_server_allowed(
+                enable_mcp,
+                tool_ctx.read_only_role,
+                tool_ctx.allowed_mcp_servers.as_ref(),
+                server,
+            )
+        });
 
         let mut projector = StreamEventProjector::new(
             &self.cfg.thread_id,

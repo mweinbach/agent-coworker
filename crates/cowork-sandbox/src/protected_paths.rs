@@ -39,7 +39,29 @@ pub struct ProtectedPathsCacheStats {
     pub dirs_walked: usize,
     pub cache_hits: usize,
     pub notify_events_processed: usize,
+    /// Walks started to bring a cached root up to date with watcher events (a subtree or the
+    /// whole root). Stays small however many events one drain holds.
+    pub event_scans: usize,
 }
+
+/// Longest the process-wide cache waits for the OS to start watching a new root before it
+/// answers from a plain walk instead. Attaching normally takes milliseconds, but a busy host
+/// (macOS FSEvents under heavy file churn) can take many seconds, and the sandboxed command that
+/// asked must not wait that long to start. The root stays uncached until an attach succeeds.
+pub const GLOBAL_WATCH_ATTACH_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Attaches still running in the background past which new roots are answered from a plain walk
+/// straight away, so a host that cannot keep up does not collect waiting threads.
+const MAX_PENDING_WATCH_ATTACHES: usize = 8;
+
+/// Most changed paths one drain handles one by one. A larger batch (a build or an install wrote
+/// thousands of files) is cheaper to settle with a single walk of the root.
+const MAX_INCREMENTAL_EVENT_PATHS: usize = 2048;
+
+/// Most new directory subtrees one drain walks separately. Each walk starts its own worker
+/// threads, so past this a single walk of the whole root is cheaper and bounds the time the
+/// cache lock is held.
+const MAX_EVENT_SUBTREE_SCANS: usize = 16;
 
 struct WatchedRootEntry {
     canonical_root: PathBuf,
@@ -60,6 +82,10 @@ pub struct WorkspaceProtectedPathsCache {
     dirs_walked: AtomicUsize,
     cache_hits: AtomicUsize,
     notify_events_processed: AtomicUsize,
+    event_scans: AtomicUsize,
+    /// `None` waits for the OS watcher however long it takes.
+    watch_attach_timeout: Option<Duration>,
+    pending_watch_attaches: Arc<AtomicUsize>,
 }
 
 impl Default for WorkspaceProtectedPathsCache {
@@ -76,6 +102,18 @@ impl WorkspaceProtectedPathsCache {
             dirs_walked: AtomicUsize::new(0),
             cache_hits: AtomicUsize::new(0),
             notify_events_processed: AtomicUsize::new(0),
+            event_scans: AtomicUsize::new(0),
+            watch_attach_timeout: None,
+            pending_watch_attaches: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// A cache that answers from a plain walk, without caching the root, when the OS takes
+    /// longer than `timeout` to start watching it.
+    pub fn with_watch_attach_timeout(timeout: Duration) -> Self {
+        Self {
+            watch_attach_timeout: Some(timeout),
+            ..Self::new()
         }
     }
 
@@ -86,6 +124,7 @@ impl WorkspaceProtectedPathsCache {
             dirs_walked: self.dirs_walked.load(Ordering::Acquire),
             cache_hits: self.cache_hits.load(Ordering::Acquire),
             notify_events_processed: self.notify_events_processed.load(Ordering::Acquire),
+            event_scans: self.event_scans.load(Ordering::Acquire),
         }
     }
 
@@ -162,8 +201,11 @@ impl WorkspaceProtectedPathsCache {
                 continue;
             }
 
-            // Initial scan via `ignore::WalkBuilder` + start `notify::RecommendedWatcher`.
-            let entry = self.populate_root_entry(&root);
+            // Initial scan via `ignore::WalkBuilder` + start `notify::RecommendedWatcher`. Other
+            // workspaces are not kept waiting meanwhile: the walk and the watcher attach can
+            // take a while, and every sandboxed command in the process takes this lock.
+            let entry =
+                parking_lot::MutexGuard::unlocked(&mut guard, || self.populate_root_entry(&root));
             collect_filtered_candidates(
                 &entry.candidates,
                 &root,
@@ -210,15 +252,7 @@ impl WorkspaceProtectedPathsCache {
         // Attach watcher BEFORE walking so mutations racing with the initial scan are queued in `rx`
         // and never missed between scan completion and watch registration!
         let (tx, rx) = mpsc::channel();
-        let watcher = notify::recommended_watcher(move |res| {
-            let _ = tx.send(res);
-        })
-        .ok()
-        .and_then(|mut w| {
-            w.watch(canonical_root, RecursiveMode::Recursive)
-                .ok()
-                .map(|()| w)
-        });
+        let watcher = self.attach_watcher(canonical_root, tx);
 
         self.initial_scans.fetch_add(1, Ordering::AcqRel);
         let candidates = scan_protected_subpaths_parallel(canonical_root, &self.dirs_walked);
@@ -235,6 +269,47 @@ impl WorkspaceProtectedPathsCache {
             entry.candidates = scan_protected_subpaths_parallel(canonical_root, &self.dirs_walked);
         }
         entry
+    }
+
+    /// Starts watching `canonical_root`, sending its events to `events`. With an attach timeout
+    /// the OS call runs on its own thread; if it is not done in time the root goes unwatched
+    /// for this query and the late watcher is dropped when it arrives.
+    fn attach_watcher(
+        &self,
+        canonical_root: &Path,
+        events: mpsc::Sender<notify::Result<Event>>,
+    ) -> Option<RecommendedWatcher> {
+        let attach = |root: &Path| -> Option<RecommendedWatcher> {
+            notify::recommended_watcher(move |res| {
+                let _ = events.send(res);
+            })
+            .ok()
+            .and_then(|mut w| w.watch(root, RecursiveMode::Recursive).ok().map(|()| w))
+        };
+        let Some(timeout) = self.watch_attach_timeout else {
+            return attach(canonical_root);
+        };
+        if self.pending_watch_attaches.load(Ordering::Acquire) >= MAX_PENDING_WATCH_ATTACHES {
+            return None;
+        }
+        self.pending_watch_attaches.fetch_add(1, Ordering::AcqRel);
+        let pending = Arc::clone(&self.pending_watch_attaches);
+        let root = canonical_root.to_path_buf();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("cowork-protected-paths-watch".to_owned())
+            .spawn(move || {
+                let watcher = attach(&root);
+                pending.fetch_sub(1, Ordering::AcqRel);
+                // Nobody is waiting any more after a timeout: the watcher is dropped with the
+                // message.
+                let _ = done_tx.send(watcher);
+            });
+        if spawned.is_err() {
+            self.pending_watch_attaches.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        done_rx.recv_timeout(timeout).ok().flatten()
     }
 
     // If the subscription fails or its root is replaced, discard the snapshot. The next
@@ -257,31 +332,30 @@ impl WorkspaceProtectedPathsCache {
         self.notify_events_processed
             .fetch_add(events.len(), Ordering::AcqRel);
 
-        for ev in events {
+        // Every check below reads the filesystem as it is now, so the order and the number of
+        // events for one path do not matter: reduce the batch to its distinct paths first. One
+        // install can queue tens of thousands of events, and this runs under the cache lock that
+        // every sandboxed command in the process takes.
+        let mut needs_full_rescan = false;
+        // Path -> whether any of its events could have brought in a directory subtree.
+        let mut changed: std::collections::BTreeMap<PathBuf, bool> =
+            std::collections::BTreeMap::new();
+        for ev in &events {
             if ev.need_rescan() {
-                entry.candidates =
-                    scan_protected_subpaths_parallel(&entry.canonical_root, &self.dirs_walked);
+                needs_full_rescan = true;
                 continue;
             }
+            let structural = matches!(
+                ev.kind,
+                EventKind::Create(_)
+                    | EventKind::Modify(ModifyKind::Name(_))
+                    | EventKind::Any
+                    | EventKind::Other
+            );
             for raw_path in &ev.paths {
-                let mapped = map_event_path_to_root(&entry.canonical_root, raw_path);
-                let Some(ev_path) = mapped else {
+                let Some(ev_path) = map_event_path_to_root(&entry.canonical_root, raw_path) else {
                     continue;
                 };
-
-                // 1. Prune any cached candidate under or equal to `ev_path` that was removed or
-                // is now reachable only through a symlinked ancestor.
-                entry.candidates.retain(|cand| {
-                    if cand == &ev_path
-                        || is_lexical_inside(&ev_path, cand)
-                        || is_lexical_inside(cand, &ev_path)
-                    {
-                        is_valid_protected_candidate(&entry.canonical_root, cand)
-                    } else {
-                        true
-                    }
-                });
-
                 if ev_path == entry.canonical_root {
                     if matches!(
                         ev.kind,
@@ -291,38 +365,78 @@ impl WorkspaceProtectedPathsCache {
                     }
                     continue;
                 }
+                *changed.entry(ev_path).or_insert(false) |= structural;
+            }
+        }
 
-                // 2. Check if `ev_path` itself crosses a `.git` / `.cowork` segment relative to `canonical_root`.
-                if record_protected_prefixes(entry, &ev_path) {
-                    continue;
-                }
+        if needs_full_rescan || changed.len() > MAX_INCREMENTAL_EVENT_PATHS {
+            self.rescan_entry(entry);
+            return true;
+        }
 
-                // 3. If a directory was newly created or moved/renamed into the workspace, scan just
-                // that subtree (never the whole workspace!) so pre-populated nested `.git`/`.cowork`
-                // dirs moved in via `mv` are immediately protected.
-                let is_structural_dir_change = matches!(
-                    ev.kind,
-                    EventKind::Create(_)
-                        | EventKind::Modify(ModifyKind::Name(_))
-                        | EventKind::Any
-                        | EventKind::Other
-                );
-                if is_structural_dir_change
-                    && is_valid_nonsymlink_dir_descendant(&entry.canonical_root, &ev_path)
+        // `BTreeMap` yields a directory before anything inside it, so a subtree walked for an
+        // ancestor is never walked again for its descendants.
+        let mut scanned_subtrees: Vec<PathBuf> = Vec::new();
+        for (ev_path, structural) in changed {
+            // 1. Prune any cached candidate under or equal to `ev_path` that was removed or
+            // is now reachable only through a symlinked ancestor.
+            entry.candidates.retain(|cand| {
+                if cand == &ev_path
+                    || is_lexical_inside(&ev_path, cand)
+                    || is_lexical_inside(cand, &ev_path)
                 {
-                    let nested = scan_protected_subpaths_parallel(&ev_path, &self.dirs_walked);
-                    entry.candidates.extend(nested);
+                    is_valid_protected_candidate(&entry.canonical_root, cand)
+                } else {
+                    true
                 }
+            });
+
+            // 2. Check if `ev_path` itself crosses a `.git` / `.cowork` segment relative to `canonical_root`.
+            if record_protected_prefixes(entry, &ev_path) {
+                continue;
+            }
+
+            // 3. If a directory was newly created or moved/renamed into the workspace, scan just
+            // that subtree (never the whole workspace!) so pre-populated nested `.git`/`.cowork`
+            // dirs moved in via `mv` are immediately protected.
+            if structural
+                && !scanned_subtrees
+                    .iter()
+                    .any(|done| is_lexical_inside(done, &ev_path))
+                && is_valid_nonsymlink_dir_descendant(&entry.canonical_root, &ev_path)
+            {
+                if scanned_subtrees.len() >= MAX_EVENT_SUBTREE_SCANS {
+                    // Too many new directories to walk one by one: one walk of the root covers
+                    // them and everything handled so far.
+                    self.rescan_entry(entry);
+                    return true;
+                }
+                self.event_scans.fetch_add(1, Ordering::AcqRel);
+                let nested = scan_protected_subpaths_parallel(&ev_path, &self.dirs_walked);
+                entry.candidates.extend(nested);
+                scanned_subtrees.push(ev_path);
             }
         }
         true
+    }
+
+    /// Replaces a root's candidates with a fresh walk of the whole root. The watcher stays
+    /// attached, so changes made during the walk are queued for the next drain.
+    fn rescan_entry(&self, entry: &mut WatchedRootEntry) {
+        self.event_scans.fetch_add(1, Ordering::AcqRel);
+        entry.candidates =
+            scan_protected_subpaths_parallel(&entry.canonical_root, &self.dirs_walked);
     }
 }
 
 /// Shared process-wide `WorkspaceProtectedPathsCache`.
 pub fn global_protected_paths_cache() -> &'static Arc<WorkspaceProtectedPathsCache> {
     static GLOBAL_CACHE: OnceLock<Arc<WorkspaceProtectedPathsCache>> = OnceLock::new();
-    GLOBAL_CACHE.get_or_init(|| Arc::new(WorkspaceProtectedPathsCache::new()))
+    GLOBAL_CACHE.get_or_init(|| {
+        Arc::new(WorkspaceProtectedPathsCache::with_watch_attach_timeout(
+            GLOBAL_WATCH_ATTACH_TIMEOUT,
+        ))
+    })
 }
 
 /// Optional predicates for synthetic unit tests of `protected_metadata_paths_with_options`.

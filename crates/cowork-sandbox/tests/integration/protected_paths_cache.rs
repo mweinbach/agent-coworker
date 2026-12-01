@@ -364,3 +364,73 @@ fn non_tmp_workspace_never_scans_or_watches_tmp_scratch_roots_in_seatbelt_or_bwr
         "NoProjectWrite has only scratch roots and must perform ZERO protected-metadata scans"
     );
 }
+
+/// An install or a checkout creates thousands of directories between two sandboxed commands.
+/// The cache is shared by every workspace in the process, so the next command anywhere pays for
+/// draining those events: it must cost about one walk of the changed workspace, not one walk per
+/// event.
+#[test]
+fn a_burst_of_new_directories_costs_a_rescan_not_a_walk_per_event() {
+    const TREES: usize = 1000;
+    let (_tmp, root) = canonical_temp_dir("cowork-cache-burst-");
+    let (_other_tmp, other_root) = canonical_temp_dir("cowork-cache-burst-other-");
+    let cache = WorkspaceProtectedPathsCache::new();
+    let roots = std::slice::from_ref(&root);
+    assert!(cache.protected_paths_for_roots(roots, None).is_empty());
+
+    for i in 0..TREES {
+        std::fs::create_dir_all(root.join(format!("pkg{i}/src/nested"))).unwrap();
+    }
+    let git = root.join("pkg777/src/nested/.git");
+    std::fs::create_dir_all(&git).unwrap();
+    let total_dirs = TREES * 3 + 1;
+
+    // Let the OS deliver the whole burst, as it has by the time the next command runs.
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let before = cache.stats();
+    // A command in an unrelated workspace drains the same events.
+    let _ = cache.protected_paths_for_roots(std::slice::from_ref(&other_root), None);
+    assert!(
+        cache.wait_for_protected_path(roots, &git, true, None, Duration::from_secs(20)),
+        "a .git created during the burst must end up protected"
+    );
+    let after = cache.stats();
+    let scans = after.event_scans - before.event_scans;
+    let walked = after.dirs_walked - before.dirs_walked;
+    assert!(
+        scans <= 60,
+        "draining a burst of {total_dirs} new directories started {scans} walks"
+    );
+    assert!(
+        walked <= total_dirs * 4,
+        "draining a burst of {total_dirs} new directories walked {walked} directories"
+    );
+}
+
+/// A sandboxed command must not wait on a host that is slow to start watching its workspace:
+/// past the attach timeout the answer comes from a plain walk, still complete, and the root is
+/// simply not cached yet.
+#[test]
+fn a_slow_watcher_attach_falls_back_to_a_plain_walk() {
+    let (_tmp, root) = canonical_temp_dir("cowork-cache-slow-attach-");
+    let git = root.join("vendor").join("lib").join(".git");
+    std::fs::create_dir_all(&git).unwrap();
+    // No attach finishes in zero time, so every query takes the fallback.
+    let cache = WorkspaceProtectedPathsCache::with_watch_attach_timeout(Duration::ZERO);
+    let roots = std::slice::from_ref(&root);
+
+    assert_eq!(
+        cache.protected_paths_for_roots(roots, None),
+        vec![git.clone()]
+    );
+    let cowork = root.join("pkg").join(".cowork");
+    std::fs::create_dir_all(&cowork).unwrap();
+    let mut second = cache.protected_paths_for_roots(roots, None);
+    second.sort();
+    assert_eq!(second, vec![cowork, git]);
+
+    let stats = cache.stats();
+    assert_eq!(stats.cache_hits, 0, "an unwatched root must not be cached");
+    assert_eq!(stats.initial_scans, 2, "each query walks an unwatched root");
+}

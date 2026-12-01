@@ -4,6 +4,9 @@ pub mod schema_sanitizer;
 pub mod sse_decoder;
 pub mod think_tags;
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use cowork_config::ProviderName;
 use cowork_inference::{
@@ -16,8 +19,8 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName
 use serde_json::{Map, Value, json};
 
 use crate::chat_completions::sse_decoder::{
-    CHAT_COMPLETIONS_REASONING_FIELD_META_KEY, CHAT_COMPLETIONS_REASONING_FIELDS,
-    ChatCompletionsStreamAccumulator,
+    CHAT_COMPLETIONS_REASONING_DETAILS_META_KEY, CHAT_COMPLETIONS_REASONING_FIELD_META_KEY,
+    CHAT_COMPLETIONS_REASONING_FIELDS, ChatCompletionsStreamAccumulator,
 };
 use crate::sse::{build_http_client, post_json_sse};
 use crate::transport::{
@@ -393,6 +396,18 @@ fn serialize_messages_for_chat_completions(
                         Value::String(String::new()),
                     );
                 }
+                if is_same_model
+                    && let Some(Value::Array(details)) = msg
+                        .provider_meta
+                        .extra
+                        .get(CHAT_COMPLETIONS_REASONING_DETAILS_META_KEY)
+                    && !details.is_empty()
+                {
+                    assistant_obj.insert(
+                        "reasoning_details".to_string(),
+                        Value::Array(details.clone()),
+                    );
+                }
                 if !tool_calls.is_empty() {
                     assistant_obj.insert("tool_calls".to_string(), Value::Array(tool_calls));
                 }
@@ -541,6 +556,37 @@ pub fn build_chat_completions_payload_with_options(
             })
             .collect();
         body.insert("tools".to_string(), Value::Array(wire_tools));
+        if let Some(tool_choice) =
+            read_chat_completions_opt(provider_options, quirks.provider, "toolChoice").or_else(
+                || read_chat_completions_opt(provider_options, quirks.provider, "tool_choice"),
+            )
+        {
+            match tool_choice {
+                Value::String(s) if !s.trim().is_empty() => {
+                    body.insert(
+                        "tool_choice".to_string(),
+                        Value::String(s.trim().to_string()),
+                    );
+                }
+                Value::Object(_) => {
+                    body.insert("tool_choice".to_string(), tool_choice.clone());
+                }
+                _ => {}
+            }
+        }
+        if let Some(parallel) =
+            read_chat_completions_opt(provider_options, quirks.provider, "parallelToolCalls")
+                .or_else(|| {
+                    read_chat_completions_opt(
+                        provider_options,
+                        quirks.provider,
+                        "parallel_tool_calls",
+                    )
+                })
+                .and_then(Value::as_bool)
+        {
+            body.insert("parallel_tool_calls".to_string(), Value::Bool(parallel));
+        }
     }
 
     if let Some(temp) = read_chat_completions_opt(provider_options, quirks.provider, "temperature")
@@ -548,6 +594,64 @@ pub fn build_chat_completions_payload_with_options(
         && temp.is_finite()
     {
         body.insert("temperature".to_string(), json!(temp));
+    }
+
+    if let Some(top_p) = read_chat_completions_opt(provider_options, quirks.provider, "topP")
+        .or_else(|| read_chat_completions_opt(provider_options, quirks.provider, "top_p"))
+        .and_then(Value::as_f64)
+        && top_p.is_finite()
+    {
+        body.insert("top_p".to_string(), json!(top_p));
+    }
+
+    if let Some(stop) = read_chat_completions_opt(provider_options, quirks.provider, "stop") {
+        match stop {
+            Value::String(s) if !s.is_empty() => {
+                body.insert("stop".to_string(), Value::String(s.clone()));
+            }
+            Value::Array(arr) => {
+                let stops: Vec<Value> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_string()))
+                    .collect();
+                if !stops.is_empty() {
+                    body.insert("stop".to_string(), Value::Array(stops));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(seed) =
+        read_chat_completions_opt(provider_options, quirks.provider, "seed").and_then(Value::as_i64)
+    {
+        body.insert("seed".to_string(), json!(seed));
+    }
+
+    if let Some(response_format) =
+        read_chat_completions_opt(provider_options, quirks.provider, "responseFormat").or_else(
+            || read_chat_completions_opt(provider_options, quirks.provider, "response_format"),
+        )
+        && response_format.is_object()
+    {
+        body.insert("response_format".to_string(), response_format.clone());
+    }
+
+    if let Some(cache_key) =
+        read_chat_completions_opt(provider_options, quirks.provider, "promptCacheKey")
+            .or_else(|| {
+                read_chat_completions_opt(provider_options, quirks.provider, "prompt_cache_key")
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        body.insert(
+            "prompt_cache_key".to_string(),
+            Value::String(cache_key.to_string()),
+        );
     }
 
     if let Some(max_tokens) =
@@ -662,7 +766,7 @@ impl ProviderTransport for ChatCompletionsTransport {
         let api_key = self.resolve_api_key(request.api_key.as_deref(), allow_ambient_env)?;
         let endpoint = self.resolve_endpoint(request.base_url.as_deref());
         let sanitized_tools = sanitize_tools_for_provider(self.provider, &request.tools);
-        let wire_body = build_chat_completions_payload_with_options(
+        let wire_body = Arc::new(build_chat_completions_payload_with_options(
             &self.quirks,
             &request.model_id,
             &request.system_prompt,
@@ -670,7 +774,7 @@ impl ProviderTransport for ChatCompletionsTransport {
             &sanitized_tools,
             &request.provider_options,
             ChatCompletionsPayloadOptions::detect(self.provider, &request.model_id, &endpoint),
-        );
+        ));
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -696,7 +800,13 @@ impl ProviderTransport for ChatCompletionsTransport {
         let model_id = request.model_id.clone();
         let turn_id = request.turn_id.clone();
         let split_inline_think = self.quirks.split_inline_think_tags;
-        let original_tools = request.tools.clone();
+        let tool_schemas: Arc<HashMap<String, Value>> = Arc::new(
+            request
+                .tools
+                .iter()
+                .map(|t| (t.name.clone(), t.parameters.clone()))
+                .collect(),
+        );
         let attempt_timeout = std::time::Duration::from_millis(request.policy.timeout_ms.max(1));
 
         execute_step_with_sink(
@@ -707,22 +817,27 @@ impl ProviderTransport for ChatCompletionsTransport {
                 let client = client.clone();
                 let endpoint = endpoint.clone();
                 let headers = headers.clone();
-                let wire_body = wire_body.clone();
+                let wire_body = Arc::clone(&wire_body);
                 let model_id = model_id.clone();
                 let turn_id = turn_id.clone();
-                let tools_for_acc = original_tools.clone();
+                let tool_schemas = Arc::clone(&tool_schemas);
 
                 async move {
-                    let mut stream =
-                        post_json_sse(&client, &endpoint, headers, &wire_body, attempt_timeout)
-                            .await?;
+                    let mut stream = post_json_sse(
+                        &client,
+                        &endpoint,
+                        headers,
+                        wire_body.as_ref(),
+                        attempt_timeout,
+                    )
+                    .await?;
 
-                    let mut acc = ChatCompletionsStreamAccumulator::new(
+                    let mut acc = ChatCompletionsStreamAccumulator::with_tool_schemas(
                         provider,
                         model_id,
                         turn_id,
                         split_inline_think,
-                        &tools_for_acc,
+                        tool_schemas,
                     );
 
                     while let Some(frame_res) = stream.next().await {
@@ -737,5 +852,277 @@ impl ProviderTransport for ChatCompletionsTransport {
             },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cowork_inference::StreamEvent;
+
+    fn run_frames(
+        provider: ProviderName,
+        model: &str,
+        frames: &[Value],
+    ) -> (ProviderStepResult, Vec<StreamEvent>) {
+        let mut acc = ChatCompletionsStreamAccumulator::new(
+            provider,
+            model.to_string(),
+            "turn_test".to_string(),
+            false,
+            &[],
+        );
+        let mut events = Vec::new();
+        for frame in frames {
+            acc.push_data_frame(&frame.to_string(), &mut |ev| events.push(ev))
+                .expect("frame should decode");
+        }
+        let res = acc
+            .finalize(&mut |ev| events.push(ev))
+            .expect("stream should finalize");
+        (res, events)
+    }
+
+    #[test]
+    fn reasoning_details_parse_merge_and_replay_only_for_same_model() {
+        let (res, _events) = run_frames(
+            ProviderName::Minimax,
+            "MiniMax-M3",
+            &[
+                json!({
+                    "id": "chatcmpl-rd",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "reasoning_content": "Step 1. ",
+                            "reasoning_details": [
+                                { "type": "reasoning.text", "text": "Step 1. ", "index": 0 }
+                            ]
+                        }
+                    }]
+                }),
+                json!({
+                    "id": "chatcmpl-rd",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "reasoning_content": "Step 2.",
+                            "reasoning_details": [
+                                { "type": "reasoning.text", "text": "Step 2.", "index": 0, "signature": "sig_abc" },
+                                { "type": "reasoning.encrypted", "data": "ENC_BLOB", "index": 1, "id": "enc_1" }
+                            ]
+                        }
+                    }]
+                }),
+                json!({
+                    "id": "chatcmpl-rd",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": "Done." },
+                        "finish_reason": "stop"
+                    }]
+                }),
+            ],
+        );
+
+        let expected_details = json!([
+            { "type": "reasoning.text", "text": "Step 1. Step 2.", "index": 0, "signature": "sig_abc" },
+            { "type": "reasoning.encrypted", "data": "ENC_BLOB", "index": 1, "id": "enc_1" }
+        ]);
+        assert_eq!(
+            res.assistant
+                .provider_meta
+                .extra
+                .get(CHAT_COMPLETIONS_REASONING_DETAILS_META_KEY),
+            Some(&expected_details)
+        );
+
+        let quirks = ProviderQuirks::for_provider(ProviderName::Minimax).unwrap();
+        let same_payload = build_chat_completions_payload(
+            &quirks,
+            "MiniMax-M3",
+            "",
+            std::slice::from_ref(&res.assistant),
+            &[],
+            &Map::new(),
+        );
+        let assistant_msg = &same_payload["messages"][0];
+        assert_eq!(assistant_msg["reasoning_content"], json!("Step 1. Step 2."));
+        assert_eq!(assistant_msg["reasoning_details"], expected_details);
+
+        // Different model must NOT replay reasoning_details or reasoning_content.
+        let other_payload = build_chat_completions_payload(
+            &quirks,
+            "MiniMax-M2.7",
+            "",
+            std::slice::from_ref(&res.assistant),
+            &[],
+            &Map::new(),
+        );
+        let other_msg = &other_payload["messages"][0];
+        assert!(other_msg.get("reasoning_details").is_none());
+        assert!(other_msg.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn tool_call_continuation_without_index_or_id_appends_to_last_open_slot() {
+        let (res, _events) = run_frames(
+            ProviderName::Together,
+            "m",
+            &[
+                json!({
+                    "id": "chatcmpl-tc",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": { "name": "read_file", "arguments": "{\"path\":" }
+                            }]
+                        }
+                    }]
+                }),
+                json!({
+                    "id": "chatcmpl-tc",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "function": { "arguments": "\"Cargo.toml\"}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                }),
+            ],
+        );
+
+        let tool_calls: Vec<_> = res
+            .assistant
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    ..
+                } => Some((id.as_str(), name.as_str(), arguments)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_calls.len(),
+            1,
+            "must not spawn unknown_tool slot: {tool_calls:?}"
+        );
+        assert_eq!(tool_calls[0].0, "call_1");
+        assert_eq!(tool_calls[0].1, "read_file");
+        assert_eq!(tool_calls[0].2["path"], json!("Cargo.toml"));
+    }
+
+    #[test]
+    fn trailing_zero_usage_never_overwrites_previous_nonzero_counts() {
+        let (res, _events) = run_frames(
+            ProviderName::Together,
+            "m",
+            &[
+                json!({
+                    "id": "chatcmpl-u",
+                    "choices": [{ "index": 0, "delta": { "content": "hi" } }],
+                    "usage": {
+                        "prompt_tokens": 120,
+                        "completion_tokens": 30,
+                        "total_tokens": 150,
+                        "prompt_tokens_details": { "cached_tokens": 40, "cache_write_tokens": 10 },
+                        "completion_tokens_details": { "reasoning_tokens": 12 }
+                    }
+                }),
+                json!({
+                    "id": "chatcmpl-u",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                    "usage": {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "prompt_tokens_details": { "cached_tokens": 0, "cache_write_tokens": 0 },
+                        "completion_tokens_details": { "reasoning_tokens": 0 }
+                    }
+                }),
+            ],
+        );
+
+        assert_eq!(res.usage.prompt_tokens, 120);
+        assert_eq!(res.usage.completion_tokens, 30);
+        assert_eq!(res.usage.total_tokens, 150);
+        assert_eq!(res.usage.cached_prompt_tokens, Some(40));
+        assert_eq!(res.usage.cache_write_prompt_tokens, Some(10));
+        assert_eq!(res.usage.reasoning_output_tokens, Some(12));
+    }
+
+    #[test]
+    fn minimax_forwards_reasoning_effort_and_never_sends_none_effort() {
+        let minimax = ProviderQuirks::for_provider(ProviderName::Minimax).unwrap();
+        assert!(minimax.supports_reasoning_effort);
+
+        let mut opts = Map::new();
+        opts.insert("minimax".into(), json!({ "reasoningEffort": "high" }));
+        let high_body =
+            build_chat_completions_payload(&minimax, "MiniMax-M3", "sys", &[], &[], &opts);
+        assert_eq!(high_body["reasoning_effort"], json!("high"));
+        assert_eq!(high_body["thinking"], json!({ "type": "adaptive" }));
+        assert_eq!(high_body["reasoning_split"], json!(true));
+
+        opts.insert("minimax".into(), json!({ "reasoningEffort": "none" }));
+        let none_body =
+            build_chat_completions_payload(&minimax, "MiniMax-M3", "sys", &[], &[], &opts);
+        assert!(none_body.get("reasoning_effort").is_none());
+        assert_eq!(none_body["thinking"], json!({ "type": "disabled" }));
+    }
+
+    #[test]
+    fn optional_standard_chat_completions_params_forward_when_explicitly_set() {
+        let together = ProviderQuirks::for_provider(ProviderName::Together).unwrap();
+        let tools = vec![ToolDefinition {
+            name: "read".into(),
+            description: "Read".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        }];
+        let mut opts = Map::new();
+        opts.insert(
+            "together".into(),
+            json!({
+                "toolChoice": "required",
+                "parallelToolCalls": false,
+                "responseFormat": { "type": "json_object" },
+                "topP": 0.9,
+                "stop": ["END", "STOP"],
+                "seed": 42,
+                "promptCacheKey": "cache-key-1"
+            }),
+        );
+        let body = build_chat_completions_payload(&together, "m", "sys", &[], &tools, &opts);
+        assert_eq!(body["tool_choice"], json!("required"));
+        assert_eq!(body["parallel_tool_calls"], json!(false));
+        assert_eq!(body["response_format"], json!({ "type": "json_object" }));
+        assert_eq!(body["top_p"], json!(0.9));
+        assert_eq!(body["stop"], json!(["END", "STOP"]));
+        assert_eq!(body["seed"], json!(42));
+        assert_eq!(body["prompt_cache_key"], json!("cache-key-1"));
+
+        // When unset, none of these optional fields appear.
+        let plain = build_chat_completions_payload(&together, "m", "sys", &[], &tools, &Map::new());
+        for key in [
+            "tool_choice",
+            "parallel_tool_calls",
+            "response_format",
+            "top_p",
+            "stop",
+            "seed",
+            "prompt_cache_key",
+        ] {
+            assert!(plain.get(key).is_none(), "unexpected {key}: {plain}");
+        }
     }
 }

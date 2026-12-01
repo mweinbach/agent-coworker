@@ -62,10 +62,43 @@ pub struct ModelsDevSnapshot {
     pub providers: BTreeMap<String, ModelsDevProviderModels>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelsDevProviderModels {
     #[serde(default)]
     pub models: BTreeMap<String, ModelsDevModel>,
+    /// Precomputed `id.to_ascii_lowercase() -> canonical id` index for O(1) case-insensitive lookup.
+    #[serde(skip)]
+    lowercase_index: HashMap<String, String>,
+}
+
+impl PartialEq for ModelsDevProviderModels {
+    fn eq(&self, other: &Self) -> bool {
+        self.models == other.models
+    }
+}
+
+impl ModelsDevProviderModels {
+    fn rebuild_lowercase_index(&mut self) {
+        self.lowercase_index.clear();
+        self.lowercase_index.reserve(self.models.len());
+        for id in self.models.keys() {
+            self.lowercase_index
+                .entry(id.to_ascii_lowercase())
+                .or_insert_with(|| id.clone());
+        }
+    }
+
+    fn find_model(&self, id: &str) -> Option<&ModelsDevModel> {
+        self.models.get(id).or_else(|| {
+            if !self.lowercase_index.is_empty() {
+                self.lowercase_index
+                    .get(&id.to_ascii_lowercase())
+                    .and_then(|canonical| self.models.get(canonical))
+            } else {
+                self.models.values().find(|m| m.id.eq_ignore_ascii_case(id))
+            }
+        })
+    }
 }
 
 /// One models.dev model, limited to the fields the catalog layer reads (models.dev field names).
@@ -284,6 +317,7 @@ impl ModelsDevSnapshot {
                 .filter_map(ModelsDevModel::sanitize)
                 .map(|m| (m.id.clone(), m))
                 .collect();
+            provider.rebuild_lowercase_index();
         }
         self
     }
@@ -305,16 +339,13 @@ impl ModelsDevSnapshot {
     /// Looks `model_id` up for `provider`: exact key, then case-insensitive id, then (Bedrock)
     /// without a cross-region inference-profile prefix.
     pub fn model(&self, provider: ProviderName, model_id: &str) -> Option<&ModelsDevModel> {
-        let models = self.provider_models(provider)?;
+        let mapping = provider.spec().models_dev.as_ref()?;
+        let provider_models = self.providers.get(&mapping.provider)?;
         let trimmed = model_id.trim();
         if trimmed.is_empty() {
             return None;
         }
-        let lookup = |id: &str| {
-            models
-                .get(id)
-                .or_else(|| models.values().find(|m| m.id.eq_ignore_ascii_case(id)))
-        };
+        let lookup = |id: &str| provider_models.find_model(id);
         lookup(trimmed).or_else(|| {
             if provider != ProviderName::Bedrock {
                 return None;
@@ -623,7 +654,13 @@ pub fn parse_models_dev_api(
             .filter_map(|m| serde_json::from_value::<ModelsDevModel>(m.clone()).ok())
             .map(|m| (m.id.clone(), m))
             .collect();
-        providers.insert(provider_id, ModelsDevProviderModels { models });
+        providers.insert(
+            provider_id,
+            ModelsDevProviderModels {
+                models,
+                lowercase_index: HashMap::new(),
+            },
+        );
     }
     Ok(ModelsDevSnapshot {
         source: MODELS_DEV_API_URL.to_owned(),
@@ -806,9 +843,13 @@ mod tests {
             "anthropic.claude-z".to_owned(),
             model(serde_json::json!({"id": "anthropic.claude-z", "name": "Claude Z"})),
         );
-        snapshot
-            .providers
-            .insert("amazon-bedrock".into(), ModelsDevProviderModels { models });
+        snapshot.providers.insert(
+            "amazon-bedrock".into(),
+            ModelsDevProviderModels {
+                models,
+                ..Default::default()
+            },
+        );
         assert!(
             snapshot
                 .model(ProviderName::Bedrock, "us.anthropic.claude-z")
@@ -859,5 +900,43 @@ mod tests {
         assert!(!is_models_dev_refresh_disabled(&env));
         env.insert(MODELS_DEV_REFRESH_ENV.into(), "off".into());
         assert!(is_models_dev_refresh_disabled(&env));
+    }
+    #[test]
+    fn sanitized_snapshot_builds_lowercase_index_for_case_insensitive_lookup() {
+        let mut snapshot = ModelsDevSnapshot::default();
+        let mut models = BTreeMap::new();
+        models.insert(
+            "MiniMax-M3".to_owned(),
+            model(serde_json::json!({"id": "MiniMax-M3", "name": "MiniMax M3"})),
+        );
+        snapshot.providers.insert(
+            "minimax".into(),
+            ModelsDevProviderModels {
+                models,
+                ..Default::default()
+            },
+        );
+        let sanitized = snapshot.sanitize();
+        let provider_models = sanitized.providers.get("minimax").unwrap();
+        assert_eq!(
+            provider_models
+                .lowercase_index
+                .get("minimax-m3")
+                .map(String::as_str),
+            Some("MiniMax-M3")
+        );
+        assert_eq!(
+            sanitized
+                .model(ProviderName::Minimax, "MINIMAX-M3")
+                .map(|m| m.id.as_str()),
+            Some("MiniMax-M3")
+        );
+        assert_eq!(
+            sanitized
+                .model(ProviderName::Minimax, "minimax-m3")
+                .map(|m| m.id.as_str()),
+            Some("MiniMax-M3")
+        );
+        assert!(sanitized.model(ProviderName::Minimax, "unknown").is_none());
     }
 }

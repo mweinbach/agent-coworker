@@ -308,7 +308,7 @@ fn normalize_error_code(code: &str) -> String {
 fn is_timeout_stream_error_code(code: &str) -> bool {
     matches!(
         normalize_error_code(code).as_str(),
-        "gatewaytimeout" | "deadlineexceeded" | "timeout" | "requesttimeout"
+        "gatewaytimeout" | "deadlineexceeded" | "timeout" | "requesttimeout" | "4"
     )
 }
 
@@ -325,7 +325,9 @@ fn is_transient_stream_error_code(code: &str) -> bool {
                 // OpenAI Responses `response.failed` / `error` codes
                 | "servererror"
                 | "ratelimitexceeded"
-                // Gemini Interactions SSE `error.code`
+                // Gemini Interactions SSE `error.code` (string + Google gRPC numeric codes:
+                // 4=DEADLINE_EXCEEDED above, 8=RESOURCE_EXHAUSTED, 10=ABORTED,
+                // 13=INTERNAL, 14=UNAVAILABLE)
                 | "toomanyrequests"
                 | "serviceunavailable"
                 | "unavailable"
@@ -333,6 +335,10 @@ fn is_transient_stream_error_code(code: &str) -> bool {
                 | "internal"
                 | "internalerror"
                 | "internalservererror"
+                | "8"
+                | "10"
+                | "13"
+                | "14"
                 // Bedrock ConverseStream exception frames
                 | "throttlingexception"
                 | "serviceunavailableexception"
@@ -434,9 +440,12 @@ pub fn compute_backoff_delay_ms(
         };
     }
     let shift = retry_number.saturating_sub(1).min(20) as u32;
-    let exp = base_delay_ms
-        .saturating_mul(1u64 << shift)
-        .min(max_delay_ms);
+    let cap = if max_delay_ms > 0 {
+        max_delay_ms
+    } else {
+        u64::MAX
+    };
+    let exp = base_delay_ms.saturating_mul(1u64 << shift).min(cap);
     let half = (exp as f64) / 2.0;
     let clamped_rand = random_unit.clamp(0.0, 0.999_999_999);
     (half + clamped_rand * half).floor() as u64
@@ -822,5 +831,30 @@ mod tests {
         .unwrap_err();
         assert!(err.message.contains("Model step exceeded 80ms budget"));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn numeric_grpc_stream_error_codes_are_transient() {
+        for code in ["4", "8", "10", "13", "14"] {
+            let err = ProviderTransportError::stream_error(Some(code), "upstream grpc error");
+            assert!(
+                err.is_retryable(),
+                "gRPC numeric code {code} must be retryable"
+            );
+        }
+        let deadline = ProviderTransportError::stream_error(Some("4"), "deadline exceeded");
+        assert!(deadline.is_timeout);
+        let invalid_arg = ProviderTransportError::stream_error(Some("3"), "invalid argument");
+        assert!(!invalid_arg.is_retryable());
+    }
+
+    #[test]
+    fn compute_backoff_delay_treats_zero_max_delay_as_uncapped() {
+        // retry_number=1 -> exp=2000; random_unit=0.0 -> half=1000
+        assert_eq!(compute_backoff_delay_ms(1, None, 2_000, 0, 0.0), 1_000);
+        // retry_number=3 -> exp=8000; random_unit=0.5 -> 4000 + 2000 = 6000
+        assert_eq!(compute_backoff_delay_ms(3, None, 2_000, 0, 0.5), 6_000);
+        // Explicit cap still bounds exponential delay.
+        assert_eq!(compute_backoff_delay_ms(3, None, 2_000, 5_000, 0.5), 3_750);
     }
 }

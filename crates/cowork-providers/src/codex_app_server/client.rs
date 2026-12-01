@@ -285,12 +285,7 @@ impl CodexAppServerClient {
                         let sender = pending_reader.lock().remove(&id_key);
                         if let Some(tx) = sender {
                             if let Some(err_obj) = obj.get("error") {
-                                let err_msg = err_obj
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Codex JSON-RPC error")
-                                    .to_string();
-                                let _ = tx.send(Err(ProviderTransportError::protocol(err_msg)));
+                                let _ = tx.send(Err(format_codex_rpc_error(err_obj)));
                             } else {
                                 let result = obj.get("result").cloned().unwrap_or(Value::Null);
                                 let _ = tx.send(Ok(result));
@@ -311,12 +306,11 @@ impl CodexAppServerClient {
             let unexpected = !shutdown_reader.is_cancelled();
             closed_reader.store(true, Ordering::SeqCst);
             pending_steers_reader.lock().clear();
-            // Drop every notification sender so subscribers observe the closed stream instead of
-            // waiting for a `turn/completed` that a dead app-server can never send.
-            subs_reader.lock().clear();
             let mut message = "Codex app-server closed stdio stream unexpectedly.".to_owned();
-            if unexpected && !pending_reader.lock().is_empty() {
-                // Let the stderr drain catch the dying process's last lines.
+            if unexpected {
+                // Always let the stderr drain catch the dying process's last lines before waking
+                // notification subscribers or failing pending RPCs, so `stderr_tail()` captures
+                // crash diagnostics even when no RPC is currently pending.
                 if let Some(task) = stderr_task {
                     let _ = tokio::time::timeout(STDERR_DRAIN_GRACE, task).await;
                 }
@@ -325,6 +319,9 @@ impl CodexAppServerClient {
                     message.push_str(&tail);
                 }
             }
+            // Drop every notification sender so subscribers observe the closed stream instead of
+            // waiting for a `turn/completed` that a dead app-server can never send.
+            subs_reader.lock().clear();
             let mut remaining = pending_reader.lock();
             for (_, tx) in remaining.drain() {
                 let _ = tx.send(Err(ProviderTransportError::protocol(message.clone())));
@@ -525,6 +522,8 @@ impl CodexAppServerClient {
     /// `taskkill /T /F` on Windows).
     pub async fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.pending_steers.lock().clear();
+        self.accepted_steers.lock().clear();
         // Also stops the stdin writer task, which drops the child's stdin.
         self.shutdown.cancel();
         if let Some(mut child) = self.child.lock().await.take() {
@@ -547,8 +546,9 @@ impl CodexAppServerClient {
 
 impl Drop for CodexAppServerClient {
     fn drop(&mut self) {
+        self.pending_steers.lock().clear();
+        self.accepted_steers.lock().clear();
         self.shutdown.cancel();
-        // `kill_on_drop` only reaches the root process; take the rest of the tree with it.
         if let Some(child) = self.child.get_mut().as_mut()
             && let Some(pid) = child.id()
         {
@@ -706,6 +706,34 @@ impl CodexAppServerPool {
     }
 }
 
+fn format_codex_rpc_error(err_obj: &Value) -> ProviderTransportError {
+    let base_msg = err_obj
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Codex JSON-RPC error");
+    let rpc_code = err_obj.get("code").map(|c| match c.as_str() {
+        Some(s) => s.to_owned(),
+        None => c.to_string(),
+    });
+    let data_type = err_obj
+        .get("data")
+        .and_then(|d| d.get("type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let full_msg = match (rpc_code.as_deref(), data_type) {
+        (Some(code), Some(dtype)) => format!("{base_msg} (code={code}, type={dtype})"),
+        (Some(code), None) => format!("{base_msg} (code={code})"),
+        (None, Some(dtype)) => format!("{base_msg} (type={dtype})"),
+        (None, None) => base_msg.to_owned(),
+    };
+
+    let mut err = ProviderTransportError::protocol(full_msg);
+    err.code = data_type.map(ToOwned::to_owned).or(rpc_code);
+    err
+}
+
 fn id_value_to_key(val: &Value) -> String {
     match val {
         Value::Number(n) => n.to_string(),
@@ -760,6 +788,10 @@ async fn handle_server_initiated_request(
             };
             Ok(json!({ "decision": if approved { "accept" } else { "decline" } }))
         }
+        "item/permissions/requestApproval" => {
+            tracing::info!("[codex-app-server] Declined permissions approval request fail-closed.");
+            Ok(json!({ "permissions": {} }))
+        }
         // TS `handleServerRequest`: MCP elicitations are unsupported and always declined; they
         // carry no `questions`, so they must never reach the user-input bridge.
         "mcpServer/elicitation/request" => {
@@ -777,5 +809,42 @@ async fn handle_server_initiated_request(
             None => Ok(json!({ "answers": {} })),
         },
         other => Err(format!("Unsupported server request method: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_codex_rpc_error_preserves_code_and_data_type() {
+        let err = format_codex_rpc_error(&json!({
+            "code": -32600,
+            "message": "no rollout found for thread thr-123",
+            "data": { "type": "thread_not_found" }
+        }));
+        assert!(err.message.contains("no rollout found for thread thr-123"));
+        assert!(err.message.contains("code=-32600"));
+        assert!(err.message.contains("type=thread_not_found"));
+        assert_eq!(err.code.as_deref(), Some("thread_not_found"));
+
+        let err_code_only = format_codex_rpc_error(&json!({
+            "code": -32601,
+            "message": "Method not found"
+        }));
+        assert_eq!(err_code_only.message, "Method not found (code=-32601)");
+        assert_eq!(err_code_only.code.as_deref(), Some("-32601"));
+    }
+
+    #[tokio::test]
+    async fn permissions_request_approval_answers_fail_closed() {
+        let res = handle_server_initiated_request(
+            "item/permissions/requestApproval",
+            &json!({ "permissions": { "fileSystem": { "write": ["/etc"] } } }),
+            None,
+        )
+        .await
+        .expect("permissions approval must return fail-closed result");
+        assert_eq!(res, json!({ "permissions": {} }));
     }
 }

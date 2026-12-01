@@ -700,6 +700,9 @@ fn bedrock_cache_point(retention: BedrockCacheRetention, caching: BedrockPromptC
     }
 }
 
+/// Bedrock Converse allows at most 4 explicit `cachePoint` blocks per request.
+const BEDROCK_MAX_CACHE_POINTS: usize = 4;
+
 /// A validated `providerOptions.bedrock.toolChoice`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BedrockToolChoice {
@@ -752,10 +755,18 @@ pub fn build_converse_request_body(
         && prompt_caching != BedrockPromptCaching::Unsupported;
     let supports_signature = bedrock_supports_thinking_signature(model_id);
 
+    let mut cache_points_used = 0usize;
+    let mut push_cache_point = |blocks: &mut Vec<Value>| {
+        if cache_points_used < BEDROCK_MAX_CACHE_POINTS {
+            blocks.push(bedrock_cache_point(cache_retention, prompt_caching));
+            cache_points_used += 1;
+        }
+    };
+
     if !system_prompt.trim().is_empty() {
         let mut system = vec![json!({ "text": system_prompt.trim() })];
         if use_cache_points {
-            system.push(bedrock_cache_point(cache_retention, prompt_caching));
+            push_cache_point(&mut system);
         }
         body.insert("system".to_string(), Value::Array(system));
     }
@@ -914,8 +925,11 @@ pub fn build_converse_request_body(
                             })
                             .collect();
                         let mut result_content = Vec::with_capacity(media.len() + 1);
-                        if !text.is_empty() || media.is_empty() {
+                        if !text.is_empty() {
                             result_content.push(json!({ "text": text }));
+                        } else if media.is_empty() {
+                            // Claude-on-Bedrock rejects empty text blocks (`{"text": ""}`).
+                            result_content.push(json!({ "text": "(no output)" }));
                         }
                         result_content.extend(media);
                         content.push(json!({
@@ -937,14 +951,14 @@ pub fn build_converse_request_body(
         && last.get("role").and_then(Value::as_str) == Some("user")
         && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
     {
-        content.push(bedrock_cache_point(cache_retention, prompt_caching));
+        push_cache_point(content);
     }
     body.insert("messages".to_string(), Value::Array(wire_messages));
 
     // TS `convertToolConfig`: `toolChoice: "none"` omits `toolConfig` entirely.
     let tool_choice = resolve_bedrock_tool_choice(provider_options);
     if !tools.is_empty() && tool_choice != Some(BedrockToolChoice::None) {
-        let tool_specs: Vec<Value> = tools
+        let mut tool_specs: Vec<Value> = tools
             .iter()
             .map(|t| {
                 json!({
@@ -958,6 +972,11 @@ pub fn build_converse_request_body(
                 })
             })
             .collect();
+        // Only Claude (`WithTtl`) supports `cachePoint` inside `toolConfig.tools`; Amazon Nova
+        // (`DefaultTtlOnly`) supports `system` and `messages` only.
+        if use_cache_points && prompt_caching == BedrockPromptCaching::WithTtl {
+            push_cache_point(&mut tool_specs);
+        }
         let mut tool_config = Map::new();
         tool_config.insert("tools".to_string(), Value::Array(tool_specs));
         let wire_choice = match tool_choice {
@@ -1784,5 +1803,123 @@ mod host_region_tests {
                 "{region:?} must be rejected"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod request_body_tests {
+    use super::*;
+    use cowork_inference::CanonicalMessage;
+
+    fn sample_tool() -> ToolDefinition {
+        ToolDefinition {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } }
+            }),
+        }
+    }
+
+    #[test]
+    fn empty_tool_result_without_media_emits_no_output_placeholder() {
+        let messages: Vec<CanonicalMessage> = serde_json::from_value(json!([
+            {
+                "id": "t1",
+                "role": "tool",
+                "content": [{
+                    "type": "toolResult",
+                    "tool_call_id": "call_empty",
+                    "content": []
+                }],
+                "createdAt": "2026-01-01T00:00:00Z"
+            }
+        ]))
+        .unwrap();
+        let body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-6",
+            "",
+            &messages,
+            &[],
+            &Map::new(),
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["toolResult"]["content"],
+            json!([{ "text": "(no output)" }])
+        );
+    }
+
+    #[test]
+    fn tool_config_appends_cache_point_for_claude_and_omits_for_nova_or_disabled() {
+        let user: Vec<CanonicalMessage> = serde_json::from_value(json!([
+            {
+                "id": "u1",
+                "role": "user",
+                "content": [{ "type": "text", "text": "hello" }],
+                "createdAt": "2026-01-01T00:00:00Z"
+            }
+        ]))
+        .unwrap();
+        let tools = vec![sample_tool()];
+
+        // Claude with default (short) retention gets a cachePoint on system, trailing user, and tools (3 <= 4).
+        let body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-6",
+            "System",
+            &user,
+            &tools,
+            &Map::new(),
+        );
+        let wire_tools = body["toolConfig"]["tools"].as_array().unwrap();
+        assert_eq!(wire_tools.len(), 2);
+        assert_eq!(
+            wire_tools[1],
+            json!({ "cachePoint": { "type": "default" } })
+        );
+
+        // Claude with long retention uses 1h TTL on tool cachePoint.
+        let mut long_opts = Map::new();
+        long_opts.insert("bedrock".into(), json!({ "cacheRetention": "long" }));
+        let long_body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-6",
+            "System",
+            &user,
+            &tools,
+            &long_opts,
+        );
+        let long_tools = long_body["toolConfig"]["tools"].as_array().unwrap();
+        assert_eq!(
+            long_tools[1],
+            json!({ "cachePoint": { "type": "default", "ttl": "1h" } })
+        );
+
+        // Amazon Nova only supports system + messages cache points, never toolConfig.tools.
+        let nova_body = build_converse_request_body(
+            "amazon.nova-pro-v1:0",
+            "System",
+            &user,
+            &tools,
+            &Map::new(),
+        );
+        assert_eq!(
+            nova_body["toolConfig"]["tools"].as_array().unwrap().len(),
+            1
+        );
+
+        // Disabled caching omits toolConfig cachePoint.
+        let mut none_opts = Map::new();
+        none_opts.insert("cacheRetention".into(), json!("none"));
+        let none_body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-6",
+            "System",
+            &user,
+            &tools,
+            &none_opts,
+        );
+        assert_eq!(
+            none_body["toolConfig"]["tools"].as_array().unwrap().len(),
+            1
+        );
     }
 }

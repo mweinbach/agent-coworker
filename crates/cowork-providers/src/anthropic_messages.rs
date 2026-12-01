@@ -2246,3 +2246,61 @@ fn summarize_anthropic_server_tool_result(block_type: &str, content: &Value) -> 
     }
     (content.to_string(), false)
 }
+
+#[cfg(test)]
+mod container_reuse_tests {
+    use super::*;
+
+    fn assistant_with_container(container: Value) -> CanonicalMessage {
+        let mut provider_meta = ProviderOpaqueMeta::default();
+        provider_meta
+            .extra
+            .insert("anthropicContainer".to_owned(), container);
+        CanonicalMessage {
+            id: "a1".to_owned(),
+            role: MessageRole::Assistant,
+            content: Vec::new(),
+            phase: None,
+            provider: None,
+            api: None,
+            model: None,
+            stop_reason: None,
+            provider_meta,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+        }
+    }
+
+    /// The expiry is compared with the clock, so both sides of it are built from the clock: a
+    /// fixed date would flip this test the day it passed.
+    #[test]
+    fn a_container_is_reused_until_it_expires() {
+        let live = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let expired = (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+
+        let reusable = assistant_with_container(json!({ "id": "cntr_live", "expires_at": live }));
+        assert_eq!(
+            find_reusable_anthropic_container(std::slice::from_ref(&reusable)),
+            Some("cntr_live".to_owned())
+        );
+        // No expiry, or one that cannot be read, does not rule the container out.
+        for container in [
+            json!({ "id": "cntr_open" }),
+            json!({ "id": "cntr_open", "expires_at": "soon" }),
+            json!("cntr_open"),
+        ] {
+            assert_eq!(
+                find_reusable_anthropic_container(&[assistant_with_container(container)]),
+                Some("cntr_open".to_owned())
+            );
+        }
+
+        let gone = assistant_with_container(json!({ "id": "cntr_gone", "expires_at": expired }));
+        assert_eq!(
+            find_reusable_anthropic_container(std::slice::from_ref(&gone)),
+            None
+        );
+        // The newest assistant message decides: an older live container is not brought back
+        // once the newest one has expired.
+        assert_eq!(find_reusable_anthropic_container(&[reusable, gone]), None);
+    }
+}

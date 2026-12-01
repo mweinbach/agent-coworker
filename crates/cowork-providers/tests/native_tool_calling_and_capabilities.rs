@@ -900,9 +900,11 @@ async fn anthropic_messages_native_tool_search_code_execution_cache_control_cont
                     "type": "message",
                     "role": "assistant",
                     "model": "claude-sonnet-4-6",
+                    // Far in the future: an expired container is not reused, and a date
+                    // near the day this was written made the test fail once it passed.
                     "container": {
                         "id": "cntr_reuse_123",
-                        "expires_at": "2026-12-01T00:00:00Z"
+                        "expires_at": "2099-01-01T00:00:00Z"
                     },
                     "usage": { "input_tokens": 90, "output_tokens": 1 }
                 }

@@ -557,6 +557,25 @@ async fn unsupported_reasoning_efforts_clamp_to_nearest_supported() {
     }
 }
 
+#[tokio::test]
+async fn max_is_sent_as_max_only_where_the_models_ladder_lists_it() {
+    for (model, requested, expected) in [
+        // The bundled catalog lists `xhigh` and `max` as separate levels for GPT-6.1 Sol.
+        ("gpt-6.1-sol", "max", "max"),
+        ("gpt-6.1-sol", "MAX", "max"),
+        ("gpt-6.1-sol", "xhigh", "xhigh"),
+        // Ladders without `max`: it stays the older name for the top effort.
+        ("gpt-5.4", "max", "xhigh"),
+        ("gpt-5-mini", "max", "high"),
+    ] {
+        let body = request_body_for_effort(model, requested).await;
+        assert_eq!(
+            body["reasoning"]["effort"], expected,
+            "{model} {requested}: {body}"
+        );
+    }
+}
+
 /// Assistant turn whose tool call was made by a `program` item (`caller` recorded), plus the
 /// matching tool result carrying the copied `openaiCaller` (`turn_runner` parity).
 fn programmatic_tool_pair(model: &str) -> (CanonicalMessage, CanonicalMessage) {

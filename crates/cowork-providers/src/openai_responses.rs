@@ -533,12 +533,17 @@ fn normalize_openai_reasoning_effort(raw: Option<&str>, model_id: &str) -> Optio
             .filter(|efforts| efforts.iter().any(|e| e == "none"))
             .map(|_| "none".to_string());
     }
-    let effort = if normalized == "xhigh" || normalized == "max" {
-        if supports_xhigh_reasoning(model_id)
-            || supported
-                .as_ref()
-                .is_some_and(|efforts| efforts.iter().any(|e| e == "xhigh"))
-        {
+    let listed = |effort: &str| {
+        supported
+            .as_ref()
+            .is_some_and(|efforts| efforts.iter().any(|e| e == effort))
+    };
+    let effort = if normalized == "max" && listed("max") {
+        // `max` is its own level on a model whose ladder lists it. Everywhere else it is the
+        // older name for the top effort and is sent as `xhigh` below.
+        return Some(normalized);
+    } else if normalized == "xhigh" || normalized == "max" {
+        if supports_xhigh_reasoning(model_id) || listed("xhigh") {
             "xhigh".to_string()
         } else {
             "high".to_string()

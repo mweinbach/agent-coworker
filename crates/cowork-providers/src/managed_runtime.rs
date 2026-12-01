@@ -805,10 +805,24 @@ const AMBIENT_CREDENTIAL_ENV_PREFIXES: &[&str] = &[
 /// same-named directory somewhere else.
 const SHELL_PATH_REDIRECT_ENV_VARS: [&str; 1] = ["CDPATH"];
 
+/// Environment variables through which a search utility takes options that are not on its
+/// command line, which no runtime's shell tool may inherit. An unsandboxed shell command is
+/// approved by its words alone, so the words have to be everything the utility is told:
+///
+/// - `RIPGREP_CONFIG_PATH` names a file of `rg` flags. One line of `--pre=<program>` makes an
+///   approved `rg needle file` run that program, and a relative value (or one a project's
+///   environment setup points into the workspace) is a file the repository supplies.
+/// - `GREP_OPTIONS` is put in front of `grep`'s arguments by BSD grep (macOS) and older GNU
+///   grep, which adds flags such as `-R` (follow links out of the workspace) or `-f <file>`.
+///
+/// `rg` reads no config file without the variable, so dropping it is the same as `--no-config`.
+const UTILITY_OPTION_ENV_VARS: [&str; 2] = ["RIPGREP_CONFIG_PATH", "GREP_OPTIONS"];
+
 /// Builds a stripped, isolated child environment for a Cowork-managed provider runtime:
 /// creates `<cowork_home>/auth/<provider_dir>` with `0700` permissions, removes any variable
 /// matching `strip_prefixes` or ambient provider credentials (case-insensitive) plus
-/// `COWORK_DESKTOP_PARENT_MANAGED` and [`SHELL_PATH_REDIRECT_ENV_VARS`], and inserts `set_vars`.
+/// `COWORK_DESKTOP_PARENT_MANAGED`, [`SHELL_PATH_REDIRECT_ENV_VARS`] and
+/// [`UTILITY_OPTION_ENV_VARS`], and inserts `set_vars`.
 pub fn build_isolated_runtime_env(
     cowork_home: &Path,
     provider_auth_dir: &str,
@@ -831,6 +845,7 @@ pub fn build_isolated_runtime_env(
             || k.eq_ignore_ascii_case(cowork_sandbox::PARENT_MANAGED_ENV_VAR)
             || SHELL_PATH_REDIRECT_ENV_VARS
                 .iter()
+                .chain(&UTILITY_OPTION_ENV_VARS)
                 .any(|name| k.eq_ignore_ascii_case(name))
         {
             continue;
@@ -969,6 +984,32 @@ mod isolated_env_tests {
         assert!(!env.contains_key("CDPATH"), "{env:?}");
         assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
         assert_eq!(env.get("SHELL").map(String::as_str), Some("/bin/zsh"));
+    }
+
+    /// The shell validator approves `rg needle file` and `grep needle file` by their words. A
+    /// config file of `rg` flags (`--pre=./payload` runs a workspace program) or a `GREP_OPTIONS`
+    /// prefix would add flags it never saw.
+    #[test]
+    fn isolated_runtime_env_drops_search_utility_option_variables() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = HashMap::from([
+            ("RIPGREP_CONFIG_PATH".to_owned(), ".ripgreprc".to_owned()),
+            ("GREP_OPTIONS".to_owned(), "-R".to_owned()),
+            // Windows environment names are case-insensitive.
+            (
+                "Ripgrep_Config_Path".to_owned(),
+                "C:\\ws\\.ripgreprc".to_owned(),
+            ),
+            ("GREP_COLORS".to_owned(), "mt=01;31".to_owned()),
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ]);
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        for dropped in ["RIPGREP_CONFIG_PATH", "GREP_OPTIONS", "Ripgrep_Config_Path"] {
+            assert!(!env.contains_key(dropped), "{dropped}: {env:?}");
+        }
+        // Variables that only style output are kept.
+        assert_eq!(env.get("GREP_COLORS").map(String::as_str), Some("mt=01;31"));
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
     }
 }
 

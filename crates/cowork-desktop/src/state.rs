@@ -190,6 +190,17 @@ pub(crate) struct PendingThreadSectionCreate {
     pub previous_section_id: Option<String>,
 }
 
+/// A `thread/project/set` that has not been answered yet. The chat already shows under
+/// `project_id`, but the server still lists it under its old project, so a project's chat list
+/// must not drop it until the move settles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingThreadProjectMove {
+    pub thread_id: String,
+    pub project_id: String,
+    pub previous_project_id: Option<String>,
+    pub previous_section_id: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PendingWorkspaceDefaultsApply {
     pub params: SessionDefaultsApplyParams,
@@ -2072,6 +2083,7 @@ pub struct AppState {
     pub(crate) pending_agent_profile_upsert_rpc: Option<(u64, String)>,
     pub(crate) pending_mcp_upsert_rpc: Option<(u64, String)>,
     pub(crate) pending_section_create_by_rpc_id: HashMap<u64, PendingThreadSectionCreate>,
+    pub(crate) pending_project_move_by_rpc_id: HashMap<u64, PendingThreadProjectMove>,
     pub(crate) pending_memory_upsert_rpc: Option<PendingMemoryEditorSave>,
     pub(crate) pending_advanced_memory_upsert_rpc: Option<PendingMemoryEditorSave>,
     pub(crate) active_file_preview_request_id: Option<String>,
@@ -2235,6 +2247,7 @@ impl Default for AppState {
             pending_agent_profile_upsert_rpc: None,
             pending_mcp_upsert_rpc: None,
             pending_section_create_by_rpc_id: HashMap::new(),
+            pending_project_move_by_rpc_id: HashMap::new(),
             pending_memory_upsert_rpc: None,
             pending_advanced_memory_upsert_rpc: None,
             active_file_preview_request_id: None,
@@ -2716,14 +2729,43 @@ impl AppState {
             });
             if let Some(effort) =
                 extract_reasoning_effort_from_config(cfg, effective_provider.as_deref())
-                && let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
-                && t.reasoning_effort.as_deref() != Some(effort.as_str())
             {
-                t.reasoning_effort = Some(effort);
-                self.bump_threads_rev();
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
+                    && t.reasoning_effort.as_deref() != Some(effort.as_str())
+                {
+                    t.reasoning_effort = Some(effort.clone());
+                    self.bump_threads_rev();
+                }
+                if self.sync_composer_draft_effort_with_server(tid, &effort) && !self.scene_mode {
+                    self.persist_state();
+                }
             }
         }
         self.refresh_creation_preflight();
+    }
+
+    /// The composer's effort for a chat wins over the chat's own setting, so once the server
+    /// reports a different effort for the chat (set from another client, say) the draft must
+    /// follow it, or the picker shows one effort while turns run with another. A local pick the
+    /// server has not acknowledged yet stays: its acknowledgement brings the newer value.
+    fn sync_composer_draft_effort_with_server(&mut self, thread_id: &str, effort: &str) -> bool {
+        let local_pick_in_flight = self
+            .pending_reasoning_effort_config_by_rpc_id
+            .values()
+            .any(|(pending_thread_id, _, _)| pending_thread_id == thread_id);
+        if local_pick_in_flight {
+            return false;
+        }
+        let server_effort = crate::views::chat::model::parse_reasoning_effort(Some(effort));
+        match self.composer_drafts.get_mut(thread_id) {
+            Some(draft)
+                if draft.reasoning_effort.is_some() && draft.reasoning_effort != server_effort =>
+            {
+                draft.reasoning_effort = server_effort;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Updates a thread's provider/model and clears any stale reasoning preference on the
@@ -6265,36 +6307,39 @@ impl AppState {
                 thread_id,
                 project_id,
             } => {
-                let mut changed = false;
+                let mut previous_placement = None;
                 if let Some(thread) = self
                     .threads
                     .iter_mut()
                     .find(|thread| thread.id == thread_id)
                 {
-                    changed = thread.effective_project_id() != project_id;
-                    thread.project_id = Some(project_id.clone());
-                    if changed {
-                        thread.section_id = None;
+                    if thread.effective_project_id() != project_id {
+                        previous_placement =
+                            Some((thread.project_id.clone(), thread.section_id.take()));
                     }
+                    thread.project_id = Some(project_id.clone());
                 }
-                if changed {
+                if let Some((previous_project_id, previous_section_id)) = previous_placement {
                     self.bump_threads_rev();
                     if let Some(workspace_id) = self.workspace_for_thread(&thread_id) {
-                        let _ = self.send_ws_request(
+                        // The destination's chat list is fetched only after the server confirms
+                        // the move: a list read before then omits the chat and would drop it,
+                        // with its unsent draft, from the sidebar.
+                        let request_id = self.send_ws_request(
                             &workspace_id,
                             "thread/project/set",
                             json!({ "threadId": thread_id, "projectId": project_id }),
                             false,
                         );
-                    }
-                    if let Some(cwd) = self.workspace_path(&project_id) {
-                        let params = ThreadListParams {
-                            cwd: Some(cwd),
-                            project_id: Some(project_id.clone()),
-                            limit: None,
-                            offset: None,
-                        };
-                        let _ = self.send_ws_typed(&project_id, "thread/list", &params, false);
+                        self.pending_project_move_by_rpc_id.insert(
+                            request_id,
+                            PendingThreadProjectMove {
+                                thread_id: thread_id.clone(),
+                                project_id: project_id.clone(),
+                                previous_project_id,
+                                previous_section_id,
+                            },
+                        );
                     }
                     if !self.scene_mode {
                         self.persist_state();
@@ -11286,6 +11331,11 @@ impl AppState {
         {
             self.assign_thread_to_created_section(workspace_id, pending);
         }
+        if method == "thread/project/set"
+            && let Some(pending) = self.pending_project_move_by_rpc_id.remove(&request_id)
+        {
+            self.refresh_thread_move_destination(&pending.project_id);
+        }
 
         match method {
             "command/list" => {
@@ -11800,6 +11850,38 @@ impl AppState {
         }
     }
 
+    /// Fetches the destination project's chats once the server has moved a chat there, so
+    /// the sidebar picks up the server's record of the moved chat.
+    fn refresh_thread_move_destination(&mut self, project_id: &str) {
+        let Some(cwd) = self.workspace_path(project_id) else {
+            return;
+        };
+        let params = ThreadListParams {
+            cwd: Some(cwd),
+            project_id: Some(project_id.to_string()),
+            limit: None,
+            offset: None,
+        };
+        let _ = self.send_ws_typed(project_id, "thread/list", &params, false);
+    }
+
+    /// Puts a chat back in the project and section it came from after the server refused to
+    /// move it, unless it has been moved elsewhere since.
+    fn roll_back_thread_project_move(&mut self, pending: PendingThreadProjectMove) {
+        let Some(thread) = self.threads.iter_mut().find(|thread| {
+            thread.id == pending.thread_id
+                && thread.project_id.as_deref() == Some(pending.project_id.as_str())
+        }) else {
+            return;
+        };
+        thread.project_id = pending.previous_project_id;
+        thread.section_id = pending.previous_section_id;
+        self.bump_threads_rev();
+        if !self.scene_mode {
+            self.persist_state();
+        }
+    }
+
     fn apply_ws_error(
         &mut self,
         workspace_id: &str,
@@ -11811,6 +11893,11 @@ impl AppState {
             && let Some(pending) = self.pending_section_create_by_rpc_id.remove(&request_id)
         {
             self.roll_back_thread_section_create(pending);
+        }
+        if method == "thread/project/set"
+            && let Some(pending) = self.pending_project_move_by_rpc_id.remove(&request_id)
+        {
+            self.roll_back_thread_project_move(pending);
         }
         if let Some(draft_id) = self.pending_draft_threads_by_rpc_id.remove(&request_id) {
             let queued_cids: Vec<String> = self
@@ -11910,15 +11997,21 @@ impl AppState {
                 self.bump_threads_rev();
                 restored = true;
             }
+            // The draft kept the rejected pick while it was in flight, so it takes the chat's
+            // current effort, which may be a value the server reported in the meantime.
+            let restored_effort = self
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .map_or(previous_effort, |t| t.reasoning_effort.clone());
             let requested_value =
                 crate::views::chat::model::parse_reasoning_effort(Some(requested_effort.as_str()));
             if let Some(requested_value) = requested_value
                 && let Some(draft) = self.composer_drafts.get_mut(&tid)
                 && draft.reasoning_effort == Some(requested_value)
             {
-                draft.reasoning_effort = previous_effort.as_deref().and_then(|effort| {
-                    crate::views::chat::model::parse_reasoning_effort(Some(effort))
-                });
+                draft.reasoning_effort =
+                    crate::views::chat::model::parse_reasoning_effort(restored_effort.as_deref());
                 restored = true;
             }
             if restored && !self.scene_mode {
@@ -12096,8 +12189,18 @@ impl AppState {
             .iter()
             .filter_map(|thread| thread.get("id").and_then(Value::as_str))
             .collect();
+        // A chat whose move is still unanswered keeps its optimistic placement: a list read
+        // before the move lands still shows it under the old project and omits it from the new.
+        let moving_thread_ids: HashSet<String> = self
+            .pending_project_move_by_rpc_id
+            .values()
+            .map(|pending| pending.thread_id.clone())
+            .collect();
         self.threads.retain(|thread| {
-            if thread.draft || thread.source_task_id.is_some() {
+            if thread.draft
+                || thread.source_task_id.is_some()
+                || moving_thread_ids.contains(&thread.id)
+            {
                 return true;
             }
             if thread.effective_project_id() != response_project_id {
@@ -12154,7 +12257,7 @@ impl AppState {
                         .map(|workspace| workspace.id.clone())
                 })
                 .unwrap_or_else(|| workspace_id.to_string());
-            let record = ThreadRecord {
+            let mut record = ThreadRecord {
                 id: id.to_string(),
                 workspace_id: execution_workspace_id,
                 title: title.clone(),
@@ -12201,6 +12304,12 @@ impl AppState {
                     .map(str::to_string),
                 last_event_seq: v.get("lastEventSeq").and_then(Value::as_u64).unwrap_or(0),
             };
+            if moving_thread_ids.contains(id)
+                && let Some(existing) = self.threads.iter().find(|thread| thread.id == id)
+            {
+                record.project_id = existing.project_id.clone();
+                record.section_id = existing.section_id.clone();
+            }
             if is_archived {
                 archived.push(ArchivedThreadSummary {
                     id: id.to_string(),
@@ -27647,5 +27756,261 @@ mod tests {
         assert_eq!(sent[0].1, "thread/section/set");
         assert_eq!(sent[0].2["sectionId"], "section-old");
         assert!(state.pending_section_create_by_rpc_id.is_empty());
+    }
+
+    fn thread_requests_since(
+        state: &AppState,
+        from: usize,
+        wanted: &str,
+    ) -> Vec<(u64, String, Value)> {
+        state.services.emitted_ws_commands[from..]
+            .iter()
+            .filter_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    workspace_id,
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == wanted => Some((*request_id, workspace_id.clone(), params.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Chat `th-1` runs in project `ws-a`, sits in one of its sections and has an unsent draft;
+    /// project `ws-b` is connected too.
+    fn state_with_movable_thread() -> AppState {
+        let mut state = state_with_sectioned_thread();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-b", "Other", "/tmp/other", 2));
+        state
+            .workspace_socket_by_id
+            .insert("ws-b".to_string(), WsConnectionState::Connected);
+        state
+            .composer_drafts
+            .entry("th-1".to_string())
+            .or_default()
+            .text = "unsent words".to_string();
+        state
+    }
+
+    fn move_th1_to_ws_b(state: &mut AppState) -> u64 {
+        let before = state.services.emitted_ws_commands.len();
+        state.dispatch(Action::Chat(ChatAction::MoveThreadToProject {
+            thread_id: "th-1".to_string(),
+            project_id: "ws-b".to_string(),
+        }));
+        let moves = thread_requests_since(state, before, "thread/project/set");
+        assert_eq!(moves.len(), 1, "{moves:?}");
+        assert_eq!(moves[0].1, "ws-1");
+        assert!(
+            thread_requests_since(state, before, "thread/list").is_empty(),
+            "the destination list waits for the move to be acknowledged"
+        );
+        moves[0].0
+    }
+
+    #[test]
+    fn moved_thread_survives_destination_list_read_before_the_move_lands() {
+        let mut state = state_with_movable_thread();
+        let move_id = move_th1_to_ws_b(&mut state);
+
+        // A destination list the server built before the move omits the chat; an origin list
+        // from the same moment still places it in the old project.
+        state.apply_ws_response(
+            "ws-b",
+            9_001,
+            "thread/list",
+            Ok(json!({ "projectId": "ws-b", "threads": [] })),
+        );
+        state.apply_ws_response(
+            "ws-1",
+            9_002,
+            "thread/list",
+            Ok(json!({
+                "projectId": "ws-1",
+                "threads": [{
+                    "id": "th-1",
+                    "title": "Test",
+                    "sectionId": "section-old",
+                }],
+            })),
+        );
+        let thread = state.threads.iter().find(|t| t.id == "th-1").unwrap();
+        assert_eq!(thread.project_id.as_deref(), Some("ws-b"));
+        assert_eq!(thread.section_id, None);
+        assert_eq!(
+            state
+                .persistable_composer_drafts()
+                .get("th-1")
+                .map(|d| d.text.as_str()),
+            Some("unsent words")
+        );
+
+        let after_move = state.services.emitted_ws_commands.len();
+        state.apply_ws_response(
+            "ws-1",
+            move_id,
+            "thread/project/set",
+            Ok(json!({ "thread": { "id": "th-1" }, "previousProjectId": null })),
+        );
+        let lists = thread_requests_since(&state, after_move, "thread/list");
+        assert_eq!(lists.len(), 1, "{lists:?}");
+        assert_eq!(lists[0].1, "ws-b");
+        assert_eq!(lists[0].2["projectId"], "ws-b");
+        assert!(state.pending_project_move_by_rpc_id.is_empty());
+
+        // The acknowledged destination list is authoritative again.
+        state.apply_ws_response(
+            "ws-b",
+            lists[0].0,
+            "thread/list",
+            Ok(json!({
+                "projectId": "ws-b",
+                "threads": [{ "id": "th-1", "title": "Test", "projectId": "ws-b" }],
+            })),
+        );
+        let thread = state.threads.iter().find(|t| t.id == "th-1").unwrap();
+        assert_eq!(thread.project_id.as_deref(), Some("ws-b"));
+        state.apply_ws_response(
+            "ws-b",
+            9_003,
+            "thread/list",
+            Ok(json!({ "projectId": "ws-b", "threads": [] })),
+        );
+        assert!(
+            !state.threads.iter().any(|t| t.id == "th-1"),
+            "once the move settled, a list without the chat removes it as before"
+        );
+    }
+
+    #[test]
+    fn rejected_thread_move_returns_chat_to_its_project_and_section() {
+        let mut state = state_with_movable_thread();
+        let move_id = move_th1_to_ws_b(&mut state);
+
+        let after_move = state.services.emitted_ws_commands.len();
+        state.apply_ws_response(
+            "ws-1",
+            move_id,
+            "thread/project/set",
+            Err(WsRpcError {
+                code: -32602,
+                message: "Unknown project: ws-b".to_string(),
+                data: None,
+            }),
+        );
+
+        let thread = state.threads.iter().find(|t| t.id == "th-1").unwrap();
+        assert_eq!(thread.project_id, None);
+        assert_eq!(thread.effective_project_id(), "ws-1");
+        assert_eq!(thread.section_id.as_deref(), Some("section-old"));
+        assert!(thread_requests_since(&state, after_move, "thread/list").is_empty());
+        assert!(state.pending_project_move_by_rpc_id.is_empty());
+    }
+
+    fn state_with_high_effort_thread() -> AppState {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            provider: Some("openai".to_string()),
+            model: Some("gpt-5".to_string()),
+            reasoning_effort: Some("medium".to_string()),
+            ..Default::default()
+        });
+        state
+    }
+
+    fn pick_effort(state: &mut AppState, effort: ReasoningEffortValue) -> u64 {
+        let before = state.services.emitted_ws_commands.len();
+        state.dispatch(Action::Chat(ChatAction::SetComposerDraftEffort {
+            key: "th-1".to_string(),
+            effort: Some(effort),
+        }));
+        state.dispatch(Action::Chat(ChatAction::SetThreadReasoningEffort {
+            thread_id: "th-1".to_string(),
+            provider: "openai".to_string(),
+            effort,
+        }));
+        thread_requests_since(state, before, "cowork/session/config/set")[0].0
+    }
+
+    fn openai_effort_config(effort: &str) -> Value {
+        json!({
+            "type": "config_updated",
+            "sessionId": "th-1",
+            "config": { "providerOptions": { "openai": { "reasoningEffort": effort } } },
+        })
+    }
+
+    fn draft_effort(state: &AppState) -> Option<ReasoningEffortValue> {
+        state
+            .composer_drafts
+            .get("th-1")
+            .and_then(|d| d.reasoning_effort)
+    }
+
+    #[test]
+    fn server_effort_change_from_another_client_updates_composer_draft() {
+        let mut state = state_with_high_effort_thread();
+        let pick = pick_effort(&mut state, ReasoningEffortValue::High);
+        state.apply_ws_response(
+            "ws-1",
+            pick,
+            "cowork/session/config/set",
+            Ok(openai_effort_config("high")),
+        );
+        assert_eq!(draft_effort(&state), Some(ReasoningEffortValue::High));
+
+        state.apply_session_config_event("ws-1", &openai_effort_config("low"));
+
+        assert_eq!(state.threads[0].reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(draft_effort(&state), Some(ReasoningEffortValue::Low));
+    }
+
+    #[test]
+    fn server_effort_change_keeps_unacknowledged_local_pick() {
+        let mut state = state_with_high_effort_thread();
+        let pick = pick_effort(&mut state, ReasoningEffortValue::High);
+
+        // An older server value arriving while the pick is in flight does not undo it.
+        state.apply_session_config_event("ws-1", &openai_effort_config("low"));
+        assert_eq!(draft_effort(&state), Some(ReasoningEffortValue::High));
+
+        state.apply_ws_response(
+            "ws-1",
+            pick,
+            "cowork/session/config/set",
+            Ok(openai_effort_config("high")),
+        );
+        assert_eq!(state.threads[0].reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(draft_effort(&state), Some(ReasoningEffortValue::High));
+    }
+
+    #[test]
+    fn rejected_effort_pick_takes_the_server_effort_reported_meanwhile() {
+        let mut state = state_with_high_effort_thread();
+        let pick = pick_effort(&mut state, ReasoningEffortValue::High);
+        state.apply_session_config_event("ws-1", &openai_effort_config("low"));
+
+        state.apply_ws_response(
+            "ws-1",
+            pick,
+            "cowork/session/config/set",
+            Err(WsRpcError {
+                code: -32000,
+                message: "config write failed".to_string(),
+                data: None,
+            }),
+        );
+
+        assert_eq!(state.threads[0].reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(draft_effort(&state), Some(ReasoningEffortValue::Low));
     }
 }

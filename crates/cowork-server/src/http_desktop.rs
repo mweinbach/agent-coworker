@@ -188,10 +188,16 @@ impl WebDesktopService {
         ensure_private_dir_sync(&self.user_data_dir)?;
         let serialized = serde_json::to_string(&normalized)?;
         let state_file = self.state_file_path();
-        write_text_file_atomic(&state_file, &serialized, Some(0o600))?;
-        *self.cached_state.lock() =
-            read_state_file_sig(&state_file).map(|s| (s, normalized.clone()));
-        self.state_changes.record_signature(&state_file);
+        {
+            // One save at a time, from the write to the cache entry. Two saves that overlap
+            // would otherwise let the earlier one cache its own state under the signature of
+            // the file the later one wrote, and every load after that would return the state
+            // that is not on disk.
+            let mut cached = self.cached_state.lock();
+            write_text_file_atomic(&state_file, &serialized, Some(0o600))?;
+            *cached = read_state_file_sig(&state_file).map(|s| (s, normalized.clone()));
+            self.state_changes.record_signature(&state_file);
+        }
         self.state_changes.notify();
         Ok(normalized)
     }

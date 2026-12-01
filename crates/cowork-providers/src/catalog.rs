@@ -470,15 +470,11 @@ fn static_reasoning_for_supported(model: &SupportedModel) -> Option<ProviderCata
     })
 }
 
-fn static_catalog_entry(built_in_dir: &Path, provider: ProviderName) -> ProviderCatalogEntry {
+fn static_catalog_entry(provider: ProviderName, all: &[SupportedModel]) -> ProviderCatalogEntry {
     // Without live discovery the catalog lists the curated overlays plus the models.dev
     // successors enabled by default (`default_enabled_model_ids`), not every models.dev model.
-    let all = load_builtin_models_for(built_in_dir, provider);
-    let enabled = cowork_config::default_enabled_model_ids(&all);
-    let supported: Vec<SupportedModel> = all
-        .into_iter()
-        .filter(|m| enabled.contains(&m.id))
-        .collect();
+    let enabled = cowork_config::default_enabled_model_ids(all);
+    let supported: Vec<&SupportedModel> = all.iter().filter(|m| enabled.contains(&m.id)).collect();
     let default_model = if provider.is_runtime_discovery_provider() {
         String::new()
     } else {
@@ -492,13 +488,13 @@ fn static_catalog_entry(built_in_dir: &Path, provider: ProviderName) -> Provider
     let models = supported
         .into_iter()
         .map(|m| {
-            let reasoning = static_reasoning_for_supported(&m);
+            let reasoning = static_reasoning_for_supported(m);
             ProviderCatalogModelEntry {
-                id: m.id,
+                id: m.id.clone(),
                 model: None,
-                display_name: m.display_name,
+                display_name: m.display_name.clone(),
                 description: None,
-                knowledge_cutoff: m.knowledge_cutoff,
+                knowledge_cutoff: m.knowledge_cutoff.clone(),
                 supports_image_input: m.supports_image_input,
                 reasoning,
                 runtime_options: None,
@@ -507,7 +503,6 @@ fn static_catalog_entry(built_in_dir: &Path, provider: ProviderName) -> Provider
             }
         })
         .collect();
-
     ProviderCatalogEntry {
         id: provider,
         name: provider_display_label(provider).to_string(),
@@ -629,13 +624,12 @@ fn extract_records_from_payload(payload: &Value) -> Vec<Map<String, Value>> {
 
 async fn discover_api_models_http(
     client: &reqwest::Client,
-    built_in_dir: &Path,
+    supported: &[SupportedModel],
     provider: ProviderName,
     api_key: Option<&str>,
     base_url_override: Option<&str>,
     timeout: Duration,
 ) -> Result<ModelDiscoveryResult, String> {
-    let supported = load_builtin_models_for(built_in_dir, provider);
     let supported_by_id: HashMap<String, SupportedModel> = supported
         .iter()
         .cloned()
@@ -1144,13 +1138,12 @@ fn cache_to_discovery(cache: &ModelDiscoveryCacheFile) -> ModelDiscoveryResult {
 }
 
 fn catalog_entry_from_discovery(
-    built_in_dir: &Path,
+    supported: &[SupportedModel],
     provider: ProviderName,
     discovery: &ModelDiscoveryResult,
     state: Option<String>,
     message: Option<String>,
 ) -> ProviderCatalogEntry {
-    let supported = load_builtin_models_for(built_in_dir, provider);
     let supported_by_id: HashMap<String, SupportedModel> = supported
         .iter()
         .cloned()
@@ -1267,16 +1260,15 @@ fn is_curated_aggregator(provider: ProviderName) -> bool {
 }
 
 fn merge_custom_models_and_preferences(
-    built_in_dir: &Path,
+    supported: &[SupportedModel],
     mut entry: ProviderCatalogEntry,
     custom_models: Option<&Vec<CustomModelEntry>>,
     preferences: Option<&Vec<ModelPreferenceEntry>>,
 ) -> ProviderCatalogEntry {
     let provider = entry.id;
-    let supported = load_builtin_models_for(built_in_dir, provider);
     // Curated overlays and their models.dev successors are enabled by default; other
     // models.dev-only models are listed (when discovered) but start disabled.
-    let supported_ids: HashSet<String> = cowork_config::default_enabled_model_ids(&supported);
+    let supported_ids: HashSet<String> = cowork_config::default_enabled_model_ids(supported);
     let static_default_id = supported
         .iter()
         .find(|m| m.is_default)
@@ -1435,6 +1427,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
     let mut connected = Vec::new();
 
     for provider in ProviderName::ALL {
+        let builtin_models = load_builtin_models_for(built_in_dir, provider);
         let (raw_entry, is_connected) = match provider {
             ProviderName::Lmstudio => {
                 let lm_opts = lmstudio_catalog_endpoint(opts, &store);
@@ -1470,7 +1463,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                         });
                         (
                             catalog_entry_from_discovery(
-                                built_in_dir,
+                                &builtin_models,
                                 provider,
                                 &disc,
                                 Some(st.into()),
@@ -1484,7 +1477,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             let disc = cache_to_discovery(&c);
                             (
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &disc,
                                     Some("unreachable".into()),
@@ -1534,7 +1527,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                         let disc = cache_to_discovery(c);
                         (
                             catalog_entry_from_discovery(
-                                built_in_dir,
+                                &builtin_models,
                                 provider,
                                 &disc,
                                 Some("ready".into()),
@@ -1576,7 +1569,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                 };
                                 (
                                     catalog_entry_from_discovery(
-                                        built_in_dir,
+                                        &builtin_models,
                                         provider,
                                         &final_disc,
                                         Some(st.into()),
@@ -1590,7 +1583,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                     let disc = cache_to_discovery(&c);
                                     (
                                         catalog_entry_from_discovery(
-                                            built_in_dir,
+                                            &builtin_models,
                                             provider,
                                             &disc,
                                             Some("unreachable".into()),
@@ -1602,7 +1595,8 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                         true,
                                     )
                                 } else {
-                                    let mut fallback = static_catalog_entry(built_in_dir, provider);
+                                    let mut fallback =
+                                        static_catalog_entry(provider, &builtin_models);
                                     fallback.state = Some("unreachable".into());
                                     fallback.message = Some(format!(
                                         "Bedrock model discovery failed: {}",
@@ -1616,7 +1610,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                         let disc = cache_to_discovery(&c);
                         (
                             catalog_entry_from_discovery(
-                                built_in_dir,
+                                &builtin_models,
                                 provider,
                                 &disc,
                                 Some("ready".into()),
@@ -1625,12 +1619,12 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             true,
                         )
                     } else {
-                        let mut static_e = static_catalog_entry(built_in_dir, provider);
+                        let mut static_e = static_catalog_entry(provider, &builtin_models);
                         static_e.state = Some("ready".into());
                         (static_e, true)
                     }
                 } else {
-                    (static_catalog_entry(built_in_dir, provider), is_conn)
+                    (static_catalog_entry(provider, &builtin_models), is_conn)
                 }
             }
             ProviderName::CodexCli => {
@@ -1649,13 +1643,13 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                     || (has_codex_override && opts.refresh);
 
                 let entry = if !should_use_live {
-                    static_catalog_entry(built_in_dir, provider)
+                    static_catalog_entry(provider, &builtin_models)
                 } else if !is_conn && !has_codex_override {
                     let c = cached.expect("checked cached.is_some()");
                     let disc = cache_to_discovery(&c);
                     let stale = !cached_fresh || opts.refresh;
                     catalog_entry_from_discovery(
-                        built_in_dir,
+                        &builtin_models,
                         provider,
                         &disc,
                         Some(if stale { "unreachable" } else { "ready" }.into()),
@@ -1672,7 +1666,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                 {
                     let disc = cache_to_discovery(c);
                     catalog_entry_from_discovery(
-                        built_in_dir,
+                        &builtin_models,
                         provider,
                         &disc,
                         Some(
@@ -1733,7 +1727,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             {
                                 let c_disc = cache_to_discovery(c);
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &c_disc,
                                     Some("unreachable".into()),
@@ -1760,7 +1754,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                     "ready"
                                 };
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &final_disc,
                                     Some(st.into()),
@@ -1772,7 +1766,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             if let Some(c) = cached {
                                 let c_disc = cache_to_discovery(&c);
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &c_disc,
                                     Some("unreachable".into()),
@@ -1782,7 +1776,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                     )),
                                 )
                             } else {
-                                let mut se = static_catalog_entry(built_in_dir, provider);
+                                let mut se = static_catalog_entry(provider, &builtin_models);
                                 se.state = Some("unreachable".into());
                                 se.message =
                                     Some(format!("Codex model discovery failed: {err_msg}"));
@@ -1808,13 +1802,13 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                     || (is_public && opts.refresh);
 
                 let entry = if !should_use_live {
-                    static_catalog_entry(built_in_dir, provider)
+                    static_catalog_entry(provider, &builtin_models)
                 } else if api_key.is_none() && !is_public {
                     let c = cached.expect("checked cached.is_some()");
                     let disc = cache_to_discovery(&c);
                     let stale = !cached_fresh || opts.refresh;
                     catalog_entry_from_discovery(
-                        built_in_dir,
+                        &builtin_models,
                         provider,
                         &disc,
                         Some(if stale { "unreachable" } else { "ready" }.into()),
@@ -1832,7 +1826,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                 {
                     let disc = cache_to_discovery(c);
                     catalog_entry_from_discovery(
-                        built_in_dir,
+                        &builtin_models,
                         provider,
                         &disc,
                         Some(
@@ -1849,7 +1843,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                     let base_ov = opts.base_url_overrides.get(&provider).map(String::as_str);
                     match discover_api_models_http(
                         &client,
-                        built_in_dir,
+                        &builtin_models,
                         provider,
                         api_key.as_deref(),
                         base_ov,
@@ -1864,7 +1858,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             {
                                 let c_disc = cache_to_discovery(c);
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &c_disc,
                                     Some("unreachable".into()),
@@ -1898,7 +1892,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                     )
                                 });
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &final_disc,
                                     Some(st.into()),
@@ -1910,7 +1904,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             if let Some(c) = cached {
                                 let c_disc = cache_to_discovery(&c);
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &c_disc,
                                     Some("unreachable".into()),
@@ -1921,7 +1915,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                     )),
                                 )
                             } else {
-                                let mut fallback = static_catalog_entry(built_in_dir, provider);
+                                let mut fallback = static_catalog_entry(provider, &builtin_models);
                                 fallback.state = Some("unreachable".into());
                                 fallback.message = Some(format!(
                                     "{} model discovery failed: {err_msg}. Showing bundled model catalog.",
@@ -1941,7 +1935,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
         }
 
         let finalized = merge_custom_models_and_preferences(
-            built_in_dir,
+            &builtin_models,
             raw_entry,
             custom_store.providers.get(&provider),
             prefs_store.providers.get(&provider),
@@ -2041,6 +2035,7 @@ pub async fn read_provider_catalog_snapshot(opts: &CatalogBuildOptions) -> Provi
     let mut all = Vec::with_capacity(ProviderName::ALL.len());
     let mut configured = Vec::new();
     for provider in ProviderName::ALL {
+        let builtin_models = load_builtin_models_for(built_in_dir, provider);
         let cached = match provider {
             ProviderName::Lmstudio => {
                 read_model_discovery_cache(&paths, provider, Some(&lmstudio_scope)).await
@@ -2053,14 +2048,14 @@ pub async fn read_provider_catalog_snapshot(opts: &CatalogBuildOptions) -> Provi
         };
         let raw_entry = match cached {
             Some(cache) => catalog_entry_from_discovery(
-                built_in_dir,
+                &builtin_models,
                 provider,
                 &cache_to_discovery(&cache),
                 None,
                 None,
             ),
             None => {
-                let mut entry = static_catalog_entry(built_in_dir, provider);
+                let mut entry = static_catalog_entry(provider, &builtin_models);
                 entry
                     .models
                     .sort_by(|a, b| locale_compare_ids(&a.id, &b.id));
@@ -2068,7 +2063,7 @@ pub async fn read_provider_catalog_snapshot(opts: &CatalogBuildOptions) -> Provi
             }
         };
         let entry = merge_custom_models_and_preferences(
-            built_in_dir,
+            &builtin_models,
             raw_entry,
             custom_store.providers.get(&provider),
             prefs_store.providers.get(&provider),

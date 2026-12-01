@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -34,6 +34,7 @@ const NON_PROGRAMMATIC_TOOL_NAMES: &[&str] = &[
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const DEFAULT_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_ENDPOINT_CHECK_TIMEOUT: Duration = Duration::from_millis(2_500);
+const MAX_CACHED_ENDPOINTS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -237,7 +238,7 @@ struct CapabilityCacheKey {
 
 #[derive(Debug, Clone)]
 struct CachedCapabilityEntry {
-    capabilities: EndpointToolCapabilities,
+    capabilities: Arc<EndpointToolCapabilities>,
     expires_at: Instant,
     rejected_tool_search: bool,
     rejected_ptc: bool,
@@ -250,6 +251,21 @@ static CAPABILITY_CACHE: OnceLock<
 fn capability_cache()
 -> &'static parking_lot::RwLock<HashMap<CapabilityCacheKey, CachedCapabilityEntry>> {
     CAPABILITY_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()))
+}
+
+fn insert_cached_capability(
+    cache: &mut HashMap<CapabilityCacheKey, CachedCapabilityEntry>,
+    key: CapabilityCacheKey,
+    entry: CachedCapabilityEntry,
+) {
+    if !cache.contains_key(&key) && cache.len() >= MAX_CACHED_ENDPOINTS {
+        let now = Instant::now();
+        cache.retain(|_, v| v.expires_at > now || v.rejected_tool_search || v.rejected_ptc);
+        if cache.len() >= MAX_CACHED_ENDPOINTS {
+            cache.clear();
+        }
+    }
+    cache.insert(key, entry);
 }
 
 pub fn clear_endpoint_capability_cache_for_tests() {
@@ -551,16 +567,28 @@ pub fn resolve_endpoint_tool_capabilities(
 ) -> EndpointToolCapabilities {
     let key = cache_key(provider, base_url, model_id);
     let now = Instant::now();
-    if let Some(entry) = capability_cache().read().get(&key).cloned()
-        && (entry.expires_at > now || entry.rejected_tool_search || entry.rejected_ptc)
-    {
-        let mut caps = entry.capabilities.apply_strategy(provider, strategy);
+    let cached = {
+        let guard = capability_cache().read();
+        guard.get(&key).and_then(|entry| {
+            (entry.expires_at > now || entry.rejected_tool_search || entry.rejected_ptc).then(
+                || {
+                    (
+                        Arc::clone(&entry.capabilities),
+                        entry.rejected_tool_search,
+                        entry.rejected_ptc,
+                    )
+                },
+            )
+        })
+    };
+    if let Some((capabilities, rejected_tool_search, rejected_ptc)) = cached {
+        let mut caps = (*capabilities).clone().apply_strategy(provider, strategy);
         // Honor runtime rejections recorded from an actual HTTP 400 across ALL strategies
         // (including `Native`), preventing endless 400-retry loops when a feature is rejected.
-        if entry.rejected_tool_search {
+        if rejected_tool_search {
             caps.native_tool_search = None;
         }
-        if entry.rejected_ptc {
+        if rejected_ptc {
             caps.native_programmatic_tool_calling = None;
         }
         return caps;
@@ -601,12 +629,12 @@ pub fn record_rejected_native_capability(
     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
     let expires_at = Instant::now() + DEFAULT_CAPABILITY_CACHE_TTL;
     let mut guard = capability_cache().write();
-    let base_caps = guard
-        .get(&key)
-        .map(|e| e.capabilities.clone())
+    let prev_entry = guard.get(&key);
+    let prev_rej_ts = prev_entry.is_some_and(|e| e.rejected_tool_search);
+    let prev_rej_ptc = prev_entry.is_some_and(|e| e.rejected_ptc);
+    let base_caps = prev_entry
+        .map(|e| (*e.capabilities).clone())
         .unwrap_or_else(|| classify_static_endpoint_capabilities(provider, base_url, model_id));
-    let prev_rej_ts = guard.get(&key).is_some_and(|e| e.rejected_tool_search);
-    let prev_rej_ptc = guard.get(&key).is_some_and(|e| e.rejected_ptc);
 
     let rejected_tool_search = prev_rej_ts || reject_tool_search;
     let rejected_ptc = prev_rej_ptc || reject_ptc;
@@ -632,10 +660,11 @@ pub fn record_rejected_native_capability(
         )),
     };
 
-    guard.insert(
+    insert_cached_capability(
+        &mut guard,
         key,
         CachedCapabilityEntry {
-            capabilities: updated,
+            capabilities: Arc::new(updated),
             expires_at,
             rejected_tool_search,
             rejected_ptc,
@@ -660,14 +689,20 @@ pub async fn check_endpoint_capabilities(
     let key = cache_key(provider, base_url, model_id);
     if !force_refresh {
         let now = Instant::now();
-        if let Some(entry) = capability_cache().read().get(&key)
-            && entry.expires_at > now
-            && matches!(
-                entry.capabilities.source,
-                EndpointCapabilitySource::EndpointCheck | EndpointCapabilitySource::RuntimeFallback
-            )
-        {
-            return entry.capabilities.clone();
+        let hit = {
+            let guard = capability_cache().read();
+            guard.get(&key).and_then(|entry| {
+                (entry.expires_at > now
+                    && matches!(
+                        entry.capabilities.source,
+                        EndpointCapabilitySource::EndpointCheck
+                            | EndpointCapabilitySource::RuntimeFallback
+                    ))
+                .then(|| Arc::clone(&entry.capabilities))
+            })
+        };
+        if let Some(caps) = hit {
+            return (*caps).clone();
         }
     }
 
@@ -739,23 +774,26 @@ pub async fn check_endpoint_capabilities(
     } else {
         guard.get(&key).is_some_and(|e| e.rejected_ptc)
     };
-    let mut stored = probed.clone();
+    let mut stored = probed;
     if prev_rej_ts {
         stored.native_tool_search = None;
     }
     if prev_rej_ptc {
         stored.native_programmatic_tool_calling = None;
     }
-    guard.insert(
+    let stored_arc = Arc::new(stored);
+    insert_cached_capability(
+        &mut guard,
         key,
         CachedCapabilityEntry {
-            capabilities: stored.clone(),
+            capabilities: Arc::clone(&stored_arc),
             expires_at,
             rejected_tool_search: prev_rej_ts,
             rejected_ptc: prev_rej_ptc,
         },
     );
-    stored
+    drop(guard);
+    Arc::try_unwrap(stored_arc).unwrap_or_else(|arc| (*arc).clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1234,5 +1272,35 @@ mod tests {
             Some(NativeToolSearchKind::AnthropicBm25)
         );
         assert_eq!(native_caps.native_programmatic_tool_calling, None);
+    }
+
+    #[test]
+    fn endpoint_capability_cache_is_bounded_to_max_cached_endpoints() {
+        let mut cache = HashMap::new();
+        let expires_at = Instant::now() + DEFAULT_CAPABILITY_CACHE_TTL;
+        for idx in 0..(MAX_CACHED_ENDPOINTS + 32) {
+            let key = CapabilityCacheKey {
+                provider: ProviderName::Openai,
+                base_url_key: "https://api.openai.com/v1".to_string(),
+                model_id: format!("gpt-5.4-bounded-{idx}"),
+            };
+            insert_cached_capability(
+                &mut cache,
+                key,
+                CachedCapabilityEntry {
+                    capabilities: Arc::new(EndpointToolCapabilities::none()),
+                    expires_at,
+                    rejected_tool_search: false,
+                    rejected_ptc: false,
+                },
+            );
+            assert!(
+                cache.len() <= MAX_CACHED_ENDPOINTS,
+                "cache size {} exceeded cap {}",
+                cache.len(),
+                MAX_CACHED_ENDPOINTS
+            );
+        }
+        assert!(cache.len() <= MAX_CACHED_ENDPOINTS);
     }
 }

@@ -190,7 +190,13 @@ struct CachedProfileCredentials {
     credentials: ProfileCredentials,
     /// Refresh after this instant (expiration minus a safety margin).
     refresh_at: Instant,
+    /// Insertion instant for oldest-first eviction when the cache reaches capacity.
+    inserted_at: Instant,
 }
+
+/// Maximum entries retained in [`PROFILE_CREDENTIALS_CACHE`] so edited `~/.aws` files do not
+/// accumulate stale secret keys indefinitely.
+const PROFILE_CREDENTIALS_CACHE_MAX_ENTRIES: usize = 32;
 
 /// Resolved profile credentials keyed by home dir, profile, STS region and a fingerprint of the
 /// `~/.aws` files, so edits to the profile take effect immediately while SSO / STS / process
@@ -199,6 +205,25 @@ static PROFILE_CREDENTIALS_CACHE: LazyLock<
     parking_lot::Mutex<HashMap<String, CachedProfileCredentials>>,
 > = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
+fn insert_cached_profile_credentials(
+    cache: &mut HashMap<String, CachedProfileCredentials>,
+    key: String,
+    entry: CachedProfileCredentials,
+    now: Instant,
+) {
+    cache.retain(|_, v| now < v.refresh_at);
+    while cache.len() >= PROFILE_CREDENTIALS_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+        let oldest_key = cache
+            .iter()
+            .min_by_key(|(_, v)| (v.inserted_at, v.refresh_at))
+            .map(|(k, _)| k.clone());
+        let Some(evict_key) = oldest_key else {
+            break;
+        };
+        cache.remove(&evict_key);
+    }
+    cache.insert(key, entry);
+}
 /// Upper bound for one profile resolution (credential_process, SSO, STS AssumeRole chains).
 const PROFILE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// Refresh credentials this long before their reported expiration.
@@ -346,12 +371,15 @@ fn cache_resolved_credentials(
         secret_access_key: credentials.secret_access_key().to_owned(),
         session_token: credentials.session_token().map(ToOwned::to_owned),
     };
-    PROFILE_CREDENTIALS_CACHE.lock().insert(
+    insert_cached_profile_credentials(
+        &mut PROFILE_CREDENTIALS_CACHE.lock(),
         key,
         CachedProfileCredentials {
             credentials: resolved.clone(),
             refresh_at,
+            inserted_at: now,
         },
+        now,
     );
     Ok(resolved)
 }
@@ -1203,14 +1231,17 @@ pub fn mask_bedrock_field_values(values: &HashMap<String, String>) -> HashMap<St
 /// Percent-encodes a Bedrock `modelId` (including inference-profile or custom-deployment ARNs
 /// containing `:` and `/`) as a single URI path segment.
 pub fn percent_encode_bedrock_model_id(model_id: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(model_id.len() + 16);
-    for byte in model_id.as_bytes() {
+    for &byte in model_id.as_bytes() {
         let is_unreserved =
-            byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~');
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
         if is_unreserved {
-            out.push(*byte as char);
+            out.push(byte as char);
         } else {
-            out.push_str(&format!("%{:02X}", byte));
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
         }
     }
     out
@@ -1372,5 +1403,88 @@ pub fn sign_bedrock_request(
 
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_creds(id: &str) -> ProfileCredentials {
+        ProfileCredentials {
+            access_key_id: id.to_string(),
+            secret_access_key: format!("secret-{id}"),
+            session_token: None,
+        }
+    }
+
+    #[test]
+    fn percent_encodes_bedrock_arns_and_preserves_unreserved_chars() {
+        assert_eq!(
+            percent_encode_bedrock_model_id("anthropic.claude-sonnet-4-6-v1:0"),
+            "anthropic.claude-sonnet-4-6-v1%3A0"
+        );
+        assert_eq!(
+            percent_encode_bedrock_model_id(
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6"
+            ),
+            "arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4-6"
+        );
+        assert_eq!(
+            percent_encode_bedrock_model_id("A-Z_0.9~test"),
+            "A-Z_0.9~test"
+        );
+        assert_eq!(
+            percent_encode_bedrock_model_id("model with spaces/é"),
+            "model%20with%20spaces%2F%C3%A9"
+        );
+    }
+
+    #[test]
+    fn credential_cache_evicts_expired_and_caps_at_max_entries() {
+        let mut cache = HashMap::new();
+        let base = Instant::now();
+
+        // Insert an already-expired entry that should be purged on the next insert.
+        cache.insert(
+            "expired".to_string(),
+            CachedProfileCredentials {
+                credentials: dummy_creds("expired"),
+                refresh_at: base - Duration::from_secs(1),
+                inserted_at: base - Duration::from_secs(60),
+            },
+        );
+
+        for i in 0..PROFILE_CREDENTIALS_CACHE_MAX_ENTRIES {
+            let inserted_at = base + Duration::from_millis(i as u64);
+            insert_cached_profile_credentials(
+                &mut cache,
+                format!("k{i}"),
+                CachedProfileCredentials {
+                    credentials: dummy_creds(&format!("k{i}")),
+                    refresh_at: base + Duration::from_secs(600),
+                    inserted_at,
+                },
+                base,
+            );
+        }
+        assert!(!cache.contains_key("expired"));
+        assert_eq!(cache.len(), PROFILE_CREDENTIALS_CACHE_MAX_ENTRIES);
+
+        // Inserting one more must evict the oldest entry ("k0") and stay bounded at max entries.
+        insert_cached_profile_credentials(
+            &mut cache,
+            "overflow".to_string(),
+            CachedProfileCredentials {
+                credentials: dummy_creds("overflow"),
+                refresh_at: base + Duration::from_secs(600),
+                inserted_at: base + Duration::from_secs(10),
+            },
+            base,
+        );
+        assert_eq!(cache.len(), PROFILE_CREDENTIALS_CACHE_MAX_ENTRIES);
+        assert!(!cache.contains_key("k0"));
+        assert!(cache.contains_key("k1"));
+        assert!(cache.contains_key("overflow"));
     }
 }

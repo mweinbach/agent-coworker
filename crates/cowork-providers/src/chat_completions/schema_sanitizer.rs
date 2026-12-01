@@ -1,10 +1,19 @@
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use cowork_config::ProviderName;
+use parking_lot::RwLock;
 use serde_json::{Map, Value, json};
 
 use crate::transport::ToolDefinition;
 
 pub const FIREWORKS_TOOL_SCHEMA_MAX_BYTES: usize = 4096;
 pub const FIREWORKS_TOTAL_TOOL_SCHEMA_MAX_BYTES: usize = 12288;
+
+const NORMALIZED_SCHEMA_CACHE_MAX_ENTRIES: usize = 512;
+
+static NORMALIZED_SCHEMA_CACHE: LazyLock<RwLock<HashMap<String, Value>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 fn collapse_tuple_items(items: Vec<Value>) -> Option<Value> {
     if items.is_empty() {
@@ -23,8 +32,31 @@ fn collapse_tuple_items(items: Vec<Value>) -> Option<Value> {
 /// Normalizes Draft-07 / Draft 2020-12 JSON Schema constructs (`$schema`, `prefixItems`, tuple
 /// `items`, `additionalItems`) into broadly compatible OpenAI tool schema syntax.
 pub fn normalize_tool_json_schema(schema: &Value) -> Value {
+    let Ok(cache_key) = serde_json::to_string(schema) else {
+        return normalize_tool_json_schema_uncached(schema);
+    };
+    if let Some(cached) = NORMALIZED_SCHEMA_CACHE.read().get(&cache_key) {
+        return cached.clone();
+    }
+    let normalized = normalize_tool_json_schema_uncached(schema);
+    let mut cache = NORMALIZED_SCHEMA_CACHE.write();
+    if cache.len() >= NORMALIZED_SCHEMA_CACHE_MAX_ENTRIES
+        && !cache.contains_key(&cache_key)
+        && let Some(evict_key) = cache.keys().next().cloned()
+    {
+        cache.remove(&evict_key);
+    }
+    cache.insert(cache_key, normalized.clone());
+    normalized
+}
+
+fn normalize_tool_json_schema_uncached(schema: &Value) -> Value {
     match schema {
-        Value::Array(arr) => Value::Array(arr.iter().map(normalize_tool_json_schema).collect()),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(normalize_tool_json_schema_uncached)
+                .collect(),
+        ),
         Value::Object(obj) => {
             let mut out = Map::new();
             let additional_items = obj.get("additionalItems").cloned();
@@ -39,12 +71,14 @@ pub fn normalize_tool_json_schema(schema: &Value) -> Value {
                 ) {
                     continue;
                 }
-                out.insert(k.clone(), normalize_tool_json_schema(v));
+                out.insert(k.clone(), normalize_tool_json_schema_uncached(v));
             }
 
             if let Some(Value::Array(tuple)) = prefix_items {
-                let normalized_tuple: Vec<Value> =
-                    tuple.iter().map(normalize_tool_json_schema).collect();
+                let normalized_tuple: Vec<Value> = tuple
+                    .iter()
+                    .map(normalize_tool_json_schema_uncached)
+                    .collect();
                 let tuple_len = normalized_tuple.len();
                 let items_missing_or_bool =
                     raw_items.is_none() || matches!(raw_items, Some(Value::Bool(_)));
@@ -61,14 +95,16 @@ pub fn normalize_tool_json_schema(schema: &Value) -> Value {
                 } else if let Some(existing_items) = raw_items {
                     out.insert(
                         "items".to_string(),
-                        normalize_tool_json_schema(&existing_items),
+                        normalize_tool_json_schema_uncached(&existing_items),
                     );
                 }
             } else if let Some(existing_items) = raw_items {
                 match existing_items {
                     Value::Array(tuple) => {
-                        let normalized_tuple: Vec<Value> =
-                            tuple.iter().map(normalize_tool_json_schema).collect();
+                        let normalized_tuple: Vec<Value> = tuple
+                            .iter()
+                            .map(normalize_tool_json_schema_uncached)
+                            .collect();
                         let tuple_len = normalized_tuple.len();
                         if let Some(collapsed) = collapse_tuple_items(normalized_tuple) {
                             out.insert("items".to_string(), collapsed);
@@ -82,7 +118,10 @@ pub fn normalize_tool_json_schema(schema: &Value) -> Value {
                     }
                     Value::Bool(_) => {}
                     other => {
-                        out.insert("items".to_string(), normalize_tool_json_schema(&other));
+                        out.insert(
+                            "items".to_string(),
+                            normalize_tool_json_schema_uncached(&other),
+                        );
                     }
                 }
             }
@@ -223,22 +262,29 @@ pub fn sanitize_tools_for_provider(
         let remaining_after = total_tools.saturating_sub(idx + 1);
         let reserved_for_rest = remaining_after.saturating_mul(relaxed_len);
 
+        let fits = |len: usize| {
+            len <= FIREWORKS_TOOL_SCHEMA_MAX_BYTES
+                && cumulative_bytes
+                    .saturating_add(len)
+                    .saturating_add(reserved_for_rest)
+                    <= FIREWORKS_TOTAL_TOOL_SCHEMA_MAX_BYTES
+        };
+
         let full = sanitize_fireworks_tool_json_schema(&tool.parameters);
-        let shallow = build_shallow_object_schema(&tool.parameters);
+        let full_len = json_byte_len(&full);
+        let (chosen, chosen_len) = if fits(full_len) {
+            (full, full_len)
+        } else {
+            let shallow = build_shallow_object_schema(&tool.parameters);
+            let shallow_len = json_byte_len(&shallow);
+            if fits(shallow_len) {
+                (shallow, shallow_len)
+            } else {
+                (relaxed.clone(), relaxed_len)
+            }
+        };
 
-        let chosen = [full, shallow, relaxed.clone()]
-            .into_iter()
-            .find(|candidate| {
-                let len = json_byte_len(candidate);
-                len <= FIREWORKS_TOOL_SCHEMA_MAX_BYTES
-                    && cumulative_bytes
-                        .saturating_add(len)
-                        .saturating_add(reserved_for_rest)
-                        <= FIREWORKS_TOTAL_TOOL_SCHEMA_MAX_BYTES
-            })
-            .unwrap_or_else(|| relaxed.clone());
-
-        cumulative_bytes = cumulative_bytes.saturating_add(json_byte_len(&chosen));
+        cumulative_bytes = cumulative_bytes.saturating_add(chosen_len);
         out.push(ToolDefinition {
             name: tool.name.clone(),
             description: tool.description.clone(),

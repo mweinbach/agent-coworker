@@ -55,6 +55,9 @@ fn expected_tool_specs() -> Value {
                     "properties": { "path": { "type": "string" } }
                 } }
             }
+        },
+        {
+            "cachePoint": { "type": "default" }
         }
     ])
 }

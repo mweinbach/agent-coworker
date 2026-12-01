@@ -957,6 +957,56 @@ struct StreamBlockState {
     stream_id: String,
 }
 
+/// Tracks whether the current Claude Code assistant message already emitted text via streaming
+/// `text_delta` events so multi-message turns do not drop later assistant messages that arrive
+/// only as complete `"assistant"` snapshots, while avoiding duplicating streamed text.
+#[derive(Default)]
+struct ClaudeAssistantTextTracker {
+    streamed_text_in_current_message: bool,
+    current_message_id: Option<String>,
+}
+
+impl ClaudeAssistantTextTracker {
+    fn on_message_start(&mut self, message_id: Option<&str>) {
+        self.streamed_text_in_current_message = false;
+        self.current_message_id = message_id.map(ToOwned::to_owned);
+    }
+
+    fn on_text_delta(&mut self) {
+        self.streamed_text_in_current_message = true;
+    }
+
+    fn on_user_message(&mut self) {
+        self.streamed_text_in_current_message = false;
+        self.current_message_id = None;
+    }
+
+    /// Returns `true` when fallback text from an `"assistant"` snapshot should be emitted.
+    fn should_emit_assistant_fallback(&mut self, message_id: Option<&str>) -> bool {
+        if let Some(id) = message_id {
+            if self.current_message_id.as_deref() != Some(id) {
+                if self.current_message_id.is_some() {
+                    self.streamed_text_in_current_message = false;
+                }
+                self.current_message_id = Some(id.to_owned());
+            }
+            !self.streamed_text_in_current_message
+        } else {
+            let should_emit = !self.streamed_text_in_current_message;
+            self.streamed_text_in_current_message = false;
+            self.current_message_id = None;
+            should_emit
+        }
+    }
+}
+
+fn parse_claude_tool_input_json(raw_json: &str) -> Result<Map<String, Value>, String> {
+    if raw_json.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    serde_json::from_str::<Map<String, Value>>(raw_json).map_err(|err| err.to_string())
+}
+
 fn build_claude_sdk_args(
     base_args: Vec<String>,
     request: &ProviderStepRequest,
@@ -1285,6 +1335,7 @@ impl ClaudeSdkTransport {
         let mut announced_tools: HashMap<String, String> = HashMap::new();
         let mut final_text = String::new();
         let mut final_thinking = String::new();
+        let mut assistant_text_tracker = ClaudeAssistantTextTracker::default();
         let mut usage = TurnUsage::default();
         let mut model_usages: Vec<ModelTurnUsage> = Vec::new();
         let mut model_usage_totals: Option<ClaudeModelTotals> = None;
@@ -1404,6 +1455,11 @@ impl ClaudeSdkTransport {
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0) as usize;
                             match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+                                "message_start" => {
+                                    assistant_text_tracker.on_message_start(
+                                        ev.pointer("/message/id").and_then(Value::as_str),
+                                    );
+                                }
                                 "content_block_start" => {
                                     let cb = ev.get("content_block").unwrap_or(&Value::Null);
                                     let kind = cb
@@ -1501,6 +1557,7 @@ impl ClaudeSdkTransport {
                                                     {
                                                         final_text.push_str("\n\n");
                                                     }
+                                                    assistant_text_tracker.on_text_delta();
                                                     st.text_buf.push_str(d);
                                                     final_text.push_str(d);
                                                     on_event(StreamEvent::TextDelta {
@@ -1547,15 +1604,32 @@ impl ClaudeSdkTransport {
                                                 });
                                             }
                                             "tool_use" if !st.tool_id.is_empty() => {
-                                                let input = serde_json::from_str::<Map<String, Value>>(
+                                                let arguments = match parse_claude_tool_input_json(
                                                     &st.tool_input_json,
-                                                )
-                                                .unwrap_or_default();
+                                                ) {
+                                                    Ok(input) => Some(input),
+                                                    Err(err) => {
+                                                        let preview: String = st
+                                                            .tool_input_json
+                                                            .chars()
+                                                            .take(200)
+                                                            .collect();
+                                                        tracing::warn!(
+                                                            turn_id = %turn_id,
+                                                            tool_id = %st.tool_id,
+                                                            tool_name = %st.tool_name,
+                                                            error = %err,
+                                                            raw_input_preview = %preview,
+                                                            "[claude-sdk] Invalid tool_use input_json_delta payload; omitting unparseable arguments"
+                                                        );
+                                                        None
+                                                    }
+                                                };
                                                 on_event(StreamEvent::ToolCallEnd {
                                                     turn_id: turn_id.clone(),
                                                     key: st.tool_id,
                                                     name: st.tool_name,
-                                                    arguments: Some(input),
+                                                    arguments,
                                                     retry_of: None,
                                                     input_digest: None,
                                                 });
@@ -1571,6 +1645,10 @@ impl ClaudeSdkTransport {
                             if let Some(u) = msg.pointer("/message/usage") {
                                 usage = parse_claude_usage(u);
                             }
+                            let emit_text_fallback = assistant_text_tracker
+                                .should_emit_assistant_fallback(
+                                    msg.pointer("/message/id").and_then(Value::as_str),
+                                );
                             if let Some(blocks) =
                                 msg.pointer("/message/content").and_then(Value::as_array)
                             {
@@ -1581,9 +1659,12 @@ impl ClaudeSdkTransport {
                                                 .get("text")
                                                 .and_then(Value::as_str)
                                                 .unwrap_or("");
-                                            if final_text.is_empty() && !txt.is_empty() {
+                                            if emit_text_fallback && !txt.is_empty() {
                                                 let bi = next_text_block_index;
                                                 next_text_block_index += 1;
+                                                if !final_text.is_empty() {
+                                                    final_text.push_str("\n\n");
+                                                }
                                                 final_text.push_str(txt);
                                                 on_event(StreamEvent::TextStart {
                                                     turn_id: turn_id.clone(),
@@ -1651,6 +1732,7 @@ impl ClaudeSdkTransport {
                             }
                         }
                         "user" => {
+                            assistant_text_tracker.on_user_message();
                             if let Some(blocks) =
                                 msg.pointer("/message/content").and_then(Value::as_array)
                             {
@@ -1992,5 +2074,40 @@ mod model_usage_tests {
         .unwrap();
         assert_eq!(total.total_tokens, 18);
         assert!(split.is_empty());
+    }
+
+    #[test]
+    fn assistant_text_tracker_preserves_multi_message_fallback_without_duplicating_deltas() {
+        let mut tracker = ClaudeAssistantTextTracker::default();
+        // Message 1 streams via deltas; its matching assistant snapshot must not duplicate text.
+        tracker.on_message_start(Some("msg-1"));
+        tracker.on_text_delta();
+        assert!(!tracker.should_emit_assistant_fallback(Some("msg-1")));
+        // A second assistant frame with the same message id still suppresses duplication.
+        assert!(!tracker.should_emit_assistant_fallback(Some("msg-1")));
+
+        // Tool result boundary resets per-message state.
+        tracker.on_user_message();
+
+        // Message 2 arrives only as an assistant snapshot (no text_delta): must emit fallback.
+        assert!(tracker.should_emit_assistant_fallback(Some("msg-2")));
+
+        // Message 3 arrives with a new message id without an intervening user event: still emits.
+        assert!(tracker.should_emit_assistant_fallback(Some("msg-3")));
+
+        // Anonymous messages (no message id): streamed snapshot is skipped, next snapshot emits.
+        tracker.on_text_delta();
+        assert!(!tracker.should_emit_assistant_fallback(None));
+        assert!(tracker.should_emit_assistant_fallback(None));
+    }
+
+    #[test]
+    fn parse_claude_tool_input_json_rejects_invalid_or_non_object_payloads() {
+        assert_eq!(parse_claude_tool_input_json("").unwrap(), Map::new());
+        assert_eq!(parse_claude_tool_input_json("   ").unwrap(), Map::new());
+        let valid = parse_claude_tool_input_json(r#"{"command":"echo hi"}"#).unwrap();
+        assert_eq!(valid.get("command"), Some(&json!("echo hi")));
+        assert!(parse_claude_tool_input_json(r#"{"command":"#).is_err());
+        assert!(parse_claude_tool_input_json(r#"[1, 2, 3]"#).is_err());
     }
 }

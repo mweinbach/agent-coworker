@@ -1,5 +1,8 @@
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::LazyLock;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cowork_inference::ProviderTransportError;
@@ -34,16 +37,62 @@ pub(crate) fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// Builds the shared HTTP client for provider requests.
-pub fn build_http_client() -> Result<reqwest::Client, ProviderTransportError> {
-    reqwest::Client::builder()
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyEnvKey {
+    http_proxy: Option<String>,
+    http_proxy_lower: Option<String>,
+    https_proxy: Option<String>,
+    https_proxy_lower: Option<String>,
+    all_proxy: Option<String>,
+    no_proxy: Option<String>,
+}
+
+impl ProxyEnvKey {
+    fn current() -> Self {
+        Self {
+            http_proxy: std::env::var("HTTP_PROXY").ok(),
+            http_proxy_lower: std::env::var("http_proxy").ok(),
+            https_proxy: std::env::var("HTTPS_PROXY").ok(),
+            https_proxy_lower: std::env::var("https_proxy").ok(),
+            all_proxy: std::env::var("ALL_PROXY").ok(),
+            no_proxy: std::env::var("NO_PROXY").ok(),
+        }
+    }
+}
+
+static SHARED_HTTP_CLIENT: LazyLock<parking_lot::Mutex<Option<(ProxyEnvKey, reqwest::Client)>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(None));
+
+#[cfg(test)]
+static HTTP_CLIENT_BUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn build_http_client_for_key(key: ProxyEnvKey) -> Result<reqwest::Client, ProviderTransportError> {
+    let mut guard = SHARED_HTTP_CLIENT.lock();
+    if let Some((cached_key, client)) = guard.as_ref()
+        && *cached_key == key
+    {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .use_rustls_tls()
         .redirect(same_origin_redirect_policy())
         .tcp_keepalive(Duration::from_secs(30))
         .build()
         .map_err(|err| {
             ProviderTransportError::network(format!("Failed to build HTTP client: {err}"))
-        })
+        })?;
+    #[cfg(test)]
+    HTTP_CLIENT_BUILD_COUNT.fetch_add(1, Ordering::SeqCst);
+    *guard = Some((key, client.clone()));
+    Ok(client)
+}
+
+/// Builds (or reuses) the shared pooled HTTP client for provider requests.
+///
+/// Reuses TLS root certificates and HTTP/2 connection pools across transports, OAuth, discovery,
+/// and probes while rebuilding automatically if proxy environment variables change.
+pub fn build_http_client() -> Result<reqwest::Client, ProviderTransportError> {
+    build_http_client_for_key(ProxyEnvKey::current())
 }
 
 /// Sends `request` and waits for the response headers, failing with a timeout error when they do
@@ -177,6 +226,11 @@ struct LossyUtf8Decoder {
 
 impl LossyUtf8Decoder {
     fn decode(&mut self, chunk: &[u8]) -> String {
+        if self.pending.is_empty()
+            && let Ok(valid) = std::str::from_utf8(chunk)
+        {
+            return valid.to_owned();
+        }
         self.pending.extend_from_slice(chunk);
         let mut out = String::with_capacity(self.pending.len());
         let mut rest = self.pending.as_slice();
@@ -739,5 +793,54 @@ mod tests {
             })
             .collect();
         assert_eq!(text, "Hello slow world");
+    }
+
+    #[test]
+    fn build_http_client_pools_and_invalidates_on_proxy_env_change() {
+        let _ = build_http_client().expect("initial shared client");
+        let baseline = HTTP_CLIENT_BUILD_COUNT.load(Ordering::SeqCst);
+
+        // Repeated calls with the same proxy environment reuse the pooled client.
+        let _ = build_http_client().expect("pooled client 1");
+        let _ = build_http_client().expect("pooled client 2");
+        assert_eq!(
+            HTTP_CLIENT_BUILD_COUNT.load(Ordering::SeqCst),
+            baseline,
+            "identical proxy env must reuse cached reqwest::Client"
+        );
+
+        // A changed proxy env key invalidates the cache and rebuilds once.
+        let alt_key = ProxyEnvKey {
+            http_proxy: Some("http://127.0.0.1:8888".to_string()),
+            http_proxy_lower: None,
+            https_proxy: None,
+            https_proxy_lower: None,
+            all_proxy: None,
+            no_proxy: Some("localhost".to_string()),
+        };
+        let _ = build_http_client_for_key(alt_key.clone()).expect("alt client 1");
+        let after_alt = HTTP_CLIENT_BUILD_COUNT.load(Ordering::SeqCst);
+        assert_eq!(after_alt, baseline + 1);
+
+        // Subsequent calls with the same alternate key reuse it.
+        let _ = build_http_client_for_key(alt_key).expect("alt client 2");
+        assert_eq!(HTTP_CLIENT_BUILD_COUNT.load(Ordering::SeqCst), after_alt);
+
+        // Restore the ambient key so other tests see the normal environment.
+        let _ = build_http_client().expect("restored ambient client");
+    }
+
+    #[test]
+    fn lossy_utf8_decoder_ascii_fast_path_avoids_buffering() {
+        let mut decoder = LossyUtf8Decoder::default();
+        assert_eq!(
+            decoder.decode(b"data: {\"delta\":\"hello\"}\n\n"),
+            "data: {\"delta\":\"hello\"}\n\n"
+        );
+        assert!(decoder.pending.is_empty());
+        assert_eq!(decoder.pending.capacity(), 0);
+        assert_eq!(decoder.decode(b""), "");
+        assert_eq!(decoder.pending.capacity(), 0);
+        assert_eq!(decoder.finish(), "");
     }
 }

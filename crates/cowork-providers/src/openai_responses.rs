@@ -344,6 +344,7 @@ impl OpenAiResponsesTransport {
             }
             on_event(ev);
         };
+        let wire_body = Arc::new(wire_body);
         let attempt_timeout_ms = request.policy.timeout_ms;
         execute_step_with_sink(
             &request.policy,
@@ -353,10 +354,9 @@ impl OpenAiResponsesTransport {
                 let client = self.client.clone();
                 let endpoint = endpoint.to_owned();
                 let headers = headers.clone();
-                let wire_body = wire_body.clone();
+                let wire_body = Arc::clone(&wire_body);
                 let turn_id = request.turn_id.clone();
                 let model_id = request.model_id.clone();
-
                 async move {
                     let timeout_dur = budget.attempt_timeout(attempt_timeout_ms)?;
                     let mut sse =
@@ -704,11 +704,28 @@ fn build_openai_responses_payload(
     );
     body.insert("input".to_string(), Value::Array(input_items));
     body.insert("stream".to_string(), Value::Bool(true));
-    body.insert("store".to_string(), Value::Bool(true));
+    let store = read_provider_opt(provider_options, "store")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    body.insert("store".to_string(), Value::Bool(store));
 
-    // `truncation: "auto"` is sent on every request, with or without a continuation
-    // (`buildOpenAiContinuationRequestOptions` parity).
-    body.insert("truncation".to_string(), Value::String("auto".to_string()));
+    // `truncation` defaults to `"auto"` on every request, with or without a continuation
+    // (`buildOpenAiContinuationRequestOptions` parity), unless overridden via providerOptions.
+    let truncation = read_provider_opt(provider_options, "truncation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    body.insert(
+        "truncation".to_string(),
+        Value::String(truncation.to_string()),
+    );
+    if let Some(metadata) = read_provider_opt(provider_options, "metadata")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        body.insert("metadata".to_string(), Value::Object(metadata.clone()));
+    }
     if let Some(prev_id) = previous_response_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1369,6 +1386,31 @@ fn parse_item_object_args(raw: Option<&Value>) -> Map<String, Value> {
     }
 }
 
+fn extract_citations_from_slice(items: &[Value]) -> Vec<Citation> {
+    match items {
+        [] => Vec::new(),
+        [single] => extract_nested_citations(single),
+        many => {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for item in many {
+                for citation in extract_nested_citations(item) {
+                    let dedupe_key = (
+                        citation.url.clone(),
+                        citation.start_index,
+                        citation.end_index,
+                        citation.title.clone(),
+                    );
+                    if seen.insert(dedupe_key) {
+                        out.push(citation);
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
 struct OpenAiStreamState {
     turn_id: String,
     model_id: String,
@@ -1382,6 +1424,7 @@ struct OpenAiStreamState {
     usage: TurnUsage,
     stop_reason: StopReason,
     completed: bool,
+    deferred_invalid_tool_calls: Vec<String>,
     raw_events: Vec<Value>,
 }
 
@@ -1434,6 +1477,7 @@ impl OpenAiStreamState {
             usage: TurnUsage::default(),
             stop_reason: StopReason::Stop,
             completed: false,
+            deferred_invalid_tool_calls: Vec::new(),
             raw_events: Vec::new(),
         }
     }
@@ -1842,7 +1886,7 @@ impl OpenAiStreamState {
                         }
 
                         let citations: Vec<Citation> =
-                            extract_nested_citations(&Value::Array(raw_annotations.clone()));
+                            extract_citations_from_slice(&raw_annotations);
                         let block_index = match &removed_active {
                             Some(OpenAiActiveItem::Message { block_index, .. }) => *block_index,
                             _ => slot,
@@ -1907,16 +1951,17 @@ impl OpenAiStreamState {
                                 .unwrap_or("{}"),
                         };
                         // A completed call's arguments must be one whole JSON object: never
-                        // repair truncated/malformed arguments into an executable call.
+                        // repair truncated/malformed arguments into an executable call. Defer
+                        // rejecting until the terminal event arrives so `response.incomplete`
+                        // (`max_output_tokens`) can surface cleanly as `StopReason::Length`.
                         let parsed_args = if raw_args.trim().is_empty() {
                             Map::new()
                         } else {
                             match serde_json::from_str::<Value>(raw_args) {
                                 Ok(Value::Object(obj)) => obj,
                                 _ => {
-                                    return Err(ProviderTransportError::protocol(format!(
-                                        "Invalid JSON arguments for OpenAI tool call \"{name}\"."
-                                    )));
+                                    self.deferred_invalid_tool_calls.push(name);
+                                    return Ok(());
                                 }
                             }
                         };
@@ -2253,6 +2298,13 @@ impl OpenAiStreamState {
                     {
                         return Err(openai_response_failed_error(&env));
                     }
+                    if !truncated_by_length
+                        && let Some(bad_name) = self.deferred_invalid_tool_calls.first()
+                    {
+                        return Err(ProviderTransportError::protocol(format!(
+                            "Invalid JSON arguments for OpenAI tool call \"{bad_name}\"."
+                        )));
+                    }
                     self.stop_reason = if truncated_by_length {
                         StopReason::Length
                     } else if self
@@ -2293,6 +2345,13 @@ impl OpenAiStreamState {
             return Err(ProviderTransportError::network(
                 "OpenAI response stream ended with unfinished content.",
             ));
+        }
+        if self.stop_reason != StopReason::Length
+            && let Some(bad_name) = self.deferred_invalid_tool_calls.first()
+        {
+            return Err(ProviderTransportError::protocol(format!(
+                "Invalid JSON arguments for OpenAI tool call \"{bad_name}\"."
+            )));
         }
 
         let content: Vec<ContentBlock> = self.finished_blocks.into_values().collect();
@@ -2425,5 +2484,88 @@ mod payload_options_tests {
             })
         );
         assert!(typed_payload.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn store_truncation_and_metadata_overrides_work_with_backward_compatible_defaults() {
+        let default_payload =
+            build_openai_responses_payload("gpt-5.4", "sys", &[], &[], &[], &Map::new(), None);
+        assert_eq!(default_payload["store"], json!(true));
+        assert_eq!(default_payload["truncation"], json!("auto"));
+        assert!(default_payload.get("metadata").is_none());
+
+        let mut opts = Map::new();
+        opts.insert(
+            "openai".to_string(),
+            json!({
+                "store": false,
+                "truncation": "disabled",
+                "metadata": { "session_id": "sess_123" },
+            }),
+        );
+        let custom_payload =
+            build_openai_responses_payload("gpt-5.4", "sys", &[], &[], &[], &opts, None);
+        assert_eq!(custom_payload["store"], json!(false));
+        assert_eq!(custom_payload["truncation"], json!("disabled"));
+        assert_eq!(
+            custom_payload["metadata"],
+            json!({ "session_id": "sess_123" })
+        );
+    }
+
+    #[test]
+    fn truncated_tool_call_under_incomplete_max_output_tokens_returns_length() {
+        let mut state = OpenAiStreamState::new("turn_1".into(), "gpt-5.4".into());
+        let mut events = Vec::new();
+        for raw in [
+            json!({
+                "type": "response.created",
+                "response": { "id": "resp_trunc" }
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "id": "fc_1", "call_id": "call_1", "type": "function_call", "name": "bash" }
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_1",
+                "delta": "{\"command\":\"echo hi"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "type": "function_call",
+                    "name": "bash",
+                    "status": "incomplete",
+                    "arguments": "{\"command\":\"echo hi"
+                }
+            }),
+            json!({
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp_trunc",
+                    "status": "incomplete",
+                    "incomplete_details": { "reason": "max_output_tokens" }
+                }
+            }),
+        ] {
+            let env: OpenAiResponsesSseEnvelope = serde_json::from_value(raw).unwrap();
+            state.handle_event(env, &mut |ev| events.push(ev)).unwrap();
+        }
+        let result = state
+            .finish(String::new())
+            .expect("length truncation succeeds");
+        assert_eq!(result.assistant.stop_reason, Some(StopReason::Length));
+        assert!(result.assistant.content.is_empty());
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ToolCallEnd { .. }))
+        );
     }
 }

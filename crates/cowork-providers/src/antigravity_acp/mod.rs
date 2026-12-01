@@ -3,7 +3,7 @@
 
 pub mod installer;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +23,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::codex_app_server::DynamicToolHandler;
@@ -31,7 +32,9 @@ use crate::harness_mcp_bridge::{
     BridgedToolLookup, HarnessMcpBridge, bridged_tools_fingerprint_values,
     filter_bridged_harness_tools, render_harness_mcp_bridge_instructions,
 };
-use crate::managed_runtime::{kill_managed_process_tree, spawn_managed_stdio_process};
+use crate::managed_runtime::{
+    format_stderr_tail, kill_managed_process_tree, push_stderr_tail, spawn_managed_stdio_process,
+};
 use crate::native_permission_coordinator::{
     NativePermissionCoordinator, canonical_tool_accesses_filesystem,
     canonical_tool_mutates_filesystem,
@@ -51,7 +54,17 @@ pub use installer::{
 };
 
 const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an unexpected stdout close waits for the stderr drain to catch the last lines.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(250);
 const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct AntigravityAcpTransport {
@@ -891,6 +904,23 @@ fn map_acp_auth_error(err: ProviderTransportError) -> ProviderTransportError {
     err
 }
 
+fn parse_acp_cost_usd(value: &Value) -> Option<f64> {
+    let cost = value
+        .get("cost")
+        .or_else(|| value.get("usage").and_then(|u| u.get("cost")))?;
+    let amount = cost
+        .get("amount")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)?;
+    let currency_ok = cost
+        .get("currency")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|c| c.eq_ignore_ascii_case("USD"));
+    currency_ok.then_some(amount)
+}
+
 fn parse_acp_usage(value: &Value) -> Option<TurnUsage> {
     let usage = value.get("usage").unwrap_or(value);
     let input = usage
@@ -903,6 +933,8 @@ fn parse_acp_usage(value: &Value) -> Option<TurnUsage> {
         .or_else(|| usage.get("output_tokens"))
         .or_else(|| usage.get("completionTokens"))
         .and_then(Value::as_u64);
+    let used = usage.get("used").and_then(Value::as_u64);
+    let _size = usage.get("size").and_then(Value::as_u64);
     let cached = usage
         .get("cachedReadTokens")
         .or_else(|| usage.get("cachedInputTokens"))
@@ -920,14 +952,21 @@ fn parse_acp_usage(value: &Value) -> Option<TurnUsage> {
         .or_else(|| usage.get("reasoningTokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    if input.is_none() && output.is_none() {
+    let estimated_cost_usd = parse_acp_cost_usd(value);
+    if input.is_none() && output.is_none() && used.is_none() && estimated_cost_usd.is_none() {
         return None;
     }
     // Gemini reports `inputTokens` inclusive of cached tokens (unlike Anthropic/Bedrock, whose
     // input counts exclude cache reads/writes), so `cached_prompt_tokens` stays a subset and must
-    // not be added into `prompt_tokens`.
-    let prompt_tokens = input.unwrap_or(0);
-    let completion_tokens = output.unwrap_or(0);
+    // not be added into `prompt_tokens`. Standard ACP `usage_update` reports context occupancy via
+    // `used` / `size` and optional `cost: { amount, currency }`.
+    let (prompt_tokens, completion_tokens) = if input.is_some() || output.is_some() {
+        (input.unwrap_or(0), output.unwrap_or(0))
+    } else if let Some(used_tokens) = used {
+        (used_tokens, 0)
+    } else {
+        (0, 0)
+    };
     Some(TurnUsage {
         prompt_tokens,
         completion_tokens,
@@ -935,8 +974,54 @@ fn parse_acp_usage(value: &Value) -> Option<TurnUsage> {
         cached_prompt_tokens: (cached > 0).then_some(cached),
         cache_write_prompt_tokens: (cache_write > 0).then_some(cache_write),
         reasoning_output_tokens: (reasoning > 0).then_some(reasoning),
-        estimated_cost_usd: None,
+        estimated_cost_usd,
     })
+}
+
+fn merge_acp_usage(current: &mut TurnUsage, next: TurnUsage) {
+    let has_tokens = next.total_tokens > 0
+        || next.prompt_tokens > 0
+        || next.completion_tokens > 0
+        || next.cached_prompt_tokens.is_some()
+        || next.cache_write_prompt_tokens.is_some()
+        || next.reasoning_output_tokens.is_some();
+    if has_tokens {
+        let preserved_cost = current.estimated_cost_usd;
+        *current = next;
+        if current.estimated_cost_usd.is_none() {
+            current.estimated_cost_usd = preserved_cost;
+        }
+    } else if let Some(cost) = next.estimated_cost_usd {
+        current.estimated_cost_usd = Some(cost);
+    }
+}
+
+fn acp_update_matches_session(params: &Value, active_session_id: &str) -> bool {
+    params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .is_none_or(|sid| sid == active_session_id)
+}
+
+fn format_acp_unexpected_eof_error(stderr_tail: &VecDeque<String>) -> String {
+    match format_stderr_tail(stderr_tail) {
+        Some(tail) => format!("Antigravity ACP process exited unexpectedly. stderr: {tail}"),
+        None => "Antigravity ACP process exited unexpectedly.".to_owned(),
+    }
+}
+
+fn should_publish_acp_tool_args(
+    args_published: bool,
+    has_input: bool,
+    input_changed: bool,
+    name_changed: bool,
+    is_terminal: bool,
+) -> bool {
+    if !args_published {
+        has_input || is_terminal
+    } else {
+        input_changed || (is_terminal && name_changed)
+    }
 }
 
 #[derive(Default)]
@@ -1147,12 +1232,16 @@ impl ProviderTransport for AntigravityAcpTransport {
         })?;
         let child_stderr = child.stderr.take();
 
-        if let Some(stderr) = child_stderr {
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+        let stderr_task = child_stderr.map(|stderr| {
+            let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(_)) = lines.next_line().await {}
-            });
-        }
+                while let Ok(Some(line)) = lines.next_line().await {
+                    push_stderr_tail(&mut tail.lock(), line);
+                }
+            })
+        });
 
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
@@ -1167,6 +1256,10 @@ impl ProviderTransport for AntigravityAcpTransport {
             }
         });
 
+        let rpc_shutdown = CancellationToken::new();
+        let _rpc_shutdown_guard = CancelOnDrop(rpc_shutdown.clone());
+        let active_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
         let pending: Arc<Mutex<PendingAcpMap>> = Arc::new(Mutex::new(HashMap::new()));
         let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<(String, Value)>();
         let permission_coordinator = Arc::new(NativePermissionCoordinator::default());
@@ -1178,9 +1271,20 @@ impl ProviderTransport for AntigravityAcpTransport {
         let handler_for_reqs = self.tool_handler.clone();
         let mcp_lookup_for_reqs = mcp_lookup.clone();
         let coordinator_for_reqs = Arc::clone(&permission_coordinator);
+        let shutdown_reader = rpc_shutdown.clone();
+        let stderr_tail_reader = Arc::clone(&stderr_tail);
+        let active_session_reader = Arc::clone(&active_session_id);
         tokio::spawn(async move {
             let mut lines = BufReader::new(child_stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    () = shutdown_reader.cancelled() => break,
+                    next = lines.next_line() => match next {
+                        Ok(Some(line)) => line,
+                        _ => break,
+                    },
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1205,22 +1309,46 @@ impl ProviderTransport for AntigravityAcpTransport {
                         let authorized_tools = Arc::clone(&authorized_tools_for_reqs);
                         let mcp_lookup_req = mcp_lookup_for_reqs.clone();
                         let coordinator = Arc::clone(&coordinator_for_reqs);
+                        let shutdown_req = shutdown_reader.clone();
                         tokio::spawn(async move {
-                            let reply = if method == "session/request_permission" {
-                                let bridged = handler.is_some()
-                                    && acp_bridged_tool_if_authorized(
-                                        &params,
-                                        tools_disabled,
-                                        authorized_tools.as_deref(),
-                                        mcp_lookup_req.as_deref(),
-                                    )
-                                    .is_some();
-                                let approved = if bridged {
-                                    true
-                                } else if acp_permission_accesses_filesystem(&params) {
-                                    let _serialization_permit =
-                                        coordinator.begin_filesystem_decision().await;
-                                    let mut approved = if !acp_permission_is_authorized(
+                            let reply_fut = async move {
+                                if method == "session/request_permission" {
+                                    let bridged = handler.is_some()
+                                        && acp_bridged_tool_if_authorized(
+                                            &params,
+                                            tools_disabled,
+                                            authorized_tools.as_deref(),
+                                            mcp_lookup_req.as_deref(),
+                                        )
+                                        .is_some();
+                                    let approved = if bridged {
+                                        true
+                                    } else if acp_permission_accesses_filesystem(&params) {
+                                        let _serialization_permit =
+                                            coordinator.begin_filesystem_decision().await;
+                                        let mut approved = if !acp_permission_is_authorized(
+                                            &params,
+                                            tools_disabled,
+                                            authorized_tools.as_deref(),
+                                        ) {
+                                            false
+                                        } else if let Some(h) = handler {
+                                            h.request_approval(&method, &params).await
+                                        } else {
+                                            false
+                                        };
+                                        if approved
+                                            && acp_permission_mutates_filesystem(&params)
+                                            && !coordinator
+                                                .track_mutation(acp_permission_tool_call_id(
+                                                    &params,
+                                                ))
+                                                .await
+                                        {
+                                            approved = false;
+                                        }
+                                        approved
+                                    } else if !acp_permission_is_authorized(
                                         &params,
                                         tools_disabled,
                                         authorized_tools.as_deref(),
@@ -1231,42 +1359,29 @@ impl ProviderTransport for AntigravityAcpTransport {
                                     } else {
                                         false
                                     };
-                                    if approved
-                                        && acp_permission_mutates_filesystem(&params)
-                                        && !coordinator
-                                            .track_mutation(acp_permission_tool_call_id(&params))
-                                            .await
-                                    {
-                                        approved = false;
-                                    }
-                                    approved
-                                } else if !acp_permission_is_authorized(
-                                    &params,
-                                    tools_disabled,
-                                    authorized_tools.as_deref(),
-                                ) {
-                                    false
-                                } else if let Some(h) = handler {
-                                    h.request_approval(&method, &params).await
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": select_permission_option(&params, approved),
+                                    })
                                 } else {
-                                    false
-                                };
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "result": select_permission_option(&params, approved),
-                                })
-                            } else {
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "error": {
-                                        "code": -32601,
-                                        "message": format!("Unsupported ACP client method: {method}")
-                                    }
-                                })
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "error": {
+                                            "code": -32601,
+                                            "message": format!("Unsupported ACP client method: {method}")
+                                        }
+                                    })
+                                }
                             };
-                            let _ = tx_reply.send(reply.to_string());
+                            tokio::select! {
+                                biased;
+                                () = shutdown_req.cancelled() => {}
+                                reply = reply_fut => {
+                                    let _ = tx_reply.send(reply.to_string());
+                                }
+                            }
                         });
                     }
                     (Some(resp_id), None) => {
@@ -1293,18 +1408,26 @@ impl ProviderTransport for AntigravityAcpTransport {
                     (None, Some(method)) => {
                         let params = obj.get("params").cloned().unwrap_or(Value::Null);
                         if method == "session/update" {
-                            let update = params.get("update").unwrap_or(&params);
-                            let kind = update
-                                .get("sessionUpdate")
-                                .or_else(|| update.get("type"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
-                            if matches!(kind, "tool_call" | "tool_call_update")
-                                && matches!(status, "completed" | "failed" | "cancelled")
-                                && let Some(id) = update.get("toolCallId").and_then(Value::as_str)
-                            {
-                                coordinator_for_reqs.complete_tool(id).await;
+                            let matches_active = active_session_reader
+                                .lock()
+                                .as_deref()
+                                .is_none_or(|active| acp_update_matches_session(&params, active));
+                            if matches_active {
+                                let update = params.get("update").unwrap_or(&params);
+                                let kind = update
+                                    .get("sessionUpdate")
+                                    .or_else(|| update.get("type"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let status =
+                                    update.get("status").and_then(Value::as_str).unwrap_or("");
+                                if matches!(kind, "tool_call" | "tool_call_update")
+                                    && matches!(status, "completed" | "failed" | "cancelled")
+                                    && let Some(id) =
+                                        update.get("toolCallId").and_then(Value::as_str)
+                                {
+                                    coordinator_for_reqs.complete_tool(id).await;
+                                }
                             }
                         }
                         let _ = notif_tx.send((method, params));
@@ -1312,13 +1435,21 @@ impl ProviderTransport for AntigravityAcpTransport {
                     _ => {}
                 }
             }
+            let unexpected = !shutdown_reader.is_cancelled();
+            shutdown_reader.cancel();
             // Wake serialized permission waiters and fail all pending RPCs on EOF.
             coordinator_for_reqs.clear().await;
+            let eof_message = if unexpected {
+                if let Some(task) = stderr_task {
+                    let _ = tokio::time::timeout(STDERR_DRAIN_GRACE, task).await;
+                }
+                format_acp_unexpected_eof_error(&stderr_tail_reader.lock())
+            } else {
+                "Antigravity ACP process exited unexpectedly.".to_owned()
+            };
             let mut guard = pending_reader.lock();
             for (_, tx) in guard.drain() {
-                let _ = tx.send(Err(ProviderTransportError::protocol(
-                    "Antigravity ACP process exited unexpectedly.",
-                )));
+                let _ = tx.send(Err(ProviderTransportError::protocol(eof_message.clone())));
             }
         });
 
@@ -1531,7 +1662,7 @@ impl ProviderTransport for AntigravityAcpTransport {
                 }
             }
             if tools_disabled {
-                let _ = client
+                client
                     .request(
                         "session/set_config_option",
                         json!({
@@ -1542,7 +1673,13 @@ impl ProviderTransport for AntigravityAcpTransport {
                         }),
                         Some(ACP_RPC_TIMEOUT),
                     )
-                    .await;
+                    .await
+                    .map_err(|err| {
+                        ProviderTransportError::protocol(format!(
+                            "Antigravity ACP failed to disable tools for this turn: {}",
+                            err.message
+                        ))
+                    })?;
             }
 
             Ok::<(String, bool), ProviderTransportError>((session_id, resumed))
@@ -1554,11 +1691,13 @@ impl ProviderTransport for AntigravityAcpTransport {
         } {
             Ok(v) => v,
             Err(err) => {
+                rpc_shutdown.cancel();
                 drop(stdin_tx);
                 kill_managed_process_tree(child).await;
                 return Err(err);
             }
         };
+        *active_session_id.lock() = Some(session_id.clone());
 
         let effective_system_prompt = if mcp_bridge.is_some()
             && let Some(note) = render_harness_mcp_bridge_instructions(&bridged_tools)
@@ -1578,6 +1717,7 @@ impl ProviderTransport for AntigravityAcpTransport {
             _ => build_acp_prompt_blocks(&effective_system_prompt, &request.messages, true),
         };
         if prompt_blocks.is_empty() {
+            rpc_shutdown.cancel();
             drop(stdin_tx);
             kill_managed_process_tree(child).await;
             return Err(ProviderTransportError::protocol(
@@ -1653,7 +1793,9 @@ impl ProviderTransport for AntigravityAcpTransport {
                      announced_tools: &mut HashMap<String, AcpToolCallState>,
                      usage: &mut TurnUsage,
                      on_event: &mut StreamEventCallback<'_>| {
-                        if method != "session/update" {
+                        if method != "session/update"
+                            || !acp_update_matches_session(params, &session_id)
+                        {
                             return;
                         }
                         let update = params.get("update").unwrap_or(params);
@@ -1805,16 +1947,25 @@ impl ProviderTransport for AntigravityAcpTransport {
                                     });
                                 }
 
-                                let should_publish_args = (!snap.input.is_empty()
-                                    && (!snap.args_published || input_changed || name_changed))
-                                    || (is_terminal && !snap.args_published);
+                                let should_publish_args = should_publish_acp_tool_args(
+                                    snap.args_published,
+                                    !snap.input.is_empty(),
+                                    input_changed,
+                                    name_changed,
+                                    is_terminal,
+                                );
                                 if should_publish_args {
                                     snap.args_published = true;
+                                    let arguments = if is_terminal {
+                                        std::mem::take(&mut snap.input)
+                                    } else {
+                                        snap.input.clone()
+                                    };
                                     on_event(StreamEvent::ToolCallEnd {
                                         turn_id: turn_id.clone(),
                                         key: id.clone(),
                                         name: snap.name.clone(),
-                                        arguments: Some(snap.input.clone()),
+                                        arguments: Some(arguments),
                                         retry_of: None,
                                         input_digest: None,
                                     });
@@ -1832,7 +1983,7 @@ impl ProviderTransport for AntigravityAcpTransport {
                                         turn_id: turn_id.clone(),
                                         key: id,
                                         name: snap.name.clone(),
-                                        result: snap.output.clone().unwrap_or(Value::Null),
+                                        result: snap.output.take().unwrap_or(Value::Null),
                                         is_error: status == "failed",
                                         denied: false,
                                     });
@@ -1840,7 +1991,7 @@ impl ProviderTransport for AntigravityAcpTransport {
                             }
                             "usage_update" => {
                                 if let Some(u) = parse_acp_usage(update) {
-                                    *usage = u;
+                                    merge_acp_usage(usage, u);
                                 }
                             }
                             _ => {}
@@ -1914,6 +2065,7 @@ impl ProviderTransport for AntigravityAcpTransport {
             })
             .await;
 
+        rpc_shutdown.cancel();
         drop(stdin_tx);
         kill_managed_process_tree(child).await;
         drop(mcp_bridge);
@@ -1921,7 +2073,7 @@ impl ProviderTransport for AntigravityAcpTransport {
 
         let prompt_result = prompt_outcome?;
         if let Some(u) = parse_acp_usage(&prompt_result) {
-            usage = u;
+            merge_acp_usage(&mut usage, u);
         }
         let stop_reason = acp_stop_reason(&prompt_result);
         if thinking_started && !thinking_closed {
@@ -1999,5 +2151,115 @@ impl ProviderTransport for AntigravityAcpTransport {
             raw_events: Vec::new(),
             model_usages: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_acp_usage_supports_standard_used_size_cost_and_legacy_tokens() {
+        let standard = parse_acp_usage(&json!({
+            "sessionUpdate": "usage_update",
+            "used": 12_345,
+            "size": 200_000,
+            "cost": { "amount": 0.042, "currency": "USD" }
+        }))
+        .expect("standard ACP usage_update should parse");
+        assert_eq!(standard.prompt_tokens, 12_345);
+        assert_eq!(standard.completion_tokens, 0);
+        assert_eq!(standard.total_tokens, 12_345);
+        assert_eq!(standard.estimated_cost_usd, Some(0.042));
+
+        let non_usd = parse_acp_usage(&json!({
+            "used": 500,
+            "size": 100_000,
+            "cost": { "amount": 0.1, "currency": "EUR" }
+        }))
+        .expect("used tokens should parse even when cost currency is non-USD");
+        assert_eq!(non_usd.prompt_tokens, 500);
+        assert_eq!(non_usd.estimated_cost_usd, None);
+
+        // Legacy token fields win when present and still preserve USD cost when included.
+        let combined = parse_acp_usage(&json!({
+            "inputTokens": 200,
+            "outputTokens": 40,
+            "cachedReadTokens": 50,
+            "used": 999,
+            "cost": { "amount": 0.015, "currency": "usd" }
+        }))
+        .expect("combined usage should parse");
+        assert_eq!(combined.prompt_tokens, 200);
+        assert_eq!(combined.completion_tokens, 40);
+        assert_eq!(combined.total_tokens, 240);
+        assert_eq!(combined.cached_prompt_tokens, Some(50));
+        assert_eq!(combined.estimated_cost_usd, Some(0.015));
+
+        // Merging a later token-only prompt result preserves earlier USD cost.
+        let mut merged = standard;
+        let prompt_usage = parse_acp_usage(&json!({
+            "usage": { "inputTokens": 1_000, "outputTokens": 250 }
+        }))
+        .expect("prompt usage should parse");
+        merge_acp_usage(&mut merged, prompt_usage);
+        assert_eq!(merged.prompt_tokens, 1_000);
+        assert_eq!(merged.completion_tokens, 250);
+        assert_eq!(merged.total_tokens, 1_250);
+        assert_eq!(merged.estimated_cost_usd, Some(0.042));
+
+        // Size-only payload carries no usage metrics.
+        assert!(parse_acp_usage(&json!({ "size": 200_000 })).is_none());
+    }
+
+    #[test]
+    fn acp_update_session_filtering_ignores_foreign_sessions() {
+        assert!(acp_update_matches_session(
+            &json!({ "sessionId": "acp-1", "update": {} }),
+            "acp-1"
+        ));
+        assert!(!acp_update_matches_session(
+            &json!({ "sessionId": "acp-foreign", "update": {} }),
+            "acp-1"
+        ));
+        assert!(acp_update_matches_session(
+            &json!({ "update": {} }),
+            "acp-1"
+        ));
+    }
+
+    #[test]
+    fn acp_unexpected_eof_error_includes_captured_stderr_tail() {
+        let mut tail = VecDeque::new();
+        assert_eq!(
+            format_acp_unexpected_eof_error(&tail),
+            "Antigravity ACP process exited unexpectedly."
+        );
+        push_stderr_tail(&mut tail, "fatal: missing runtime binary".to_owned());
+        push_stderr_tail(&mut tail, "stack backtrace".to_owned());
+        let msg = format_acp_unexpected_eof_error(&tail);
+        assert!(msg.contains("Antigravity ACP process exited unexpectedly. stderr:"));
+        assert!(msg.contains("fatal: missing runtime binary"));
+        assert!(msg.contains("stack backtrace"));
+    }
+
+    #[test]
+    fn tool_call_update_skips_redundant_tool_call_end_when_args_unchanged() {
+        // Initial publication when args first arrive.
+        assert!(should_publish_acp_tool_args(false, true, true, true, false));
+        // Non-terminal title-only progress update after args were already published: skip.
+        assert!(!should_publish_acp_tool_args(
+            true, true, false, true, false
+        ));
+        // Non-terminal update that mutates args: publish.
+        assert!(should_publish_acp_tool_args(true, true, true, false, false));
+        // Terminal update with no args published yet: publish.
+        assert!(should_publish_acp_tool_args(
+            false, false, false, false, true
+        ));
+        // Terminal update when args and name are unchanged: skip duplicate ToolCallEnd.
+        assert!(!should_publish_acp_tool_args(
+            true, true, false, false, true
+        ));
     }
 }

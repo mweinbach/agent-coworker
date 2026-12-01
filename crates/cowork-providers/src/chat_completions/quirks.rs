@@ -146,6 +146,7 @@ impl ProviderQuirks {
             }
             ProviderName::Minimax => {
                 quirks.max_tokens_field = MaxTokensField::MaxCompletionTokens;
+                quirks.supports_reasoning_effort = true;
                 quirks.split_inline_think_tags = true;
             }
             ProviderName::Lmstudio => {

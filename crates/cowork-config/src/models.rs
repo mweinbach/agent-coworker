@@ -719,7 +719,7 @@ pub fn reconcile_reasoning_provider_options(
 ) -> Option<Map<String, Value>> {
     let gated_keys: &[&str] = match provider {
         ProviderName::Openai => &["reasoningEffort", "reasoningSummary", "textVerbosity"],
-        ProviderName::CodexCli => &["reasoningSummary"],
+        ProviderName::CodexCli => &["reasoningEffort", "reasoningSummary"],
         ProviderName::Google => &["thinkingConfig"],
         ProviderName::Anthropic => &["thinking", "effort"],
         _ => &[],
@@ -1525,5 +1525,42 @@ mod tests {
             "anthropic:claude-opus-4-8"
         );
         assert_eq!(routing.preferred_child_model, "gpt-5.4");
+    }
+    #[test]
+    fn reconcile_clears_stale_codex_reasoning_effort_when_model_omits_it() {
+        let mut opts = Map::new();
+        opts.insert(
+            "codex-cli".into(),
+            serde_json::json!({
+                "reasoningEffort": "high",
+                "reasoningSummary": "detailed",
+                "textVerbosity": "medium"
+            }),
+        );
+        let mut non_reasoning_defaults = Map::new();
+        non_reasoning_defaults.insert("textVerbosity".into(), serde_json::json!("medium"));
+        let reconciled = reconcile_reasoning_provider_options(
+            &opts,
+            ProviderName::CodexCli,
+            &non_reasoning_defaults,
+        )
+        .expect("non-reasoning textVerbosity remains");
+        let section = reconciled["codex-cli"].as_object().unwrap();
+        assert!(!section.contains_key("reasoningEffort"));
+        assert!(!section.contains_key("reasoningSummary"));
+        assert_eq!(section["textVerbosity"], serde_json::json!("medium"));
+
+        // When the target model declares reasoningEffort, it is preserved.
+        let mut reasoning_defaults = Map::new();
+        reasoning_defaults.insert("reasoningEffort".into(), serde_json::json!("medium"));
+        let kept = reconcile_reasoning_provider_options(
+            &opts,
+            ProviderName::CodexCli,
+            &reasoning_defaults,
+        )
+        .unwrap();
+        let kept_section = kept["codex-cli"].as_object().unwrap();
+        assert_eq!(kept_section["reasoningEffort"], serde_json::json!("high"));
+        assert!(!kept_section.contains_key("reasoningSummary"));
     }
 }

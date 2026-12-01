@@ -17,6 +17,75 @@ use super::policy::from_codex_mcp_tool_name;
 
 const COMMAND_EXECUTION: &str = "commandExecution";
 const FILE_CHANGE: &str = "fileChange";
+/// Maximum bytes emitted in provisional streaming `ToolResult` previews so multi-MB command or
+/// file-change output streams stay O(1) per delta instead of O(n^2) cloning the entire history.
+/// Final `item/completed` results always emit the exact untruncated payload from Codex.
+const MAX_PROVISIONAL_OUTPUT_BYTES: usize = 32 * 1024;
+const PROVISIONAL_TRUNCATION_PREFIX: &str = "[... earlier output truncated ...]\n";
+
+#[derive(Debug, Default)]
+struct ProvisionalOutputBuffer {
+    text: String,
+    truncated: bool,
+}
+
+impl ProvisionalOutputBuffer {
+    fn push(&mut self, delta: &str) {
+        if delta.len() >= MAX_PROVISIONAL_OUTPUT_BYTES {
+            self.truncated = true;
+            self.text.clear();
+            self.text
+                .push_str(utf8_tail(delta, MAX_PROVISIONAL_OUTPUT_BYTES));
+            return;
+        }
+        self.text.push_str(delta);
+        if self.text.len() > MAX_PROVISIONAL_OUTPUT_BYTES {
+            self.truncated = true;
+            if self.text.len() > MAX_PROVISIONAL_OUTPUT_BYTES * 2 {
+                let start = utf8_tail_start(&self.text, MAX_PROVISIONAL_OUTPUT_BYTES);
+                self.text.drain(..start);
+            }
+        }
+    }
+
+    fn replace(&mut self, snapshot: &str) {
+        self.text.clear();
+        if snapshot.len() > MAX_PROVISIONAL_OUTPUT_BYTES {
+            self.truncated = true;
+            self.text
+                .push_str(utf8_tail(snapshot, MAX_PROVISIONAL_OUTPUT_BYTES));
+        } else {
+            self.truncated = false;
+            self.text.push_str(snapshot);
+        }
+    }
+
+    fn preview(&self) -> String {
+        if !self.truncated {
+            return self.text.clone();
+        }
+        let tail = utf8_tail(&self.text, MAX_PROVISIONAL_OUTPUT_BYTES);
+        let mut out = String::with_capacity(PROVISIONAL_TRUNCATION_PREFIX.len() + tail.len());
+        out.push_str(PROVISIONAL_TRUNCATION_PREFIX);
+        out.push_str(tail);
+        out
+    }
+}
+
+fn utf8_tail_start(s: &str, max_bytes: usize) -> usize {
+    if s.len() <= max_bytes {
+        return 0;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+fn utf8_tail(s: &str, max_bytes: usize) -> &str {
+    &s[utf8_tail_start(s, max_bytes)..]
+}
 
 /// Per-turn bookkeeping for native Codex tool items.
 #[derive(Debug, Default)]
@@ -24,8 +93,8 @@ pub struct CodexToolActivity {
     /// Item ids whose tool call was already surfaced (or whose output already streamed), so a
     /// late `item/started` never opens a second occurrence of the same tool.
     announced: HashSet<String>,
-    /// Output streamed so far per item by incremental delta notifications.
-    streamed_output: HashMap<String, String>,
+    /// Bounded provisional output streamed so far per item by incremental delta notifications.
+    streamed_output: HashMap<String, ProvisionalOutputBuffer>,
     /// Surfaced tool calls still awaiting their completed item, in start order: `(id, name)`.
     open: Vec<(String, String)>,
 }
@@ -111,27 +180,34 @@ impl CodexToolActivity {
                 };
                 let output = if method == "item/fileChange/patchUpdated" {
                     // A full patch snapshot replaces whatever streamed before.
-                    let mut merged = params
-                        .get("item")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Some(obj) = params.as_object() {
-                        merged.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
-                    }
-                    let output = file_change_output(&Value::Object(merged));
+                    let output = if params.get("item").and_then(Value::as_object).is_some() {
+                        let mut merged = params
+                            .get("item")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(obj) = params.as_object() {
+                            merged.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+                        }
+                        file_change_output(&Value::Object(merged))
+                    } else {
+                        file_change_output(params)
+                    };
                     if let Some(text) = output.as_str() {
-                        self.streamed_output.insert(id.to_owned(), text.to_owned());
+                        let buffer = self.streamed_output.entry(id.to_owned()).or_default();
+                        buffer.replace(text);
+                        Value::String(buffer.preview())
+                    } else {
+                        output
                     }
-                    output
                 } else {
                     let delta = ["delta", "diff", "patch", "summary"]
                         .iter()
                         .find_map(|key| params.get(*key).and_then(Value::as_str))
                         .unwrap_or("");
                     let buffer = self.streamed_output.entry(id.to_owned()).or_default();
-                    buffer.push_str(delta);
-                    Value::String(buffer.clone())
+                    buffer.push(delta);
+                    Value::String(buffer.preview())
                 };
                 self.announced.insert(id.to_owned());
                 // Provisional output (`preliminary: true` in TS); the completed item replaces it.
@@ -519,5 +595,63 @@ mod tests {
             "item/commandExecution/outputDelta",
             None
         ));
+    }
+
+    #[test]
+    fn provisional_output_is_bounded_while_completed_output_stays_exact() {
+        let mut activity = CodexToolActivity::new();
+        let mut events = Vec::new();
+        let chunk = "x".repeat(4096);
+        let total_chunks = 24; // 96 KiB > MAX_PROVISIONAL_OUTPUT_BYTES
+        for _ in 0..total_chunks {
+            activity.handle(
+                "item/commandExecution/outputDelta",
+                &json!({ "itemId": "c-big", "delta": chunk }),
+                "t1",
+                &mut |ev| events.push(ev),
+            );
+        }
+        let last_provisional = events
+            .last()
+            .and_then(|ev| match ev {
+                StreamEvent::ToolResult {
+                    result: Value::String(s),
+                    ..
+                } => Some(s.as_str()),
+                _ => None,
+            })
+            .expect("provisional string result");
+        assert!(last_provisional.starts_with(PROVISIONAL_TRUNCATION_PREFIX));
+        assert!(
+            last_provisional.len()
+                <= PROVISIONAL_TRUNCATION_PREFIX.len() + MAX_PROVISIONAL_OUTPUT_BYTES
+        );
+
+        let full_output = "x".repeat(4096 * total_chunks);
+        activity.handle(
+            "item/completed",
+            &json!({
+                "item": {
+                    "type": "commandExecution",
+                    "id": "c-big",
+                    "command": "cat big",
+                    "status": "completed",
+                    "aggregatedOutput": full_output
+                }
+            }),
+            "t1",
+            &mut |ev| events.push(ev),
+        );
+        let final_result = events
+            .last()
+            .and_then(|ev| match ev {
+                StreamEvent::ToolResult {
+                    result: Value::String(s),
+                    ..
+                } => Some(s.as_str()),
+                _ => None,
+            })
+            .expect("completed string result");
+        assert_eq!(final_result.len(), 4096 * total_chunks);
     }
 }

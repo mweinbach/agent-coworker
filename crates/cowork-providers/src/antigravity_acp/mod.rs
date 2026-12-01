@@ -118,12 +118,14 @@ pub(crate) async fn ensure_antigravity_acp_runtime_command(
     cowork_home_dir: &Path,
     env: &HashMap<String, String>,
     opts: &AntigravityAcpInstallOptions,
+    workspace_roots: &[PathBuf],
 ) -> Result<(String, Vec<String>), ProviderTransportError> {
     // Status resolution may execute a system `agy --version` probe; keep it off the async worker.
     let status = {
         let root = cowork_home_dir.to_path_buf();
         let env = env.clone();
-        tokio::task::spawn_blocking(move || resolve_antigravity_acp_status(&root, &env))
+        let roots = workspace_roots.to_vec();
+        tokio::task::spawn_blocking(move || resolve_antigravity_acp_status(&root, &env, &roots))
             .await
             .map_err(|e| {
                 ProviderTransportError::protocol(format!(
@@ -1014,16 +1016,6 @@ impl ProviderTransport for AntigravityAcpTransport {
             .unwrap_or_else(env_map_from_process);
         let cw_home = cowork_home(&env);
 
-        let (command, mut args) = match &self.command_override {
-            Some((cmd, a)) => (cmd.clone(), a.clone()),
-            None => {
-                let opts = self
-                    .install_options
-                    .clone()
-                    .unwrap_or_else(|| AntigravityAcpInstallOptions::from_env(&env));
-                ensure_antigravity_acp_runtime_command(&cw_home, &env, &opts).await?
-            }
-        };
         let cwd = request
             .provider_options
             .get("cwd")
@@ -1031,6 +1023,23 @@ impl ProviderTransport for AntigravityAcpTransport {
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let (command, mut args) = match &self.command_override {
+            Some((cmd, a)) => (cmd.clone(), a.clone()),
+            None => {
+                let opts = self
+                    .install_options
+                    .clone()
+                    .unwrap_or_else(|| AntigravityAcpInstallOptions::from_env(&env));
+                // The session's directory is a project: an `agy` inside it is not the user's.
+                ensure_antigravity_acp_runtime_command(
+                    &cw_home,
+                    &env,
+                    &opts,
+                    std::slice::from_ref(&cwd),
+                )
+                .await?
+            }
+        };
 
         let tools_disabled =
             self.disable_tools || request_disables_all_tools(&request.provider_options);

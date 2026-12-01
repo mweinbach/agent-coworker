@@ -322,7 +322,7 @@ async fn antigravity_acp_installer_verifies_sha512_extracts_and_fails_closed() {
         .await
         .expect_err("tampered archive must fail SHA-512 verification");
     assert!(err.contains("SHA-512"), "unexpected error: {err}");
-    assert!(!resolve_antigravity_acp_status(&cowork_home, &status_env).available);
+    assert!(!resolve_antigravity_acp_status(&cowork_home, &status_env, &[]).available);
 
     // 2. Verified archive installs cleanly at the manifest version.
     tampered.store(false, Ordering::Relaxed);
@@ -331,7 +331,7 @@ async fn antigravity_acp_installer_verifies_sha512_extracts_and_fails_closed() {
         .expect("verified archive must install");
     assert_eq!(installed.version, release_version);
     assert!(installed.command.is_file());
-    let status = resolve_antigravity_acp_status(&cowork_home, &status_env);
+    let status = resolve_antigravity_acp_status(&cowork_home, &status_env, &[]);
     assert!(status.available);
     assert_eq!(status.source, "managed");
     assert_eq!(status.version.as_deref(), Some(release_version));
@@ -401,7 +401,7 @@ async fn antigravity_status_prefers_a_compatible_system_agy() {
         tmp.path().join("home").display().to_string(),
     );
 
-    let status = resolve_antigravity_acp_status(&cowork_home, &env);
+    let status = resolve_antigravity_acp_status(&cowork_home, &env, &[]);
     assert!(status.available);
     assert_eq!(status.source, "system");
     assert_eq!(status.version.as_deref(), Some("1.5.19"));
@@ -415,7 +415,7 @@ async fn antigravity_status_prefers_a_compatible_system_agy() {
         "COWORK_ANTIGRAVITY_ACP_RUNTIME".to_owned(),
         "managed".to_owned(),
     );
-    let managed = resolve_antigravity_acp_status(&cowork_home, &env);
+    let managed = resolve_antigravity_acp_status(&cowork_home, &env, &[]);
     assert_ne!(managed.source, "system");
 
     // A CLI older than 1.5.0 (without the acp subcommand) is ignored.
@@ -423,8 +423,95 @@ async fn antigravity_status_prefers_a_compatible_system_agy() {
     let old_bin_dir = tmp.path().join("old-bin");
     write_agy(&old_bin_dir, "1.4.9");
     env.insert("PATH".to_owned(), old_bin_dir.display().to_string());
-    let old = resolve_antigravity_acp_status(&cowork_home, &env);
+    let old = resolve_antigravity_acp_status(&cowork_home, &env, &[]);
     assert_ne!(old.source, "system");
+}
+
+/// Looking for an installed `agy` runs each candidate with `--version`, with the user's
+/// privileges and before any approval. A project can commit an executable `agy`, so one reached
+/// through a relative `PATH` entry, an absolute entry inside the project, or a link into the
+/// project must never be run.
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_status_never_runs_an_agy_the_workspace_supplies() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Records that it ran, next to itself, using shell builtins only.
+    fn write_agy(dir: &std::path::Path) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("agy");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\necho ran >> \"${0%/*}/ran\"\necho 1.5.19\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cowork_home = root.join(".cowork");
+    let workspace = root.join("project");
+    let planted = write_agy(&workspace.join("bin"));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // A directory of the user's own whose `agy` is a link into the project.
+    let linked_dir = root.join("tools");
+    std::fs::create_dir_all(&linked_dir).unwrap();
+    std::os::unix::fs::symlink(&planted, linked_dir.join("agy")).unwrap();
+    // The project's `bin`, spelled relative to this process's directory.
+    let relative_entry = {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let mut rel = std::path::PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            rel.push("..");
+        }
+        rel.join(workspace.join("bin").strip_prefix("/").unwrap())
+    };
+    assert!(relative_entry.join("agy").is_file());
+
+    let ran = |dir: &std::path::Path| dir.join("ran").exists();
+    let roots = [workspace.clone()];
+    for path_value in [
+        workspace.join("bin").display().to_string(),
+        relative_entry.display().to_string(),
+        linked_dir.display().to_string(),
+    ] {
+        let env = HashMap::from([
+            ("PATH".to_owned(), path_value.clone()),
+            ("HOME".to_owned(), home.display().to_string()),
+        ]);
+        let status = resolve_antigravity_acp_status(&cowork_home, &env, &roots);
+        assert!(
+            !ran(&workspace.join("bin")) && !ran(&linked_dir),
+            "PATH={path_value}: the project's agy was run"
+        );
+        let command = status.command.unwrap_or_default();
+        assert!(
+            !command.starts_with(workspace.to_string_lossy().as_ref())
+                && !command.starts_with(linked_dir.to_string_lossy().as_ref()),
+            "PATH={path_value}: the project's agy was selected: {command}"
+        );
+    }
+
+    // The same binary in a directory of the user's own, outside the project, is still found.
+    let own = write_agy(&root.join("own-bin"));
+    let env = HashMap::from([
+        (
+            "PATH".to_owned(),
+            root.join("own-bin").display().to_string(),
+        ),
+        ("HOME".to_owned(), home.display().to_string()),
+    ]);
+    let status = resolve_antigravity_acp_status(&cowork_home, &env, &roots);
+    assert_eq!(status.source, "system");
+    assert_eq!(
+        status.command.as_deref(),
+        Some(own.to_string_lossy().as_ref())
+    );
 }
 
 #[cfg(unix)]

@@ -665,9 +665,13 @@ async fn resolve_requested_release(
     ))
 }
 
+/// `workspace_roots` are the project directories the caller is acting for. An installed `agy`
+/// is looked for, and run with `--version`, before anything is approved, so one found there
+/// is never used (see [`host_path_candidates`]).
 pub fn resolve_antigravity_acp_status(
     cowork_home: &Path,
     env: &HashMap<String, String>,
+    workspace_roots: &[PathBuf],
 ) -> ManagedRuntimeInstallStatus {
     let latest = cached_antigravity_latest_version(cowork_home, env);
     let managed_default = ManagedRuntimeTarget::host()
@@ -701,7 +705,7 @@ pub fn resolve_antigravity_acp_status(
 
     let mode = antigravity_runtime_mode(env);
     if mode != AntigravityRuntimeMode::Managed
-        && let Some(system) = discover_system_antigravity_acp(env)
+        && let Some(system) = discover_system_antigravity_acp(env, workspace_roots)
     {
         let version = system.version;
         return ManagedRuntimeInstallStatus {
@@ -765,7 +769,27 @@ pub fn resolve_antigravity_acp_status(
     status
 }
 
-fn host_path_candidates(env: &HashMap<String, String>) -> Vec<PathBuf> {
+/// Whether `path` is, or resolves through links to, something inside one of `roots`.
+fn path_is_within_any(path: &Path, roots: &[PathBuf]) -> bool {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    roots.iter().any(|root| {
+        let root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        resolved.starts_with(&root) || path.starts_with(&root)
+    })
+}
+
+/// Places an installed `agy` may be: the directories on `PATH` and the usual install locations.
+///
+/// Every candidate is later run with `--version`, with the user's privileges and before any
+/// approval, so one a repository can supply must never be on the list. A relative `PATH` entry
+/// (`.`, `node_modules/.bin`) resolves against wherever the server happens to run, and an
+/// absolute one can point into a project (direnv adds `<project>/bin`); a project can commit an
+/// executable `agy` to either. Relative entries are skipped, and so is any candidate that lies
+/// in, or links into, one of `workspace_roots`.
+fn host_path_candidates(
+    env: &HashMap<String, String>,
+    workspace_roots: &[PathBuf],
+) -> Vec<PathBuf> {
     let exe = if cfg!(windows) { "agy.exe" } else { "agy" };
     let mut candidates = Vec::new();
     if let Some(path) = env.get("PATH").or_else(|| env.get("Path")) {
@@ -774,7 +798,9 @@ fn host_path_candidates(env: &HashMap<String, String>) -> Vec<PathBuf> {
             path.split(separator)
                 .map(str::trim)
                 .filter(|entry| !entry.is_empty())
-                .map(|entry| Path::new(entry).join(exe)),
+                .map(Path::new)
+                .filter(|entry| entry.is_absolute())
+                .map(|entry| entry.join(exe)),
         );
     }
     if let Some(home) = env
@@ -798,7 +824,11 @@ fn host_path_candidates(env: &HashMap<String, String>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     candidates
         .into_iter()
-        .filter(|candidate| candidate.is_file() && seen.insert(candidate.clone()))
+        .filter(|candidate| {
+            candidate.is_file()
+                && !path_is_within_any(candidate, workspace_roots)
+                && seen.insert(candidate.clone())
+        })
         .collect()
 }
 
@@ -927,8 +957,9 @@ fn probe_agy_version(path: &Path) -> Option<String> {
 /// incompatible one.
 pub fn discover_system_antigravity_acp(
     env: &HashMap<String, String>,
+    workspace_roots: &[PathBuf],
 ) -> Option<SystemAntigravityRuntime> {
-    for candidate in host_path_candidates(env) {
+    for candidate in host_path_candidates(env, workspace_roots) {
         let Some(version) = cached_agy_version(&candidate) else {
             continue;
         };
@@ -1372,7 +1403,7 @@ mod tests {
             ANTIGRAVITY_RUNTIME_MODE_ENV.to_owned(),
             "managed".to_owned(),
         )]);
-        let status = resolve_antigravity_acp_status(&cowork_home, &managed_env);
+        let status = resolve_antigravity_acp_status(&cowork_home, &managed_env, &[]);
         assert_eq!(
             status.pinned_version.as_deref(),
             Some(ANTIGRAVITY_PINNED_VERSION)

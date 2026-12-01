@@ -5,11 +5,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildCargoPackagerEnv,
+  buildDesktopCargoArgs,
+  buildDesktopResourcesArgs,
   buildPackagerConfig,
   loadPackagerBaseConfig,
   parsePackageCliArgs,
   prepareMacSigningEnv,
   resolveCargoBuildEnv,
+  resolveDesktopBinariesDir,
   resolveMacArchiveNames,
   resolvePackageVersion,
   resolvePlatformKey,
@@ -58,6 +61,7 @@ import {
   verifyWindowsReleaseOutputs,
   writeLegacyWindowsChannelFilesForDir,
 } from "../scripts/legacy_windows_updater";
+import { parseFlagValue, resolveBuildTarget } from "../scripts/releaseBuildUtils";
 import { hostPlatform } from "../src/platform/host";
 import { scratchRoots } from "../src/platform/scratchRoots";
 import { buildSidecarManifest, resolveStagedBinariesDir } from "../src/platform/sidecar";
@@ -126,6 +130,95 @@ describe("desktop_rune_package CLI and build config helpers", () => {
     expect(() =>
       parsePackageCliArgs(["--formats", "invalid-format"], {}, "darwin", "arm64"),
     ).toThrow(/Unsupported package format/);
+  });
+
+  test("supports --flag=value and --flag value forms and unifies desktop+sidecar release Cargo args", () => {
+    expect(parseFlagValue(["--platform=darwin", "--arch=x64"], "--platform")).toBe("darwin");
+    expect(parseFlagValue(["--platform", "darwin", "--arch", "x64"], "--arch")).toBe("x64");
+    expect(() => parseFlagValue(["--platform="], "--platform")).toThrow(/Missing value/);
+    expect(resolveBuildTarget(["--platform=darwin", "--arch=x64"], {})).toEqual({
+      platform: "darwin",
+      arch: "x64",
+    });
+    expect(resolveBuildTarget([], {}, "win32", "arm64")).toEqual({
+      platform: "win32",
+      arch: "arm64",
+    });
+
+    expect(
+      resolveDesktopBinariesDir({
+        root: repoRoot,
+        cargoTargetDir: path.join(repoRoot, "target"),
+        rustTarget: "aarch64-apple-darwin",
+      }),
+    ).toBe(path.join(repoRoot, "target", "aarch64-apple-darwin", "release"));
+    expect(
+      resolveDesktopBinariesDir({
+        root: repoRoot,
+        cargoTargetDir: path.join(repoRoot, "target"),
+        rustTarget: "aarch64-apple-darwin",
+        binariesDir: "custom/bin",
+      }),
+    ).toBe(path.resolve(repoRoot, "custom/bin"));
+
+    expect(
+      buildDesktopCargoArgs({
+        rustTarget: "x86_64-unknown-linux-gnu",
+        includeServerSidecar: true,
+      }),
+    ).toEqual([
+      "cargo",
+      "build",
+      "-p",
+      "cowork-desktop",
+      "-p",
+      "cowork-server",
+      "--bin",
+      "cowork-desktop",
+      "--bin",
+      "cowork-server",
+      "--release",
+      "--locked",
+      "--target",
+      "x86_64-unknown-linux-gnu",
+    ]);
+
+    expect(
+      buildDesktopCargoArgs({
+        rustTarget: "x86_64-unknown-linux-gnu",
+        includeServerSidecar: false,
+      }),
+    ).toEqual([
+      "cargo",
+      "build",
+      "-p",
+      "cowork-desktop",
+      "--bin",
+      "cowork-desktop",
+      "--release",
+      "--locked",
+      "--target",
+      "x86_64-unknown-linux-gnu",
+    ]);
+
+    expect(
+      buildDesktopResourcesArgs({
+        root: repoRoot,
+        platform: "darwin",
+        arch: "x64",
+        prebuiltSidecarPath: "/tmp/cowork-server",
+      }),
+    ).toEqual([
+      "bun",
+      "run",
+      path.join(repoRoot, "scripts", "build_desktop_resources.ts"),
+      "--platform",
+      "darwin",
+      "--arch",
+      "x64",
+      "--sidecar-binary",
+      "/tmp/cowork-server",
+    ]);
   });
 
   test("resolves platform keys, updater payload descriptors, and mac archive names", () => {

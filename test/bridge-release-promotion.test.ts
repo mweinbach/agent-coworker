@@ -54,10 +54,17 @@ import { scratchRoots } from "../src/platform/scratchRoots";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 // Compile the Rust persistence continuity test binary at suite load, outside
-// Bun's per-test timeout (matching `test/helpers/rustServerHarness.ts`). Cold
-// `cowork-desktop` builds compile Rune's `opt-level = 3` dependency graph and
-// routinely exceed a 120s per-test timeout on hosted CI runners.
+// Bun's per-test timeout (matching `test/helpers/rustServerHarness.ts`). When
+// invoked through the full `bun run test` runner, reuse the prebuilt binary
+// compiled with workspace-unified features to avoid redundant Cargo builds.
 function buildBridgeContinuityTestBinary(): string {
+  const prebuilt = process.env.COWORK_TEST_BRIDGE_CONTINUITY_BINARY?.trim();
+  if (prebuilt) {
+    const resolved = path.isAbsolute(prebuilt) ? prebuilt : path.resolve(repoRoot, prebuilt);
+    if (existsSync(resolved)) {
+      return resolved;
+    }
+  }
   const args = [
     "test",
     "-p",

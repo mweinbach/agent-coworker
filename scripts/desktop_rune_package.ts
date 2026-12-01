@@ -992,10 +992,13 @@ async function findWindowsSigntool(env: NodeJS.ProcessEnv): Promise<string> {
   if (fromPath) return fromPath;
   const kitRoot = "C:\\Program Files (x86)\\Windows Kits\\10\\bin";
   if (await pathExists(kitRoot)) {
+    const archDirs = hostArch() === "arm64" ? ["arm64", "x64"] : ["x64"];
     const versions = (await fs.readdir(kitRoot)).sort().reverse();
     for (const ver of versions) {
-      const candidate = path.join(kitRoot, ver, "x64", "signtool.exe");
-      if (await pathExists(candidate)) return candidate;
+      for (const archDir of archDirs) {
+        const candidate = path.join(kitRoot, ver, archDir, "signtool.exe");
+        if (await pathExists(candidate)) return candidate;
+      }
     }
   }
   throw new Error("Windows signtool.exe not found on PATH or in Windows Kits 10.");
@@ -1147,6 +1150,74 @@ async function signUpdaterPayloadWithMinisign(params: {
   return signature;
 }
 
+export function resolveDesktopBinariesDir(params: {
+  root: string;
+  cargoTargetDir: string;
+  rustTarget: string;
+  binariesDir?: string;
+}): string {
+  return params.binariesDir
+    ? path.resolve(params.root, params.binariesDir)
+    : path.join(params.cargoTargetDir, params.rustTarget, "release");
+}
+
+export function buildDesktopCargoArgs(params: {
+  rustTarget: string;
+  includeServerSidecar: boolean;
+}): string[] {
+  if (params.includeServerSidecar) {
+    return [
+      "cargo",
+      "build",
+      "-p",
+      "cowork-desktop",
+      "-p",
+      "cowork-server",
+      "--bin",
+      "cowork-desktop",
+      "--bin",
+      "cowork-server",
+      "--release",
+      "--locked",
+      "--target",
+      params.rustTarget,
+    ];
+  }
+  return [
+    "cargo",
+    "build",
+    "-p",
+    "cowork-desktop",
+    "--bin",
+    "cowork-desktop",
+    "--release",
+    "--locked",
+    "--target",
+    params.rustTarget,
+  ];
+}
+
+export function buildDesktopResourcesArgs(params: {
+  root: string;
+  platform: NodeJS.Platform;
+  arch: string;
+  prebuiltSidecarPath?: string;
+}): string[] {
+  const args = [
+    "bun",
+    "run",
+    path.join(params.root, "scripts", "build_desktop_resources.ts"),
+    "--platform",
+    params.platform,
+    "--arch",
+    params.arch,
+  ];
+  if (params.prebuiltSidecarPath) {
+    args.push("--sidecar-binary", params.prebuiltSidecarPath);
+  }
+  return args;
+}
+
 export async function runRunePackage(
   options: { root?: string; argv?: readonly string[]; env?: NodeJS.ProcessEnv } = {},
 ) {
@@ -1166,16 +1237,17 @@ export async function runRunePackage(
   const version = await resolvePackageVersion(root, cli.version, env);
   const rustTarget = resolveRustCompileTarget(cli.platform, cli.arch);
   const platformKey = resolvePlatformKey(cli.platform, cli.arch);
-  const isCrossArch = cli.arch !== currentHostArch || cli.forceCargoTarget;
+  const isCrossArch = cli.arch !== currentHostArch;
   const cargoTargetDir = env.CARGO_TARGET_DIR?.trim()
     ? path.resolve(root, env.CARGO_TARGET_DIR.trim())
     : path.join(root, "target");
 
-  const binariesDir = cli.binariesDir
-    ? path.resolve(root, cli.binariesDir)
-    : isCrossArch
-      ? path.join(cargoTargetDir, rustTarget, "release")
-      : path.join(cargoTargetDir, "release");
+  const binariesDir = resolveDesktopBinariesDir({
+    root,
+    cargoTargetDir,
+    rustTarget,
+    binariesDir: cli.binariesDir,
+  });
 
   const workDir = cli.outDir
     ? path.resolve(root, cli.outDir)
@@ -1195,18 +1267,38 @@ export async function runRunePackage(
     updaterPublicKey: buildEnv.COWORK_UPDATER_PUBKEY,
   });
 
+  const includeServerSidecar = !cli.skipResources;
+  let prebuiltSidecarPath: string | undefined;
   if (!cli.skipBuild) {
-    const cargoArgs = ["cargo", "build", "-p", "cowork-desktop", "--release"];
     if (isCrossArch) {
       await runCommand(["rustup", "target", "add", rustTarget], { cwd: root, env: buildEnv });
-      cargoArgs.push("--target", rustTarget);
     }
-    console.log(`[package] Building cowork-desktop (${rustTarget}, v${version})...`);
+    const cargoArgs = buildDesktopCargoArgs({ rustTarget, includeServerSidecar });
+    console.log(
+      `[package] Building ${includeServerSidecar ? "cowork-desktop + cowork-server" : "cowork-desktop"} (${rustTarget}, v${version})...`,
+    );
     await runCommand(cargoArgs, { cwd: root, env: buildEnv });
+    if (includeServerSidecar) {
+      const sidecarBinName = cli.platform === "win32" ? "cowork-server.exe" : "cowork-server";
+      const builtSidecarPath = path.join(cargoTargetDir, rustTarget, "release", sidecarBinName);
+      if (!(await pathExists(builtSidecarPath))) {
+        throw new Error(`Missing built cowork-server sidecar binary at ${builtSidecarPath}.`);
+      }
+      prebuiltSidecarPath = builtSidecarPath;
+    }
   }
 
   const mainBinName = cli.platform === "win32" ? "cowork-desktop.exe" : "cowork-desktop";
-  const mainBinPath = path.join(binariesDir, mainBinName);
+  let effectiveBinariesDir = binariesDir;
+  let mainBinPath = path.join(effectiveBinariesDir, mainBinName);
+  if (cli.skipBuild && !cli.binariesDir && !(await pathExists(mainBinPath))) {
+    const legacyNativeDir = path.join(cargoTargetDir, "release");
+    const legacyMainBinPath = path.join(legacyNativeDir, mainBinName);
+    if (await pathExists(legacyMainBinPath)) {
+      effectiveBinariesDir = legacyNativeDir;
+      mainBinPath = legacyMainBinPath;
+    }
+  }
   if (!(await pathExists(mainBinPath))) {
     throw new Error(`Missing built cowork-desktop binary at ${mainBinPath}.`);
   }
@@ -1214,13 +1306,12 @@ export async function runRunePackage(
   if (!cli.skipResources) {
     console.log(`[package] Staging runtime resources (${cli.platform}/${cli.arch})...`);
     await runCommand(
-      [
-        "bun",
-        "run",
-        path.join(root, "scripts", "build_desktop_resources.ts"),
-        `--platform=${cli.platform}`,
-        `--arch=${cli.arch}`,
-      ],
+      buildDesktopResourcesArgs({
+        root,
+        platform: cli.platform,
+        arch: cli.arch,
+        prebuiltSidecarPath,
+      }),
       { cwd: root, env: buildEnv },
     );
   }
@@ -1274,7 +1365,7 @@ export async function runRunePackage(
       }
     }
 
-    let packagerBinariesDir = binariesDir;
+    let packagerBinariesDir = effectiveBinariesDir;
     if (cli.platform === "darwin") {
       // Stage the compiled Rust binary under the historical macOS executable name
       // (`Cowork`) so cargo-packager emits `Cowork.app/Contents/MacOS/Cowork`
@@ -1339,45 +1430,68 @@ export async function runRunePackage(
       const appPath = path.join(outDir, "Cowork.app");
       const names = resolveMacArchiveNames(normArch, version);
       const dmgPath = path.join(outDir, names.dmgName);
+      const zipPath = path.join(outDir, names.zipName);
+      const tarGzPath = path.join(outDir, names.updaterTarGzName);
 
-      if (await pathExists(dmgPath)) {
-        if (!cli.skipSign && !cli.skipNotarize && macSigning.hasNotarizeCredentials) {
-          await notarizeAndStapleDmg(dmgPath, macSigning.env);
-        }
+      const hasDmg = await pathExists(dmgPath);
+      const hasApp = await pathExists(appPath);
+
+      const dmgTask =
+        hasDmg && !cli.skipSign && !cli.skipNotarize && macSigning.hasNotarizeCredentials
+          ? notarizeAndStapleDmg(dmgPath, macSigning.env)
+          : Promise.resolve();
+
+      const zipAndChannelTask = hasApp
+        ? (async () => {
+            await runCommand(
+              ["ditto", "-c", "-k", "--keepParent", "--sequesterRsrc", appPath, zipPath],
+              { cwd: outDir },
+            );
+            const channelPath = path.join(outDir, LEGACY_MAC_CHANNEL_FILENAME);
+            const { metadata: legacyMacMetadata } = await writeLegacyMacChannelFile({
+              version,
+              zipPaths: [zipPath],
+              outPath: channelPath,
+              requiredArches: [normArch],
+            });
+            return { channelPath, legacyMacMetadata };
+          })()
+        : Promise.resolve(null);
+
+      const tarTask = hasApp
+        ? runCommand(["tar", "-czf", tarGzPath, "-C", outDir, "Cowork.app"], {
+            cwd: outDir,
+            env: { ...process.env, COPYFILE_DISABLE: "1" },
+          })
+        : Promise.resolve();
+
+      const [dmgSettled, zipAndChannelSettled, tarSettled] = await Promise.allSettled([
+        dmgTask,
+        zipAndChannelTask,
+        tarTask,
+      ]);
+      if (dmgSettled.status === "rejected") throw dmgSettled.reason;
+      if (zipAndChannelSettled.status === "rejected") throw zipAndChannelSettled.reason;
+      if (tarSettled.status === "rejected") throw tarSettled.reason;
+      const zipAndChannelResult = zipAndChannelSettled.value;
+
+      if (hasDmg) {
         artifacts.push(dmgPath);
       }
 
-      if (await pathExists(appPath)) {
-        artifacts.push(appPath);
-        const zipPath = path.join(outDir, names.zipName);
-        await runCommand(
-          ["ditto", "-c", "-k", "--keepParent", "--sequesterRsrc", appPath, zipPath],
-          { cwd: outDir },
-        );
-        artifacts.push(zipPath);
-
-        const tarGzPath = path.join(outDir, names.updaterTarGzName);
-        await runCommand(["tar", "-czf", tarGzPath, "-C", outDir, "Cowork.app"], {
-          cwd: outDir,
-          env: { ...process.env, COPYFILE_DISABLE: "1" },
-        });
-        artifacts.push(tarGzPath);
-
-        legacyMacChannelPath = path.join(outDir, LEGACY_MAC_CHANNEL_FILENAME);
-        const { metadata: legacyMacMetadata } = await writeLegacyMacChannelFile({
-          version,
-          zipPaths: [zipPath],
-          outPath: legacyMacChannelPath,
-          requiredArches: [normArch],
-        });
-        artifacts.push(legacyMacChannelPath);
-        const primaryZipEntry = legacyMacMetadata.files[0];
-        if (primaryZipEntry) {
-          legacyMacZipSummary = {
-            fileName: primaryZipEntry.url,
-            sha512: primaryZipEntry.sha512,
-            size: primaryZipEntry.size,
-          };
+      if (hasApp) {
+        artifacts.push(appPath, zipPath, tarGzPath);
+        if (zipAndChannelResult) {
+          legacyMacChannelPath = zipAndChannelResult.channelPath;
+          artifacts.push(legacyMacChannelPath);
+          const primaryZipEntry = zipAndChannelResult.legacyMacMetadata.files[0];
+          if (primaryZipEntry) {
+            legacyMacZipSummary = {
+              fileName: primaryZipEntry.url,
+              sha512: primaryZipEntry.sha512,
+              size: primaryZipEntry.size,
+            };
+          }
         }
 
         const shouldVerifyMacSign = !cli.skipSign && Boolean(macSigning.signingIdentity);
@@ -1391,7 +1505,7 @@ export async function runRunePackage(
           requireNotarized: shouldVerifyMacNotarize,
           requireUpdaterTarGz: true,
           requireDmg: cli.formats.includes("dmg"),
-          verifyLatestMacYmlPath: legacyMacChannelPath,
+          verifyLatestMacYmlPath: legacyMacChannelPath ?? undefined,
         });
       }
     } else if (cli.platform === "win32") {

@@ -17,7 +17,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 use url::Url;
 
-use crate::client::{ClientHandler, ConnectOptions, McpConnection};
+use crate::client::{ClientHandler, ConnectOptions, ListedTool, McpConnection};
 use crate::oauth::refresh_oauth_access_token;
 use crate::protocol::{METHOD_NOT_FOUND, RpcError};
 use crate::registry::resolve_target_mcp_server;
@@ -1538,7 +1538,7 @@ impl RpcTransport for StreamableHttpTransport {
 pub(crate) struct ServerConnectionBundle {
     pub server_name: String,
     pub invoker: Arc<dyn McpToolInvoker>,
-    pub raw_tools: Vec<(String, String, Value)>,
+    pub raw_tools: Vec<ListedTool>,
 }
 
 pub(crate) async fn connect_single_server_with_retries(
@@ -1635,12 +1635,10 @@ async fn connect_and_list_once(
     .await?;
     let raw_tools = listed
         .into_iter()
-        .map(|tool| {
-            (
-                tool.name,
-                truncate_mcp_description(&tool.description),
-                normalize_mcp_json_schema(&tool.input_schema, true),
-            )
+        .map(|mut tool| {
+            tool.description = truncate_mcp_description(&tool.description);
+            tool.input_schema = normalize_mcp_json_schema(&tool.input_schema, true);
+            tool
         })
         .collect();
     Ok(ServerConnectionBundle {
@@ -1656,8 +1654,8 @@ pub(crate) fn assign_collision_safe_tool_names(
     let mut used = BTreeSet::new();
     let mut out = Vec::new();
     for bundle in bundles {
-        for (raw_name, description, schema) in &bundle.raw_tools {
-            let base = build_mcp_tool_name(&bundle.server_name, raw_name);
+        for tool in &bundle.raw_tools {
+            let base = build_mcp_tool_name(&bundle.server_name, &tool.name);
             let mut candidate = base.clone();
             let mut suffix = 2usize;
             while !used.insert(candidate.clone()) {
@@ -1667,9 +1665,12 @@ pub(crate) fn assign_collision_safe_tool_names(
             out.push(LoadedMcpTool {
                 qualified_name: candidate,
                 server_name: bundle.server_name.clone(),
-                raw_tool_name: raw_name.clone(),
-                description: description.clone(),
-                input_schema: schema.clone(),
+                raw_tool_name: tool.name.clone(),
+                title: tool.title.clone(),
+                description: tool.description.clone(),
+                input_schema: tool.input_schema.clone(),
+                output_schema: tool.output_schema.clone(),
+                annotations: tool.annotations.clone(),
                 invoker: Arc::clone(&bundle.invoker),
             });
         }
@@ -1782,12 +1783,12 @@ pub async fn validate_mcp_server_with_env(
             let tools: Vec<McpValidatedToolSummary> = bundle
                 .raw_tools
                 .iter()
-                .map(|(n, desc, _)| McpValidatedToolSummary {
-                    name: n.clone(),
-                    description: if desc.is_empty() {
+                .map(|tool| McpValidatedToolSummary {
+                    name: tool.name.clone(),
+                    description: if tool.description.is_empty() {
                         None
                     } else {
-                        Some(desc.clone())
+                        Some(tool.description.clone())
                     },
                 })
                 .collect();

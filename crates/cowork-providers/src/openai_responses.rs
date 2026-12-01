@@ -608,6 +608,41 @@ fn read_provider_opt<'a>(opts: &'a Map<String, Value>, key: &str) -> Option<&'a 
         .or_else(|| opts.get(key))
 }
 
+/// Normalizes `providerOptions.openai.responseFormat` into an OpenAI Responses `text.format` object.
+///
+/// Accepts already-typed Responses formats (`{"type": "text" | "json_object" | "json_schema"}`),
+/// Chat-Completions-style `{"type": "json_schema", "json_schema": {...}}`, or a bare JSON schema
+/// object (matching Gemini's `responseFormat` option).
+fn openai_text_format(raw: &Value) -> Option<Value> {
+    let obj = raw.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    match obj.get("type").and_then(Value::as_str) {
+        Some("text" | "json_object") => Some(Value::Object(obj.clone())),
+        Some("json_schema") => {
+            if let Some(nested) = obj.get("json_schema").and_then(Value::as_object)
+                && !obj.contains_key("schema")
+            {
+                let mut flat = nested.clone();
+                flat.insert("type".to_string(), Value::String("json_schema".to_string()));
+                flat.entry("name".to_string())
+                    .or_insert_with(|| Value::String("response".to_string()));
+                return Some(Value::Object(flat));
+            }
+            let mut copy = obj.clone();
+            copy.entry("name".to_string())
+                .or_insert_with(|| Value::String("response".to_string()));
+            Some(Value::Object(copy))
+        }
+        _ => Some(json!({
+            "type": "json_schema",
+            "name": "response",
+            "schema": Value::Object(obj.clone()),
+        })),
+    }
+}
+
 fn build_openai_responses_payload(
     model_id: &str,
     system_prompt: &str,
@@ -738,10 +773,24 @@ fn build_openai_responses_payload(
         body.insert("include".to_string(), json!(include_list));
     }
 
+    let mut text_obj = Map::new();
     if let Some(verbosity) =
         read_provider_opt(provider_options, "textVerbosity").and_then(Value::as_str)
     {
-        body.insert("text".to_string(), json!({ "verbosity": verbosity }));
+        text_obj.insert(
+            "verbosity".to_string(),
+            Value::String(verbosity.to_string()),
+        );
+    }
+    if let Some(format) = read_provider_opt(provider_options, "responseFormat")
+        .or_else(|| read_provider_opt(provider_options, "response_format"))
+        .filter(|v| !v.is_null())
+        .and_then(openai_text_format)
+    {
+        text_obj.insert("format".to_string(), format);
+    }
+    if !text_obj.is_empty() {
+        body.insert("text".to_string(), Value::Object(text_obj));
     }
 
     // Prompt cache migration: Astra replaces `prompt_cache_retention` with `prompt_cache_options.ttl: "30m"`.
@@ -763,6 +812,19 @@ fn build_openai_responses_payload(
         && let Some(cache_opts) = read_provider_opt(provider_options, "prompt_cache_options")
     {
         body.insert("prompt_cache_options".to_string(), cache_opts.clone());
+    }
+
+    if !body.contains_key("prompt_cache_key")
+        && let Some(cache_key) = read_provider_opt(provider_options, "promptCacheKey")
+            .or_else(|| read_provider_opt(provider_options, "prompt_cache_key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        body.insert(
+            "prompt_cache_key".to_string(),
+            Value::String(cache_key.to_string()),
+        );
     }
 
     // Service tier: Astra with EU data residency does not support `fast` or `priority`.
@@ -2302,5 +2364,66 @@ impl OpenAiStreamState {
             raw_events: self.raw_events,
             model_usages: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod payload_options_tests {
+    use super::*;
+
+    #[test]
+    fn response_format_and_prompt_cache_key_map_onto_responses_payload() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "answer": { "type": "string" } },
+            "required": ["answer"]
+        });
+        let mut opts = Map::new();
+        opts.insert(
+            "openai".to_string(),
+            json!({
+                "textVerbosity": "low",
+                "responseFormat": schema,
+                "promptCacheKey": "session-key-42",
+            }),
+        );
+
+        let payload = build_openai_responses_payload("gpt-5.4", "sys", &[], &[], &[], &opts, None);
+        assert_eq!(payload["text"]["verbosity"], json!("low"));
+        assert_eq!(
+            payload["text"]["format"],
+            json!({
+                "type": "json_schema",
+                "name": "response",
+                "schema": schema,
+            })
+        );
+        assert_eq!(payload["prompt_cache_key"], json!("session-key-42"));
+
+        // Already-typed `json_schema` passes through untouched.
+        let mut typed_opts = Map::new();
+        typed_opts.insert(
+            "openai".to_string(),
+            json!({
+                "responseFormat": {
+                    "type": "json_schema",
+                    "name": "my_schema",
+                    "strict": true,
+                    "schema": schema,
+                }
+            }),
+        );
+        let typed_payload =
+            build_openai_responses_payload("gpt-5.4", "sys", &[], &[], &[], &typed_opts, None);
+        assert_eq!(
+            typed_payload["text"]["format"],
+            json!({
+                "type": "json_schema",
+                "name": "my_schema",
+                "strict": true,
+                "schema": schema,
+            })
+        );
+        assert!(typed_payload.get("prompt_cache_key").is_none());
     }
 }

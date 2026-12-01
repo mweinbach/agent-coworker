@@ -207,20 +207,6 @@ fn mcp_server_allowed_for_context(ctx: &ToolExecutionContext, server_name: &str)
 const READ_ONLY_MCP_DENIED: &str =
     "MCP tool calls are blocked because this session is running in read-only mode.";
 
-fn filter_mcp_tools_for_context(
-    tools: &[LoadedMcpTool],
-    ctx: &ToolExecutionContext,
-) -> Vec<LoadedMcpTool> {
-    if !mcp_access_enabled(ctx) {
-        return Vec::new();
-    }
-    tools
-        .iter()
-        .filter(|t| mcp_server_allowed_for_context(ctx, &t.server_name))
-        .cloned()
-        .collect()
-}
-
 /// Standard-mode `toolSearch` backed by `WorkspaceMcpToolCache`.
 pub struct McpToolSearchTool;
 
@@ -295,20 +281,32 @@ impl BuiltinTool for McpToolSearchTool {
         if ctx.is_cancelled() {
             return Err(ToolError::Execution("MCP tool search aborted.".to_owned()));
         }
-        let ctx_clone = ctx.clone();
+        let read_only_role = ctx.read_only_role;
+        let allowed_mcp_servers = ctx.allowed_mcp_servers.clone();
+        let access_enabled = mcp_access_enabled(ctx);
         let query_owned = query.to_owned();
         // `with_tools` may connect MCP servers first; a Stop must not wait for that. Dropping
         // the call is safe: its generation lease and connection refs release on drop.
         let search = cache.with_tools(cfg, &ctx.env, &ctx.session_id, move |tools, errors| {
-            let filtered = filter_mcp_tools_for_context(tools, &ctx_clone);
-            let searchable: Vec<SearchableToolEntry> = filtered
-                .into_iter()
-                .map(|t| SearchableToolEntry {
-                    name: t.qualified_name,
-                    description: t.description,
-                    input_schema: t.input_schema,
-                })
-                .collect();
+            let searchable: Vec<SearchableToolEntry> = if access_enabled {
+                tools
+                    .iter()
+                    .filter(|t| {
+                        mcp_server_allowed(
+                            read_only_role,
+                            allowed_mcp_servers.as_ref(),
+                            &t.server_name,
+                        )
+                    })
+                    .map(|t| SearchableToolEntry {
+                        name: t.qualified_name.clone(),
+                        description: t.description.clone(),
+                        input_schema: t.input_schema.clone(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let errs = errors.to_vec();
             Box::pin(async move {
                 let (v, _) =
@@ -398,14 +396,27 @@ impl BuiltinTool for McpCallTool {
         }
         let cancel_rx = ctx.cancel_rx.clone();
         let mcp_ctx = crate::mcp_host::session_mcp_context(ctx);
-        let ctx_clone = ctx.clone();
+        let read_only_role = ctx.read_only_role;
+        let allowed_mcp_servers = ctx.allowed_mcp_servers.clone();
+        let access_enabled = mcp_access_enabled(ctx);
         let target_clone = target_tool.clone();
-        let res = cache
+        let (res, output_schema) = cache
             .with_tools(cfg, &ctx.env, &ctx.session_id, move |tools, _errors| {
-                let filtered = filter_mcp_tools_for_context(tools, &ctx_clone);
-                let found = filtered
-                    .into_iter()
-                    .find(|t| t.qualified_name == target_clone);
+                let found = access_enabled
+                    .then(|| {
+                        tools
+                            .iter()
+                            .find(|t| {
+                                t.qualified_name == target_clone
+                                    && mcp_server_allowed(
+                                        read_only_role,
+                                        allowed_mcp_servers.as_ref(),
+                                        &t.server_name,
+                                    )
+                            })
+                            .cloned()
+                    })
+                    .flatten();
                 // As in `LoadedMcpBuiltinToolAdapter`: arguments are validated against the
                 // tool's `inputSchema`, and cancellation is handled inside the leased future so
                 // `with_tools` always completes and releases the generation's active call.
@@ -419,15 +430,20 @@ impl BuiltinTool for McpCallTool {
                         &tool_handle.input_schema,
                         &call_args,
                     )?);
-                    call_unless_cancelled(tool_handle.call_with(validated, &mcp_ctx), cancel_rx)
-                        .await
-                        .map_err(ToolError::Execution)
+                    let output_schema = tool_handle.output_schema.clone();
+                    let res = call_unless_cancelled(
+                        tool_handle.call_with(validated, &mcp_ctx),
+                        cancel_rx,
+                    )
+                    .await
+                    .map_err(ToolError::Execution)?;
+                    Ok((res, output_schema))
                 })
             })
             .await
             .map_err(ToolError::Execution)??;
 
-        Ok(crate::mcp_host::mcp_call_result_output(res, ctx))
+        crate::mcp_host::mcp_call_result_output_with_schema(res, output_schema.as_ref(), ctx)
     }
 }
 
@@ -495,6 +511,15 @@ impl BuiltinTool for LoadedMcpBuiltinToolAdapter {
         self.tool.input_schema.clone()
     }
 
+    fn execution_policy(&self) -> ToolExecutionPolicy {
+        match self.tool.annotations.as_ref() {
+            Some(a) if a.read_only_hint == Some(true) && a.destructive_hint != Some(true) => {
+                ToolExecutionPolicy::ParallelRead
+            }
+            _ => ToolExecutionPolicy::Sequential,
+        }
+    }
+
     async fn execute(
         &self,
         raw_args: Map<String, Value>,
@@ -526,16 +551,34 @@ impl BuiltinTool for LoadedMcpBuiltinToolAdapter {
             let res = call_unless_cancelled(self.tool.call_with(validated, &mcp_ctx), cancel_rx)
                 .await
                 .map_err(ToolError::Execution)?;
-            return Ok(crate::mcp_host::mcp_call_result_output(res, ctx));
+            return crate::mcp_host::mcp_call_result_output_with_schema(
+                res,
+                self.tool.output_schema.as_ref(),
+                ctx,
+            );
         };
 
-        let ctx_clone = ctx.clone();
+        let read_only_role = ctx.read_only_role;
+        let allowed_mcp_servers = ctx.allowed_mcp_servers.clone();
+        let access_enabled = mcp_access_enabled(ctx);
         let qualified_name = self.tool.qualified_name.clone();
-        let res = cache
+        let (res, output_schema) = cache
             .with_tools(cfg, &ctx.env, &ctx.session_id, move |tools, _errors| {
-                let found = filter_mcp_tools_for_context(tools, &ctx_clone)
-                    .into_iter()
-                    .find(|t| t.qualified_name == qualified_name);
+                let found = access_enabled
+                    .then(|| {
+                        tools
+                            .iter()
+                            .find(|t| {
+                                t.qualified_name == qualified_name
+                                    && mcp_server_allowed(
+                                        read_only_role,
+                                        allowed_mcp_servers.as_ref(),
+                                        &t.server_name,
+                                    )
+                            })
+                            .cloned()
+                    })
+                    .flatten();
                 // Cancellation is handled inside the leased future so `with_tools` always
                 // completes and releases the generation's active-call count.
                 Box::pin(async move {
@@ -544,14 +587,19 @@ impl BuiltinTool for LoadedMcpBuiltinToolAdapter {
                             "MCP tool '{qualified_name}' is no longer available."
                         ));
                     };
-                    call_unless_cancelled(tool_handle.call_with(validated, &mcp_ctx), cancel_rx)
-                        .await
+                    let output_schema = tool_handle.output_schema.clone();
+                    let res = call_unless_cancelled(
+                        tool_handle.call_with(validated, &mcp_ctx),
+                        cancel_rx,
+                    )
+                    .await?;
+                    Ok((res, output_schema))
                 })
             })
             .await
             .map_err(ToolError::Execution)?
             .map_err(ToolError::Execution)?;
-        Ok(crate::mcp_host::mcp_call_result_output(res, ctx))
+        crate::mcp_host::mcp_call_result_output_with_schema(res, output_schema.as_ref(), ctx)
     }
 }
 
@@ -581,8 +629,11 @@ mod profile_mcp_allowlist_tests {
             qualified_name: build_mcp_tool_name(server, "ping"),
             server_name: server.to_owned(),
             raw_tool_name: "ping".to_owned(),
+            title: None,
             description: "ping".to_owned(),
             input_schema: json!({ "type": "object" }),
+            output_schema: None,
+            annotations: None,
             invoker: Arc::new(EchoInvoker {
                 server: server.to_owned(),
             }),
@@ -604,6 +655,20 @@ mod profile_mcp_allowlist_tests {
 
     fn names(tools: Vec<LoadedMcpTool>) -> Vec<String> {
         tools.into_iter().map(|t| t.qualified_name).collect()
+    }
+
+    fn filter_mcp_tools_for_context(
+        tools: &[LoadedMcpTool],
+        ctx: &ToolExecutionContext,
+    ) -> Vec<LoadedMcpTool> {
+        if !mcp_access_enabled(ctx) {
+            return Vec::new();
+        }
+        tools
+            .iter()
+            .filter(|t| mcp_server_allowed_for_context(ctx, &t.server_name))
+            .cloned()
+            .collect()
     }
 
     fn servers() -> Vec<LoadedMcpTool> {
@@ -736,6 +801,74 @@ mod profile_mcp_allowlist_tests {
         assert!(
             matches!(&err, ToolError::PathDenied(m) if m.contains("read-only")),
             "{err:?}"
+        );
+    }
+
+    #[test]
+    fn adapter_execution_policy_respects_mcp_read_only_and_destructive_annotations() {
+        let default_tool = LoadedMcpBuiltinToolAdapter::into_builtin(tool("github"));
+        assert_eq!(
+            default_tool.execution_policy(),
+            ToolExecutionPolicy::Sequential
+        );
+
+        let mut read_only = tool("github");
+        read_only.annotations = Some(cowork_mcp::McpToolAnnotations {
+            read_only_hint: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(
+            LoadedMcpBuiltinToolAdapter::into_builtin(read_only).execution_policy(),
+            ToolExecutionPolicy::ParallelRead
+        );
+
+        let mut conflicting = tool("github");
+        conflicting.annotations = Some(cowork_mcp::McpToolAnnotations {
+            read_only_hint: Some(true),
+            destructive_hint: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(
+            LoadedMcpBuiltinToolAdapter::into_builtin(conflicting).execution_policy(),
+            ToolExecutionPolicy::Sequential
+        );
+    }
+
+    #[test]
+    fn mcp_structured_content_validates_against_declared_output_schema() {
+        let c = ctx(false, None);
+        let schema = json!({
+            "type": "object",
+            "properties": { "count": { "type": "integer" } },
+            "required": ["count"]
+        });
+        let valid = json!({
+            "content": [],
+            "structuredContent": { "count": 3 }
+        });
+        let out = crate::mcp_host::mcp_call_result_output_with_schema(valid, Some(&schema), &c)
+            .expect("valid structuredContent must pass");
+        assert!(matches!(out, ToolOutput::Json(v) if v["count"] == 3));
+
+        let invalid = json!({
+            "content": [],
+            "structuredContent": { "count": "not-a-number" }
+        });
+        let err = crate::mcp_host::mcp_call_result_output_with_schema(invalid, Some(&schema), &c)
+            .unwrap_err();
+        assert!(
+            matches!(&err, ToolError::Execution(m) if m.contains("outputSchema")),
+            "{err:?}"
+        );
+
+        let error_result = json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": "boom" }],
+            "structuredContent": { "count": "ignored-on-error" }
+        });
+        assert!(
+            crate::mcp_host::mcp_call_result_output_with_schema(error_result, Some(&schema), &c)
+                .is_ok()
         );
     }
 }

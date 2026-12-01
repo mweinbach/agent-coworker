@@ -26,8 +26,8 @@ use cowork_inference::{
 use cowork_protocol::{
     JsonRpcLiteClientResponse, JsonRpcLiteError, JsonRpcLiteId, JsonRpcLiteNotification,
     JsonRpcLiteOutbound, JsonRpcLiteRequest, JsonRpcLiteResponse, PersistedJournalEventView,
-    ThreadTurnProjector, TurnInterruptParams, TurnRetrySpec, TurnStartParams, TurnSteerParams,
-    TurnToolsMode, error_codes,
+    SessionErrorNotification, SessionTodosNotification, ThreadTurnProjector, TurnInterruptParams,
+    TurnRetrySpec, TurnStartParams, TurnSteerParams, TurnToolsMode, error_codes,
 };
 use cowork_providers::bedrock::BedrockAuthConfig;
 use cowork_providers::chat_completions::lmstudio::{
@@ -206,10 +206,10 @@ impl ServerHarnessEventSink {
         if let Some(error) = persist_error {
             self.send_notification(
                 "error",
-                json!({
-                    "type": "error", "sessionId": self.thread_id, "message": error,
-                    "code": "internal_error", "source": "session",
-                }),
+                SessionErrorNotification::new(self.thread_id.clone(), error)
+                    .with_code("internal_error")
+                    .with_source("session")
+                    .to_json_value(),
             );
         }
         let params = {
@@ -2371,16 +2371,19 @@ impl ServerRuntimeState {
                     let mut live = live_for_todos.lock();
                     live.todos = todos.clone();
                 }
+                let todo_values = todos
+                    .into_iter()
+                    .filter_map(|t| serde_json::to_value(t).ok())
+                    .collect();
                 runtime_for_todos.broadcast_to_thread(
                     &tid_for_todos,
                     Some(&cid_for_todos),
                     &JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
                         method: "cowork/todos".to_owned(),
-                        params: Some(json!({
-                            "type": "todos",
-                            "sessionId": tid_for_todos,
-                            "todos": todos,
-                        })),
+                        params: Some(
+                            SessionTodosNotification::new(tid_for_todos.clone(), todo_values)
+                                .to_json_value(),
+                        ),
                     }),
                 );
             });
@@ -2885,13 +2888,10 @@ impl ServerRuntimeState {
                 Err(msg) => {
                     sink.send_notification(
                         "error",
-                        json!({
-                            "type": "error",
-                            "sessionId": thread_id,
-                            "message": msg,
-                            "code": "provider_error",
-                            "source": "provider",
-                        }),
+                        SessionErrorNotification::new(thread_id.clone(), &msg)
+                            .with_code("provider_error")
+                            .with_source("provider")
+                            .to_json_value(),
                     );
                     // `run_turn` never ran, so reject steers accepted during setup the same way
                     // it would on exit (correlated errors), instead of dropping them silently.

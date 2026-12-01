@@ -5,10 +5,9 @@
 //!   top-level envelope key validation, and map canonical error codes (`-32700..-32603`,
 //!   `-32001..-32003`).
 //! - **Schema namespaces**: Typed request, result, notification, and server-request payloads across
-//!   all 21 protocol namespaces (`core`, `threadTurn`, `threadManagement`, `session`, `agents`,
+//!   all 17 protocol namespaces (`core`, `threadTurn`, `threadManagement`, `session`, `agents`,
 //!   `agentProfiles`, `connectors`, `creation`, `provider`, `runtime`, `mcp`, `plugins`, `skills`,
-//!   `marketplaces`, `import`, `memory`, `backups`, `skillImprovement`, `commands`, `workspace`,
-//!   `tasks`).
+//!   `marketplaces`, `memory`, `commands`, `workspace`).
 //! - **Occurrence-stable `item/*` projectors**: Deterministic turn item lifecycle projection,
 //!   `clientMessageId` preservation, and `toolRetryLineage` capability filtering.
 //! - **Schema & manifest codegen**: Deterministic `schemars` JSON Schema bundle export for
@@ -16,6 +15,7 @@
 
 pub mod envelope;
 pub mod methods;
+pub mod notifications;
 pub mod projector;
 pub mod schemas;
 
@@ -28,6 +28,12 @@ pub use envelope::{
 pub use methods::{
     NOTIFICATION_METHODS, REQUEST_METHODS, RESULT_METHODS, SERVER_REQUEST_METHODS,
     export_websocket_jsonrpc_schema, export_websocket_jsonrpc_schema_json,
+};
+pub use notifications::{
+    AlertCode, AlertSeverity, AlertSource, HarnessAlert, SessionBudgetEventType,
+    SessionBudgetNotification, SessionErrorNotification, SessionLogNotification,
+    SessionSteerAcceptedNotification, SessionTodosNotification, WorkspaceFileChangedNotification,
+    WorkspaceListChangedNotification,
 };
 pub use projector::{
     PersistedJournalEventView, ProjectedTurn, ThreadTurnProjector, make_item_id,

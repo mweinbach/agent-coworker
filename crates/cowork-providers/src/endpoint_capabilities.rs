@@ -326,18 +326,45 @@ pub fn openai_model_supports_native_tool_features(model_id: &str) -> bool {
     major > 5 || (major == 5 && minor >= 4)
 }
 
-/// Anthropic Messages native `tool_search_tool_*` and `code_execution_20260120` PTC are supported
-/// on Claude Sonnet 4+ and Claude Opus 4+ models (Opus 4.5/4.6, Sonnet 4.5/4.6, and newer).
-pub fn anthropic_model_supports_native_tool_features(model_id: &str) -> bool {
+/// Anthropic Messages native `tool_search_tool_*` is supported on Claude Sonnet 4+, Opus 4+,
+/// and Haiku 4.5+ models.
+pub fn anthropic_model_supports_native_tool_search(model_id: &str) -> bool {
     let bare = strip_provider_prefix(model_id).to_ascii_lowercase();
     if !bare.starts_with("claude-") {
         return false;
     }
-    if bare.contains("haiku-3") || bare.contains("sonnet-3") || bare.contains("opus-3") {
+    if bare.contains("haiku-3")
+        || bare.contains("sonnet-3")
+        || bare.contains("opus-3")
+        || bare.starts_with("claude-3")
+    {
         return false;
     }
-    // Haiku 4.5 does not support programmatic tool calling / tool search in Anthropic's model matrix.
-    if bare.contains("haiku-4-5") || bare.contains("haiku-4.5") {
+    bare.contains("opus-4")
+        || bare.contains("sonnet-4")
+        || bare.contains("haiku-4-5")
+        || bare.contains("haiku-4.5")
+        || bare.contains("opus-5")
+        || bare.contains("sonnet-5")
+        || bare.contains("haiku-5")
+        || bare.contains("claude-4")
+        || bare.contains("claude-5")
+}
+
+/// Anthropic Messages native `code_execution_20260120` PTC is supported on Claude Sonnet 4+ and
+/// Claude Opus 4+ models (Opus 4.5/4.6, Sonnet 4.5/4.6, and newer), but not Claude Haiku 4.5.
+pub fn anthropic_model_supports_native_ptc(model_id: &str) -> bool {
+    let bare = strip_provider_prefix(model_id).to_ascii_lowercase();
+    if !bare.starts_with("claude-") {
+        return false;
+    }
+    if bare.contains("haiku-3")
+        || bare.contains("sonnet-3")
+        || bare.contains("opus-3")
+        || bare.starts_with("claude-3")
+        || bare.contains("haiku-4-5")
+        || bare.contains("haiku-4.5")
+    {
         return false;
     }
     bare.contains("opus-4")
@@ -346,6 +373,13 @@ pub fn anthropic_model_supports_native_tool_features(model_id: &str) -> bool {
         || bare.contains("sonnet-5")
         || bare.contains("claude-4")
         || bare.contains("claude-5")
+}
+
+/// Anthropic Messages native `tool_search_tool_*` + `code_execution_20260120` PTC combined check.
+/// Retained for callers that test whether a model supports the full native tool suite.
+pub fn anthropic_model_supports_native_tool_features(model_id: &str) -> bool {
+    anthropic_model_supports_native_tool_search(model_id)
+        && anthropic_model_supports_native_ptc(model_id)
 }
 
 pub fn classify_static_endpoint_capabilities(
@@ -428,27 +462,34 @@ pub fn classify_static_endpoint_capabilities(
             }
         }
         ProviderName::Anthropic => {
-            let model_ok = anthropic_model_supports_native_tool_features(model_id);
+            let ts_ok = anthropic_model_supports_native_tool_search(model_id);
+            let ptc_ok = anthropic_model_supports_native_ptc(model_id);
             let (ts, ptc, detail) = match host.as_deref() {
                 Some(h) if is_official_anthropic_host(h) => {
-                    if model_ok {
+                    if ts_ok && ptc_ok {
                         (
                             Some(NativeToolSearchKind::AnthropicBm25),
                             Some(NativeProgrammaticToolCallingKind::AnthropicCodeExecution20260120),
                             Some("Anthropic Messages native BM25 tool search + code_execution_20260120 PTC".to_string()),
+                        )
+                    } else if ts_ok {
+                        (
+                            Some(NativeToolSearchKind::AnthropicBm25),
+                            None,
+                            Some("Anthropic Messages native BM25 tool search + Cowork QuickJS codeMode".to_string()),
                         )
                     } else {
                         (
                             None,
                             None,
                             Some(format!(
-                                "Model '{model_id}' uses Cowork harness (Anthropic native tool search/PTC requires Claude Sonnet/Opus 4+)"
+                                "Model '{model_id}' uses Cowork harness (Anthropic native tool search requires Claude Haiku 4.5+ or Sonnet/Opus 4+)"
                             )),
                         )
                     }
                 }
                 Some(h) if is_openrouter_host(h) => {
-                    if model_ok {
+                    if ts_ok {
                         (
                             Some(NativeToolSearchKind::AnthropicRegex),
                             None,
@@ -514,14 +555,13 @@ pub fn resolve_endpoint_tool_capabilities(
         && (entry.expires_at > now || entry.rejected_tool_search || entry.rejected_ptc)
     {
         let mut caps = entry.capabilities.apply_strategy(provider, strategy);
-        // Even in `Auto`, honor runtime rejections recorded from an actual HTTP 400.
-        if strategy == ToolCallingStrategy::Auto {
-            if entry.rejected_tool_search {
-                caps.native_tool_search = None;
-            }
-            if entry.rejected_ptc {
-                caps.native_programmatic_tool_calling = None;
-            }
+        // Honor runtime rejections recorded from an actual HTTP 400 across ALL strategies
+        // (including `Native`), preventing endless 400-retry loops when a feature is rejected.
+        if entry.rejected_tool_search {
+            caps.native_tool_search = None;
+        }
+        if entry.rejected_ptc {
+            caps.native_programmatic_tool_calling = None;
         }
         return caps;
     }
@@ -813,20 +853,23 @@ async fn probe_anthropic_model_endpoint(
             ts.as_bool()
                 .or_else(|| ts.get("supported").and_then(Value::as_bool))
         });
-        let model_ok = anthropic_model_supports_native_tool_features(
-            json.get("id").and_then(Value::as_str).unwrap_or(model_id),
-        );
+        let probed_model_id = json.get("id").and_then(Value::as_str).unwrap_or(model_id);
+        let ts_model_ok = anthropic_model_supports_native_tool_search(probed_model_id);
+        let ptc_model_ok = anthropic_model_supports_native_ptc(probed_model_id);
         let is_anthropic_model_payload = json.get("type").and_then(Value::as_str) == Some("model");
 
         let native_ptc = match code_exec_supported {
-            Some(true) if !is_openrouter && model_ok => {
+            Some(true) if !is_openrouter && ptc_model_ok => {
                 Some(NativeProgrammaticToolCallingKind::AnthropicCodeExecution20260120)
             }
             Some(true) if !is_openrouter && caps_obj.is_some() => {
                 Some(NativeProgrammaticToolCallingKind::AnthropicCodeExecution20260120)
             }
             Some(false) => None,
-            None if (is_official || is_anthropic_model_payload) && !is_openrouter && model_ok => {
+            None if (is_official || is_anthropic_model_payload)
+                && !is_openrouter
+                && ptc_model_ok =>
+            {
                 Some(NativeProgrammaticToolCallingKind::AnthropicCodeExecution20260120)
             }
             _ => None,
@@ -839,15 +882,12 @@ async fn probe_anthropic_model_endpoint(
                 NativeToolSearchKind::AnthropicBm25
             }),
             Some(false) => None,
-            None if is_openrouter && model_ok => Some(NativeToolSearchKind::AnthropicRegex),
-            None if (is_official || is_anthropic_model_payload) && model_ok => {
-                // If `capabilities` explicitly disabled `code_execution` on an older/small model,
-                // keep tool_search aligned with `model_ok`.
+            None if is_openrouter && ts_model_ok => Some(NativeToolSearchKind::AnthropicRegex),
+            None if (is_official || is_anthropic_model_payload) && ts_model_ok => {
                 Some(NativeToolSearchKind::AnthropicBm25)
             }
             _ => None,
         };
-
         return EndpointToolCapabilities {
             provider: "anthropic".to_string(),
             model_id: model_id.to_string(),
@@ -1067,5 +1107,132 @@ async fn probe_openai_model_endpoint(
             "GET /models/{encoded_model} returned HTTP {}; using Cowork harness",
             status.as_u16()
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn haiku_4_5_supports_native_tool_search_without_ptc() {
+        for model in [
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "anthropic/claude-haiku-4.5",
+        ] {
+            assert!(
+                anthropic_model_supports_native_tool_search(model),
+                "{model} should support native tool search"
+            );
+            assert!(
+                !anthropic_model_supports_native_ptc(model),
+                "{model} should NOT enable native PTC"
+            );
+            assert!(!anthropic_model_supports_native_tool_features(model));
+
+            let official = classify_static_endpoint_capabilities(
+                ProviderName::Anthropic,
+                Some("https://api.anthropic.com"),
+                model,
+            );
+            assert_eq!(
+                official.native_tool_search,
+                Some(NativeToolSearchKind::AnthropicBm25)
+            );
+            assert_eq!(official.native_programmatic_tool_calling, None);
+
+            let openrouter = classify_static_endpoint_capabilities(
+                ProviderName::Anthropic,
+                Some("https://openrouter.ai/api"),
+                model,
+            );
+            assert_eq!(
+                openrouter.native_tool_search,
+                Some(NativeToolSearchKind::AnthropicRegex)
+            );
+            assert_eq!(openrouter.native_programmatic_tool_calling, None);
+        }
+
+        // Sonnet/Opus 4+ continue supporting both tool search and PTC.
+        let sonnet = classify_static_endpoint_capabilities(
+            ProviderName::Anthropic,
+            Some("https://api.anthropic.com"),
+            "claude-sonnet-4-6",
+        );
+        assert_eq!(
+            sonnet.native_tool_search,
+            Some(NativeToolSearchKind::AnthropicBm25)
+        );
+        assert_eq!(
+            sonnet.native_programmatic_tool_calling,
+            Some(NativeProgrammaticToolCallingKind::AnthropicCodeExecution20260120)
+        );
+
+        // Claude 3.5 Haiku supports neither.
+        let haiku_35 = classify_static_endpoint_capabilities(
+            ProviderName::Anthropic,
+            Some("https://api.anthropic.com"),
+            "claude-3-5-haiku-20241022",
+        );
+        assert_eq!(haiku_35.native_tool_search, None);
+        assert_eq!(haiku_35.native_programmatic_tool_calling, None);
+    }
+
+    #[test]
+    fn runtime_rejection_is_honored_for_native_and_auto_strategies() {
+        let url = "https://api.openai.com/v1";
+        let model_both = "gpt-5.4-unit-reject-native-both";
+        record_rejected_native_capability(
+            ProviderName::Openai,
+            Some(url),
+            model_both,
+            true,
+            true,
+            "HTTP 400 unsupported tool_search and ptc",
+        );
+        for strategy in [
+            ToolCallingStrategy::Auto,
+            ToolCallingStrategy::Native,
+            ToolCallingStrategy::Harness,
+        ] {
+            let caps = resolve_endpoint_tool_capabilities(
+                ProviderName::Openai,
+                Some(url),
+                model_both,
+                strategy,
+            );
+            assert_eq!(
+                caps.native_tool_search, None,
+                "tool_search must stay disabled under {strategy:?}"
+            );
+            assert_eq!(
+                caps.native_programmatic_tool_calling, None,
+                "ptc must stay disabled under {strategy:?}"
+            );
+        }
+
+        // Partial rejection: rejecting only PTC under Native keeps tool_search active.
+        let ant_url = "https://api.anthropic.com";
+        let model_ptc_only = "claude-sonnet-4-6-unit-reject-ptc-only";
+        record_rejected_native_capability(
+            ProviderName::Anthropic,
+            Some(ant_url),
+            model_ptc_only,
+            false,
+            true,
+            "HTTP 400 unsupported code_execution",
+        );
+        let native_caps = resolve_endpoint_tool_capabilities(
+            ProviderName::Anthropic,
+            Some(ant_url),
+            model_ptc_only,
+            ToolCallingStrategy::Native,
+        );
+        assert_eq!(
+            native_caps.native_tool_search,
+            Some(NativeToolSearchKind::AnthropicBm25)
+        );
+        assert_eq!(native_caps.native_programmatic_tool_calling, None);
     }
 }

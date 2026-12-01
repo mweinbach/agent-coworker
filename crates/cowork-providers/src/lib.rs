@@ -61,7 +61,8 @@ pub use connection::{
 pub use endpoint_capabilities::{
     COWORK_NATIVE_TOOL_CALLING_OPTION_KEY, EndpointCapabilitySource, EndpointToolCapabilities,
     NATIVE_EAGER_CORE_TOOLS, NativeProgrammaticToolCallingKind, NativeToolCallingPlan,
-    NativeToolSearchKind, anthropic_model_supports_native_tool_features,
+    NativeToolSearchKind, anthropic_model_supports_native_ptc,
+    anthropic_model_supports_native_tool_features, anthropic_model_supports_native_tool_search,
     check_endpoint_capabilities, classify_static_endpoint_capabilities,
     clear_endpoint_capability_cache_for_tests, has_cached_endpoint_check,
     is_native_eager_core_tool, is_openrouter_host, is_programmatic_eligible_tool,

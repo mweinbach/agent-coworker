@@ -998,7 +998,9 @@ impl ServerRuntimeState {
             + 1;
         let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
             method: "workspace/listChanged".to_owned(),
-            params: Some(json!({ "revision": rev })),
+            params: Some(
+                cowork_protocol::WorkspaceListChangedNotification::new(rev).to_json_value(),
+            ),
         });
         self.broadcast_to_all(&outbound);
     }

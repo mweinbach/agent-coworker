@@ -36,12 +36,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cowork_config::canonicalize_sync;
-use cowork_protocol::{JsonRpcLiteNotification, JsonRpcLiteOutbound};
+use cowork_protocol::{
+    JsonRpcLiteNotification, JsonRpcLiteOutbound, WorkspaceFileChangedNotification,
+};
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::registry::ServerRuntimeState;
 
@@ -165,14 +166,21 @@ impl WorkspaceFileChangeEvent {
 
     /// The `cowork/workspace/fileChanged` notification: `{ cwd, kind, path, version }`.
     pub fn to_notification(&self, cwd: &Path) -> JsonRpcLiteNotification {
+        let version = self
+            .version
+            .as_ref()
+            .and_then(|v| serde_json::to_value(v).ok());
         JsonRpcLiteNotification {
             method: WORKSPACE_FILE_CHANGED_METHOD.to_owned(),
-            params: Some(json!({
-                "cwd": cwd.to_string_lossy(),
-                "kind": self.kind.as_str(),
-                "path": self.path.to_string_lossy(),
-                "version": self.version,
-            })),
+            params: Some(
+                WorkspaceFileChangedNotification::new(
+                    cwd.to_string_lossy().into_owned(),
+                    self.kind.as_str(),
+                    self.path.to_string_lossy().into_owned(),
+                    version,
+                )
+                .to_json_value(),
+            ),
         }
     }
 }
@@ -617,6 +625,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn ignores_only_top_level_ignored_directories() {

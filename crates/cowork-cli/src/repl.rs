@@ -1521,9 +1521,14 @@ impl ActiveReplSession {
                                 in_agent_text = false;
                             }
                             let message = params
-                                .get("error")
-                                .and_then(|e| e.get("message"))
+                                .get("message")
                                 .and_then(Value::as_str)
+                                .or_else(|| {
+                                    params
+                                        .get("error")
+                                        .and_then(|e| e.get("message"))
+                                        .and_then(Value::as_str)
+                                })
                                 .unwrap_or("Turn error");
                             writeln!(out, "[error] {}", sanitize(message))?;
                             out.flush()?;

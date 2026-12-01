@@ -447,6 +447,39 @@ fn read_anthropic_opt<'a>(opts: &'a Map<String, Value>, key: &str) -> Option<&'a
         .or_else(|| opts.get(key))
 }
 
+/// Normalizes `providerOptions.anthropic.responseFormat` into an Anthropic
+/// `output_config.format` object (`{"type": "json_schema", "schema": ...}`).
+fn anthropic_output_format(raw: &Value) -> Option<Value> {
+    let obj = raw.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("json_schema") {
+        if let Some(schema) = obj.get("schema").filter(|v| v.is_object()) {
+            return Some(json!({
+                "type": "json_schema",
+                "schema": schema,
+            }));
+        }
+        if let Some(schema) = obj
+            .get("json_schema")
+            .and_then(Value::as_object)
+            .and_then(|inner| inner.get("schema"))
+            .filter(|v| v.is_object())
+        {
+            return Some(json!({
+                "type": "json_schema",
+                "schema": schema,
+            }));
+        }
+        return Some(Value::Object(obj.clone()));
+    }
+    Some(json!({
+        "type": "json_schema",
+        "schema": Value::Object(obj.clone()),
+    }))
+}
+
 /// Request-shaping limits for one Anthropic model, as the TS runtime resolved them from the
 /// pi-ai 1.0.1 model table (`providers/anthropic.models.js`) before calling pi's `stream()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -789,8 +822,19 @@ fn build_anthropic_messages_payload(
     if let Some(thinking) = thinking_payload {
         body.insert("thinking".to_string(), thinking);
     }
+    let mut output_config = Map::new();
     if let Some(effort) = &active_effort {
-        body.insert("output_config".to_string(), json!({ "effort": effort }));
+        output_config.insert("effort".to_string(), Value::String(effort.clone()));
+    }
+    if let Some(format) = read_anthropic_opt(provider_options, "responseFormat")
+        .or_else(|| read_anthropic_opt(provider_options, "response_format"))
+        .filter(|v| !v.is_null())
+        .and_then(anthropic_output_format)
+    {
+        output_config.insert("format".to_string(), format);
+    }
+    if !output_config.is_empty() {
+        body.insert("output_config".to_string(), Value::Object(output_config));
     }
 
     if !effective_tools.is_empty() {
@@ -2296,5 +2340,65 @@ mod container_reuse_tests {
         // The newest assistant message decides: an older live container is not brought back
         // once the newest one has expired.
         assert_eq!(find_reusable_anthropic_container(&[reusable, gone]), None);
+    }
+
+    #[test]
+    fn response_format_merges_into_output_config_with_effort() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "summary": { "type": "string" } },
+            "required": ["summary"]
+        });
+        let mut opts = Map::new();
+        opts.insert(
+            "anthropic".to_string(),
+            json!({
+                "effort": "high",
+                "responseFormat": schema,
+            }),
+        );
+
+        let (payload, _betas, effort) =
+            build_anthropic_messages_payload("claude-sonnet-4-6", "sys", &[], &[], &opts, false);
+        assert_eq!(effort.as_deref(), Some("high"));
+        assert_eq!(
+            payload["output_config"],
+            json!({
+                "effort": "high",
+                "format": {
+                    "type": "json_schema",
+                    "schema": schema,
+                }
+            })
+        );
+
+        // Already-wrapped `json_schema` passes through cleanly without double-wrapping.
+        let mut wrapped_opts = Map::new();
+        wrapped_opts.insert(
+            "anthropic".to_string(),
+            json!({
+                "responseFormat": {
+                    "type": "json_schema",
+                    "schema": schema,
+                }
+            }),
+        );
+        let (wrapped_payload, _, _) = build_anthropic_messages_payload(
+            "claude-sonnet-4-6",
+            "sys",
+            &[],
+            &[],
+            &wrapped_opts,
+            false,
+        );
+        assert_eq!(
+            wrapped_payload["output_config"],
+            json!({
+                "format": {
+                    "type": "json_schema",
+                    "schema": schema,
+                }
+            })
+        );
     }
 }

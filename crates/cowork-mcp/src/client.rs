@@ -39,7 +39,9 @@ use crate::transports::{
     RequestOptions, RequestTimeout, RpcTransport, ServerMessageSink, TransportError,
     default_request_result,
 };
-use crate::types::{McpCallContext, McpClientHost, McpRoot, McpSkillApproval, McpToolInvoker};
+use crate::types::{
+    McpCallContext, McpClientHost, McpRoot, McpSkillApproval, McpToolAnnotations, McpToolInvoker,
+};
 
 /// How long a call may go without a response or a progress notification.
 const CALL_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -456,10 +458,14 @@ struct ToolMeta {
 }
 
 /// One tool as `tools/list` returned it, before Cowork naming.
+#[derive(Debug, Clone)]
 pub(crate) struct ListedTool {
     pub name: String,
+    pub title: Option<String>,
     pub description: String,
     pub input_schema: Value,
+    pub output_schema: Option<Value>,
+    pub annotations: Option<McpToolAnnotations>,
 }
 
 pub(crate) struct McpConnection {
@@ -743,14 +749,28 @@ impl McpConnection {
                         param_headers,
                     },
                 );
+                let title = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let annotations = item
+                    .get("annotations")
+                    .filter(|v| v.is_object())
+                    .and_then(|v| serde_json::from_value::<McpToolAnnotations>(v.clone()).ok());
+                let output_schema = item.get("outputSchema").filter(|v| v.is_object()).cloned();
                 listed.push(ListedTool {
                     name: name.to_owned(),
+                    title,
                     description: item
                         .get("description")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned(),
                     input_schema,
+                    output_schema,
+                    annotations,
                 });
             }
             let next = page
@@ -1771,17 +1791,24 @@ fn reserved_tools_for(capabilities: &Value) -> Vec<ListedTool> {
     if capabilities.get("resources").is_some() {
         tools.push(ListedTool {
             name: RESOURCES_LIST.to_owned(),
+            title: None,
             description: "List the resources (files, records, documents) this MCP server exposes, with their URIs.".to_owned(),
             input_schema: cursor_schema(),
+            output_schema: None,
+            annotations: None,
         });
         tools.push(ListedTool {
             name: RESOURCE_TEMPLATES_LIST.to_owned(),
+            title: None,
             description: "List this MCP server's resource URI templates (parameterized resources)."
                 .to_owned(),
             input_schema: cursor_schema(),
+            output_schema: None,
+            annotations: None,
         });
         tools.push(ListedTool {
             name: RESOURCES_READ.to_owned(),
+            title: None,
             description: "Read one resource from this MCP server by its URI.".to_owned(),
             input_schema: json!({
                 "type": "object",
@@ -1790,16 +1817,22 @@ fn reserved_tools_for(capabilities: &Value) -> Vec<ListedTool> {
                 },
                 "required": ["uri"]
             }),
+            output_schema: None,
+            annotations: None,
         });
     }
     if skills::declares_skills(capabilities) {
         tools.push(ListedTool {
             name: SKILLS_LIST.to_owned(),
+            title: None,
             description: "List the Agent Skills (reusable workflow instructions) this MCP server offers. Load one with mcp_skill_load before following it.".to_owned(),
             input_schema: cursor_schema(),
+            output_schema: None,
+            annotations: None,
         });
         tools.push(ListedTool {
             name: SKILL_LOAD.to_owned(),
+            title: None,
             description: "Load one of this MCP server's Agent Skills by URI (from the skill list): returns its verified SKILL.md instructions and supporting file paths. The user approves each skill once.".to_owned(),
             input_schema: json!({
                 "type": "object",
@@ -1808,9 +1841,12 @@ fn reserved_tools_for(capabilities: &Value) -> Vec<ListedTool> {
                 },
                 "required": ["uri"]
             }),
+            output_schema: None,
+            annotations: None,
         });
         tools.push(ListedTool {
             name: SKILL_READ_FILE.to_owned(),
+            title: None,
             description: "Read a supporting file of a loaded MCP skill, by path relative to the skill (e.g. references/checklist.md).".to_owned(),
             input_schema: json!({
                 "type": "object",
@@ -1820,17 +1856,23 @@ fn reserved_tools_for(capabilities: &Value) -> Vec<ListedTool> {
                 },
                 "required": ["skill", "path"]
             }),
+            output_schema: None,
+            annotations: None,
         });
     }
     if capabilities.get("prompts").is_some() {
         tools.push(ListedTool {
             name: PROMPTS_LIST.to_owned(),
+            title: None,
             description: "List the prompt templates this MCP server offers, with their arguments."
                 .to_owned(),
             input_schema: cursor_schema(),
+            output_schema: None,
+            annotations: None,
         });
         tools.push(ListedTool {
             name: PROMPTS_GET.to_owned(),
+            title: None,
             description: "Get one of this MCP server's prompts, filled in with its arguments.".to_owned(),
             input_schema: json!({
                 "type": "object",
@@ -1844,6 +1886,8 @@ fn reserved_tools_for(capabilities: &Value) -> Vec<ListedTool> {
                 },
                 "required": ["name"]
             }),
+            output_schema: None,
+            annotations: None,
         });
     }
     tools
@@ -2426,7 +2470,7 @@ async fn legacy_initialize(
             Some(json!({
                 "protocolVersion": LEGACY_PROTOCOL_VERSIONS[0],
                 "capabilities": features.legacy_capabilities(),
-                "clientInfo": protocol::client_info(),
+                "clientInfo": protocol::client_info_value(),
             })),
         )
         .await?;

@@ -592,13 +592,32 @@ pub trait McpToolInvoker: Send + Sync {
     }
 }
 
+/// Optional MCP tool annotations (`ToolAnnotations` in the MCP specification).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolAnnotations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
 #[derive(Clone)]
 pub struct LoadedMcpTool {
     pub qualified_name: String,
     pub server_name: String,
     pub raw_tool_name: String,
+    pub title: Option<String>,
     pub description: String,
     pub input_schema: Value,
+    pub output_schema: Option<Value>,
+    pub annotations: Option<McpToolAnnotations>,
     pub invoker: Arc<dyn McpToolInvoker>,
 }
 
@@ -653,5 +672,34 @@ mod merged_header_precedence_tests {
         );
         assert!(!headers.contains_key("authorization"));
         assert_eq!(headers.get("X-Other").map(String::as_str), Some("keep"));
+    }
+
+    #[test]
+    fn mcp_tool_annotations_round_trips_partial_camel_case_json() {
+        let parsed: McpToolAnnotations = serde_json::from_value(serde_json::json!({
+            "title": "Read File",
+            "readOnlyHint": true,
+            "openWorldHint": false
+        }))
+        .expect("deserialize annotations");
+        assert_eq!(
+            parsed,
+            McpToolAnnotations {
+                title: Some("Read File".to_owned()),
+                read_only_hint: Some(true),
+                destructive_hint: None,
+                idempotent_hint: None,
+                open_world_hint: Some(false),
+            }
+        );
+        let serialized = serde_json::to_value(&parsed).expect("serialize annotations");
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "title": "Read File",
+                "readOnlyHint": true,
+                "openWorldHint": false
+            })
+        );
     }
 }

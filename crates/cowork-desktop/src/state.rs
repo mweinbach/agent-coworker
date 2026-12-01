@@ -752,6 +752,10 @@ pub struct ThreadRuntime {
     pub last_turn_usage: Option<UsageSummary>,
     pub usage_hard_cap: Option<f64>,
     pub usage_hard_cap_reached: bool,
+    #[serde(default)]
+    pub usage_warning_threshold: Option<f64>,
+    #[serde(default)]
+    pub usage_warning_reached: bool,
     pub transcript_delivery_failure: Option<TranscriptDeliveryFailure>,
     pub read_only_notice: Option<ChatViewReadOnlyNotice>,
     pub last_error: Option<String>,
@@ -784,6 +788,8 @@ impl PartialEq for ThreadRuntime {
             && self.last_turn_usage == other.last_turn_usage
             && self.usage_hard_cap == other.usage_hard_cap
             && self.usage_hard_cap_reached == other.usage_hard_cap_reached
+            && self.usage_warning_threshold == other.usage_warning_threshold
+            && self.usage_warning_reached == other.usage_warning_reached
             && self.transcript_delivery_failure == other.transcript_delivery_failure
             && self.read_only_notice == other.read_only_notice
             && self.last_error == other.last_error
@@ -2599,7 +2605,7 @@ impl AppState {
     }
 
     fn apply_session_config_event(&mut self, workspace_id: &str, evt: &Value) {
-        self.apply_session_config_event_inner(workspace_id, evt, false);
+        self.apply_session_config_event_inner(workspace_id, evt, false, false);
     }
 
     fn apply_session_config_event_inner(
@@ -2607,15 +2613,49 @@ impl AppState {
         workspace_id: &str,
         evt: &Value,
         respect_pending_defaults: bool,
+        allow_flat_settings: bool,
     ) {
-        let Some(cfg) = evt.get("config") else {
+        let (cfg_owned, is_flat_patch) = if let Some(cfg) = evt.get("config") {
+            (cfg.clone(), false)
+        } else if allow_flat_settings {
+            let Some(obj) = evt.as_object() else {
+                return;
+            };
+            let mut flat = Map::new();
+            for (k, v) in obj {
+                if matches!(k.as_str(), "type" | "sessionId" | "threadId" | "ts") {
+                    continue;
+                }
+                flat.insert(k.clone(), v.clone());
+            }
+            if flat.is_empty() {
+                return;
+            }
+            (Value::Object(flat), true)
+        } else {
             return;
         };
+        let cfg = &cfg_owned;
         let rt = self
             .workspace_runtime_by_id
             .entry(workspace_id.to_string())
             .or_default();
-        rt.control_session_config = Some(cfg.clone());
+        if is_flat_patch {
+            if let Some(patch_obj) = cfg.as_object() {
+                let target = rt
+                    .control_session_config
+                    .get_or_insert_with(|| Value::Object(Map::new()));
+                if let Some(existing) = target.as_object_mut() {
+                    for (k, v) in patch_obj {
+                        existing.insert(k.clone(), v.clone());
+                    }
+                } else {
+                    *target = cfg.clone();
+                }
+            }
+        } else {
+            rt.control_session_config = Some(cfg.clone());
+        }
         let has_pending_defaults = respect_pending_defaults
             && self
                 .pending_defaults_apply_by_workspace
@@ -3476,8 +3516,6 @@ impl AppState {
                 | "item/agentMessage/delta"
                 | "item/reasoning/delta"
                 | "item/completed"
-                | "cowork/sessionEvent"
-                | "cowork/controlEvent"
                 | "cowork/session/turnUsage"
                 | "cowork/session/usage"
         );
@@ -3492,16 +3530,10 @@ impl AppState {
         let Some(tid) = thread_id.filter(|id| !id.is_empty()) else {
             return;
         };
-        let payload = match method {
-            "cowork/sessionEvent" | "cowork/controlEvent" => params
-                .get("event")
-                .cloned()
-                .unwrap_or_else(|| params.clone()),
-            _ => json!({
-                "method": method,
-                "params": params,
-            }),
-        };
+        let payload = json!({
+            "method": method,
+            "params": params,
+        });
         let ts = self.iso_timestamp_now();
         self.send_native(NativeCommand::AppendTranscriptEvent(TranscriptLogEntry {
             ts,
@@ -9866,10 +9898,6 @@ impl AppState {
                     }
                 }
             }
-            "cowork/sessionEvent" | "cowork/controlEvent" => {
-                let evt = params.get("event").unwrap_or(&params);
-                self.reduce_cowork_event(workspace_id, evt, now_ms);
-            }
             "cowork/session/turnUsage" => {
                 if params.get("type").is_some() {
                     self.reduce_cowork_event(workspace_id, &params, now_ms);
@@ -10776,11 +10804,26 @@ impl AppState {
             "session_usage" => {
                 self.apply_session_usage_event(evt);
             }
-            "budget_warning" | "budget_exceeded" | "usage_hard_cap" => {
+            "budget_warning" => {
+                if let Some(id) = tid {
+                    let rt = self.thread_runtime_by_id.entry(id).or_default();
+                    if let Some(warn) = evt
+                        .get("warnAtUsd")
+                        .or_else(|| evt.get("thresholdUsd"))
+                        .or_else(|| evt.get("limit"))
+                        .and_then(Value::as_f64)
+                    {
+                        rt.usage_warning_threshold = Some(warn);
+                    }
+                    rt.usage_warning_reached = true;
+                }
+            }
+            "budget_exceeded" | "usage_hard_cap" => {
                 if let Some(id) = tid {
                     let rt = self.thread_runtime_by_id.entry(id).or_default();
                     if let Some(cap) = evt
                         .get("capUsd")
+                        .or_else(|| evt.get("stopAtUsd"))
                         .or_else(|| evt.get("thresholdUsd"))
                         .or_else(|| evt.get("limit"))
                         .and_then(Value::as_f64)
@@ -10816,8 +10859,10 @@ impl AppState {
                         .unwrap_or("info")
                         .to_string();
                     let message = evt
-                        .get("message")
+                        .get("line")
                         .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| evt.get("message").and_then(Value::as_str))
                         .unwrap_or_default()
                         .to_string();
                     self.thread_runtime_by_id
@@ -11021,7 +11066,7 @@ impl AppState {
                 self.apply_mcp_auth_result_event(workspace_id, evt);
             }
             "session_config" => {
-                self.apply_session_config_event_inner(workspace_id, evt, true);
+                self.apply_session_config_event_inner(workspace_id, evt, true, false);
             }
             "session_deleted" => {
                 if let Some(target_id) = evt
@@ -11032,8 +11077,16 @@ impl AppState {
                     self.reconcile_deleted_thread(workspace_id, target_id);
                 }
             }
-            "session_info" | "session_settings" | "config_updated" => {
-                self.apply_session_config_event_inner(workspace_id, evt, true);
+            "session_settings" => {
+                self.apply_session_config_event_inner(workspace_id, evt, true, true);
+                if let Some(id) = tid {
+                    let provider = evt.get("provider").and_then(Value::as_str);
+                    let model = evt.get("model").and_then(Value::as_str);
+                    self.apply_thread_model_update(&id, provider, model);
+                }
+            }
+            "session_info" | "config_updated" => {
+                self.apply_session_config_event_inner(workspace_id, evt, true, false);
                 if let Some(id) = tid {
                     let provider = evt.get("provider").and_then(Value::as_str);
                     let model = evt.get("model").and_then(Value::as_str);
@@ -16704,6 +16757,12 @@ fn reconcile_usage_budget_status(rt: &mut ThreadRuntime, usage_val: &Value) {
     else {
         return;
     };
+    if let Some(warn_val) = budget.get("warnAtUsd") {
+        rt.usage_warning_threshold = warn_val.as_f64();
+    }
+    if let Some(warn_triggered) = budget.get("warningTriggered").and_then(Value::as_bool) {
+        rt.usage_warning_reached = warn_triggered;
+    }
     if let Some(stop_val) = budget.get("stopAtUsd") {
         rt.usage_hard_cap = stop_val.as_f64();
     }
@@ -26970,5 +27029,149 @@ mod tests {
         rt.clear_agent_run_feeds();
         assert!(rt.agent_run_feeds.is_empty());
         assert!(rt.agent_run_feed_revs.is_empty());
+    }
+
+    #[test]
+    fn cowork_log_prefers_line_and_falls_back_to_message() {
+        let mut state = AppState::default();
+        state.reduce_cowork_event(
+            "ws-1",
+            &json!({
+                "type": "log",
+                "sessionId": "th-1",
+                "level": "warn",
+                "line": "[warn] approval timed out"
+            }),
+            100,
+        );
+        state.reduce_cowork_event(
+            "ws-1",
+            &json!({
+                "type": "log",
+                "sessionId": "th-1",
+                "level": "info",
+                "message": "legacy log payload"
+            }),
+            200,
+        );
+        let rt = state.thread_runtime_by_id.get("th-1").unwrap();
+        assert_eq!(rt.feed.len(), 2);
+        match &rt.feed[0] {
+            FeedItem::Log { level, message, .. } => {
+                assert_eq!(level, "warn");
+                assert_eq!(message, "[warn] approval timed out");
+            }
+            other => panic!("expected FeedItem::Log, got {other:?}"),
+        }
+        match &rt.feed[1] {
+            FeedItem::Log { level, message, .. } => {
+                assert_eq!(level, "info");
+                assert_eq!(message, "legacy log payload");
+            }
+            other => panic!("expected FeedItem::Log, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_settings_accepts_flat_fields_without_nested_config() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "Settings test".to_string(),
+            ..Default::default()
+        });
+        state
+            .workspace_runtime_by_id
+            .entry("ws-1".to_string())
+            .or_default()
+            .control_session_config = Some(json!({ "uploadsDirectory": "/tmp/uploads" }));
+
+        state.reduce_cowork_event(
+            "ws-1",
+            &json!({
+                "type": "session_settings",
+                "sessionId": "th-1",
+                "enableMcp": false,
+                "enableMemory": true,
+                "memoryRequireApproval": true,
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6"
+            }),
+            50,
+        );
+
+        let ws = state.workspaces.iter().find(|w| w.id == "ws-1").unwrap();
+        assert!(!ws.default_enable_mcp);
+        assert_eq!(ws.default_provider.as_deref(), Some("anthropic"));
+        assert_eq!(ws.default_model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(ws.defaults.get("enableMemory"), Some(&json!(true)));
+        assert!(ws.defaults.get("type").is_none());
+        assert!(ws.defaults.get("sessionId").is_none());
+
+        let rt_cfg = state
+            .workspace_runtime_by_id
+            .get("ws-1")
+            .unwrap()
+            .control_session_config
+            .as_ref()
+            .unwrap();
+        assert_eq!(rt_cfg["uploadsDirectory"], json!("/tmp/uploads"));
+        assert_eq!(rt_cfg["enableMcp"], json!(false));
+
+        let th = state.threads.iter().find(|t| t.id == "th-1").unwrap();
+        assert_eq!(th.provider.as_deref(), Some("anthropic"));
+        assert_eq!(th.model.as_deref(), Some("claude-sonnet-4-6"));
+    }
+
+    #[test]
+    fn budget_warning_does_not_overwrite_usage_hard_cap() {
+        let mut state = AppState::default();
+        state.thread_runtime_by_id.insert(
+            "th-1".to_string(),
+            ThreadRuntime {
+                usage_hard_cap: Some(5.0),
+                ..Default::default()
+            },
+        );
+
+        state.reduce_cowork_event(
+            "ws-1",
+            &json!({
+                "type": "budget_warning",
+                "sessionId": "th-1",
+                "currentCostUsd": 2.1,
+                "thresholdUsd": 2.0,
+                "message": "Reached warning threshold"
+            }),
+            10,
+        );
+
+        let rt = state.thread_runtime_by_id.get("th-1").unwrap();
+        assert_eq!(rt.usage_warning_threshold, Some(2.0));
+        assert!(rt.usage_warning_reached);
+        assert_eq!(rt.usage_hard_cap, Some(5.0));
+        assert!(!rt.usage_hard_cap_reached);
+
+        state.reduce_cowork_event(
+            "ws-1",
+            &json!({
+                "type": "budget_exceeded",
+                "sessionId": "th-1",
+                "currentCostUsd": 5.1,
+                "thresholdUsd": 5.0,
+                "message": "Budget exceeded"
+            }),
+            20,
+        );
+
+        let rt = state.thread_runtime_by_id.get("th-1").unwrap();
+        assert_eq!(rt.usage_warning_threshold, Some(2.0));
+        assert!(rt.usage_warning_reached);
+        assert_eq!(rt.usage_hard_cap, Some(5.0));
+        assert!(rt.usage_hard_cap_reached);
     }
 }

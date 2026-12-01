@@ -1,9 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use cowork_js_vm::{DEFAULT_INSPECTION_TIMEOUT_MS, inspect_workflow_source};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -186,32 +188,62 @@ fn list_names_in_dir(dir: &Path) -> Vec<String> {
     names
 }
 
-async fn inspect_definition(
-    name: &str,
-    scope: WorkflowDefinitionScope,
-    path: &Path,
-) -> Result<(WorkflowCatalogEntry, String), String> {
-    let source = read_definition_source(path)?;
-    let inspected = inspect_workflow_source(&source, DEFAULT_INSPECTION_TIMEOUT_MS)
+#[derive(Clone)]
+struct CachedWorkflowMeta {
+    name: String,
+    description: String,
+    phases: Vec<String>,
+}
+
+static WORKFLOW_INSPECTION_CACHE: LazyLock<
+    RwLock<HashMap<String, Result<CachedWorkflowMeta, String>>>,
+> = LazyLock::new(|| RwLock::new(HashMap::new()));
+
+async fn inspect_workflow_meta_cached(source: &str) -> Result<CachedWorkflowMeta, String> {
+    const MAX_CACHED_WORKFLOWS: usize = 128;
+    if let Some(hit) = WORKFLOW_INSPECTION_CACHE.read().get(source).cloned() {
+        return hit;
+    }
+    let result = inspect_workflow_source(source, DEFAULT_INSPECTION_TIMEOUT_MS)
         .await
+        .map(|inspected| CachedWorkflowMeta {
+            name: inspected.meta.name,
+            description: inspected.meta.description,
+            phases: inspected.meta.phases,
+        })
         .map_err(|issues| {
             issues
                 .into_iter()
                 .map(|i| format!("{}: {}", i.path, i.message))
                 .collect::<Vec<_>>()
                 .join("; ")
-        })?;
-    if inspected.meta.name != name {
+        });
+    let mut cache = WORKFLOW_INSPECTION_CACHE.write();
+    if cache.len() >= MAX_CACHED_WORKFLOWS {
+        cache.clear();
+    }
+    cache.insert(source.to_owned(), result.clone());
+    result
+}
+
+async fn inspect_definition(
+    name: &str,
+    scope: WorkflowDefinitionScope,
+    path: &Path,
+) -> Result<(WorkflowCatalogEntry, String), String> {
+    let source = read_definition_source(path)?;
+    let meta = inspect_workflow_meta_cached(&source).await?;
+    if meta.name != name {
         return Err(format!(
             "workflow filename/name mismatch: expected meta.name \"{name}\", found \"{}\"",
-            inspected.meta.name
+            meta.name
         ));
     }
     Ok((
         WorkflowCatalogEntry {
             name: name.to_owned(),
-            description: inspected.meta.description,
-            phases: inspected.meta.phases,
+            description: meta.description,
+            phases: meta.phases,
             scope,
             path: path.to_string_lossy().into_owned(),
         },

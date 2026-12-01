@@ -15,7 +15,8 @@ use serde_json::{Map, Value, json};
 
 use crate::context::{
     ASK_SKIP_TOKEN, ApprovalHandler, McpSampler, McpSamplingMessage, McpSamplingRequest,
-    StructuredQuestionOption, StructuredUserQuestion, ToolExecutionContext, ToolOutput,
+    StructuredQuestionOption, StructuredUserQuestion, ToolError, ToolExecutionContext, ToolOutput,
+    ToolResult, cached_jsonschema_validator,
 };
 use crate::fs_tools::model_supports_image_input;
 
@@ -660,6 +661,33 @@ fn coerce(kind: &FieldKind, answer: &str) -> Option<Value> {
 /// JSON.
 pub fn mcp_call_result_output(result: Value, ctx: &ToolExecutionContext) -> ToolOutput {
     mcp_result_to_output(result, model_supports_image_input(ctx))
+}
+
+/// Validates `structuredContent` against the tool's declared MCP `outputSchema` (when present and
+/// the call did not return `isError: true`) before converting the `CallToolResult` into
+/// [`ToolOutput`].
+pub fn mcp_call_result_output_with_schema(
+    result: Value,
+    output_schema: Option<&Value>,
+    ctx: &ToolExecutionContext,
+) -> ToolResult<ToolOutput> {
+    if let Some(schema) = output_schema {
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !is_error
+            && let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null())
+        {
+            let validator = cached_jsonschema_validator(schema)?;
+            if let Err(err) = validator.validate(structured) {
+                return Err(ToolError::Execution(format!(
+                    "MCP tool structuredContent failed outputSchema validation: {err}"
+                )));
+            }
+        }
+    }
+    Ok(mcp_call_result_output(result, ctx))
 }
 
 fn mcp_result_to_output(result: Value, images_ok: bool) -> ToolOutput {

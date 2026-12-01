@@ -107,7 +107,7 @@ pub use workflow::{
 pub use worktree::{CreatedWorktree, WorktreeCreateOptions, WorktreeService};
 
 /// Canonical built-in tool identifiers registered by the harness.
-pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 24] = [
+pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 27] = [
     "bash",
     "read",
     "write",
@@ -129,7 +129,10 @@ pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 24] = [
     "codeMode",
     "workflow",
     "spawnAgent",
-    "sendAgent",
-    "waitAgent",
+    "listAgents",
+    "sendAgentInput",
+    "waitForAgent",
+    "inspectAgent",
+    "resumeAgent",
     "closeAgent",
 ];

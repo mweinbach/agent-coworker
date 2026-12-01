@@ -380,8 +380,15 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             }
         };
 
-        let mut available_skills = discover_skills_for_config(&agent_cfg);
-        if let Some(ref allow_skills) = input.allowed_skill_names {
+        let all_discovered_skills = discover_skills_for_config(&agent_cfg);
+        let read_roots = crate::jsonrpc_turn::tool_read_roots(
+            &runtime.built_in_dir,
+            &paths.root_dir,
+            &runtime.homedir,
+            &all_discovered_skills,
+        );
+        let mut available_skills = all_discovered_skills;
+        if let Some(allow_skills) = &input.allowed_skill_names {
             available_skills.retain(|name, _| allow_skills.contains(name));
         }
 
@@ -576,12 +583,6 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
         insert_tool_home_env(&mut tool_env, &runtime.homedir);
 
         let bundled_skills_dir = runtime.built_in_dir.join("skills");
-        let read_roots = crate::jsonrpc_turn::tool_read_roots(
-            &runtime.built_in_dir,
-            &paths.root_dir,
-            &runtime.homedir,
-            &cowork_tools::discover_skills_for_config(&agent_cfg),
-        );
         let mut tool_ctx = ToolExecutionContext {
             session_id: input.agent_id.clone(),
             session_kind: SessionKind::Agent,

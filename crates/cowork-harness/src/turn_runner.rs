@@ -13,6 +13,7 @@ use cowork_inference::{
     StepBudget, StreamEvent, StreamEventProjector, TextPhase, ToolDefinition, ToolResultPart,
     TurnUsage, compute_continuation_fingerprint, execute_step_with_sink,
 };
+use cowork_protocol::SessionBudgetNotification;
 use cowork_providers::codex_app_server::{DynamicToolCallOutput, DynamicToolHandler};
 use cowork_providers::{
     COWORK_TOOLS_DISABLED_OPTION_KEY, NATIVE_EAGER_CORE_TOOLS, NativeProgrammaticToolCallingKind,
@@ -669,16 +670,13 @@ impl TurnStepRunner {
             };
             if let Some((cur, thr, msg, emit_notif)) = budget_exceeded_msg {
                 if emit_notif {
-                    sink.send_notification(
-                        "cowork/session/budgetExceeded",
-                        json!({
-                            "type": "budget_exceeded",
-                            "sessionId": self.cfg.thread_id,
-                            "currentCostUsd": cur,
-                            "thresholdUsd": thr,
-                            "message": msg,
-                        }),
+                    let notif = SessionBudgetNotification::exceeded(
+                        self.cfg.thread_id.clone(),
+                        cur,
+                        thr,
+                        msg.clone(),
                     );
+                    sink.send_notification(notif.method_name(), notif.to_json_value());
                 }
                 emit_stream_event(
                     &mut projector,
@@ -914,28 +912,24 @@ impl TurnStepRunner {
                 (warn_evt, stop_evt)
             };
             if let Some((cur, thr)) = warn_notif {
-                sink.send_notification(
-                    "cowork/session/budgetWarning",
-                    json!({
-                        "type": "budget_warning",
-                        "sessionId": self.cfg.thread_id,
-                        "currentCostUsd": cur,
-                        "thresholdUsd": thr,
-                        "message": format!("Session cost (${cur:.4}) reached budget warning threshold (${thr:.4})."),
-                    }),
+                let notif = SessionBudgetNotification::warning(
+                    self.cfg.thread_id.clone(),
+                    cur,
+                    thr,
+                    format!(
+                        "Session cost (${cur:.4}) reached budget warning threshold (${thr:.4})."
+                    ),
                 );
+                sink.send_notification(notif.method_name(), notif.to_json_value());
             }
             if let Some((cur, thr)) = stop_notif {
-                sink.send_notification(
-                    "cowork/session/budgetExceeded",
-                    json!({
-                        "type": "budget_exceeded",
-                        "sessionId": self.cfg.thread_id,
-                        "currentCostUsd": cur,
-                        "thresholdUsd": thr,
-                        "message": format!("Session cost budget exceeded (${cur:.4} >= ${thr:.4} stopAtUsd)."),
-                    }),
+                let notif = SessionBudgetNotification::exceeded(
+                    self.cfg.thread_id.clone(),
+                    cur,
+                    thr,
+                    format!("Session cost budget exceeded (${cur:.4} >= ${thr:.4} stopAtUsd)."),
                 );
+                sink.send_notification(notif.method_name(), notif.to_json_value());
             }
 
             if let Some(text) = assistant_content_text(&step_ok.assistant.content) {
@@ -1422,28 +1416,24 @@ impl TurnSharedCostBridge {
             (warn_evt, stop_evt)
         };
         if let Some((cur, thr)) = warn_evt {
-            self.sink.send_notification(
-                "cowork/session/budgetWarning",
-                json!({
-                    "type": "budget_warning",
-                    "sessionId": self.session_id,
-                    "currentCostUsd": cur,
-                    "thresholdUsd": thr,
-                    "message": format!("Session cost (${cur:.4}) reached budget warning threshold (${thr:.4})."),
-                }),
+            let notif = SessionBudgetNotification::warning(
+                self.session_id.clone(),
+                cur,
+                thr,
+                format!("Session cost (${cur:.4}) reached budget warning threshold (${thr:.4})."),
             );
+            self.sink
+                .send_notification(notif.method_name(), notif.to_json_value());
         }
         if let Some((cur, thr)) = stop_evt {
-            self.sink.send_notification(
-                "cowork/session/budgetExceeded",
-                json!({
-                    "type": "budget_exceeded",
-                    "sessionId": self.session_id,
-                    "currentCostUsd": cur,
-                    "thresholdUsd": thr,
-                    "message": format!("Session cost budget exceeded (${cur:.4} >= ${thr:.4} stopAtUsd)."),
-                }),
+            let notif = SessionBudgetNotification::exceeded(
+                self.session_id.clone(),
+                cur,
+                thr,
+                format!("Session cost budget exceeded (${cur:.4} >= ${thr:.4} stopAtUsd)."),
             );
+            self.sink
+                .send_notification(notif.method_name(), notif.to_json_value());
         }
         Ok(())
     }

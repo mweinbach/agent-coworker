@@ -5,8 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    JSONRPC_PROTOCOL_VERSION, JsonRpcLiteError, WEBSOCKET_PROTOCOL_VERSION, WEBSOCKET_SUBPROTOCOL,
-    error_codes,
+    AlertCode, AlertSeverity, AlertSource, HarnessAlert, JSONRPC_PROTOCOL_VERSION,
+    JsonRpcLiteError, SessionBudgetEventType, SessionBudgetNotification, SessionErrorNotification,
+    SessionLogNotification, SessionSteerAcceptedNotification, SessionTodosNotification,
+    WEBSOCKET_PROTOCOL_VERSION, WEBSOCKET_SUBPROTOCOL, WorkspaceFileChangedNotification,
+    WorkspaceListChangedNotification, error_codes,
 };
 
 /// Canonical 17 JSON-RPC-lite schema namespaces.
@@ -1312,6 +1315,18 @@ pub fn export_protocol_schema_manifest() -> Value {
     insert_schema!(RuntimeLibreOfficeCheckResult);
     insert_schema!(RuntimeDiagnosticsReadParams);
     insert_schema!(RuntimeDiagnosticsReadResult);
+    insert_schema!(AlertSeverity);
+    insert_schema!(AlertCode);
+    insert_schema!(AlertSource);
+    insert_schema!(HarnessAlert);
+    insert_schema!(SessionBudgetEventType);
+    insert_schema!(SessionLogNotification);
+    insert_schema!(SessionBudgetNotification);
+    insert_schema!(SessionErrorNotification);
+    insert_schema!(SessionSteerAcceptedNotification);
+    insert_schema!(SessionTodosNotification);
+    insert_schema!(WorkspaceListChangedNotification);
+    insert_schema!(WorkspaceFileChangedNotification);
 
     json!({
         "protocolVersion": JSONRPC_PROTOCOL_VERSION,

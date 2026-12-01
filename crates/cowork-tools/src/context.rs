@@ -436,7 +436,9 @@ pub fn normalize_and_validate_args(
     }
 }
 
-fn cached_jsonschema_validator(schema: &Value) -> ToolResult<Arc<jsonschema::Validator>> {
+pub(crate) fn cached_jsonschema_validator(
+    schema: &Value,
+) -> ToolResult<Arc<jsonschema::Validator>> {
     use std::sync::{LazyLock, RwLock};
     const MAX_CACHED_VALIDATORS: usize = 512;
     static CACHE: LazyLock<RwLock<HashMap<String, Arc<jsonschema::Validator>>>> =

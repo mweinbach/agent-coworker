@@ -145,12 +145,61 @@ fn require_secure_oauth_endpoint(kind: &str, raw: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoopbackCallbackOutcome {
+    Code(String),
+    Error {
+        error: String,
+        error_description: Option<String>,
+    },
+}
+
+impl LoopbackCallbackOutcome {
+    fn format_error(error: &str, error_description: Option<&str>) -> String {
+        match error_description.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(desc) => format!("OAuth authorization failed ({error}): {desc}"),
+            None => format!("OAuth authorization failed: {error}"),
+        }
+    }
+}
+
 struct ActiveCallbackListener {
     state: String,
-    captured_code: Arc<Mutex<Option<String>>>,
+    captured_outcome: Arc<Mutex<Option<LoopbackCallbackOutcome>>>,
     notify: Arc<tokio::sync::Notify>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     expires_at: u64,
+}
+
+fn shutdown_callback_listener(map_key: &str) {
+    if let Some((_, mut listener)) = CALLBACK_LISTENERS.remove(map_key)
+        && let Some(tx) = listener.shutdown_tx.take()
+    {
+        let _ = tx.send(());
+    }
+}
+
+fn clear_pending_oauth_flow(
+    config: &AgentConfig,
+    scope: crate::types::McpAuthScope,
+    cred_key: &str,
+    expected_state: &str,
+) {
+    let cred_key_owned = cred_key.to_owned();
+    let _ = mutate_credentials_for_scope(config, scope, |store| {
+        if let Some(oauth) = store
+            .servers
+            .get_mut(&cred_key_owned)
+            .and_then(|entry| entry.oauth.as_mut())
+            && oauth
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.state == expected_state)
+        {
+            oauth.pending = None;
+            oauth.updated_at = now_epoch_ms();
+        }
+    });
 }
 
 static CALLBACK_LISTENERS: LazyLock<DashMap<String, ActiveCallbackListener>> =
@@ -539,7 +588,7 @@ async fn spawn_loopback_callback_server(
 ) -> Result<
     (
         u16,
-        Arc<Mutex<Option<String>>>,
+        Arc<Mutex<Option<LoopbackCallbackOutcome>>>,
         Arc<tokio::sync::Notify>,
         oneshot::Sender<()>,
     ),
@@ -551,11 +600,11 @@ async fn spawn_loopback_callback_server(
     let port = v4_listener.local_addr().map_err(|e| e.to_string())?.port();
     let v6_listener = TcpListener::bind(format!("[::1]:{port}")).await.ok();
 
-    let captured_code: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let captured_outcome: Arc<Mutex<Option<LoopbackCallbackOutcome>>> = Arc::new(Mutex::new(None));
     let notify = Arc::new(tokio::sync::Notify::new());
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
-    let captured_for_route = Arc::clone(&captured_code);
+    let captured_for_route = Arc::clone(&captured_outcome);
     let notify_for_route = Arc::clone(&notify);
     let app = Router::new().route(
         "/oauth/callback",
@@ -570,13 +619,35 @@ async fn spawn_loopback_callback_server(
                         Html("<html><body><h2>Invalid OAuth state.</h2></body></html>".to_owned()),
                     );
                 }
+                if let Some(error) = params
+                    .get("error")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let error_description = params
+                        .get("error_description")
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    *captured.lock() = Some(LoopbackCallbackOutcome::Error {
+                        error: error.to_owned(),
+                        error_description,
+                    });
+                    notify_cb.notify_waiters();
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Html("<html><body><h2>OAuth authorization failed. You may close this tab and return to Cowork.</h2></body></html>".to_owned()),
+                    );
+                }
                 let Some(code) = params.get("code").cloned().filter(|c| !c.trim().is_empty()) else {
                     return (
                         StatusCode::BAD_REQUEST,
                         Html("<html><body><h2>Missing authorization code.</h2></body></html>".to_owned()),
                     );
                 };
-                *captured.lock() = Some(code);
+                *captured.lock() = Some(LoopbackCallbackOutcome::Code(code));
                 notify_cb.notify_waiters();
                 (
                     StatusCode::OK,
@@ -585,7 +656,6 @@ async fn spawn_loopback_callback_server(
             }
         }),
     );
-
     let app_v6 = app.clone();
     tokio::spawn(async move {
         let v4_fut = axum::serve(v4_listener, app);
@@ -606,7 +676,7 @@ async fn spawn_loopback_callback_server(
         }
     });
 
-    Ok((port, captured_code, notify, shutdown_tx))
+    Ok((port, captured_outcome, notify, shutdown_tx))
 }
 
 /// Starts an RFC 9728 / RFC 8414 / RFC 7591 OAuth 2.1 PKCE S256 authorization flow, opening the
@@ -707,7 +777,7 @@ pub async fn start_mcp_oauth_authorization_with_opener(
             map_key,
             ActiveCallbackListener {
                 state: state.clone(),
-                captured_code: captured,
+                captured_outcome: captured,
                 notify,
                 shutdown_tx: Some(shutdown_tx),
                 expires_at,
@@ -875,7 +945,7 @@ pub async fn wait_and_complete_auto_mcp_oauth(
         };
         (
             listener.state.clone(),
-            Arc::clone(&listener.captured_code),
+            Arc::clone(&listener.captured_outcome),
             Arc::clone(&listener.notify),
             listener.expires_at,
         )
@@ -902,7 +972,7 @@ pub async fn wait_and_complete_auto_mcp_oauth(
 
     let lock = exchange_lock_for_key(&map_key);
     let _guard = lock.lock().await;
-    let Some(code) = captured_arc.lock().take() else {
+    let Some(outcome) = captured_arc.lock().take() else {
         return Ok(None);
     };
 
@@ -917,6 +987,21 @@ pub async fn wait_and_complete_auto_mcp_oauth(
     if current_state.as_deref() != Some(expected_state.as_str()) {
         return Ok(None);
     }
+
+    let code = match outcome {
+        LoopbackCallbackOutcome::Code(code) => code,
+        LoopbackCallbackOutcome::Error {
+            error,
+            error_description,
+        } => {
+            shutdown_callback_listener(&map_key);
+            clear_pending_oauth_flow(config, resolved.auth_scope, &cred_key, &expected_state);
+            return Err(LoopbackCallbackOutcome::format_error(
+                &error,
+                error_description.as_deref(),
+            ));
+        }
+    };
 
     complete_mcp_oauth_callback_locked(
         config,
@@ -1013,30 +1098,44 @@ async fn complete_mcp_oauth_callback_locked(
         // Poll briefly (up to 2s at 50ms intervals) if browser redirect just arrived
         let mut captured = None;
         for _ in 0..40 {
-            if let Some(listener) = CALLBACK_LISTENERS.get(map_key) {
+            let outcome = {
+                let Some(listener) = CALLBACK_LISTENERS.get(map_key) else {
+                    break;
+                };
                 if listener.expires_at < now_epoch_ms() {
                     break;
                 }
-                if let Some(c) = listener.captured_code.lock().take() {
-                    captured = Some(c);
-                    break;
-                }
-            } else {
+                listener.captured_outcome.lock().take()
+            };
+            if let Some(outcome) = outcome {
+                captured = Some(outcome);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        captured.ok_or_else(|| {
-            "Authorization code has not been received yet; complete sign-in in your browser first."
-                .to_owned()
-        })?
+        match captured {
+            Some(LoopbackCallbackOutcome::Code(code)) => code,
+            Some(LoopbackCallbackOutcome::Error {
+                error,
+                error_description,
+            }) => {
+                shutdown_callback_listener(map_key);
+                clear_pending_oauth_flow(config, resolved.auth_scope, cred_key, &pending.state);
+                return Err(LoopbackCallbackOutcome::format_error(
+                    &error,
+                    error_description.as_deref(),
+                ));
+            }
+            None => {
+                return Err(
+                    "Authorization code has not been received yet; complete sign-in in your browser first."
+                        .to_owned(),
+                );
+            }
+        }
     };
 
-    if let Some((_, mut listener)) = CALLBACK_LISTENERS.remove(map_key)
-        && let Some(tx) = listener.shutdown_tx.take()
-    {
-        let _ = tx.send(());
-    }
+    shutdown_callback_listener(map_key);
 
     // The pending flow is read back from disk (a workspace-scoped store is repository-controlled),
     // so re-check its token endpoint before sending the code and verifier to it.
@@ -1138,6 +1237,22 @@ fn manual_authorization_code(raw_input: &str, expected_state: &str) -> Result<St
     let qp: HashMap<String, String> = cb_url.query_pairs().into_owned().collect();
     if qp.get("state").map(String::as_str) != Some(expected_state) {
         return Err("OAuth callback state mismatch.".to_owned());
+    }
+    if let Some(error) = qp
+        .get("error")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let error_description = qp
+            .get("error_description")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return Err(LoopbackCallbackOutcome::format_error(
+            error,
+            error_description,
+        ));
     }
     qp.get("code")
         .filter(|c| !c.trim().is_empty())
@@ -1387,5 +1502,61 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("requires a client_secret"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn loopback_callback_captures_oauth_error_and_description() {
+        let (port, captured, notify, shutdown_tx) =
+            spawn_loopback_callback_server("state-xyz".to_owned())
+                .await
+                .expect("spawn loopback server");
+
+        let client = reqwest::Client::new();
+        let notify_waiter = Arc::clone(&notify);
+        let wait_task = tokio::spawn(async move {
+            notify_waiter.notified().await;
+        });
+        tokio::task::yield_now().await;
+
+        let resp = client
+            .get(format!(
+                "http://127.0.0.1:{port}/oauth/callback?state=state-xyz&error=access_denied&error_description=User%20denied%20consent"
+            ))
+            .send()
+            .await
+            .expect("send error callback");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("notify fired")
+            .expect("wait task ok");
+
+        let outcome = captured.lock().take();
+        assert_eq!(
+            outcome,
+            Some(LoopbackCallbackOutcome::Error {
+                error: "access_denied".to_owned(),
+                error_description: Some("User denied consent".to_owned()),
+            })
+        );
+        assert_eq!(
+            LoopbackCallbackOutcome::format_error("access_denied", Some("User denied consent")),
+            "OAuth authorization failed (access_denied): User denied consent"
+        );
+        let _ = shutdown_tx.send(());
+    }
+
+    #[test]
+    fn manual_callback_url_surfaces_oauth_error() {
+        let err = manual_authorization_code(
+            "http://127.0.0.1:12345/oauth/callback?state=s1&error=access_denied&error_description=Denied+by+user",
+            "s1",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "OAuth authorization failed (access_denied): Denied by user"
+        );
     }
 }

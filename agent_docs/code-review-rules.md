@@ -15,8 +15,8 @@ Load this file when reviewing diffs. Apply these rules only when the changed cod
 
 ## Harness-owned behavior
 
-- Search for product behavior implemented only in a desktop or mobile client when the capability must also work from the CLI or another UI. Put state, policy, persistence, and agent behavior in the harness/server, expose it through typed JSON-RPC, and keep each UI as a thin adapter. Pure presentation and platform-native window behavior may remain client-specific.
-  - Where to look: logic creeping into `crates/cowork-desktop/src/state.rs` or `apps/mobile/` that has no JSON-RPC counterpart in `crates/cowork-server/src/`
+- Search for product behavior implemented only in a desktop client when the capability must also work from the CLI or another UI. Put state, policy, persistence, and agent behavior in the harness/server, expose it through typed JSON-RPC, and keep each UI as a thin adapter. Pure presentation and platform-native window behavior may remain client-specific.
+  - Where to look: logic creeping into `crates/cowork-desktop/src/state.rs` that has no JSON-RPC counterpart in `crates/cowork-server/src/`
 
 ## Native host boundaries (desktop)
 

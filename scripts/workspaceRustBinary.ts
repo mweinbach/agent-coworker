@@ -179,51 +179,6 @@ export function buildWorkspaceDevBinaries<T extends WorkspaceBinary>(
   return executables;
 }
 
-export function buildWorkspaceTestBinaryArgs(
-  pkg: string,
-  testName: string,
-  options?: { unifyPackages?: readonly string[] },
-): string[] {
-  const packages = [pkg];
-  for (const extra of options?.unifyPackages ?? []) {
-    if (!packages.includes(extra)) {
-      packages.push(extra);
-    }
-  }
-  return [
-    "test",
-    "--no-run",
-    ...packages.flatMap((name) => ["-p", name]),
-    "--test",
-    testName,
-    "--message-format=json-render-diagnostics",
-  ];
-}
-
-/** Compile a named Rust integration test target without running it and return its executable. */
-export function buildWorkspaceTestBinary(
-  root: string,
-  pkg: string,
-  testName: string,
-  env: NodeJS.ProcessEnv = process.env,
-  options?: { unifyPackages?: readonly string[] },
-): string {
-  const args = buildWorkspaceTestBinaryArgs(pkg, testName, options);
-  const build = spawnSync("cargo", args, {
-    cwd: root,
-    env,
-    stdio: ["ignore", "pipe", "inherit"],
-    encoding: "utf8",
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  if (build.error || build.status !== 0) {
-    throw new Error(
-      `Failed to build ${testName} test binary with cargo ${args.join(" ")}: ${build.error?.message ?? `exit ${build.status ?? build.signal}`}`,
-    );
-  }
-  return reportedExecutable(build.stdout, testName);
-}
-
 /** Let Cargo check freshness and report the executable (including any custom target layout). */
 export function buildWorkspaceBinary(
   root: string,

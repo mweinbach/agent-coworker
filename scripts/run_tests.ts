@@ -1,13 +1,10 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { hostPlatform } from "../src/platform/host";
 import { scratchRoots } from "../src/platform/scratchRoots";
-import {
-  buildWorkspaceDevBinaries,
-  buildWorkspaceTestBinary,
-  cargoAvailable,
-} from "./workspaceRustBinary";
+import { buildWorkspaceDevBinaries, cargoAvailable } from "./workspaceRustBinary";
 
 export type TestInvocation = {
   command: string[];
@@ -36,7 +33,6 @@ const FULL_SUITE_RUST_BINARY_ENV: ReadonlyArray<readonly [FullSuiteRustBinary, s
   ["cowork-protocol-manifest", "COWORK_PROTOCOL_MANIFEST_BINARY"],
 ];
 
-const BRIDGE_CONTINUITY_ENV = "COWORK_TEST_BRIDGE_CONTINUITY_BINARY";
 // Passing all root packages keeps Cargo's feature unification identical to
 // `cargo test --workspace`, so CI jobs reading `rust-test`'s `linux-dev` cache
 // avoid recompiling Rune, Tokio, Reqwest, Rustls, and workspace crates.
@@ -47,10 +43,6 @@ const FULL_WORKSPACE_UNIFY_PACKAGES = [
   "cowork-desktop",
 ] as const;
 
-// Files that assert strict wall-clock frame budgets; when opt-in worker
-// parallelism is enabled, run these serially to avoid contention.
-const SERIAL_ONLY_TEST_REL_PATHS = new Set(["test/mobile.runtime-performance.test.ts"]);
-
 export function partitionTestFiles(testFiles: string[], batchSize: number): string[][] {
   const batches: string[][] = [];
   for (let index = 0; index < testFiles.length; index += batchSize) {
@@ -59,10 +51,13 @@ export function partitionTestFiles(testFiles: string[], batchSize: number): stri
   return batches;
 }
 
-export function resolveTestWorkerCount(env: NodeJS.ProcessEnv = process.env): number {
+export function resolveTestWorkerCount(
+  env: NodeJS.ProcessEnv = process.env,
+  parallelism: number = os.availableParallelism(),
+): number {
   const raw = env.COWORK_TEST_WORKERS?.trim();
   if (!raw) {
-    return 1;
+    return Math.min(Math.max(2, parallelism), 8);
   }
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed) || parsed < 1) {
@@ -83,11 +78,6 @@ export function prepareFullSuiteRustEnv(
       env: NodeJS.ProcessEnv,
       options?: { unifyPackages?: readonly string[] },
     ) => Partial<Record<FullSuiteRustBinary, string>>;
-    buildBridgeContinuityImpl?: (
-      root: string,
-      env: NodeJS.ProcessEnv,
-      options?: { unifyPackages?: readonly string[] },
-    ) => string;
   } = {},
 ): Record<string, string> {
   const exists = deps.existsSyncImpl ?? existsSync;
@@ -110,16 +100,9 @@ export function prepareFullSuiteRustEnv(
     }
   }
 
-  const existingBridge = resolveExisting(env[BRIDGE_CONTINUITY_ENV]);
-  const needsBridge = !existingBridge;
-  if (existingBridge) {
-    resolved[BRIDGE_CONTINUITY_ENV] = existingBridge;
-  }
-
-  if (missing.length === 0 && !needsBridge) {
+  if (missing.length === 0) {
     return resolved;
   }
-
   const hasCargo = (deps.cargoAvailableImpl ?? cargoAvailable)(repoRoot, env);
   if (!hasCargo) {
     return resolved;
@@ -140,24 +123,6 @@ export function prepareFullSuiteRustEnv(
       }
     }
   }
-
-  if (needsBridge) {
-    const buildBridge =
-      deps.buildBridgeContinuityImpl ??
-      ((root, buildEnv, options) =>
-        buildWorkspaceTestBinary(
-          root,
-          "cowork-desktop",
-          "bridge_profile_continuity",
-          buildEnv,
-          options,
-        ));
-    const builtBridge = buildBridge(repoRoot, env, unifyOptions);
-    if (builtBridge) {
-      resolved[BRIDGE_CONTINUITY_ENV] = builtBridge;
-    }
-  }
-
   return resolved;
 }
 
@@ -384,22 +349,8 @@ if (import.meta.main) {
       rmSync(junitOutfile, { force: true });
     }
   } else {
-    const parallelQueue: Array<{ index: number; batch: string[] }> = [];
-    const serialQueue: Array<{ index: number; batch: string[] }> = [];
-    for (let index = 0; index < batches.length; index += 1) {
-      const batch = batches[index]!;
-      const isSerialOnly = batch.some((file) =>
-        SERIAL_ONLY_TEST_REL_PATHS.has(path.relative(repoRoot, file).replaceAll("\\", "/")),
-      );
-      if (isSerialOnly) {
-        serialQueue.push({ index, batch });
-      } else {
-        parallelQueue.push({ index, batch });
-      }
-    }
-
-    let nextQueueIndex = 0;
-    const workerCount = Math.min(workers, Math.max(1, parallelQueue.length));
+    let nextBatchIndex = 0;
+    const workerCount = Math.min(workers, Math.max(1, batches.length));
     await Promise.all(
       Array.from({ length: workerCount }, async (_, workerIndex) => {
         const junitOutfile = path.join(
@@ -407,11 +358,11 @@ if (import.meta.main) {
           `agent-coworker-tests-${process.pid}-w${workerIndex}.junit.xml`,
         );
         try {
-          while (nextQueueIndex < parallelQueue.length) {
-            const item = parallelQueue[nextQueueIndex]!;
-            nextQueueIndex += 1;
+          while (nextBatchIndex < batches.length) {
+            const index = nextBatchIndex;
+            nextBatchIndex += 1;
             const failed = await runBatch({
-              batch: item.batch,
+              batch: batches[index]!,
               platform,
               repoRoot,
               junitOutfile,
@@ -419,7 +370,7 @@ if (import.meta.main) {
               captureOutput: true,
             });
             if (failed) {
-              indexedFailures.push({ index: item.index, failed });
+              indexedFailures.push({ index, failed });
             }
           }
         } finally {
@@ -427,28 +378,6 @@ if (import.meta.main) {
         }
       }),
     );
-
-    const serialJunitOutfile = path.join(
-      scratchDir,
-      `agent-coworker-tests-${process.pid}-serial.junit.xml`,
-    );
-    try {
-      for (const item of serialQueue) {
-        const failed = await runBatch({
-          batch: item.batch,
-          platform,
-          repoRoot,
-          junitOutfile: serialJunitOutfile,
-          extraEnv: rustEnv,
-          captureOutput: false,
-        });
-        if (failed) {
-          indexedFailures.push({ index: item.index, failed });
-        }
-      }
-    } finally {
-      rmSync(serialJunitOutfile, { force: true });
-    }
   }
 
   indexedFailures.sort((a, b) => a.index - b.index);

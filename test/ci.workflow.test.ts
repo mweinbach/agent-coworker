@@ -40,7 +40,6 @@ describe("main CI workflow", () => {
   });
 
   test("caches dependencies", () => {
-    expect(workflow).toContain("cache-scope: mobile");
     expect(setupBunAction).toContain("save-cache:");
     expect(setupBunAction).toContain("uses: actions/cache@v4");
     expect(setupBunAction).toContain("uses: actions/cache/restore@v4");
@@ -51,37 +50,6 @@ describe("main CI workflow", () => {
     expect(setupBunAction).not.toContain("apps/desktop/package.json");
     expect(setupBunAction).toContain("bun install --frozen-lockfile");
     expect(setupBunAction).not.toContain("node_modules");
-    expect(workflow).toContain("run: bun install --cwd apps/mobile --frozen-lockfile");
-  });
-
-  test("installs locked mobile SDK dependencies before the full test suite", () => {
-    const steps = jobs.test.steps;
-    const setupIndex = steps.findIndex((step) => step.uses === "./.github/actions/setup-bun");
-    const installIndex = steps.findIndex(
-      (step) => step.run === "bun install --cwd apps/mobile --frozen-lockfile",
-    );
-    const testIndex = steps.findIndex((step) => step.run === "bun run test");
-
-    expect(setupIndex).toBeGreaterThanOrEqual(0);
-    expect(installIndex).toBeGreaterThan(setupIndex);
-    expect(testIndex).toBeGreaterThan(installIndex);
-    expect(steps[installIndex].if).toBeUndefined();
-    expect(steps[installIndex]["continue-on-error"]).toBeUndefined();
-  });
-
-  test("shares the mobile dependency cache and lock inputs with the Mobile job", () => {
-    const testSetup = jobs.test.steps.find((step) => step.uses === "./.github/actions/setup-bun");
-    const mobileSetup = jobs.mobile.steps.find(
-      (step) => step.uses === "./.github/actions/setup-bun",
-    );
-    const inputs = testSetup?.with;
-    const cachePaths = inputs?.["cache-dependency-path"]?.trim().split(/\s+/) ?? [];
-
-    expect(inputs?.["cache-scope"]).toBe("mobile");
-    expect(inputs).toEqual(mobileSetup?.with);
-    expect(cachePaths).toContain("bun.lock");
-    expect(cachePaths).toContain("apps/mobile/bun.lock");
-    expect(cachePaths).toContain("apps/mobile/package.json");
   });
 
   test("keeps the core reliability guardrails", () => {
@@ -102,16 +70,13 @@ describe("main CI workflow", () => {
     expect(workflow).not.toContain("run: bun run test:stable");
   });
 
-  test("shares the root compiler without coupling raw-loop or mobile commands", () => {
+  test("shares the root compiler without coupling raw-loop commands", () => {
     const harnessPackage = JSON.parse(
       readFileSync(new URL("../packages/harness/package.json", import.meta.url), "utf8"),
     );
     expect(rootPackage.scripts?.typecheck).toBe("bunx tsc --noEmit");
     expect(rootPackage.scripts?.start).toBe(
       "cargo build --quiet -p cowork-server --bin cowork-server && cargo run --quiet -p cowork-desktop --bin cowork-desktop --",
-    );
-    expect(rootPackage.scripts?.["app:mobile:typecheck"]).toBe(
-      "cd apps/mobile && bun run typecheck",
     );
     expect(rootPackage.scripts?.["harness:run"]).toBe(
       "bun packages/harness/src/run_raw_agent_loops.ts",
@@ -144,7 +109,6 @@ describe("main CI workflow", () => {
     expect(workflow).toContain("test/build-desktop-resources.test.ts");
     expect(workflow).toContain("- name: Windows path and server smoke tests");
     expect(workflow).toContain("test/rust-server.http-and-rpc.integration.test.ts");
-    expect(workflow).toContain("test/rust-server.mobile-h3.integration.test.ts");
     expect(workflow).toContain("test/rust-server.jsonrpc-turns-and-tools.integration.test.ts");
     expect(workflow).toContain("test/rust-server.extensions-and-office.integration.test.ts");
   });
@@ -159,31 +123,6 @@ describe("main CI workflow", () => {
     expect(workflow).toContain("test/build-desktop-resources.test.ts");
     expect(workflow).not.toContain("electron-quality:");
     expect(workflow).not.toContain("apps/desktop/");
-  });
-
-  test("runs the mobile install, typecheck, autolinking, and dual-platform export lane", () => {
-    expect(workflow).toContain("mobile:");
-    expect(workflow).toContain("name: Mobile");
-    expect(workflow).toContain("timeout-minutes: 10");
-    expect(workflow).toContain("- name: Install mobile dependencies");
-    expect(workflow).toContain("run: bun install --cwd apps/mobile");
-    expect(workflow).toContain("- name: Mobile typecheck");
-    expect(workflow).toContain("run: bun run app:mobile:typecheck");
-    expect(workflow).toContain("- name: Verify Expo autolinking");
-    expect(workflow).toContain("expo-modules-autolinking resolve --platform apple --json");
-    expect(workflow).toContain("expo-modules-autolinking resolve --platform android --json");
-    expect(workflow).toContain('"packageName":"cowork-pinned-https"');
-    expect(workflow).toContain("- name: Export iOS mobile bundle");
-    expect(workflow).toContain(
-      'bunx expo export --platform ios --output-dir "$RUNNER_TEMP/cowork-mobile-ios" --clear',
-    );
-    expect(workflow).toContain("- name: Export Android mobile bundle");
-    expect(workflow).toContain(
-      'bunx expo export --platform android --output-dir "$RUNNER_TEMP/cowork-mobile-android" --clear',
-    );
-    expect(workflow).not.toContain("- name: Android native build smoke");
-    expect(workflow).not.toContain("./gradlew :app:assembleDebug");
-    expect(workflow).not.toContain("actions/setup-java@v4");
   });
 
   test("keeps remote MCP smoke opt-in via secrets-backed environment", () => {
@@ -377,45 +316,6 @@ describe("main CI workflow", () => {
     expect(linuxSandboxInputs?.["save-cache"]).toBe(
       "${{ matrix.arch == 'arm64' && 'true' || 'false' }}",
     );
-
-    const officeQualification = Bun.YAML.parse(
-      readFileSync(
-        new URL("../.github/workflows/office-conversion-qualification.yml", import.meta.url),
-        "utf8",
-      ),
-    ) as {
-      on?: { push?: { branches?: string[] } };
-      true?: { push?: { branches?: string[] } };
-      env?: Record<string, string>;
-      jobs: Record<
-        string,
-        {
-          steps: Array<{ uses?: string; with?: Record<string, string> }>;
-        }
-      >;
-    };
-    expect((officeQualification.on ?? officeQualification.true)?.push?.branches).toEqual([
-      "main",
-      "testing",
-    ]);
-    expect(officeQualification.env?.CARGO_INCREMENTAL).toBe("0");
-    const officeCacheInputs = officeQualification.jobs.qualify?.steps.find(
-      (step) => step.uses === "./.github/actions/setup-rust-cache",
-    )?.with;
-    expect(officeCacheInputs?.["cache-scope"]).toBe(
-      "${{ matrix.platform == 'darwin' && 'macos-smoke' || 'linux-dev' }}",
-    );
-    expect(officeCacheInputs?.["save-cache"]).toBe("false");
-  });
-
-  test("installs mobile dependencies before the dead-export check", () => {
-    const steps = jobs.lint.steps;
-    const installIndex = steps.findIndex(
-      (step) => step.run === "bun install --cwd apps/mobile --frozen-lockfile",
-    );
-    const knipIndex = steps.findIndex((step) => step.run === "bun run knip");
-    expect(installIndex).toBeGreaterThanOrEqual(0);
-    expect(knipIndex).toBeGreaterThan(installIndex);
   });
 
   test("pins the Rust toolchain and uses a portable, pruning Cargo cache", () => {

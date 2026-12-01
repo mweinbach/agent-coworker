@@ -1,6 +1,6 @@
 # agent-coworker
 
-A local-first AI coworker agent: Rust core harness (`crates/`), JSON-RPC WebSocket server (`cowork-server`), native Rust desktop client on Rune (`crates/cowork-desktop/`), CLI REPL (`cowork`), and Expo mobile client (`apps/mobile/`).
+A local-first AI coworker agent: Rust core harness (`crates/`), JSON-RPC WebSocket server (`cowork-server`), native Rust desktop client on Rune (`crates/cowork-desktop/`), and CLI REPL (`cowork`).
 
 ## Execution and communication
 
@@ -25,8 +25,7 @@ When adding a JSON-RPC method or notification:
 ## Layout
 
 - `crates/` — Rust harness, server, and native client workspace: agent loop (`crates/cowork-harness/`), server (`crates/cowork-server/`), tools (`crates/cowork-tools/`), providers (`crates/cowork-providers/`), MCP (`crates/cowork-mcp/`), storage (`crates/cowork-storage/`), CLI (`crates/cowork-cli/`), native Rune desktop app (`crates/cowork-desktop/`)
-- `src/` — shared TypeScript client contracts (`src/shared/`), WebSocket JSON-RPC client (`src/client/`), model/provider catalogs (`src/models/`, `src/providers/`), and platform/packaging helpers (`src/platform/`)
-- `apps/mobile/` — Expo mobile app (React Native)
+- `src/` — shared TypeScript client contracts (`src/shared/`) and platform/packaging helpers (`src/platform/`)
 - `packages/harness/` — dev harness, docs generation and checks
 - `test/` — Bun tests (`*.test.ts`, `*.test.tsx`)
 - `config/` — built-in defaults; model registry is `config/models/<provider>/` overlays on the models.dev snapshot `config/models-dev.json` (see `agent_docs/adding-models.md`)
@@ -41,10 +40,9 @@ Native desktop, CLI, and server can be built and launched directly with Cargo wi
 - `cargo run -p cowork-cli --bin cowork` — Rust CLI REPL
 - `cargo run -p cowork-server --bin cowork-server` — standalone WebSocket server (`ws://127.0.0.1:7337/ws`)
 
-For JS/TS tooling, mobile, packaging scripts, and docs checks, use Bun (not npm). Biome owns JS/TS lint and formatting; do not hand-maintain style.
+For JS/TS tooling, packaging scripts, and docs checks, use Bun (not npm). Biome owns JS/TS lint and formatting; do not hand-maintain style.
 
 - `bun install` — install root and `packages/*` dependencies
-- `bun install --cwd apps/mobile --frozen-lockfile` — install the locked mobile SDK dependencies required by the full test suite
 - `bun run start` / `bun run desktop:rune` / `bun run cli` / `bun run serve` — native Rune desktop app / alias / Rust CLI REPL / standalone server (`ws://127.0.0.1:7337/ws`)
 - `cargo test --workspace` — run all Rust crate unit and integration tests
 - `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` — Rust lint and format checks
@@ -81,7 +79,6 @@ Task-specific docs — load the one that matches your task before starting:
 - `agent_docs/repo-contracts.md` — repo-specific invariants (auth, config tiers, JSON-RPC projector, tools, runtime)
 - `agent_docs/code-review-rules.md` — review checklist for contract, authority-boundary, and IPC diffs
 - `agent_docs/desktop-ui.md` — native Rune desktop UI patterns, headless scenes, and verification workflow
-- `agent_docs/mobile-ui.md` — Expo/mobile patterns and verification
 - `agent_docs/model-selection.md` — which models to use for which work
 - `agent_docs/astra.md` — GPT-6 Astra prompting guidance, skill audit rules, and API migration constraints
 - `agent_docs/adding-models.md` — model registry metadata rules and the add-a-provider checklist

@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -38,11 +40,53 @@ pub struct MemoryEntry {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DbFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    exists: bool,
+}
+
+fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(DbFileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Some(DbFileIdentity { exists: true })
+    }
+}
+
+struct CachedMemoryConn {
+    conn: Connection,
+    identity: Option<DbFileIdentity>,
+}
+
+impl std::fmt::Debug for CachedMemoryConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedMemoryConn")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
 /// SQLite-backed memory store compatible with `src/memoryStore.ts`.
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
     workspace_db_path: PathBuf,
     user_db_path: PathBuf,
+    workspace_conn: Arc<Mutex<Option<CachedMemoryConn>>>,
+    user_conn: Arc<Mutex<Option<CachedMemoryConn>>>,
 }
 
 impl MemoryStore {
@@ -50,6 +94,8 @@ impl MemoryStore {
         Self {
             workspace_db_path,
             user_db_path,
+            workspace_conn: Arc::new(Mutex::new(None)),
+            user_conn: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -60,29 +106,46 @@ impl MemoryStore {
         }
     }
 
+    fn conn_slot(&self, scope: MemoryScope) -> &Arc<Mutex<Option<CachedMemoryConn>>> {
+        match scope {
+            MemoryScope::Workspace => &self.workspace_conn,
+            MemoryScope::User => &self.user_conn,
+        }
+    }
+
     fn with_db<T, F>(&self, scope: MemoryScope, op: F) -> Result<T>
     where
         F: FnOnce(&Connection) -> Result<T>,
     {
         let db_path = self.db_path(scope);
-        if let Some(parent) = db_path.parent() {
-            ensure_private_directory(parent)?;
+        let mut slot = self.conn_slot(scope).lock();
+        let reuse = slot.as_ref().is_some_and(|cached| {
+            cached.identity.is_some() && db_file_identity(db_path) == cached.identity
+        });
+        if !reuse {
+            if let Some(parent) = db_path.parent() {
+                ensure_private_directory(parent)?;
+            }
+            let conn = Connection::open(db_path)?;
+            harden_sqlite_family(db_path);
+            ensure_schema(&conn)?;
+            // `<home>/.cowork/memory.sqlite` doubles as the workspace database when the workspace is
+            // the home directory; it is the user's own cowork home, so it gets the user-scope policy.
+            let confinement =
+                if scope == MemoryScope::Workspace && self.workspace_db_path != self.user_db_path {
+                    LegacyImportConfinement::WorkspaceRoot
+                } else {
+                    LegacyImportConfinement::CoworkHome
+                };
+            ensure_legacy_imported(&conn, db_path, confinement)?;
+            *slot = Some(CachedMemoryConn {
+                conn,
+                identity: db_file_identity(db_path),
+            });
         }
-        let conn = Connection::open(db_path)?;
-        harden_sqlite_family(db_path);
-        ensure_schema(&conn)?;
-        // `<home>/.cowork/memory.sqlite` doubles as the workspace database when the workspace is
-        // the home directory; it is the user's own cowork home, so it gets the user-scope policy.
-        let confinement =
-            if scope == MemoryScope::Workspace && self.workspace_db_path != self.user_db_path {
-                LegacyImportConfinement::WorkspaceRoot
-            } else {
-                LegacyImportConfinement::CoworkHome
-            };
-        ensure_legacy_imported(&conn, db_path, confinement)?;
-        op(&conn)
+        let cached = slot.as_ref().expect("cached memory connection");
+        op(&cached.conn)
     }
-
     pub fn list(&self, scope: Option<MemoryScope>) -> Result<Vec<MemoryEntry>> {
         if let Some(s) = scope {
             return self.list_scope(s);
@@ -95,7 +158,7 @@ impl MemoryStore {
 
     fn list_scope(&self, scope: MemoryScope) -> Result<Vec<MemoryEntry>> {
         self.with_db(scope, |conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, content, created_at, updated_at
                  FROM memories
                  ORDER BY updated_at DESC",

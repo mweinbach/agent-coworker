@@ -49,9 +49,6 @@ is considered product-complete:
   connections when the failure crosses a client boundary.
 - Native Rune desktop UI, state, and host regressions belong under `crates/cowork-desktop/`
   (unit tests, headless scene checks, and `crates/cowork-desktop/tests/e2e_roundtrip.rs`).
-- Mobile component and store regressions belong under `test/mobile*.test.ts` or
-  `test/mobile*.test.tsx`; shared surfaces must be exercised for both iOS and
-  Android when the interaction differs by platform.
 - Public request, result, notification, or summary changes must also update
   `docs/websocket-protocol.md` and generated protocol artifacts.
 - The broader product guarantees and fault-injection checklist remain defined

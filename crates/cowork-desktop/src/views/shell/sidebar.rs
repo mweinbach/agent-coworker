@@ -19,8 +19,7 @@ use crate::views::base::{
     menu_separator, nav_empty_hint, nav_footer, nav_kit,
 };
 use crate::views::shell::helpers::{
-    contains_case_insensitive, filtered_threads, pending_input_count, split_workspaces,
-    thread_row_status,
+    filtered_threads, pending_input_count, split_workspaces, thread_row_status,
 };
 use crate::views::shell::icons;
 
@@ -116,7 +115,6 @@ fn sidebar_version(s: &AppState, t: &ThemeTokens, allow_spinners: bool) -> u64 {
     (
         std::mem::discriminant(&route.view),
         &route.active_thread_id,
-        &route.active_task_id,
         &s.active_workspace_id,
     )
         .hash(&mut h);
@@ -128,9 +126,6 @@ fn sidebar_version(s: &AppState, t: &ThemeTokens, allow_spinners: bool) -> u64 {
         s.shell_ui.sidebar_reorder_rev,
     )
         .hash(&mut h);
-
-    let tasks_enabled = super::helpers::tasks_feature_enabled(s);
-    tasks_enabled.hash(&mut h);
 
     s.desktop_settings.sidebar_section_order.len().hash(&mut h);
     for section_key in &s.desktop_settings.sidebar_section_order {
@@ -229,13 +224,6 @@ fn sidebar_version(s: &AppState, t: &ThemeTokens, allow_spinners: bool) -> u64 {
         }
     }
 
-    if tasks_enabled {
-        s.tasks.len().hash(&mut h);
-        for task in &s.tasks {
-            (&task.id, &task.title, &task.status).hash(&mut h);
-        }
-    }
-
     h.finish()
 }
 
@@ -262,7 +250,6 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
     let threads = filtered_threads(s, query, pending_filter);
     let (projects, one_off_ids, primary_one_off) = split_workspaces(s);
     let active_thread_id = s.route().active_thread_id.as_deref();
-    let active_task_id = s.route().active_task_id.as_deref();
 
     let motion = s.motion_tokens();
     let mut sections_stack = col()
@@ -276,13 +263,6 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
             SidebarSectionKey::Pinned => {
                 if let Some(sec) =
                     build_pinned_section(s, k, nk, t, &threads, active_thread_id, allow_spinners)
-                {
-                    sections_stack = sections_stack.child(sec);
-                }
-            }
-            SidebarSectionKey::Tasks => {
-                if let Some(sec) =
-                    build_tasks_section(s, k, nk, t, query, active_task_id, allow_spinners)
                 {
                     sections_stack = sections_stack.child(sec);
                 }
@@ -383,20 +363,6 @@ fn build_header_items(s: &AppState, k: &Kit, t: &ThemeTokens, pending: usize) ->
             })
             .build(k, t)
             .key("sidebar-needs-input"),
-        );
-    }
-
-    if super::helpers::tasks_feature_enabled(s) {
-        let tasks_selected = s.route().view == ViewId::Task;
-        items.push(
-            NavRow::new("Tasks")
-                .icon(&icons::CHECK_SQUARE)
-                .selected(tasks_selected)
-                .on_click_tx(|s: &mut AppState, tx| {
-                    s.dispatch_tx(Action::Navigate(NavAction::OpenView(ViewId::Task)), tx);
-                })
-                .build(k, t)
-                .key("sidebar-tasks-link"),
         );
     }
 
@@ -553,85 +519,6 @@ fn build_pinned_section(
         "section-pinned",
         "Pinned",
         SidebarSectionKey::Pinned,
-        None,
-        rows,
-    ))
-}
-
-fn build_tasks_section(
-    s: &AppState,
-    k: &Kit,
-    nk: &Kit,
-    t: &ThemeTokens,
-    query: &str,
-    active_task_id: Option<&str>,
-    allow_spinners: bool,
-) -> Option<El> {
-    if !super::helpers::tasks_feature_enabled(s) {
-        return None;
-    }
-    let trimmed = query.trim();
-    let q = if trimmed.is_empty() {
-        String::new()
-    } else if trimmed.is_ascii() {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_lowercase()
-    };
-    let visible: Vec<_> = s
-        .tasks
-        .iter()
-        .filter(|task| q.is_empty() || contains_case_insensitive(&task.title, &q))
-        .collect();
-    if visible.is_empty() {
-        return None;
-    }
-    let collapsed = s
-        .collapsed_sidebar_sections
-        .contains(&SidebarSectionKey::Tasks);
-    let reduce_motion = s.effective_reduce_motion();
-    let mut rows = Vec::new();
-    if !collapsed {
-        for task in visible {
-            let task_id = task.id.clone();
-            let status = match task.status.as_str() {
-                "running" | "in_progress" => Some(RowStatus::Busy),
-                "needs_input" | "waiting" | "blocked" => Some(RowStatus::Attention),
-                _ => None,
-            };
-            let selected =
-                s.route().view == ViewId::Task && active_task_id == Some(task.id.as_str());
-            let mut r = SidebarRow::new(task.title.clone())
-                .height(ROW_H)
-                .selected(selected)
-                .on_select(move |s: &mut AppState, tx| {
-                    s.dispatch_tx(Action::Navigate(NavAction::OpenTask(task_id.clone())), tx);
-                });
-            match status {
-                Some(RowStatus::Busy) => {
-                    if !allow_spinners {
-                        // Collapsed/closing pane: omit animated busy spinners.
-                    } else if reduce_motion {
-                        r = r.trailing(crate::views::base::status_dot(t.accent));
-                    } else {
-                        r = r.status(RowStatus::Busy);
-                    }
-                }
-                Some(other) => {
-                    r = r.status(other);
-                }
-                None => {}
-            }
-            rows.push(finish_kit_row(r.build(nk), selected, t).key(format!("task-{}", task.id)));
-        }
-    }
-    Some(build_collapsible_section(
-        s,
-        k,
-        t,
-        "section-tasks",
-        "Tasks",
-        SidebarSectionKey::Tasks,
         None,
         rows,
     ))

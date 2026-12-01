@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64_helper::decode_base64_permissive;
@@ -36,7 +36,6 @@ use uuid::Uuid;
 
 use crate::http_desktop::WebDesktopService;
 use crate::send_queue::{SendSinkOutcome, SocketSendQueue};
-use crate::startup::MobileH3AdminState;
 
 pub const DEFAULT_IDLE_EVICTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 pub const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -650,28 +649,6 @@ fn adopt_stored_child_agent_state(
     Some(usage)
 }
 
-pub(crate) type SkillImprovementHandle = (
-    Arc<cowork_harness::skill_improvement::SkillImprovementService>,
-    Option<tokio::task::JoinHandle<()>>,
-);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConnectionAccessFlags {
-    pub workspace_control_events_allowed: bool,
-    pub task_read_allowed: bool,
-    pub task_mutation_allowed: bool,
-}
-
-impl Default for ConnectionAccessFlags {
-    fn default() -> Self {
-        Self {
-            workspace_control_events_allowed: true,
-            task_read_allowed: true,
-            task_mutation_allowed: true,
-        }
-    }
-}
-
 pub struct ServerRuntimeState {
     pub working_directory: PathBuf,
     pub homedir: PathBuf,
@@ -683,7 +660,6 @@ pub struct ServerRuntimeState {
     pub journal: Arc<ThreadJournal>,
     pub send_queue: Arc<SocketSendQueue>,
     pub desktop_service: Option<Arc<WebDesktopService>>,
-    pub mobile_h3: RwLock<Option<Arc<MobileH3AdminState>>>,
     pub browser_access_token: Option<String>,
     pub network_exposed_listener: bool,
     pub max_pending_requests: usize,
@@ -691,15 +667,8 @@ pub struct ServerRuntimeState {
     pub soffice_runner: Arc<cowork_env::SofficeRunner>,
     pub worktree_service: Arc<cowork_tools::WorktreeService>,
     pub mcp_tool_cache: Arc<cowork_mcp::WorkspaceMcpToolCache>,
-    pub artifact_store: Arc<cowork_storage::ArtifactVersionStore>,
-    pub task_coordinator: Arc<cowork_harness::tasks::TaskCoordinator>,
-    pub task_subscribers: Arc<crate::task_routes::WorkspaceTaskSubscribers>,
-    pub canvas_documents: Arc<cowork_harness::canvas::CanvasDocumentPersistenceService>,
-    pub backup_manager: Arc<cowork_harness::backups::WorkspaceBackupManager>,
     pub observability: Arc<crate::observability::ServerObservability>,
     pub(crate) workspace_list_revision: std::sync::atomic::AtomicU64,
-    pub(crate) skill_improvement: Mutex<Option<SkillImprovementHandle>>,
-    pub(crate) task_notif_runtime: Arc<Mutex<Option<Weak<ServerRuntimeState>>>>,
     pub(crate) turn_settled_notify: Arc<Notify>,
     pub(crate) skill_mutation_bus: Mutex<Option<Arc<cowork_harness::SkillMutationBus>>>,
     pub(crate) skill_watcher_seq: std::sync::atomic::AtomicU64,
@@ -747,9 +716,16 @@ pub struct ServerRuntimeState {
     pub(crate) sessions: DashMap<String, Arc<Mutex<LiveSession>>>,
     pub(crate) creation_keys: DashMap<String, String>,
     pub(crate) ws_sinks: DashMap<String, mpsc::Sender<String>>,
-    pub(crate) connection_access: DashMap<String, ConnectionAccessFlags>,
     pub(crate) workspace_state_ids: DashMap<String, String>,
     pub(crate) workspace_subscribers: DashMap<String, HashSet<String>>,
+    /// Short-TTL cache for per-workspace `PromptProviderCatalog` snapshots built at turn start.
+    pub(crate) prompt_provider_catalog_cache: DashMap<
+        PathBuf,
+        (
+            Instant,
+            cowork_harness::system_prompt::PromptProviderCatalog,
+        ),
+    >,
 }
 
 impl ServerRuntimeState {
@@ -763,7 +739,6 @@ impl ServerRuntimeState {
         session_db: Arc<SessionDb>,
         journal: Arc<ThreadJournal>,
         desktop_service: Option<Arc<WebDesktopService>>,
-        mobile_h3: Option<Arc<MobileH3AdminState>>,
         browser_access_token: Option<String>,
         network_exposed_listener: bool,
         max_pending_requests: usize,
@@ -786,54 +761,10 @@ impl ServerRuntimeState {
             Some("1" | "true" | "yes" | "on")
         );
         let ai_paths = get_ai_coworker_paths(Some(&homedir), &env);
-        let artifact_store = Arc::new(cowork_storage::ArtifactVersionStore::new(
-            cowork_storage::ArtifactVersionStoreOptions {
-                root_dir: Some(ai_paths.root_dir.join("artifacts")),
-                homedir: Some(homedir.clone()),
-            },
-        ));
-        let task_subscribers = Arc::new(crate::task_routes::WorkspaceTaskSubscribers::new());
-        let task_notif_runtime: Arc<Mutex<Option<Weak<ServerRuntimeState>>>> =
-            Arc::new(Mutex::new(None));
-        let subs_for_sink = Arc::clone(&task_subscribers);
-        let rt_slot_for_sink = Arc::clone(&task_notif_runtime);
-        let task_notify: cowork_harness::tasks::TaskNotificationSink = Arc::new(move |notif| {
-            let weak_opt = rt_slot_for_sink.lock().clone();
-            if let Some(rt) = weak_opt.and_then(|w| w.upgrade()) {
-                subs_for_sink.notify(&rt, notif);
-            }
-        });
-        let task_coordinator = cowork_harness::tasks::TaskCoordinator::new(
-            cowork_harness::tasks::TaskCoordinatorOptions {
-                session_db: Arc::clone(&session_db),
-                notify: Some(task_notify),
-                artifact_store: Some(Arc::clone(&artifact_store)),
-                quiesce_task_threads: None,
-            },
-        )
-        .expect("TaskCoordinator::new is infallible with explicit artifact_store");
         let worktree_service = Arc::new(cowork_tools::WorktreeService::with_cowork_home(
             ai_paths.root_dir.clone(),
             env.clone(),
         ));
-        let canvas_documents = Arc::new(
-            cowork_harness::canvas::CanvasDocumentPersistenceService::new(
-                ai_paths.root_dir.clone(),
-            ),
-        );
-        let fallback_backup_tmp = env
-            .get("TMPDIR")
-            .or_else(|| env.get("TMP"))
-            .or_else(|| env.get("TEMP"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| ai_paths.root_dir.join("tmp"))
-            .join("cowork-session-backups");
-        let backup_manager = Arc::new(
-            cowork_harness::backups::WorkspaceBackupManager::with_fallback_root(
-                ai_paths.root_dir.clone(),
-                fallback_backup_tmp,
-            ),
-        );
         let initial_cfg = {
             let mut cfg_env = env.clone();
             cfg_env.insert(
@@ -881,7 +812,6 @@ impl ServerRuntimeState {
             journal,
             send_queue: Arc::new(SocketSendQueue::default()),
             desktop_service,
-            mobile_h3: RwLock::new(mobile_h3),
             browser_access_token,
             network_exposed_listener,
             max_pending_requests,
@@ -889,15 +819,8 @@ impl ServerRuntimeState {
             soffice_runner,
             worktree_service,
             mcp_tool_cache: Arc::new(cowork_mcp::WorkspaceMcpToolCache::new()),
-            artifact_store,
-            task_coordinator,
-            task_subscribers,
-            canvas_documents,
-            backup_manager,
             observability,
             workspace_list_revision: std::sync::atomic::AtomicU64::new(0),
-            skill_improvement: Mutex::new(None),
-            task_notif_runtime,
             turn_settled_notify: Arc::new(Notify::new()),
             skill_mutation_bus: Mutex::new(None),
             skill_watcher_seq: std::sync::atomic::AtomicU64::new(0),
@@ -929,9 +852,9 @@ impl ServerRuntimeState {
             sessions: DashMap::new(),
             creation_keys: DashMap::new(),
             ws_sinks: DashMap::new(),
-            connection_access: DashMap::new(),
             workspace_state_ids: DashMap::new(),
             workspace_subscribers: DashMap::new(),
+            prompt_provider_catalog_cache: DashMap::new(),
         }
     }
 
@@ -943,6 +866,33 @@ impl ServerRuntimeState {
     /// catalog, so a background catalog refresh reaches turn validation as well as the picker.
     pub fn model_registry(&self) -> Arc<ModelRegistry> {
         ModelRegistry::shared(&self.built_in_dir)
+    }
+
+    /// Returns a cached `PromptProviderCatalog` (10s TTL) for `cwd` so consecutive turns avoid
+    /// re-scanning all 16 provider stores and running Bedrock auth probes.
+    pub(crate) async fn cached_prompt_provider_catalog(
+        &self,
+        cwd: &Path,
+    ) -> cowork_harness::system_prompt::PromptProviderCatalog {
+        const TTL: Duration = Duration::from_secs(10);
+        if let Some(entry) = self.prompt_provider_catalog_cache.get(cwd)
+            && entry.0.elapsed() < TTL
+        {
+            return entry.1.clone();
+        }
+        let catalog = cowork_harness::system_prompt::PromptProviderCatalog::from_snapshot(
+            cowork_providers::read_provider_catalog_snapshot(
+                &self.catalog_build_options(cwd, false),
+            )
+            .await,
+        );
+        self.prompt_provider_catalog_cache
+            .insert(cwd.to_path_buf(), (Instant::now(), catalog.clone()));
+        catalog
+    }
+
+    pub(crate) fn invalidate_prompt_provider_catalog_cache(&self) {
+        self.prompt_provider_catalog_cache.clear();
     }
 
     pub fn load_workspace_config(&self, cwd: &Path) -> anyhow::Result<AgentConfig> {
@@ -963,43 +913,9 @@ impl ServerRuntimeState {
         self.ws_sinks.insert(connection_id.to_owned(), tx);
     }
 
-    pub fn set_mobile_h3(&self, mobile_h3: Option<Arc<MobileH3AdminState>>) {
-        *self.mobile_h3.write() = mobile_h3;
-    }
-
-    pub fn mobile_h3(&self) -> Option<Arc<MobileH3AdminState>> {
-        self.mobile_h3.read().clone()
-    }
-
-    pub fn set_connection_access(&self, connection_id: &str, flags: ConnectionAccessFlags) {
-        self.connection_access
-            .insert(connection_id.to_owned(), flags);
-        if !flags.workspace_control_events_allowed {
-            for mut entry in self.workspace_subscribers.iter_mut() {
-                entry.value_mut().remove(connection_id);
-            }
-        }
-    }
-
-    pub fn is_workspace_control_events_allowed(&self, connection_id: &str) -> bool {
-        self.connection_access
-            .get(connection_id)
-            .map(|r| r.value().workspace_control_events_allowed)
-            .unwrap_or(true)
-    }
-
-    pub fn is_task_read_allowed(&self, connection_id: &str) -> bool {
-        self.connection_access
-            .get(connection_id)
-            .map(|r| r.value().task_read_allowed)
-            .unwrap_or(true)
-    }
-
     pub fn remove_connection(&self, connection_id: &str) {
         self.ws_sinks.remove(connection_id);
-        self.connection_access.remove(connection_id);
         self.send_queue.remove_connection(connection_id);
-        self.task_subscribers.remove_connection(connection_id);
         for mut entry in self.workspace_subscribers.iter_mut() {
             entry.value_mut().remove(connection_id);
         }
@@ -1025,9 +941,6 @@ impl ServerRuntimeState {
         fallback_connection_id: Option<&str>,
         outbound: &JsonRpcLiteOutbound,
     ) {
-        let Ok(payload) = serde_json::to_value(outbound) else {
-            return;
-        };
         let mut recipients: Vec<String> = self
             .get_live_thread(thread_id)
             .map(|arc| arc.lock().subscribers.iter().cloned().collect())
@@ -1037,18 +950,44 @@ impl ServerRuntimeState {
         {
             recipients.push(fb.to_owned());
         }
-        for cid in recipients {
-            self.send_value_to_connection(&cid, &payload);
+        if recipients.is_empty() {
+            return;
         }
-    }
-
-    pub fn broadcast_to_all(&self, outbound: &JsonRpcLiteOutbound) {
         let Ok(payload) = serde_json::to_value(outbound) else {
             return;
         };
+        self.broadcast_value_to_connections(&recipients, &payload);
+    }
+
+    pub fn broadcast_to_all(&self, outbound: &JsonRpcLiteOutbound) {
         let cids: Vec<String> = self.ws_sinks.iter().map(|r| r.key().clone()).collect();
+        if cids.is_empty() {
+            return;
+        }
+        let Ok(payload) = serde_json::to_value(outbound) else {
+            return;
+        };
+        self.broadcast_value_to_connections(&cids, &payload);
+    }
+
+    fn broadcast_value_to_connections(&self, cids: &[String], payload: &Value) {
+        if cids.len() == 1 {
+            self.send_value_to_connection(&cids[0], payload);
+            return;
+        }
+        let mut prepared = crate::send_queue::PreparedBroadcastFrame::new(payload);
         for cid in cids {
-            self.send_value_to_connection(&cid, &payload);
+            let Some(tx) = self.ws_sinks.get(cid).map(|r| r.value().clone()) else {
+                continue;
+            };
+            self.send_queue
+                .send_prepared(cid, &mut prepared, |serialized| {
+                    match tx.try_send(serialized.to_owned()) {
+                        Ok(()) => SendSinkOutcome::Accepted,
+                        Err(mpsc::error::TrySendError::Full(_)) => SendSinkOutcome::Backpressured,
+                        Err(mpsc::error::TrySendError::Closed(_)) => SendSinkOutcome::Closed,
+                    }
+                });
         }
     }
 
@@ -1064,25 +1003,18 @@ impl ServerRuntimeState {
         self.broadcast_to_all(&outbound);
     }
 
-    pub(crate) fn emit_session_backup_state(
-        &self,
-        thread_id: &str,
-        fallback_conn_id: Option<&str>,
-        reason: &str,
-        backup: &cowork_harness::backups::SessionBackupPublicState,
-    ) {
-        let evt = cowork_harness::backups::SessionBackupStateEvent {
-            event_type: "session_backup_state".to_owned(),
-            session_id: thread_id.to_owned(),
-            reason: reason.to_owned(),
-            backup: backup.clone(),
-        };
-        if let Ok(val) = serde_json::to_value(&evt) {
-            let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
-                method: "cowork/session/backupState".to_owned(),
-                params: Some(val),
-            });
-            self.broadcast_to_thread(thread_id, fallback_conn_id, &outbound);
+    pub(crate) fn interrupt_session_for_quiesce(&self, session_id: &str, reason: &str) {
+        self.interrupt_turn_setup(session_id);
+        if let Some(ctrl) = self.active_turns.get(session_id) {
+            ctrl.cancel.interrupt(reason);
+            ctrl.steer.interrupt_codex_if_bound();
+            ctrl.interactions.cancel_all_pending(reason);
+        }
+        if let Some(live_arc) = self.get_live_thread(session_id) {
+            let mut live = live_arc.lock();
+            live.provider_state = None;
+            live.has_pending_approval = false;
+            live.has_pending_ask = false;
         }
     }
 
@@ -2672,18 +2604,18 @@ impl ServerRuntimeState {
     }
 
     pub(crate) fn list_root_threads(&self, cwd: Option<&str>) -> Vec<JsonRpcThread> {
-        let mut stored: HashMap<_, _> = self
+        let mut listing = self
             .session_db
             .list_root_thread_summaries(cwd)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut stored: HashMap<_, _> = std::mem::take(&mut listing.rows)
             .into_iter()
             .map(|row| (row.session.session_id.clone(), row))
             .collect();
         let mut threads = Vec::with_capacity(stored.len());
         for entry in self.sessions.iter() {
             let live = entry.value().lock();
-            if cwd.is_some_and(|cwd| live.cwd != cwd)
-                || live.session_kind != SessionKind::Root
+            if live.session_kind != SessionKind::Root
                 || live.parent_session_id.is_some()
                 || live.role.is_some()
             {
@@ -2697,13 +2629,15 @@ impl ServerRuntimeState {
             {
                 continue;
             }
+            // Project membership comes from storage, not `live.cwd`: moving a chat to another
+            // project keeps its execution cwd.
             if let Some(row) = stored.remove(&live.id) {
                 threads.push(Self::live_thread_summary(
                     &live,
                     row.metadata,
                     row.journal_tail_seq,
                 ));
-            } else if !self.task_coordinator.is_task_thread(&live.id) {
+            } else if listing.includes_live_without_row(&live.id, &live.cwd) {
                 // A live thread need not have had a durable session row at the time of the read.
                 threads.push(self.build_thread_from_live(&live));
             }
@@ -2754,9 +2688,6 @@ impl ServerRuntimeState {
         thread_id: &str,
         pinned: bool,
     ) -> Result<JsonRpcThread, String> {
-        if self.task_coordinator.is_task_thread(thread_id) {
-            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
-        }
         if self.load_thread(thread_id).is_none() {
             return Err(format!("Unknown thread: {thread_id}"));
         }
@@ -2786,9 +2717,6 @@ impl ServerRuntimeState {
         thread_id: &str,
         archived: bool,
     ) -> Result<JsonRpcThread, String> {
-        if self.task_coordinator.is_task_thread(thread_id) {
-            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
-        }
         if self.load_thread(thread_id).is_none() {
             return Err(format!("Unknown thread: {thread_id}"));
         }
@@ -2841,9 +2769,6 @@ impl ServerRuntimeState {
         &self,
         thread_id: &str,
     ) -> Result<JsonRpcThread, String> {
-        if self.task_coordinator.is_task_thread(thread_id) {
-            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
-        }
         if let Some(live_arc) = self.try_load_thread(thread_id)? {
             return Ok(self.build_thread_from_live(&live_arc.lock()));
         }
@@ -3423,11 +3348,10 @@ impl ServerRuntimeState {
                 .load_workspace_config(&cwd)
                 .map_err(|e| e.to_string())?;
         }
-        let backups_toggled = patch.get("backupsEnabled").and_then(Value::as_bool);
         let refreshes_prompt = SYSTEM_PROMPT_REFRESH_CONFIG_KEYS
             .iter()
             .any(|k| patch.contains_key(*k));
-        let (event, meta_for_backup, refreshed_child_prompt, config_changed) = {
+        let (event, refreshed_child_prompt, config_changed) = {
             let mut live = live_arc.lock();
             let before =
                 self.build_session_config_event(&live.id, &cfg, Some(&live.config_overrides));
@@ -3462,19 +3386,13 @@ impl ServerRuntimeState {
                     );
                     (live.parent_session_id.clone(), live.system_prompt.clone())
                 });
-            let meta = (
-                live.id.clone(),
-                live.title.clone(),
-                live.provider.as_str().to_owned(),
-                live.model.clone(),
-            );
             let config_changed = self.build_session_config_event(
                 &live.id,
                 &cfg_before,
                 Some(&prior_overrides),
             )["config"]
                 != evt["config"];
-            (evt, meta, refreshed_child_prompt, config_changed)
+            (evt, refreshed_child_prompt, config_changed)
         };
         // The parent's hydrated controller runs the child's executor turns and persists the
         // child with its own copy of the prompt; update it before persisting so neither path
@@ -3496,29 +3414,6 @@ impl ServerRuntimeState {
         // persisted; an update that leaves the effective config unchanged emitted nothing.
         if config_changed {
             self.broadcast_session_event(thread_id, "cowork/session/config", &event);
-        }
-        if let Some(enabled) = backups_toggled {
-            let state = if enabled {
-                self.backup_manager
-                    .ensure_initial_backup(
-                        &meta_for_backup.0,
-                        &cwd,
-                        Some(meta_for_backup.1),
-                        Some(meta_for_backup.2),
-                        Some(meta_for_backup.3),
-                    )
-                    .unwrap_or_else(|_| {
-                        self.backup_manager.read_session_backup_state(
-                            &meta_for_backup.0,
-                            &cwd,
-                            true,
-                        )
-                    })
-            } else {
-                self.backup_manager
-                    .read_session_backup_state(&meta_for_backup.0, &cwd, false)
-            };
-            self.emit_session_backup_state(&meta_for_backup.0, None, "requested", &state);
         }
         Ok(event)
     }
@@ -3635,7 +3530,7 @@ impl ServerRuntimeState {
     fn check_session_defaults_target(
         &self,
         cwd: &Path,
-        thread_id: &str,
+        _thread_id: &str,
         live_arc: &Arc<Mutex<LiveSession>>,
     ) -> Result<(), String> {
         {
@@ -3646,13 +3541,6 @@ impl ServerRuntimeState {
             if live.busy {
                 return Err("Agent is busy".to_owned());
             }
-        }
-        if let Some(active_task) = self
-            .session_db
-            .get_active_task_for_source_session(thread_id)
-            .map_err(|e| e.to_string())?
-        {
-            return Err(format!("Chat is locked by active task {}", active_task.id));
         }
         Ok(())
     }
@@ -3889,15 +3777,6 @@ impl ServerRuntimeState {
         target_session_id: &str,
         if_archived_at: Option<&str>,
     ) -> Result<Value, String> {
-        if self.task_coordinator.is_task_thread(target_session_id) {
-            return Err("Task threads must be managed through the task lifecycle".to_owned());
-        }
-        if let Ok(Some(active_task)) = self
-            .session_db
-            .get_active_task_for_source_session(target_session_id)
-        {
-            return Err(format!("Chat is locked by active task {}", active_task.id));
-        }
         // Workspace-scoped (SessionRegistry.ts `deleteSessionImpl`): a target whose live or
         // persisted working directory is another workspace is rejected before any side effect.
         let target_cwd = if let Some(live) = self.get_live_thread(target_session_id) {
@@ -4065,14 +3944,10 @@ impl ServerRuntimeState {
                 sub.value_mut().remove(connection_id);
             }
         }
-        if self.is_workspace_control_events_allowed(connection_id) {
-            self.workspace_subscribers
-                .entry(key)
-                .or_default()
-                .insert(connection_id.to_owned());
-        } else if let Some(mut sub) = self.workspace_subscribers.get_mut(&key) {
-            sub.value_mut().remove(connection_id);
-        }
+        self.workspace_subscribers
+            .entry(key)
+            .or_default()
+            .insert(connection_id.to_owned());
 
         let cfg = self.load_workspace_config(cwd).map_err(|e| e.to_string())?;
         let session_id = self.get_or_create_workspace_state_id(cwd);
@@ -4687,10 +4562,6 @@ impl ServerRuntimeState {
     }
 
     pub async fn shutdown(&self) {
-        let mobile_h3 = self.mobile_h3.write().take();
-        if let Some(h3) = mobile_h3 {
-            h3.stop().await;
-        }
         if let Some(task) = self.bootstrap_task.lock().take() {
             task.abort();
         }
@@ -4705,11 +4576,6 @@ impl ServerRuntimeState {
         if let Some(bus) = self.skill_mutation_bus.lock().take() {
             bus.stop();
         }
-        if let Some((_, ticker)) = self.skill_improvement.lock().take()
-            && let Some(h) = ticker
-        {
-            h.abort();
-        }
         for entry in self.agent_controls.iter() {
             entry.value().interrupt_running_children();
         }
@@ -4719,8 +4585,6 @@ impl ServerRuntimeState {
         *self.runtime_lease.lock() = None;
         self.pending_codex_logins.clear();
         self.codex_pool.close_all().await;
-        self.task_subscribers.clear();
-        self.connection_access.clear();
         self.ws_sinks.clear();
         self.sessions.clear();
         self.journal.close().await;
@@ -6136,7 +6000,6 @@ mod tests {
             false,
             session_db,
             journal,
-            None,
             None,
             None,
             false,

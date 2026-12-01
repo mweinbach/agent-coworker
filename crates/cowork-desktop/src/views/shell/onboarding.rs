@@ -1503,11 +1503,7 @@ fn build_defaults_step(
     );
 
     let enable_mcp = active_ws.map(|w| w.default_enable_mcp).unwrap_or(true);
-    let enable_backups = active_ws
-        .map(|w| w.default_backups_enabled)
-        .unwrap_or(false);
     let ws_mcp = active_ws.map(|w| w.id.clone());
-    let ws_bkp = active_ws.map(|w| w.id.clone());
 
     let mcp_switch = settings_switch(enable_mcp, "MCP servers")
         .disabled(ws_mcp.is_none())
@@ -1516,17 +1512,6 @@ fn build_defaults_step(
                 s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
                     workspace_id: ws_id.clone(),
                     defaults: json!({ "defaultEnableMcp": !enable_mcp }),
-                }));
-            }
-        })
-        .build(k);
-    let backups_switch = settings_switch(enable_backups, "Backups")
-        .disabled(ws_bkp.is_none())
-        .on_toggle(move |s: &mut AppState| {
-            if let Some(ws_id) = &ws_bkp {
-                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                    workspace_id: ws_id.clone(),
-                    defaults: json!({ "defaultBackupsEnabled": !enable_backups }),
                 }));
             }
         })
@@ -1548,10 +1533,6 @@ fn build_defaults_step(
                 SettingRow::new("MCP servers")
                     .description("Allow external tool servers configured for this workspace.")
                     .control(mcp_switch)
-                    .build(k, t),
-                SettingRow::new("Backups")
-                    .description("Opt-in recovery snapshots before workspace edits.")
-                    .control(backups_switch)
                     .build(k, t),
             ],
         )),
@@ -1830,7 +1811,6 @@ mod tests {
             default_enable_mcp: true,
             defaults: json!({
                 "mcpEnabled": true,
-                "backupEnabled": false,
             }),
             ..Default::default()
         }

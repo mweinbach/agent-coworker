@@ -374,14 +374,7 @@ impl ChatCompletionsStreamAccumulator {
             return Ok(true);
         }
 
-        let raw_val: Value = serde_json::from_str(trimmed).map_err(|err| {
-            ProviderTransportError::protocol(format!(
-                "Invalid Chat Completions SSE JSON chunk: {err}"
-            ))
-        })?;
-        self.raw_events.push(raw_val.clone());
-
-        let chunk: ChatCompletionsChunk = serde_json::from_value(raw_val).map_err(|err| {
+        let chunk: ChatCompletionsChunk = serde_json::from_str(trimmed).map_err(|err| {
             ProviderTransportError::protocol(format!(
                 "Failed to decode Chat Completions SSE chunk: {err}"
             ))

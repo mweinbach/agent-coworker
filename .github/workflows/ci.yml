@@ -69,21 +69,6 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
-        with:
-          cache-scope: mobile
-          cache-dependency-path: |
-            .bun-version
-            bun.lock
-            package.json
-            packages/*/package.json
-            apps/mobile/bun.lock
-            apps/mobile/package.json
-
-      # knip resolves apps/mobile through its tsconfig (`extends: expo/tsconfig.base`
-      # and the `@/*` alias); without the mobile SDK it reports false dead exports.
-      - name: Install mobile dependencies
-        run: bun install --cwd apps/mobile --frozen-lockfile
-
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
@@ -121,22 +106,8 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
-        with:
-          cache-scope: mobile
-          cache-dependency-path: |
-            .bun-version
-            bun.lock
-            package.json
-            packages/*/package.json
-            apps/mobile/bun.lock
-            apps/mobile/package.json
-
-      - name: Install mobile dependencies
-        run: bun install --cwd apps/mobile --frozen-lockfile
-
       # The black-box rust-server suites compile and spawn the native server and
-      # run real sandboxed shell tools through it; bridge continuity tests also
-      # compile and execute cowork-desktop's persistence test binary.
+      # run real sandboxed shell tools through it.
       - name: Setup Linux sandbox
         uses: ./.github/actions/setup-linux-sandbox
 
@@ -359,7 +330,6 @@ jobs:
           test/paths.test.ts
           test/cli-entrypoint.test.ts
           test/rust-server.http-and-rpc.integration.test.ts
-          test/rust-server.mobile-h3.integration.test.ts
 
       - name: Cross-platform task and server regressions
         run: >
@@ -446,48 +416,3 @@ jobs:
       - name: Build cowork-server binary
         run: bun run build:server-binary
 
-  mobile:
-    name: Mobile
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      EXPO_NO_TELEMETRY: "1"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup dependencies
-        uses: ./.github/actions/setup-bun
-        with:
-          cache-scope: mobile
-          cache-dependency-path: |
-            .bun-version
-            bun.lock
-            package.json
-            packages/*/package.json
-            apps/mobile/bun.lock
-            apps/mobile/package.json
-
-      - name: Install mobile dependencies
-        run: bun install --cwd apps/mobile --frozen-lockfile
-
-      - name: Mobile typecheck
-        run: bun run app:mobile:typecheck
-
-      - name: Verify Expo autolinking
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd apps/mobile
-          bunx expo-modules-autolinking resolve --platform apple --json > "$RUNNER_TEMP/mobile-autolinking-ios.json"
-          grep -q '"packageName":"cowork-pinned-https"' "$RUNNER_TEMP/mobile-autolinking-ios.json"
-          grep -q '"CoworkPinnedHttpsModule"' "$RUNNER_TEMP/mobile-autolinking-ios.json"
-          bunx expo-modules-autolinking resolve --platform android --json > "$RUNNER_TEMP/mobile-autolinking-android.json"
-          grep -q '"packageName":"cowork-pinned-https"' "$RUNNER_TEMP/mobile-autolinking-android.json"
-          grep -q '"co.weinbach.cowork.mobile.pinnedhttps.CoworkPinnedHttpsModule"' "$RUNNER_TEMP/mobile-autolinking-android.json"
-
-      - name: Export iOS mobile bundle
-        run: cd apps/mobile && bunx expo export --platform ios --output-dir "$RUNNER_TEMP/cowork-mobile-ios" --clear
-
-      - name: Export Android mobile bundle
-        run: cd apps/mobile && bunx expo export --platform android --output-dir "$RUNNER_TEMP/cowork-mobile-android" --clear

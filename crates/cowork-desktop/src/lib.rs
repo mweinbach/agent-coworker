@@ -198,8 +198,6 @@ static SCENES: &[SceneEntry] = &[
     ("quick-chat", scene_quick_chat),
     ("thread-window", scene_thread_window),
     ("utility", scene_utility),
-    ("tasks", scene_tasks),
-    ("primitives", scene_primitives),
 ];
 
 fn apply_scene_env_overrides(state: &mut AppState) {
@@ -253,20 +251,6 @@ fn scene_settings(state: &mut AppState) {
     state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
         SettingsPageId::from_route_segment(&requested),
     ))));
-}
-
-/// The Tasks view's landing, with the Tasks feature flag switched on so the surface exists.
-fn scene_tasks(state: &mut AppState) {
-    apply_scene_env_overrides(state);
-    state.feature_flags.insert("tasks".into(), true);
-    state.dispatch(Action::Navigate(NavAction::OpenView(ViewId::Task)));
-}
-
-/// The base primitive gallery (`views::base::gallery`): every primitive in its states, for
-/// comparing against the Claude reference screenshots. Only this scene routes there.
-fn scene_primitives(state: &mut AppState) {
-    apply_scene_env_overrides(state);
-    views::base::gallery::activate();
 }
 
 fn scene_chat(state: &mut AppState) {
@@ -446,8 +430,8 @@ fn scene_chat_demo(state: &mut AppState) {
         completed_at: Some(1_700_000_016_000),
         error: None,
     });
-    rt.agent_run_feeds.insert(
-        "sub-rev-1".to_string(),
+    rt.set_agent_run_feed(
+        "sub-rev-1",
         vec![state::FeedItem::Message {
             id: "sub-msg-1".to_string(),
             role: state::FeedMessageRole::Assistant,
@@ -1321,9 +1305,6 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             native::menu::sync_application_menu(state);
-            if let Some(delay) = state.next_canvas_wake_delay_secs() {
-                tx.wake_at(state.app_elapsed_secs + delay);
-            }
             if let Some(delay) = state.next_persist_wake_delay_secs() {
                 tx.wake_at(state.app_elapsed_secs + delay);
             }
@@ -1362,12 +1343,7 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             }
         }
         if let Some(deadline) = mirror.inspector_anim_until.get() {
-            let canvas_active = views::shell::state::has_active_canvas_target(state);
-            let closed = if canvas_active {
-                !state.shell_ui.canvas_pane.is_open()
-            } else {
-                !state.context_sidebar.is_open()
-            };
+            let closed = !state.context_sidebar.is_open();
             if !deadline.is_active(now) {
                 mirror.inspector_anim_until.set(None);
                 if closed {
@@ -1466,9 +1442,6 @@ fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             cx.foreground(tokens.text_base);
             cx.focus_ring(2.0, 2.5, tokens.focus_ring);
             cx.web_focus();
-            if state.scene_mode && views::base::gallery::is_active() {
-                return views::base::gallery::view(state, kit, tokens);
-            }
             views::shell::view(state, cx, kit, tokens)
         },
     )

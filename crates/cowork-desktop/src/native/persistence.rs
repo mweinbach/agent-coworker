@@ -734,7 +734,7 @@ impl PersistenceService {
             }
         }
 
-        let formatted = serde_json::to_string_pretty(&sanitized)?;
+        let formatted = serde_json::to_string(&sanitized)?;
         let state_path = self.state_file_path();
         cowork_config::write_text_file_atomic(&state_path, &formatted, Some(0o600)).map_err(
             |source| PersistenceError::Config {
@@ -1235,10 +1235,6 @@ pub fn merge_core_snapshot_into_document(base: Value, snapshot: &PersistedDeskto
             );
             map.insert("yolo".to_string(), json!(ws.yolo));
             map.insert("defaultEnableMcp".to_string(), json!(ws.default_enable_mcp));
-            map.insert(
-                "defaultBackupsEnabled".to_string(),
-                json!(ws.default_backups_enabled),
-            );
             set_or_remove_trimmed_str(&mut map, "defaultProvider", ws.default_provider.as_deref());
             set_or_remove_trimmed_str(&mut map, "defaultModel", ws.default_model.as_deref());
             set_or_remove_trimmed_str(
@@ -2199,11 +2195,6 @@ fn sanitize_workspaces(raw: Option<&Vec<Value>>, one_off_root: &Path) -> Vec<Val
         } else {
             map.insert("defaultEnableMcp".to_string(), json!(true));
         }
-        if let Some(backups) = map.get("defaultBackupsEnabled").and_then(Value::as_bool) {
-            map.insert("defaultBackupsEnabled".to_string(), json!(backups));
-        } else {
-            map.insert("defaultBackupsEnabled".to_string(), json!(false));
-        }
         if let Some(yolo) = map.get("yolo").and_then(Value::as_bool) {
             map.insert("yolo".to_string(), json!(yolo));
         } else {
@@ -2832,13 +2823,6 @@ fn sync_lmstudio_hidden_models_into_document(doc: &mut Map<String, Value>, hidde
 const WORKSPACE_DEFAULT_KEY_PAIRS: &[(&str, &str)] = &[
     ("defaultAdvancedMemory", "advancedMemory"),
     ("defaultMemoryGenerationModel", "memoryGenerationModel"),
-    ("defaultSkillImprovementEnabled", "skillImprovementEnabled"),
-    ("defaultSkillImprovementModel", "skillImprovementModel"),
-    ("defaultSkillImprovementScope", "skillImprovementScope"),
-    (
-        "defaultSkillImprovementExcludedSkills",
-        "skillImprovementExcludedSkills",
-    ),
     ("defaultToolOutputOverflowChars", "toolOutputOverflowChars"),
     (
         "defaultWorkflowMaxConcurrentAgents",
@@ -2951,9 +2935,6 @@ pub(crate) fn core_workspace_from_value(value: &Value) -> Option<WorkspaceRecord
     ws.user_profile = map.get("userProfile").filter(|v| v.is_object()).cloned();
     if let Some(mcp) = map.get("defaultEnableMcp").and_then(Value::as_bool) {
         ws.default_enable_mcp = mcp;
-    }
-    if let Some(backups) = map.get("defaultBackupsEnabled").and_then(Value::as_bool) {
-        ws.default_backups_enabled = backups;
     }
 
     let mut defaults_map = map
@@ -3886,7 +3867,6 @@ mod tests {
         );
         ws.yolo = true;
         ws.default_enable_mcp = false;
-        ws.default_backups_enabled = true;
         ws.default_provider = Some("openai".to_string());
         ws.default_model = Some("gpt-5.4".to_string());
 
@@ -3894,9 +3874,9 @@ mod tests {
             workspaces: vec![ws.clone()],
             workspace_order: vec![ws.id.clone()],
             collapsed_sidebar_sections: vec![
-                SidebarSectionKey::Tasks,
+                SidebarSectionKey::Workspaces,
                 SidebarSectionKey::Chats,
-                SidebarSectionKey::Tasks,
+                SidebarSectionKey::Workspaces,
             ],
             active_workspace_id: Some(ws.id.clone()),
             ..PersistedDesktopState::default()
@@ -3906,13 +3886,12 @@ mod tests {
         let loaded = service.load_core_state().unwrap();
         assert_eq!(
             loaded.collapsed_sidebar_sections,
-            vec![SidebarSectionKey::Tasks, SidebarSectionKey::Chats]
+            vec![SidebarSectionKey::Workspaces, SidebarSectionKey::Chats]
         );
         assert_eq!(loaded.workspaces.len(), 1);
         let reloaded_ws = &loaded.workspaces[0];
         assert!(reloaded_ws.yolo);
         assert!(!reloaded_ws.default_enable_mcp);
-        assert!(reloaded_ws.default_backups_enabled);
         assert_eq!(reloaded_ws.default_provider.as_deref(), Some("openai"));
         assert_eq!(reloaded_ws.default_model.as_deref(), Some("gpt-5.4"));
 

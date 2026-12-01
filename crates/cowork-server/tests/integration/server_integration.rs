@@ -106,9 +106,6 @@ impl IsolatedServerEnv {
             host: "127.0.0.1".into(),
             port: 0,
             yolo: false,
-            mobile_h3: false,
-            mobile_h3_host: "127.0.0.1".into(),
-            mobile_h3_port: 0,
             homedir: Some(self.home_dir.clone()),
             built_in_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")),
             env: self.env.clone(),
@@ -1092,12 +1089,11 @@ async fn sidecar_reports_real_download_progress_without_delaying_server_listenin
 }
 
 #[tokio::test]
-async fn protocol_error_codes_cors_preflight_mobile_h3_and_parent_env_scrubbing() {
+async fn protocol_error_codes_cors_preflight_and_parent_env_scrubbing() {
     let mut iso = IsolatedServerEnv::new();
     iso.env
         .insert("COWORK_DESKTOP_PARENT_MANAGED".into(), "1".into());
     let mut opts = iso.server_options();
-    opts.mobile_h3 = true;
     opts.env = iso.env.clone();
 
     let handle = start_server(opts).await.unwrap();
@@ -1108,10 +1104,6 @@ async fn protocol_error_codes_cors_preflight_mobile_h3_and_parent_env_scrubbing(
             .env
             .contains_key("COWORK_DESKTOP_PARENT_MANAGED")
     );
-
-    let listening = handle.listening_event();
-    let h3 = listening.mobile_h3.expect("expected mobileH3 metadata");
-    assert!(h3.ticket.starts_with("cowork-pair://"));
 
     let port = handle.port();
     let base = format!("http://127.0.0.1:{port}");
@@ -1145,25 +1137,6 @@ async fn protocol_error_codes_cors_preflight_mobile_h3_and_parent_env_scrubbing(
         browser_disabled.text().await.unwrap(),
         "Browser access is not enabled for this server"
     );
-
-    // /mobile-h3/trusted requires Bearer adminToken
-    let unauth_h3 = http
-        .get(format!("{base}/mobile-h3/trusted"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unauth_h3.status(), 401);
-
-    let auth_h3: Value = http
-        .get(format!("{base}/mobile-h3/trusted"))
-        .bearer_auth(&h3.admin_token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(auth_h3["trustedDevices"], json!([]));
 
     // Verify -32700 parse error, -32601 unknown method, and -32602 invalid params over WS
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws"))

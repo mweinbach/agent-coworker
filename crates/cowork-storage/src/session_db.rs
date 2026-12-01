@@ -7,20 +7,19 @@ use cowork_config::{ProviderName, SandboxConfig, SandboxMode, same_workspace_pat
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::error::{Result, StorageError, is_corruption_error};
 use crate::hardening::{ensure_private_directory, harden_sqlite_family, quarantine_corrupted_db};
 use crate::legacy_import::{create_legacy_session_snapshot, import_legacy_snapshots_from_dir};
 use crate::migrations::{bootstrap_session_db, get_applied_migration_versions};
 use crate::types::{
-    AgentExecutionState, ConversationImportPersistResult, CreateTaskInput,
-    PersistedExternalConversationImport, PersistedExternalConversationImportMutation,
-    PersistedSessionMutation, PersistedSessionRecord, PersistedSessionSnapshotData,
-    PersistedSessionSummary, PersistedThreadJournalEvent, PersistedThreadJournalFailure,
-    PersistedThreadMetadata, PersistedThreadMetadataPatch, RootThreadListRow, SessionDbOptions,
-    SessionKind, SessionPersistenceStatus, SessionTitleSource, StartupReconciliationReport,
-    ThreadJournalEventInput, ThreadSection, UpsertThreadSectionInput,
+    AgentExecutionState, ConversationImportPersistResult, PersistedExternalConversationImport,
+    PersistedExternalConversationImportMutation, PersistedSessionMutation, PersistedSessionRecord,
+    PersistedSessionSnapshotData, PersistedSessionSummary, PersistedThreadJournalEvent,
+    PersistedThreadJournalFailure, PersistedThreadMetadata, PersistedThreadMetadataPatch,
+    RootThreadListRow, RootThreadListing, SessionDbOptions, SessionKind, SessionPersistenceStatus,
+    SessionTitleSource, StartupReconciliationReport, ThreadJournalEventInput, ThreadSection,
+    UpsertThreadSectionInput,
 };
 use crate::write_coordinator::{
     SessionDbWriteCoordinator, SessionDbWriteCoordinatorOptions, SessionDbWriteLockDiagnostics,
@@ -617,7 +616,7 @@ impl SessionDb {
     /// excluding `session_id` itself (`sessionDb.listSessionTreeIds` parity).
     pub fn list_session_tree_ids(&self, session_id: &str) -> Result<Vec<String>> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "WITH RECURSIVE session_tree(session_id) AS (
                    SELECT ?1
                    UNION
@@ -643,7 +642,7 @@ impl SessionDb {
             return Ok(Vec::new());
         }
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT session_id
                  FROM sessions
                  WHERE parent_session_id = ?1 AND session_kind != 'root'
@@ -670,7 +669,7 @@ impl SessionDb {
         let filter_ws = working_directory.map(str::trim).filter(|s| !s.is_empty());
 
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT
                    session_id, title, title_source, title_model, provider, model,
                    created_at, updated_at, message_count, last_event_seq,
@@ -681,11 +680,17 @@ impl SessionDb {
             )?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
+            let mut path_matches = HashMap::new();
             while let Some(row) = rows.next()? {
-                if let Some(target) = filter_ws
-                    && !same_workspace_path(&row.get::<_, String>("working_directory")?, target)
-                {
-                    continue;
+                if let Some(target) = filter_ws {
+                    let wd: String = row.get("working_directory")?;
+                    if wd != target
+                        && !*path_matches
+                            .entry(wd.clone())
+                            .or_insert_with(|| same_workspace_path(&wd, target))
+                    {
+                        continue;
+                    }
                 }
                 if let Some(summary) = read_session_summary(row)? {
                     out.push(summary);
@@ -696,13 +701,11 @@ impl SessionDb {
     }
 
     /// List chat summaries in one read. Keep idle roots here: a busy live session may
-    /// override an otherwise unlistable row. The server merges live state before paging.
-    pub fn list_root_thread_summaries(
-        &self,
-        workspace: Option<&str>,
-    ) -> Result<Vec<RootThreadListRow>> {
+    /// override an otherwise unlistable row. The server merges live state before paging,
+    /// using `listed_elsewhere` so loaded chats follow the same project membership.
+    pub fn list_root_thread_summaries(&self, workspace: Option<&str>) -> Result<RootThreadListing> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT s.session_id, s.title, s.title_source, s.title_model, s.provider, s.model,
                         s.created_at, s.updated_at, s.message_count, s.last_event_seq,
                         s.has_pending_ask, s.has_pending_approval, s.working_directory,
@@ -720,6 +723,7 @@ impl SessionDb {
             )?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
+            let mut listed_elsewhere = HashSet::new();
             let mut path_matches = HashMap::new();
             while let Some(row) = rows.next()? {
                 let effective_project_path: String = row.get("effective_project_path")?;
@@ -729,6 +733,7 @@ impl SessionDb {
                         same_workspace_path(&effective_project_path, target)
                     })
                 {
+                    listed_elsewhere.insert(row.get("session_id")?);
                     continue;
                 }
                 let Some(session) = read_session_summary(row)? else { continue };
@@ -760,7 +765,11 @@ impl SessionDb {
                     session,
                 });
             }
-            Ok(out)
+            Ok(RootThreadListing {
+                workspace: workspace.map(str::to_owned),
+                rows: out,
+                listed_elsewhere,
+            })
         })
     }
 
@@ -935,7 +944,7 @@ impl SessionDb {
             };
 
             let raw_rows: Vec<_> = if let Some(lim) = limit {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
                      FROM thread_journal_events
                      WHERE thread_id = ?1 AND seq > ?2
@@ -948,7 +957,7 @@ impl SessionDb {
                 )?;
                 iter.collect::<rusqlite::Result<Vec<_>>>()?
             } else {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
                      FROM thread_journal_events
                      WHERE thread_id = ?1 AND seq > ?2
@@ -1874,102 +1883,6 @@ impl SessionDb {
             .await
     }
 
-    pub async fn create_task(&self, input: CreateTaskInput) -> Result<()> {
-        self.write_coordinator
-            .run_exclusive("create_task", || async move {
-                self.with_rw_conn_mut(|conn| {
-                    let tx = conn.transaction()?;
-                    let now = input.thread.created_at.clone();
-                    tx.execute(
-                        "INSERT INTO tasks (
-                           task_id, workspace_path, title, objective, context,
-                           source_session_id, creation_origin, creation_idempotency_key,
-                           status, revision, review_required, review_rounds,
-                           created_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13)",
-                        params![
-                            input.id,
-                            input.workspace_path,
-                            input.title,
-                            input.objective,
-                            input.context,
-                            input.source_session_id,
-                            input.creation_origin,
-                            input.creation_idempotency_key,
-                            input.initial_status,
-                            if input.review_required { 1_i64 } else { 0_i64 },
-                            input.review_rounds,
-                            now,
-                            now,
-                        ],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO task_threads (
-                           thread_id, task_id, session_id, title, created_by, created_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![
-                            input.thread.id,
-                            input.id,
-                            input.thread.session_id,
-                            input.thread.title,
-                            input.thread.created_by,
-                            input.thread.created_at,
-                            input.thread.updated_at,
-                        ],
-                    )?;
-                    for wi in &input.work_items {
-                        let outputs_json = serde_json::to_string(&wi.expected_outputs)?;
-                        tx.execute(
-                            "INSERT INTO task_work_items (
-                               work_item_id, task_id, title, description, status,
-                               assigned_thread_id, expected_outputs_json, completion_evidence,
-                               position, created_at, updated_at
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL, ?7, ?8, ?9)",
-                            params![
-                                wi.id,
-                                input.id,
-                                wi.title,
-                                wi.description,
-                                wi.status,
-                                outputs_json,
-                                wi.position,
-                                wi.created_at,
-                                wi.updated_at,
-                            ],
-                        )?;
-                    }
-                    tx.execute(
-                        "INSERT INTO task_activity (
-                           activity_id, task_id, seq, thread_id, work_item_id,
-                           kind, summary, detail, created_at
-                         ) VALUES (?1, ?2, 1, ?3, NULL, 'task_created', ?4, NULL, ?5)",
-                        params![
-                            Uuid::new_v4().to_string(),
-                            input.id,
-                            input.thread.id,
-                            format!("Task created: {}", input.title),
-                            now,
-                        ],
-                    )?;
-                    tx.commit()?;
-                    Ok(())
-                })
-            })
-            .await
-    }
-
-    pub fn get_task_status(&self, task_id: &str) -> Result<Option<String>> {
-        self.with_read_conn(|conn| {
-            conn.query_row(
-                "SELECT status FROM tasks WHERE task_id = ?1",
-                params![task_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(StorageError::from)
-        })
-    }
-
     /// Startup crash-recovery reconciliation scoped optionally to a single workspace.
     ///
     /// - Transitions stale `sessions` (`execution_state IN ('running', 'pending_init')`) out of
@@ -2463,86 +2376,15 @@ fn reconcile_stale_execution_states_sync(
         }
     }
 
-    // Reconcile active tasks in ('working', 'planning') scoped to target workspace whose
-    // *primary* task thread crashed. The primary thread is the first thread in task order
-    // (`ORDER BY created_at, thread_id`, matching `get_task` / TS `getTask().threads[0]`).
-    // An errored secondary thread must not fail the task: `TaskCoordinator::fail_primary_task_run`
-    // and TS `reconcileFailedRuns` both ignore non-primary threads, and failing here would also
-    // drop every work-item claim and block in-progress items of a recoverable task.
-    let active_tasks: Vec<(String, String, String)> = {
-        let mut stmt = tx.prepare(
-            "SELECT t.task_id, t.workspace_path, tt.thread_id
-             FROM tasks t
-             JOIN task_threads tt ON tt.thread_id = (
-                 SELECT first.thread_id
-                 FROM task_threads first
-                 WHERE first.task_id = t.task_id
-                 ORDER BY first.created_at, first.thread_id
-                 LIMIT 1
-             )
-             JOIN sessions s ON s.session_id = tt.session_id
-             WHERE t.status IN ('working', 'planning')
-               AND s.execution_state = 'errored'",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    let mut tasks_reconciled = 0_usize;
-    for (task_id, ws_path, primary_thread_id) in active_tasks {
-        if let Some(target_ws) = workspace_filter
-            && !same_workspace_path(&ws_path, target_ws)
-        {
-            continue;
-        }
-        let changed = tx.execute(
-            "UPDATE tasks
-             SET status = 'failed',
-                 revision = revision + 1,
-                 updated_at = ?2
-             WHERE task_id = ?1
-               AND status IN ('working', 'planning')",
-            params![task_id, now],
-        )?;
-        if changed > 0 {
-            // Same terminal side effects as `set_status_in_open_tx` (cancel active artifact
-            // revisions, log `status_changed`) before the crash-specific claim/item cleanup.
-            crate::tasks::record_startup_task_failure_in_open_tx(
-                &tx,
-                &task_id,
-                Some(&primary_thread_id),
-                &now,
-            )?;
-            tx.execute(
-                "DELETE FROM task_work_item_claims WHERE task_id = ?1",
-                params![task_id],
-            )?;
-            tx.execute(
-                "UPDATE task_work_items
-                 SET status = 'blocked', updated_at = ?2
-                 WHERE task_id = ?1 AND status = 'in_progress'",
-                params![task_id, now],
-            )?;
-            tasks_reconciled += changed;
-        }
-    }
-
     tx.commit()?;
     Ok(StartupReconciliationReport {
         sessions_reconciled: reconciled_session_ids.len(),
         turns_interrupted,
-        tasks_reconciled,
     })
 }
 
 fn find_open_journal_turns(conn: &Connection, thread_id: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT event_type, turn_id
          FROM thread_journal_events
          WHERE thread_id = ?1

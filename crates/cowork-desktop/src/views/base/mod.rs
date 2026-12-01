@@ -28,8 +28,6 @@
 //! Handlers are closures over `&mut AppState` (plus `&mut Tx` for the `_tx` variants), like the
 //! kit's own controls. Builders that wrap a kit control return the kit builder preconfigured
 //! (`secondary_button("Save").on_press(..).build(k)`), so every kit option stays available.
-//!
-//! `gallery` renders every primitive in its states for the headless `primitives` scene.
 
 use rune::{El, Tx};
 
@@ -38,7 +36,6 @@ use crate::state::AppState;
 pub mod badges;
 pub mod buttons;
 pub mod fields;
-pub(crate) mod gallery;
 pub mod icons;
 pub mod menu;
 pub mod nav;

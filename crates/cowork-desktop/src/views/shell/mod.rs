@@ -12,7 +12,6 @@ pub mod palette;
 pub mod sidebar;
 pub mod split_frame;
 pub mod state;
-pub mod tasks;
 pub mod top_bar;
 pub mod windows;
 
@@ -61,10 +60,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
             layer.extend(subview.overlays);
             build_workspace_split_frame(s, cx, k, t, subview.content, &mut layer)
         }
-        ViewId::Task => {
-            let content = tasks::build_task_view(s, cx, k, t, &mut layer);
-            build_workspace_split_frame(s, cx, k, t, content, &mut layer)
-        }
     };
 
     let (hover_enter, hover_exit) = s.motion_tokens().hover_motion();
@@ -74,10 +69,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
             let mut needs_commit = false;
             let mut resized = false;
             let width = rect[2];
-            let canvas_active = state::has_active_canvas_target(s);
             if width > 0.0 && (width - s.shell_ui.viewport_width).abs() > 1.0 {
                 resized = true;
-                let before_adaptive = resolve_shell_adaptive_layout(s, canvas_active);
+                let before_adaptive = resolve_shell_adaptive_layout(s);
                 let before_compact_tb = s.shell_ui.viewport_width < helpers::COMPACT_BREAKPOINT;
                 let before_menu_compact = s.shell_ui.menu_bar.is_bar_visible(s)
                     && menu_bar::is_compact_menu_bar(
@@ -94,20 +88,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                 let before_left_ov = s.shell_ui.left_overlay_open;
                 let before_mobile_nav = s.settings_ui.mobile_nav_open;
                 let before_right_ov = s.shell_ui.right_overlay_open;
-                let before_canvas_drawer_w = if canvas_active
-                    && (before_adaptive.tier == helpers::AdaptiveTier::Narrow
-                        || before_adaptive.right_overlay)
-                    && state::is_right_overlay_visible(s)
-                {
-                    Some(
-                        s.shell_ui
-                            .canvas_pane
-                            .width()
-                            .clamp(320.0, (s.shell_ui.viewport_width - 24.0).max(320.0)),
-                    )
-                } else {
-                    None
-                };
 
                 s.shell_ui.viewport_width = width;
                 if width >= helpers::NARROW_BREAKPOINT {
@@ -118,7 +98,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                     s.shell_ui.right_overlay_open = false;
                 }
 
-                let after_adaptive = resolve_shell_adaptive_layout(s, canvas_active);
+                let after_adaptive = resolve_shell_adaptive_layout(s);
                 let after_compact_tb = s.shell_ui.viewport_width < helpers::COMPACT_BREAKPOINT;
                 let after_menu_compact = s.shell_ui.menu_bar.is_bar_visible(s)
                     && menu_bar::is_compact_menu_bar(
@@ -137,20 +117,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                 }
                 let after_pres_bucket = has_presentation_preview
                     .then(|| (s.shell_ui.viewport_width / 16.0).round() as i32);
-                let after_canvas_drawer_w = if canvas_active
-                    && (after_adaptive.tier == helpers::AdaptiveTier::Narrow
-                        || after_adaptive.right_overlay)
-                    && state::is_right_overlay_visible(s)
-                {
-                    Some(
-                        s.shell_ui
-                            .canvas_pane
-                            .width()
-                            .clamp(320.0, (s.shell_ui.viewport_width - 24.0).max(320.0)),
-                    )
-                } else {
-                    None
-                };
 
                 let structural_changed = (before_adaptive.tier == helpers::AdaptiveTier::Narrow)
                     != (after_adaptive.tier == helpers::AdaptiveTier::Narrow)
@@ -161,8 +127,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                     || before_pres_bucket != after_pres_bucket
                     || before_left_ov != s.shell_ui.left_overlay_open
                     || before_mobile_nav != s.settings_ui.mobile_nav_open
-                    || before_right_ov != s.shell_ui.right_overlay_open
-                    || before_canvas_drawer_w != after_canvas_drawer_w;
+                    || before_right_ov != s.shell_ui.right_overlay_open;
                 if structural_changed {
                     s.shell_ui.render_mirror.suppress_pane_anim_once.set(true);
                     needs_commit = true;
@@ -172,32 +137,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
             if resized {
                 s.shell_ui.render_mirror.sidebar_anim_until.set(None);
                 s.shell_ui.render_mirror.inspector_anim_until.set(None);
-            }
-
-            let (canvas_key_changed, has_next_canvas, next_canvas_owned) = {
-                let next_canvas_ref = state::active_canvas_target_key_ref(s);
-                let changed = match next_canvas_ref {
-                    Some(key_ref) => !key_ref.matches_stored(s.shell_ui.last_canvas_key.as_deref()),
-                    None => s.shell_ui.last_canvas_key.is_some(),
-                };
-                let owned = if changed {
-                    next_canvas_ref.map(state::ActiveCanvasKeyRef::to_owned_key)
-                } else {
-                    None
-                };
-                (changed, next_canvas_ref.is_some(), owned)
-            };
-            if canvas_key_changed {
-                let was_dismissed = s.shell_ui.canvas_overlay_dismissed_key.is_some();
-                s.shell_ui.last_canvas_key = next_canvas_owned;
-                s.shell_ui.canvas_overlay_dismissed_key = None;
-                if has_next_canvas {
-                    let was_closed = !s.shell_ui.canvas_pane.is_open();
-                    s.shell_ui.canvas_pane.set_open(true);
-                    if was_closed || was_dismissed {
-                        needs_commit = true;
-                    }
-                }
             }
 
             if !s.visual_bootstrapped {
@@ -277,12 +216,8 @@ fn push_left_drawer_overlay(
 }
 
 /// Resolves adaptive split-shell layout using identical right-rail and pane rules across frame builders and key handlers.
-pub(super) fn resolve_shell_adaptive_layout(
-    s: &AppState,
-    canvas_active: bool,
-) -> helpers::AdaptiveLayout {
-    let route_view = s.route().view;
-    if route_view == ViewId::Settings {
+pub(super) fn resolve_shell_adaptive_layout(s: &AppState) -> helpers::AdaptiveLayout {
+    if s.route().view == ViewId::Settings {
         return helpers::resolve_adaptive_layout(
             s.shell_ui.viewport_width,
             true,
@@ -294,32 +229,14 @@ pub(super) fn resolve_shell_adaptive_layout(
         );
     }
 
-    let canvas_maximized = canvas_active && crate::views::chat::is_canvas_maximized(s);
-    let right_kind = if canvas_active {
-        helpers::RightRailKind::Canvas
-    } else if route_view == ViewId::Task {
-        helpers::RightRailKind::Task
-    } else {
-        helpers::RightRailKind::Context
-    };
-    let right_open = if canvas_active {
-        !canvas_maximized && s.shell_ui.canvas_pane.is_open()
-    } else {
-        s.context_sidebar.is_open()
-    };
-    let right_width_pref = if canvas_active {
-        s.shell_ui.canvas_pane.width()
-    } else {
-        s.context_sidebar.width()
-    };
     helpers::resolve_adaptive_layout(
         s.shell_ui.viewport_width,
         s.sidebar.is_open(),
         s.sidebar.width(),
-        !canvas_maximized,
-        right_open,
-        right_width_pref,
-        right_kind,
+        true,
+        s.context_sidebar.is_open(),
+        s.context_sidebar.width(),
+        helpers::RightRailKind::Context,
     )
 }
 
@@ -340,7 +257,7 @@ fn build_settings_frame(
     let chrome = cx.chrome_insets();
     let leading_lights = chrome.leading.max(cx.titlebar_inset());
     layer.extend(layout.overlays);
-    let adaptive = resolve_shell_adaptive_layout(s, false);
+    let adaptive = resolve_shell_adaptive_layout(s);
     let narrow = adaptive.left_overlay;
     let toolbar = top_bar::build_settings_toolbar(
         s,
@@ -411,12 +328,7 @@ fn build_workspace_split_frame(
     main_subview: El,
     layer: &mut Vec<El>,
 ) -> El {
-    let next_canvas_ref = state::active_canvas_target_key_ref(s);
-    let canvas_active = next_canvas_ref.is_some();
-    let canvas_opening_now = next_canvas_ref
-        .is_some_and(|key_ref| !key_ref.matches_stored(s.shell_ui.last_canvas_key.as_deref()));
-    let canvas_maximized = canvas_active && crate::views::chat::is_canvas_maximized(s);
-    let adaptive = resolve_shell_adaptive_layout(s, canvas_active);
+    let adaptive = resolve_shell_adaptive_layout(s);
 
     let route_view = s.route().view;
     let mirror = &s.shell_ui.render_mirror;
@@ -468,33 +380,19 @@ fn build_workspace_split_frame(
     let sidebar_settled_closed = !sidebar_open && !sidebar_dragging && !sidebar_closing_anim;
 
     let right_is_overlay = adaptive.tier == helpers::AdaptiveTier::Narrow || adaptive.right_overlay;
-    let right_overlay_visible = if canvas_active {
-        state::is_right_overlay_visible(s)
-    } else {
-        s.shell_ui.right_overlay_open
-    };
+    let right_overlay_visible = s.shell_ui.right_overlay_open;
     let inspector_dragging = s.shell_ui.inspector_resize_start_width.is_some();
-    let inspector_open = if canvas_active {
-        s.shell_ui.canvas_pane.is_open() || canvas_opening_now
-    } else {
-        s.context_sidebar.is_open()
-    };
-    let inspector_rendered_open = !canvas_maximized && !right_is_overlay && inspector_open;
+    let inspector_open = s.context_sidebar.is_open();
+    let inspector_rendered_open = !right_is_overlay && inspector_open;
     let prev_inspector_open = mirror.inspector_last_rendered_open.get();
     let inspector_toggled_now = !suppress_pane_anim
-        && !canvas_maximized
         && !right_is_overlay
         && !inspector_dragging
         && inspector_rendered_open != prev_inspector_open;
-    if suppress_pane_anim || inspector_dragging || canvas_maximized || right_is_overlay {
+    if suppress_pane_anim || inspector_dragging || right_is_overlay {
         mirror.inspector_anim_until.set(None);
     } else if inspector_toggled_now {
-        let insp_width = if canvas_active {
-            s.shell_ui.canvas_pane.width()
-        } else {
-            s.context_sidebar.width()
-        };
-        let settle_secs = motion.pane_settle_secs(insp_width);
+        let settle_secs = motion.pane_settle_secs(s.context_sidebar.width());
         mirror
             .inspector_anim_until
             .set(Some(state::PaneAnimDeadline::after(
@@ -512,7 +410,6 @@ fn build_workspace_split_frame(
         .inspector_last_rendered_open
         .set(inspector_rendered_open);
     let inspector_anim_active = !suppress_pane_anim
-        && !canvas_maximized
         && !right_is_overlay
         && !inspector_dragging
         && (inspector_toggled_now
@@ -542,21 +439,10 @@ fn build_workspace_split_frame(
         ))
     };
 
-    // Gate Canvas and Context Sidebar builds: skip completely when hidden in a closed overlay
-    // drawer or settled closed inline.
-    let need_right_content = canvas_maximized
-        || (right_is_overlay && right_overlay_visible)
+    // Gate Context Sidebar build: skip completely when hidden in a closed overlay drawer or
+    // settled closed inline.
+    let need_right_content = (right_is_overlay && right_overlay_visible)
         || (!right_is_overlay && !inspector_settled_closed);
-    let (canvas_content, canvas_overlays) = if canvas_active && need_right_content {
-        match crate::views::chat::canvas_pane(s, cx, k) {
-            Some(out) => (Some(out.content), out.overlays),
-            None => (None, Vec::new()),
-        }
-    } else {
-        (None, Vec::new())
-    };
-    layer.extend(canvas_overlays);
-
     // Back and forward live beside the sidebar toggle unless the sidebar is a drawer.
     let toolbar = top_bar::build_toolbar(
         s,
@@ -567,30 +453,13 @@ fn build_workspace_split_frame(
         adaptive.left_overlay,
         layer,
     );
-    let (primary_el, right_panel_el) = if canvas_maximized {
-        (
-            el().key("primary-canvas-maximized")
-                .w_full()
-                .h_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .children(canvas_content),
-            None,
-        )
+    let primary_el = banners::build_primary_content(s, k, t, main_subview, false);
+    let right_panel_el = if need_right_content {
+        Some(context_sidebar::build_context_sidebar(s, k, t, layer))
+    } else if !right_is_overlay {
+        Some(el().key("inspector-collapsed-empty"))
     } else {
-        let primary = banners::build_primary_content(s, k, t, main_subview, canvas_active);
-        let right = if canvas_active {
-            canvas_content
-                .or_else(|| (!right_is_overlay).then(|| el().key("inspector-collapsed-empty")))
-        } else if need_right_content {
-            Some(context_sidebar::build_context_sidebar(s, k, t, layer))
-        } else if !right_is_overlay {
-            Some(el().key("inspector-collapsed-empty"))
-        } else {
-            None
-        };
-        (primary, right)
+        None
     };
 
     let mut split = FullBleedSplit::new(primary_el).toolbar(toolbar);
@@ -634,15 +503,6 @@ fn build_workspace_split_frame(
     if let Some(right_panel_el) = right_panel_el {
         if right_is_overlay {
             if right_overlay_visible {
-                let drawer_width = if canvas_active {
-                    s.shell_ui
-                        .canvas_pane
-                        .width()
-                        .clamp(320.0, (s.shell_ui.viewport_width - 24.0).max(320.0))
-                } else {
-                    300.0
-                };
-                let dismiss_canvas_key = state::active_canvas_target_key(s);
                 layer.push(
                     col()
                         .key("adaptive-right-drawer-backdrop")
@@ -650,16 +510,12 @@ fn build_workspace_split_frame(
                         .fill(t.scrim)
                         .items_end()
                         .transition(motion.scrim_transition())
-                        .modal(true, move |s: &mut AppState| {
+                        .modal(true, |s: &mut AppState| {
                             s.shell_ui.right_overlay_open = false;
-                            if dismiss_canvas_key.is_some() {
-                                s.shell_ui.canvas_overlay_dismissed_key =
-                                    dismiss_canvas_key.clone();
-                            }
                         })
                         .child(
                             el().key("adaptive-right-drawer-panel")
-                                .w(drawer_width)
+                                .w(300.0)
                                 .h_full()
                                 .min_h(0.0)
                                 .pt(right_drawer_top)
@@ -677,23 +533,6 @@ fn build_workspace_split_frame(
                         ),
                 );
             }
-        } else if canvas_active {
-            split = split
-                .inspector(
-                    &s.shell_ui.canvas_pane,
-                    inspector_dragging,
-                    |s: &mut AppState| &mut s.shell_ui.canvas_pane,
-                    |s: &mut AppState| &mut s.shell_ui.inspector_resize_start_width,
-                    right_panel_el,
-                )
-                .inspector_physics(
-                    s.shell_ui.inspector_rubber_band_width,
-                    true,
-                    |s: &mut AppState| &mut s.shell_ui.inspector_velocity,
-                    |s: &mut AppState| &mut s.shell_ui.inspector_rubber_band_width,
-                    |s: &AppState| &s.shell_ui.render_mirror.inspector_anim_until,
-                )
-                .inspector_settled_closed(inspector_settled_closed);
         } else {
             split = split
                 .inspector(
@@ -727,21 +566,11 @@ fn build_workspace_split_frame(
     // this route; keep OS window resizes and Chat <-> Settings swaps instant so main content
     // never spring-lags or jumps.
     let split_spring = if sidebar_anim_active && inspector_anim_active {
-        let insp_width = if canvas_active {
-            s.shell_ui.canvas_pane.width()
-        } else {
-            s.context_sidebar.width()
-        };
-        motion.pane_spring_for_width(s.sidebar.width().max(insp_width))
+        motion.pane_spring_for_width(s.sidebar.width().max(s.context_sidebar.width()))
     } else if sidebar_anim_active {
         motion.pane_spring_for_width(s.sidebar.width())
     } else if inspector_anim_active {
-        let insp_width = if canvas_active {
-            s.shell_ui.canvas_pane.width()
-        } else {
-            s.context_sidebar.width()
-        };
-        motion.pane_spring_for_width(insp_width)
+        motion.pane_spring_for_width(s.context_sidebar.width())
     } else {
         Spring::NONE
     };
@@ -781,117 +610,6 @@ mod tests {
     }
 
     #[test]
-    fn task_tabs_open_and_create_sessions_inside_the_task_conversation() {
-        use crate::actions::{NavAction, StoreEvent};
-        use crate::state::WorkspaceRecord;
-        use crate::ws::WsCommand;
-        use serde_json::json;
-
-        let mut s = AppState {
-            scene_mode: true,
-            ..Default::default()
-        };
-        s.onboarding.completed = true;
-        s.workspaces.push(WorkspaceRecord::new(
-            "project",
-            "Project",
-            "/tmp/project",
-            1,
-        ));
-        s.active_workspace_id = Some("project".into());
-        s.dispatch(Action::Navigate(NavAction::OpenTask("task".into())));
-        let mut task = json!({
-            "id": "task", "title": "Review", "status": "working", "revision": 1,
-            "threads": [
-                {"id": "link-a", "sessionId": "session-a", "title": "Main"},
-                {"id": "link-b", "sessionId": "session-b", "title": "Review"}
-            ]
-        });
-        let response = |method: &str, result| StoreEvent::WsResponse {
-            workspace_id: "project".into(),
-            request_id: 91,
-            method: method.into(),
-            result: Ok(result),
-        };
-        s.apply_store_event(response("task/read", json!({"task": task})));
-        s.apply_store_event(response(
-            "thread/hydrate",
-            json!({
-                "coworkSnapshot": {"sessionId": "session-a", "feed": [
-                    {"id":"answer", "kind":"assistant", "content":"Task transcript"}
-                ]}
-            }),
-        ));
-        let mut rt = Runtime::new(s, test_shell_root, (1440.0, 820.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        rt.settle_all();
-        assert_eq!(
-            rt.state.route().active_thread_id.as_deref(),
-            Some("session-a")
-        );
-        assert!(rt.find("chat-feed-frame").is_some());
-        assert!(rt.find("composer-input").is_some());
-        let (header, _) = rt.presented("task-workspace-header").unwrap();
-        let (transcript, _) = rt.presented("chat-view").unwrap();
-        assert!(
-            transcript[1] - (header[1] + header[3]) <= 40.0,
-            "the conversation tabs must leave the rest of the pane to the transcript"
-        );
-        rt.set_viewport((840.0, 560.0), 1.0);
-        rt.frame(0.0);
-        rt.settle_all();
-        let (all_tasks, _) = rt.presented("task-all-tasks").unwrap();
-        assert!(all_tasks[0] + all_tasks[2] <= 840.0);
-        let (x, y) = rt
-            .find("t-session-b")
-            .expect("second task conversation tab");
-        rt.pointer_move(x, y);
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        assert_eq!(rt.state.route().view, ViewId::Task);
-        assert_eq!(
-            rt.state.route().active_thread_id.as_deref(),
-            Some("session-b")
-        );
-        assert!(rt.state.services.emitted_ws_commands.iter().any(|cmd| matches!(cmd,
-            WsCommand::SendRequest { method, workspace_id, params, .. }
-            if method == "thread/hydrate" && workspace_id == "project" && params["threadId"] == "session-b"
-        )));
-
-        task["threads"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id": "link-c", "sessionId": "session-c", "title": "Follow-up"}));
-        rt.state.apply_store_event(response(
-            "task/thread/create",
-            json!({"task": task, "thread": {"id": "session-c"}}),
-        ));
-        rt.state
-            .apply_store_event(response("thread/list", json!({"threads": []})));
-        assert_eq!(rt.state.route().active_task_id.as_deref(), Some("task"));
-        assert_eq!(rt.state.active_thread().unwrap().id, "session-c");
-        assert!(
-            rt.state
-                .threads
-                .iter()
-                .all(|thread| !thread.is_standard_chat())
-        );
-        task["status"] = json!("failed");
-        rt.update(|state, _| {
-            state.apply_store_event(StoreEvent::WsNotification {
-                workspace_id: "project".into(),
-                method: "task/updated".into(),
-                params: json!({"task": task}),
-            })
-        });
-        rt.frame(0.0);
-        rt.settle_all();
-        assert!(rt.find("task-conversation-read-only").is_some());
-        assert!(rt.find("composer-input").is_none());
-    }
-
-    #[test]
     fn project_disclosure_preserves_draft_and_selection_targets_its_own_chat_or_landing() {
         use crate::actions::NavAction;
         use crate::state::{ThreadRecord, WorkspaceRecord};
@@ -911,7 +629,6 @@ mod tests {
             ("older", "beta", 3),
             ("recent", "beta", 4),
             ("archived", "beta", 5),
-            ("task", "beta", 6),
         ] {
             s.threads.push(ThreadRecord {
                 id: id.into(),
@@ -919,7 +636,6 @@ mod tests {
                 title: id.into(),
                 updated_at,
                 archived: id == "archived",
-                source_task_id: (id == "task").then(|| "task-id".into()),
                 ..Default::default()
             });
         }
@@ -955,7 +671,7 @@ mod tests {
         click(&mut rt, "ws-empty");
         assert!(rt.state.route().active_thread_id.is_none());
         assert_eq!(rt.state.landing_workspace_id.as_deref(), Some("empty"));
-        assert_eq!(rt.state.threads.len(), 6);
+        assert_eq!(rt.state.threads.len(), 5);
     }
 
     #[test]
@@ -1138,79 +854,6 @@ mod tests {
     }
 
     #[test]
-    fn canvas_mounts_in_right_rail_suppresses_inline_preview_and_supports_maximize() {
-        let mut s = AppState {
-            scene_mode: true,
-            ..Default::default()
-        };
-        s.onboarding.completed = true;
-        s.feature_flags.insert("canvas".into(), true);
-        s.dispatch(Action::Shell(ShellAction::OpenFilePreview(
-            FilePreviewState {
-                workspace_id: "ws-1".into(),
-                path: "/tmp/ws-1/notes.md".into(),
-                title: "notes.md".into(),
-                content: Some("# Heading\n\nBody copy".into()),
-                is_markdown: true,
-                ..Default::default()
-            },
-        )));
-
-        let mut rt = Runtime::new(s, test_shell_root, (1280.0, 820.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        assert!(
-            rt.find("canvas-pane").is_some(),
-            "Canvas pane should mount in the right rail when canvas flag is true"
-        );
-        assert!(
-            rt.find("primary-split-with-preview").is_none(),
-            "Inline split preview must stay hidden while Canvas handles the document"
-        );
-
-        let (mx, my) = rt
-            .find("canvas-maximize-btn")
-            .expect("canvas maximize button should be mounted");
-        rt.pointer_move(mx, my);
-        rt.pointer_down(mx, my);
-        rt.pointer_up(mx, my);
-        rt.frame(0.0);
-        assert!(
-            rt.find("primary-canvas-maximized").is_some(),
-            "Maximizing Canvas should expand into primary-canvas-maximized"
-        );
-        assert!(rt.find("canvas-pane").is_some());
-    }
-
-    #[test]
-    fn canvas_mounts_as_compact_overlay_below_full_breakpoint() {
-        let mut s = AppState {
-            scene_mode: true,
-            ..Default::default()
-        };
-        s.onboarding.completed = true;
-        s.shell_ui.viewport_width = 900.0;
-        s.feature_flags.insert("canvas".into(), true);
-        s.dispatch(Action::Shell(ShellAction::OpenFilePreview(
-            FilePreviewState {
-                workspace_id: "ws-1".into(),
-                path: "/tmp/ws-1/notes.md".into(),
-                title: "notes.md".into(),
-                content: Some("# Compact\n\nOverlay canvas".into()),
-                is_markdown: true,
-                ..Default::default()
-            },
-        )));
-
-        let mut rt = Runtime::new(s, test_shell_root, (900.0, 700.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        assert!(
-            rt.find("adaptive-right-drawer-panel").is_some(),
-            "Compact viewport should host Canvas inside adaptive-right-drawer-panel"
-        );
-        assert!(rt.find("canvas-pane").is_some());
-    }
-
-    #[test]
     fn spreadsheet_preview_mounts_in_inline_split_even_with_canvas_flag_enabled() {
         let spreadsheet = crate::views::preview::decode_spreadsheet_preview(
             Path::new("budget.csv"),
@@ -1224,7 +867,6 @@ mod tests {
             ..Default::default()
         };
         s.onboarding.completed = true;
-        s.feature_flags.insert("canvas".into(), true);
         s.dispatch(Action::Shell(ShellAction::OpenFilePreview(
             FilePreviewState {
                 workspace_id: "ws-1".into(),
@@ -1240,7 +882,6 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("primary-split-with-preview").is_some());
         assert!(rt.find("spreadsheet-preview-root").is_some());
-        assert!(rt.find("canvas-pane").is_none());
     }
 
     #[test]
@@ -1306,45 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_right_drawer_has_no_top_blank_band_and_quick_chat_clears_only_titlebar_band() {
-        let mut s = AppState {
-            scene_mode: true,
-            ..Default::default()
-        };
-        s.onboarding.completed = true;
-        s.shell_ui.viewport_width = 900.0;
-        s.feature_flags.insert("canvas".into(), true);
-        s.dispatch(Action::Shell(ShellAction::OpenFilePreview(
-            FilePreviewState {
-                workspace_id: "ws-1".into(),
-                path: "/tmp/ws-1/notes.md".into(),
-                title: "notes.md".into(),
-                content: Some("# Compact\n\nOverlay canvas".into()),
-                is_markdown: true,
-                ..Default::default()
-            },
-        )));
-
-        let mut rt = Runtime::new(s, test_shell_root, (900.0, 700.0), Env::new(true, 1.0));
-        let mut insets = rune::ChromeInsets::default();
-        insets.leading = 72.0;
-        insets.height = 38.0;
-        rt.set_titlebar_inset(72.0);
-        rt.set_chrome_insets(insets);
-        rt.frame(0.0);
-        let (drawer_rect, _) = rt
-            .presented("adaptive-right-drawer-panel")
-            .expect("compact overlay drawer should be mounted");
-        let (canvas_rect, _) = rt
-            .presented("canvas-pane")
-            .expect("canvas pane should be mounted in drawer");
-        assert_eq!(drawer_rect[1], 0.0);
-        assert!(
-            canvas_rect[1] <= 2.0,
-            "right drawer canvas pane must start flush near y=0, got y={}",
-            canvas_rect[1]
-        );
-
+    fn quick_chat_clears_only_titlebar_band() {
         let mut qc = AppState {
             scene_mode: true,
             window_mode: WindowMode::QuickChat,

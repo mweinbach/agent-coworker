@@ -1,6 +1,6 @@
 # Repo-Specific Contracts
 
-Invariants that have bitten us before. Load this file when touching the named subsystem. UI-specific patterns live in `desktop-ui.md` / `mobile-ui.md`; review checklists live in `code-review-rules.md`.
+Invariants that have bitten us before. Load this file when touching the named subsystem. UI-specific patterns live in `desktop-ui.md`; review checklists live in `code-review-rules.md`.
 
 Each rule lists its key references — start there before editing.
 
@@ -41,8 +41,8 @@ Each rule lists its key references — start there before editing.
 
 ## Tools, providers & models
 
-- **Thread-tool and H3 permissions**: enforce H3 permissions before dispatch and keep the permission table plus `test/rust-server.mobile-h3.integration.test.ts` aligned. Thread-management tools are root-session capabilities by default; do not expose them to worker, scoped-path, child-agent, or task sessions. Preserve the required `conversations` and `turns` gates and cover eligibility changes in `crates/cowork-tools/src/catalog.rs` tests.
-  - References: `crates/cowork-server/src/mobile_h3/`, `test/rust-server.mobile-h3.integration.test.ts`, `crates/cowork-tools/src/catalog.rs`
+- **Thread-tool permissions**: Thread-management tools are root-session capabilities by default; do not expose them to worker, scoped-path, child-agent, or task sessions. Preserve the required `conversations` and `turns` gates and cover eligibility changes in `crates/cowork-tools/src/catalog.rs` tests.
+  - References: `crates/cowork-tools/src/catalog.rs`
 - **Tool prompt guidance**: use actual callable tool IDs (`bash`, `glob`, `grep`); generic names like `shell`/`search` route the model into nonexistent calls.
   - References: `crates/cowork-tools/src/catalog.rs` (`create_builtin_tools` tool map keys), `prompts/`
 - **New provider**: static metadata (id, display name, transport, discovery, env vars, base URLs, default/title models, auth methods, canonical order) lives only in `config/providers.json`; add the matching `ProviderName` variant, model files, and schema provider enums, then run `bun run providers:generate` — never hand-edit `src/generated/providerSpecs.ts` or re-add provider lists in TS/desktop code. Also audit provider-gated tool branches in `crates/cowork-tools/src/catalog.rs` and the transport selection in `crates/cowork-providers/src/connection.rs`; `bun run docs:check` catches stale generated output, schema enum drift, and `defaultModel` / `isDefault` mismatches. Checklist: `agent_docs/adding-models.md`.
@@ -65,17 +65,10 @@ Each rule lists its key references — start there before editing.
 - **Skill refreshes**: avoid background polling for skill metadata; refresh on explicit UI/server actions, `notify` filesystem watcher events, or before turns when skill directory mtimes changed.
   - References: `crates/cowork-harness/src/extensions/`
 
-## Task mode
-
-- **Chat plans vs Task mode**: never present a standard-chat `todoWrite` checklist as durable task state or expand it into a second task system. Label it as a plan/checklist; keep durable IDs, transitions, ownership, blockers, artifacts, and user editing in `TaskCoordinator` and Task mode.
-- **Chat-to-task promotion**: task mode is a one-shot harness tool and `/task` skill handoff from ordinary chat. Require a complete brief and dependency-aware initial plan before creation, lock the source chat while the task is active, and keep lifecycle/state enforcement in the coordinator rather than the desktop UI.
-- **Task review rounds**: treat `reviewRounds` as the required minimum, never as a hard stop. Let the task agent request additional fresh independent rounds when risk or uncertainty warrants them, subject only to the explicit safety cap.
-  - References: `crates/cowork-harness/src/tasks/`, `crates/cowork-server/src/task_routes.rs`, `skills/task/`
-
 ## Accessibility & theming
 
 - **Contrast consumer paths**: when adding accessible foreground/background tokens, trace them through each platform theme adapter into rendered controls and test that consumer path; token-pair contrast tests alone are insufficient.
-  - References: `crates/cowork-desktop/src/theme.rs`, `apps/mobile/src/theme/tokens.ts`
+  - References: `crates/cowork-desktop/src/theme.rs`
 
 ## Misc UI-adjacent
 

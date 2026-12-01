@@ -416,12 +416,6 @@ const FEATURE_FLAG_SPECS: &[FeatureFlagSpec] = &[
         forced_off_when_packaged: false,
     },
     FeatureFlagSpec {
-        id: "remoteAccess",
-        default_enabled: false,
-        env_override: Some("COWORK_ENABLE_REMOTE_ACCESS"),
-        forced_off_when_packaged: true,
-    },
-    FeatureFlagSpec {
         id: "workspacePicker",
         default_enabled: true,
         env_override: None,
@@ -437,18 +431,6 @@ const FEATURE_FLAG_SPECS: &[FeatureFlagSpec] = &[
         id: "openAiNativeConnectors",
         default_enabled: false,
         env_override: None,
-        forced_off_when_packaged: false,
-    },
-    FeatureFlagSpec {
-        id: "canvas",
-        default_enabled: false,
-        env_override: None,
-        forced_off_when_packaged: false,
-    },
-    FeatureFlagSpec {
-        id: "tasks",
-        default_enabled: false,
-        env_override: Some("COWORK_ENABLE_TASKS"),
         forced_off_when_packaged: false,
     },
     FeatureFlagSpec {
@@ -672,30 +654,23 @@ mod tests {
     #[test]
     fn resolves_effective_feature_flags_with_packaged_enforcement() {
         let mut persisted = HashMap::new();
-        persisted.insert("remoteAccess".to_string(), true);
-        persisted.insert("tasks".to_string(), true);
-        persisted.insert("canvas".to_string(), true);
+        persisted.insert("openAiNativeConnectors".to_string(), true);
         persisted.insert("unknownFlag".to_string(), true);
 
         let mut env = HashMap::new();
         env.insert("COWORK_ENABLE_WORKFLOWS".to_string(), "YES".to_string());
-        env.insert("COWORK_ENABLE_REMOTE_ACCESS".to_string(), "1".to_string());
 
         // Development builds honor env overrides and persisted overrides.
         let dev_flags = resolve_effective_feature_flags(&persisted, &env, false);
         assert_eq!(dev_flags.get("menuBar"), Some(&true));
-        assert_eq!(dev_flags.get("remoteAccess"), Some(&true));
-        assert_eq!(dev_flags.get("tasks"), Some(&true));
+        assert_eq!(dev_flags.get("openAiNativeConnectors"), Some(&true));
         assert_eq!(dev_flags.get("workflows"), Some(&true));
-        assert_eq!(dev_flags.get("canvas"), Some(&true));
         assert!(!dev_flags.contains_key("unknownFlag"));
 
-        // Packaged builds ignore persisted dev overrides and force remoteAccess off.
+        // Packaged builds ignore persisted dev overrides.
         let pkg_flags = resolve_effective_feature_flags(&persisted, &env, true);
         assert_eq!(pkg_flags.get("menuBar"), Some(&true));
-        assert_eq!(pkg_flags.get("remoteAccess"), Some(&false));
-        assert_eq!(pkg_flags.get("tasks"), Some(&false));
-        assert_eq!(pkg_flags.get("canvas"), Some(&false));
+        assert_eq!(pkg_flags.get("openAiNativeConnectors"), Some(&false));
         assert_eq!(pkg_flags.get("workflows"), Some(&true));
     }
 }

@@ -26,7 +26,6 @@ futures-util.workspace = true
 katex-native = { version = "0.1.1", features = ["raster"] }
 minisign-verify = "0.3"
 notify.workspace = true
-qrcode = { version = "0.15", default-features = false }
 reqwest.workspace = true
 rune.workspace = true
 rune-kit.workspace = true

@@ -391,9 +391,11 @@ pub fn load_bundled_models(built_in_dir: &Path) -> Vec<SupportedModel> {
 /// [`load_bundled_models`] for one provider: curated overlays (default first, then by id),
 /// then models.dev-only models by id.
 pub fn load_bundled_models_for(built_in_dir: &Path, provider: ProviderName) -> Vec<SupportedModel> {
-    let mut models: Vec<SupportedModel> = load_bundled_models(built_in_dir)
-        .into_iter()
+    let reg = ModelRegistry::shared(built_in_dir);
+    let mut models: Vec<SupportedModel> = reg
+        .models()
         .filter(|m| m.provider == provider)
+        .cloned()
         .collect();
     models.sort_by(|a, b| {
         a.origin

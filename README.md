@@ -77,14 +77,6 @@ Useful commands inside the REPL:
 - `/tools` to see available tools
 - `/cwd <path>` to change workspace
 
-### Mobile Remote Access
-
-The optional Expo mobile app can pair with the desktop app over a direct local HTTP/3 path. The desktop app shows a QR code; the phone verifies the desktop certificate pins, exchanges a one-time pairing nonce, and then sends Cowork JSON-RPC messages directly to the desktop sidecar.
-
-There is no hosted relay in the data path for the v1 pairing flow. Trusted phones are managed from `Settings -> Remote Access`, where permissions can be granted or revoked per device.
-
-See [docs/mobile-remote-access.md](./docs/mobile-remote-access.md) for the full pairing model.
-
 ## Why Local-First Matters
 
 Cowork keeps the product boundary on your machine:
@@ -307,13 +299,12 @@ Repository map:
 | `crates/cowork-harness/` | Agent turn loop, subagents, workflows, and session runtime |
 | `crates/cowork-mcp/` | MCP config, auth, and client lifecycle |
 | `crates/cowork-harness/src/extensions/` | Skill, plugin, and marketplace discovery |
-| `src/` | Shared TypeScript client contracts, model catalog, cost formatting, and platform/packaging helpers |
-| `apps/mobile/` | Optional Expo mobile app |
+| `src/` | Shared TypeScript client contracts, cost formatting, and platform/packaging helpers |
 | `packages/harness/` | Developer harness scripts and validation |
 | `config/` | Built-in defaults and provider model configs |
 | `skills/` | Bundled skills |
 | `prompts/` | System and subagent prompts |
-| `docs/` | Protocol, architecture, storage, MCP, mobile, and harness docs |
+| `docs/` | Protocol, architecture, storage, MCP, and harness docs |
 
 More docs:
 

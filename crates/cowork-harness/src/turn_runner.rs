@@ -617,6 +617,33 @@ impl TurnStepRunner {
         // True only when the final loop iteration ran to completion (no `break`), i.e. the turn
         // used up its step budget.
         let mut steps_exhausted = false;
+        // Precompute static tool definitions once per turn; only harness `toolSearch` mutates them.
+        let static_step_tools: Option<(Vec<ToolDefinition>, Vec<String>)> = if self.tools_disabled {
+            Some((Vec::new(), Vec::new()))
+        } else if !use_harness_tool_search {
+            let defs: Vec<ToolDefinition> = if use_native_tool_search {
+                let deferred_set: HashSet<&str> = native_plan
+                    .deferred_tool_names
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let mut defs: Vec<ToolDefinition> =
+                    tools_map.values().map(|t| t.definition()).collect();
+                defs.sort_by(|a, b| {
+                    let a_def = deferred_set.contains(a.name.as_str());
+                    let b_def = deferred_set.contains(b.name.as_str());
+                    a_def.cmp(&b_def).then_with(|| a.name.cmp(&b.name))
+                });
+                defs
+            } else {
+                tools_map.values().map(|t| t.definition()).collect()
+            };
+            let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+            Some((defs, names))
+        } else {
+            None
+        };
+        let mut cached_deferred_tools: Option<(usize, Vec<ToolDefinition>, Vec<String>)> = None;
 
         'step_loop: for step_index in 0..max_steps {
             steps_exhausted = false;
@@ -683,31 +710,26 @@ impl TurnStepRunner {
                 }
             }
 
-            let step_tool_defs: Vec<ToolDefinition> = if self.tools_disabled {
-                Vec::new()
-            } else if use_harness_tool_search {
-                deferred_catalog.active_tool_definitions_with_code_mode(
-                    &shared_activated.lock(),
-                    tools_map.contains_key("codeMode"),
-                )
-            } else if use_native_tool_search {
-                let deferred_set: HashSet<&str> = native_plan
-                    .deferred_tool_names
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                let mut defs: Vec<ToolDefinition> =
-                    tools_map.values().map(|t| t.definition()).collect();
-                defs.sort_by(|a, b| {
-                    let a_def = deferred_set.contains(a.name.as_str());
-                    let b_def = deferred_set.contains(b.name.as_str());
-                    a_def.cmp(&b_def).then_with(|| a.name.cmp(&b.name))
-                });
-                defs
-            } else {
-                tools_map.values().map(|t| t.definition()).collect()
-            };
-            let auth_names: Vec<String> = step_tool_defs.iter().map(|d| d.name.clone()).collect();
+            let (step_tool_defs, auth_names): (Vec<ToolDefinition>, Vec<String>) =
+                if let Some((defs, names)) = &static_step_tools {
+                    (defs.clone(), names.clone())
+                } else {
+                    let activated = shared_activated.lock();
+                    let act_len = activated.len();
+                    if let Some((prev_len, defs, names)) = &cached_deferred_tools
+                        && *prev_len == act_len
+                    {
+                        (defs.clone(), names.clone())
+                    } else {
+                        let defs = deferred_catalog.active_tool_definitions_with_code_mode(
+                            &activated,
+                            tools_map.contains_key("codeMode"),
+                        );
+                        let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+                        cached_deferred_tools = Some((act_len, defs.clone(), names.clone()));
+                        (defs, names)
+                    }
+                };
 
             // The stored fingerprint covers the post-assistant prefix, while `history` already
             // holds the new tool results / user message. Fingerprint validation therefore belongs
@@ -753,7 +775,9 @@ impl TurnStepRunner {
                     break 'step_loop;
                 }
             };
-            let req_template = ProviderStepRequest {
+            let req_tools_for_fp = step_tool_defs.clone();
+            let req_auth_for_fp = auth_names.clone();
+            let mut req_slot = Some(ProviderStepRequest {
                 model_id: self.cfg.model_id.clone(),
                 base_url: self.cfg.base_url.clone(),
                 api_key: self.cfg.api_key.clone(),
@@ -769,7 +793,7 @@ impl TurnStepRunner {
                     ..policy
                 },
                 turn_id: self.cfg.turn_id.clone(),
-            };
+            });
 
             let budget = if exempt_from_step_budget {
                 StepBudget::unbounded(Some(self.cancel_token.clone()))
@@ -783,15 +807,24 @@ impl TurnStepRunner {
             };
             let transport_step = Arc::clone(&transport);
             let step_started = std::time::Instant::now();
+            let max_attempts = policy.max_attempts.max(1);
             let step_result = execute_step_with_sink(
                 &policy,
                 &budget,
                 &mut sink_fn,
-                &mut |_attempt, mut emit_cb| {
+                &mut |attempt, mut emit_cb| {
                     // Only the attempt that ends the step can leave partial output behind.
                     partial_output.lock().clear();
                     let t = Arc::clone(&transport_step);
-                    let r = req_template.clone();
+                    // Move without cloning on the final/single attempt (saves cloning full history).
+                    let r = if attempt >= max_attempts {
+                        req_slot.take().expect("req_slot present on final attempt")
+                    } else {
+                        req_slot
+                            .as_ref()
+                            .expect("req_slot present on retry attempt")
+                            .clone()
+                    };
                     let b = budget.clone();
                     async move { t.stream_step(r, &b, &mut *emit_cb).await }
                 },
@@ -804,8 +837,8 @@ impl TurnStepRunner {
                     provider: self.cfg.provider,
                     model_id: &self.cfg.model_id,
                     duration_ms: step_started.elapsed().as_millis() as u64,
-                    system_prompt: &req_template.system_prompt,
-                    messages: &req_template.messages,
+                    system_prompt: &self.cfg.system_prompt,
+                    messages: &history,
                     outcome,
                 });
             };
@@ -974,8 +1007,7 @@ impl TurnStepRunner {
                 } = &mut next_cont
                     && request_fingerprint.is_empty()
                 {
-                    let tools: Vec<_> = req_template
-                        .tools
+                    let tools: Vec<_> = req_tools_for_fp
                         .iter()
                         .filter_map(|d| serde_json::to_value(d).ok())
                         .collect();
@@ -985,7 +1017,7 @@ impl TurnStepRunner {
                             model_id: &self.cfg.model_id,
                             system_prompt: &self.cfg.system_prompt,
                             tools: &tools,
-                            authorized_tool_names: req_template.authorized_tool_names.as_deref(),
+                            authorized_tool_names: Some(req_auth_for_fp.as_slice()),
                             canonical_prefix: &history,
                             stream_options: &step_provider_options,
                         });

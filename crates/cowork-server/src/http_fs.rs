@@ -7,12 +7,11 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use bytes::Bytes;
 use cowork_config::{canonicalize_sync, is_inside};
-use cowork_harness::ooxml::read_file_change_version;
 use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode, same_file_identity};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::workspace_file_monitor::WorkspaceFileChangeEvent;
+use crate::workspace_file_monitor::{WorkspaceFileChangeEvent, read_file_change_version};
 
 mod no_replace_rename;
 

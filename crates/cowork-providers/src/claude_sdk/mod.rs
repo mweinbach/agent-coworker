@@ -1277,7 +1277,8 @@ impl ClaudeSdkTransport {
 
         let turn_id = request.turn_id.clone();
         let mut session_id: Option<String> = resume_plan.map(|(s, _)| s.to_owned());
-        let mut raw_events = Vec::new();
+        let raw_events = Vec::new();
+        let mut saw_resume_output = false;
         let mut active_blocks: HashMap<usize, StreamBlockState> = HashMap::new();
         let mut next_text_block_index: usize = 0;
         let mut think_segment: usize = 0;
@@ -1339,7 +1340,10 @@ impl ClaudeSdkTransport {
                     let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
                         continue;
                     };
-                    raw_events.push(msg.clone());
+                    saw_resume_output |= matches!(
+                        msg.get("type").and_then(Value::as_str),
+                        Some("stream_event" | "assistant" | "user")
+                    );
                     if let Some(sid) = msg.get("session_id").and_then(Value::as_str)
                         && !sid.trim().is_empty()
                     {
@@ -1786,13 +1790,7 @@ impl ClaudeSdkTransport {
         stream_res?;
         // A `--resume` run that failed before producing any output (missing session transcript)
         // is retried once by the caller with full history replay.
-        let resume_failed_silently = resume_plan.is_some()
-            && !raw_events.iter().any(|m| {
-                matches!(
-                    m.get("type").and_then(Value::as_str),
-                    Some("stream_event" | "assistant" | "user")
-                )
-            });
+        let resume_failed_silently = resume_plan.is_some() && !saw_resume_output;
         if let Some(err) = result_error {
             return Err(ClaudeAttemptError {
                 stale_resume: resume_failed_silently && claude_resume_target_missing(&err),

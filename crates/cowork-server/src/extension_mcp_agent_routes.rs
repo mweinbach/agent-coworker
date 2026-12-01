@@ -575,22 +575,6 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
         let mut tool_env = runtime.effective_tool_env();
         insert_tool_home_env(&mut tool_env, &runtime.homedir);
 
-        let rt_for_child_lock = Arc::clone(&runtime);
-        let parent_sid_for_lock = input.parent_session_id.clone();
-        let child_aid_for_lock = input.agent_id.clone();
-        let child_before_tool: cowork_tools::BeforeToolInvocationHook =
-            Arc::new(move |tool_name: &str| {
-                if let Some(lock) = rt_for_child_lock
-                    .get_session_task_lock(&child_aid_for_lock)
-                    .or_else(|| rt_for_child_lock.get_session_task_lock(&parent_sid_for_lock))
-                {
-                    return Err(crate::task_routes::format_tool_task_lock_error(
-                        tool_name, &lock,
-                    ));
-                }
-                Ok(())
-            });
-
         let bundled_skills_dir = runtime.built_in_dir.join("skills");
         let read_roots = crate::jsonrpc_turn::tool_read_roots(
             &runtime.built_in_dir,
@@ -623,12 +607,10 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             approval_handler: parent_approval,
             thread_control: None,
             agent_control: None,
-            task_bridge: None,
             cost_tracker_bridge: None,
             on_workflow_progress: None,
-            in_task_context: false,
             stop_after_step: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            before_tool_invocation: Some(child_before_tool),
+            before_tool_invocation: None,
             agent_config: Some(Arc::new(agent_cfg)),
             mcp_tool_cache: Some(Arc::clone(&runtime.mcp_tool_cache)),
             can_ask_user: false,
@@ -783,9 +765,6 @@ impl ServerRuntimeState {
     }
 
     pub(crate) fn subscribe_workspace_control(self: &Arc<Self>, connection_id: &str, cwd: &Path) {
-        if !self.is_workspace_control_events_allowed(connection_id) {
-            return;
-        }
         let key = cwd.to_string_lossy().into_owned();
         self.workspace_subscribers
             .entry(key)
@@ -801,9 +780,6 @@ impl ServerRuntimeState {
         connection_id: &str,
         cwd: &Path,
     ) {
-        if !self.is_workspace_control_events_allowed(connection_id) {
-            return;
-        }
         let key = cwd.to_string_lossy().into_owned();
         self.workspace_subscribers
             .entry(key)
@@ -865,9 +841,7 @@ impl ServerRuntimeState {
         });
         if let Some(subs) = self.workspace_subscribers.get(&key) {
             for cid in subs.value().iter() {
-                if self.is_workspace_control_events_allowed(cid) {
-                    self.send_to_connection(cid, &outbound);
-                }
+                self.send_to_connection(cid, &outbound);
             }
         }
     }
@@ -1122,14 +1096,6 @@ impl ServerRuntimeState {
             } else {
                 (Vec::new(), Vec::new(), None)
             }
-        });
-
-        let weak_for_lock = Arc::downgrade(self);
-        ctrl.set_task_lock_checker(move |parent_sid| {
-            weak_for_lock
-                .upgrade()
-                .and_then(|rt| rt.get_session_task_lock(parent_sid))
-                .map(|l| l.message)
         });
 
         // Concurrent first-time callers can all reach this point (the lookup above and the
@@ -2093,19 +2059,6 @@ impl ServerRuntimeState {
                 format!("Unknown thread: {thread_id}"),
             ));
         };
-        if matches!(
-            method,
-            "cowork/session/agent/spawn"
-                | "cowork/session/agent/input/send"
-                | "cowork/session/agent/resume"
-        ) && let Some(lock) = self.get_session_task_lock(&thread_id)
-        {
-            return Err(JsonRpcLiteError::with_data(
-                error_codes::INVALID_REQUEST,
-                lock.message,
-                lock.data.to_json_value(),
-            ));
-        }
         let cwd = PathBuf::from(live_arc.lock().cwd.clone());
         let ctrl = self
             .get_or_create_agent_control(&thread_id, &cwd, Some(&live_arc), Some(connection_id))
@@ -2113,13 +2066,6 @@ impl ServerRuntimeState {
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
 
         let map_agent_mut_err = |msg: String| -> JsonRpcLiteError {
-            if let Some(lock) = self.get_session_task_lock(&thread_id) {
-                return JsonRpcLiteError::with_data(
-                    error_codes::INVALID_REQUEST,
-                    lock.message,
-                    lock.data.to_json_value(),
-                );
-            }
             JsonRpcLiteError::new(error_codes::INVALID_REQUEST, msg)
         };
 
@@ -2348,9 +2294,7 @@ impl ServerRuntimeState {
             let key = cwd.to_string_lossy().into_owned();
             if let Some(subs) = self.workspace_subscribers.get(&key) {
                 for cid in subs.value().iter() {
-                    if self.is_workspace_control_events_allowed(cid) {
-                        self.send_to_connection(cid, &notif);
-                    }
+                    self.send_to_connection(cid, &notif);
                 }
             }
             self.broadcast_control_event(

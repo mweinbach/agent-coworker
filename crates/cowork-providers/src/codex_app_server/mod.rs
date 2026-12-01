@@ -520,7 +520,7 @@ impl ProviderTransport for CodexAppServerTransport {
         let mut tool_activity = CodexToolActivity::new();
         let mut code_mode = CodexCodeModeActivity::new();
         let mut completed_turn: Option<Value> = None;
-        let mut raw_events = Vec::new();
+        let raw_events = Vec::new();
 
         // Codex turns are whole agentic loops: like the TS Codex runtime they are bounded only
         // by the step budget the harness hands us (unbounded for Codex) and cancellation.
@@ -544,10 +544,6 @@ impl ProviderTransport for CodexAppServerTransport {
                     };
                 }
                 while let Some(notif) = notif_rx.recv().await {
-                    raw_events.push(json!({
-                        "method": notif.method,
-                        "params": notif.params,
-                    }));
                     let params = &notif.params;
                     let item = params.get("item");
                     let item_type = item.and_then(|i| i.get("type")).and_then(Value::as_str);

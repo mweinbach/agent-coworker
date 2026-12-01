@@ -1601,7 +1601,6 @@ impl ProviderTransport for AntigravityAcpTransport {
                 .await
         });
 
-        let mut raw_events = Vec::new();
         let mut thinking_started = false;
         let mut thinking_closed = false;
         let mut think_segment: usize = 0;
@@ -1641,7 +1640,6 @@ impl ProviderTransport for AntigravityAcpTransport {
                 let handle_notif =
                     |method: &str,
                      params: &Value,
-                     raw_events: &mut Vec<Value>,
                      thinking_started: &mut bool,
                      thinking_closed: &mut bool,
                      think_segment: &mut usize,
@@ -1655,7 +1653,6 @@ impl ProviderTransport for AntigravityAcpTransport {
                      announced_tools: &mut HashMap<String, AcpToolCallState>,
                      usage: &mut TurnUsage,
                      on_event: &mut StreamEventCallback<'_>| {
-                        raw_events.push(json!({ "method": method, "params": params }));
                         if method != "session/update" {
                             return;
                         }
@@ -1864,7 +1861,6 @@ impl ProviderTransport for AntigravityAcpTransport {
                                     handle_notif(
                                         &method,
                                         &params,
-                                        &mut raw_events,
                                         &mut thinking_started,
                                         &mut thinking_closed,
                                         &mut think_segment,
@@ -1891,7 +1887,6 @@ impl ProviderTransport for AntigravityAcpTransport {
                                 handle_notif(
                                     &method,
                                     &params,
-                                    &mut raw_events,
                                     &mut thinking_started,
                                     &mut thinking_closed,
                                     &mut think_segment,
@@ -2001,7 +1996,7 @@ impl ProviderTransport for AntigravityAcpTransport {
             persisted_assistant,
             usage,
             continuation,
-            raw_events,
+            raw_events: Vec::new(),
             model_usages: Vec::new(),
         })
     }

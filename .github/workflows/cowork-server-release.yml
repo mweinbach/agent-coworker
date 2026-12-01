@@ -33,7 +33,7 @@ jobs:
 
       # Rust sandbox tests and the black-box rust-server suites run real
       # sandboxed shell tools, which need bubblewrap and unprivileged userns;
-      # workspace and bridge tests also link and run cowork-desktop on Linux.
+      # workspace tests also link and run cowork-desktop on Linux.
       - name: Setup Linux sandbox
         uses: ./.github/actions/setup-linux-sandbox
 
@@ -42,19 +42,6 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
-        with:
-          cache-scope: mobile
-          cache-dependency-path: |
-            .bun-version
-            bun.lock
-            package.json
-            packages/*/package.json
-            apps/mobile/bun.lock
-            apps/mobile/package.json
-
-      - name: Install mobile dependencies
-        run: bun install --cwd apps/mobile --frozen-lockfile
-
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:

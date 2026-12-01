@@ -7,25 +7,34 @@
 //!   the web desktop state (TS `ensureDesktopWorkspace`). Without that it is missing from
 //!   `workspace/list`, `workspace/switch` rejects it, and it falls outside the `/cowork/fs/*`
 //!   roots.
+//! - `thread/list` lists a loaded chat under the project it was moved to, not the project its
+//!   execution cwd belongs to.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Response, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::post;
-use cowork_protocol::{ThreadEnvironment, ThreadForkParams};
+use cowork_protocol::{ThreadEnvironment, ThreadForkParams, WEBSOCKET_SUBPROTOCOL};
 use cowork_server::http_desktop::build_workspace_summaries;
 use cowork_server::memory_and_fork_routes::ServerThreadControlBridge;
 use cowork_server::{ServerHandle, ServerOptions, start_server};
 use cowork_tools::ThreadControlBridge;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 struct Iso {
     _root: TempDir,
@@ -78,9 +87,6 @@ impl Iso {
             host: "127.0.0.1".into(),
             port: 0,
             yolo: false,
-            mobile_h3: false,
-            mobile_h3_host: "127.0.0.1".into(),
-            mobile_h3_port: 0,
             homedir: Some(self.home.clone()),
             built_in_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")),
             env: self.env.clone(),
@@ -368,6 +374,156 @@ async fn create_thread_worktree_registers_desktop_workspace() {
             .any(|p| p["name"] == json!("Main worktree")),
         "{projects}"
     );
+
+    server.shutdown().await;
+}
+
+async fn connect(ws_url: &str) -> WsStream {
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        WEBSOCKET_SUBPROTOCOL.parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    rpc(
+        &mut ws,
+        "initialize",
+        json!({
+            "clientInfo": { "name": "projects-tests", "version": "1.0.0" },
+            "capabilities": { "experimentalApi": true }
+        }),
+    )
+    .await;
+    ws.send(WsMessage::Text(
+        json!({ "method": "initialized", "params": {} })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws
+}
+
+/// Sends one JSON-RPC request and returns its `result`, skipping notifications.
+async fn rpc(ws: &mut WsStream, method: &str, params: Value) -> Value {
+    let id = format!("{method}-{}", uuid::Uuid::new_v4());
+    ws.send(WsMessage::Text(
+        json!({ "id": id, "method": method, "params": params })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(20), ws.next())
+            .await
+            .expect("ws timeout")
+            .expect("ws open")
+            .expect("ws frame");
+        if let WsMessage::Text(txt) = frame {
+            let val: Value = serde_json::from_str(&txt).unwrap();
+            if val.get("id") == Some(&json!(id)) && val.get("method").is_none() {
+                assert!(val.get("error").is_none(), "{method} failed: {val}");
+                return val["result"].clone();
+            }
+        }
+    }
+}
+
+fn listed_ids(res: &Value) -> Vec<&str> {
+    res["threads"]
+        .as_array()
+        .unwrap_or_else(|| panic!("threads missing: {res}"))
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect()
+}
+
+/// A loaded chat moved to another project leaves its old project's `thread/list` (rows and
+/// `total`) and appears, still loaded, under the new one without a restart. A loaded chat that
+/// was never moved keeps listing under its own project.
+#[tokio::test]
+async fn thread_list_follows_project_moves_for_loaded_chats() {
+    let iso = Iso::new("cowork-thread-list-project-move-");
+    let server = start_server(iso.options()).await.unwrap();
+    let other = iso.home.join("other-project");
+    fs::create_dir_all(&other).unwrap();
+    save_workspaces(
+        &server,
+        json!([
+            {
+                "id": "ws-main",
+                "name": "Main",
+                "path": iso.workspace.to_string_lossy(),
+                "workspaceKind": "project",
+                "createdAt": "2026-01-01T00:00:00.000Z",
+                "lastOpenedAt": "2026-01-01T00:00:00.000Z"
+            },
+            {
+                "id": "ws-other",
+                "name": "Other",
+                "path": other.to_string_lossy(),
+                "workspaceKind": "project",
+                "createdAt": "2026-01-01T00:00:00.000Z",
+                "lastOpenedAt": "2026-01-01T00:00:00.000Z"
+            }
+        ]),
+    );
+    let mut ws = connect(server.ws_url()).await;
+    let bridge = bridge(&server);
+    let cwd = iso.workspace.to_string_lossy().into_owned();
+    let mut start = async |title: &str| {
+        let res = rpc(
+            &mut ws,
+            "thread/start",
+            json!({ "cwd": cwd, "provider": "openai", "model": "gpt-5.4" }),
+        )
+        .await;
+        let id = res["thread"]["id"].as_str().unwrap().to_owned();
+        // A manual title makes an empty chat listable.
+        bridge
+            .set_thread_title(json!({ "threadId": id, "title": title }))
+            .await
+            .unwrap();
+        id
+    };
+    let moved = start("moved").await;
+    let stays = start("stays").await;
+
+    let res = rpc(
+        &mut ws,
+        "thread/project/set",
+        json!({ "threadId": moved, "projectId": "ws-other" }),
+    )
+    .await;
+    assert_eq!(res["thread"]["projectId"], json!("ws-other"), "{res}");
+    assert_eq!(
+        res["thread"]["cwd"],
+        json!(cwd),
+        "a move keeps the execution cwd: {res}"
+    );
+    assert!(server.runtime().get_live_thread(&moved).is_some());
+
+    let main = rpc(&mut ws, "thread/list", json!({ "projectId": "ws-main" })).await;
+    assert_eq!(listed_ids(&main), vec![stays.as_str()], "{main}");
+    assert_eq!(main["total"], json!(1), "{main}");
+    assert_eq!(
+        main["threads"][0]["status"]["type"],
+        json!("loaded"),
+        "{main}"
+    );
+
+    let other_list = rpc(&mut ws, "thread/list", json!({ "projectId": "ws-other" })).await;
+    assert_eq!(
+        listed_ids(&other_list),
+        vec![moved.as_str()],
+        "{other_list}"
+    );
+    assert_eq!(other_list["total"], json!(1), "{other_list}");
+    let listed = &other_list["threads"][0];
+    assert_eq!(listed["status"]["type"], json!("loaded"), "{other_list}");
+    assert_eq!(listed["projectId"], json!("ws-other"), "{other_list}");
+    assert_eq!(listed["title"], json!("moved"), "{other_list}");
 
     server.shutdown().await;
 }

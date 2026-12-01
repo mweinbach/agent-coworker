@@ -98,57 +98,12 @@ Parse this to discover the WebSocket URL. When binding to a non-loopback host su
 | `--port`, `-p` | Bind port (default: `7337`, use `0` for ephemeral) |
 | `--yolo`, `-y` | YOLO mode: no approval prompts, shell commands run outside the OS sandbox |
 | `--json`, `-j` | Emit machine-readable startup NDJSON to stdout |
-| `--mobile-h3` | Enable self-signed TLS QR-pairing gateway for mobile companions |
 
 ### Mode 2: Embedded Rust Library (In-Process)
 
 If your host application is written in Rust, depend on `crates/cowork-server` and call `cowork_server::start_server` directly on an ephemeral loopback port. This is how the standalone Rust CLI binary (`crates/cowork-cli/src/main.rs`) embeds the server in-process when `--url` is not provided, before connecting over WebSocket (`cowork.jsonrpc.v1`).
 
 ## Connecting a Client
-
-### Using JsonRpcSocket (TypeScript/JavaScript)
-
-The repo ships a production-ready JSON-RPC WebSocket client at `src/client/jsonRpcSocket.ts`:
-
-```typescript
-import { JsonRpcSocket } from "agent-coworker/src/client/jsonRpcSocket";
-
-const socket = new JsonRpcSocket({
-  url: "ws://127.0.0.1:54321/ws",
-  clientInfo: { name: "my-app", version: "1.0.0" },
-  onNotification(message) {
-    switch (message.method) {
-      case "thread/started":
-        console.log("Thread:", message.params);
-        break;
-      case "item/agentMessage/delta":
-        console.log("Agent delta:", message.params);
-        break;
-    }
-  },
-  onClose: (reason) => console.log("Disconnected:", reason),
-  autoReconnect: true,
-  maxReconnectAttempts: 10,
-});
-
-socket.connect();
-await socket.readyPromise;
-const { thread } = await socket.request("thread/start", { cwd: "/path/to/workspace" }) as {
-  thread: { id: string };
-};
-await socket.request("turn/start", {
-  threadId: thread.id,
-  input: [{ type: "text", text: "Refactor the login component to use hooks" }],
-});
-```
-
-**Key `JsonRpcSocket` features:**
-
-- **Automatic handshake**: Sends `initialize`, waits for the result, then sends `initialized`
-- **Thread resume**: Call `thread/resume` with a persisted `threadId`
-- **Auto-reconnect**: Exponential backoff with jitter (500ms base, 30s cap)
-- **Message queueing**: Messages sent during disconnection are queued and flushed on reconnect
-- **Custom WebSocket**: Pass `WebSocketImpl` to use a non-standard WebSocket (React Native, etc.)
 
 ### Raw WebSocket (Any Language)
 
@@ -348,12 +303,12 @@ The native Rune desktop app (`crates/cowork-desktop/`) is the canonical example 
 | WebSocket JSON-RPC client | `crates/cowork-desktop/src/ws.rs` | Typed per-workspace and per-thread JSON-RPC sockets |
 | State & action dispatch | `crates/cowork-desktop/src/state.rs` | Thread feed reduction and acknowledged operation state |
 | Persistence & migration | `crates/cowork-desktop/src/native/persistence.rs` | Atomic `state.json` + JSONL transcript cache + legacy profile import |
-| Packaging & release bridge | `crates/cowork-desktop/packaging/Packager.toml` | `cargo-packager` bundle inputs + legacy Electron -> Rune updater bridge (`scripts/assemble_rune_release.ts`) |
+| Packaging & release | `crates/cowork-desktop/packaging/Packager.toml` | `cargo-packager` bundle inputs + native Rune updater feed (`scripts/assemble_rune_release.ts`) |
 
 ## Checklist: Building a New Client
 
 1. **Choose integration mode**: sidecar `cowork-server` binary (recommended for native/TS apps) or embedded `cowork_server::start_server` (for Rust apps)
-2. **Connect via WebSocket**: Use `JsonRpcSocket` (`src/client/jsonRpcSocket.ts`) or implement JSON-RPC-lite (`cowork.jsonrpc.v1`) directly
+2. **Connect via WebSocket**: Implement JSON-RPC-lite (`cowork.jsonrpc.v1`) over WebSocket
 3. **Handle the core event loop**: `initialize` / `initialized`, `thread/started`, `turn/started`, `item/*` deltas and completions, `item/tool/requestUserInput`, `item/commandExecution/requestApproval`, `turn/completed`
 4. **Implement ask/approval UX**: The agent blocks tool execution until the client responds with the matching JSON-RPC request `id`
 5. **Handle thread resume**: Store `threadId` + `lastSeq`, reconnect with `thread/resume`

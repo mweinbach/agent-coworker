@@ -12,10 +12,6 @@
       "!!**/out",
       "!!**/release",
       "!!**/resources/binaries",
-      "!!**/ios",
-      "!!**/android",
-      "!!**/.expo",
-      "!!apps/mobile/dist-export",
       "!!config/models",
       "!!config/models-dev.json",
       "!!.agents",
@@ -121,50 +117,11 @@
       }
     },
     {
-      "includes": [
-        "apps/mobile/src/components/thread/**",
-        "apps/mobile/src/app/(app)/(tabs)/(settings)/settings/providers.tsx"
-      ],
-      "linter": {
-        "rules": {
-          "suspicious": {
-            "noArrayIndexKey": "off"
-          }
-        }
-      }
-    },
-    {
-      "includes": ["apps/mobile/src/app/(pairing)/index.tsx"],
-      "linter": {
-        "rules": {
-          "correctness": {
-            "useExhaustiveDependencies": "off"
-          }
-        }
-      }
-    },
-    {
       "includes": ["src/types.ts"],
       "linter": {
         "rules": {
           "suspicious": {
             "noExplicitAny": "off"
-          }
-        }
-      }
-    },
-    {
-      "includes": [
-        "apps/mobile/src/app/(app)/(tabs)/(chats)/thread/\\[id\\].tsx",
-        "apps/mobile/src/features/cowork/providerStore.ts"
-      ],
-      "linter": {
-        "rules": {
-          "suspicious": {
-            "noExplicitAny": "off"
-          },
-          "style": {
-            "noNonNullAssertion": "off"
           }
         }
       }

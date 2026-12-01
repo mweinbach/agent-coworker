@@ -18,22 +18,6 @@ import {
   type UpdaterPlatformKey,
 } from "./desktop_rune_release_manifest";
 import {
-  EXPECTED_MAC_EXECUTABLE_NAME,
-  LEGACY_MAC_CHANNEL_FILENAME,
-  resolveLegacyMacZipName,
-  resolveMacDmgName,
-  resolveMacTarGzName,
-  verifyMacReleaseOutputs,
-  writeLegacyMacChannelFile,
-} from "./legacy_mac_updater";
-import {
-  resolveLegacyWindowsChannelFilename,
-  resolveLegacyWindowsInstallerName,
-  validateMigrationNsisTemplate,
-  verifyWindowsReleaseOutputs,
-  writeLegacyWindowsChannelFile,
-} from "./legacy_windows_updater";
-import {
   pathExists,
   resolveBuildTarget,
   resolveRustCompileTarget,
@@ -42,6 +26,26 @@ import {
 } from "./releaseBuildUtils";
 
 const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const EXPECTED_MAC_EXECUTABLE_NAME = "Cowork";
+const EXPECTED_PRODUCT_NAME = "Cowork";
+
+function resolveMacDmgName(arch: string, version: string): string {
+  const normVersion = normalizeSemverVersion(version);
+  const macArch = normalizeArchName(arch) === "arm64" ? "aarch64" : "x64";
+  return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${macArch}.dmg`;
+}
+
+function resolveMacTarGzName(arch: string, version: string): string {
+  const normVersion = normalizeSemverVersion(version);
+  const macArch = normalizeArchName(arch) === "arm64" ? "aarch64" : "x64";
+  return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${macArch}.app.tar.gz`;
+}
+
+function resolveWindowsInstallerName(arch: string, version: string): string {
+  const normVersion = normalizeSemverVersion(version);
+  const normArch = normalizeArchName(arch);
+  return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${normArch}-setup.exe`;
+}
 
 export type PackagerFormat = "app" | "dmg" | "nsis" | "wix" | "deb" | "appimage";
 
@@ -218,7 +222,6 @@ export function resolveMacArchiveNames(arch: string, version: string) {
   const normArch = normalizeArchName(arch);
   return {
     dmgName: resolveMacDmgName(normArch, normVersion),
-    zipName: resolveLegacyMacZipName(normArch, normVersion),
     updaterTarGzName: resolveMacTarGzName(normArch, normVersion),
   };
 }
@@ -1394,14 +1397,6 @@ export async function runRunePackage(
     });
 
     const configPath = path.join(workDir, "packager.config.json");
-    if (
-      cli.platform === "win32" &&
-      cli.formats.includes("nsis") &&
-      typeof resolvedConfig.nsis?.template === "string"
-    ) {
-      const templateText = await fs.readFile(resolvedConfig.nsis.template, "utf8");
-      validateMigrationNsisTemplate(templateText);
-    }
     await fs.writeFile(configPath, `${JSON.stringify(resolvedConfig, null, 2)}\n`, "utf8");
 
     console.log(
@@ -1420,17 +1415,11 @@ export async function runRunePackage(
     );
 
     const artifacts: string[] = [];
-    let legacyMacChannelPath: string | null = null;
-    let legacyMacZipSummary: { fileName: string; sha512: string; size: number } | null = null;
-    let legacyWindowsChannelPath: string | null = null;
-    let legacyWindowsInstallerSummary: { fileName: string; sha512: string; size: number } | null =
-      null;
     if (cli.platform === "darwin") {
       const normArch = normalizeArchName(cli.arch);
       const appPath = path.join(outDir, "Cowork.app");
       const names = resolveMacArchiveNames(normArch, version);
       const dmgPath = path.join(outDir, names.dmgName);
-      const zipPath = path.join(outDir, names.zipName);
       const tarGzPath = path.join(outDir, names.updaterTarGzName);
 
       const hasDmg = await pathExists(dmgPath);
@@ -1441,23 +1430,6 @@ export async function runRunePackage(
           ? notarizeAndStapleDmg(dmgPath, macSigning.env)
           : Promise.resolve();
 
-      const zipAndChannelTask = hasApp
-        ? (async () => {
-            await runCommand(
-              ["ditto", "-c", "-k", "--keepParent", "--sequesterRsrc", appPath, zipPath],
-              { cwd: outDir },
-            );
-            const channelPath = path.join(outDir, LEGACY_MAC_CHANNEL_FILENAME);
-            const { metadata: legacyMacMetadata } = await writeLegacyMacChannelFile({
-              version,
-              zipPaths: [zipPath],
-              outPath: channelPath,
-              requiredArches: [normArch],
-            });
-            return { channelPath, legacyMacMetadata };
-          })()
-        : Promise.resolve(null);
-
       const tarTask = hasApp
         ? runCommand(["tar", "-czf", tarGzPath, "-C", outDir, "Cowork.app"], {
             cwd: outDir,
@@ -1465,84 +1437,23 @@ export async function runRunePackage(
           })
         : Promise.resolve();
 
-      const [dmgSettled, zipAndChannelSettled, tarSettled] = await Promise.allSettled([
-        dmgTask,
-        zipAndChannelTask,
-        tarTask,
-      ]);
+      const [dmgSettled, tarSettled] = await Promise.allSettled([dmgTask, tarTask]);
       if (dmgSettled.status === "rejected") throw dmgSettled.reason;
-      if (zipAndChannelSettled.status === "rejected") throw zipAndChannelSettled.reason;
       if (tarSettled.status === "rejected") throw tarSettled.reason;
-      const zipAndChannelResult = zipAndChannelSettled.value;
 
       if (hasDmg) {
         artifacts.push(dmgPath);
       }
 
       if (hasApp) {
-        artifacts.push(appPath, zipPath, tarGzPath);
-        if (zipAndChannelResult) {
-          legacyMacChannelPath = zipAndChannelResult.channelPath;
-          artifacts.push(legacyMacChannelPath);
-          const primaryZipEntry = zipAndChannelResult.legacyMacMetadata.files[0];
-          if (primaryZipEntry) {
-            legacyMacZipSummary = {
-              fileName: primaryZipEntry.url,
-              sha512: primaryZipEntry.sha512,
-              size: primaryZipEntry.size,
-            };
-          }
-        }
-
-        const shouldVerifyMacSign = !cli.skipSign && Boolean(macSigning.signingIdentity);
-        const shouldVerifyMacNotarize =
-          shouldVerifyMacSign && !cli.skipNotarize && macSigning.hasNotarizeCredentials;
-        await verifyMacReleaseOutputs({
-          outDir,
-          version,
-          arch: normArch,
-          requireSigned: shouldVerifyMacSign,
-          requireNotarized: shouldVerifyMacNotarize,
-          requireUpdaterTarGz: true,
-          requireDmg: cli.formats.includes("dmg"),
-          verifyLatestMacYmlPath: legacyMacChannelPath ?? undefined,
-        });
+        artifacts.push(appPath, tarGzPath);
       }
     } else if (cli.platform === "win32") {
       const normArch = normalizeArchName(cli.arch) === "arm64" ? "arm64" : "x64";
-      const targetExeName = resolveLegacyWindowsInstallerName(normArch, version);
+      const targetExeName = resolveWindowsInstallerName(normArch, version);
       const renamedExe = await normalizeGeneratedInstallerName(outDir, "-setup.exe", targetExeName);
       if (renamedExe) {
         artifacts.push(renamedExe);
-        legacyWindowsChannelPath = path.join(outDir, resolveLegacyWindowsChannelFilename(normArch));
-        const { metadata: legacyWindowsMetadata } = await writeLegacyWindowsChannelFile({
-          version,
-          arch: normArch,
-          installerPath: renamedExe,
-          outPath: legacyWindowsChannelPath,
-        });
-        artifacts.push(legacyWindowsChannelPath);
-        const primaryExeEntry = legacyWindowsMetadata.files[0];
-        if (primaryExeEntry) {
-          legacyWindowsInstallerSummary = {
-            fileName: primaryExeEntry.url,
-            sha512: primaryExeEntry.sha512,
-            size: primaryExeEntry.size,
-          };
-        }
-
-        const shouldVerifyWindowsSign =
-          !cli.skipSign && Boolean(windowsCertificateThumbprint || windowsSignCommand);
-        await verifyWindowsReleaseOutputs({
-          outDir,
-          version,
-          arch: normArch,
-          stagedDir,
-          binariesDir: packagerBinariesDir,
-          verifyChannelYmlPath: legacyWindowsChannelPath,
-          requireSigned: shouldVerifyWindowsSign,
-          expectedPublisher: env.WINDOWS_SIGN_PUBLISHER?.trim() || undefined,
-        });
       }
       const renamedMsi = await normalizeGeneratedInstallerName(
         outDir,
@@ -1550,7 +1461,6 @@ export async function runRunePackage(
         `Cowork_${version}_${normArch}.msi`,
       );
       if (renamedMsi) artifacts.push(renamedMsi);
-    } else if (cli.platform === "linux") {
       const linuxArch = normalizeArchName(cli.arch) === "arm64" ? "aarch64" : "x86_64";
       const renamedAppImage = await normalizeGeneratedInstallerName(
         outDir,
@@ -1613,12 +1523,6 @@ export async function runRunePackage(
       signedUpdater: Boolean(updaterFragmentPath),
       artifacts: artifacts.map((item) => path.basename(item)),
       updaterFragment: updaterFragmentPath ? path.basename(updaterFragmentPath) : null,
-      legacyMacChannel: legacyMacChannelPath ? path.basename(legacyMacChannelPath) : null,
-      legacyMacZip: legacyMacZipSummary,
-      legacyWindowsChannel: legacyWindowsChannelPath
-        ? path.basename(legacyWindowsChannelPath)
-        : null,
-      legacyWindowsInstaller: legacyWindowsInstallerSummary,
     };
     await fs.writeFile(
       path.join(outDir, `package-summary-${platformKey}.json`),

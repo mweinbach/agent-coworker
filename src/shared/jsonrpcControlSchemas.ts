@@ -240,7 +240,7 @@ const sessionSettingsEventSchema = z
   })
   .passthrough();
 
-export const sessionConfigEventSchema = z
+const sessionConfigEventSchema = z
   .object({
     type: z.literal("session_config"),
     sessionId: nonEmptyTrimmedStringSchema,
@@ -2487,5 +2487,3 @@ const runtimeControlSchemas = pickJsonRpcControlSchemas([
 ]);
 
 export const jsonRpcRuntimeResultSchemas = runtimeControlSchemas.results;
-
-export type ProviderCapabilitiesCheckResult = z.infer<typeof providerCapabilitiesCheckResultSchema>;

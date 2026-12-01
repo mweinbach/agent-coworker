@@ -6,7 +6,6 @@
 pub mod activity;
 pub mod agent_run_viewer;
 pub mod attachments;
-pub mod canvas;
 pub mod components;
 pub mod composer;
 pub mod dialogs;
@@ -19,12 +18,9 @@ pub mod landing;
 pub mod markdown;
 mod math;
 pub mod model;
-#[cfg(test)]
-mod parity_tests;
 mod row_version;
 pub mod state;
 
-pub use canvas::{canvas_pane, is_canvas_document_path, is_canvas_maximized};
 pub use state::ChatUiState;
 
 use std::cell::Cell;
@@ -38,7 +34,7 @@ use crate::views::SubviewOutput;
 
 use self::agent_run_viewer::build_agent_run_drawer;
 use self::attachments::shared_waker_image_cache;
-use self::components::{locked_task_bar, read_only_notice_bar};
+use self::components::read_only_notice_bar;
 use self::dialogs::{build_cancel_subagents_dialog, build_transcript_recovery_banner};
 use self::feed::{ChatFeedProps, FeedSource, build_chat_feed_surface};
 use self::feed_row::render_active_feed_popovers;
@@ -141,36 +137,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
             main_col = main_col.child(build_transcript_recovery_banner(k, &t, &thread.id, failure));
         }
 
-        if let Some(task) = s.active_task.as_ref().filter(|task| {
-            thread.source_task_id.as_ref() == Some(&task.summary.id) && task.summary.is_terminal()
-        }) {
-            main_col = main_col.child(
-                read_only_notice_bar(
-                    k,
-                    &t,
-                    "This task conversation is read-only.",
-                    if task.summary.status == "failed" {
-                        "Retry the task to continue this conversation."
-                    } else {
-                        "Reopen the task to continue this conversation."
-                    },
-                    None,
-                )
-                .key("task-conversation-read-only"),
-            );
-        } else if let Some(lock) = rt
-            .and_then(|r| r.source_task.as_ref())
-            .filter(|l| l.read_only)
-        {
-            main_col = main_col.child(locked_task_bar(
-                k,
-                &t,
-                lock.task_id.clone(),
-                lock.task_title.clone(),
-            ));
-        } else {
-            main_col = main_col.child(composer::build_composer(s, k, &t, &mut overlays, false));
-        }
+        main_col = main_col.child(composer::build_composer(s, k, &t, &mut overlays, false));
 
         let mut split = row()
             .key("chat-view")

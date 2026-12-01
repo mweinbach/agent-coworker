@@ -178,6 +178,9 @@ impl ServerRuntimeState {
     }
 
     pub async fn read_provider_catalog(&self, cwd: &Path, refresh: bool) -> Value {
+        if refresh {
+            self.invalidate_prompt_provider_catalog_cache();
+        }
         let opts = self.catalog_build_options(cwd, refresh);
         let payload = cowork_providers::build_provider_catalog(&opts).await;
         let mut defaults: Map<String, Value> = payload
@@ -967,6 +970,7 @@ impl ServerRuntimeState {
                     .map_err(|e| {
                         JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
                     })?;
+                    self.invalidate_prompt_provider_catalog_cache();
                     return Ok(json!({
                         "event": {
                             "type": "provider_auth_result",
@@ -1106,6 +1110,7 @@ impl ServerRuntimeState {
         }
 
         let session_id = self.get_or_create_workspace_state_id(&cwd);
+        self.invalidate_prompt_provider_catalog_cache();
         Ok(json!({
             "event": {
                 "type": "provider_auth_result",
@@ -1254,6 +1259,7 @@ impl ServerRuntimeState {
         )
         .await
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+        self.invalidate_prompt_provider_catalog_cache();
 
         Ok(json!({
             "event": {
@@ -1362,6 +1368,7 @@ impl ServerRuntimeState {
         )
         .await
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+        self.invalidate_prompt_provider_catalog_cache();
 
         Ok(json!({
             "event": {
@@ -1451,6 +1458,7 @@ impl ServerRuntimeState {
         )
         .await
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+        self.invalidate_prompt_provider_catalog_cache();
 
         Ok(json!({
             "event": {

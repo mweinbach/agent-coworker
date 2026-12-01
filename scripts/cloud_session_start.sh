@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Cloud-only SessionStart hook. The full test suite needs both the root workspace
-# and the independently locked mobile SDK (apps/mobile is not a root workspace),
-# plus the pinned Rust toolchain that builds cowork-server/cowork-cli.
+# Cloud-only SessionStart hook. The full test suite needs the root workspace
+# dependencies plus the pinned Rust toolchain that builds cowork-server/cowork-cli.
 # The versioned Cowork runtime is activated separately by the harness.
 
 set -uo pipefail
@@ -77,11 +76,9 @@ ensure_rust_toolchain() {
 }
 
 # Don't hard-fail the session: a non-zero SessionStart hook shouldn't block
-# startup. Retry transient failures without rewriting either committed lockfile.
+# startup. Retry transient failures without rewriting the committed lockfile.
 pids=()
 install_dependencies "." &
-pids+=("$!")
-install_dependencies "apps/mobile" &
 pids+=("$!")
 (ensure_rust_toolchain) &
 pids+=("$!")

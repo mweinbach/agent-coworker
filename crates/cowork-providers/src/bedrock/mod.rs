@@ -1306,7 +1306,7 @@ impl ProviderTransport for BedrockConverseTransport {
                     let mut reported_total_tokens: Option<u64> = None;
                     let mut cache_read_tokens: Option<u64> = None;
                     let mut cache_write_tokens: Option<u64> = None;
-                    let mut raw_events = Vec::new();
+                    let raw_events = Vec::new();
 
                     while let Some(chunk_res) = byte_stream.next().await {
                         let chunk = chunk_res.map_err(|err| {
@@ -1349,10 +1349,6 @@ impl ProviderTransport for BedrockConverseTransport {
                                     event_type,
                                     payload,
                                 } => {
-                                    raw_events.push(json!({
-                                        "eventType": event_type,
-                                        "payload": payload,
-                                    }));
                                     match event_type.as_str() {
                                         "contentBlockStart" => {
                                             let idx = payload

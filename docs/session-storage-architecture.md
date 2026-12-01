@@ -77,7 +77,6 @@ When connecting with `thread/resume` (`threadId`, optional `afterSeq`):
 
 - Core server (`crates/cowork-server/` + `crates/cowork-storage/`): writes semantic events, monotonic `thread_journal_events`, and snapshot/state updates transactionally to SQLite under `SessionDbWriteCoordinator` cross-process locks.
 - Research work: runs through ordinary chat, task, helper-agent, or bundled `workflows/deep-research.ts` execution paths. Active research state is persisted as the same session, task, artifact, and transcript state used by other harness work; the retired dedicated research product no longer owns a service, UI tab, protocol surface, or active `research` row writer.
-- Task coordinator (`crates/cowork-harness/src/tasks/`): owns task lifecycle, validates work-graph and completion invariants, persists durable user questions and provisional defaults, resumes the primary thread after the final blocking answer, versions artifact bytes, checkpoints meaningful phases, and attaches each task thread to an ordinary persisted session without exposing it in chat listings.
 - CLI/TUI/desktop: list/resume/history operations go through JSON-RPC routes (`thread/list`, `thread/resume`, `thread/read`, `thread/hydrate`, etc.).
 - Desktop transcript JSONL remains a cache for fast local rendering, not an authority. The web
   renderer keeps each capture-buffer copy until IndexedDB acknowledges its bounded per-batch

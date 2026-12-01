@@ -36,9 +36,6 @@ mod legacy_child_sandbox_chain;
 mod list_threads_archive_pagination;
 mod mcp_oauth_auth_result_events;
 mod memory_scopes_and_fork_guards;
-mod mobile_h3_and_opentunnel_e2e;
-mod mobile_h3_lan_host_hints;
-mod office_canvas_backups_imports_telemetry_tests;
 mod openai_continuation_rejection_e2e;
 mod persisted_sandbox_and_memory_gate;
 mod provider_rpc_and_lmstudio;
@@ -63,7 +60,6 @@ mod session_resume_replay_and_mutation_guards;
 mod skills_plugins_mcp_and_subagents_e2e;
 #[cfg(unix)]
 mod skills_read_symlink_confinement_e2e;
-mod task_mode_routes_and_lifecycle;
 mod thread_model_usage_and_task_scope;
 mod thread_tools_create_thread_workspace_scope;
 mod thread_tools_model_and_thinking;

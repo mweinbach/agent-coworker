@@ -369,13 +369,7 @@ impl OpenAiResponsesTransport {
                         if trimmed.is_empty() || trimmed == "[DONE]" {
                             continue;
                         }
-                        let raw_json: Value = serde_json::from_str(trimmed).map_err(|err| {
-                            ProviderTransportError::protocol(format!(
-                                "Invalid JSON in OpenAI Responses SSE frame: {err}"
-                            ))
-                        })?;
-                        decoder.raw_events.push(raw_json.clone());
-                        let env: OpenAiResponsesSseEnvelope = serde_json::from_value(raw_json)
+                        let env: OpenAiResponsesSseEnvelope = serde_json::from_str(trimmed)
                             .map_err(|err| {
                                 ProviderTransportError::protocol(format!(
                                     "Malformed OpenAI Responses event: {err}"

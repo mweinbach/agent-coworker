@@ -25,9 +25,8 @@ cargo run -p cowork-desktop --bin cowork-desktop # Native Rune desktop app
 cargo run -p cowork-cli --bin cowork             # Rust CLI REPL
 cargo run -p cowork-server --bin cowork-server   # Standalone WebSocket server
 
-# Optional Bun/JS workspace deps (mobile, packaging scripts, docs checks, TS tests):
+# Optional Bun/JS workspace deps (packaging scripts, docs checks, TS tests):
 bun install
-bun install --cwd apps/mobile --frozen-lockfile # required by the full test suite
 
 # Bun convenience shortcuts:
 bun run start                   # Native Rune desktop app (builds sidecar + launches Rune)

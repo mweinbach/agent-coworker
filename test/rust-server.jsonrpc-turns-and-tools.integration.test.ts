@@ -199,10 +199,9 @@ describe("Rust cowork-server JSON-RPC thread lifecycle, streaming turns, tools, 
   // `cowork/provider/status/refresh` probes the local LM Studio endpoint for real. On Windows a
   // refused loopback connect takes ~2s (TCP SYN retries), which with server startup can exceed
   // bun's 5s default on slow runners, so give this route sweep an explicit budget.
-  test("serves cowork/session/*, cowork/provider/*, and durable task/* routes", async () => {
+  test("serves cowork/session/* and cowork/provider/* routes", async () => {
     const srv = await startRustTestServer({
       env: {
-        COWORK_ENABLE_TASKS: "1",
         OPENAI_API_KEY: "sk-test-provider-status",
       },
     });
@@ -228,11 +227,6 @@ describe("Rust cowork-server JSON-RPC thread lifecycle, streaming turns, tools, 
         cwd: srv.workspaceDir,
       });
       expect(authMethods).toBeDefined();
-
-      const tasksList = await rpc.request<{ tasks: unknown[] }>("task/list", {
-        cwd: srv.workspaceDir,
-      });
-      expect(Array.isArray(tasksList.tasks)).toBe(true);
 
       rpc.close();
     } finally {

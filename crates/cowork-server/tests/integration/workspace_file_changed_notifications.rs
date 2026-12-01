@@ -105,7 +105,7 @@ fn monitor_debounces_a_burst_of_writes_into_one_changed_event() {
     let meta = std::fs::metadata(&file).unwrap();
     assert_eq!(
         version,
-        cowork_harness::ooxml::file_change_version_from_metadata(&meta)
+        cowork_server::workspace_file_monitor::file_change_version_from_metadata(&meta)
     );
 
     // Quiet period: no second event for the same path, and the parent (the workspace root) is
@@ -250,7 +250,7 @@ fn rename_route_reports_deleted_source_then_changed_destination() {
     assert_eq!(seen[1].path, dst);
     assert_eq!(
         seen[1].version,
-        Some(cowork_harness::ooxml::read_file_change_version(&dst).unwrap())
+        Some(cowork_server::workspace_file_monitor::read_file_change_version(&dst).unwrap())
     );
 }
 
@@ -329,9 +329,6 @@ fn server_options(base: &Path, workspace: &Path) -> ServerOptions {
         host: "127.0.0.1".into(),
         port: 0,
         yolo: false,
-        mobile_h3: false,
-        mobile_h3_host: "127.0.0.1".into(),
-        mobile_h3_port: 0,
         homedir: Some(home),
         built_in_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")),
         env,

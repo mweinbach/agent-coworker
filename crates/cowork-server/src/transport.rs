@@ -10,7 +10,8 @@ use axum::http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use axum::routing::any;
 use cowork_config::get_one_off_chats_root;
 use cowork_protocol::{
-    JsonRpcLiteClientMessage, JsonRpcLiteOutbound, WEBSOCKET_SUBPROTOCOL,
+    JsonRpcLiteClientMessage, JsonRpcLiteClientResponse, JsonRpcLiteError, JsonRpcLiteId,
+    JsonRpcLiteNotification, JsonRpcLiteOutbound, JsonRpcLiteRequest, WEBSOCKET_SUBPROTOCOL,
     decode_client_message_bytes, parse_client_message,
 };
 use dashmap::DashMap;
@@ -20,15 +21,13 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::http_desktop::{
-    WorkspaceAction, handle_desktop_route, handle_http_workspaces, handle_mobile_h3_admin_route,
-    handle_workspace_lifecycle,
+    WorkspaceAction, handle_desktop_route, handle_http_workspaces, handle_workspace_lifecycle,
 };
 use crate::http_fs::{
     handle_fs_create_directory, handle_fs_list, handle_fs_open, handle_fs_preview, handle_fs_read,
     handle_fs_rename_with_listener, handle_fs_trash_with_listener,
 };
 use crate::jsonrpc::{ConnectionRpcState, dispatch_client_message};
-use crate::mobile_h3::permissions::parse_http_jsonrpc_payload;
 use crate::registry::ServerRuntimeState;
 use crate::security::{
     ALLOWED_CORS_HEADERS, ALLOWED_CORS_METHODS, SecurityGateDecision, apply_cors_headers,
@@ -157,21 +156,6 @@ async fn dispatch_http_or_ws(
             &state.runtime.homedir,
             state.runtime.desktop_service.as_deref(),
         );
-    }
-
-    if pathname.starts_with("/mobile-h3/trusted") {
-        let headers = req.headers().clone();
-        let Ok(body) = to_bytes(req.into_body(), MAX_HTTP_BODY_BYTES).await else {
-            return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
-        };
-        return handle_mobile_h3_admin_route(
-            method,
-            pathname,
-            &headers,
-            &body,
-            state.runtime.mobile_h3(),
-        )
-        .await;
     }
 
     if pathname.starts_with("/cowork/desktop/") {
@@ -561,4 +545,93 @@ async fn handle_loopback_rpc(
             .unwrap(),
         (true, None) => json_resp(StatusCode::OK, &json!({})),
     }
+}
+
+fn parse_jsonrpc_id(val: &Value) -> Option<JsonRpcLiteId> {
+    match val {
+        Value::String(s) => Some(JsonRpcLiteId::String(s.clone())),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(JsonRpcLiteId::Number(i))
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u).ok().map(JsonRpcLiteId::Number)
+            } else {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && f.fract() == 0.0)
+                    .map(|f| JsonRpcLiteId::Number(f as i64))
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_http_jsonrpc_payload(raw: &Value) -> Result<JsonRpcLiteClientMessage, &'static str> {
+    let Some(obj) = raw.as_object() else {
+        return Err("JSON-RPC payload must be an object.");
+    };
+
+    if let Some(id_val) = obj.get("id")
+        && !obj.contains_key("method")
+    {
+        let Some(id) = parse_jsonrpc_id(id_val) else {
+            return Err("JSON-RPC response id must be a string or number.");
+        };
+        let error = obj.get("error").and_then(|err_val| {
+            if err_val.is_null() {
+                return None;
+            }
+            serde_json::from_value::<JsonRpcLiteError>(err_val.clone())
+                .ok()
+                .or_else(|| {
+                    let code = err_val
+                        .get("code")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-32000) as i32;
+                    let message = err_val
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Client error")
+                        .to_owned();
+                    let data = err_val.get("data").cloned();
+                    Some(JsonRpcLiteError {
+                        code,
+                        message,
+                        data,
+                    })
+                })
+        });
+        return Ok(JsonRpcLiteClientMessage::ClientResponse(
+            JsonRpcLiteClientResponse {
+                id,
+                result: obj.get("result").cloned(),
+                error,
+            },
+        ));
+    }
+
+    let Some(method_str) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+    else {
+        return Err("JSON-RPC method is required.");
+    };
+
+    if let Some(id_val) = obj.get("id") {
+        let Some(id) = parse_jsonrpc_id(id_val) else {
+            return Err("JSON-RPC id must be a string or number.");
+        };
+        return Ok(JsonRpcLiteClientMessage::Request(JsonRpcLiteRequest {
+            id,
+            method: method_str.to_owned(),
+            params: obj.get("params").cloned(),
+        }));
+    }
+
+    Ok(JsonRpcLiteClientMessage::Notification(
+        JsonRpcLiteNotification {
+            method: method_str.to_owned(),
+            params: obj.get("params").cloned(),
+        },
+    ))
 }

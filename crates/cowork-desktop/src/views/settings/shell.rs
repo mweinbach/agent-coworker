@@ -8,11 +8,10 @@ use rune_kit::Kit;
 use rune_kit::shell::{Sidebar, SidebarSection};
 
 use crate::actions::{Action, NavAction};
-use crate::router::{SettingsPageId, ViewId};
+use crate::router::SettingsPageId;
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::NavRow;
-use crate::views::settings::experiments::is_flag_enabled;
 use crate::views::settings::icons;
 use crate::views::settings::primitives::{active_workspace_banner_label, theme_memo_sig};
 use crate::views::shell::state::settings_back_action;
@@ -70,8 +69,6 @@ pub fn page_key(page: SettingsPageId) -> &'static str {
         SettingsPageId::ToolAccess => "tool-access",
         SettingsPageId::Defaults => "defaults",
         SettingsPageId::ProfileMemory => "profile-memory",
-        SettingsPageId::RemoteAccess => "remote-access",
-        SettingsPageId::Backup => "backup",
         SettingsPageId::Chats => "chats",
         SettingsPageId::Usage => "usage",
         SettingsPageId::PrivacyTelemetry => "privacy-telemetry",
@@ -84,11 +81,8 @@ pub fn page_key(page: SettingsPageId) -> &'static str {
 }
 
 /// Builds the 5 sidebar navigation groups matching `settingsPages.ts::getSettingsGroups`.
-pub fn settings_groups(
-    remote_access_available: bool,
-    include_development_pages: bool,
-) -> Vec<SettingsNavGroup> {
-    let mut workspace_pages = vec![
+pub fn settings_groups(include_development_pages: bool) -> Vec<SettingsNavGroup> {
+    let workspace_pages = vec![
         SettingsNavItem {
             id: SettingsPageId::Defaults,
             label: "Behavior",
@@ -100,13 +94,6 @@ pub fn settings_groups(
             icon: &icons::USER_ROUND_COG,
         },
     ];
-    if remote_access_available {
-        workspace_pages.push(SettingsNavItem {
-            id: SettingsPageId::RemoteAccess,
-            label: "Remote access",
-            icon: &icons::WIFI,
-        });
-    }
 
     let mut advanced_pages = Vec::new();
     if include_development_pages {
@@ -151,11 +138,6 @@ pub fn settings_groups(
             label: "History & data",
             pages: vec![
                 SettingsNavItem {
-                    id: SettingsPageId::Backup,
-                    label: "Backups",
-                    icon: &icons::ARCHIVE_RESTORE,
-                },
-                SettingsNavItem {
                     id: SettingsPageId::Chats,
                     label: "Chats",
                     icon: &icons::HISTORY,
@@ -198,10 +180,9 @@ pub fn settings_groups(
 /// avoid constructing `settings_groups` twice per commit.
 pub(crate) fn resolve_active_page_with_groups(
     s: &AppState,
-) -> (SettingsPageId, bool, bool, Vec<SettingsNavGroup>) {
-    let remote_access_available = is_flag_enabled(s, "remoteAccess");
+) -> (SettingsPageId, bool, Vec<SettingsNavGroup>) {
     let include_dev = !s.is_packaged;
-    let groups = settings_groups(remote_access_available, include_dev);
+    let groups = settings_groups(include_dev);
     let requested = s.route().settings_page.canonical();
     let active_page = if groups
         .iter()
@@ -211,7 +192,7 @@ pub(crate) fn resolve_active_page_with_groups(
     } else {
         SettingsPageId::Models
     };
-    (active_page, remote_access_available, include_dev, groups)
+    (active_page, include_dev, groups)
 }
 
 /// Resolves the canonical active settings page, falling back cleanly if a gated
@@ -225,27 +206,14 @@ fn nav_pane(
     k: &Kit,
     t: &ThemeTokens,
     active_page: SettingsPageId,
-    remote_access_available: bool,
     include_dev: bool,
     groups: &[SettingsNavGroup],
 ) -> El {
-    let return_view = s.route().last_non_settings_view;
     let mut h = DefaultHasher::new();
-    (
-        page_key(active_page),
-        return_view,
-        remote_access_available,
-        include_dev,
-        theme_memo_sig(s, t),
-    )
-        .hash(&mut h);
+    (page_key(active_page), include_dev, theme_memo_sig(s, t)).hash(&mut h);
 
     memo("settings-nav-rail", h.finish(), || {
-        let back_label = match return_view {
-            ViewId::Task => "Back to Tasks",
-            ViewId::Chat | ViewId::Settings => "Back to chat",
-        };
-        let back_button = NavRow::new(back_label)
+        let back_button = NavRow::new("Back to chat")
             .icon(&icons::ARROW_LEFT)
             .on_click_tx(|s: &mut AppState, tx| {
                 s.settings_ui.mobile_nav_open = false;
@@ -308,19 +276,9 @@ pub fn settings_layout(
     active_page: SettingsPageId,
     content: PageContent,
 ) -> SettingsLayout {
-    let remote_access_available = is_flag_enabled(s, "remoteAccess");
     let include_dev = !s.is_packaged;
-    let groups = settings_groups(remote_access_available, include_dev);
-    settings_layout_with_groups(
-        s,
-        k,
-        t,
-        active_page,
-        remote_access_available,
-        include_dev,
-        &groups,
-        content,
-    )
+    let groups = settings_groups(include_dev);
+    settings_layout_with_groups(s, k, t, active_page, include_dev, &groups, content)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -329,13 +287,10 @@ pub(crate) fn settings_layout_with_groups(
     k: &Kit,
     t: &ThemeTokens,
     active_page: SettingsPageId,
-    remote_access_available: bool,
     include_dev: bool,
     groups: &[SettingsNavGroup],
     content: PageContent,
 ) -> SettingsLayout {
-    let is_backup_page = active_page == SettingsPageId::Backup;
-
     let mut intro = col().w_full().max_w(1040.0).gap(layout::SPACE_XS).child(
         text(active_page.description())
             .font(t.body)
@@ -356,23 +311,9 @@ pub(crate) fn settings_layout_with_groups(
     // Instant page and toolbar unmounts match the Electron settings shell and prevent
     // outgoing controls or body copy from ghosting underneath the incoming page.
     let inner_page_key = format!("settings-page-{}", page_key(active_page));
-    let main_body = if is_backup_page {
-        col()
-            .key(inner_page_key)
-            .grow(1.0)
-            .min_h(0.0)
-            .min_w(0.0)
-            .w_full()
-            .px(layout::SPACE_XL)
-            .pt(layout::SPACE_LG)
-            .pb(20.0)
-            .gap(layout::SPACE_LG)
-            .transition(Transition::none())
-            .child(intro)
-            .child(content.body)
-    } else {
-        let centered_intro = col().w_full().items_center().child(intro);
-        k.scroll_bar(
+    let centered_intro = col().w_full().items_center().child(intro);
+    let main_body = k
+        .scroll_bar(
             col()
                 .grow(1.0)
                 .min_h(0.0)
@@ -396,8 +337,7 @@ pub(crate) fn settings_layout_with_groups(
                 ),
         )
         .key("settings-scroll-body")
-        .transition(Transition::none())
-    };
+        .transition(Transition::none());
     let main = rune::el()
         .key("settings-main-pane")
         .grow(1.0)
@@ -414,15 +354,7 @@ pub(crate) fn settings_layout_with_groups(
         .collect();
 
     SettingsLayout {
-        sidebar: nav_pane(
-            s,
-            k,
-            t,
-            active_page,
-            remote_access_available,
-            include_dev,
-            groups,
-        ),
+        sidebar: nav_pane(s, k, t, active_page, include_dev, groups),
         title: active_page.title().to_string(),
         workspace_badge: active_workspace_banner_label(s),
         header_actions,

@@ -2,40 +2,6 @@ import { z } from "zod";
 
 const OPENAI_NATIVE_CONNECTORS_EVENT_TYPE = "openai_native_connectors" as const;
 
-type OpenAiNativeConnector = {
-  id: string;
-  name: string;
-  description?: string;
-  logoUrl?: string;
-  logoUrlDark?: string;
-  distributionChannel?: string;
-  installUrl?: string;
-  isWorkspaceConnector?: boolean;
-  isAccessible?: boolean;
-  isEnabled: boolean;
-  appMetadata?: Record<string, unknown>;
-  labels?: string[] | Record<string, string>;
-};
-
-type OpenAiNativeConnectorConfigEntry = {
-  enabled: boolean;
-};
-
-type OpenAiNativeConnectorsConfig = {
-  version: 1;
-  updatedAt: string;
-  connectors: Record<string, OpenAiNativeConnectorConfigEntry>;
-};
-
-export type OpenAiNativeConnectorsEvent = {
-  type: typeof OPENAI_NATIVE_CONNECTORS_EVENT_TYPE;
-  sessionId: string;
-  connectors: OpenAiNativeConnector[];
-  enabledConnectorIds: string[];
-  authenticated: boolean;
-  message?: string;
-};
-
 const openAiNativeConnectorSchema = z
   .object({
     id: z.string().trim().min(1),

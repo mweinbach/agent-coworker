@@ -27,14 +27,12 @@ use cowork_desktop::actions::{Action, NavAction, ShellAction, StoreEvent};
 use cowork_desktop::perf_hooks;
 use cowork_desktop::router::{SettingsPageId, ViewId};
 use cowork_desktop::state::{
-    AppState, CanvasDocumentRevision, CanvasDocumentSession, CanvasDocumentStatus, FeedItem,
-    FeedMessageRole, FilePreviewState, ModelUsageBreakdown, PluginSummary, ProviderModelSummary,
-    ProviderStatusSummary, ProviderSummary, ServerLifecycleState, SkillSummary, ThreadRecord,
-    ThreadStatus, ToolRunStatus, UsageSummary, WorkspaceFileEntry, WorkspaceRecord,
-    wall_clock_epoch_secs,
+    AppState, FeedItem, FeedMessageRole, FilePreviewState, ModelUsageBreakdown, PluginSummary,
+    ProviderModelSummary, ProviderStatusSummary, ProviderSummary, ServerLifecycleState,
+    SkillSummary, ThreadRecord, ThreadStatus, ToolRunStatus, UsageSummary, WorkspaceFileEntry,
+    WorkspaceRecord,
 };
 use cowork_desktop::theme;
-use cowork_desktop::views::chat::state::CanvasTab;
 use cowork_desktop::views::preview::{
     PresentationLayoutMode, PresentationPreviewData, PresentationSlideData,
     decode_spreadsheet_preview,
@@ -199,19 +197,6 @@ $$\\sum_{k=1}^{150} \\Delta t_k < 150 \\times 8.33\\,\\text{ms} \\implies \\text
 See [the WebSocket protocol spec](https://example.invalid/ws-protocol) and `docs/perf-spec.md` for full traceability.\n",
     );
 
-    doc
-}
-
-/// Generates a ~20 KB realistic Markdown document for Canvas editing & preview benchmarks.
-fn build_canvas_20kb_markdown() -> String {
-    let section = build_long_streaming_markdown();
-    let mut doc = String::with_capacity(21_000);
-    doc.push_str("# Architecture & Performance Specification (Canvas 20 KB Fixture)\n\n");
-    for idx in 1..=4 {
-        doc.push_str(&format!("## Part {idx}\n\n"));
-        doc.push_str(&section);
-        doc.push('\n');
-    }
     doc
 }
 
@@ -1848,96 +1833,20 @@ fn scenario_overlays(items: usize, gpu: bool) -> Report {
     }
 }
 
-/// Heavy document & preview surfaces: 20 KB Canvas edit/preview, 500×20 Spreadsheet scroll,
-/// and 20-slide base64 PNG/SVG Presentation Deck & Grid navigation.
+/// Heavy preview surfaces: 500×20 Spreadsheet scroll and 20-slide base64 PNG/SVG Presentation
+/// Deck & Grid navigation.
 fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
     let mut samples = Samples::default();
-    let (mut state, temp_dir) = fixture(items);
+    let (state, temp_dir) = fixture(items);
     let temp_root = temp_dir.path().to_path_buf();
-    state.feature_flags.insert("canvas".to_string(), true);
 
     let mut h = Harness::new(state, temp_dir, gpu);
     open_thread(&mut h, &thread_id(0));
     h.settle();
-
-    // 1. 20 KB Markdown Canvas: open Document preview, switch to Source, type 20 chars, back to Document.
-    let canvas_doc = build_canvas_20kb_markdown();
-    let canvas_path = temp_root
-        .join("docs/perf-spec.md")
-        .to_string_lossy()
-        .into_owned();
-    let now = wall_clock_epoch_secs();
-    samples.time(&mut h, |h| {
-        h.rt.update(move |s, _| {
-            s.canvas_document = Some(CanvasDocumentSession {
-                workspace_id: PRIMARY_WS_ID.to_string(),
-                document_id: "canvas-perf-1".to_string(),
-                generation: 1,
-                path: canvas_path,
-                disk_content: canvas_doc.clone(),
-                draft_content: canvas_doc,
-                edit_revision: 1,
-                last_saved_edit_revision: 1,
-                truncated: false,
-                revision: Some(CanvasDocumentRevision {
-                    modified_at_ms: now * 1000.0,
-                    change_time_ms: now * 1000.0,
-                    size: 20_480,
-                    fingerprint: "perf-v1".to_string(),
-                }),
-                status: CanvasDocumentStatus::Ready,
-                last_saved_at_secs: Some(now),
-                dirty_since_secs: None,
-                last_poll_secs: now + 60.0,
-            });
-            s.shell_ui.canvas_pane.set_open(true);
-            s.chat_ui.canvas.active_tab = CanvasTab::Document;
-        });
-        h.frame();
-    });
-    h.settle();
-    if let Some((cx, cy)) = h.rt.find("canvas-document-tab") {
-        for _ in 0..8 {
-            samples.time(&mut h, |h| {
-                h.rt.wheel(cx, cy, -160.0);
-                h.frame();
-            });
-        }
-    }
-    samples.time(&mut h, |h| {
-        h.rt.update(|s, _| {
-            s.chat_ui.canvas.active_tab = CanvasTab::Source;
-            s.chat_ui.canvas.source_edit.focused = true;
-        });
-        h.frame();
-    });
-    if h.click_key("canvas-source-input") {
-        h.frame();
-    }
-    for ch in "## Added perf notes!".chars() {
-        samples.time(&mut h, |h| {
-            h.rt.key(KeyEvent {
-                key: Key::Text(ch.to_string()),
-                mods: Mods::default(),
-            });
-            h.frame();
-        });
-    }
-    samples.time(&mut h, |h| {
-        h.rt.update(|s, _| {
-            s.chat_ui.canvas.active_tab = CanvasTab::Document;
-        });
-        h.frame();
-    });
-
-    // Close Canvas cleanly before opening inline Spreadsheet & Presentation previews.
     h.rt.update(|s, _| {
-        s.canvas_document = None;
-        s.chat_ui.canvas.clear();
         s.context_sidebar.set_open(false);
     });
     h.settle();
-
     // 2. 500×20 Spreadsheet Preview: open, scroll vertically, then cross horizontal column windows.
     let csv = build_500x20_csv();
     let csv_path = temp_root
@@ -2048,54 +1957,23 @@ fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
 
     Report {
         name: "canvas_and_previews",
-        what: "20KB Canvas, 500x20 Sheet, 20-slide PPTX",
+        what: "500x20 Sheet, 20-slide PPTX",
         nodes: h.rt.stats.layout_nodes,
         instances: h.instances_len(),
         samples,
     }
 }
 
-/// Idle frame cost while a background thread is actively streaming and a Canvas document is open.
+/// Idle frame cost while a background thread is actively streaming.
 fn scenario_idle_with_bg_activity(items: usize, gpu: bool) -> Report {
     let mut samples = Samples::default();
     let (mut state, temp_dir) = fixture(items);
-    let temp_root = temp_dir.path().to_path_buf();
-    state.feature_flags.insert("canvas".to_string(), true);
 
     // Mark background thread (th-perf-2, NOT the active thread) as busy/streaming.
     if let Some(bg_rt) = state.thread_runtime_by_id.get_mut(&thread_id(2)) {
         bg_rt.streaming = true;
         bg_rt.active_turn_id = Some("turn-bg-busy".to_string());
     }
-
-    // Open a clean 6 KB Canvas document in the right rail with timer polling active.
-    let doc_text = build_long_streaming_markdown();
-    let now = wall_clock_epoch_secs();
-    state.canvas_document = Some(CanvasDocumentSession {
-        workspace_id: PRIMARY_WS_ID.to_string(),
-        document_id: "canvas-bg-1".to_string(),
-        generation: 1,
-        path: temp_root
-            .join("docs/perf-spec.md")
-            .to_string_lossy()
-            .into_owned(),
-        disk_content: doc_text.clone(),
-        draft_content: doc_text,
-        edit_revision: 1,
-        last_saved_edit_revision: 1,
-        truncated: false,
-        revision: Some(CanvasDocumentRevision {
-            modified_at_ms: now * 1000.0,
-            change_time_ms: now * 1000.0,
-            size: 6_144,
-            fingerprint: "bg-v1".to_string(),
-        }),
-        status: CanvasDocumentStatus::Ready,
-        last_saved_at_secs: Some(now),
-        dirty_since_secs: None,
-        last_poll_secs: 0.0,
-    });
-    state.shell_ui.canvas_pane.set_open(true);
 
     let mut h = Harness::new(state, temp_dir, gpu);
     open_thread(&mut h, &thread_id(0));
@@ -2127,7 +2005,7 @@ fn scenario_idle_with_bg_activity(items: usize, gpu: bool) -> Report {
 
     Report {
         name: "idle_with_bg_activity",
-        what: "idle w/ bg streaming thread + open Canvas",
+        what: "idle w/ bg streaming thread",
         nodes: h.rt.stats.layout_nodes,
         instances: h.instances_len(),
         samples,

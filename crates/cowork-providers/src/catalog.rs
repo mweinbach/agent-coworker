@@ -264,7 +264,7 @@ pub fn lmstudio_catalog_endpoint(
 fn load_builtin_models_for(built_in_dir: &Path, provider: ProviderName) -> Vec<SupportedModel> {
     let mut out = cowork_config::load_bundled_models_for(built_in_dir, provider);
     if out.is_empty() && provider != ProviderName::Lmstudio {
-        let reg = ModelRegistry::load_from_builtin_dir(built_in_dir);
+        let reg = ModelRegistry::shared(built_in_dir);
         out.push(reg.default_for(provider));
     }
     out

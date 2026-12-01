@@ -84,9 +84,6 @@ impl Env {
             host: "127.0.0.1".into(),
             port: 0,
             yolo: false,
-            mobile_h3: false,
-            mobile_h3_host: "127.0.0.1".into(),
-            mobile_h3_port: 0,
             homedir: Some(self.home.clone()),
             built_in_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")),
             env,
@@ -439,49 +436,6 @@ fn post_state_normalizes_replaces_and_returns_persisted_state() {
     );
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, "Expected a JSON object body");
-}
-
-#[test]
-fn import_workspace_creation_preserves_unknown_workspace_fields() {
-    let env = Env::new();
-    let svc = env.service();
-    let mut existing = workspace_json("existing", &env.workspace);
-    existing["providerOptions"] = json!({ "google": { "thinkingBudget": 1024 } });
-    existing["userProfile"] = json!({ "instructions": "be brief" });
-    existing["defaultAllowedChildModelRefs"] = json!(["openai:gpt-5"]);
-    existing["defaultSkillImprovementEnabled"] = json!(true);
-    svc.save_state_json(json!({ "workspaces": [existing] }))
-        .unwrap();
-
-    let target = env.workspace.parent().unwrap().join("imported-target");
-    fs::create_dir_all(&target).unwrap();
-    let outcome = svc
-        .ensure_workspace_for_import(&target, Some("Imported"), &env.workspace)
-        .unwrap();
-    assert!(outcome.created);
-
-    let persisted: Value =
-        serde_json::from_str(&fs::read_to_string(env.user_data.join("state.json")).unwrap())
-            .unwrap();
-    let workspaces = persisted["workspaces"].as_array().unwrap();
-    assert_eq!(workspaces.len(), 2, "{persisted}");
-    let kept = &workspaces[0];
-    assert_eq!(kept["id"], "existing");
-    assert_eq!(kept["providerOptions"]["google"]["thinkingBudget"], 1024);
-    assert_eq!(kept["userProfile"]["instructions"], "be brief");
-    assert_eq!(
-        kept["defaultAllowedChildModelRefs"],
-        json!(["openai:gpt-5"])
-    );
-    assert_eq!(kept["defaultSkillImprovementEnabled"], true);
-    assert_eq!(workspaces[1]["name"], "Imported");
-
-    // Importing the same path again reuses the workspace.
-    let again = svc
-        .ensure_workspace_for_import(&target, None, &env.workspace)
-        .unwrap();
-    assert!(!again.created);
-    assert_eq!(again.workspace_id, outcome.workspace_id);
 }
 
 fn batch(batch_id: &str, thread: &str, generation: Option<i64>, text: &str) -> Value {

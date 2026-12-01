@@ -231,23 +231,19 @@ async fn network_disabled_sessions_cannot_start_turns_in_other_threads() {
 }
 
 #[tokio::test]
-async fn task_and_scoped_contexts_are_refused_at_execution_time() {
+async fn scoped_contexts_are_refused_at_execution_time() {
     let bridge = Arc::new(RecordingBridge::default());
     let (_dir, base) = root_ctx(&bridge);
-    let mut in_task = base.clone();
-    in_task.in_task_context = true;
     let mut scoped = base.clone();
     scoped.target_paths = Some(vec![base.working_directory.join("src")]);
-    for ctx in [&in_task, &scoped] {
-        for name in ["list_threads", "fork_thread"] {
-            let raw = if name == "list_threads" {
-                json!({})
-            } else {
-                mutating_args(name)
-            };
-            let err = tool(name).execute(args(raw), ctx).await.unwrap_err();
-            assert!(matches!(err, ToolError::PathDenied(_)), "{name}: {err:?}");
-        }
+    for name in ["list_threads", "fork_thread"] {
+        let raw = if name == "list_threads" {
+            json!({})
+        } else {
+            mutating_args(name)
+        };
+        let err = tool(name).execute(args(raw), &scoped).await.unwrap_err();
+        assert!(matches!(err, ToolError::PathDenied(_)), "{name}: {err:?}");
     }
     assert!(bridge.names().is_empty());
 }

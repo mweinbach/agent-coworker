@@ -682,14 +682,8 @@ impl GoogleInteractionsTransport {
                         if trimmed.is_empty() || trimmed == "[DONE]" {
                             continue;
                         }
-                        let raw_json: Value = serde_json::from_str(trimmed).map_err(|err| {
-                            ProviderTransportError::protocol(format!(
-                                "Invalid JSON in Google Interactions SSE frame: {err}"
-                            ))
-                        })?;
-                        decoder.raw_events.push(raw_json.clone());
                         let mut ev: GoogleSseEvent =
-                            serde_json::from_value(raw_json).map_err(|err| {
+                            serde_json::from_str(trimmed).map_err(|err| {
                                 ProviderTransportError::protocol(format!(
                                     "Malformed Google Interactions SSE event: {err}"
                                 ))

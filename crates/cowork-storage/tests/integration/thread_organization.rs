@@ -239,7 +239,8 @@ async fn project_override_controls_effective_listing_without_changing_cwd() {
     let initial = env
         .db
         .list_root_thread_summaries(Some("/projects/alpha"))
-        .unwrap();
+        .unwrap()
+        .rows;
     assert_eq!(initial.len(), 1);
     assert_eq!(initial[0].project_path, "/projects/alpha");
     assert_eq!(initial[0].project_id, None);
@@ -261,17 +262,20 @@ async fn project_override_controls_effective_listing_without_changing_cwd() {
     let beta_rows = env
         .db
         .list_root_thread_summaries(Some("/projects/beta"))
-        .unwrap();
+        .unwrap()
+        .rows;
     assert_eq!(beta_rows.len(), 1);
     assert_eq!(beta_rows[0].working_directory, "/projects/alpha");
     assert_eq!(beta_rows[0].project_path, "/projects/beta");
     assert_eq!(beta_rows[0].project_id.as_deref(), Some("project-beta"));
-    assert!(
-        env.db
-            .list_root_thread_summaries(Some("/projects/alpha"))
-            .unwrap()
-            .is_empty()
-    );
+    let alpha = env
+        .db
+        .list_root_thread_summaries(Some("/projects/alpha"))
+        .unwrap();
+    assert!(alpha.rows.is_empty());
+    // A loaded chat still running in alpha must stay out of alpha's listing.
+    assert!(!alpha.includes_live_without_row("thread-alpha", "/projects/alpha"));
+    assert!(alpha.includes_live_without_row("unsaved-thread", "/projects/alpha"));
     assert_eq!(
         env.db
             .get_session_record("thread-alpha")
@@ -289,7 +293,8 @@ async fn project_override_controls_effective_listing_without_changing_cwd() {
     let inherited = env
         .db
         .list_root_thread_summaries(Some("/projects/alpha"))
-        .unwrap();
+        .unwrap()
+        .rows;
     assert_eq!(inherited.len(), 1);
     assert_eq!(inherited[0].project_path, "/projects/alpha");
     assert_eq!(inherited[0].metadata.project_path, None);
@@ -312,7 +317,7 @@ async fn unread_persists_for_cold_threads_and_revision_tracks_mutations() {
             .unwrap()
             .unread
     );
-    let rows = env.db.list_root_thread_summaries(None).unwrap();
+    let rows = env.db.list_root_thread_summaries(None).unwrap().rows;
     assert_eq!(rows.len(), 1);
     assert!(rows[0].unread);
     assert!(rows[0].metadata.unread);
@@ -601,7 +606,7 @@ async fn root_listing_keeps_task_owned_threads_excluded() {
     env.mark_task_owned("task-thread");
     env.db.set_thread_unread("task-thread", true).await.unwrap();
 
-    let rows = env.db.list_root_thread_summaries(None).unwrap();
+    let rows = env.db.list_root_thread_summaries(None).unwrap().rows;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].session.session_id, "normal-thread");
 }

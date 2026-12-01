@@ -132,9 +132,6 @@ impl IsolatedServerEnv {
             host: "127.0.0.1".into(),
             port: 0,
             yolo,
-            mobile_h3: false,
-            mobile_h3_host: "127.0.0.1".into(),
-            mobile_h3_port: 0,
             homedir: Some(self.home.clone()),
             built_in_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")),
             env: self.env.clone(),
@@ -811,18 +808,35 @@ async fn websocket_interactions_approval_ask_receipts_and_cascading_interrupt_ki
 
     // Wait for `child.pid` to appear on disk. The accepted approval still has to reach the
     // turn, start the sandboxed shell and run its first command, which takes seconds on a
-    // loaded CI runner; the loop ends as soon as the file is there.
+    // loaded CI runner; the loop ends as soon as the file is there. Frames the server sends
+    // meanwhile are kept: if the shell never starts, they say what the turn did instead.
     let mut spawned_pid: Option<i32> = None;
-    for _ in 0..600 {
+    let mut frames_while_waiting: Vec<String> = Vec::new();
+    let wait_started = std::time::Instant::now();
+    while wait_started.elapsed() < Duration::from_secs(15) {
         if let Ok(raw) = fs::read_to_string(&pid_file)
             && let Ok(p) = raw.trim().parse::<i32>()
         {
             spawned_pid = Some(p);
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        for (client_name, client) in [("first", &mut ws), ("second", &mut second_client)] {
+            if let Ok(Some(Ok(WsMessage::Text(txt)))) =
+                tokio::time::timeout(Duration::from_millis(10), client.next()).await
+            {
+                let shown: String = txt.chars().take(500).collect();
+                frames_while_waiting.push(format!("{client_name}: {shown}"));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let child_pid = spawned_pid.expect("expected bash child sleep PID file");
+    let child_pid = spawned_pid.unwrap_or_else(|| {
+        panic!(
+            "expected bash child sleep PID file within {:?}; frames received meanwhile:\n{}",
+            wait_started.elapsed(),
+            frames_while_waiting.join("\n")
+        )
+    });
 
     // Trigger `turn/interrupt` and verify cascading process-group termination + `interrupted` status!
     let int_res = ws_call(

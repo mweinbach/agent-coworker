@@ -285,14 +285,8 @@ impl AnthropicMessagesTransport {
                         if trimmed.is_empty() || trimmed == "[DONE]" || frame.event == "ping" {
                             continue;
                         }
-                        let raw_json: Value = serde_json::from_str(trimmed).map_err(|err| {
-                            ProviderTransportError::protocol(format!(
-                                "Invalid JSON in Anthropic SSE frame: {err}"
-                            ))
-                        })?;
-                        decoder.raw_events.push(raw_json.clone());
                         let ev: AnthropicSseEvent =
-                            serde_json::from_value(raw_json).map_err(|err| {
+                            serde_json::from_str(trimmed).map_err(|err| {
                                 ProviderTransportError::protocol(format!(
                                     "Malformed Anthropic SSE event: {err}"
                                 ))

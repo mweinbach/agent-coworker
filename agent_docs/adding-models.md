@@ -16,7 +16,6 @@ Transports read capabilities through `cowork_config::models_dev::model_capabilit
 
 - Add a model by adding an overlay under `config/models/<provider>/` only when it should be curated (enabled by default, a provider default, or in need of a prompt template, option defaults or a correction). Keep overlays thin: do not repeat values models.dev already has right.
 - An overlay without a models.dev entry must spell out `displayName`, `knowledgeCutoff` and `supportsImageInput`, since the conservative fallbacks (the id, `Unknown`, `false`) are rarely right.
-- Import every new model file into `RAW_MODEL_REGISTRY_ENTRIES` in `src/models/registry.ts` (the shared client catalog); `test/models.registry.test.ts` fails when a `config/models` file is not imported. The Rust server reads the directory directly.
 - Verify the resolved metadata (models.dev plus overlay) against current vendor docs before landing it. When models.dev is wrong, correct it in the overlay. If an exact cutoff or capability is not published, use an explicit conservative value like `Unknown` instead of guessing.
 - Keep prompt/runtime behavior aligned with the registry entry. `supportsImageInput` must match both prompt instructions and runtime/tool payload handling.
 - Changing a provider's default model means moving `isDefault: true` and updating that provider's `defaultModel` in `config/providers.json` together; `bun run docs:check` fails when they disagree.
@@ -25,18 +24,18 @@ Transports read capabilities through `cowork_config::models_dev::model_capabilit
 
 ## Adding a provider
 
-`config/providers.json` is the single source of truth for static provider metadata: id, display name, wire `transport`, `userFacing`, `discovery` (`api` | `static` | `local`), `apiKeyEnvVars`, `inferenceBaseUrl` / `discoveryBaseUrl`, `defaultModel` / `titleModel`, and static `authMethods`. Array order is the canonical provider order everywhere. Rust loads it in `crates/cowork-config/src/provider_specs.rs` (including the native Rune desktop app in `crates/cowork-desktop/`); TypeScript consumes the generated `src/generated/providerSpecs.ts` (`PROVIDER_NAMES`, `PROVIDER_SPECS`, `MODEL_REGISTRY_PROVIDER_NAMES`), which feeds `src/types.ts`, `src/providers/catalog.ts`, `src/shared/customModels.ts`, and `src/models/registry.ts`.
+`config/providers.json` is the single source of truth for static provider metadata: id, display name, wire `transport`, `userFacing`, `discovery` (`api` | `static` | `local`), `apiKeyEnvVars`, `inferenceBaseUrl` / `discoveryBaseUrl`, `defaultModel` / `titleModel`, and static `authMethods`. Array order is the canonical provider order everywhere. Rust loads it in `crates/cowork-config/src/provider_specs.rs` (including the native Rune desktop app in `crates/cowork-desktop/`); TypeScript consumes the generated `src/generated/providerSpecs.ts` (`PROVIDER_NAMES`, `PROVIDER_SPECS`, `MODEL_REGISTRY_PROVIDER_NAMES`), which feeds `src/types.ts`.
 
 ### OpenAI-compatible (Chat Completions) provider
 
 1. Add an entry to `config/providers.json` with `"transport": "chat-completions"` at the position you want in provider order.
 2. Add the `ProviderName` variant to `crates/cowork-config/src/providers.rs` in the same position, and append it to `ProviderName::ALL` (ids, serde, and display names come from the JSON; the `provider_specs` tests fail when the enum and JSON disagree).
-3. Map the provider to models.dev with `"modelsDev": { "provider": "<models.dev id>", "listModels": true }` when models.dev lists it, then run `bun run models:sync`. Add `config/models/<provider>/*.json` with exactly one `isDefault: true` model matching `defaultModel` (and a `titleModel` that exists there), and import the files in `src/models/registry.ts`.
+3. Map the provider to models.dev with `"modelsDev": { "provider": "<models.dev id>", "listModels": true }` when models.dev lists it, then run `bun run models:sync`. Add `config/models/<provider>/*.json` with exactly one `isDefault: true` model matching `defaultModel` (and a `titleModel` that exists there).
 4. Optional: the endpoint and API-key env vars come from the JSON entry and every behavioral flag defaults to plain OpenAI Chat Completions; override wire-format quirks (max-tokens field, thinking format, developer role, schema budgets) in `ProviderQuirks::for_provider` in `crates/cowork-providers/src/chat_completions/quirks.rs`, and narrow `/models` discovery results in `should_include_openai_compat_model` (`crates/cowork-providers/src/catalog.rs`) when the endpoint lists non-chat models.
 5. Add the id to every provider `enum` in `crates/cowork-protocol/src/ws_jsonrpc_schema.json` (`bun run providers:check` verifies they match `config/providers.json`).
 6. Run `bun run providers:generate` to rewrite `src/generated/providerSpecs.ts`.
 7. Audit provider-gated branches in `crates/cowork-tools/src/catalog.rs` (`create_builtin_tools`).
-8. Verify: `cargo test -p cowork-config -p cowork-providers`, `bun run docs:check` (fails on a stale generated module, schema enum drift, or a `defaultModel` / `isDefault` mismatch), `bun run typecheck`, and `bun run test -- test/models.registry.test.ts`.
+8. Verify: `cargo test -p cowork-config -p cowork-providers`, `bun run docs:check` (fails on a stale generated module, schema enum drift, or a `defaultModel` / `isDefault` mismatch), and `bun run typecheck`.
 
 ### New wire protocol
 
@@ -52,5 +51,5 @@ Everything above, plus:
 - [Astra migration constraints](astra.md#api-migration-requirements) — Responses-only tools, reasoning, sampling, caching, and transport requirements for `gpt-6-astra`; documentation alone does not register the model
 - Example entry: `config/models/google/gemini-3.5-flash.json`
 - Existing provider dirs: `config/models/` (`anthropic`, `antigravity-acp`, `baseten`, `bedrock`, `claude-sdk`, `codex-cli`, `firepass`, `fireworks`, `google`, `minimax`, `nvidia`, `openai`, `opencode-go`, `opencode-zen`, `together`; `lmstudio` is dynamic)
-- Registry consumers: `crates/cowork-inference/src/registry.rs` (server model registry and pricing) and `src/models/registry.ts` (shared client catalog consumer)
+- Registry consumer: `crates/cowork-inference/src/registry.rs` (server model registry and pricing)
 - Provider generator and checks: `packages/harness/src/generate_provider_specs.ts` (`bun run providers:generate`, `bun run providers:check`; also run by `bun run docs:check`)

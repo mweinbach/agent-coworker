@@ -84,15 +84,19 @@ impl FeedSource {
                         agents: &[],
                     };
                 }
+                let rt = s.thread_runtime_by_id.get(thread_id);
+                let feed = rt
+                    .and_then(|r| r.agent_run_feeds.get(agent_id))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let (feed_rev, item_revs) = rt
+                    .and_then(|r| r.agent_run_feed_revs.get(agent_id))
+                    .map(|(rev, revs)| (*rev, revs.as_slice()))
+                    .unwrap_or((0, &[]));
                 FeedRefs {
-                    feed: s
-                        .thread_runtime_by_id
-                        .get(thread_id)
-                        .and_then(|r| r.agent_run_feeds.get(agent_id))
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]),
-                    feed_rev: 0,
-                    item_revs: &[],
+                    feed,
+                    feed_rev,
+                    item_revs,
                     pending_interactions: &[],
                     agents: &[],
                 }
@@ -536,7 +540,7 @@ pub(super) fn compute_feed_surface_version(
 }
 
 /// Memoized entry point around `build_chat_feed` wrapped in `surface_key` so typing in the
-/// composer, opening pickers, hovering chrome, or editing Canvas skips `prepare_feed` /
+/// composer, opening pickers, or hovering chrome skips `prepare_feed` /
 /// `build_chat_render_items` entirely while preserving the exact `"chat-feed-surface"` key.
 pub fn build_chat_feed_surface(
     s: &AppState,

@@ -199,7 +199,6 @@ describe("project test runner", () => {
 
   test("prebuilds all missing Rust test binaries in unified invocations and reuses existing env paths", () => {
     const buildCalls: Array<{ names: string[]; unifyPackages?: readonly string[] }> = [];
-    const bridgeCalls: Array<{ unifyPackages?: readonly string[] }> = [];
     const builtEnv = prepareFullSuiteRustEnv(
       repoRoot,
       {},
@@ -214,10 +213,6 @@ describe("project test runner", () => {
             "cowork-protocol-manifest": "/built/cowork-protocol-manifest",
           };
         },
-        buildBridgeContinuityImpl: (_root, _env, options) => {
-          bridgeCalls.push({ unifyPackages: options?.unifyPackages });
-          return "/built/bridge_profile_continuity";
-        },
       },
     );
     expect(buildCalls).toEqual([
@@ -226,17 +221,13 @@ describe("project test runner", () => {
         unifyPackages: ["cowork-server", "cowork-cli", "cowork-protocol", "cowork-desktop"],
       },
     ]);
-    expect(bridgeCalls).toEqual([
-      { unifyPackages: ["cowork-server", "cowork-cli", "cowork-protocol", "cowork-desktop"] },
-    ]);
     expect(builtEnv).toEqual({
       COWORK_TEST_SERVER_BINARY: "/built/cowork-server",
       COWORK_TEST_CLI_BINARY: "/built/cowork",
       COWORK_PROTOCOL_MANIFEST_BINARY: "/built/cowork-protocol-manifest",
-      COWORK_TEST_BRIDGE_CONTINUITY_BINARY: "/built/bridge_profile_continuity",
     });
 
-    // When all four env vars already point to existing binaries, skip Cargo completely.
+    // When all three env vars already point to existing binaries, skip Cargo completely.
     let cargoChecked = false;
     const prebuiltEnv = prepareFullSuiteRustEnv(
       repoRoot,
@@ -244,7 +235,6 @@ describe("project test runner", () => {
         COWORK_TEST_SERVER_BINARY: "/existing/cowork-server",
         COWORK_TEST_CLI_BINARY: "/existing/cowork",
         COWORK_PROTOCOL_MANIFEST_BINARY: "/existing/cowork-protocol-manifest",
-        COWORK_TEST_BRIDGE_CONTINUITY_BINARY: "/existing/bridge_profile_continuity",
       },
       {
         existsSyncImpl: () => true,
@@ -255,9 +245,6 @@ describe("project test runner", () => {
         buildBinariesImpl: () => {
           throw new Error("should not rebuild when all binaries exist");
         },
-        buildBridgeContinuityImpl: () => {
-          throw new Error("should not rebuild bridge test when binary exists");
-        },
       },
     );
     expect(cargoChecked).toBe(false);
@@ -265,7 +252,6 @@ describe("project test runner", () => {
       COWORK_TEST_SERVER_BINARY: "/existing/cowork-server",
       COWORK_TEST_CLI_BINARY: "/existing/cowork",
       COWORK_PROTOCOL_MANIFEST_BINARY: "/existing/cowork-protocol-manifest",
-      COWORK_TEST_BRIDGE_CONTINUITY_BINARY: "/existing/bridge_profile_continuity",
     });
 
     // Rebuilds only missing or stale paths, and skips gracefully when cargo is unavailable.
@@ -275,11 +261,9 @@ describe("project test runner", () => {
       {
         COWORK_TEST_SERVER_BINARY: "/existing/cowork-server",
         COWORK_TEST_CLI_BINARY: "/stale/cowork",
-        COWORK_TEST_BRIDGE_CONTINUITY_BINARY: "/existing/bridge_profile_continuity",
       },
       {
-        existsSyncImpl: (target) =>
-          target === "/existing/cowork-server" || target === "/existing/bridge_profile_continuity",
+        existsSyncImpl: (target) => target === "/existing/cowork-server",
         cargoAvailableImpl: () => true,
         buildBinariesImpl: (_root, names) => {
           partialBuildCalls.push([...names]);
@@ -288,9 +272,6 @@ describe("project test runner", () => {
             "cowork-protocol-manifest": "/built/cowork-protocol-manifest",
           };
         },
-        buildBridgeContinuityImpl: () => {
-          throw new Error("should not rebuild existing bridge binary");
-        },
       },
     );
     expect(partialBuildCalls).toEqual([["cowork", "cowork-protocol-manifest"]]);
@@ -298,7 +279,6 @@ describe("project test runner", () => {
       COWORK_TEST_SERVER_BINARY: "/existing/cowork-server",
       COWORK_TEST_CLI_BINARY: "/built/cowork",
       COWORK_PROTOCOL_MANIFEST_BINARY: "/built/cowork-protocol-manifest",
-      COWORK_TEST_BRIDGE_CONTINUITY_BINARY: "/existing/bridge_profile_continuity",
     });
 
     expect(
@@ -313,13 +293,16 @@ describe("project test runner", () => {
     ).toEqual({});
   });
 
-  test("resolves worker count safely with serial default", () => {
-    expect(resolveTestWorkerCount({})).toBe(1);
-    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "" })).toBe(1);
-    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "0" })).toBe(1);
-    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "-3" })).toBe(1);
-    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "not-a-number" })).toBe(1);
-    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "4" })).toBe(4);
+  test("resolves worker count safely with bounded parallel default", () => {
+    expect(resolveTestWorkerCount({}, 1)).toBe(2);
+    expect(resolveTestWorkerCount({}, 4)).toBe(4);
+    expect(resolveTestWorkerCount({}, 16)).toBe(8);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "" }, 6)).toBe(6);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "0" }, 6)).toBe(1);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "-3" }, 6)).toBe(1);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "not-a-number" }, 6)).toBe(1);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "1" }, 6)).toBe(1);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "4" }, 6)).toBe(4);
   });
 
   test("rustServerHarness reuses COWORK_TEST_SERVER_BINARY and COWORK_TEST_CLI_BINARY without invoking cargo", async () => {

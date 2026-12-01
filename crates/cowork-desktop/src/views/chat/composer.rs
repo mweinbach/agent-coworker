@@ -165,8 +165,7 @@ pub fn build_composer(
     let streaming = runtime.is_some_and(|rt| rt.streaming);
     let attachment_ingesting = runtime.is_some_and(|rt| rt.attachment_ingesting);
     let usage_hard_cap = runtime.is_some_and(|rt| rt.usage_hard_cap_reached);
-    let input_disabled = !is_landing
-        && runtime.is_some_and(|rt| rt.read_only_notice.is_some() || rt.source_task.is_some());
+    let input_disabled = !is_landing && runtime.is_some_and(|rt| rt.read_only_notice.is_some());
     let hydrating = runtime.is_some_and(|rt| rt.hydrating);
     let transcript_only = runtime.is_some_and(|rt| rt.transcript_only);
     let file_drop_disabled = input_disabled || (!is_landing && transcript_only);
@@ -2476,9 +2475,7 @@ pub fn submit_composer_message(s: &mut AppState) {
     let rt_ref = thread_id
         .as_deref()
         .and_then(|id| s.thread_runtime_by_id.get(id));
-    if rt_ref.is_some_and(|rt| {
-        rt.read_only_notice.is_some() || rt.source_task.is_some() || rt.sending_composer_message()
-    }) {
+    if rt_ref.is_some_and(|rt| rt.read_only_notice.is_some() || rt.sending_composer_message()) {
         return;
     }
     let streaming = rt_ref.is_some_and(|rt| rt.streaming);

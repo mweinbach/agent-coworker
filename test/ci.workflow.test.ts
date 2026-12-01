@@ -269,28 +269,53 @@ describe("main CI workflow", () => {
     }
   });
 
-  test("release validate jobs mirror CI sandbox setup, Cargo debuginfo bounds, and disk cleanup", () => {
+  test("enforces Cargo dev debuginfo bounds and release validate parity", () => {
+    const cargoToml = Bun.TOML.parse(
+      readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8"),
+    ) as {
+      profile?: {
+        dev?: {
+          debug?: string | boolean | number;
+          "build-override"?: { debug?: string | boolean | number };
+          package?: Record<string, { debug?: string | boolean | number }>;
+        };
+      };
+    };
+    expect(cargoToml.profile?.dev?.debug).toBe("line-tables-only");
+    expect(cargoToml.profile?.dev?.["build-override"]?.debug).toBe(false);
+    expect(cargoToml.profile?.dev?.package?.["*"]?.debug).toBe(false);
+
     // Release workflows only run on tags, so a drift from ci.yml stays hidden
     // until a release fails in `validate`.
     const ciWorkflow = Bun.YAML.parse(workflow) as {
       env: Record<string, string>;
       jobs: Record<
         string,
-        { env?: Record<string, string>; steps: Array<{ name?: string; run?: string }> }
+        {
+          env?: Record<string, string>;
+          steps: Array<{
+            name?: string;
+            uses?: string;
+            run?: string;
+            with?: Record<string, string>;
+          }>;
+        }
       >;
     };
-    const ciDiskCleanup = ciWorkflow.jobs["rust-test"]?.steps.find(
-      (step) => step.name === "Free runner disk space",
-    )?.run;
-    expect(ciDiskCleanup).toBeDefined();
     const expectedEnv = { ...ciWorkflow.env, ...ciWorkflow.jobs["rust-test"]?.env };
     expect(expectedEnv).toMatchObject({
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only",
-      CARGO_PROFILE_DEV_PACKAGE____DEBUG: "false",
       CARGO_INCREMENTAL: "0",
     });
+    expect(expectedEnv.CARGO_PROFILE_DEV_PACKAGE____DEBUG).toBeUndefined();
+    expect(
+      ciWorkflow.jobs["rust-test"]?.steps.some((step) => step.name === "Free runner disk space"),
+    ).toBe(false);
 
-    for (const relWorkflow of [".github/workflows/cowork-server-release.yml"]) {
+    for (const relWorkflow of [
+      ".github/workflows/cowork-server-release.yml",
+      ".github/workflows/desktop-rune-release.yml",
+    ]) {
       const release = Bun.YAML.parse(
         readFileSync(new URL(`../${relWorkflow}`, import.meta.url), "utf8"),
       ) as {
@@ -299,26 +324,88 @@ describe("main CI workflow", () => {
           string,
           {
             env?: Record<string, string>;
-            steps: Array<{ name?: string; uses?: string; run?: string }>;
+            steps: Array<{
+              name?: string;
+              uses?: string;
+              run?: string;
+              with?: Record<string, string>;
+            }>;
           }
         >;
       };
       const validate = release.jobs.validate;
       expect(validate, relWorkflow).toBeDefined();
-      expect({ ...release.env, ...validate?.env }, relWorkflow).toMatchObject(expectedEnv);
+      const validateEnv = { ...release.env, ...validate?.env };
+      expect(validateEnv, relWorkflow).toMatchObject(expectedEnv);
+      expect(validateEnv.CARGO_PROFILE_DEV_PACKAGE____DEBUG, relWorkflow).toBeUndefined();
       const steps = validate?.steps ?? [];
       const indexOf = (predicate: (step: (typeof steps)[number]) => boolean) =>
         steps.findIndex(predicate);
-      const cleanup = indexOf((step) => step.name === "Free runner disk space");
+      expect(
+        steps.some((step) => step.name === "Free runner disk space"),
+        relWorkflow,
+      ).toBe(false);
       const sandbox = indexOf((step) => step.uses === "./.github/actions/setup-linux-sandbox");
       const cargoTest = indexOf((step) => step.run?.startsWith("cargo test") ?? false);
       const bunTest = indexOf((step) => step.run === "bun run test");
-      expect(steps[cleanup]?.run, relWorkflow).toBe(ciDiskCleanup);
-      expect(cleanup, relWorkflow).toBeGreaterThanOrEqual(0);
       expect(sandbox, relWorkflow).toBeGreaterThanOrEqual(0);
-      expect(cargoTest, relWorkflow).toBeGreaterThan(Math.max(cleanup, sandbox));
+      expect(cargoTest, relWorkflow).toBeGreaterThan(sandbox);
       expect(bunTest, relWorkflow).toBeGreaterThan(sandbox);
+      const rustCacheStep = steps.find(
+        (step) => step.uses === "./.github/actions/setup-rust-cache",
+      );
+      expect(rustCacheStep?.with?.["cache-scope"], relWorkflow).toBe("linux-dev");
+      expect(rustCacheStep?.with?.["save-cache"], relWorkflow).toBe("false");
     }
+  });
+
+  test("prevents linux-dev x64 cache poisoning so rust-test is the sole writer", () => {
+    const rustCacheWith = (job: string) =>
+      jobs[job]?.steps.find((step) => step.uses === "./.github/actions/setup-rust-cache")?.with;
+
+    expect(rustCacheWith("rust-test")?.["cache-scope"]).toBe("linux-dev");
+    expect(rustCacheWith("rust-test")?.["save-cache"]).not.toBe("false");
+
+    for (const readerJob of ["lint", "test", "shell-differential", "remote-mcp-smoke"]) {
+      const inputs = rustCacheWith(readerJob);
+      expect(inputs?.["cache-scope"], readerJob).toBe("linux-dev");
+      expect(inputs?.["save-cache"], readerJob).toBe("false");
+    }
+
+    const linuxSandboxInputs = rustCacheWith("linux-sandbox");
+    expect(linuxSandboxInputs?.["cache-scope"]).toBe("linux-dev");
+    expect(linuxSandboxInputs?.["save-cache"]).toBe(
+      "${{ matrix.arch == 'arm64' && 'true' || 'false' }}",
+    );
+
+    const officeQualification = Bun.YAML.parse(
+      readFileSync(
+        new URL("../.github/workflows/office-conversion-qualification.yml", import.meta.url),
+        "utf8",
+      ),
+    ) as {
+      on?: { push?: { branches?: string[] } };
+      true?: { push?: { branches?: string[] } };
+      env?: Record<string, string>;
+      jobs: Record<
+        string,
+        {
+          steps: Array<{ uses?: string; with?: Record<string, string> }>;
+        }
+      >;
+    };
+    expect((officeQualification.on ?? officeQualification.true)?.push?.branches).toEqual([
+      "main",
+      "testing",
+    ]);
+    expect(officeQualification.env?.CARGO_INCREMENTAL).toBe("0");
+    const officeCacheInputs = officeQualification.jobs.qualify?.steps.find(
+      (step) => step.uses === "./.github/actions/setup-rust-cache",
+    )?.with;
+    expect(officeCacheInputs?.["cache-scope"]).toBe(
+      "${{ matrix.platform == 'darwin' && 'macos-smoke' || 'linux-dev' }}",
+    );
+    expect(officeCacheInputs?.["save-cache"]).toBe("false");
   });
 
   test("installs mobile dependencies before the dead-export check", () => {

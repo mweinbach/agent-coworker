@@ -36,8 +36,12 @@ permissions:
   contents: read
 
 env:
-  # Keep debug info trimmed in CI builds so Linux runners do not exhaust disk space.
+  # Keep debuginfo trimmed to line tables (matching root Cargo.toml, which also
+  # disables dependency/build-script debuginfo) and disable incremental compilation
+  # on ephemeral CI runners so target/ stays compact and cacheable.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   validate:
@@ -83,6 +87,7 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: linux-dev
+          save-cache: "false"
 
       - name: Resolve release metadata
         id: meta
@@ -245,7 +250,7 @@ jobs:
             arch: arm64
             rust_target: aarch64-pc-windows-msvc
             formats: nsis
-            runner: windows-latest
+            runner: windows-11-arm
             cache_scope: windows-release-arm64
           - platform_key: linux-x86_64
             platform: linux
@@ -620,6 +625,7 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: ${{ matrix.cache_scope }}
+          save-cache: "false"
 
       - name: Add Rust target
         shell: bash

@@ -16,11 +16,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Full debuginfo makes each workspace test binary ~0.5 GB, which exhausted the
-  # ubuntu-latest disk during `cargo test --workspace`. Line tables keep panic
-  # backtraces readable; dependencies need none.
+  # Keep debuginfo trimmed to line tables (matching root Cargo.toml, which also
+  # disables dependency/build-script debuginfo) and disable incremental compilation
+  # on ephemeral CI runners so target/ stays compact and cacheable.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  CARGO_PROFILE_DEV_PACKAGE____DEBUG: "false"
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   complexity:
@@ -84,6 +84,12 @@ jobs:
       - name: Install mobile dependencies
         run: bun install --cwd apps/mobile --frozen-lockfile
 
+      - name: Setup Rust cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          cache-scope: linux-dev
+          save-cache: "false"
+
       - name: Check for tracked build artifacts
         run: |
           tracked_tsbuildinfo=$(git ls-files | grep -c '\.tsbuildinfo' || true)
@@ -141,6 +147,7 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: linux-dev
+          save-cache: "false"
 
       - name: Unit tests
         run: bun run test
@@ -171,22 +178,9 @@ jobs:
     name: Rust tests
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    env:
-      # Every integration test file links its own binary; full debuginfo made the
-      # workspace test build outgrow the runner's disk. Line tables keep panic
-      # locations and backtraces readable at a fraction of the size.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-
-      # The hosted image ships ~20+ GB of toolchains this job never uses.
-      - name: Free runner disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
 
       - name: Setup Linux sandbox
         uses: ./.github/actions/setup-linux-sandbox
@@ -232,6 +226,7 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: linux-dev
+          save-cache: ${{ matrix.arch == 'arm64' && 'true' || 'false' }}
 
       - name: Verify native runner architecture
         env:
@@ -424,6 +419,7 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: linux-dev
+          save-cache: "false"
 
       - name: Remote MCP smoke tests
         run: cargo test -p cowork-mcp --test remote_grep_smoke -- --nocapture

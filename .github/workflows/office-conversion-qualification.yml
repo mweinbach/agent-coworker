@@ -2,6 +2,9 @@ name: Office conversion qualification
 
 on:
   push:
+    branches:
+      - main
+      - testing
     paths:
       - ".github/workflows/office-conversion-qualification.yml"
       - "scripts/officeWasmQualification.ts"
@@ -33,6 +36,9 @@ permissions:
 concurrency:
   group: office-qualification-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   qualify:
@@ -75,7 +81,8 @@ jobs:
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
-          cache-scope: office-qualification
+          cache-scope: ${{ matrix.platform == 'darwin' && 'macos-smoke' || 'linux-dev' }}
+          save-cache: "false"
 
       # The qualification sandbox is the Rust one (`cowork-server __sandbox-exec --print-command`).
       - name: Build sandbox server binary

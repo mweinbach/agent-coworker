@@ -22,13 +22,14 @@ pub const COWORK_NATIVE_TOOL_CALLING_OPTION_KEY: &str = "__coworkNativeToolCalli
 pub const NATIVE_EAGER_CORE_TOOLS: &[&str] = &["bash", "read", "write", "edit", "glob", "grep"];
 
 /// Tools that must never be invoked from inside a provider-hosted code execution container
-/// (either interactive user-prompt tools or harness-only meta-dispatch tools).
+/// (interactive prompts, harness-only dispatch, or a preview the model must see directly).
 const NON_PROGRAMMATIC_TOOL_NAMES: &[&str] = &[
     "askUserQuestion",
     "toolSearch",
     "toolCall",
     "mcpCall",
     "codeMode",
+    "visualize",
 ];
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";

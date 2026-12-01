@@ -30,7 +30,7 @@ pub(super) fn image_decode_generation() -> u64 {
     IMAGE_DECODE_GENERATION.load(Ordering::Acquire)
 }
 
-fn shared_image_cache() -> &'static ImageCache {
+pub(super) fn shared_image_cache() -> &'static ImageCache {
     static CACHE: OnceLock<ImageCache> = OnceLock::new();
     CACHE.get_or_init(|| ImageCache::new(Arc::new(|| {})))
 }

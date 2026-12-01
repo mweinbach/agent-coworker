@@ -299,6 +299,10 @@ rl.on("line", (line) => {
     send({ id: msg.id, result: { turn: { id: "codex-turn-1" } } });
   } else if (msg.id === "srv-tool-1" && msg.result) {
     // Received dynamic tool output from Cowork! Emit deltas and complete turn in a single write
+    const preview = msg.result.contentItems[1];
+    if (preview?.type !== "inputImage" || preview.imageUrl !== "data:image/png;base64,cG5n") {
+      throw new Error("Missing dynamic tool image preview");
+    }
     const combined =
       JSON.stringify({
         method: "item/agentMessage/delta",
@@ -345,7 +349,18 @@ rl.on("line", (line) => {
                 .unwrap()
                 .push((name.to_string(), arguments));
             DynamicToolCallOutput {
-                text: "#42 open".into(),
+                parts: vec![
+                    cowork_inference::ToolResultPart::Text {
+                        text: "#42 open".into(),
+                    },
+                    cowork_inference::ToolResultPart::Media {
+                        kind: cowork_inference::MediaKind::Image,
+                        source: cowork_inference::MediaSource::Base64 {
+                            mime_type: "image/png".into(),
+                            data: "cG5n".into(),
+                        },
+                    },
+                ],
                 is_error: false,
             }
         }

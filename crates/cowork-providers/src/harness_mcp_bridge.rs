@@ -604,16 +604,16 @@ async fn handle_mcp_request(
                 }
             };
             let outcome = state.handler.call_tool(canonical_name, args).await;
+            let is_error = outcome.is_error;
+            let content = outcome.into_content_items(
+                |text| json!({ "type": "text", "text": text }),
+                |mime, data| json!({ "type": "image", "mimeType": mime, "data": data }),
+            );
             jsonrpc_result(
                 id,
                 json!({
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": outcome.text,
-                        }
-                    ],
-                    "isError": outcome.is_error,
+                    "content": content,
+                    "isError": is_error,
                 }),
             )
         }

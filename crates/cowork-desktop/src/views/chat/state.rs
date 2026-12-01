@@ -40,6 +40,7 @@ pub struct MentionPopoverState {
 
 /// Local UI state for the chat view, landing composer, feed, tool cards, and chat dialogs.
 pub struct ChatUiState {
+    pub(crate) comparison: Option<super::comparison::ComparisonView>,
     /// Explicit open/closed overrides for grouped activity cards, keyed by group ID.
     pub expanded_activity_groups: HashMap<String, bool>,
     /// Expanded reasoning timeline section keys (`"{item_id}:{section_index}"`), plus the trace
@@ -132,6 +133,7 @@ pub struct ChatUiState {
 impl Default for ChatUiState {
     fn default() -> Self {
         Self {
+            comparison: None,
             expanded_activity_groups: HashMap::new(),
             expanded_reasoning_sections: HashSet::new(),
             expanded_agent_prompts: HashSet::new(),

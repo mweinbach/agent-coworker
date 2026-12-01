@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cowork_inference::ProviderTransportError;
+use cowork_inference::{MediaKind, MediaSource, ProviderTransportError, ToolResultPart};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -27,8 +27,39 @@ const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub struct DynamicToolCallOutput {
-    pub text: String,
+    pub parts: Vec<ToolResultPart>,
     pub is_error: bool,
+}
+
+impl DynamicToolCallOutput {
+    pub fn text(text: impl Into<String>, is_error: bool) -> Self {
+        Self {
+            parts: vec![ToolResultPart::Text { text: text.into() }],
+            is_error,
+        }
+    }
+
+    /// Native runtimes support text and inline images. Never turn a file/URL reference
+    /// into an instruction for the host to open a local file or fetch a URL.
+    pub(crate) fn into_content_items(
+        self,
+        text_item: impl Fn(String) -> Value,
+        image_item: impl Fn(String, String) -> Value,
+    ) -> Vec<Value> {
+        self.parts
+            .into_iter()
+            .map(|part| match part {
+                ToolResultPart::Text { text } => text_item(text),
+                ToolResultPart::Media {
+                    kind: MediaKind::Image,
+                    source: MediaSource::Base64 { mime_type, data },
+                } => image_item(mime_type, data),
+                ToolResultPart::Media { kind, .. } => {
+                    text_item(format!("[Unsupported {} tool result]", kind.as_wire_str()))
+                }
+            })
+            .collect()
+    }
 }
 
 /// What a dynamic tool bridge knows about the Cowork tool context that must also bound Codex's
@@ -768,14 +799,14 @@ async fn handle_server_initiated_request(
                 .unwrap_or_default();
 
             let out = handler.call_tool(&canonical_name, args).await;
+            let success = !out.is_error;
+            let content_items = out.into_content_items(
+                |text| json!({ "type": "inputText", "text": text }),
+                |mime, data| json!({ "type": "inputImage", "imageUrl": format!("data:{mime};base64,{data}") }),
+            );
             Ok(json!({
-                "contentItems": [
-                    {
-                        "type": "inputText",
-                        "text": out.text
-                    }
-                ],
-                "success": !out.is_error
+                "contentItems": content_items,
+                "success": success
             }))
         }
         "item/commandExecution/requestApproval"

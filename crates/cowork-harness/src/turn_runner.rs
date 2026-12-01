@@ -2059,10 +2059,7 @@ struct CodexDynamicBridge {
 impl DynamicToolHandler for CodexDynamicBridge {
     async fn call_tool(&self, name: &str, arguments: Map<String, Value>) -> DynamicToolCallOutput {
         if let Err(err) = self.tool_ctx.check_before_tool_invocation(name) {
-            return DynamicToolCallOutput {
-                text: err.to_string(),
-                is_error: true,
-            };
+            return DynamicToolCallOutput::text(err.to_string(), true);
         }
         let published = self.catalog.as_ref().and_then(CodexBridgeCatalog::snapshot);
         // Nested tools charge the turn's live cost bridge, which the turn installs after this
@@ -2098,10 +2095,10 @@ impl DynamicToolHandler for CodexDynamicBridge {
             _ => {
                 let tools = published.as_ref().map_or(&self.tools, |p| &p.tools);
                 let Some(tool) = tools.get(name) else {
-                    return DynamicToolCallOutput {
-                        text: format!("Unknown dynamic tool '{name}'"),
-                        is_error: true,
-                    };
+                    return DynamicToolCallOutput::text(
+                        format!("Unknown dynamic tool '{name}'"),
+                        true,
+                    );
                 };
                 tool.execute(arguments, tool_ctx).await
             }
@@ -2117,17 +2114,19 @@ impl DynamicToolHandler for CodexDynamicBridge {
                     self.overflow_threshold,
                 )
                 .unwrap_or_else(|e| ToolOutput::Text(e.to_string()));
-                DynamicToolCallOutput {
-                    text: processed
-                        .as_text()
-                        .unwrap_or_else(|| processed.to_json_value().to_string()),
-                    is_error: false,
+                match processed {
+                    ToolOutput::Content(parts) => DynamicToolCallOutput {
+                        parts,
+                        is_error: false,
+                    },
+                    ToolOutput::Text(text) => DynamicToolCallOutput::text(text, false),
+                    ToolOutput::Json(value) => DynamicToolCallOutput::text(
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
+                        false,
+                    ),
                 }
             }
-            Err(err) => DynamicToolCallOutput {
-                text: err.to_string(),
-                is_error: true,
-            },
+            Err(err) => DynamicToolCallOutput::text(err.to_string(), true),
         }
     }
 
@@ -2517,7 +2516,10 @@ mod tests {
             .await
             .expect("nested bridge tool must observe Stop")
             .unwrap();
-        assert_eq!(out.text, "cancelled");
+        assert!(matches!(
+            out.parts.as_slice(),
+            [cowork_inference::ToolResultPart::Text { text }] if text == "cancelled"
+        ));
     }
 
     #[test]
@@ -3313,14 +3315,14 @@ mod tests {
             .await;
         assert_eq!(outcome.status, "completed");
         let outputs = transport.outputs.lock();
-        assert!(!outputs[0].is_error, "toolSearch: {}", outputs[0].text);
-        assert!(outputs[0].text.contains("read"), "{}", outputs[0].text);
-        assert!(!outputs[1].is_error, "toolCall: {}", outputs[1].text);
-        assert!(
-            outputs[1].text.contains("META-TOOL-CONTENT"),
-            "{}",
-            outputs[1].text
-        );
+        assert_eq!(outputs.len(), 2);
+        for (out, expected) in outputs.iter().zip(["read", "META-TOOL-CONTENT"]) {
+            assert!(!out.is_error, "{out:?}");
+            assert!(
+                matches!(&out.parts[..], [ToolResultPart::Text { text }] if text.contains(expected)),
+                "{out:?}"
+            );
+        }
     }
 
     /// Two tool iterations then a final answer, each step reporting usage.

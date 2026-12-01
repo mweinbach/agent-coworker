@@ -199,6 +199,7 @@ Built-in tool IDs include:
 - `read`, `write`, `edit`
 - `glob`, `grep`
 - `webSearch`, `webFetch`
+- `visualize` — render a self-contained SVG/CSS figure, return its PNG for inspection, and embed it in chat or a comparison report
 - `todoWrite`
 - `spawnAgent`
 - `skill`, `memory`

@@ -196,6 +196,7 @@ static SCENES: &[SceneEntry] = &[
     ("chat", scene_chat),
     ("chat-demo", scene_chat_demo),
     ("handoff", scene_handoff),
+    ("comparison", scene_comparison),
     ("file-starters", scene_file_starters),
     ("quick-chat", scene_quick_chat),
     ("thread-window", scene_thread_window),
@@ -358,6 +359,14 @@ fn scene_file_starters(state: &mut AppState) {
 }
 
 fn scene_handoff(state: &mut AppState) {
+    seed_vendor_handoff(state, false);
+}
+
+fn scene_comparison(state: &mut AppState) {
+    seed_vendor_handoff(state, true);
+}
+
+fn seed_vendor_handoff(state: &mut AppState, open: bool) {
     seed_vendor_review(state);
     let thread_id = "vendor-review";
     state.threads.push(state::ThreadRecord {
@@ -373,23 +382,7 @@ fn scene_handoff(state: &mut AppState) {
         .entry(thread_id.into())
         .or_default();
     rt.hydrated = true;
-    let card = serde_json::json!({
-        "type": "handoff",
-        "title": "Two quotes for the event film",
-        "summary": "Finch costs $700 more for an earlier first cut and a second round of revisions.",
-        "artifact": {"path": "Comparison.csv", "label": "Open comparison"},
-        "options": ["Alder Studio", "Finch Films"],
-        "comparison": [
-            {"criterion": "Production fee", "left": "$6,500", "right": "$7,200"},
-            {"criterion": "First cut", "left": "10 business days", "right": "5 business days"},
-            {"criterion": "Revisions", "left": "1 round", "right": "2 rounds"}
-        ],
-        "sources": [
-            {"path": "Alder.txt", "label": "Alder quote"},
-            {"path": "Finch.txt", "label": "Finch quote"}
-        ],
-        "question": "Do we need the first cut within a week?"
-    });
+    let card = include_str!("../examples/vendor-review/Handoff.json");
     rt.feed = vec![
         demo_text(
             "request",
@@ -406,6 +399,13 @@ fn scene_handoff(state: &mut AppState) {
     ];
     rt.sync_item_revs();
     state.dispatch(Action::Navigate(NavAction::OpenThread(thread_id.into())));
+    if open {
+        views::chat::comparison::ComparisonView::open(
+            state,
+            Arc::new(serde_json::from_str(card).expect("bundled vendor handoff")),
+            Some("ws-demo".into()),
+        );
+    }
 }
 
 /// A populated chat: a user prompt, a long activity trace split by interim notes, a final

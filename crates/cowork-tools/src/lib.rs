@@ -19,6 +19,7 @@ pub mod overflow;
 pub mod search_tools;
 pub mod text_codec;
 pub mod thread_tools;
+mod visualize;
 pub mod web;
 pub mod workflow;
 pub mod worktree;
@@ -107,11 +108,12 @@ pub use workflow::{
 pub use worktree::{CreatedWorktree, WorktreeCreateOptions, WorktreeService};
 
 /// Canonical built-in tool identifiers registered by the harness.
-pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 27] = [
+pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 28] = [
     "bash",
     "read",
     "write",
     "edit",
+    "visualize",
     "glob",
     "grep",
     "webFetch",

@@ -27,6 +27,7 @@ use crate::mcp_tools::{
 use crate::memory::{ManageMemoryTool, MemoryTool, ReadPastConversationTool, RecallMemoryTool};
 use crate::search_tools::{GlobTool, GrepTool};
 use crate::thread_tools::ThreadManagementTool;
+use crate::visualize::VisualizeTool;
 use crate::web::{WebFetchTool, WebSearchTool};
 use crate::workflow::WorkflowTool;
 
@@ -71,6 +72,13 @@ pub fn create_builtin_tools(ctx: &ToolExecutionContext) -> ToolMap {
     if !ctx.read_only_role {
         register(Arc::new(WriteTool));
         register(Arc::new(EditTool));
+        if !matches!(
+            ctx.sandbox_policy,
+            cowork_sandbox::SandboxPolicy::ReadOnly { .. }
+                | cowork_sandbox::SandboxPolicy::NoProjectWrite { .. }
+        ) {
+            register(Arc::new(VisualizeTool));
+        }
     }
     register(Arc::new(GlobTool));
     register(Arc::new(GrepTool));

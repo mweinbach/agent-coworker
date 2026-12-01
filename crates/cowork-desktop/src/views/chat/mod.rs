@@ -6,6 +6,7 @@
 pub mod activity;
 pub mod agent_run_viewer;
 pub mod attachments;
+pub(crate) mod comparison;
 pub mod components;
 pub mod composer;
 pub mod dialogs;
@@ -20,6 +21,7 @@ mod math;
 pub mod model;
 mod row_version;
 pub mod state;
+pub(crate) mod visualization;
 
 pub use state::ChatUiState;
 
@@ -80,6 +82,23 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
     let chat_view_width = cx.layout_size("chat-view").map(|[w, _]| w);
     let mut overlays = Vec::new();
     let content = if let Some(thread) = s.active_thread() {
+        if let Some(detail) = s
+            .chat_ui
+            .comparison
+            .as_ref()
+            .filter(|v| v.thread_id == thread.id)
+        {
+            let content = match s.active_file_preview.as_ref() {
+                Some(preview)
+                    if s.window_mode != crate::state::WindowMode::Main
+                        && detail.workspace_id.as_deref() == Some(&preview.workspace_id) =>
+                {
+                    crate::views::shell::banners::build_inline_file_preview(s, preview, k, &t)
+                }
+                _ => comparison::detail::view(k, &t, detail),
+            };
+            return SubviewOutput { content, overlays };
+        }
         let rt = s.active_thread_runtime();
         let ws = s.workspaces.iter().find(|w| w.id == thread.workspace_id);
         let ws_rt = s.workspace_runtime_by_id.get(&thread.workspace_id);

@@ -1,0 +1,19 @@
+{
+  "type": "handoff",
+  "title": "Two quotes for the event film",
+  "summary": "Finch costs $700 more for an earlier first cut and a second round of revisions.",
+  "visualization": "cf0c5555a3806efdbf007d350ff53093eb496d1f3d12d173c788dd4a58d75ac7",
+  "artifact": { "path": "Comparison.csv", "label": "Comparison spreadsheet" },
+  "options": ["Alder Studio", "Finch Films"],
+  "comparison": [
+    { "criterion": "Crew", "left": "2 people", "right": "2 people" },
+    { "criterion": "Production fee", "left": "$6,500", "right": "$7,200" },
+    { "criterion": "First cut", "left": "10 business days", "right": "5 business days" },
+    { "criterion": "Revisions", "left": "1 round", "right": "2 rounds" }
+  ],
+  "sources": [
+    { "path": "Alder.txt", "label": "Alder quote" },
+    { "path": "Finch.txt", "label": "Finch quote" }
+  ],
+  "question": "Do we need the first cut within a week?"
+}

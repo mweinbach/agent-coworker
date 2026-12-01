@@ -3134,6 +3134,8 @@ Message history response to `get_messages`.
 | `offset` | `number` | Start index of this slice |
 | `limit` | `number` | Requested limit |
 
+**Visualization references in assistant text.** A model can place `[## visualization <id>]` outside code fences at the point where a chart belongs. The same ID can be used as the optional `visualization` string on a desktop `handoff` UI block. This is a text convention, not a new RPC method. The built-in `visualize` tool returns the reference and a PNG preview; the ID is the 64-character lowercase SHA-256 digest of the rendered PNG bytes. Local clients resolve `visualizations/<id>.png` strictly inside the message's execution workspace, using their usual file confinement checks. Treat the ID as opaque: don't execute the tool's source markup, follow URLs, or substitute an arbitrary file path. Clients without that workspace or image support can keep the surrounding text and show the figure as unavailable.
+
 ---
 
 ### sessions

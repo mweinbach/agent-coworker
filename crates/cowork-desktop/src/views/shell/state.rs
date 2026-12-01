@@ -774,6 +774,10 @@ pub fn handle_escape(s: &mut AppState) -> bool {
         s.dispatch(Action::Shell(ShellAction::CloseFilePreview));
         return true;
     }
+    if s.chat_ui.comparison.is_some() {
+        crate::views::chat::comparison::ComparisonView::close(s);
+        return true;
+    }
     if s.route().view == ViewId::Settings {
         let action = settings_back_action(s);
         s.dispatch(Action::Navigate(action));

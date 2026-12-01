@@ -46,10 +46,7 @@ impl DynamicToolHandler for TestApprovalHandler {
         _name: &str,
         _arguments: Map<String, Value>,
     ) -> DynamicToolCallOutput {
-        DynamicToolCallOutput {
-            text: "ok".to_owned(),
-            is_error: false,
-        }
+        DynamicToolCallOutput::text("ok", false)
     }
 
     async fn request_approval(&self, _method: &str, _params: &Value) -> bool {
@@ -2301,10 +2298,10 @@ impl DynamicToolHandler for RecordingHarnessToolHandler {
         self.tool_calls
             .lock()
             .push((name.to_owned(), arguments.clone()));
-        DynamicToolCallOutput {
-            text: json!({ "handled": name, "arguments": arguments }).to_string(),
-            is_error: false,
-        }
+        DynamicToolCallOutput::text(
+            json!({ "handled": name, "arguments": arguments }).to_string(),
+            false,
+        )
     }
 
     async fn request_approval(&self, _method: &str, _params: &Value) -> bool {

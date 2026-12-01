@@ -14,7 +14,7 @@
 //! and `handoff` (an agent's result, workspace file previews, comparison, and open question).
 //! Unknown or invalid specs degrade to an explanatory frame instead of breaking the Markdown.
 
-mod handoff;
+pub(crate) mod handoff;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -87,9 +87,10 @@ pub fn split_ui_blocks(src: &str, streaming: bool) -> Vec<UiSegment> {
     for line in normalized.split_inclusive('\n') {
         if ui_open.is_some() {
             let (ch, len, mut body) = ui_open.take().expect("checked above");
-            if let Some((close_ch, close_len, _)) = fence_marker(line)
+            if let Some((close_ch, close_len, rest)) = fence_marker(line)
                 && close_ch == ch
                 && close_len >= len
+                && rest.trim().is_empty()
             {
                 flush_md(&mut md, &mut out);
                 out.push(UiSegment::Block {
@@ -105,7 +106,9 @@ pub fn split_ui_blocks(src: &str, streaming: bool) -> Vec<UiSegment> {
 
         if let Some((ch, len, rest)) = fence_marker(line) {
             match md_fence {
-                Some((open_ch, open_len)) if open_ch == ch && len >= open_len => {
+                Some((open_ch, open_len))
+                    if open_ch == ch && len >= open_len && rest.trim().is_empty() =>
+                {
                     md_fence = None;
                     md.push_str(line);
                     continue;
@@ -158,7 +161,7 @@ fn flush_md(md: &mut String, out: &mut Vec<UiSegment>) {
     }
 }
 
-fn spec_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn spec_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)
         .and_then(Value::as_str)
         .map(str::trim)

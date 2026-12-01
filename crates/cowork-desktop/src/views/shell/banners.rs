@@ -564,7 +564,7 @@ fn build_updater_banner(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
     }
 }
 
-fn build_inline_file_preview(
+pub(crate) fn build_inline_file_preview(
     s: &AppState,
     preview: &FilePreviewState,
     k: &Kit,

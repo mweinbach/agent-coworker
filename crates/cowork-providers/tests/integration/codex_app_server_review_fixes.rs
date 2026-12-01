@@ -299,10 +299,7 @@ impl DynamicToolHandler for GuardedBridge {
         _name: &str,
         _arguments: Map<String, Value>,
     ) -> DynamicToolCallOutput {
-        DynamicToolCallOutput {
-            text: "ok".into(),
-            is_error: false,
-        }
+        DynamicToolCallOutput::text("ok", false)
     }
 
     fn native_tool_context(&self) -> CodexNativeToolContext {

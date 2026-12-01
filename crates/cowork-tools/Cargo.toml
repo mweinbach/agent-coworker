@@ -8,12 +8,15 @@ description = "Built-in agent tools (bash, read/write/edit, in-process glob/grep
 
 [dependencies]
 async-trait.workspace = true
+cap-fs-ext = "4"
+cap-std = "4"
 chrono.workspace = true
 cowork-config.workspace = true
 cowork-env.workspace = true
 cowork-inference.workspace = true
 cowork-js-vm.workspace = true
 cowork-mcp.workspace = true
+cowork-protocol.workspace = true
 cowork-sandbox.workspace = true
 cowork-storage.workspace = true
 data-encoding.workspace = true
@@ -28,14 +31,17 @@ libc.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+resvg = { version = "0.45.1", default-features = false, features = ["text"] }
 scraper.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+svgtypes = "0.15.3"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+ttf-noto-sans = { version = "0.1.2", features = ["bold"] }
 url.workspace = true
 uuid.workspace = true
 

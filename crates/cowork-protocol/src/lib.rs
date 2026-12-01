@@ -87,6 +87,21 @@ pub const JSONRPC_PROTOCOL_VERSION: &str = "0.1";
 /// Required WebSocket subprotocol negotiated on `GET /ws`.
 pub const WEBSOCKET_SUBPROTOCOL: &str = "cowork.jsonrpc.v1";
 
+/// Shared figure budget: a PNG the tool emits must fit the native viewer's decoder limits.
+pub const VISUALIZATION_MAX_SIDE: u32 = 1600;
+pub const VISUALIZATION_MAX_PIXELS: u32 = 1_200_000;
+pub const VISUALIZATION_MAX_PNG_BYTES: usize = 700 * 1024;
+
+/// Map the content ID in a visualization embed to the tool's workspace-local PNG.
+/// Never interpret chat text as a filename, URL, or platform-specific path.
+pub fn visualization_path(id: &str) -> Option<String> {
+    (id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+    .then(|| format!("visualizations/{id}.png"))
+}
+
 /// Canonical JSON-RPC-lite error codes.
 pub mod error_codes {
     pub const PARSE_ERROR: i32 = -32700;

@@ -17,6 +17,7 @@ const DEFAULT_WORKER_TOOLS: &[&str] = &[
     "read",
     "write",
     "edit",
+    "visualize",
     "glob",
     "grep",
     "webSearch",

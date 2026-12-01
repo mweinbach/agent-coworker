@@ -1,5 +1,7 @@
 //! Agent-authored handoffs are plain text and local file references, not executable Markdown.
 
+use std::sync::Arc;
+
 use rune::{El, col, icon, row, text};
 use rune_kit::Kit;
 use serde_json::Value;
@@ -8,6 +10,7 @@ use super::{icons, spec_str};
 use crate::actions::{Action, NativeAction};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base;
+use crate::views::chat::comparison::ComparisonView;
 
 pub(super) fn render(
     k: &Kit,
@@ -43,6 +46,28 @@ pub(super) fn render(
                     spec_str(spec, "summary").unwrap_or("No summary provided."),
                 )),
         );
+
+    if let Some(rows) = spec.get("comparison").and_then(Value::as_array)
+        && !rows.is_empty()
+        && let Some([left, right]) = spec.get("options").and_then(option_names)
+        && rows.iter().all(|r| spec_str(r, "criterion").is_some())
+    {
+        let n = rows.len();
+        let unit = if n == 1 { "criterion" } else { "criteria" };
+        let spec = Arc::new(spec.clone());
+        let workspace_id = workspace_id.map(str::to_owned);
+        let open = base::primary_button("Open comparison")
+            .on_press(move |s: &mut crate::state::AppState| {
+                ComparisonView::open(s, Arc::clone(&spec), workspace_id.clone());
+            })
+            .build(k)
+            .key(format!("{key}:open-comparison"));
+        return base::content_card(
+            t,
+            card.child(caption(t, &format!("{left} vs. {right} · {n} {unit}")))
+                .child(row().child(open)),
+        );
+    }
 
     if let Some(file) = spec.get("artifact").filter(|v| !v.is_null()) {
         card = card.child(section(t, "Deliverable").child(base::soft_well(
@@ -111,8 +136,27 @@ fn relative_file(path: &str) -> Option<&str> {
     .then_some(path)
 }
 
-fn file_row(k: &Kit, t: &ThemeTokens, file: &Value, workspace_id: Option<&str>) -> El {
-    let label = spec_str(file, "label");
+pub(crate) fn file_row(k: &Kit, t: &ThemeTokens, file: &Value, workspace_id: Option<&str>) -> El {
+    workspace_file_row(k, t, file, workspace_id, spec_str(file, "label"))
+}
+
+/// Use the file path, not an agent-authored action label such as “Open comparison”.
+pub(crate) fn preview_file_row(
+    k: &Kit,
+    t: &ThemeTokens,
+    file: &Value,
+    workspace_id: Option<&str>,
+) -> El {
+    workspace_file_row(k, t, file, workspace_id, None)
+}
+
+fn workspace_file_row(
+    k: &Kit,
+    t: &ThemeTokens,
+    file: &Value,
+    workspace_id: Option<&str>,
+    label: Option<&str>,
+) -> El {
     let path = spec_str(file, "path").and_then(relative_file);
     let mut item = base::ListRow::new(label.or(path).unwrap_or("File reference"))
         .leading(icon(&icons::FILE_TEXT, layout::ICON_SM).color(t.text_muted));
@@ -141,7 +185,7 @@ fn file_row(k: &Kit, t: &ThemeTokens, file: &Value, workspace_id: Option<&str>) 
     item.build(k, t)
 }
 
-fn option_names(options: &Value) -> Option<[&str; 2]> {
+pub(crate) fn option_names(options: &Value) -> Option<[&str; 2]> {
     let [left, right] = options.as_array()?.as_slice() else {
         return None;
     };
@@ -199,7 +243,8 @@ fn comparison_row(t: &ThemeTokens, values: [&str; 3], header: bool) -> El {
 mod tests {
     use super::*;
     use crate::actions::NativeCommand;
-    use crate::state::{AppState, WorkspaceRecord};
+    use crate::router::NavigationPatch;
+    use crate::state::{AppState, FeedMessageRole, ThreadRecord, WorkspaceRecord};
     use rune::{Cx, Env, Runtime};
     use serde_json::json;
     use std::path::Path;
@@ -226,32 +271,48 @@ mod tests {
 
     #[test]
     fn handoff_file_rows_request_only_the_clicked_workspace_previews() {
-        fn root(_: &AppState, _: &mut Cx<AppState>) -> El {
-            let (k, t) = crate::theme::build_kit(false, false, false);
-            let spec = json!({
-                "type": "handoff", "title": "Quotes", "summary": "Both quotes include shipping.",
-                "artifact": {"label": "Comparison", "path": "review/Comparison.csv"},
-                "sources": [
-                    {"label": "Blocked", "path": "../other.txt"},
-                    {"label": "Supplier terms", "path": "Quote B.txt"}
-                ],
-                "options": ["A", "B"],
-                "comparison": [{"criterion": "Renewal", "left": "Annual"}],
-                "question": "Is the second quote renewable?"
-            });
-            super::super::render_ui_spec(
-                &k,
-                &t,
-                &spec,
-                "reply",
-                false,
-                false,
-                Some("quoted"),
-                None,
-                None,
-                &|_, _| panic!("handoff fields must not be interpreted as Markdown"),
-            )
+        fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
+            let (k, _) = crate::theme::build_kit(false, false, false);
+            crate::views::chat::view(s, cx, &k).content
         }
+
+        fn click(rt: &mut Runtime<AppState>, key: &str) {
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"));
+            let [x, y, w, h] = el.rect;
+            let (x, y) = (x + w / 2.0, y + h / 2.0);
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+        }
+
+        fn shows(rt: &Runtime<AppState>, value: &str) -> bool {
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.text.as_deref() == Some(value))
+        }
+
+        const OPEN: &str = "msg:reply:ui:0:open-comparison";
+        let spec = json!({
+            "type": "handoff", "title": "Quotes", "summary": "Both quotes include shipping.",
+            "artifact": {"label": "Open comparison", "path": "review/Comparison.csv"},
+            "sources": [
+                {"label": "Blocked", "path": "../other.txt"},
+                {"label": "Supplier terms", "path": "Quote B.txt"}
+            ],
+            "options": ["A", "B"],
+            "comparison": [
+                {"criterion": "Renewal", "left": "Annual"},
+                {"criterion": "Shipping", "left": "Included", "right": "Included"}
+            ],
+            "question": "Is the **second quote** renewable?"
+        });
 
         let dir = tempfile::tempdir().unwrap();
         let mut state = AppState::default();
@@ -261,31 +322,57 @@ mod tests {
             dir.path().to_str().unwrap(),
             1,
         ));
-        let mut rt = Runtime::new(state, root, (560.0, 720.0), Env::new(false, 1.0));
+        state.threads.push(ThreadRecord {
+            id: "quotes".into(),
+            workspace_id: "quoted".into(),
+            ..Default::default()
+        });
+        let thread = state
+            .thread_runtime_by_id
+            .entry("quotes".into())
+            .or_default();
+        thread.hydrated = true;
+        thread.feed.push(crate::demo_text(
+            "reply",
+            FeedMessageRole::Assistant,
+            &format!("```ui\n{spec}\n```"),
+            1,
+        ));
+        thread.sync_item_revs();
+        state.nav.update(NavigationPatch {
+            active_thread_id: Some(Some("quotes".into())),
+            ..Default::default()
+        });
+
+        let mut rt = Runtime::new(state, root, (900.0, 1600.0), Env::new(false, 1.0));
         rt.frame(0.0);
-        let els = rt.elements();
-        assert!(
-            els.iter()
-                .any(|e| e.text.as_deref() == Some("Not provided"))
-        );
-        assert!(
-            els.iter()
-                .any(|e| e.text.as_deref() == Some("Is the second quote renewable?"))
-        );
+        rt.frame(0.016);
+        assert!(shows(&rt, "Both quotes include shipping."));
+        assert!(!shows(&rt, "Not provided"));
+        click(&mut rt, OPEN);
+        assert!(shows(&rt, "Not provided"));
+        assert!(shows(&rt, "Is the **second quote** renewable?"));
+        assert!(shows(&rt, "Shipping"));
+        assert!(!shows(&rt, "Open comparison"));
+        click(&mut rt, "comparison-filter");
+        assert!(!shows(&rt, "Shipping"));
+        assert!(shows(&rt, "Not provided"));
+
         for (key, enabled) in [
-            ("reply:source:0", false),
-            ("reply:artifact", true),
-            ("reply:source:1", true),
+            ("comparison:source:0", false),
+            ("comparison:artifact", true),
+            ("comparison:source:1", true),
         ] {
-            let el = els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap();
             assert_eq!(el.focusable, enabled);
-            let [x, y, w, h] = el.rect;
-            rt.pointer_move(x + w / 2.0, y + h / 2.0);
-            rt.pointer_down(x + w / 2.0, y + h / 2.0);
-            rt.pointer_up(x + w / 2.0, y + h / 2.0);
-            rt.frame(0.0);
+            let before = rt.state.services.emitted_native_commands.len();
+            click(&mut rt, key);
             if !enabled {
-                assert!(rt.state.services.emitted_native_commands.is_empty());
+                assert_eq!(rt.state.services.emitted_native_commands.len(), before);
             }
         }
         let requests: Vec<_> = rt
@@ -307,5 +394,9 @@ mod tests {
                 ("quoted", dir.path().join("Quote B.txt").as_path()),
             ]
         );
+        click(&mut rt, "comparison-back");
+        assert!(shows(&rt, "Both quotes include shipping."));
+        assert!(rt.find(OPEN).is_some());
+        assert!(!shows(&rt, "Not provided"));
     }
 }

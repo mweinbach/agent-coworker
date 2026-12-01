@@ -5492,6 +5492,7 @@ impl AppState {
             || (self.nav.current().view == ViewId::Settings
                 && self.nav.current().settings_page.canonical() != prev_settings_page)
         {
+            crate::views::chat::comparison::ComparisonView::close(self);
             self.settle_after_navigation = true;
         }
         if !already_persisted

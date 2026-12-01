@@ -2208,6 +2208,14 @@ pub(crate) struct PendingThreadModelRollback {
     composer: Option<ComposerModelRollbackSnapshot>,
 }
 
+/// The composer key a window showed and the shared draft text for it, as of the end of that
+/// window's last turn.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ComposerSyncPoint {
+    key: String,
+    text: String,
+}
+
 /// Root reactive UI & client state rendered by Rune views.
 pub struct AppState {
     pub services: AppServices,
@@ -2243,6 +2251,9 @@ pub struct AppState {
     pub pending_thread_messages: HashMap<String, VecDeque<PendingThreadMessage>>,
     pub composer_drafts: HashMap<String, ComposerDraft>,
     pub composer_edit: TextEdit,
+    /// Window-local: the shared draft this window's composer agreed with when its last turn
+    /// ended (`end_window_turn`), so the next turn can tell another window's edit from its own.
+    pub(crate) composer_sync_point: Option<ComposerSyncPoint>,
     pub agent_viewer: Option<AgentViewerState>,
     pub lmstudio_start_modal: Option<LmStudioStartModalState>,
     pub pending_external_url: Option<String>,
@@ -2439,6 +2450,7 @@ impl Default for AppState {
             pending_thread_messages: HashMap::new(),
             composer_drafts: HashMap::new(),
             composer_edit: TextEdit::new(""),
+            composer_sync_point: None,
             agent_viewer: None,
             lmstudio_start_modal: None,
             pending_external_url: None,
@@ -7588,9 +7600,12 @@ impl AppState {
         };
         self.nav = NavigationHistory::new(snapshot);
         self.active_workspace_id = Some(thread.effective_project_id().to_string());
-        if let Some(draft) = self.composer_drafts.get(&thread_id) {
-            self.composer_edit = TextEdit::new(&draft.text);
-        }
+        // A retargeted window must not carry the previous chat's text into this chat's composer.
+        let draft_text = self
+            .composer_drafts
+            .get(&thread_id)
+            .map_or("", |draft| draft.text.as_str());
+        self.composer_edit = TextEdit::new(draft_text);
         self.thread_window_bound_thread_id = Some(thread_id.clone());
         self.thread_window_bind_pending = false;
         if thread.unread {
@@ -7637,6 +7652,10 @@ impl AppState {
         std::mem::swap(&mut self.quick_chat_open, &mut other.quick_chat_open);
         std::mem::swap(&mut self.composer_edit, &mut other.composer_edit);
         std::mem::swap(
+            &mut self.composer_sync_point,
+            &mut other.composer_sync_point,
+        );
+        std::mem::swap(
             &mut self.pending_confirm_dialog,
             &mut other.pending_confirm_dialog,
         );
@@ -7670,6 +7689,66 @@ impl AppState {
             &mut self.last_reconciled_rekeyed_gen,
             &mut other.last_reconciled_rekeyed_gen,
         );
+    }
+
+    /// Starts this window's turn once the shared core has moved in: follows rekeyed chat ids and
+    /// brings the composer up to date with a draft another window changed since this window's
+    /// last turn. Returns `true` when the rekey changed state the other windows must repaint for.
+    pub fn begin_window_turn(&mut self) -> bool {
+        let rekeyed = self.reconcile_rekeyed_thread_ids();
+        self.adopt_composer_draft_from_other_window();
+        rekeyed
+    }
+
+    /// Ends this window's turn before the shared core moves out: remembers which shared draft
+    /// the composer agrees with, so the next turn can tell another window's edit from its own.
+    pub fn end_window_turn(&mut self) {
+        let key = self.composer_key_cow();
+        let text = self
+            .composer_drafts
+            .get(key.as_ref())
+            .map_or("", |draft| draft.text.as_str());
+        if self
+            .composer_sync_point
+            .as_ref()
+            .is_some_and(|point| point.key == key.as_ref() && point.text == text)
+        {
+            return;
+        }
+        let point = ComposerSyncPoint {
+            text: text.to_owned(),
+            key: key.into_owned(),
+        };
+        self.composer_sync_point = Some(point);
+    }
+
+    /// Windows share `composer_drafts`, but each keeps its own `composer_edit`. Typing mirrors
+    /// the edit into the shared draft at once, so when that draft changed between this window's
+    /// turns, another window edited (or sent and cleared) it, and that edit is the newest: show
+    /// it here too. Otherwise this window would keep showing its older text, and its next save or
+    /// keystroke would write that text back over the newer draft. A composer in the middle of an
+    /// input-method composition keeps its text: the edit in progress under the user's fingers is
+    /// the newest one.
+    fn adopt_composer_draft_from_other_window(&mut self) -> bool {
+        let Some(point) = self.composer_sync_point.as_ref() else {
+            return false;
+        };
+        let key = self.composer_key_cow();
+        let same_key = point.key == key.as_ref()
+            || self.resolve_rekeyed_thread_id(&point.key).as_deref() == Some(key.as_ref());
+        if !same_key || self.composer_edit.is_composing() {
+            return false;
+        }
+        let shared = self
+            .composer_drafts
+            .get(key.as_ref())
+            .map_or("", |draft| draft.text.as_str());
+        if shared == point.text || shared == self.composer_edit.text {
+            return false;
+        }
+        let shared = shared.to_owned();
+        self.composer_edit.replace_text(shared);
+        true
     }
 
     pub fn apply_main_focus_nav(
@@ -17296,6 +17375,8 @@ impl AppState {
 
     fn persistable_composer_drafts(&self) -> HashMap<String, ComposerDraft> {
         let mut drafts = self.composer_drafts.clone();
+        // `begin_window_turn` already brought this window's composer up to date with a newer
+        // draft from another window, so its live text is this window's own latest edit.
         let active_key = self.composer_key();
         let live_text = self.composer_edit.text.clone();
         if !live_text.is_empty() || drafts.contains_key(&active_key) {
@@ -28829,6 +28910,224 @@ mod tests {
                 .get("new:project:ws-1")
                 .map(|d| d.text.as_str()),
             Some("new chat draft")
+        );
+    }
+
+    /// One turn of `window` on the shared core `hub`, the way `lib.rs`'s turn scope runs it.
+    fn window_turn<R>(
+        window: &mut AppState,
+        hub: &mut AppState,
+        f: impl FnOnce(&mut AppState) -> R,
+    ) -> R {
+        window.swap_shared_core(hub);
+        window.begin_window_turn();
+        let out = f(window);
+        window.end_window_turn();
+        window.swap_shared_core(hub);
+        out
+    }
+
+    /// The shared core plus Main and a popout window both showing chat `th-1`.
+    fn main_and_popout_on_one_chat() -> (AppState, AppState, AppState) {
+        let mut hub = AppState::default();
+        hub.workspaces.push(WorkspaceRecord {
+            id: "ws-1".into(),
+            name: "Alpha".into(),
+            path: "/tmp/alpha".into(),
+            ..Default::default()
+        });
+        hub.threads.push(ThreadRecord {
+            id: "th-1".into(),
+            workspace_id: "ws-1".into(),
+            title: "Chat".into(),
+            session_id: Some("th-1".into()),
+            ..Default::default()
+        });
+        hub.workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
+        let mut main = AppState::default();
+        window_turn(&mut main, &mut hub, |s| {
+            s.dispatch(Action::Navigate(NavAction::OpenThread("th-1".into())));
+            s.thread_window_target = Some("th-1".into());
+        });
+        let mut popout = AppState {
+            window_mode: WindowMode::Thread,
+            ..Default::default()
+        };
+        window_turn(&mut popout, &mut hub, |s| {
+            assert!(s.bind_thread_window_if_needed());
+        });
+        (hub, main, popout)
+    }
+
+    /// The composer field's edit followed by its `on_input_change`, which mirrors the text into
+    /// the shared draft.
+    fn type_in_composer(s: &mut AppState, text: &str) {
+        s.composer_edit.insert(text);
+        let key = s.composer_key();
+        s.composer_drafts
+            .entry(key)
+            .or_default()
+            .text
+            .clone_from(&s.composer_edit.text);
+    }
+
+    /// Selects everything in the composer and types `text` over it.
+    fn retype_composer(s: &mut AppState, text: &str) {
+        let len = s.composer_edit.text.len();
+        s.composer_edit.set_selection(0, len);
+        type_in_composer(s, text);
+    }
+
+    fn saved_draft_text(hub: &AppState, key: &str) -> Option<String> {
+        last_saved_snapshot(hub)
+            .composer_drafts
+            .get(key)
+            .map(|draft| draft.text.clone())
+    }
+
+    #[test]
+    fn popout_reply_survives_main_saving_with_a_blank_composer() {
+        let (mut hub, mut main, mut popout) = main_and_popout_on_one_chat();
+        window_turn(&mut popout, &mut hub, |s| type_in_composer(s, "reply"));
+
+        // The orderly-quit save runs in Main's turn.
+        window_turn(&mut main, &mut hub, |s| s.persist_state_for_shutdown());
+        assert_eq!(saved_draft_text(&hub, "th-1").as_deref(), Some("reply"));
+        assert_eq!(
+            main.composer_edit.text, "reply",
+            "Main shows the newer draft"
+        );
+
+        // A later edit in the popout reaches an ordinary (debounced) save from Main too.
+        window_turn(&mut popout, &mut hub, |s| type_in_composer(s, " more"));
+        window_turn(&mut main, &mut hub, |s| s.persist_state());
+        assert_eq!(
+            saved_draft_text(&hub, "th-1").as_deref(),
+            Some("reply more")
+        );
+    }
+
+    #[test]
+    fn newest_composer_edit_in_either_window_is_the_saved_draft() {
+        let (mut hub, mut main, mut popout) = main_and_popout_on_one_chat();
+        window_turn(&mut main, &mut hub, |s| retype_composer(s, "a"));
+        window_turn(&mut popout, &mut hub, |s| {
+            assert_eq!(s.composer_edit.text, "a", "the popout shows Main's draft");
+            retype_composer(s, "b");
+        });
+        window_turn(&mut main, &mut hub, |s| s.persist_state_for_shutdown());
+        assert_eq!(saved_draft_text(&hub, "th-1").as_deref(), Some("b"));
+        assert_eq!(main.composer_edit.text, "b");
+
+        let (mut hub, mut main, mut popout) = main_and_popout_on_one_chat();
+        window_turn(&mut popout, &mut hub, |s| retype_composer(s, "b"));
+        window_turn(&mut main, &mut hub, |s| {
+            assert_eq!(s.composer_edit.text, "b", "Main shows the popout's draft");
+            retype_composer(s, "a");
+            s.persist_state();
+        });
+        assert_eq!(saved_draft_text(&hub, "th-1").as_deref(), Some("a"));
+        window_turn(&mut popout, &mut hub, |_| {});
+        assert_eq!(popout.composer_edit.text, "a");
+    }
+
+    #[test]
+    fn message_sent_from_popout_is_not_resurrected_by_main() {
+        let (mut hub, mut main, mut popout) = main_and_popout_on_one_chat();
+        window_turn(&mut popout, &mut hub, |s| type_in_composer(s, "reply"));
+        window_turn(&mut main, &mut hub, |s| {
+            assert_eq!(s.composer_edit.text, "reply");
+            s.persist_state();
+        });
+        assert_eq!(saved_draft_text(&hub, "th-1").as_deref(), Some("reply"));
+
+        window_turn(&mut popout, &mut hub, |s| {
+            crate::views::chat::composer::submit_composer_message(s);
+            assert_eq!(s.composer_edit.text, "");
+            assert_eq!(
+                s.composer_drafts["th-1"].text, "",
+                "sending clears the draft"
+            );
+        });
+        window_turn(&mut main, &mut hub, |s| s.persist_state_for_shutdown());
+        assert_eq!(saved_draft_text(&hub, "th-1"), None);
+        assert_eq!(main.composer_edit.text, "");
+    }
+
+    #[test]
+    fn composer_mid_composition_keeps_its_text_and_drafts_stay_put_in_one_window() {
+        // A window composing with an input method keeps its own text: that edit is the newest.
+        let (mut hub, mut main, mut popout) = main_and_popout_on_one_chat();
+        window_turn(&mut main, &mut hub, |s| {
+            type_in_composer(s, "a");
+            s.composer_edit
+                .ime(&rune::Ime::Preedit("k".into(), None, Vec::new()));
+            assert!(s.composer_edit.is_composing());
+        });
+        window_turn(&mut popout, &mut hub, |s| retype_composer(s, "b"));
+        window_turn(&mut main, &mut hub, |s| {
+            assert!(s.composer_edit.is_composing());
+            assert_eq!(s.composer_edit.text, "a");
+        });
+
+        // One window: a composer change the shared draft never saw (made outside the field)
+        // is not reverted by the next turn, and a save persists it.
+        let mut hub = AppState::default();
+        let mut main = AppState::default();
+        window_turn(&mut main, &mut hub, |s| type_in_composer(s, "typed"));
+        main.composer_edit = TextEdit::new("set directly");
+        window_turn(&mut main, &mut hub, |s| {
+            assert_eq!(s.composer_edit.text, "set directly");
+            s.persist_state_for_shutdown();
+        });
+        assert_eq!(
+            saved_draft_text(&hub, "new:oneOff").as_deref(),
+            Some("set directly")
+        );
+    }
+
+    #[test]
+    fn retargeted_popout_does_not_carry_the_previous_chats_text() {
+        let (mut hub, mut main, mut popout) = main_and_popout_on_one_chat();
+        hub.threads.push(ThreadRecord {
+            id: "th-2".into(),
+            workspace_id: "ws-1".into(),
+            title: "Other chat".into(),
+            ..Default::default()
+        });
+        window_turn(&mut popout, &mut hub, |s| type_in_composer(s, "for th-1"));
+        window_turn(&mut main, &mut hub, |s| {
+            s.thread_window_target = Some("th-2".into());
+        });
+        window_turn(&mut popout, &mut hub, |s| {
+            assert!(s.bind_thread_window_if_needed());
+            assert_eq!(s.composer_edit.text, "");
+            type_in_composer(s, "for th-2");
+        });
+        assert_eq!(hub.composer_drafts["th-1"].text, "for th-1");
+        assert_eq!(hub.composer_drafts["th-2"].text, "for th-2");
+    }
+
+    #[test]
+    fn quick_chat_and_main_share_the_newest_new_chat_draft() {
+        let mut hub = AppState::default();
+        let mut main = AppState::default();
+        let mut quick = AppState {
+            window_mode: WindowMode::QuickChat,
+            ..Default::default()
+        };
+        window_turn(&mut main, &mut hub, |_| {});
+        window_turn(&mut quick, &mut hub, |s| {
+            type_in_composer(s, "quick question")
+        });
+        window_turn(&mut main, &mut hub, |s| {
+            assert_eq!(s.composer_key(), "new:oneOff");
+            s.persist_state_for_shutdown();
+        });
+        assert_eq!(
+            saved_draft_text(&hub, "new:oneOff").as_deref(),
+            Some("quick question")
         );
     }
 

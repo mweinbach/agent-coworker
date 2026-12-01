@@ -119,7 +119,7 @@ fn enter_shared_turn(state: &mut AppState) {
             state.services.poll_waker = Some(waker.clone());
         }
     });
-    if state.reconcile_rekeyed_thread_ids() {
+    if state.begin_window_turn() {
         state.shared_dirty = true;
     }
 }
@@ -128,6 +128,7 @@ fn leave_shared_turn(state: &mut AppState) {
     if state.scene_mode {
         return;
     }
+    state.end_window_turn();
     let current_mode = state.window_mode;
     let dirty = std::mem::take(&mut state.shared_dirty);
     let mut wake_list: Vec<Waker> = Vec::new();

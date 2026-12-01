@@ -39,6 +39,7 @@ pub use schema::{
     DESCRIPTION_TRUNCATION_SUFFIX, MAX_MCP_DESCRIPTION_CHARS, build_mcp_tool_name,
     normalize_mcp_json_schema, normalize_mcp_name, truncate_mcp_description,
 };
+pub use skills::is_skill_content_tool as is_mcp_skill_content_tool;
 pub use transports::{load_mcp_tools, validate_mcp_server, validate_mcp_server_with_env};
 pub use types::{
     HydratedMcpServer, LoadedMcpTool, MAX_MCP_ICON_DATA_URI_BYTES, McpAuthMode,

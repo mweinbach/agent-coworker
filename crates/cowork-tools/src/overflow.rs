@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use cowork_inference::ToolResultPart;
 use cowork_sandbox::SandboxPolicy;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::context::{
     ToolError, ToolExecutionContext, ToolOutput, ToolResult, assert_spill_path_allowed,
@@ -30,15 +30,33 @@ pub fn is_overflow_exempt_tool(tool_name: &str, inner_called_tool: Option<&str>)
         "resumeAgent",
         "closeAgent",
     ];
-    if EXEMPT.contains(&tool_name) {
+    // An MCP server's skill tools return a skill's instructions and files, like `skill` and
+    // `read` do, and have no way to return the rest of a cut-off result.
+    let exempt = |name: &str| EXEMPT.contains(&name) || cowork_mcp::is_mcp_skill_content_tool(name);
+    if exempt(tool_name) {
         return true;
     }
-    if tool_name == "toolCall"
-        && let Some(inner) = inner_called_tool
-    {
-        return EXEMPT.contains(&inner);
+    match (tool_name, inner_called_tool) {
+        ("toolCall", Some(inner)) => exempt(inner),
+        ("mcpCall", Some(inner)) => cowork_mcp::is_mcp_skill_content_tool(inner),
+        _ => false,
     }
-    false
+}
+
+/// The tool a wrapper call runs, read from the wrapper's own arguments: `toolCall`'s `name`, or
+/// `mcpCall`'s `tool` (`name` is accepted as an alias, as the tool itself does). `None` for any
+/// other tool. Pass it to [`maybe_spill_tool_output_with_inner`] so a wrapped exempt tool stays
+/// exempt.
+pub fn wrapped_tool_name<'a>(
+    tool_name: &str,
+    arguments: &'a Map<String, Value>,
+) -> Option<&'a str> {
+    let key = |k: &str| arguments.get(k).and_then(Value::as_str).map(str::trim);
+    match tool_name {
+        "toolCall" => key("name"),
+        "mcpCall" => key("tool").or_else(|| key("name")),
+        _ => None,
+    }
 }
 
 fn sanitize_filename_segment(raw: &str) -> String {

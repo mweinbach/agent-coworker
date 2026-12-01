@@ -31,6 +31,7 @@ mod mcp_adapter_cache_lease_tests;
 mod mcp_call_validation_and_cancel_tests;
 #[cfg(unix)]
 mod mcp_profile_allowlist_tests;
+mod mcp_skill_overflow_exemption_tests;
 mod memory_require_approval_tests;
 mod memory_sandbox_policy_tests;
 mod overflow_spill_task_lock_tests;

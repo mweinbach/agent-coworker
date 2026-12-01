@@ -21,6 +21,19 @@ pub(crate) const SKILLS_EXTENSION: &str = "io.modelcontextprotocol/skills";
 pub(crate) const SKILLS_LIST: &str = "mcp_skills_list";
 pub(crate) const SKILL_LOAD: &str = "mcp_skill_load";
 pub(crate) const SKILL_READ_FILE: &str = "mcp_skill_read_file";
+/// Whether `qualified_name` (`mcp__<server>__<tool>`) is a server's `mcp_skill_load` or
+/// `mcp_skill_read_file` tool: the two whose results are a skill's instructions and files, which
+/// neither tool can return in pieces.
+pub fn is_skill_content_tool(qualified_name: &str) -> bool {
+    // Neither normalized part contains `__`, so the first one after the prefix ends the server.
+    qualified_name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .is_some_and(|(server, tool)| {
+            !server.is_empty() && (tool == SKILL_LOAD || tool == SKILL_READ_FILE)
+        })
+}
+
 /// Hosts must support skills up to these sizes (and may refuse larger ones).
 const MAX_SKILL_FILES: usize = 512;
 const MAX_SKILL_BYTES: u64 = 16 * 1024 * 1024;

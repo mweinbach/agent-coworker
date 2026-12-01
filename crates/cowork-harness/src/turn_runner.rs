@@ -1147,12 +1147,23 @@ impl TurnStepRunner {
                     .await;
 
                     for b_res in batch_results {
+                        // `mcpCall` runs the MCP tool its arguments name; overflow handling
+                        // needs that name, as it does for the deferred `toolCall` above.
+                        let inner_name = tool_calls[batch_start..idx]
+                            .iter()
+                            .find(|call| call.call_id == b_res.call_id)
+                            .and_then(|call| {
+                                cowork_tools::overflow::wrapped_tool_name(
+                                    &b_res.tool_name,
+                                    &call.arguments,
+                                )
+                            });
                         result_blocks.push(finalize_tool_call_result(
                             &self.cfg.turn_id,
                             ToolCallIdent {
                                 call_id: &b_res.call_id,
                                 tool_name: &b_res.tool_name,
-                                inner_tool_name: None,
+                                inner_tool_name: inner_name,
                             },
                             b_res.output,
                             tool_ctx,
@@ -2078,6 +2089,8 @@ impl DynamicToolHandler for CodexDynamicBridge {
             _ => Cow::Borrowed(&self.tool_ctx),
         };
         let tool_ctx = tool_ctx.as_ref();
+        let inner_name =
+            cowork_tools::overflow::wrapped_tool_name(name, &arguments).map(str::to_owned);
         let raw_res = match published.as_ref().and_then(|p| p.deferred.as_ref()) {
             // Deferred meta-tools dispatch through the turn's catalog, like the harness loop.
             Some((catalog, activated)) if name == "toolSearch" => {
@@ -2107,7 +2120,7 @@ impl DynamicToolHandler for CodexDynamicBridge {
             Ok(out) => {
                 let processed = maybe_spill_tool_output_with_inner(
                     name,
-                    None,
+                    inner_name.as_deref(),
                     &Uuid::new_v4().to_string(),
                     out,
                     tool_ctx,

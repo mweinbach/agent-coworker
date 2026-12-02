@@ -838,6 +838,8 @@ for line in sys.stdin:
     assert_eq!(res1.usage.prompt_tokens, 200);
     assert_eq!(res1.usage.completion_tokens, 40);
     assert_eq!(res1.usage.reasoning_output_tokens, Some(15));
+    // A runtime that reports no cost leaves the turn's cost unknown and stores no cost total.
+    assert_eq!(res1.usage.estimated_cost_usd, None);
     let text1 = res1
         .assistant
         .content
@@ -856,7 +858,8 @@ for line in sys.stdin:
     let cont = res1.continuation.clone().expect("ACP continuation");
     assert!(matches!(
         &cont,
-        ProviderContinuationState::AntigravityAcp { session_id, .. } if session_id == "acp-sess-99"
+        ProviderContinuationState::AntigravityAcp { session_id, session_cost_usd: None, .. }
+            if session_id == "acp-sess-99"
     ));
     let mut deny_transport = AntigravityAcpTransport::with_env(env);
     deny_transport.command_override =
@@ -897,6 +900,222 @@ for line in sys.stdin:
         text2,
         "model=gemini-4-neon;thought=xhigh;authed=True;perm=opt-deny;resumed=True"
     );
+}
+
+/// ACP `usage_update.cost.amount` is the session's cumulative cost. Each turn runs a fresh mock
+/// process that reads its script from `plan.json`: the session id `session/new` returns, whether
+/// `session/resume` fails, and the cumulative USD totals to report as `usage_update`s.
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_acp_resumed_turns_are_charged_only_the_session_cost_they_added() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let script_path = tmp.path().join("mock-agy-cost.py");
+    let plan_path = tmp.path().join("plan.json");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "plan.json")) as fh:
+    plan = json.load(fh)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params", {})
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": plan["newSessionId"]}})
+    elif method == "session/resume":
+        if plan.get("failResume"):
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": "session not found"}})
+        else:
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": params.get("sessionId")}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        for amount in plan["costs"]:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+                "sessionUpdate": "usage_update", "used": 1000, "size": 200000,
+                "cost": {"amount": amount, "currency": "USD"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "sid=" + sid}}}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 10}}})
+        break
+    elif req_id is not None:
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#;
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("HOME".into(), tmp.path().to_string_lossy().into_owned());
+    env.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+    let mut transport = AntigravityAcpTransport::with_env(env);
+    transport.command_override = Some((script_path.to_string_lossy().into_owned(), Vec::new()));
+    let mut provider_options = Map::new();
+    provider_options.insert("cwd".into(), json!(tmp.path().to_string_lossy()));
+    let budget = StepBudget::unbounded(Some(CancellationToken::new()));
+
+    let request = |messages: Vec<CanonicalMessage>, continuation, turn: &str| ProviderStepRequest {
+        model_id: "gemini-4-neon".to_owned(),
+        base_url: None,
+        api_key: Some("gemini-secret".to_owned()),
+        extra_headers: HashMap::new(),
+        system_prompt: "Be helpful.".to_owned(),
+        messages,
+        tools: Vec::new(),
+        authorized_tool_names: None,
+        provider_options: provider_options.clone(),
+        continuation,
+        policy: RequestPolicy::default(),
+        turn_id: turn.to_owned(),
+    };
+    let reply_text = |res: &cowork_providers::ProviderStepResult| {
+        res.assistant
+            .content
+            .iter()
+            .find_map(|b| match b {
+                ContentBlock::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let cost_total = |cont: &ProviderContinuationState| match cont {
+        ProviderContinuationState::AntigravityAcp {
+            session_cost_usd, ..
+        } => *session_cost_usd,
+        other => panic!("unexpected continuation {other:?}"),
+    };
+    // Persist and restore the continuation the way the server does, so the cost total must
+    // survive serialization.
+    let persisted = |cont: ProviderContinuationState| {
+        let stored = serde_json::to_value(&cont).unwrap();
+        serde_json::from_value::<ProviderContinuationState>(stored).unwrap()
+    };
+    let close = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-9);
+
+    // Turn 1, new session: several cumulative updates within one turn charge the final total once.
+    std::fs::write(
+        &plan_path,
+        json!({ "newSessionId": "acp-cost-1", "costs": [0.04, 0.07, 0.10] }).to_string(),
+    )
+    .unwrap();
+    let mut messages = vec![user_msg("first")];
+    let res1 = transport
+        .stream_step(
+            request(messages.clone(), None, "turn-1"),
+            &budget,
+            &mut |_| {},
+        )
+        .await
+        .expect("turn 1 succeeds");
+    assert!(
+        close(res1.usage.estimated_cost_usd, 0.10),
+        "{:?}",
+        res1.usage
+    );
+    let cont1 = persisted(
+        res1.continuation
+            .clone()
+            .expect("continuation after turn 1"),
+    );
+    assert!(close(cost_total(&cont1), 0.10));
+
+    // Turn 2 resumes the session, which reports cumulative $0.12 then $0.15: $0.05 is new.
+    std::fs::write(
+        &plan_path,
+        json!({ "newSessionId": "acp-unexpected-new", "costs": [0.12, 0.15] }).to_string(),
+    )
+    .unwrap();
+    messages.push(res1.assistant.clone());
+    messages.push(user_msg("second"));
+    let res2 = transport
+        .stream_step(
+            request(messages.clone(), Some(cont1), "turn-2"),
+            &budget,
+            &mut |_| {},
+        )
+        .await
+        .expect("turn 2 succeeds");
+    assert_eq!(reply_text(&res2), "sid=acp-cost-1", "turn 2 must resume");
+    assert!(
+        close(res2.usage.estimated_cost_usd, 0.05),
+        "resumed turn must be charged only the growth, got {:?}",
+        res2.usage.estimated_cost_usd
+    );
+    let cont2 = persisted(
+        res2.continuation
+            .clone()
+            .expect("continuation after turn 2"),
+    );
+    assert!(close(cost_total(&cont2), 0.15));
+
+    // Turn 3 resumes a session that reports no cost: nothing is charged and the total is kept.
+    std::fs::write(
+        &plan_path,
+        json!({ "newSessionId": "acp-unexpected-new", "costs": [] }).to_string(),
+    )
+    .unwrap();
+    messages.push(res2.assistant.clone());
+    messages.push(user_msg("third"));
+    let res3 = transport
+        .stream_step(
+            request(messages.clone(), Some(cont2), "turn-3"),
+            &budget,
+            &mut |_| {},
+        )
+        .await
+        .expect("turn 3 succeeds");
+    assert_eq!(reply_text(&res3), "sid=acp-cost-1");
+    assert_eq!(res3.usage.estimated_cost_usd, None);
+    let cont3 = persisted(
+        res3.continuation
+            .clone()
+            .expect("continuation after turn 3"),
+    );
+    assert!(close(cost_total(&cont3), 0.15));
+
+    // Turn 4: the resume fails and falls back to a new session whose own total is $0.20. The old
+    // session's $0.15 must not be subtracted from it.
+    std::fs::write(
+        &plan_path,
+        json!({ "newSessionId": "acp-cost-2", "failResume": true, "costs": [0.20] }).to_string(),
+    )
+    .unwrap();
+    messages.push(res3.assistant.clone());
+    messages.push(user_msg("fourth"));
+    let res4 = transport
+        .stream_step(
+            request(messages, Some(cont3), "turn-4"),
+            &budget,
+            &mut |_| {},
+        )
+        .await
+        .expect("turn 4 succeeds");
+    assert_eq!(
+        reply_text(&res4),
+        "sid=acp-cost-2",
+        "turn 4 must start a new session"
+    );
+    assert!(
+        close(res4.usage.estimated_cost_usd, 0.20),
+        "a new session starts from zero, got {:?}",
+        res4.usage.estimated_cost_usd
+    );
+    let cont4 = res4.continuation.expect("continuation after turn 4");
+    assert!(matches!(
+        &cont4,
+        ProviderContinuationState::AntigravityAcp { session_id, .. } if session_id == "acp-cost-2"
+    ));
+    assert!(close(cost_total(&cont4), 0.20));
 }
 
 fn user_msg_with_image(text: &str, data: &str, mime_type: &str) -> CanonicalMessage {

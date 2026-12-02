@@ -9,7 +9,7 @@ use crate::ast::CanonicalMessage;
 
 /// Stored server-side continuation state (`previous_response_id`, `previous_interaction_id`, or
 /// Codex CLI `thread_id`) guarded by a SHA-256 request fingerprint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "kebab-case")]
 pub enum ProviderContinuationState {
     #[serde(rename = "openai")]
@@ -69,6 +69,15 @@ pub enum ProviderContinuationState {
         updated_at: String,
         #[serde(skip_serializing_if = "Option::is_none", rename = "requestFingerprint")]
         request_fingerprint: Option<String>,
+        /// The session's cumulative USD cost the runtime last reported (ACP `cost.amount` is a
+        /// whole-session total), so a resumed turn is charged only what it added. Absent when the
+        /// runtime reported no USD cost, and in state stored before it was kept.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "sessionCostUsd"
+        )]
+        session_cost_usd: Option<f64>,
     },
 }
 

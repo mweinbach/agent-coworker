@@ -996,6 +996,29 @@ fn merge_acp_usage(current: &mut TurnUsage, next: TurnUsage) {
     }
 }
 
+/// Splits the session's cumulative USD cost into what this turn added and the total to keep for
+/// the next turn. ACP reports `cost.amount` as the whole session's cumulative cost, and the harness
+/// adds each turn's `estimated_cost_usd` to the session's spend, so a resumed turn is charged only
+/// the growth over `baseline`, the total kept from the previous turn on the same ACP session.
+///
+/// `baseline` must be `None` unless the turn resumed that same session. A missing baseline counts
+/// as zero, which charges the whole total: correct for a new session, and for state stored before
+/// the baseline was kept it errs toward over-counting rather than under-counting spend. A total
+/// below the baseline means the runtime restarted its counter, so the total is all new spend since
+/// that restart and is charged as is; the charge is never negative. A turn that reported no USD
+/// cost charges nothing and keeps the old baseline for the next report on this session.
+fn acp_turn_cost_usd(
+    session_total: Option<f64>,
+    baseline: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    let Some(total) = session_total else {
+        return (None, baseline);
+    };
+    let base = baseline.unwrap_or(0.0);
+    let charge = if total >= base { total - base } else { total };
+    (Some(charge), Some(total))
+}
+
 fn acp_update_matches_session(params: &Value, active_session_id: &str) -> bool {
     params
         .get("sessionId")
@@ -1698,6 +1721,17 @@ impl ProviderTransport for AntigravityAcpTransport {
             }
         };
         *active_session_id.lock() = Some(session_id.clone());
+        // Only a session that was actually resumed carries the stored cost total: a new session
+        // (including a failed resume that fell back to `session/new`) starts counting from zero.
+        let session_cost_baseline = match (&request.continuation, resumed) {
+            (
+                Some(ProviderContinuationState::AntigravityAcp {
+                    session_cost_usd, ..
+                }),
+                true,
+            ) => session_cost_usd.filter(|v| v.is_finite() && *v >= 0.0),
+            _ => None,
+        };
 
         let effective_system_prompt = if mcp_bridge.is_some()
             && let Some(note) = render_harness_mcp_bridge_instructions(&bridged_tools)
@@ -2133,6 +2167,11 @@ impl ProviderTransport for AntigravityAcpTransport {
         let mut next_prefix = request.messages.clone();
         next_prefix.push(persisted_assistant.as_ref().unwrap_or(&assistant).clone());
         let fp = antigravity_fingerprint(&request, &wire_bridged_tools, &next_prefix);
+        // Within the turn `merge_acp_usage` keeps the latest cumulative report, so this charges
+        // the session's growth over the whole turn once.
+        let (turn_cost_usd, session_cost_usd) =
+            acp_turn_cost_usd(usage.estimated_cost_usd, session_cost_baseline);
+        usage.estimated_cost_usd = turn_cost_usd;
         // On `refusal` the agent drops the prompt (and everything after it) from session history,
         // so the session no longer matches this transcript: force a full replay next turn.
         let continuation =
@@ -2141,6 +2180,7 @@ impl ProviderTransport for AntigravityAcpTransport {
                 session_id,
                 updated_at: Utc::now().to_rfc3339(),
                 request_fingerprint: Some(fp),
+                session_cost_usd,
             });
 
         Ok(ProviderStepResult {
@@ -2210,6 +2250,68 @@ mod tests {
 
         // Size-only payload carries no usage metrics.
         assert!(parse_acp_usage(&json!({ "size": 200_000 })).is_none());
+    }
+
+    #[test]
+    fn acp_turn_cost_charges_only_cumulative_session_growth() {
+        let close = |got: Option<f64>, want: f64| got.is_some_and(|g| (g - want).abs() < 1e-12);
+
+        // Growth over the stored total of a resumed session.
+        let (charge, next) = acp_turn_cost_usd(Some(0.15), Some(0.10));
+        assert!(close(charge, 0.05), "{charge:?}");
+        assert_eq!(next, Some(0.15));
+
+        // New session (or a resume that fell back to one): the whole total is new spend.
+        assert_eq!(
+            acp_turn_cost_usd(Some(0.10), None),
+            (Some(0.10), Some(0.10))
+        );
+
+        // Counter restarted below the stored total: the total is all new since the restart,
+        // never a negative charge.
+        assert_eq!(
+            acp_turn_cost_usd(Some(0.03), Some(0.15)),
+            (Some(0.03), Some(0.03))
+        );
+
+        // No USD cost reported: nothing charged, stored total kept for the next report.
+        assert_eq!(acp_turn_cost_usd(None, Some(0.15)), (None, Some(0.15)));
+        assert_eq!(acp_turn_cost_usd(None, None), (None, None));
+    }
+
+    #[test]
+    fn antigravity_continuation_keeps_cost_total_and_loads_state_without_it() {
+        let legacy = json!({
+            "provider": "antigravity-acp",
+            "model": "gemini-4-neon",
+            "sessionId": "acp-sess-1",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "requestFingerprint": "abc",
+        });
+        let loaded: ProviderContinuationState =
+            serde_json::from_value(legacy.clone()).expect("state without a cost total loads");
+        assert!(matches!(
+            &loaded,
+            ProviderContinuationState::AntigravityAcp {
+                session_cost_usd: None,
+                ..
+            }
+        ));
+        // No cost total is written when there is none, so the stored shape is unchanged.
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), legacy);
+
+        let mut with_cost = legacy;
+        with_cost["sessionCostUsd"] = json!(0.15);
+        let loaded: ProviderContinuationState =
+            serde_json::from_value(with_cost.clone()).expect("state with a cost total loads");
+        assert!(matches!(
+            &loaded,
+            ProviderContinuationState::AntigravityAcp {
+                session_cost_usd: Some(c),
+                ..
+            } if *c == 0.15
+        ));
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), with_cost);
     }
 
     #[test]

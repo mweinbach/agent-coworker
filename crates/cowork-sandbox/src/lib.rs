@@ -34,6 +34,8 @@ pub mod policy;
 pub mod protected_paths;
 pub mod runner;
 pub mod seatbelt;
+#[doc(hidden)]
+pub mod test_support;
 pub mod windows;
 
 use std::collections::HashMap;

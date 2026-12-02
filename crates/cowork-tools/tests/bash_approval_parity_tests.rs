@@ -108,6 +108,17 @@ exec "$@"
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_bash_uses_host_sandbox() {
+    // The host refuses every launch while cargo's folders are on `PATH`; see the helper.
+    if let Some(status) = cowork_sandbox::test_support::rerun_test_outside_cargo_environment(
+        "windows_bash_uses_host_sandbox",
+    ) {
+        assert!(
+            status.success(),
+            "the run outside cargo's environment failed: {status}"
+        );
+        return;
+    }
+
     let (_ws, mut ctx) = setup();
     ctx.env = std::env::vars().collect();
     ctx.env

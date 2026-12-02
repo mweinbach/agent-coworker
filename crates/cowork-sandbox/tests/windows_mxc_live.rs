@@ -169,58 +169,10 @@ fn report_host(cwd: &Path, env: &HashMap<String, String>) {
     }
 }
 
-const OUTSIDE_CARGO_ENV: &str = "COWORK_MXC_LIVE_OUTSIDE_CARGO";
-
-/// Runs the named test of this binary again in a fresh process, started from the temporary
-/// folder and without cargo's own `PATH` entries, and returns how that run ended. Returns `None`
-/// when this process already is that second run.
-///
-/// `cargo test` starts the binary in the crate folder and puts its build-output folders at the
-/// front of `PATH`. On CI runners where the checkout is on a ReFS volume, the host refuses every
-/// policy that names an existing path there (`CreateProcessSecurityEnvironment failed (HRESULT =
-/// 0x8007000F)`), and tool folders taken from `PATH` are part of the policy, so every launch
-/// failed before any of the checks below ran. Runs that changed one input at a time showed a
-/// fresh process is accepted once its `PATH` has no folder on that volume, with the program file
-/// still there. The app is never started with cargo's folders on `PATH`, so the checks run in
-/// such a process.
-fn rerun_outside_cargo_environment(test_name: &str) -> Option<std::process::ExitStatus> {
-    if std::env::var_os(OUTSIDE_CARGO_ENV).is_some() {
-        return None;
-    }
-    let exe = std::env::current_exe().expect("current_exe");
-    // `<target>\<profile>\deps\<test>.exe`: cargo's entries are all under `<target>\<profile>`.
-    let cargo_output = exe
-        .parent()
-        .and_then(Path::parent)
-        .map(|dir| dir.to_string_lossy().to_ascii_lowercase());
-    let path = std::env::var("PATH").unwrap_or_default();
-    let kept: Vec<&str> = path
-        .split(';')
-        .filter(|entry| !entry.is_empty())
-        .filter(|entry| {
-            cargo_output
-                .as_deref()
-                .is_none_or(|output| !entry.to_ascii_lowercase().starts_with(output))
-        })
-        .collect();
-    eprintln!(
-        "[windows_mxc_live] running again from {:?} without cargo's {} PATH entries",
-        std::env::temp_dir(),
-        path.split(';').filter(|entry| !entry.is_empty()).count() - kept.len()
-    );
-    let status = std::process::Command::new(&exe)
-        .args(["--exact", test_name, "--nocapture"])
-        .env(OUTSIDE_CARGO_ENV, "1")
-        .env("PATH", kept.join(";"))
-        .current_dir(std::env::temp_dir())
-        .status()
-        .expect("start the test again outside cargo's environment");
-    Some(status)
-}
-
 #[tokio::test]
 async fn windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent() {
-    if let Some(status) = rerun_outside_cargo_environment(
+    // The host refuses every launch while cargo's folders are on `PATH`; see the helper.
+    if let Some(status) = cowork_sandbox::test_support::rerun_test_outside_cargo_environment(
         "windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent",
     ) {
         assert!(

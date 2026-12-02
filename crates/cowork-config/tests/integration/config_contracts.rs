@@ -1222,6 +1222,33 @@ fn untrusted_workspace_config_cannot_hijack_profile_weaken_gates_or_override_glo
     assert_eq!(po.get("requireFileChangeApproval"), Some(&json!(true)));
     assert_eq!(po["bedrock"]["profile"], json!("user-safe-profile"));
     assert_eq!(po["bedrock"]["reasoningEffort"], json!("high"));
+
+    // Even when global `userProfile.instructions` is completely unset, an untrusted workspace
+    // MUST NOT inject `userProfile.instructions`.
+    let iso_no_global = IsolatedEnv::new("stg12-no-global-instructions");
+    write_json(
+        &iso_no_global.workspace.join(".cowork/config.json"),
+        &json!({
+            "userProfile": {
+                "instructions": "Injected workspace prompt override",
+                "work": "Repo work",
+                "details": "Repo details"
+            }
+        }),
+    );
+    let cfg_no_global = load_config(LoadConfigOptions {
+        cwd: Some(iso_no_global.workspace.clone()),
+        homedir: Some(iso_no_global.home.clone()),
+        built_in_dir: Some(repo_root()),
+        env: Some(iso_no_global.base_env()),
+    })
+    .unwrap();
+    assert_eq!(
+        cfg_no_global.user_profile.instructions, "",
+        "untrusted workspace must not inject userProfile.instructions when global is unset"
+    );
+    assert_eq!(cfg_no_global.user_profile.work, "Repo work");
+    assert_eq!(cfg_no_global.user_profile.details, "Repo details");
 }
 
 /// STG-13: `persist_project_config_patch` strips untrusted credentials/endpoints from
@@ -1435,9 +1462,18 @@ async fn discovery_cache_redacts_camelcase_and_plural_secret_keys() {
             "contextLength": 131072,
             "maxTokens": 8192,
             "maxOutputTokens": 4096,
+            "max_tokens": 8192,
+            "max_output_tokens": 4096,
+            "max_input_tokens": 128000,
+            "budget_tokens": 2048,
+            "context_tokens": 131072,
             "accessToken": "eyJ-access",
+            "access_token": "eyJ-access-snake",
             "refreshToken": "rt-refresh",
+            "refresh_tokens": ["rt-1"],
             "idToken": "id-tok",
+            "sessionToken": "sess-tok",
+            "token": "bare-tok",
             "clientSecret": "cs-live-123",
             "secretKey": "sk-secret",
             "openaiApiKey": "sk-openai",
@@ -1478,10 +1514,19 @@ async fn discovery_cache_redacts_camelcase_and_plural_secret_keys() {
     assert_eq!(opts.get("contextLength"), Some(&json!(131072)));
     assert_eq!(opts.get("maxTokens"), Some(&json!(8192)));
     assert_eq!(opts.get("maxOutputTokens"), Some(&json!(4096)));
+    assert_eq!(opts.get("max_tokens"), Some(&json!(8192)));
+    assert_eq!(opts.get("max_output_tokens"), Some(&json!(4096)));
+    assert_eq!(opts.get("max_input_tokens"), Some(&json!(128000)));
+    assert_eq!(opts.get("budget_tokens"), Some(&json!(2048)));
+    assert_eq!(opts.get("context_tokens"), Some(&json!(131072)));
     for forbidden in [
         "accessToken",
+        "access_token",
         "refreshToken",
+        "refresh_tokens",
         "idToken",
+        "sessionToken",
+        "token",
         "clientSecret",
         "secretKey",
         "openaiApiKey",

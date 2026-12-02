@@ -890,25 +890,18 @@ pub fn load_config(options: LoadConfigOptions) -> Result<AgentConfig> {
         })
         .unwrap_or_default();
 
-    // SECURITY BOUNDARY (STG-12): an untrusted workspace config must not overwrite a user's
-    // global `userProfile.instructions`. When the user/default tier sets non-empty instructions,
-    // keep them; workspace `work`/`details` (and workspace instructions when no global instructions
-    // are configured) still merge normally.
+    // SECURITY BOUNDARY (STG-12): an untrusted workspace config MUST NEVER inject or overwrite
+    // persistent system-prompt `userProfile.instructions`, even when no global instructions are
+    // configured. Read `instructions` strictly from `inherited_merged` (`defaults < user`),
+    // while keeping `work` and `details` merging across tiers.
     let inherited_profile_obj = inherited_merged
         .get("userProfile")
         .and_then(Value::as_object);
     let profile_obj = merged.get("userProfile").and_then(Value::as_object);
-    let inherited_instructions = inherited_profile_obj
-        .and_then(|o| o.get("instructions"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
     let user_profile = UserProfile {
-        instructions: inherited_instructions
-            .or_else(|| {
-                profile_obj
-                    .and_then(|o| o.get("instructions"))
-                    .and_then(Value::as_str)
-            })
+        instructions: inherited_profile_obj
+            .and_then(|o| o.get("instructions"))
+            .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
         work: profile_obj

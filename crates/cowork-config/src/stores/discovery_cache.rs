@@ -94,8 +94,11 @@ pub struct ModelDiscoveryResult {
 fn secret_key_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
+        // Deliberately omit `tokens?` here so all `token`/`tokens` keys pass through the
+        // word-splitter + `is_budget_metric` guard below (preserving `max_tokens`,
+        // `max_output_tokens`, `budget_tokens`, `context_tokens` while redacting secret tokens).
         Regex::new(
-            r"(?i)(^|[_-])(api[_-]?keys?|authorization|auth|bearer|credentials?|passwords?|passwd|passphrase|secrets?|tokens?|headers?|cookies?|jwt)([_-]|$)",
+            r"(?i)(^|[_-])(api[_-]?keys?|authorization|auth|bearer|credentials?|passwords?|passwd|passphrase|secrets?|headers?|cookies?|jwt)([_-]|$)",
         )
         .expect("valid secret key regex")
     })

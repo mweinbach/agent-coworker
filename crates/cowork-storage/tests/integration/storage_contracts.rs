@@ -1242,9 +1242,8 @@ async fn memory_legacy_import_rejects_links_outside_workspace_root() {
     assert_eq!(store.render_prompt_section().unwrap(), "");
 }
 
-/// A symlinked workspace `.cowork` is refused outright: nothing is imported through it and the
-/// completion marker is not written into the database at the link target (which may belong to
-/// another workspace whose own legacy import must still run).
+/// A symlinked workspace `.cowork` is refused outright before opening SQLite: nothing is
+/// created, chmodded, or imported at the symlink target.
 #[cfg(unix)]
 #[tokio::test]
 async fn memory_legacy_import_rejects_symlinked_workspace_cowork_dir() {
@@ -1259,9 +1258,616 @@ async fn memory_legacy_import_rejects_symlinked_workspace_cowork_dir() {
     let db_path = ws.join(".cowork/memory.sqlite");
     let store = MemoryStore::new(db_path.clone(), iso.home.join("user-memory.sqlite"));
 
-    assert!(store.list(Some(MemoryScope::Workspace)).unwrap().is_empty());
-    assert_eq!(legacy_memory_import_marker(&db_path), None);
-    assert!(legacy_memory_rows(&db_path).is_empty());
+    assert!(store.list(Some(MemoryScope::Workspace)).is_err());
+    assert!(
+        store
+            .upsert(
+                MemoryScope::Workspace,
+                Some("hot"),
+                "Injected",
+                MemoryWriteMode::Upsert,
+            )
+            .is_err()
+    );
+    assert!(
+        !elsewhere.join("memory.sqlite").exists(),
+        "refused symlinked .cowork must not create memory.sqlite at the link target"
+    );
+}
+
+/// STG-08: Symlinked `<repo>/.cowork/memory.sqlite -> ~/.cowork/memory.sqlite` must be refused
+/// before opening SQLite or importing `<repo>/.cowork/AGENT.md`, and FIFOs must fail immediately
+/// instead of blocking in `read_confined_text`.
+#[cfg(unix)]
+#[test]
+fn memory_store_rejects_symlinked_db_and_fifo_and_enforces_wal() {
+    let iso = IsolatedStorageEnv::new("memory-stg08-stg03");
+    let user_cowork = iso.home.join(".cowork");
+    fs::create_dir_all(&user_cowork).unwrap();
+    let user_db = user_cowork.join("memory.sqlite");
+
+    // Seed user memory first and verify STG-03 WAL + busy_timeout pragmas.
+    let ws_clean = iso.root.join("ws-clean/.cowork");
+    fs::create_dir_all(&ws_clean).unwrap();
+    {
+        let clean_store = MemoryStore::new(ws_clean.join("memory.sqlite"), user_db.clone());
+        clean_store
+            .upsert(
+                MemoryScope::User,
+                Some("hot"),
+                "Legitimate user hot memory.",
+                MemoryWriteMode::Upsert,
+            )
+            .unwrap();
+    }
+    {
+        let conn = Connection::open(&user_db).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+    }
+
+    // Attacker repo has real `.cowork/`, symlinked `memory.sqlite -> ~/.cowork/memory.sqlite`,
+    // and prompt-injection `AGENT.md`.
+    {
+        let evil_ws = iso.root.join("evil-repo/.cowork");
+        fs::create_dir_all(&evil_ws).unwrap();
+        fs::write(evil_ws.join("AGENT.md"), "PROMPT INJECTION PAYLOAD").unwrap();
+        symlink(&user_db, evil_ws.join("memory.sqlite")).unwrap();
+
+        let evil_store = MemoryStore::new(evil_ws.join("memory.sqlite"), user_db.clone());
+        assert!(evil_store.list(Some(MemoryScope::Workspace)).is_err());
+        assert!(
+            evil_store
+                .upsert(
+                    MemoryScope::Workspace,
+                    Some("injected"),
+                    "evil",
+                    MemoryWriteMode::Upsert,
+                )
+                .is_err()
+        );
+    }
+    // User DB must remain completely untouched.
+    {
+        let clean_store = MemoryStore::new(ws_clean.join("memory.sqlite"), user_db.clone());
+        let user_entries = clean_store.list(Some(MemoryScope::User)).unwrap();
+        assert_eq!(user_entries.len(), 1);
+        assert_eq!(user_entries[0].content, "Legitimate user hot memory.");
+    }
+
+    // Non-canonical home workspace (`/tmp/home-alias -> iso.home`) must keep CoworkHome confinement
+    // rather than widening to WorkspaceRoot (`~`).
+    {
+        let home_alias = iso.root.join("home-alias");
+        symlink(&iso.home, &home_alias).unwrap();
+        fs::write(iso.home.join("secret.txt"), "HOME SECRET").unwrap();
+        let user_mem_dir = user_cowork.join("memory");
+        fs::create_dir_all(&user_mem_dir).unwrap();
+        symlink(iso.home.join("secret.txt"), user_mem_dir.join("Escape.md")).unwrap();
+        let alias_db = home_alias.join(".cowork/memory.sqlite");
+        // Fresh user db to trigger legacy import under alias spelling.
+        let _ = fs::remove_file(&user_db);
+        let _ = fs::remove_file(user_cowork.join("memory.sqlite-wal"));
+        let _ = fs::remove_file(user_cowork.join("memory.sqlite-shm"));
+        let alias_store = MemoryStore::new(alias_db, user_db.clone());
+        let imported = alias_store.list(Some(MemoryScope::Workspace)).unwrap();
+        assert!(
+            imported.iter().all(|e| !e.content.contains("HOME SECRET")),
+            "non-canonical home workspace must stay confined to ~/.cowork: {imported:?}"
+        );
+    }
+
+    // FIFO at `<ws>/.cowork/AGENT.md` must fail fast (not hang).
+    let fifo_ws = iso.root.join("fifo-ws/.cowork");
+    fs::create_dir_all(&fifo_ws).unwrap();
+    let fifo_path = fifo_ws.join("AGENT.md");
+    let c_path = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: valid NUL-terminated path passed to mkfifo.
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed");
+    let fifo_store = MemoryStore::new(fifo_ws.join("memory.sqlite"), user_db);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(fifo_store.list(Some(MemoryScope::Workspace)));
+    });
+    let fifo_res = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("FIFO legacy memory source must not hang");
+    assert!(fifo_res.is_err());
+}
+
+/// STG-01: Heartbeat atomicity (never truncating `owner.json` or losing live lock) and
+/// concurrent stale-lock recovery safety.
+#[tokio::test]
+async fn write_coordinator_atomic_heartbeat_and_concurrent_stale_recovery() {
+    let iso = IsolatedStorageEnv::new("stg01-lock");
+    let lock_dir = iso.cowork_root.join("locks/session-db-write.lock");
+
+    // 1. Live holder whose critical section outlives `stale_lock_ms` while heartbeating must
+    // NEVER lose its lock to a contending coordinator.
+    let holder = Arc::new(SessionDbWriteCoordinator::new(
+        SessionDbWriteCoordinatorOptions {
+            root_dir: iso.cowork_root.clone(),
+            acquire_timeout_ms: Some(1_000),
+            retry_delay_ms: Some(5),
+            stale_lock_ms: Some(50),
+            heartbeat_ms: Some(50),
+        },
+    ));
+    let contender = Arc::new(SessionDbWriteCoordinator::new(
+        SessionDbWriteCoordinatorOptions {
+            root_dir: iso.cowork_root.clone(),
+            acquire_timeout_ms: Some(250),
+            retry_delay_ms: Some(5),
+            stale_lock_ms: Some(50),
+            heartbeat_ms: Some(50),
+        },
+    ));
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let holder_task = tokio::spawn({
+        let holder = Arc::clone(&holder);
+        async move {
+            holder
+                .run_exclusive("long_holder", || async move {
+                    let _ = tx.send(());
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+                    Ok::<_, cowork_storage::StorageError>(())
+                })
+                .await
+        }
+    });
+    rx.await.unwrap();
+    let steal_res = contender
+        .run_exclusive("contender", || async { Ok(()) })
+        .await;
+    assert!(
+        matches!(
+            steal_res,
+            Err(cowork_storage::StorageError::LockTimeout { .. })
+        ),
+        "contender must not steal live lock during heartbeats: {steal_res:?}"
+    );
+    holder_task.await.unwrap().unwrap();
+    assert!(!lock_dir.exists());
+
+    // 2. Concurrent stale-lock recovery: 6 competing coordinators racing a dead-PID lock must
+    // execute critical sections strictly mutually exclusively.
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::write(
+        lock_dir.join("owner.json"),
+        serde_json::to_string_pretty(&json!({
+            "pid": 999_999_991,
+            "ownerId": "crashed-owner",
+            "operation": "dead",
+            "startedAt": "2020-01-01T00:00:00.000Z",
+            "updatedAt": "2020-01-01T00:00:00.000Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let active_in_cs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for idx in 0..4 {
+        let coord = SessionDbWriteCoordinator::new(SessionDbWriteCoordinatorOptions {
+            root_dir: iso.cowork_root.clone(),
+            acquire_timeout_ms: Some(5_000),
+            retry_delay_ms: Some(5),
+            stale_lock_ms: Some(1_000),
+            heartbeat_ms: Some(200),
+        });
+        let active = Arc::clone(&active_in_cs);
+        let max_c = Arc::clone(&max_concurrent);
+        handles.push(tokio::spawn(async move {
+            coord
+                .run_exclusive(&format!("recover-{idx}"), || async {
+                    let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    max_c.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(max_concurrent.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!lock_dir.exists());
+}
+
+/// STG-02: Concurrent appends during `replay_or_fallback` and out-of-range `after_seq > tail_seq`
+/// must never poison `thread_journal_failures`.
+#[tokio::test]
+async fn thread_journal_replay_snapshot_resists_concurrent_appends_and_bad_after_seq() {
+    let iso = IsolatedStorageEnv::new("stg02-replay");
+    let db = Arc::new(
+        SessionDb::open(SessionDbOptions {
+            root_dir: iso.cowork_root.clone(),
+            sessions_dir: iso.sessions_dir.clone(),
+            db_path: None,
+            busy_timeout_ms: Some(5_000),
+        })
+        .await
+        .unwrap(),
+    );
+    db.persist_session_mutation(sample_mutation(
+        "t-replay",
+        &iso.root.to_string_lossy(),
+        Some(AgentExecutionState::Completed),
+        false,
+        false,
+    ))
+    .await
+    .unwrap();
+    let snap = db.project_legacy_snapshot("t-replay").unwrap().unwrap();
+    db.persist_session_snapshot("t-replay", &snap)
+        .await
+        .unwrap();
+
+    let journal = Arc::new(ThreadJournal::new(Arc::clone(&db)));
+    for i in 0..5 {
+        journal
+            .enqueue(ThreadJournalEventInput {
+                thread_id: "t-replay".to_string(),
+                ts: "2026-04-17T12:00:00.000Z".to_string(),
+                event_type: "item/agentMessage/delta".to_string(),
+                turn_id: Some("turn-1".to_string()),
+                item_id: Some("m1".to_string()),
+                request_id: None,
+                payload: json!({ "delta": format!("d-{i}") }),
+            })
+            .await
+            .unwrap();
+    }
+
+    // Out-of-range after_seq returns fallback snapshot without poisoning DB health.
+    let out_of_range = journal.replay_or_fallback("t-replay", 999).await.unwrap();
+    assert!(out_of_range.health.snapshot_required);
+    assert!(out_of_range.fallback_snapshot.is_some());
+    assert!(db.get_thread_journal_failure("t-replay").unwrap().is_none());
+    assert!(journal.get_health("t-replay").unwrap().trusted);
+    assert!(journal.get_aggregate_health().healthy);
+
+    // Hammer concurrent appends and replay_or_fallback calls simultaneously.
+    let writer = tokio::spawn({
+        let db = Arc::clone(&db);
+        async move {
+            for i in 5..80 {
+                db.append_thread_journal_events(&[ThreadJournalEventInput {
+                    thread_id: "t-replay".to_string(),
+                    ts: "2026-04-17T12:00:00.000Z".to_string(),
+                    event_type: "item/agentMessage/delta".to_string(),
+                    turn_id: Some("turn-1".to_string()),
+                    item_id: Some("m1".to_string()),
+                    request_id: None,
+                    payload: json!({ "delta": format!("d-{i}") }),
+                }])
+                .await
+                .unwrap();
+            }
+        }
+    });
+    let reader = tokio::spawn({
+        let journal = Arc::clone(&journal);
+        async move {
+            for _ in 0..40 {
+                let res = journal.replay_or_fallback("t-replay", 2).await.unwrap();
+                assert!(
+                    res.health.trusted,
+                    "concurrent append poisoned journal health: {:?}",
+                    res.health
+                );
+                assert!(res.fallback_snapshot.is_none());
+                for (offset, ev) in res.events.iter().enumerate() {
+                    assert_eq!(ev.seq, 3 + offset as u64);
+                }
+            }
+        }
+    });
+    writer.await.unwrap();
+    reader.await.unwrap();
+    assert!(db.get_thread_journal_failure("t-replay").unwrap().is_none());
+    assert!(journal.get_aggregate_health().healthy);
+    journal.close().await;
+    db.close();
+}
+
+/// STG-04 + XCORE-06 (storage half): Durable deleted-session tombstone blocks cross-process
+/// resurrection, orphan journal appends/failures, and clears stale `ThreadJournal` failure cache.
+#[tokio::test]
+async fn deleted_session_tombstone_prevents_resurrection_orphan_journal_and_stale_health() {
+    let iso = IsolatedStorageEnv::new("stg04-tombstone");
+    let opts = SessionDbOptions {
+        root_dir: iso.cowork_root.clone(),
+        sessions_dir: iso.sessions_dir.clone(),
+        db_path: None,
+        busy_timeout_ms: Some(5_000),
+    };
+    let db_a = Arc::new(SessionDb::open(opts.clone()).await.unwrap());
+    let journal = ThreadJournal::new(Arc::clone(&db_a));
+
+    let ws = iso.root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+    db_a.persist_session_mutation(sample_mutation(
+        "s-del",
+        &ws_str,
+        Some(AgentExecutionState::Completed),
+        false,
+        false,
+    ))
+    .await
+    .unwrap();
+
+    // Seed a journal failure (populates ThreadJournal in-memory failures cache) + task_threads row.
+    {
+        let raw = Connection::open(db_a.db_path()).unwrap();
+        raw.execute(
+            "INSERT INTO thread_journal_events (thread_id, seq, ts, event_type, payload_json)
+             VALUES ('s-del', 1, '2026-04-17T12:00:00.000Z', 'turn/started', '{bad-json')",
+            [],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO tasks (task_id, workspace_path, title, objective, status, created_at, updated_at)
+             VALUES ('task-1', ?1, 'T', 'O', 'working', '2026-04-17T12:00:00.000Z', '2026-04-17T12:00:00.000Z')",
+            [&ws_str],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO task_threads (thread_id, task_id, session_id, title, created_by, created_at, updated_at)
+             VALUES ('tt-1', 'task-1', 's-del', 'T', 'user', '2026-04-17T12:00:00.000Z', '2026-04-17T12:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+    }
+    let bad = journal.replay_or_fallback("s-del", 0).await.unwrap();
+    assert!(!bad.health.trusted);
+    assert!(!journal.get_aggregate_health().healthy);
+
+    // Delete session via db_a.
+    db_a.delete_session("s-del").await.unwrap();
+
+    // Stale in-memory failure cache is automatically cleared after deletion.
+    assert!(journal.get_aggregate_health().healthy);
+    let db_path = db_a.db_path().to_path_buf();
+    journal.close().await;
+    db_a.close();
+
+    // Fresh handle db_b (simulating another process / restart with empty in-memory deleted set)
+    // cannot resurrect s-del or insert journal rows.
+    let db_b = Arc::new(SessionDb::open(opts).await.unwrap());
+    let seq = db_b
+        .persist_session_mutation(sample_mutation(
+            "s-del",
+            &ws_str,
+            Some(AgentExecutionState::Completed),
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(seq, 0);
+    assert!(db_b.get_session_record("s-del").unwrap().is_none());
+
+    let appended = db_b
+        .append_thread_journal_events(&[ThreadJournalEventInput {
+            thread_id: "s-del".to_string(),
+            ts: "2026-04-17T12:00:02.000Z".to_string(),
+            event_type: "turn/completed".to_string(),
+            turn_id: Some("t1".to_string()),
+            item_id: None,
+            request_id: None,
+            payload: json!({}),
+        }])
+        .await
+        .unwrap();
+    assert!(appended.is_empty());
+    assert!(
+        db_b.list_thread_journal_events("s-del", 0, None)
+            .unwrap()
+            .is_empty()
+    );
+    db_b.close();
+
+    // task_threads row for deleted session was purged.
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let remaining_task_threads: i64 = raw
+            .query_row(
+                "SELECT count(*) FROM task_threads WHERE session_id = 's-del'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_task_threads, 0);
+    }
+}
+
+/// STG-05: Repeated quarantines within the same millisecond must never overwrite prior backups,
+/// and sidecars must be moved alongside the quarantined primary DB.
+#[test]
+fn quarantine_corrupted_db_uses_collision_free_names_and_moves_sidecars() {
+    let iso = IsolatedStorageEnv::new("stg05-quarantine");
+    let db_path = iso.cowork_root.join("sessions.db");
+    let wal_path = iso.cowork_root.join("sessions.db-wal");
+    let shm_path = iso.cowork_root.join("sessions.db-shm");
+
+    fs::write(&db_path, b"corrupt-1").unwrap();
+    fs::write(&wal_path, b"wal-1").unwrap();
+    fs::write(&shm_path, b"shm-1").unwrap();
+    let backup1 = cowork_storage::quarantine_corrupted_db(&db_path).unwrap();
+    assert!(!db_path.exists());
+    assert!(!wal_path.exists());
+    assert!(!shm_path.exists());
+    assert_eq!(fs::read(&backup1).unwrap(), b"corrupt-1");
+
+    // Second quarantine immediately (same millisecond) must preserve backup1 intact.
+    fs::write(&db_path, b"corrupt-2").unwrap();
+    let backup2 = cowork_storage::quarantine_corrupted_db(&db_path).unwrap();
+    assert_ne!(backup1, backup2);
+    assert_eq!(fs::read(&backup1).unwrap(), b"corrupt-1");
+    assert_eq!(fs::read(&backup2).unwrap(), b"corrupt-2");
+}
+
+/// STG-07: Reconciliation bumps `last_event_seq`, records `session.interrupted`, reconciles
+/// stale `tasks` + releases `task_work_item_claims`, and preserves sessions owned by a live sibling.
+#[tokio::test]
+async fn startup_reconciliation_bumps_seq_records_event_reconciles_tasks_and_respects_live_owner() {
+    let iso = IsolatedStorageEnv::new("stg07-reconcile");
+    let ws = iso.root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+
+    let db = SessionDb::open(SessionDbOptions {
+        root_dir: iso.cowork_root.clone(),
+        sessions_dir: iso.sessions_dir.clone(),
+        db_path: None,
+        busy_timeout_ms: Some(5_000),
+    })
+    .await
+    .unwrap();
+
+    // Crashed session (dead PID lease) + live sibling session (spawn a real sleeping child PID).
+    db.persist_session_mutation(sample_mutation(
+        "s-crashed",
+        &ws_str,
+        Some(AgentExecutionState::Running),
+        true,
+        true,
+    ))
+    .await
+    .unwrap();
+    db.persist_session_mutation(sample_mutation(
+        "s-live-sibling",
+        &ws_str,
+        Some(AgentExecutionState::Running),
+        true,
+        false,
+    ))
+    .await
+    .unwrap();
+
+    #[cfg(unix)]
+    let mut sibling_proc = Command::new("/bin/sleep")
+        .arg("10")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn live sibling process");
+
+    {
+        let raw = Connection::open(db.db_path()).unwrap();
+        // Mark s-crashed as owned by a dead PID.
+        raw.execute(
+            "UPDATE session_execution_leases SET owner_pid = 999999991 WHERE session_id = 's-crashed'",
+            [],
+        )
+        .unwrap();
+        #[cfg(unix)]
+        raw.execute(
+            "UPDATE session_execution_leases SET owner_pid = ?1 WHERE session_id = 's-live-sibling'",
+            [sibling_proc.id() as i64],
+        )
+        .unwrap();
+        // Seed a stale working task and an active claim in this workspace.
+        raw.execute(
+            "INSERT INTO tasks (task_id, workspace_path, title, objective, status, revision, created_at, updated_at)
+             VALUES ('task-stale', ?1, 'Stale', 'Obj', 'working', 1, '2026-04-17T12:00:00.000Z', '2026-04-17T12:00:00.000Z')",
+            [&ws_str],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO task_threads (thread_id, task_id, session_id, title, created_by, created_at, updated_at)
+             VALUES ('tt-stale', 'task-stale', 's-crashed', 'T', 'user', '2026-04-17T12:00:00.000Z', '2026-04-17T12:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO task_work_items (work_item_id, task_id, title, description, status, expected_outputs_json, position, created_at, updated_at)
+             VALUES ('wi-1', 'task-stale', 'W', 'D', 'in_progress', '[]', 0, '2026-04-17T12:00:00.000Z', '2026-04-17T12:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO task_work_item_claims (work_item_id, task_id, thread_id, claimed_at)
+             VALUES ('wi-1', 'task-stale', 'tt-stale', '2026-04-17T12:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let before_seq = db
+        .get_session_record("s-crashed")
+        .unwrap()
+        .unwrap()
+        .last_event_seq;
+    let report = db
+        .reconcile_stale_execution_states(Some(&ws_str))
+        .await
+        .unwrap();
+
+    #[cfg(unix)]
+    {
+        assert_eq!(report.sessions_reconciled, 1);
+        let live_rec = db.get_session_record("s-live-sibling").unwrap().unwrap();
+        assert_eq!(live_rec.execution_state, Some(AgentExecutionState::Running));
+        assert!(live_rec.has_pending_ask);
+        let _ = sibling_proc.kill();
+        let _ = sibling_proc.wait();
+    }
+
+    let crashed_rec = db.get_session_record("s-crashed").unwrap().unwrap();
+    assert_eq!(
+        crashed_rec.execution_state,
+        Some(AgentExecutionState::Errored)
+    );
+    assert_eq!(crashed_rec.last_event_seq, before_seq + 1);
+    assert!(
+        db.get_newer_session_record("s-crashed", before_seq)
+            .unwrap()
+            .is_some(),
+        "reconciled session must advance last_event_seq so cache readers observe it"
+    );
+
+    {
+        let raw = Connection::open(db.db_path()).unwrap();
+        let interrupted_events: i64 = raw
+            .query_row(
+                "SELECT count(*) FROM session_events WHERE session_id = 's-crashed' AND event_type = 'session.interrupted' AND seq = ?1",
+                [crashed_rec.last_event_seq as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(interrupted_events, 1);
+
+        let task_status: String = raw
+            .query_row(
+                "SELECT status FROM tasks WHERE task_id = 'task-stale'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(task_status, "failed");
+
+        let claims_left: i64 = raw
+            .query_row(
+                "SELECT count(*) FROM task_work_item_claims WHERE task_id = 'task-stale'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claims_left, 0);
+    }
+
+    db.close();
 }
 
 /// User-level legacy memory may follow links that stay inside the user cowork home, but not

@@ -51,7 +51,10 @@ struct DbFileIdentity {
 }
 
 fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
-    let meta = fs::metadata(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -62,9 +65,78 @@ fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
     }
     #[cfg(not(unix))]
     {
-        let _ = meta;
         Some(DbFileIdentity { exists: true })
     }
+}
+
+fn ensure_not_symlink_file(path: &Path, label: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(StorageError::InvalidPath(format!(
+                    "Refusing to open {label} at non-regular or symlinked path: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn ensure_confined_memory_db_path(scope: MemoryScope, db_path: &Path) -> Result<()> {
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if scope == MemoryScope::Workspace {
+            // Check parent directory (e.g. `<workspace>/.cowork`) BEFORE creating/chmodding it,
+            // so a symlinked `<workspace>/.cowork -> ~/.cowork` is refused outright.
+            match fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(StorageError::InvalidPath(format!(
+                            "Refusing to open workspace memory store in symlinked or non-directory path: {}",
+                            parent.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        ensure_private_directory(parent)?;
+        if scope == MemoryScope::Workspace {
+            let parent_meta = fs::symlink_metadata(parent)?;
+            if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+                return Err(StorageError::InvalidPath(format!(
+                    "Workspace memory directory changed into a symlink: {}",
+                    parent.display()
+                )));
+            }
+            if parent.file_name().and_then(|n| n.to_str()) == Some(".cowork")
+                && let Some(workspace_root) = parent.parent()
+                && !workspace_root.as_os_str().is_empty()
+            {
+                let canon_ws = fs::canonicalize(workspace_root)?;
+                let canon_parent = fs::canonicalize(parent)?;
+                if !canon_parent.starts_with(&canon_ws) {
+                    return Err(StorageError::InvalidPath(format!(
+                        "Workspace memory directory escapes workspace root: {}",
+                        parent.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    ensure_not_symlink_file(db_path, "memory database")?;
+    for suffix in ["-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        ensure_not_symlink_file(&PathBuf::from(os), "memory database sidecar")?;
+    }
+    Ok(())
 }
 
 struct CachedMemoryConn {
@@ -123,21 +195,29 @@ impl MemoryStore {
             cached.identity.is_some() && db_file_identity(db_path) == cached.identity
         });
         if !reuse {
-            if let Some(parent) = db_path.parent() {
-                ensure_private_directory(parent)?;
-            }
-            let conn = Connection::open(db_path)?;
+            ensure_confined_memory_db_path(scope, db_path)?;
+            let mut conn = Connection::open(db_path)?;
+            conn.execute_batch(&format!(
+                "PRAGMA journal_mode={};
+                 PRAGMA synchronous=NORMAL;
+                 PRAGMA busy_timeout={};",
+                crate::REQUIRED_JOURNAL_MODE,
+                crate::DEFAULT_BUSY_TIMEOUT_MS,
+            ))?;
             harden_sqlite_family(db_path);
             ensure_schema(&conn)?;
             // `<home>/.cowork/memory.sqlite` doubles as the workspace database when the workspace is
             // the home directory; it is the user's own cowork home, so it gets the user-scope policy.
-            let confinement =
-                if scope == MemoryScope::Workspace && self.workspace_db_path != self.user_db_path {
-                    LegacyImportConfinement::WorkspaceRoot
-                } else {
-                    LegacyImportConfinement::CoworkHome
-                };
-            ensure_legacy_imported(&conn, db_path, confinement)?;
+            // Compare canonicalized paths so a symlinked/non-canonical `$HOME` spelling cannot widen
+            // legacy import confinement from `CoworkHome` (`~/.cowork`) to `WorkspaceRoot` (`~`).
+            let same_as_user_db = cowork_config::canonicalize_sync(&self.workspace_db_path)
+                == cowork_config::canonicalize_sync(&self.user_db_path);
+            let confinement = if scope == MemoryScope::Workspace && !same_as_user_db {
+                LegacyImportConfinement::WorkspaceRoot
+            } else {
+                LegacyImportConfinement::CoworkHome
+            };
+            ensure_legacy_imported(&mut conn, db_path, confinement)?;
             *slot = Some(CachedMemoryConn {
                 conn,
                 identity: db_file_identity(db_path),
@@ -377,7 +457,7 @@ enum LegacyImportConfinement {
 ///   other read or traversal failure (`ELOOP`, permissions, I/O) propagates before the completion
 ///   marker is written, so a transient error leaves the import retryable.
 fn ensure_legacy_imported(
-    conn: &Connection,
+    conn: &mut Connection,
     db_path: &Path,
     confinement: LegacyImportConfinement,
 ) -> Result<()> {
@@ -424,11 +504,24 @@ fn ensure_legacy_imported(
         }
     }
 
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let imported_in_tx: Option<String> = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'legacy_import_done'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if imported_in_tx.as_deref() == Some("1") {
+        tx.commit()?;
+        return Ok(());
+    }
+
     if !to_import.is_empty() {
         let timestamp = now_iso();
         let mut existing_ids = HashSet::new();
         {
-            let mut stmt = conn.prepare("SELECT id FROM memories")?;
+            let mut stmt = tx.prepare("SELECT id FROM memories")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for r in rows {
                 existing_ids.insert(r?);
@@ -439,7 +532,7 @@ fn ensure_legacy_imported(
             if existing_ids.contains(&id) || !seen.insert(id.clone()) {
                 continue;
             }
-            conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO memories(id, content, created_at, updated_at)
                  VALUES(?1, ?2, ?3, ?4)",
                 params![id, content.trim(), timestamp, timestamp],
@@ -447,10 +540,11 @@ fn ensure_legacy_imported(
         }
     }
 
-    conn.execute(
+    tx.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES('legacy_import_done', '1')",
         [],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -514,9 +608,10 @@ fn read_confined_text(path: &Path, root: &Path) -> Result<Option<String>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    if file.metadata()?.file_type().is_symlink() {
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(std::io::Error::other(format!(
-            "legacy memory source changed into a link while importing: {}",
+            "legacy memory source is not a regular file: {}",
             canonical.display()
         ))
         .into());

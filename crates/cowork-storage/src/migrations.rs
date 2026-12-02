@@ -53,6 +53,15 @@ where
          CREATE TABLE IF NOT EXISTS schema_migrations (
            version INTEGER PRIMARY KEY,
            applied_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS deleted_sessions (
+           session_id TEXT PRIMARY KEY,
+           deleted_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS session_execution_leases (
+           session_id TEXT PRIMARY KEY,
+           owner_pid INTEGER NOT NULL,
+           updated_at TEXT NOT NULL
          );",
         busy_timeout_ms
     ))?;

@@ -76,6 +76,7 @@ struct ThreadJournalInner {
     session_db: Arc<SessionDb>,
     queues: Mutex<HashMap<String, ThreadQueue>>,
     failures: Mutex<HashMap<String, FailureState>>,
+    failure_write_lock: tokio::sync::Mutex<()>,
     closed: AtomicBool,
     /// Test-only pause point in `wait_for_idle` after the queue lock is released and before the
     /// idle notification is awaited, used to force the release/flush interleaving.
@@ -96,11 +97,17 @@ impl ThreadJournal {
                 session_db,
                 queues: Mutex::new(HashMap::new()),
                 failures: Mutex::new(HashMap::new()),
+                failure_write_lock: tokio::sync::Mutex::new(()),
                 closed: AtomicBool::new(false),
                 #[cfg(test)]
                 wait_gate: Mutex::new(None),
             }),
         }
+    }
+
+    /// Removes any cached in-memory failure state for a deleted thread.
+    pub fn forget_thread(&self, thread_id: &str) {
+        self.inner.failures.lock().remove(thread_id);
     }
 
     pub async fn enqueue(&self, event: ThreadJournalEventInput) -> Result<()> {
@@ -124,7 +131,9 @@ impl ThreadJournal {
         {
             let mut queues = self.inner.queues.lock();
             if self.inner.closed.load(Ordering::SeqCst) {
-                return Ok(());
+                return Err(crate::error::StorageError::Conflict(
+                    "ThreadJournal is closed".into(),
+                ));
             }
             if let Some(existing) = queues.get_mut(&thread_id) {
                 existing.pending.extend(events);
@@ -152,7 +161,9 @@ impl ThreadJournal {
 
         match rx.await {
             Ok(res) => res,
-            Err(_) => Ok(()),
+            Err(_) => Err(crate::error::StorageError::Conflict(
+                "ThreadJournal flush worker terminated before completing batch".into(),
+            )),
         }
     }
 
@@ -282,11 +293,14 @@ impl ThreadJournal {
         let mut combined: HashMap<String, (u64, u64)> = HashMap::new();
         if let Ok(persisted) = self.inner.session_db.list_thread_journal_failures() {
             for p in persisted {
-                combined.insert(p.thread_id, (p.failed_write_count, p.dropped_event_count));
+                if !self.inner.session_db.is_session_deleted(&p.thread_id) {
+                    combined.insert(p.thread_id, (p.failed_write_count, p.dropped_event_count));
+                }
             }
         }
         {
-            let failures = self.inner.failures.lock();
+            let mut failures = self.inner.failures.lock();
+            failures.retain(|tid, _| !self.inner.session_db.is_session_deleted(tid));
             for (tid, f) in failures.iter() {
                 combined.insert(tid.clone(), (f.failed_write_count, f.dropped_event_count));
             }
@@ -325,8 +339,12 @@ impl ThreadJournal {
         }
     }
 
-    /// Replays journal events strictly after `after_seq`, or records a journal failure and
-    /// returns the authoritative full snapshot when untrusted, out-of-range, gapped, or corrupt.
+    /// Replays journal events strictly after `after_seq`, or returns the authoritative full
+    /// snapshot when untrusted, out-of-range, gapped, or corrupt.
+    ///
+    /// Reads failure state, `tail_seq`, and events in `(after_seq, tail_seq]` from a single
+    /// consistent SQLite snapshot so concurrent appends never trigger false-positive tail
+    /// mismatches or poison `thread_journal_failures`.
     pub async fn replay_or_fallback(
         &self,
         thread_id: &str,
@@ -334,7 +352,65 @@ impl ThreadJournal {
     ) -> Result<ThreadJournalReplayOutcome> {
         self.wait_for_idle(thread_id).await;
 
-        let initial_health = self.get_health(thread_id)?;
+        let crate::session_db::ThreadJournalReplaySnapshot {
+            is_deleted,
+            failure: persisted_failure,
+            tail_seq,
+            events: events_res,
+        } = self
+            .inner
+            .session_db
+            .read_thread_journal_replay_snapshot(thread_id, after_seq)?;
+
+        if is_deleted {
+            self.inner.failures.lock().remove(thread_id);
+        }
+
+        let mem_failure = if is_deleted {
+            None
+        } else {
+            let mut failures = self.inner.failures.lock();
+            if let Some(p) = persisted_failure {
+                let state = FailureState {
+                    failed_write_count: p.failed_write_count,
+                    dropped_event_count: p.dropped_event_count,
+                    last_failure_at: p.last_failure_at,
+                    last_failure_message: p.last_failure_message,
+                };
+                failures.insert(thread_id.to_string(), state.clone());
+                Some(state)
+            } else {
+                failures.get(thread_id).cloned()
+            }
+        };
+
+        let (pending_event_count, pending_thread_count) = {
+            let queues = self.inner.queues.lock();
+            let count = queues
+                .get(thread_id)
+                .map(|q| q.pending.len() + q.in_flight_count)
+                .unwrap_or(0);
+            (count, queues.len())
+        };
+
+        let initial_health = ThreadJournalHealth {
+            trusted: mem_failure.is_none(),
+            snapshot_required: mem_failure.is_some(),
+            failed_write_count: mem_failure
+                .as_ref()
+                .map(|f| f.failed_write_count)
+                .unwrap_or(0),
+            dropped_event_count: mem_failure
+                .as_ref()
+                .map(|f| f.dropped_event_count)
+                .unwrap_or(0),
+            pending_event_count,
+            pending_thread_count,
+            last_failure_at: mem_failure.as_ref().map(|f| f.last_failure_at.clone()),
+            last_failure_message: mem_failure.as_ref().map(|f| f.last_failure_message.clone()),
+            tail_seq,
+        };
+
         if !initial_health.trusted {
             let fallback = self.load_fallback_snapshot(thread_id)?;
             return Ok(ThreadJournalReplayOutcome {
@@ -344,31 +420,20 @@ impl ThreadJournal {
             });
         }
 
-        if after_seq > initial_health.tail_seq {
-            record_failure(
-                &self.inner,
-                thread_id,
-                0,
-                &format!(
-                    "Requested afterSeq {} exceeds journal tailSeq {}",
-                    after_seq, initial_health.tail_seq
-                ),
-            )
-            .await;
-            let health = self.get_health(thread_id)?;
+        if after_seq > tail_seq {
+            // An out-of-range client cursor requires a snapshot fallback for THIS caller,
+            // without poisoning server-side `thread_journal_failures` for healthy threads.
+            let mut caller_health = initial_health;
+            caller_health.snapshot_required = true;
             let fallback = self.load_fallback_snapshot(thread_id)?;
             return Ok(ThreadJournalReplayOutcome {
-                health,
+                health: caller_health,
                 events: Vec::new(),
                 fallback_snapshot: fallback,
             });
         }
 
-        let events = match self
-            .inner
-            .session_db
-            .list_thread_journal_events(thread_id, after_seq, None)
-        {
+        let events = match events_res.unwrap_or_else(|| Ok(Vec::new())) {
             Ok(evts) => evts,
             Err(err) => {
                 record_failure(
@@ -388,7 +453,7 @@ impl ThreadJournal {
             }
         };
 
-        // Verify strictly contiguous sequence `after_seq + 1 ..= tail_seq`.
+        // Verify strictly contiguous sequence `after_seq + 1 ..= tail_seq` within the snapshot.
         let mut expected_seq = after_seq + 1;
         let mut gap_message: Option<String> = None;
         for ev in &events {
@@ -401,10 +466,10 @@ impl ThreadJournal {
             }
             expected_seq += 1;
         }
-        if gap_message.is_none() && expected_seq - 1 != initial_health.tail_seq {
+        if gap_message.is_none() && expected_seq - 1 != tail_seq {
             gap_message = Some(format!(
                 "Journal tail mismatch on thread {thread_id}: expected final seq {}, got {}",
-                initial_health.tail_seq,
+                tail_seq,
                 expected_seq - 1
             ));
         }
@@ -435,6 +500,10 @@ impl ThreadJournal {
     }
 
     fn load_or_cache_failure(&self, thread_id: &str) -> Result<Option<FailureState>> {
+        if self.inner.session_db.is_session_deleted(thread_id) {
+            self.inner.failures.lock().remove(thread_id);
+            return Ok(None);
+        }
         if let Some(mem) = self.inner.failures.lock().get(thread_id).cloned() {
             return Ok(Some(mem));
         }
@@ -528,9 +597,14 @@ async fn record_failure(
     dropped_count: u64,
     message: &str,
 ) {
-    let previous = {
-        let mem = inner.failures.lock().get(thread_id).cloned();
-        match mem {
+    let _write_guard = inner.failure_write_lock.lock().await;
+    if inner.session_db.is_session_deleted(thread_id) {
+        inner.failures.lock().remove(thread_id);
+        return;
+    }
+    let next = {
+        let mut failures = inner.failures.lock();
+        let previous = match failures.get(thread_id).cloned() {
             Some(m) => Some(m),
             None => inner
                 .session_db
@@ -543,24 +617,21 @@ async fn record_failure(
                     last_failure_at: p.last_failure_at,
                     last_failure_message: p.last_failure_message,
                 }),
-        }
-    };
+        };
 
-    let next = FailureState {
-        failed_write_count: previous.as_ref().map(|p| p.failed_write_count).unwrap_or(0) + 1,
-        dropped_event_count: previous
-            .as_ref()
-            .map(|p| p.dropped_event_count)
-            .unwrap_or(0)
-            + dropped_count,
-        last_failure_at: now_iso(),
-        last_failure_message: message.to_string(),
+        let next = FailureState {
+            failed_write_count: previous.as_ref().map(|p| p.failed_write_count).unwrap_or(0) + 1,
+            dropped_event_count: previous
+                .as_ref()
+                .map(|p| p.dropped_event_count)
+                .unwrap_or(0)
+                + dropped_count,
+            last_failure_at: now_iso(),
+            last_failure_message: message.to_string(),
+        };
+        failures.insert(thread_id.to_string(), next.clone());
+        next
     };
-
-    inner
-        .failures
-        .lock()
-        .insert(thread_id.to_string(), next.clone());
 
     let persisted = PersistedThreadJournalFailure {
         thread_id: thread_id.to_string(),

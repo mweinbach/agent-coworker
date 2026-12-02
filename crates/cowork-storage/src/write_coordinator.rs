@@ -1,13 +1,15 @@
 use std::collections::HashSet;
 use std::fs;
 use std::future::Future;
+use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) use cowork_config::now_iso;
+use cowork_config::{FileLockOptions, with_file_lock};
 use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -142,7 +144,9 @@ impl SessionDbWriteCoordinator {
             match create_lock_dir(&self.lock_dir) {
                 Ok(()) => {
                     if let Err(err) = write_owner_metadata(&self.owner_file_path, &owner) {
-                        let _ = fs::remove_dir_all(&self.lock_dir);
+                        // Only remove an empty directory so we can never clobber another writer's
+                        // populated lock directory if a race ever occurred.
+                        let _ = fs::remove_dir(&self.lock_dir);
                         return Err(err);
                     }
 
@@ -161,10 +165,20 @@ impl SessionDbWriteCoordinator {
                     });
                 }
                 Err(err) if is_contention_io_error(&err) => {
-                    if err.kind() == std::io::ErrorKind::AlreadyExists && self.cleanup_stale_lock()
-                    {
-                        stale_recoveries += 1;
-                        continue;
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        match self.try_recover_stale_lock(operation).await? {
+                            StaleRecoveryOutcome::Acquired(handle) => {
+                                stale_recoveries += 1;
+                                let waited_ms = started.elapsed().as_millis() as u64;
+                                self.record_wait(waited_ms, stale_recoveries);
+                                return Ok(handle);
+                            }
+                            StaleRecoveryOutcome::Cleared => {
+                                stale_recoveries += 1;
+                                continue;
+                            }
+                            StaleRecoveryOutcome::NotStale => {}
+                        }
                     }
 
                     let waited_ms = started.elapsed().as_millis() as u64;
@@ -197,28 +211,114 @@ impl SessionDbWriteCoordinator {
         }
     }
 
-    fn cleanup_stale_lock(&self) -> bool {
+    /// Serializes stale-lock inspection and takeover across processes using `with_file_lock`
+    /// so two contending processes can never both observe a dead lock and have the slower one
+    /// delete the winner's newly created live lock directory.
+    async fn try_recover_stale_lock(&self, operation: &str) -> Result<StaleRecoveryOutcome> {
+        // Fast path: avoid opening a recovery lock file on ordinary live-owner contention.
         if let Some(owner) = read_owner_metadata(&self.owner_file_path) {
-            // A stalled heartbeat is NOT proof that a live writer released its lock!
             if process_alive(owner.pid) {
-                return false;
+                return Ok(StaleRecoveryOutcome::NotStale);
             }
-            let _ = fs::remove_dir_all(&self.lock_dir);
-            return true;
+        } else if let Ok(meta) = fs::metadata(&self.lock_dir)
+            && let Ok(modified) = meta.modified()
+            && let Ok(age) = SystemTime::now().duration_since(modified)
+            && (age.as_millis() as u64) < self.stale_lock_ms
+        {
+            return Ok(StaleRecoveryOutcome::NotStale);
         }
 
-        match fs::metadata(&self.lock_dir) {
-            Ok(meta) => {
-                if let Ok(modified) = meta.modified()
-                    && let Ok(age) = SystemTime::now().duration_since(modified)
-                    && age.as_millis() as u64 >= self.stale_lock_ms
-                {
-                    let _ = fs::remove_dir_all(&self.lock_dir);
-                    return true;
+        let recovery_target = self.lock_root_dir.join("session-db-write.recovery");
+        let lock_dir = self.lock_dir.clone();
+        let owner_file_path = self.owner_file_path.clone();
+        let stale_lock_ms = self.stale_lock_ms;
+        let operation_owned = operation.to_string();
+
+        let lock_res = with_file_lock(
+            &recovery_target,
+            || async {
+                let is_stale = if let Some(owner) = read_owner_metadata(&owner_file_path) {
+                    // A stalled heartbeat is NOT proof that a live writer released its lock!
+                    !process_alive(owner.pid)
+                } else {
+                    match fs::metadata(&lock_dir) {
+                        Ok(meta) => meta
+                            .modified()
+                            .ok()
+                            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                            .is_some_and(|age| {
+                                age.as_millis() as u64 >= stale_lock_ms
+                                    && read_owner_metadata(&owner_file_path).is_none()
+                            }),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok::<_, StorageError>(None);
+                        }
+                        Err(_) => false,
+                    }
+                };
+
+                if !is_stale {
+                    return Ok(None);
                 }
-                false
+
+                // Atomically move the stale lock directory out of the way before removing it so
+                // deletion cannot race with another writer creating a fresh `lock_dir`.
+                let trash_dir = lock_dir.with_extension(format!("stale.{}", Uuid::new_v4()));
+                match fs::rename(&lock_dir, &trash_dir) {
+                    Ok(()) => {
+                        let _ = fs::remove_dir_all(&trash_dir);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        // Fallback if rename fails on a non-empty dir on some FS: re-verify dead
+                        // before removing.
+                        if let Some(owner) = read_owner_metadata(&owner_file_path)
+                            && process_alive(owner.pid)
+                        {
+                            return Ok(None);
+                        }
+                        let _ = fs::remove_dir_all(&lock_dir);
+                    }
+                }
+
+                // Attempt to claim the freshly freed lock dir while still holding the recovery
+                // mutex so a second recovering process sees our live `owner.json` immediately.
+                let new_owner = make_owner_metadata(&operation_owned);
+                match create_lock_dir(&lock_dir) {
+                    Ok(()) => {
+                        if let Err(err) = write_owner_metadata(&owner_file_path, &new_owner) {
+                            let _ = fs::remove_dir(&lock_dir);
+                            return Err(err);
+                        }
+                        Ok(Some(Some(new_owner)))
+                    }
+                    Err(err) if is_contention_io_error(&err) => Ok(Some(None)),
+                    Err(err) => Err(StorageError::Io(err)),
+                }
+            },
+            FileLockOptions {
+                acquire_timeout_ms: Some(self.acquire_timeout_ms.clamp(50, 5_000)),
+                retry_delay_ms: Some(self.retry_delay_ms.min(25)),
+                lock_root: Some(self.lock_root_dir.join("files")),
+            },
+        )
+        .await;
+
+        match lock_res {
+            Ok(Some(Some(owner))) => {
+                let owner = Arc::new(SyncMutex::new(Some(owner)));
+                let heartbeat = self.spawn_heartbeat(Arc::clone(&owner));
+                Ok(StaleRecoveryOutcome::Acquired(AcquiredLockHandle {
+                    lock_dir: self.lock_dir.clone(),
+                    owner_file_path: self.owner_file_path.clone(),
+                    owner,
+                    heartbeat,
+                }))
             }
-            Err(_) => true,
+            Ok(Some(None)) => Ok(StaleRecoveryOutcome::Cleared),
+            Ok(None) | Err(_) => Ok(StaleRecoveryOutcome::NotStale),
         }
     }
 
@@ -247,6 +347,12 @@ impl SessionDbWriteCoordinator {
     }
 }
 
+enum StaleRecoveryOutcome {
+    Acquired(AcquiredLockHandle),
+    Cleared,
+    NotStale,
+}
+
 struct AcquiredLockHandle {
     lock_dir: PathBuf,
     owner_file_path: PathBuf,
@@ -261,12 +367,23 @@ impl Drop for AcquiredLockHandle {
         let Some(owner) = self.owner.lock().take() else {
             return;
         };
-        let live_owner = read_owner_metadata(&self.owner_file_path);
-        let should_remove = match live_owner {
-            None => true,
-            Some(live) => live.owner_id == owner.owner_id,
+        // Only remove `lock_dir` if `owner.json` is present and matches OUR exact `owner_id`.
+        // If `owner.json` is missing (e.g., a racing winner created `lock_dir` and has not yet
+        // finished writing its `owner.json`) or names another owner, NEVER delete `lock_dir`.
+        let Some(live) = read_owner_metadata(&self.owner_file_path) else {
+            return;
         };
-        if should_remove {
+        if live.owner_id != owner.owner_id {
+            return;
+        }
+        let release_dir = self
+            .lock_dir
+            .with_extension(format!("release.{}", Uuid::new_v4()));
+        if fs::rename(&self.lock_dir, &release_dir).is_ok() {
+            let _ = fs::remove_dir_all(&release_dir);
+        } else if read_owner_metadata(&self.owner_file_path)
+            .is_some_and(|cur| cur.owner_id == owner.owner_id)
+        {
             let _ = fs::remove_dir_all(&self.lock_dir);
         }
     }
@@ -299,7 +416,33 @@ fn make_owner_metadata(operation: &str) -> LockOwnerMetadata {
 
 fn write_owner_metadata(owner_path: &Path, owner: &LockOwnerMetadata) -> Result<()> {
     let payload = format!("{}\n", serde_json::to_string_pretty(owner)?);
-    fs::write(owner_path, payload)?;
+    let parent = owner_path
+        .parent()
+        .ok_or_else(|| StorageError::InvalidPath("owner.json has no parent directory".into()))?;
+    // Write to a sibling temp file with 0o600 and atomically rename into place. This guarantees:
+    // 1. Readers never observe a truncated 0-byte or partial `owner.json` during heartbeats.
+    // 2. Adding/renaming an entry inside `lock_dir` refreshes `lock_dir`'s mtime on POSIX.
+    // 3. We do NOT recreate `lock_dir` if it was already removed.
+    let tmp_path = parent.join(format!(".owner.{}.tmp", Uuid::new_v4().simple()));
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = open_opts.open(&tmp_path)?;
+    if let Err(err) = file
+        .write_all(payload.as_bytes())
+        .and_then(|()| file.flush())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(file);
+    harden_private_file(&tmp_path);
+    if let Err(err) = fs::rename(&tmp_path, owner_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     harden_private_file(owner_path);
     Ok(())
 }

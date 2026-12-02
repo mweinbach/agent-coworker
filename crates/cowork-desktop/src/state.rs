@@ -12204,6 +12204,14 @@ impl AppState {
             .values()
             .map(|pending| pending.thread_id.clone())
             .collect();
+        // Likewise a chat whose new section is still unacknowledged keeps its local section:
+        // a list read before the upsert lands still shows the old one, and taking it would make
+        // the acknowledgement think the user moved the chat and skip its `thread/section/set`.
+        let section_creating_thread_ids: HashSet<String> = self
+            .pending_section_create_by_rpc_id
+            .values()
+            .map(|pending| pending.thread_id.clone())
+            .collect();
         self.threads.retain(|thread| {
             if thread.draft
                 || thread.source_task_id.is_some()
@@ -12318,6 +12326,11 @@ impl AppState {
                 record.project_id = existing.project_id.clone();
                 record.section_id = existing.section_id.clone();
             }
+            if section_creating_thread_ids.contains(id)
+                && let Some(existing) = self.threads.iter().find(|thread| thread.id == id)
+            {
+                record.section_id = existing.section_id.clone();
+            }
             if is_archived {
                 archived.push(ArchivedThreadSummary {
                     id: id.to_string(),
@@ -12342,8 +12355,22 @@ impl AppState {
         });
         self.archived_threads.extend(archived);
         if let Some(sections) = payload.get("sections").and_then(Value::as_array) {
-            self.thread_sections
-                .retain(|section| section.project_id != response_project_id);
+            // Sections still awaiting their upsert acknowledgement are not in a list read
+            // before it; keep them unless the server already lists them.
+            let pending_section_ids: HashSet<&str> = self
+                .pending_section_create_by_rpc_id
+                .values()
+                .map(|pending| pending.section_id.as_str())
+                .collect();
+            let listed_section_ids: HashSet<&str> = sections
+                .iter()
+                .filter_map(|section| section.get("id").and_then(Value::as_str))
+                .collect();
+            self.thread_sections.retain(|section| {
+                section.project_id != response_project_id
+                    || (pending_section_ids.contains(section.id.as_str())
+                        && !listed_section_ids.contains(section.id.as_str()))
+            });
             for section in sections {
                 let Some(id) = section.get("id").and_then(Value::as_str) else {
                     continue;
@@ -27765,6 +27792,116 @@ mod tests {
         assert!(section_requests_since(&state, after_move).is_empty());
         let thread = state.threads.iter().find(|t| t.id == "th-1").unwrap();
         assert_eq!(thread.section_id.as_deref(), Some("section-old"));
+    }
+
+    /// Creates section "Later" for `th-1`, then applies a `thread/list` the server built before
+    /// the upsert: it still places the chat in `section-old` and does not list the new section.
+    /// Returns the upsert request id and the new section id.
+    fn create_section_then_apply_stale_list(state: &mut AppState) -> (u64, String) {
+        let before = state.services.emitted_ws_commands.len();
+        state.dispatch(Action::Chat(ChatAction::CreateThreadSection {
+            thread_id: "th-1".to_string(),
+            name: "Later".to_string(),
+        }));
+        let (upsert_id, _, params) = section_requests_since(state, before)
+            .into_iter()
+            .find(|(_, method, _)| method == "thread/section/upsert")
+            .expect("expected thread/section/upsert");
+        let section_id = params["sectionId"].as_str().unwrap().to_string();
+        state.apply_ws_response(
+            "ws-1",
+            9_001,
+            "thread/list",
+            Ok(json!({
+                "projectId": "ws-1",
+                "threads": [{ "id": "th-1", "title": "Test", "sectionId": "section-old" }],
+                "sections": [{ "id": "section-old", "projectId": "ws-1", "name": "Old", "position": 0 }],
+            })),
+        );
+        (upsert_id, section_id)
+    }
+
+    #[test]
+    fn create_thread_section_survives_stale_thread_list_before_acknowledgement() {
+        let mut state = state_with_sectioned_thread();
+        let (upsert_id, section_id) = create_section_then_apply_stale_list(&mut state);
+
+        let thread = state.threads.iter().find(|t| t.id == "th-1").unwrap();
+        assert_eq!(thread.section_id.as_deref(), Some(section_id.as_str()));
+        assert!(state.thread_sections.iter().any(|s| s.id == section_id));
+        assert!(state.thread_sections.iter().any(|s| s.id == "section-old"));
+
+        let after_list = state.services.emitted_ws_commands.len();
+        state.apply_ws_response(
+            "ws-1",
+            upsert_id,
+            "thread/section/upsert",
+            Ok(json!({ "section": { "id": section_id } })),
+        );
+
+        let sent = section_requests_since(&state, after_list);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].1, "thread/section/set");
+        assert_eq!(sent[0].2["threadId"], "th-1");
+        assert_eq!(sent[0].2["sectionId"], section_id.as_str());
+        let thread = state.threads.iter().find(|t| t.id == "th-1").unwrap();
+        assert_eq!(thread.section_id.as_deref(), Some(section_id.as_str()));
+
+        // Once acknowledged, the server's lists are authoritative again.
+        state.apply_ws_response(
+            "ws-1",
+            9_002,
+            "thread/list",
+            Ok(json!({
+                "projectId": "ws-1",
+                "threads": [{ "id": "th-1", "title": "Test", "sectionId": "section-old" }],
+                "sections": [{ "id": "section-old", "projectId": "ws-1", "name": "Old", "position": 0 }],
+            })),
+        );
+        let thread = state.threads.iter().find(|t| t.id == "th-1").unwrap();
+        assert_eq!(thread.section_id.as_deref(), Some("section-old"));
+        assert!(!state.thread_sections.iter().any(|s| s.id == section_id));
+    }
+
+    #[test]
+    fn create_thread_section_skips_assignment_when_chat_moved_after_stale_thread_list() {
+        let mut state = state_with_sectioned_thread();
+        let (upsert_id, _) = create_section_then_apply_stale_list(&mut state);
+        state.dispatch(Action::Chat(ChatAction::SetThreadSection {
+            thread_id: "th-1".to_string(),
+            section_id: None,
+        }));
+
+        let after_move = state.services.emitted_ws_commands.len();
+        state.apply_ws_response("ws-1", upsert_id, "thread/section/upsert", Ok(json!({})));
+
+        assert!(section_requests_since(&state, after_move).is_empty());
+        let thread = state.threads.iter().find(|t| t.id == "th-1").unwrap();
+        assert_eq!(thread.section_id, None);
+    }
+
+    #[test]
+    fn create_thread_section_failure_after_stale_thread_list_restores_previous_section() {
+        let mut state = state_with_sectioned_thread();
+        let (upsert_id, section_id) = create_section_then_apply_stale_list(&mut state);
+
+        let after_list = state.services.emitted_ws_commands.len();
+        state.apply_ws_response(
+            "ws-1",
+            upsert_id,
+            "thread/section/upsert",
+            Err(WsRpcError {
+                code: -32602,
+                message: "invalid section".to_string(),
+                data: None,
+            }),
+        );
+
+        assert!(section_requests_since(&state, after_list).is_empty());
+        assert!(!state.thread_sections.iter().any(|s| s.id == section_id));
+        let thread = state.threads.iter().find(|t| t.id == "th-1").unwrap();
+        assert_eq!(thread.section_id.as_deref(), Some("section-old"));
+        assert!(state.pending_section_create_by_rpc_id.is_empty());
     }
 
     #[test]

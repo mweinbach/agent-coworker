@@ -110,6 +110,7 @@ impl WorkspaceProtectedPathsCache {
 
     /// A cache that answers from a plain walk, without caching the root, when the OS takes
     /// longer than `timeout` to start watching it.
+    /// A zero `timeout` never watches: every query is a plain walk.
     pub fn with_watch_attach_timeout(timeout: Duration) -> Self {
         Self {
             watch_attach_timeout: Some(timeout),
@@ -289,6 +290,11 @@ impl WorkspaceProtectedPathsCache {
         let Some(timeout) = self.watch_attach_timeout else {
             return attach(canonical_root);
         };
+        // Nothing can be waited for in zero time. Starting the attach anyway would leave it to
+        // the scheduler whether a quick one is already done when its result is read.
+        if timeout.is_zero() {
+            return None;
+        }
         if self.pending_watch_attaches.load(Ordering::Acquire) >= MAX_PENDING_WATCH_ATTACHES {
             return None;
         }

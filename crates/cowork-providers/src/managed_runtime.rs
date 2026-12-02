@@ -863,13 +863,68 @@ fn absolute_perl_library_path(value: &str) -> Option<String> {
     std::env::join_paths(kept).ok()?.into_string().ok()
 }
 
+/// Environment variables that list directories the dynamic loader searches for libraries, on
+/// Linux (`LD_`) and macOS (`DYLD_`). A relative or empty entry is looked up from the working
+/// directory of every process the runtime starts, which is the workspace.
+const LOADER_SEARCH_PATH_ENV_VARS: [&str; 7] = [
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH",
+    "DYLD_VERSIONED_LIBRARY_PATH",
+    "DYLD_VERSIONED_FRAMEWORK_PATH",
+];
+
+/// Environment variables that name libraries the dynamic loader puts into every process before
+/// its own code runs. `LD_PRELOAD=./hook.so` loads a file the repository supplies into the
+/// managed runtime itself and into each command it runs, approved or not.
+const LOADER_PRELOAD_ENV_VARS: [&str; 3] = ["LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES"];
+
+/// What a runtime inherits of a dynamic-loader variable: the entries that do not depend on the
+/// working directory. `None` means the variable is not one of them and is inherited as it is;
+/// `Some(None)` means nothing is left and it is dropped.
+///
+/// An absolute entry is the user's own choice and is kept. In `LD_PRELOAD` and `LD_AUDIT` a name
+/// without a slash is kept too: the Linux loader looks it up in its library directories, never
+/// in the working directory, once the relative search-path entries are gone. macOS reads a
+/// slashless `DYLD_INSERT_LIBRARIES` entry from the working directory, so it goes.
+///
+/// Windows has none of these variables and uses `:` in every path, so values are left alone.
+fn workspace_independent_loader_value(name: &str, value: &str) -> Option<Option<String>> {
+    if cfg!(windows) {
+        return None;
+    }
+    let is = |names: &[&str]| names.iter().any(|known| name.eq_ignore_ascii_case(known));
+    let kept: Vec<&str> = if is(&LOADER_SEARCH_PATH_ENV_VARS) {
+        value
+            .split(':')
+            .filter(|entry| entry.starts_with('/'))
+            .collect()
+    } else if is(&LOADER_PRELOAD_ENV_VARS) {
+        let slashless_is_safe = !name.eq_ignore_ascii_case("DYLD_INSERT_LIBRARIES");
+        value
+            // glibc separates `LD_PRELOAD` entries with spaces as well as colons.
+            .split(|c: char| c == ':' || (slashless_is_safe && c.is_ascii_whitespace()))
+            .filter(|entry| {
+                entry.starts_with('/')
+                    || (slashless_is_safe && !entry.is_empty() && !entry.contains('/'))
+            })
+            .collect()
+    } else {
+        return None;
+    };
+    Some((!kept.is_empty()).then(|| kept.join(":")))
+}
+
 /// Builds a stripped, isolated child environment for a Cowork-managed provider runtime:
 /// creates `<cowork_home>/auth/<provider_dir>` with `0700` permissions, removes any variable
 /// matching `strip_prefixes` or ambient provider credentials (case-insensitive) plus
 /// `COWORK_DESKTOP_PARENT_MANAGED`, [`SHELL_PATH_REDIRECT_ENV_VARS`],
 /// [`UTILITY_OPTION_ENV_VARS`], [`SHELL_STARTUP_FILE_ENV_VARS`], [`PERL_OPTION_ENV_VARS`] and a
-/// relative `ZDOTDIR`, keeps only the absolute entries of [`PERL_LIBRARY_PATH_ENV_VARS`], and
-/// inserts `set_vars`.
+/// relative `ZDOTDIR`, keeps only the absolute entries of [`PERL_LIBRARY_PATH_ENV_VARS`] and the
+/// working-directory-independent entries of [`LOADER_SEARCH_PATH_ENV_VARS`] and
+/// [`LOADER_PRELOAD_ENV_VARS`], and inserts `set_vars`.
 pub fn build_isolated_runtime_env(
     cowork_home: &Path,
     provider_auth_dir: &str,
@@ -905,6 +960,12 @@ pub fn build_isolated_runtime_env(
             .any(|name| k.eq_ignore_ascii_case(name))
         {
             if let Some(kept) = absolute_perl_library_path(v) {
+                spawn_env.insert(k.clone(), kept);
+            }
+            continue;
+        }
+        if let Some(kept) = workspace_independent_loader_value(k, v) {
+            if let Some(kept) = kept {
                 spawn_env.insert(k.clone(), kept);
             }
             continue;
@@ -1132,6 +1193,80 @@ mod isolated_env_tests {
             env.get("PERL_LOCAL_LIB_ROOT").map(String::as_str),
             Some("perl5")
         );
+    }
+
+    /// `LD_PRELOAD=./hook.so` inherited by a runtime that starts in the workspace loads the
+    /// repository's file into the runtime and into every command it runs, before their own code.
+    #[cfg(unix)]
+    #[test]
+    fn isolated_runtime_env_drops_loader_hooks_the_workspace_could_supply() {
+        let home = tempfile::tempdir().unwrap();
+        let inherit = |name: &str, value: &str| {
+            let parent = HashMap::from([
+                (name.to_owned(), value.to_owned()),
+                ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ]);
+            let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+            assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+            env.get(name).cloned()
+        };
+        for (name, value) in [
+            ("LD_PRELOAD", "./hook.so"),
+            ("LD_PRELOAD", "build/hook.so"),
+            ("ld_preload", "./hook.so"),
+            ("LD_AUDIT", "./audit.so"),
+            ("DYLD_INSERT_LIBRARIES", "./hook.dylib"),
+            // macOS reads a slashless entry from the working directory.
+            ("DYLD_INSERT_LIBRARIES", "hook.dylib"),
+            ("LD_LIBRARY_PATH", "."),
+            ("LD_LIBRARY_PATH", "lib"),
+            // An empty entry means the working directory.
+            ("LD_LIBRARY_PATH", ":"),
+            ("DYLD_LIBRARY_PATH", "lib"),
+            ("DYLD_FRAMEWORK_PATH", "Frameworks"),
+            ("DYLD_FALLBACK_LIBRARY_PATH", "./lib"),
+        ] {
+            assert_eq!(inherit(name, value), None, "{name}={value}");
+        }
+
+        // The user's own absolute entries stay, in order, and so does a preload named without a
+        // slash, which Linux finds in its library directories.
+        for (name, value, kept) in [
+            (
+                "LD_PRELOAD",
+                "/usr/lib/libjemalloc.so.2",
+                "/usr/lib/libjemalloc.so.2",
+            ),
+            ("LD_PRELOAD", "libjemalloc.so.2", "libjemalloc.so.2"),
+            (
+                "LD_PRELOAD",
+                "./hook.so /opt/a.so libb.so:lib/c.so",
+                "/opt/a.so:libb.so",
+            ),
+            (
+                "LD_LIBRARY_PATH",
+                "lib:/opt/lib::./x:/usr/local/lib",
+                "/opt/lib:/usr/local/lib",
+            ),
+            (
+                "DYLD_INSERT_LIBRARIES",
+                "hook.dylib:/opt/lib/a.dylib",
+                "/opt/lib/a.dylib",
+            ),
+            (
+                "DYLD_LIBRARY_PATH",
+                "/opt/homebrew/lib",
+                "/opt/homebrew/lib",
+            ),
+        ] {
+            assert_eq!(
+                inherit(name, value).as_deref(),
+                Some(kept),
+                "{name}={value}"
+            );
+        }
+        // A variable the loader does not load code from is not touched.
+        assert_eq!(inherit("LD_BIND_NOW", "1").as_deref(), Some("1"));
     }
 
     /// The shell validator approves `rg needle file` and `grep needle file` by their words. A

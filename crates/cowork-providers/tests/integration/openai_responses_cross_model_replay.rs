@@ -474,26 +474,41 @@ async fn replay_tool_pair(provider: &str, model: &str, tool_id: &str) -> (Value,
 
 #[tokio::test]
 async fn cross_model_normalized_tool_call_id_is_applied_to_its_result() {
-    // Trailing `_` on the call part is trimmed by cross-model normalization; the result must
-    // follow the same normalized id instead of keeping `call_abc_`.
-    let (call, output) = replay_tool_pair("openai", "gpt-5.4", "call_abc_|fc_abc").await;
-    assert_eq!(call["call_id"], "call_abc");
+    // Invalid characters on the call part are sanitized by cross-model normalization; the result
+    // must follow the same normalized id instead of keeping the unsanitized value.
+    let (call, output) = replay_tool_pair("openai", "gpt-5.4", "call.abc|fc_abc").await;
+    let call_id = call["call_id"].as_str().expect("call_id");
+    assert!(call_id.starts_with("call_abc_"));
+    assert!(call_id.len() <= 64);
     assert!(call.get("id").is_none(), "fc_ item id stripped cross-model");
-    assert_eq!(output["call_id"], "call_abc");
+    assert_eq!(output["call_id"], call_id);
 }
 
 #[tokio::test]
 async fn sanitized_and_truncated_tool_call_id_is_applied_to_its_result() {
-    // Foreign-provider history: invalid characters become `_`, the call part is truncated to
-    // 64 chars (then trailing `_` trimmed), and the item part gains an `fc_` prefix.
-    let long_call = format!("call.{}", "x".repeat(70));
-    let raw_id = format!("{long_call}|item:1");
-    let (call, output) = replay_tool_pair("azure", "gpt-5.5", &raw_id).await;
-    let expected_call = format!("call_{}", "x".repeat(59));
-    assert_eq!(expected_call.len(), 64);
-    assert_eq!(call["call_id"], expected_call.as_str());
-    assert_eq!(call["id"], "fc_item_1");
-    assert_eq!(output["call_id"], expected_call.as_str());
+    // Foreign-provider history: invalid characters become `_`, overlong call parts are bounded to
+    // <= 64 chars with a deterministic collision-free hash suffix, and the item part gains an `fc_`
+    // prefix with a deterministic hash suffix.
+    let long_call_a = format!("call.{}0001", "x".repeat(70));
+    let long_call_b = format!("call.{}0002", "x".repeat(70));
+    let raw_id_a = format!("{long_call_a}|item:1");
+    let raw_id_b = format!("{long_call_b}|item:1");
+    let (call_a, output_a) = replay_tool_pair("azure", "gpt-5.5", &raw_id_a).await;
+    let (call_b, output_b) = replay_tool_pair("azure", "gpt-5.5", &raw_id_b).await;
+
+    let call_id_a = call_a["call_id"].as_str().expect("call_id_a");
+    let call_id_b = call_b["call_id"].as_str().expect("call_id_b");
+    let item_id_a = call_a["id"].as_str().expect("item_id_a");
+    assert!(call_id_a.len() <= 64 && !call_id_a.is_empty());
+    assert!(call_id_b.len() <= 64 && !call_id_b.is_empty());
+    assert_ne!(
+        call_id_a, call_id_b,
+        "distinct >64-char tool IDs must not collide after truncation"
+    );
+    assert!(item_id_a.starts_with("fc_item_1_"));
+    assert!(item_id_a.len() <= 64);
+    assert_eq!(output_a["call_id"], call_id_a);
+    assert_eq!(output_b["call_id"], call_id_b);
 }
 
 #[tokio::test]

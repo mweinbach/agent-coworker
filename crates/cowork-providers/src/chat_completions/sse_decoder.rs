@@ -168,11 +168,13 @@ pub struct ChatCompletionsStreamAccumulator {
     model_id: String,
     turn_id: String,
     think_stream_id: String,
+    thinking_segment_index: usize,
     split_inline_think: bool,
     think_state: ThinkTagSplitState,
     thinking_started: bool,
     thinking_closed: bool,
     thinking_text: String,
+    current_thinking_text: String,
     thinking_field: Option<&'static str>,
     reasoning_details: Vec<Value>,
     /// Text segments, split whenever a tool call interrupts the text stream.
@@ -225,11 +227,13 @@ impl ChatCompletionsStreamAccumulator {
             model_id,
             turn_id,
             think_stream_id,
+            thinking_segment_index: 0,
             split_inline_think,
             think_state: ThinkTagSplitState::default(),
             thinking_started: false,
             thinking_closed: false,
             thinking_text: String::new(),
+            current_thinking_text: String::new(),
             thinking_field: None,
             reasoning_details: Vec::new(),
             text_segments: Vec::new(),
@@ -250,8 +254,16 @@ impl ChatCompletionsStreamAccumulator {
         if delta.is_empty() {
             return;
         }
-        if !self.thinking_started {
+        if !self.thinking_started || self.thinking_closed {
+            self.close_text_if_open(emit);
+            if self.thinking_closed {
+                self.thinking_segment_index += 1;
+                self.think_stream_id =
+                    format!("{}:think:{}", self.turn_id, self.thinking_segment_index);
+                self.current_thinking_text.clear();
+            }
             self.thinking_started = true;
+            self.thinking_closed = false;
             emit(StreamEvent::ThinkingStart {
                 turn_id: self.turn_id.clone(),
                 stream_id: self.think_stream_id.clone(),
@@ -259,6 +271,7 @@ impl ChatCompletionsStreamAccumulator {
             });
         }
         self.thinking_text.push_str(delta);
+        self.current_thinking_text.push_str(delta);
         emit(StreamEvent::ThinkingDelta {
             turn_id: self.turn_id.clone(),
             stream_id: self.think_stream_id.clone(),
@@ -274,7 +287,7 @@ impl ChatCompletionsStreamAccumulator {
                 turn_id: self.turn_id.clone(),
                 stream_id: self.think_stream_id.clone(),
                 mode: ReasoningStreamMode::Reasoning,
-                text: self.thinking_text.clone(),
+                text: std::mem::take(&mut self.current_thinking_text),
                 signature: None,
                 redacted: false,
             });
@@ -336,10 +349,11 @@ impl ChatCompletionsStreamAccumulator {
             .completion_tokens
             .filter(|&n| n > 0)
             .unwrap_or(self.usage.completion_tokens);
-        let total = u
-            .total_tokens
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| self.usage.total_tokens.max(prompt + completion));
+        let total = u.total_tokens.filter(|&n| n > 0).unwrap_or_else(|| {
+            self.usage
+                .total_tokens
+                .max(prompt.saturating_add(completion))
+        });
         self.usage.prompt_tokens = prompt;
         self.usage.completion_tokens = completion;
         self.usage.total_tokens = total;

@@ -24,7 +24,8 @@ use crate::chat_completions::sse_decoder::{
 };
 use crate::sse::{build_http_client, post_json_sse};
 use crate::transport::{
-    ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback, ToolDefinition,
+    ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
+    ToolDefinition, request_disables_all_tools,
 };
 
 pub use lmstudio::{
@@ -541,7 +542,7 @@ pub fn build_chat_completions_payload_with_options(
         )),
     );
 
-    if !sanitized_tools.is_empty() {
+    if !request_disables_all_tools(provider_options) && !sanitized_tools.is_empty() {
         let wire_tools: Vec<Value> = sanitized_tools
             .iter()
             .map(|t| {
@@ -765,7 +766,11 @@ impl ProviderTransport for ChatCompletionsTransport {
         let allow_ambient_env = !request.provider_options.contains_key("coworkHome");
         let api_key = self.resolve_api_key(request.api_key.as_deref(), allow_ambient_env)?;
         let endpoint = self.resolve_endpoint(request.base_url.as_deref());
-        let sanitized_tools = sanitize_tools_for_provider(self.provider, &request.tools);
+        let sanitized_tools = if request_disables_all_tools(&request.provider_options) {
+            Vec::new()
+        } else {
+            sanitize_tools_for_provider(self.provider, &request.tools)
+        };
         let wire_body = Arc::new(build_chat_completions_payload_with_options(
             &self.quirks,
             &request.model_id,
@@ -1124,5 +1129,71 @@ mod tests {
         ] {
             assert!(plain.get(key).is_none(), "unexpected {key}: {plain}");
         }
+    }
+
+    #[test]
+    fn tools_disabled_option_omits_tools_and_tool_choice() {
+        let together = ProviderQuirks::for_provider(ProviderName::Together).unwrap();
+        let tools = vec![ToolDefinition {
+            name: "bash".into(),
+            description: "run".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        }];
+        let mut opts = Map::new();
+        opts.insert(
+            crate::transport::COWORK_TOOLS_DISABLED_OPTION_KEY.into(),
+            json!(true),
+        );
+        opts.insert("toolChoice".into(), json!("required"));
+        let body = build_chat_completions_payload(&together, "m", "sys", &[], &tools, &opts);
+        assert!(body.get("tools").is_none(), "unexpected tools: {body}");
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn interleaved_think_blocks_reopen_with_fresh_stream_id_and_matching_end() {
+        let mut acc = ChatCompletionsStreamAccumulator::new(
+            ProviderName::Together,
+            "deepseek-r1".into(),
+            "t1".into(),
+            true,
+            &[],
+        );
+        let mut events = Vec::new();
+        for chunk in [
+            json!({ "choices": [{ "delta": { "content": "<think>Step 1</think>mid" } }] }),
+            json!({ "choices": [{ "delta": { "content": "<think>Step 2</think>end" }, "finish_reason": "stop" }] }),
+        ] {
+            acc.push_data_frame(&chunk.to_string(), &mut |ev| events.push(ev))
+                .unwrap();
+        }
+        acc.finalize(&mut |ev| events.push(ev)).unwrap();
+
+        let think_events: Vec<(&str, &str)> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                cowork_inference::StreamEvent::ThinkingStart { stream_id, .. } => {
+                    Some(("start", stream_id.as_str()))
+                }
+                cowork_inference::StreamEvent::ThinkingDelta { stream_id, .. } => {
+                    Some(("delta", stream_id.as_str()))
+                }
+                cowork_inference::StreamEvent::ThinkingEnd { stream_id, .. } => {
+                    Some(("end", stream_id.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            think_events,
+            vec![
+                ("start", "t1:think"),
+                ("delta", "t1:think"),
+                ("end", "t1:think"),
+                ("start", "t1:think:1"),
+                ("delta", "t1:think:1"),
+                ("end", "t1:think:1"),
+            ]
+        );
     }
 }

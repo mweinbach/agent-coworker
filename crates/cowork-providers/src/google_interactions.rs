@@ -2316,7 +2316,8 @@ struct GoogleStreamState {
     failed_status: Option<String>,
     /// `Some(status)` once the terminal `interaction.complete` event arrived (status may be empty).
     completion_status: Option<String>,
-    invalid_tool_call_names: Vec<String>,
+    invalid_tool_calls: Vec<(String, String)>,
+    had_truncated_tool_call: bool,
     raw_events: Vec<Value>,
 }
 
@@ -2333,7 +2334,8 @@ impl GoogleStreamState {
             usage: TurnUsage::default(),
             failed_status: None,
             completion_status: None,
-            invalid_tool_call_names: Vec::new(),
+            invalid_tool_calls: Vec::new(),
+            had_truncated_tool_call: false,
             raw_events: Vec::new(),
         }
     }
@@ -2394,6 +2396,21 @@ impl GoogleStreamState {
                     .or(ev.status.as_deref())
                     .unwrap_or_default();
                 self.completion_status = Some(terminal_status.to_string());
+                if is_google_length_status(terminal_status) && !self.invalid_tool_calls.is_empty() {
+                    self.had_truncated_tool_call = true;
+                    for (key, name) in self.invalid_tool_calls.drain(..) {
+                        emit(StreamEvent::ToolResult {
+                            turn_id: self.turn_id.clone(),
+                            key,
+                            name,
+                            result: json!({
+                                "error": "Tool call arguments were truncated at max_tokens."
+                            }),
+                            is_error: true,
+                            denied: false,
+                        });
+                    }
+                }
                 if let Some(inter) = ev.interaction.as_ref().and_then(Value::as_object) {
                     if let Some(id) = inter
                         .get("id")
@@ -3177,7 +3194,7 @@ impl GoogleStreamState {
                         _ => {
                             // Defer rejecting until `finish()` so token-limit truncation
                             // (`incomplete` / `max_tokens`) surfaces cleanly as `StopReason::Length`.
-                            self.invalid_tool_call_names.push(name);
+                            self.invalid_tool_calls.push((id, name));
                             return Ok(());
                         }
                     }
@@ -3383,15 +3400,15 @@ impl GoogleStreamState {
             "toolUsePromptTokenCount",
         ])
         .unwrap_or(0);
-        let prompt = input + tool_use;
-        let completion = output + thoughts.unwrap_or(0);
+        let prompt = input.saturating_add(tool_use);
+        let completion = output.saturating_add(thoughts.unwrap_or(0));
         let total = pick_u64(&[
             "total_tokens",
             "totalTokens",
             "total_token_count",
             "totalTokenCount",
         ])
-        .unwrap_or(prompt + completion);
+        .unwrap_or_else(|| prompt.saturating_add(completion));
 
         self.usage = TurnUsage {
             prompt_tokens: prompt,
@@ -3447,8 +3464,8 @@ impl GoogleStreamState {
                 "Google Interactions stream ended with unfinished content.",
             ));
         }
-        if !self.invalid_tool_call_names.is_empty() && !truncated_by_length {
-            let bad_name = &self.invalid_tool_call_names[0];
+        if !self.invalid_tool_calls.is_empty() && !truncated_by_length {
+            let bad_name = &self.invalid_tool_calls[0].1;
             return Err(ProviderTransportError::protocol(format!(
                 "Invalid JSON arguments for Google tool call \"{bad_name}\"."
             )));
@@ -3481,7 +3498,10 @@ impl GoogleStreamState {
                 "Google Interactions requires_action response has no completed tool calls.",
             ));
         }
-        let stop_reason = if has_tool_calls && self.invalid_tool_call_names.is_empty() {
+        let stop_reason = if has_tool_calls
+            && self.invalid_tool_calls.is_empty()
+            && !self.had_truncated_tool_call
+        {
             StopReason::ToolUse
         } else if truncated_by_length {
             StopReason::Length
@@ -4306,6 +4326,10 @@ mod interactions_wire_tests {
                     .iter()
                     .any(|e| matches!(e, StreamEvent::ToolCallEnd { .. }))
             );
+            assert!(events.iter().any(|e| matches!(
+                e,
+                StreamEvent::ToolResult { key, is_error: true, .. } if key == "fc_1"
+            )));
         }
 
         // 3. Malformed args on normal `completed` still fail with protocol error.

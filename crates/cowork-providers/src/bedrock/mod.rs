@@ -24,7 +24,8 @@ use uuid::Uuid;
 
 use crate::sse::build_http_client;
 use crate::transport::{
-    ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback, ToolDefinition,
+    ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
+    ToolDefinition, request_disables_all_tools,
 };
 
 pub use auth::{
@@ -502,39 +503,40 @@ struct BedrockThinkingLimits {
 /// pi-ai `adjustMaxTokensForThinking` as TS `streamSimpleBedrock` calls it: the caller's output
 /// limit (or the model cap when none was given) grows by the thinking budget, capped at the model
 /// maximum; when the result still does not exceed the budget, the budget shrinks to leave
+const BEDROCK_MIN_THINKING_BUDGET_TOKENS: u64 = 1_024;
+
 /// `MIN_ANSWER_TOKENS` for the answer (`clampThinkingBudgetToAnswerRoom`).
+/// Returns `None` when `model_max_tokens` cannot accommodate Claude's 1024-token thinking floor
+/// while leaving at least 1 token for the answer (`1024 <= budget_tokens < max_tokens`).
 fn adjust_bedrock_max_tokens_for_thinking(
     base_max_tokens: u64,
     model_max_tokens: u64,
     thinking_budget: u64,
-) -> BedrockThinkingLimits {
+) -> Option<BedrockThinkingLimits> {
+    let requested_budget = thinking_budget.max(BEDROCK_MIN_THINKING_BUDGET_TOKENS);
     let max_tokens = base_max_tokens
-        .saturating_add(thinking_budget)
+        .saturating_add(requested_budget)
         .min(model_max_tokens);
-    let thinking_budget = if max_tokens <= thinking_budget {
-        thinking_budget.min(max_tokens.saturating_sub(BEDROCK_MIN_ANSWER_TOKENS))
+    if max_tokens <= BEDROCK_MIN_THINKING_BUDGET_TOKENS {
+        return None;
+    }
+    let thinking_budget = if max_tokens <= requested_budget {
+        max_tokens
+            .saturating_sub(BEDROCK_MIN_ANSWER_TOKENS)
+            .max(BEDROCK_MIN_THINKING_BUDGET_TOKENS)
+            .min(max_tokens.saturating_sub(1))
     } else {
-        thinking_budget
+        requested_budget
     };
-    BedrockThinkingLimits {
+    Some(BedrockThinkingLimits {
         max_tokens,
         thinking_budget,
-    }
+    })
 }
 
 fn normalize_bedrock_tool_id(raw: &str) -> String {
     let (call_part, _) = split_openai_tool_call_id(raw);
-    call_part
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect()
+    cowork_inference::sanitize_tool_call_id_segment(call_part, raw, "tool", None, 64)
 }
 
 /// Bedrock Converse `image` content block for base64 image data. Used for both
@@ -773,23 +775,50 @@ pub fn build_converse_request_body(
 
     let mut wire_messages: Vec<Value> = Vec::new();
     let mut document_count = 0usize;
-    let push_user_blocks = |wire_messages: &mut Vec<Value>, blocks: Vec<Value>| {
+    let mut pending_tool_ids: Vec<String> = Vec::new();
+    let mut satisfied_tool_ids = std::collections::HashSet::new();
+    let push_role_blocks = |wire_messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>| {
         if blocks.is_empty() {
             return;
         }
         if let Some(last) = wire_messages.last_mut()
-            && last.get("role").and_then(Value::as_str) == Some("user")
+            && last.get("role").and_then(Value::as_str) == Some(role)
             && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
         {
             arr.extend(blocks);
             return;
         }
-        wire_messages.push(json!({ "role": "user", "content": blocks }));
+        wire_messages.push(json!({ "role": role, "content": blocks }));
     };
+    let flush_orphaned_tool_results =
+        |wire_messages: &mut Vec<Value>,
+         pending: &mut Vec<String>,
+         satisfied: &mut std::collections::HashSet<String>| {
+            let missing: Vec<Value> = pending
+                .drain(..)
+                .filter(|id| !satisfied.contains(id))
+                .map(|id| {
+                    json!({
+                        "toolResult": {
+                            "toolUseId": id,
+                            "content": [{ "text": "No result provided" }],
+                            "status": "error",
+                        }
+                    })
+                })
+                .collect();
+            satisfied.clear();
+            push_role_blocks(wire_messages, "user", missing);
+        };
     for msg in messages {
         match msg.role {
             MessageRole::System | MessageRole::Developer => {}
             MessageRole::User => {
+                flush_orphaned_tool_results(
+                    &mut wire_messages,
+                    &mut pending_tool_ids,
+                    &mut satisfied_tool_ids,
+                );
                 let mut content = Vec::new();
                 for block in &msg.content {
                     match block {
@@ -802,9 +831,20 @@ pub fn build_converse_request_body(
                         _ => {}
                     }
                 }
-                push_user_blocks(&mut wire_messages, content);
+                push_role_blocks(&mut wire_messages, "user", content);
             }
             MessageRole::Assistant => {
+                if matches!(
+                    msg.stop_reason,
+                    Some(StopReason::Error | StopReason::Aborted)
+                ) {
+                    continue;
+                }
+                flush_orphaned_tool_results(
+                    &mut wire_messages,
+                    &mut pending_tool_ids,
+                    &mut satisfied_tool_ids,
+                );
                 let same_model = is_same_bedrock_model(msg, model_id);
                 let mut content = Vec::new();
                 for block in &msg.content {
@@ -880,9 +920,11 @@ pub fn build_converse_request_body(
                             arguments,
                             ..
                         } => {
+                            let tool_use_id = normalize_bedrock_tool_id(id);
+                            pending_tool_ids.push(tool_use_id.clone());
                             content.push(json!({
                                 "toolUse": {
-                                    "toolUseId": normalize_bedrock_tool_id(id),
+                                    "toolUseId": tool_use_id,
                                     "name": name,
                                     "input": arguments,
                                 }
@@ -891,9 +933,7 @@ pub fn build_converse_request_body(
                         _ => {}
                     }
                 }
-                if !content.is_empty() {
-                    wire_messages.push(json!({ "role": "assistant", "content": content }));
-                }
+                push_role_blocks(&mut wire_messages, "assistant", content);
             }
             MessageRole::Tool => {
                 let mut content = Vec::new();
@@ -905,6 +945,8 @@ pub fn build_converse_request_body(
                         ..
                     } = block
                     {
+                        let tool_use_id = normalize_bedrock_tool_id(tool_call_id);
+                        satisfied_tool_ids.insert(tool_use_id.clone());
                         let text: String = parts
                             .iter()
                             .filter_map(|p| match p {
@@ -934,17 +976,22 @@ pub fn build_converse_request_body(
                         result_content.extend(media);
                         content.push(json!({
                             "toolResult": {
-                                "toolUseId": normalize_bedrock_tool_id(tool_call_id),
+                                "toolUseId": tool_use_id,
                                 "content": result_content,
                                 "status": if *is_error { "error" } else { "success" },
                             }
                         }));
                     }
                 }
-                push_user_blocks(&mut wire_messages, content);
+                push_role_blocks(&mut wire_messages, "user", content);
             }
         }
     }
+    flush_orphaned_tool_results(
+        &mut wire_messages,
+        &mut pending_tool_ids,
+        &mut satisfied_tool_ids,
+    );
     // TS `convertMessages`: cache everything up to the trailing user turn (tool results included).
     if use_cache_points
         && let Some(last) = wire_messages.last_mut()
@@ -955,9 +1002,12 @@ pub fn build_converse_request_body(
     }
     body.insert("messages".to_string(), Value::Array(wire_messages));
 
-    // TS `convertToolConfig`: `toolChoice: "none"` omits `toolConfig` entirely.
+    // TS `convertToolConfig`: `toolChoice: "none"` or `__coworkToolsDisabled` omits `toolConfig` entirely.
     let tool_choice = resolve_bedrock_tool_choice(provider_options);
-    if !tools.is_empty() && tool_choice != Some(BedrockToolChoice::None) {
+    if !request_disables_all_tools(provider_options)
+        && !tools.is_empty()
+        && tool_choice != Some(BedrockToolChoice::None)
+    {
         let mut tool_specs: Vec<Value> = tools
             .iter()
             .map(|t| {
@@ -1050,16 +1100,17 @@ pub fn build_converse_request_body(
         let lower_eff = eff.to_ascii_lowercase();
         let custom_budgets =
             read_bedrock_opt(provider_options, "thinkingBudgets").and_then(Value::as_object);
-        let adjusted = adjust_bedrock_max_tokens_for_thinking(
+        if let Some(adjusted) = adjust_bedrock_max_tokens_for_thinking(
             max_tokens.unwrap_or_else(|| bedrock_claude_model_max_tokens(model_id)),
             bedrock_claude_model_max_tokens(model_id),
             bedrock_thinking_budget_for_level(&lower_eff, custom_budgets),
-        );
-        max_tokens = Some(adjusted.max_tokens);
-        additional.insert(
-            "thinking".to_string(),
-            json!({ "type": "enabled", "budget_tokens": adjusted.thinking_budget }),
-        );
+        ) {
+            max_tokens = Some(adjusted.max_tokens);
+            additional.insert(
+                "thinking".to_string(),
+                json!({ "type": "enabled", "budget_tokens": adjusted.thinking_budget }),
+            );
+        }
     }
     let thinking_enabled = additional
         .get("thinking")
@@ -1714,14 +1765,14 @@ impl ProviderTransport for BedrockConverseTransport {
                     // Bedrock `inputTokens` excludes cache reads/writes; the cost tracker prices
                     // `prompt_tokens` as uncached + cached + cache-write buckets.
                     let prompt_tokens = input_tokens
-                        + cache_read_tokens.unwrap_or(0)
-                        + cache_write_tokens.unwrap_or(0);
+                        .saturating_add(cache_read_tokens.unwrap_or(0))
+                        .saturating_add(cache_write_tokens.unwrap_or(0));
                     let usage = TurnUsage {
                         prompt_tokens,
                         completion_tokens: output_tokens,
                         total_tokens: reported_total_tokens
                             .unwrap_or(0)
-                            .max(prompt_tokens + output_tokens),
+                            .max(prompt_tokens.saturating_add(output_tokens)),
                         cached_prompt_tokens: cache_read_tokens,
                         cache_write_prompt_tokens: cache_write_tokens,
                         ..TurnUsage::default()
@@ -1921,5 +1972,164 @@ mod request_body_tests {
             none_body["toolConfig"]["tools"].as_array().unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn tools_disabled_thinking_floor_and_message_hygiene_hold() {
+        // 1. __coworkToolsDisabled omits toolConfig even when tools are provided.
+        let tools = vec![ToolDefinition {
+            name: "bash".into(),
+            description: "run".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        }];
+        let mut disabled_opts = Map::new();
+        disabled_opts.insert(
+            crate::transport::COWORK_TOOLS_DISABLED_OPTION_KEY.into(),
+            json!(true),
+        );
+        let body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "System",
+            &[],
+            &tools,
+            &disabled_opts,
+        );
+        assert!(body.get("toolConfig").is_none());
+
+        // 2. Claude budgeted thinking enforces >= 1024 floor and disables when max_tokens <= 1024.
+        let mut low_budget_opts = Map::new();
+        low_budget_opts.insert(
+            "bedrock".into(),
+            json!({
+                "reasoning": "low",
+                "maxTokens": 800,
+                "thinkingBudgets": { "low": 512 }
+            }),
+        );
+        let low_body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "System",
+            &[],
+            &[],
+            &low_budget_opts,
+        );
+        let budget = low_body["additionalModelRequestFields"]["thinking"]["budget_tokens"]
+            .as_u64()
+            .unwrap();
+        let max_t = low_body["inferenceConfig"]["maxTokens"].as_u64().unwrap();
+        assert!(budget >= 1024 && budget < max_t);
+        assert!(adjust_bedrock_max_tokens_for_thinking(800, 1024, 512).is_none());
+
+        // 3. Aborted/Error assistant turns are skipped, adjacent assistants merge, and orphaned
+        //    toolUse blocks get synthetic toolResult blocks.
+        let history = vec![
+            CanonicalMessage {
+                id: "u1".into(),
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "hi".into(),
+                    phase: None,
+                    citations: Vec::new(),
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }],
+                phase: None,
+                provider: None,
+                api: None,
+                model: None,
+                stop_reason: None,
+                provider_meta: ProviderOpaqueMeta::default(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            },
+            CanonicalMessage {
+                id: "a_aborted".into(),
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "aborted_call".into(),
+                    name: "bash".into(),
+                    arguments: Map::new(),
+                    partial_json: None,
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }],
+                phase: None,
+                provider: None,
+                api: None,
+                model: None,
+                stop_reason: Some(StopReason::Aborted),
+                provider_meta: ProviderOpaqueMeta::default(),
+                created_at: "2026-01-01T00:00:01Z".into(),
+            },
+            CanonicalMessage {
+                id: "a1".into(),
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "part 1".into(),
+                    phase: None,
+                    citations: Vec::new(),
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }],
+                phase: None,
+                provider: None,
+                api: None,
+                model: None,
+                stop_reason: Some(StopReason::Stop),
+                provider_meta: ProviderOpaqueMeta::default(),
+                created_at: "2026-01-01T00:00:02Z".into(),
+            },
+            CanonicalMessage {
+                id: "a2".into(),
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "call.1".into(),
+                    name: "read".into(),
+                    arguments: Map::new(),
+                    partial_json: None,
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }],
+                phase: None,
+                provider: None,
+                api: None,
+                model: None,
+                stop_reason: Some(StopReason::ToolUse),
+                provider_meta: ProviderOpaqueMeta::default(),
+                created_at: "2026-01-01T00:00:03Z".into(),
+            },
+            CanonicalMessage {
+                id: "u2".into(),
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "interrupt".into(),
+                    phase: None,
+                    citations: Vec::new(),
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }],
+                phase: None,
+                provider: None,
+                api: None,
+                model: None,
+                stop_reason: None,
+                provider_meta: ProviderOpaqueMeta::default(),
+                created_at: "2026-01-01T00:00:04Z".into(),
+            },
+        ];
+        let msg_body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "System",
+            &history,
+            &[],
+            &Map::new(),
+        );
+        let msgs = msg_body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"]);
+        // Merged assistant message has text + toolUse, no aborted_call.
+        let asst_blocks = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(asst_blocks.len(), 2);
+        let tool_use_id = asst_blocks[1]["toolUse"]["toolUseId"].as_str().unwrap();
+        assert_ne!(tool_use_id, "aborted_call");
+        // Second user message begins with synthetic error toolResult matching tool_use_id.
+        let user2_blocks = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(user2_blocks[0]["toolResult"]["toolUseId"], tool_use_id);
+        assert_eq!(user2_blocks[0]["toolResult"]["status"], "error");
+        assert_eq!(user2_blocks[1]["text"], "interrupt");
     }
 }

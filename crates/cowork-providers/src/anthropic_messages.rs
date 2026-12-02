@@ -1459,21 +1459,8 @@ fn push_anthropic_message(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) 
 }
 
 fn sanitize_anthropic_tool_id(raw: &str) -> String {
-    let base = raw.split('|').next().unwrap_or(raw);
-    let mut cleaned: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.len() > 64 {
-        cleaned.truncate(64);
-    }
-    cleaned
+    let (call_part, _) = cowork_inference::split_openai_tool_call_id(raw);
+    cowork_inference::sanitize_tool_call_id_segment(call_part, raw, "tool", None, 64)
 }
 
 enum AnthropicOpenBlock {
@@ -2219,11 +2206,14 @@ impl AnthropicStreamState {
         }
 
         let content: Vec<ContentBlock> = self.finished_blocks.into_values().collect();
-        let prompt_tokens = self.input_tokens + self.cache_read_tokens + self.cache_write_tokens;
+        let prompt_tokens = self
+            .input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens);
         let usage = TurnUsage {
             prompt_tokens,
             completion_tokens: self.output_tokens,
-            total_tokens: prompt_tokens + self.output_tokens,
+            total_tokens: prompt_tokens.saturating_add(self.output_tokens),
             cached_prompt_tokens: (self.cache_read_tokens > 0).then_some(self.cache_read_tokens),
             cache_write_prompt_tokens: (self.cache_write_tokens > 0)
                 .then_some(self.cache_write_tokens),

@@ -10,7 +10,8 @@ use cowork_inference::{
     ProviderTransportError, ReasoningStreamMode, StepBudget, StopReason, StreamEvent, TextPhase,
     ToolResultPart, TurnUsage, compose_openai_tool_call_id, compute_continuation_fingerprint,
     execute_step_with_sink, extract_nested_citations, filter_persisted_assistant_history,
-    sanitize_openai_composite_tool_id, split_openai_tool_call_id, validate_continuation_state,
+    is_valid_tool_call_id_segment, sanitize_openai_composite_tool_id, split_openai_tool_call_id,
+    validate_continuation_state,
 };
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -1154,7 +1155,15 @@ fn convert_messages_to_responses_input(
                             ..
                         } => {
                             let normalized = if is_same_model {
-                                id.clone()
+                                let (raw_call, raw_item) = split_openai_tool_call_id(id);
+                                let valid_same_model = is_valid_tool_call_id_segment(raw_call, 64)
+                                    && raw_item
+                                        .is_none_or(|it| is_valid_tool_call_id_segment(it, 64));
+                                if valid_same_model {
+                                    id.clone()
+                                } else {
+                                    sanitize_openai_composite_tool_id(id)
+                                }
                             } else {
                                 sanitize_openai_composite_tool_id(id)
                             };
@@ -1212,9 +1221,18 @@ fn convert_messages_to_responses_input(
                         ..
                     } = block
                     {
-                        let resolved_id = tool_call_id_map
-                            .get(tool_call_id)
-                            .map_or(tool_call_id.as_str(), String::as_str);
+                        let fallback_id;
+                        let resolved_id = if let Some(mapped) = tool_call_id_map.get(tool_call_id) {
+                            mapped.as_str()
+                        } else {
+                            let (raw_call, _) = split_openai_tool_call_id(tool_call_id);
+                            if is_valid_tool_call_id_segment(raw_call, 64) {
+                                tool_call_id.as_str()
+                            } else {
+                                fallback_id = sanitize_openai_composite_tool_id(tool_call_id);
+                                fallback_id.as_str()
+                            }
+                        };
                         let (call_id, _) = split_openai_tool_call_id(resolved_id);
                         satisfied_call_ids.insert(call_id.to_string());
 
@@ -1411,6 +1429,11 @@ fn extract_citations_from_slice(items: &[Value]) -> Vec<Citation> {
     }
 }
 
+struct DeferredInvalidOpenAiToolCall {
+    key: String,
+    name: String,
+}
+
 struct OpenAiStreamState {
     turn_id: String,
     model_id: String,
@@ -1424,7 +1447,7 @@ struct OpenAiStreamState {
     usage: TurnUsage,
     stop_reason: StopReason,
     completed: bool,
-    deferred_invalid_tool_calls: Vec<String>,
+    deferred_invalid_tool_calls: Vec<DeferredInvalidOpenAiToolCall>,
     raw_events: Vec<Value>,
 }
 
@@ -1488,17 +1511,23 @@ impl OpenAiStreamState {
         item_id: Option<&str>,
     ) -> Option<usize> {
         if let Some(idx) = output_index
-            && self.open_items.contains_key(&idx)
+            && let Some(active) = self.open_items.get(&idx)
+            && item_id.is_none_or(|target_id| {
+                target_id.is_empty() || active.item_id().is_empty() || active.item_id() == target_id
+            })
         {
             return Some(idx);
         }
-        if let Some(target_id) = item_id
+        if let Some(target_id) = item_id.filter(|id| !id.is_empty())
             && let Some((&slot, _)) = self
                 .open_items
                 .iter()
                 .find(|(_, active)| active.item_id() == target_id)
         {
             return Some(slot);
+        }
+        if output_index.is_some() || item_id.is_some_and(|id| !id.is_empty()) {
+            return None;
         }
         self.last_slot
             .filter(|slot| self.open_items.contains_key(slot))
@@ -1960,7 +1989,12 @@ impl OpenAiStreamState {
                             match serde_json::from_str::<Value>(raw_args) {
                                 Ok(Value::Object(obj)) => obj,
                                 _ => {
-                                    self.deferred_invalid_tool_calls.push(name);
+                                    self.deferred_invalid_tool_calls.push(
+                                        DeferredInvalidOpenAiToolCall {
+                                            key: composite,
+                                            name,
+                                        },
+                                    );
                                     return Ok(());
                                 }
                             }
@@ -2264,7 +2298,7 @@ impl OpenAiStreamState {
                         let total_tokens = usage
                             .get("total_tokens")
                             .and_then(Value::as_u64)
-                            .unwrap_or(input_tokens + output_tokens);
+                            .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
 
                         self.usage = TurnUsage {
                             prompt_tokens: input_tokens,
@@ -2299,11 +2333,26 @@ impl OpenAiStreamState {
                         return Err(openai_response_failed_error(&env));
                     }
                     if !truncated_by_length
-                        && let Some(bad_name) = self.deferred_invalid_tool_calls.first()
+                        && let Some(bad) = self.deferred_invalid_tool_calls.first()
                     {
                         return Err(ProviderTransportError::protocol(format!(
-                            "Invalid JSON arguments for OpenAI tool call \"{bad_name}\"."
+                            "Invalid JSON arguments for OpenAI tool call \"{}\".",
+                            bad.name
                         )));
+                    }
+                    if truncated_by_length {
+                        for bad in self.deferred_invalid_tool_calls.drain(..) {
+                            emit(StreamEvent::ToolResult {
+                                turn_id: self.turn_id.clone(),
+                                key: bad.key,
+                                name: bad.name,
+                                result: json!({
+                                    "error": "Tool call arguments were truncated at max_output_tokens."
+                                }),
+                                is_error: true,
+                                denied: false,
+                            });
+                        }
                     }
                     self.stop_reason = if truncated_by_length {
                         StopReason::Length
@@ -2347,10 +2396,11 @@ impl OpenAiStreamState {
             ));
         }
         if self.stop_reason != StopReason::Length
-            && let Some(bad_name) = self.deferred_invalid_tool_calls.first()
+            && let Some(bad) = self.deferred_invalid_tool_calls.first()
         {
             return Err(ProviderTransportError::protocol(format!(
-                "Invalid JSON arguments for OpenAI tool call \"{bad_name}\"."
+                "Invalid JSON arguments for OpenAI tool call \"{}\".",
+                bad.name
             )));
         }
 
@@ -2567,5 +2617,65 @@ mod payload_options_tests {
                 .iter()
                 .any(|e| matches!(e, StreamEvent::ToolCallEnd { .. }))
         );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolResult { key, is_error: true, .. } if key == "call_1|fc_1"
+        )));
+    }
+
+    #[test]
+    fn explicit_output_index_or_item_id_miss_never_evicts_unrelated_open_slot() {
+        let mut state = OpenAiStreamState::new("turn_slot".into(), "gpt-5.4".into());
+        let mut events = Vec::new();
+        for raw in [
+            json!({ "type": "response.created", "response": { "id": "resp_slot" } }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "id": "fc_0", "call_id": "call_0", "type": "function_call", "name": "bash" }
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": { "id": "ws_1", "type": "web_search_call" }
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": { "id": "ws_1", "type": "web_search_call", "status": "completed" }
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_0",
+                "delta": "{\"command\":\"ls\"}"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_0",
+                    "call_id": "call_0",
+                    "type": "function_call",
+                    "name": "bash",
+                    "arguments": "{\"command\":\"ls\"}"
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": { "id": "resp_slot", "status": "completed" }
+            }),
+        ] {
+            let env: OpenAiResponsesSseEnvelope = serde_json::from_value(raw).unwrap();
+            state.handle_event(env, &mut |ev| events.push(ev)).unwrap();
+        }
+        let result = state.finish(String::new()).expect("slot 0 preserved");
+        assert!(result.assistant.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::ToolCall { id, name, arguments, .. }
+                if id == "call_0|fc_0"
+                    && name == "bash"
+                    && arguments.get("command").and_then(Value::as_str) == Some("ls")
+        )));
     }
 }

@@ -54,93 +54,68 @@ fn new_req(
     req
 }
 
-/// How long the first launch waits for a host that is not ready yet, and how often it retries.
-const HOST_READY_WAIT: Duration = Duration::from_secs(180);
-const HOST_READY_POLL: Duration = Duration::from_secs(10);
-
-/// On Windows arm64 CI runners every sandbox launch has been refused with
-/// `CreateProcessSecurityEnvironment failed (HRESULT = 0x8007000F)` (`ERROR_INVALID_DRIVE`) when
-/// this test started within about three minutes of the job starting, and accepted when it started
-/// later, on the same code and runner image. Repeating the launch within the same second does not
-/// help, so the host is treated as not ready yet.
-fn is_host_not_ready(result: &cowork_sandbox::SandboxExecutionResult) -> bool {
-    result.error_code == Some(SandboxErrorCode::BackendFailed)
-        && result.stderr.contains("0x8007000F")
+/// Looks `name` up in `env` the way Windows does, ignoring case.
+fn env_value<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    env.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
 }
 
-/// Repeats the first launch until the host accepts it or [`HOST_READY_WAIT`] runs out, and
-/// returns the last result. Only the not-ready failure is retried: any other failure, and a host
-/// that never becomes ready, still fails the caller's assertions.
-async fn wait_for_host_readiness(
-    first: cowork_sandbox::SandboxExecutionResult,
-    launch: impl Fn() -> SandboxExecutionRequest,
-) -> cowork_sandbox::SandboxExecutionResult {
-    let tag = "[windows_mxc_live] host readiness:";
-    let started = std::time::Instant::now();
-    let mut last = first;
-    while is_host_not_ready(&last) && started.elapsed() < HOST_READY_WAIT {
-        tokio::time::sleep(HOST_READY_POLL).await;
-        last = run_req(launch()).await;
-        eprintln!(
-            "{tag} after {}s: exit_code={} error_code={:?} stderr={:?}",
-            started.elapsed().as_secs(),
-            last.exit_code,
-            last.error_code,
-            last.stderr
-        );
-    }
-    last
-}
-
-/// Prints what is needed to tell a host that refuses the first sandbox launch from one that
-/// accepts it: how long the host has been up, the locations the policy is built from, which
-/// drive roots exist, and `PATH` entries that are not existing directories on a drive letter.
-/// It changes no result.
-fn report_first_launch_failure(
-    first: &cowork_sandbox::SandboxExecutionResult,
-    cwd: &Path,
-    env: &HashMap<String, String>,
-) {
-    let tag = "[windows_mxc_live] first launch failed:";
-    eprintln!("{tag} {first:?}");
-    let uptime = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Environment]::TickCount",
-        ])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
-    eprintln!("{tag} host uptime in milliseconds: {uptime:?}");
+/// Prints the host facts the sandbox policy is built from, on every run. On some Windows arm64
+/// CI runners every launch is refused with `CreateProcessSecurityEnvironment failed (HRESULT =
+/// 0x8007000F)` (`ERROR_INVALID_DRIVE`), on the same code and runner image that pass on other
+/// runners; the refusal lasts for minutes and does not depend on how long the host has been up.
+/// A refusing run can only be told from an accepting one if both print the same facts.
+fn report_host(cwd: &Path, env: &HashMap<String, String>) {
+    let tag = "[windows_mxc_live] host:";
     eprintln!(
-        "{tag} cwd={cwd:?} current_dir={:?}",
-        std::env::current_dir()
+        "{tag} cwd={cwd:?} current_dir={:?} current_exe={:?}",
+        std::env::current_dir(),
+        std::env::current_exe()
     );
-    let get = |name: &str| {
-        env.iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    };
     for name in [
         "TEMP",
         "TMP",
         "USERPROFILE",
         "LOCALAPPDATA",
         "APPDATA",
+        "ProgramData",
         "SystemRoot",
+        "SystemDrive",
         "HOMEDRIVE",
         "HOMEPATH",
         "COWORK_HOME",
     ] {
-        eprintln!("{tag} {name}={:?}", get(name));
+        eprintln!("{tag} {name}={:?}", env_value(env, name));
     }
     let drive_roots: Vec<String> = (b'A'..=b'Z')
         .map(|letter| format!("{}:\\", letter as char))
         .filter(|root| Path::new(root).exists())
         .collect();
     eprintln!("{tag} existing drive roots: {drive_roots:?}");
-    let path_entries: Vec<&str> = get("PATH")
+
+    // Which variables name a location on which drive, and which of those drives is missing.
+    let mut names_by_drive: std::collections::BTreeMap<char, Vec<&str>> = Default::default();
+    for (name, value) in env {
+        let bytes = value.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            names_by_drive
+                .entry(bytes[0].to_ascii_uppercase() as char)
+                .or_default()
+                .push(name);
+        }
+    }
+    for (drive, names) in &mut names_by_drive {
+        names.sort_unstable();
+        let exists = Path::new(&format!("{drive}:\\")).exists();
+        if exists && *drive == 'C' {
+            eprintln!("{tag} {} variables start on C:", names.len());
+        } else {
+            eprintln!("{tag} variables starting on {drive}: (root exists: {exists}): {names:?}");
+        }
+    }
+
+    let path_entries: Vec<&str> = env_value(env, "PATH")
         .unwrap_or("")
         .split(';')
         .filter(|entry| !entry.is_empty())
@@ -161,6 +136,161 @@ fn report_first_launch_failure(
         "{tag} PATH has {} entries; not an existing directory on a drive letter: {odd_entries:?}",
         path_entries.len()
     );
+
+    // Uptime, hardware and every volume, mounted on a letter or not.
+    let facts = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "'uptime_ms=' + [Environment]::TickCount; \
+             Get-CimInstance Win32_ComputerSystem | Format-List Manufacturer,Model,NumberOfLogicalProcessors,TotalPhysicalMemory; \
+             Get-CimInstance Win32_LogicalDisk | Format-Table -AutoSize DeviceID,DriveType,FileSystem,VolumeName,Size; \
+             Get-CimInstance Win32_Volume | Format-Table -AutoSize DriveLetter,Name,FileSystem,DriveType,Capacity; \
+             subst",
+        ])
+        .output();
+    match facts {
+        Ok(out) => {
+            for line in String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .chain(String::from_utf8_lossy(&out.stderr).lines())
+                .filter(|line| !line.trim().is_empty())
+            {
+                eprintln!("{tag} {}", line.trim_end());
+            }
+        }
+        Err(err) => eprintln!("{tag} could not query the host: {err}"),
+    }
+}
+
+/// After a refused first launch, repeats it with one input changed at a time and prints each
+/// outcome, to show which input the refusal depends on. It changes no result: the caller still
+/// fails on the first launch.
+async fn probe_first_launch_failure(
+    first: &cowork_sandbox::SandboxExecutionResult,
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+) {
+    let tag = "[windows_mxc_live] first launch failed:";
+    eprintln!("{tag} {first:?}");
+
+    let with = |changes: &[(&str, String)]| {
+        let mut changed: HashMap<String, String> = env
+            .iter()
+            .filter(|(key, _)| {
+                !changes
+                    .iter()
+                    .any(|(name, _)| key.eq_ignore_ascii_case(name))
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        for (name, value) in changes {
+            changed.insert((*name).to_owned(), value.clone());
+        }
+        changed
+    };
+    let system_root = env_value(env, "SystemRoot")
+        .unwrap_or("C:\\Windows")
+        .to_owned();
+    let system_path = format!(
+        "{system_root}\\System32;{system_root};{system_root}\\System32\\WindowsPowerShell\\v1.0"
+    );
+    let long_temp = canonicalize_sync(&std::env::temp_dir())
+        .to_string_lossy()
+        .into_owned();
+    let kept = [
+        "SystemRoot",
+        "SystemDrive",
+        "windir",
+        "ComSpec",
+        "PATHEXT",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramData",
+        "ProgramFiles",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "USERNAME",
+    ];
+    let mut minimal: HashMap<String, String> = env
+        .iter()
+        .filter(|(key, _)| kept.iter().any(|name| key.eq_ignore_ascii_case(name)))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    minimal.insert("PATH".to_owned(), system_path.clone());
+    minimal.insert("TEMP".to_owned(), long_temp.clone());
+    minimal.insert("TMP".to_owned(), long_temp.clone());
+
+    // A workspace next to the test's own working directory, which CI keeps on another drive
+    // than the temporary folder.
+    let other_drive = std::env::current_dir()
+        .ok()
+        .and_then(|dir| tempfile::tempdir_in(dir).ok());
+    let other_ws = other_drive
+        .as_ref()
+        .map(|dir| canonicalize_sync(dir.path()));
+
+    let script = "Write-Output 'probe-launch'";
+    let mut probes: Vec<(&str, SandboxExecutionRequest)> = vec![
+        (
+            "same launch again",
+            new_req(script, policy.clone(), cwd, env),
+        ),
+        (
+            "PATH cut down to the system folders",
+            new_req(
+                script,
+                policy.clone(),
+                cwd,
+                &with(&[("PATH", system_path.clone())]),
+            ),
+        ),
+        (
+            "TEMP and TMP as a long path",
+            new_req(
+                script,
+                policy.clone(),
+                cwd,
+                &with(&[("TEMP", long_temp.clone()), ("TMP", long_temp.clone())]),
+            ),
+        ),
+        (
+            "environment cut down to system variables",
+            new_req(script, policy.clone(), cwd, &minimal),
+        ),
+        (
+            "read-only policy",
+            new_req(script, SandboxPolicy::ReadOnly { network: false }, cwd, env),
+        ),
+    ];
+    if let Some(other_ws) = &other_ws {
+        probes.push((
+            "workspace beside the working directory",
+            new_req(
+                script,
+                SandboxPolicy::WorkspaceWrite {
+                    writable_roots: vec![other_ws.clone()],
+                    writable_root_kinds: HashMap::new(),
+                    network: false,
+                },
+                other_ws,
+                env,
+            ),
+        ));
+    }
+    for (name, req) in probes {
+        let res = run_req(req).await;
+        eprintln!(
+            "{tag} probe {name:?}: exit_code={} error_code={:?} stdout={:?} stderr={:?}",
+            res.exit_code,
+            res.error_code,
+            res.stdout.trim(),
+            res.stderr
+        );
+    }
 }
 
 #[tokio::test]
@@ -188,6 +318,8 @@ async fn windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent() {
         caps.windows_supports_ingress_host_loopback_allow,
         caps.warning
     );
+
+    report_host(&ws, &env);
 
     let ww_no_net = SandboxPolicy::WorkspaceWrite {
         writable_roots: vec![ws.clone()],
@@ -230,18 +362,15 @@ async fn windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent() {
     }
 
     // 1. Workspace write succeeds, COWORK_SANDBOX markers are set, and secrets are stripped.
-    let first_launch = || {
-        new_req(
-            "if ($env:OPENAI_API_KEY) { exit 99 }; Set-Content -Path 'allowed.txt' -Value 'ok'; Write-Output \"$($env:COWORK_SANDBOX)|$($env:COWORK_SANDBOX_NETWORK_DISABLED)\"",
-            ww_no_net.clone(),
-            &ws,
-            &env,
-        )
-    };
-    let mut ok = run_req(first_launch()).await;
+    let ok = run_req(new_req(
+        "if ($env:OPENAI_API_KEY) { exit 99 }; Set-Content -Path 'allowed.txt' -Value 'ok'; Write-Output \"$($env:COWORK_SANDBOX)|$($env:COWORK_SANDBOX_NETWORK_DISABLED)\"",
+        ww_no_net.clone(),
+        &ws,
+        &env,
+    ))
+    .await;
     if ok.exit_code != 0 {
-        report_first_launch_failure(&ok, &ws, &env);
-        ok = wait_for_host_readiness(ok, first_launch).await;
+        probe_first_launch_failure(&ok, &ww_no_net, &ws, &env).await;
     }
     assert_eq!(ok.exit_code, 0, "{ok:?}");
     assert_eq!(ok.sandbox, SandboxType::Windows);

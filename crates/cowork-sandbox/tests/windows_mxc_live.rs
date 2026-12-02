@@ -54,20 +54,65 @@ fn new_req(
     req
 }
 
-/// The first sandbox launch has failed now and then on Windows arm64 runners with
-/// `CreateProcessSecurityEnvironment failed (HRESULT = 0x8007000F)` (`ERROR_INVALID_DRIVE`), on
-/// code and a runner image that pass on other runs. This prints what is needed to tell the two
-/// apart: the locations the policy is built from, which drive roots exist, `PATH` entries that
-/// are not existing directories on a drive letter, and whether the same launch succeeds when it
-/// is repeated. It changes no result: the caller still fails on the first launch.
-async fn report_first_launch_failure(
+/// How long the first launch waits for a host that is not ready yet, and how often it retries.
+const HOST_READY_WAIT: Duration = Duration::from_secs(180);
+const HOST_READY_POLL: Duration = Duration::from_secs(10);
+
+/// On Windows arm64 CI runners every sandbox launch has been refused with
+/// `CreateProcessSecurityEnvironment failed (HRESULT = 0x8007000F)` (`ERROR_INVALID_DRIVE`) when
+/// this test started within about three minutes of the job starting, and accepted when it started
+/// later, on the same code and runner image. Repeating the launch within the same second does not
+/// help, so the host is treated as not ready yet.
+fn is_host_not_ready(result: &cowork_sandbox::SandboxExecutionResult) -> bool {
+    result.error_code == Some(SandboxErrorCode::BackendFailed)
+        && result.stderr.contains("0x8007000F")
+}
+
+/// Repeats the first launch until the host accepts it or [`HOST_READY_WAIT`] runs out, and
+/// returns the last result. Only the not-ready failure is retried: any other failure, and a host
+/// that never becomes ready, still fails the caller's assertions.
+async fn wait_for_host_readiness(
+    first: cowork_sandbox::SandboxExecutionResult,
+    launch: impl Fn() -> SandboxExecutionRequest,
+) -> cowork_sandbox::SandboxExecutionResult {
+    let tag = "[windows_mxc_live] host readiness:";
+    let started = std::time::Instant::now();
+    let mut last = first;
+    while is_host_not_ready(&last) && started.elapsed() < HOST_READY_WAIT {
+        tokio::time::sleep(HOST_READY_POLL).await;
+        last = run_req(launch()).await;
+        eprintln!(
+            "{tag} after {}s: exit_code={} error_code={:?} stderr={:?}",
+            started.elapsed().as_secs(),
+            last.exit_code,
+            last.error_code,
+            last.stderr
+        );
+    }
+    last
+}
+
+/// Prints what is needed to tell a host that refuses the first sandbox launch from one that
+/// accepts it: how long the host has been up, the locations the policy is built from, which
+/// drive roots exist, and `PATH` entries that are not existing directories on a drive letter.
+/// It changes no result.
+fn report_first_launch_failure(
     first: &cowork_sandbox::SandboxExecutionResult,
-    policy: &SandboxPolicy,
     cwd: &Path,
     env: &HashMap<String, String>,
 ) {
     let tag = "[windows_mxc_live] first launch failed:";
     eprintln!("{tag} {first:?}");
+    let uptime = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Environment]::TickCount",
+        ])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    eprintln!("{tag} host uptime in milliseconds: {uptime:?}");
     eprintln!(
         "{tag} cwd={cwd:?} current_dir={:?}",
         std::env::current_dir()
@@ -116,20 +161,6 @@ async fn report_first_launch_failure(
         "{tag} PATH has {} entries; not an existing directory on a drive letter: {odd_entries:?}",
         path_entries.len()
     );
-    for attempt in 2..=4 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let again = run_req(new_req(
-            "Write-Output 'repeat-launch'",
-            policy.clone(),
-            cwd,
-            env,
-        ))
-        .await;
-        eprintln!(
-            "{tag} launch {attempt}: exit_code={} error_code={:?} stdout={:?} stderr={:?}",
-            again.exit_code, again.error_code, again.stdout, again.stderr
-        );
-    }
 }
 
 #[tokio::test]
@@ -199,15 +230,18 @@ async fn windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent() {
     }
 
     // 1. Workspace write succeeds, COWORK_SANDBOX markers are set, and secrets are stripped.
-    let ok = run_req(new_req(
-        "if ($env:OPENAI_API_KEY) { exit 99 }; Set-Content -Path 'allowed.txt' -Value 'ok'; Write-Output \"$($env:COWORK_SANDBOX)|$($env:COWORK_SANDBOX_NETWORK_DISABLED)\"",
-        ww_no_net.clone(),
-        &ws,
-        &env,
-    ))
-    .await;
+    let first_launch = || {
+        new_req(
+            "if ($env:OPENAI_API_KEY) { exit 99 }; Set-Content -Path 'allowed.txt' -Value 'ok'; Write-Output \"$($env:COWORK_SANDBOX)|$($env:COWORK_SANDBOX_NETWORK_DISABLED)\"",
+            ww_no_net.clone(),
+            &ws,
+            &env,
+        )
+    };
+    let mut ok = run_req(first_launch()).await;
     if ok.exit_code != 0 {
-        report_first_launch_failure(&ok, &ww_no_net, &ws, &env).await;
+        report_first_launch_failure(&ok, &ws, &env);
+        ok = wait_for_host_readiness(ok, first_launch).await;
     }
     assert_eq!(ok.exit_code, 0, "{ok:?}");
     assert_eq!(ok.sandbox, SandboxType::Windows);

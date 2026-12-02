@@ -291,7 +291,7 @@ impl SessionCostTracker {
                     .turns
                     .iter()
                     .map(|t| t.usage.cached_prompt_tokens.unwrap_or(0))
-                    .sum()
+                    .fold(0u64, u64::saturating_add)
             });
         tracker.total_cache_write_prompt_tokens =
             snapshot.total_cache_write_prompt_tokens.unwrap_or_else(|| {
@@ -299,7 +299,7 @@ impl SessionCostTracker {
                     .turns
                     .iter()
                     .map(|t| t.usage.cache_write_prompt_tokens.unwrap_or(0))
-                    .sum()
+                    .fold(0u64, u64::saturating_add)
             });
         tracker.total_reasoning_output_tokens =
             snapshot.total_reasoning_output_tokens.unwrap_or_else(|| {
@@ -307,7 +307,7 @@ impl SessionCostTracker {
                     .turns
                     .iter()
                     .map(|t| t.usage.reasoning_output_tokens.unwrap_or(0))
-                    .sum()
+                    .fold(0u64, u64::saturating_add)
             });
 
         tracker.has_unknown_cost_turns = (tracker.lifetime_turn_count > 0
@@ -442,7 +442,7 @@ impl SessionCostTracker {
                 engine,
             ));
         }
-        let entry = entry.expect("a model split always has a primary slice");
+        let entry = entry.expect("a model split always has at least one slice");
         self.finish_recording(entry)
     }
 
@@ -505,12 +505,20 @@ impl SessionCostTracker {
             }
         };
 
-        self.total_prompt_tokens += usage.prompt_tokens;
-        self.total_completion_tokens += usage.completion_tokens;
-        self.total_tokens += usage.total_tokens;
-        self.total_cached_prompt_tokens += usage.cached_prompt_tokens.unwrap_or(0);
-        self.total_cache_write_prompt_tokens += usage.cache_write_prompt_tokens.unwrap_or(0);
-        self.total_reasoning_output_tokens += usage.reasoning_output_tokens.unwrap_or(0);
+        self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(usage.prompt_tokens);
+        self.total_completion_tokens = self
+            .total_completion_tokens
+            .saturating_add(usage.completion_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(usage.total_tokens);
+        self.total_cached_prompt_tokens = self
+            .total_cached_prompt_tokens
+            .saturating_add(usage.cached_prompt_tokens.unwrap_or(0));
+        self.total_cache_write_prompt_tokens = self
+            .total_cache_write_prompt_tokens
+            .saturating_add(usage.cache_write_prompt_tokens.unwrap_or(0));
+        self.total_reasoning_output_tokens = self
+            .total_reasoning_output_tokens
+            .saturating_add(usage.reasoning_output_tokens.unwrap_or(0));
 
         self.record_session_cost(cost_usd, cost_breakdown);
         self.update_model_summary(
@@ -531,14 +539,15 @@ impl SessionCostTracker {
         entry
     }
 
-    /// Announces a recorded turn entry and evaluates the budget on the new session cost.
+    /// Evaluates the budget on the new session cost and announces the recorded turn entry with
+    /// fresh `budget_status` flags.
     fn finish_recording(&mut self, entry: TurnCostEntry) -> TurnCostEntry {
+        self.check_budget();
         let cumulative = self.get_snapshot();
         self.emit(&CostTrackerEvent::TurnRecorded {
             entry: Box::new(entry.clone()),
             cumulative: Box::new(cumulative),
         });
-        self.check_budget();
 
         entry
     }
@@ -701,23 +710,39 @@ impl SessionCostTracker {
             if counts_turn {
                 existing.turns += 1;
             }
-            existing.total_prompt_tokens += usage.prompt_tokens;
-            existing.total_completion_tokens += usage.completion_tokens;
-            existing.total_tokens += usage.total_tokens;
+            existing.total_prompt_tokens = existing
+                .total_prompt_tokens
+                .saturating_add(usage.prompt_tokens);
+            existing.total_completion_tokens = existing
+                .total_completion_tokens
+                .saturating_add(usage.completion_tokens);
+            existing.total_tokens = existing.total_tokens.saturating_add(usage.total_tokens);
             let cached = usage.cached_prompt_tokens.unwrap_or(0);
             if existing.total_cached_prompt_tokens.is_some() || cached > 0 {
-                existing.total_cached_prompt_tokens =
-                    Some(existing.total_cached_prompt_tokens.unwrap_or(0) + cached);
+                existing.total_cached_prompt_tokens = Some(
+                    existing
+                        .total_cached_prompt_tokens
+                        .unwrap_or(0)
+                        .saturating_add(cached),
+                );
             }
             let cwrite = usage.cache_write_prompt_tokens.unwrap_or(0);
             if existing.total_cache_write_prompt_tokens.is_some() || cwrite > 0 {
-                existing.total_cache_write_prompt_tokens =
-                    Some(existing.total_cache_write_prompt_tokens.unwrap_or(0) + cwrite);
+                existing.total_cache_write_prompt_tokens = Some(
+                    existing
+                        .total_cache_write_prompt_tokens
+                        .unwrap_or(0)
+                        .saturating_add(cwrite),
+                );
             }
             let reasoning = usage.reasoning_output_tokens.unwrap_or(0);
             if existing.total_reasoning_output_tokens.is_some() || reasoning > 0 {
-                existing.total_reasoning_output_tokens =
-                    Some(existing.total_reasoning_output_tokens.unwrap_or(0) + reasoning);
+                existing.total_reasoning_output_tokens = Some(
+                    existing
+                        .total_reasoning_output_tokens
+                        .unwrap_or(0)
+                        .saturating_add(reasoning),
+                );
             }
             match (existing.estimated_cost_usd, cost_usd) {
                 (Some(prev), Some(cur)) => {
@@ -807,12 +832,14 @@ impl SessionCostTracker {
 fn merge_turn_usage(total: &TurnUsage, next: &TurnUsage) -> TurnUsage {
     let sum_opt = |a: Option<u64>, b: Option<u64>| match (a, b) {
         (None, None) => None,
-        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
     };
     TurnUsage {
-        prompt_tokens: total.prompt_tokens + next.prompt_tokens,
-        completion_tokens: total.completion_tokens + next.completion_tokens,
-        total_tokens: total.total_tokens + next.total_tokens,
+        prompt_tokens: total.prompt_tokens.saturating_add(next.prompt_tokens),
+        completion_tokens: total
+            .completion_tokens
+            .saturating_add(next.completion_tokens),
+        total_tokens: total.total_tokens.saturating_add(next.total_tokens),
         cached_prompt_tokens: sum_opt(total.cached_prompt_tokens, next.cached_prompt_tokens),
         cache_write_prompt_tokens: sum_opt(
             total.cache_write_prompt_tokens,
@@ -823,10 +850,22 @@ fn merge_turn_usage(total: &TurnUsage, next: &TurnUsage) -> TurnUsage {
             next.reasoning_output_tokens,
         ),
         estimated_cost_usd: match (total.estimated_cost_usd, next.estimated_cost_usd) {
-            (Some(a), Some(b)) if a.is_finite() && b.is_finite() => Some(a + b),
+            (Some(a), Some(b)) if a.is_finite() && b.is_finite() && a >= 0.0 && b >= 0.0 => {
+                Some(a + b)
+            }
             _ => None,
         },
     }
+}
+
+fn turn_usage_is_empty(usage: &TurnUsage) -> bool {
+    usage.prompt_tokens == 0
+        && usage.completion_tokens == 0
+        && usage.total_tokens == 0
+        && usage.cached_prompt_tokens.unwrap_or(0) == 0
+        && usage.cache_write_prompt_tokens.unwrap_or(0) == 0
+        && usage.reasoning_output_tokens.unwrap_or(0) == 0
+        && usage.estimated_cost_usd.is_none()
 }
 
 /// Splits `usage` into `(model, usage)` slices to record, the primary `model` first. Slices of
@@ -858,7 +897,9 @@ fn split_usage_by_priced_model(
         return None;
     }
     let mut slices = Vec::with_capacity(others.len() + 1);
-    slices.push((model.to_owned(), primary));
+    if !turn_usage_is_empty(&primary) {
+        slices.push((model.to_owned(), primary));
+    }
     slices.extend(others);
     Some(slices)
 }
@@ -889,21 +930,30 @@ fn validate_budget_thresholds(thresholds: BudgetThresholds) -> Result<(), Infere
 }
 
 fn has_matching_token_usage(usage: &TurnUsage, requests: &[TurnUsage]) -> bool {
-    let sum_prompt: u64 = requests.iter().map(|r| r.prompt_tokens).sum();
-    let sum_comp: u64 = requests.iter().map(|r| r.completion_tokens).sum();
-    let sum_tot: u64 = requests.iter().map(|r| r.total_tokens).sum();
+    let sum_prompt: u64 = requests
+        .iter()
+        .map(|r| r.prompt_tokens)
+        .fold(0u64, u64::saturating_add);
+    let sum_comp: u64 = requests
+        .iter()
+        .map(|r| r.completion_tokens)
+        .fold(0u64, u64::saturating_add);
+    let sum_tot: u64 = requests
+        .iter()
+        .map(|r| r.total_tokens)
+        .fold(0u64, u64::saturating_add);
     let sum_cached: u64 = requests
         .iter()
         .map(|r| r.cached_prompt_tokens.unwrap_or(0))
-        .sum();
+        .fold(0u64, u64::saturating_add);
     let sum_cwrite: u64 = requests
         .iter()
         .map(|r| r.cache_write_prompt_tokens.unwrap_or(0))
-        .sum();
+        .fold(0u64, u64::saturating_add);
     let sum_reason: u64 = requests
         .iter()
         .map(|r| r.reasoning_output_tokens.unwrap_or(0))
-        .sum();
+        .fold(0u64, u64::saturating_add);
 
     sum_prompt == usage.prompt_tokens
         && sum_comp == usage.completion_tokens
@@ -946,7 +996,10 @@ fn calculate_turn_usage_cost(
             );
             cost_usd += b.total_cost_usd;
             breakdown = breakdown.add(UsageCostBreakdown::from_token_breakdown(b));
-        } else if let Some(est) = req.estimated_cost_usd.filter(|v| v.is_finite()) {
+        } else if let Some(est) = req
+            .estimated_cost_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
             cost_usd += est;
             breakdown = breakdown.add(UsageCostBreakdown::from_unattributed(est));
         } else {

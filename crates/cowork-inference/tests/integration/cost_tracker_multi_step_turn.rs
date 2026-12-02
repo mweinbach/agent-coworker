@@ -326,3 +326,131 @@ fn single_model_step_records_exactly_like_record_turn() {
         );
     }
 }
+
+#[test]
+fn cost_tracker_rejects_negative_cost_updates_budget_before_turn_recorded_and_skips_empty_unpriced_primary()
+ {
+    let engine = mixed_engine();
+
+    // 1. Negative estimated_cost_usd must not reduce cumulative spend or bypass stop_at_usd.
+    let mut tracker = SessionCostTracker::new(
+        "sess-neg",
+        Some(BudgetThresholds {
+            warn_at_usd: Some(2.0),
+            stop_at_usd: Some(5.0),
+        }),
+    );
+    tracker.record_turn_with_engine(
+        "t1",
+        ProviderName::Anthropic,
+        "custom-unpriced",
+        TurnUsage {
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            total_tokens: 150,
+            estimated_cost_usd: Some(4.5),
+            ..TurnUsage::default()
+        },
+        None,
+        &engine,
+    );
+    assert!(close(tracker.get_snapshot().estimated_total_cost_usd, 4.5));
+    let neg_entry = tracker.record_turn_with_engine(
+        "t2",
+        ProviderName::Anthropic,
+        "custom-unpriced",
+        TurnUsage {
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            total_tokens: 150,
+            estimated_cost_usd: Some(-10.0),
+            ..TurnUsage::default()
+        },
+        None,
+        &engine,
+    );
+    assert!(neg_entry.estimated_cost_usd.is_none());
+    assert!(tracker.get_snapshot().estimated_total_cost_usd.is_none());
+
+    // 2. TurnRecorded snapshot carries updated warning_triggered / stop_triggered flags.
+    let mut tracker2 = SessionCostTracker::new(
+        "sess-flags",
+        Some(BudgetThresholds {
+            warn_at_usd: Some(0.5),
+            stop_at_usd: Some(1.0),
+        }),
+    );
+    let recorded_flags = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rf_clone = recorded_flags.clone();
+    tracker2.add_listener(move |evt| {
+        if let CostTrackerEvent::TurnRecorded { cumulative, .. } = evt {
+            rf_clone.lock().unwrap().push((
+                cumulative.budget_status.warning_triggered,
+                cumulative.budget_status.stop_triggered,
+            ));
+        }
+    });
+    tracker2.record_turn_with_engine(
+        "t1",
+        ProviderName::Anthropic,
+        "custom-unpriced",
+        TurnUsage {
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            total_tokens: 150,
+            estimated_cost_usd: Some(1.5),
+            ..TurnUsage::default()
+        },
+        None,
+        &engine,
+    );
+    assert_eq!(*recorded_flags.lock().unwrap(), vec![(true, true)]);
+
+    // 3. Zero-token unpriced primary does not poison a priced multi-model turn.
+    let mut tracker3 = SessionCostTracker::new("sess-router", None);
+    let parts = [(HAIKU, usage(1_000_000, 100_000))];
+    tracker3.record_turn_by_model_with_engine(
+        "t1",
+        ProviderName::ClaudeSdk,
+        "custom-unpriced-router",
+        sum(&parts),
+        &split(&parts),
+        &engine,
+    );
+    let snap3 = tracker3.get_snapshot();
+    assert!(snap3.cost_tracking_available);
+    assert!(close(snap3.estimated_total_cost_usd, 1.5));
+    assert_eq!(snap3.by_model.len(), 1);
+    assert_eq!(snap3.by_model[0].model, HAIKU);
+
+    // 4. Token additions saturate instead of overflowing u64.
+    let mut tracker4 = SessionCostTracker::new("sess-overflow", None);
+    let huge = TurnUsage {
+        prompt_tokens: u64::MAX,
+        completion_tokens: u64::MAX,
+        total_tokens: u64::MAX,
+        cached_prompt_tokens: Some(u64::MAX),
+        cache_write_prompt_tokens: Some(u64::MAX),
+        reasoning_output_tokens: Some(u64::MAX),
+        estimated_cost_usd: None,
+    };
+    tracker4.record_turn_with_engine(
+        "t1",
+        ProviderName::Anthropic,
+        "custom-unpriced",
+        huge.clone(),
+        None,
+        &engine,
+    );
+    tracker4.record_turn_with_engine(
+        "t1",
+        ProviderName::Anthropic,
+        "custom-unpriced",
+        huge,
+        None,
+        &engine,
+    );
+    let snap4 = tracker4.get_snapshot();
+    assert_eq!(snap4.total_prompt_tokens, u64::MAX);
+    assert_eq!(snap4.total_tokens, u64::MAX);
+}

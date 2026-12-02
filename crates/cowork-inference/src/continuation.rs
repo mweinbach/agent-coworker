@@ -249,9 +249,8 @@ pub fn validate_continuation_state<'a>(
     if state.provider_id() != current_provider || state.model() != current_model {
         return None;
     }
-    if let Some(stored_fp) = state.request_fingerprint()
-        && stored_fp != current_fingerprint
-    {
+    let stored_fp = state.request_fingerprint()?;
+    if stored_fp.is_empty() || current_fingerprint.is_empty() || stored_fp != current_fingerprint {
         return None;
     }
     Some(state)

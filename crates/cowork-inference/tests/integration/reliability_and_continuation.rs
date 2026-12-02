@@ -4,11 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cowork_inference::{
-    CanonicalMessage, ContentBlock, ContinuationFingerprintInput,
+    CanonicalMessage, ClientCapabilities, ContentBlock, ContinuationFingerprintInput,
     DEFAULT_HTTP_ATTEMPT_TIMEOUT_SECS, DEFAULT_MODEL_STEP_BUDGET_SECS, MessageRole,
     ProviderContinuationState, ProviderOpaqueMeta, ProviderTransportError, RequestPolicy,
-    StepBudget, StreamEvent, TextPhase, compute_backoff_delay_ms, compute_continuation_fingerprint,
-    execute_step_with_pre_output_retry, parse_retry_after_ms, validate_continuation_state,
+    StepBudget, StreamEvent, StreamEventProjector, TextPhase, compute_backoff_delay_ms,
+    compute_continuation_fingerprint, execute_step_with_pre_output_retry, execute_step_with_sink,
+    is_valid_tool_call_id_segment, parse_retry_after_ms, sanitize_openai_composite_tool_id,
+    sanitize_tool_call_id_segment, split_openai_tool_call_id, validate_continuation_state,
 };
 use serde_json::{Map, json};
 use tokio_util::sync::CancellationToken;
@@ -323,4 +325,167 @@ fn stream_error_codes_classify_transient_and_quota_failures() {
     assert!(!spend_cap.is_retryable());
     spend_cap.code = Some("insufficient_quota".to_string());
     assert!(!spend_cap.is_retryable());
+}
+
+#[test]
+fn validate_continuation_state_fails_closed_when_fingerprint_missing_or_empty() {
+    let missing_claude = ProviderContinuationState::ClaudeSdk {
+        model: "claude-sonnet-4-6".to_string(),
+        session_id: "sess_1".to_string(),
+        updated_at: "2026-10-30T00:00:00Z".to_string(),
+        request_fingerprint: None,
+        model_usage_totals: None,
+    };
+    assert!(
+        validate_continuation_state(
+            Some(&missing_claude),
+            "claude-sdk",
+            "claude-sonnet-4-6",
+            "fp"
+        )
+        .is_none()
+    );
+
+    let missing_acp = ProviderContinuationState::AntigravityAcp {
+        model: "gemini-2.5-pro".to_string(),
+        session_id: "acp_1".to_string(),
+        updated_at: "2026-10-30T00:00:00Z".to_string(),
+        request_fingerprint: None,
+        session_cost_usd: None,
+    };
+    assert!(
+        validate_continuation_state(
+            Some(&missing_acp),
+            "antigravity-acp",
+            "gemini-2.5-pro",
+            "fp"
+        )
+        .is_none()
+    );
+
+    let empty_codex = ProviderContinuationState::CodexCli {
+        model: "gpt-5.4".to_string(),
+        thread_id: "thr_1".to_string(),
+        updated_at: "2026-10-30T00:00:00Z".to_string(),
+        request_fingerprint: Some(String::new()),
+    };
+    assert!(validate_continuation_state(Some(&empty_codex), "codex-cli", "gpt-5.4", "").is_none());
+}
+
+#[tokio::test]
+async fn pre_output_retry_discards_whitespace_from_failed_attempt_before_projector() {
+    let policy = RequestPolicy {
+        timeout_ms: 5_000,
+        step_timeout_ms: 10_000,
+        max_attempts: 3,
+        base_delay_ms: 10,
+        max_retry_delay_ms: 100,
+    };
+    let budget = StepBudget::new(policy.step_timeout_ms, None);
+    let mut projector = StreamEventProjector::new("thread-1", ClientCapabilities::default());
+    let mut projected = Vec::new();
+    let mut sink = |ev: StreamEvent| {
+        projected.extend(projector.project(&ev));
+    };
+
+    let result = execute_step_with_sink(
+        &policy,
+        &budget,
+        &mut sink,
+        &mut |attempt, mut emit| async move {
+            if attempt == 1 {
+                emit(StreamEvent::TextStart {
+                    turn_id: "t1".to_string(),
+                    block_index: 0,
+                    phase: None,
+                });
+                emit(StreamEvent::TextDelta {
+                    turn_id: "t1".to_string(),
+                    block_index: 0,
+                    delta: "   \n\t  ".to_string(),
+                    phase: None,
+                });
+                return Err(ProviderTransportError::network("ECONNRESET"));
+            }
+            emit(StreamEvent::TextStart {
+                turn_id: "t1".to_string(),
+                block_index: 0,
+                phase: None,
+            });
+            emit(StreamEvent::TextDelta {
+                turn_id: "t1".to_string(),
+                block_index: 0,
+                delta: "Hello".to_string(),
+                phase: None,
+            });
+            emit(StreamEvent::TextEnd {
+                turn_id: "t1".to_string(),
+                block_index: 0,
+                text: "Hello".to_string(),
+                phase: None,
+                citations: vec![],
+                annotations: vec![],
+            });
+            Ok("ok")
+        },
+    )
+    .await
+    .expect("retry succeeds");
+    assert_eq!(result, "ok");
+
+    let deltas: Vec<&str> = projected
+        .iter()
+        .filter(|n| n.method == "item/agentMessage/delta")
+        .filter_map(|n| n.params["delta"].as_str())
+        .collect();
+    assert_eq!(deltas, vec!["Hello"]);
+    let started_ids: Vec<&str> = projected
+        .iter()
+        .filter(|n| n.method == "item/started")
+        .filter_map(|n| n.params["item"]["id"].as_str())
+        .collect();
+    assert_eq!(started_ids, vec!["agentMessage:t1"]);
+}
+
+#[test]
+fn sanitize_tool_call_ids_never_empty_respects_bounds_and_avoids_collisions() {
+    // Non-`|` invalid charset & >64 length on OpenAI
+    let non_composite = sanitize_openai_composite_tool_id("call:foo/bar");
+    assert!(is_valid_tool_call_id_segment(&non_composite, 64));
+
+    let long_a = format!("call_{}0001", "a".repeat(70));
+    let long_b = format!("call_{}0002", "a".repeat(70));
+    let san_a = sanitize_openai_composite_tool_id(&long_a);
+    let san_b = sanitize_openai_composite_tool_id(&long_b);
+    assert!(is_valid_tool_call_id_segment(&san_a, 64));
+    assert!(is_valid_tool_call_id_segment(&san_b, 64));
+    assert_ne!(san_a, san_b);
+
+    // Empty or punctuation-only call parts never yield empty call_id
+    for raw in ["", "|fc_1", "|fc_2", "...|fc_1", "___|fc_1"] {
+        let out = sanitize_openai_composite_tool_id(raw);
+        let (call_part, item_part) = split_openai_tool_call_id(&out);
+        assert!(
+            is_valid_tool_call_id_segment(call_part, 64),
+            "invalid call_part for {raw:?}: {out:?}"
+        );
+        if let Some(it) = item_part {
+            assert!(
+                is_valid_tool_call_id_segment(it, 64) && it.starts_with("fc"),
+                "invalid item_part for {raw:?}: {out:?}"
+            );
+        }
+    }
+    assert_ne!(
+        sanitize_openai_composite_tool_id("|fc_1"),
+        sanitize_openai_composite_tool_id("|fc_2")
+    );
+
+    // Distinct punctuation inputs never collide with each other or clean underscore equivalents
+    let dot = sanitize_tool_call_id_segment("call.1", "call.1", "tool", None, 64);
+    let colon = sanitize_tool_call_id_segment("call:1", "call:1", "tool", None, 64);
+    let clean = sanitize_tool_call_id_segment("call_1", "call_1", "tool", None, 64);
+    assert_ne!(dot, colon);
+    assert_ne!(dot, clean);
+    assert_ne!(colon, clean);
 }

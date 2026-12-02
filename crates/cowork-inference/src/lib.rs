@@ -28,8 +28,8 @@ pub use ast::{
     CanonicalMessage, Citation, ContentBlock, MediaKind, MediaSource, MessageRole,
     ProviderNativeToolRole, ProviderOpaqueMeta, StopReason, TextPhase, ToolDefinition,
     ToolResultPart, compose_openai_tool_call_id, extract_nested_citations,
-    filter_persisted_assistant_history, sanitize_openai_composite_tool_id,
-    split_openai_tool_call_id,
+    filter_persisted_assistant_history, is_valid_tool_call_id_segment,
+    sanitize_openai_composite_tool_id, sanitize_tool_call_id_segment, split_openai_tool_call_id,
 };
 pub use continuation::{
     ClaudeSdkModelUsageTotals, ContinuationFingerprintInput, ProviderContinuationState,

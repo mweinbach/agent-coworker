@@ -621,6 +621,11 @@ where
     for attempt_no in 1..=max_attempts {
         let emitted_visible = std::sync::Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
+        // Buffer pre-visible events (e.g., `TextStart` or whitespace-only `TextDelta`) until
+        // visible output arrives or the attempt succeeds, so a failed attempt that gets retried
+        // never mutates downstream `StreamEventProjector` state or leaks whitespace into the retry.
+        let mut buffered_pre_visible: Vec<StreamEvent> = Vec::new();
+        let mut flushed_visible = false;
 
         let vis_flag = std::sync::Arc::clone(&emitted_visible);
         let emit_cb: Box<dyn FnMut(StreamEvent) + Send> = Box::new(move |ev: StreamEvent| {
@@ -630,16 +635,33 @@ where
             let _ = tx.send(ev);
         });
 
+        let dispatch_event = |ev: StreamEvent,
+                              flushed_visible: &mut bool,
+                              buffered: &mut Vec<StreamEvent>,
+                              sink: &mut S| {
+            if *flushed_visible {
+                sink(ev);
+            } else if ev.is_visible_output() {
+                *flushed_visible = true;
+                for prev in buffered.drain(..) {
+                    sink(prev);
+                }
+                sink(ev);
+            } else {
+                buffered.push(ev);
+            }
+        };
+
         let mut attempt_fut = std::pin::pin!(budget.run(attempt_fn(attempt_no, emit_cb)));
         let outcome = loop {
             tokio::select! {
                 biased;
                 Some(ev) = rx.recv() => {
-                    sink(ev);
+                    dispatch_event(ev, &mut flushed_visible, &mut buffered_pre_visible, sink);
                 }
                 res = &mut attempt_fut => {
                     while let Ok(ev) = rx.try_recv() {
-                        sink(ev);
+                        dispatch_event(ev, &mut flushed_visible, &mut buffered_pre_visible, sink);
                     }
                     break res;
                 }
@@ -647,8 +669,14 @@ where
         };
 
         match outcome {
-            Ok(val) => return Ok(val),
+            Ok(val) => {
+                for prev in buffered_pre_visible.drain(..) {
+                    sink(prev);
+                }
+                return Ok(val);
+            }
             Err(err) => {
+                buffered_pre_visible.clear();
                 let already_visible = emitted_visible.load(Ordering::SeqCst);
                 if already_visible
                     || attempt_no >= max_attempts

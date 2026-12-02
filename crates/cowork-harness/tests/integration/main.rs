@@ -12,6 +12,7 @@ mod child_turn_partial_results_tests;
 mod codemode_and_workflow_harness_tests;
 mod codex_native_approval_policy_tests;
 mod codex_native_steer_content_tests;
+mod harness_invariant_regression_tests;
 mod idempotency_references_and_memory_model_tests;
 mod interaction_reply_parsing_tests;
 mod marketplace_registry_ts_compat;

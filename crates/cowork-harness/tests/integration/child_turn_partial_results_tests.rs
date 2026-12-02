@@ -424,31 +424,54 @@ async fn follow_up_waits_for_the_previous_status_to_reach_disk() {
     let executor = Arc::new(ScriptedExecutor::default());
     let control = open_parent(&cfg, &db, &executor);
     // The executor returned, but the old loop still owes a durable completion and status event.
-    // Hold the DB lock there and check that a follow-up waits before starting a fresh loop.
+    // Hold the DB lock there and verify `execution_state` / `busy` stay active (so `wait` does
+    // not wake early) and a follow-up does not start a second turn until persistence completes.
     let d = control
         .spawn(spawn_req("HOLD_SUCCESS"), &[], &[], None)
         .await
         .unwrap()
         .agent_id;
     executor.tool_step_done.notified().await;
-    let mut follow_up = Box::pin(control.send_input(&d, "after persisted turn", false));
     db.write_coordinator()
         .run_exclusive("hold final status", || async {
             executor.release_cleanup.notify_one();
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while control.inspect(&d).unwrap().agent.busy {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert!(futures_util::poll!(&mut follow_up).is_pending());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let snap = control.inspect(&d).unwrap();
+            assert!(
+                snap.agent.busy,
+                "child must remain busy until DB persist completes"
+            );
+            assert_eq!(snap.agent.execution_state, "running");
+            let early_wait = control
+                .wait(
+                    std::slice::from_ref(&d),
+                    Some(50),
+                    Some("all"),
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(
+                early_wait.timed_out,
+                "wait() must not wake before DB persist completes"
+            );
+            control
+                .send_input(&d, "after persisted turn", false)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                executor.inputs.lock().len(),
+                1,
+                "follow-up turn must not start while previous status persist is blocked"
+            );
             Ok(())
         })
         .await
         .unwrap();
-    follow_up.await.unwrap();
     wait_settled(&control, &d).await;
+    assert_eq!(executor.inputs.lock().len(), 2);
 
     let _ = fs::remove_dir_all(&base);
 }

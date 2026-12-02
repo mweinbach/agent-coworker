@@ -404,18 +404,11 @@ fn classify_native_tool_kind(
         "askuserquestion" | "ask_user" => Ok(NativeToolKind::AskUser),
         "skill" => Ok(NativeToolKind::Skill),
         "task" | "agent" | "spawnagent" | "invoke_subagent" => Ok(NativeToolKind::Subagent),
-        "todowrite"
-        | "todoread"
-        | "todo_write"
-        | "enterplanmode"
-        | "exitplanmode"
-        | "taskcreate"
-        | "taskget"
-        | "tasklist"
-        | "taskupdate"
-        | "toolsearch"
-        | "listmcpresourcestool"
-        | "readmcpresourcetool" => Ok(NativeToolKind::SessionMeta),
+        "listmcpresourcestool" | "readmcpresourcetool" => Ok(NativeToolKind::McpCall),
+        "todowrite" | "todoread" | "todo_write" | "enterplanmode" | "exitplanmode"
+        | "taskcreate" | "taskget" | "tasklist" | "taskupdate" | "toolsearch" => {
+            Ok(NativeToolKind::SessionMeta)
+        }
         _ => match kind_lower.as_deref() {
             Some("read") => Ok(NativeToolKind::ReadFile),
             Some("search") => Ok(NativeToolKind::ReadDirOrSearch),
@@ -1202,14 +1195,33 @@ fn validate_web_search(
     })
 }
 
-fn extract_mcp_server_name(tool_name: &str) -> Option<&str> {
-    if let Some(rest) = tool_name.strip_prefix("mcp__") {
-        rest.split("__").next().filter(|s| !s.is_empty())
-    } else if let Some(rest) = tool_name.strip_prefix("mcp_") {
-        rest.split('_').next().filter(|s| !s.is_empty())
-    } else {
-        None
+fn extract_mcp_server_name<'a>(
+    parsed: &'a ParsedNativeRequest<'a>,
+) -> Result<Option<&'a str>, String> {
+    if let Some(rest) = parsed.tool_name.strip_prefix("mcp__") {
+        return Ok(rest.split("__").next().filter(|s| !s.is_empty()));
     }
+    if let Some(rest) = parsed.tool_name.strip_prefix("mcp_") {
+        return Ok(rest.split('_').next().filter(|s| !s.is_empty()));
+    }
+    for key in ["server", "serverName", "server_name"] {
+        match parsed.input.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Ok(Some(trimmed));
+                }
+            }
+            Some(_) => {
+                return Err(format!(
+                    "Native MCP tool '{}' has non-string '{key}' parameter.",
+                    parsed.tool_name
+                ));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn validate_mcp_call(
@@ -1219,11 +1231,17 @@ fn validate_mcp_call(
     scoped: bool,
     network_allowed: bool,
 ) -> Result<ApprovalDecisionRequest, String> {
+    if ctx.agent_config.as_ref().is_some_and(|c| !c.enable_mcp) {
+        return Err(
+            "Native MCP tool call is blocked because MCP is disabled for this turn.".into(),
+        );
+    }
     if read_only || scoped || !network_allowed {
         return Err("Native MCP tool call cannot preserve this turn's sandbox hard floors.".into());
     }
+    let server_opt = extract_mcp_server_name(parsed)?;
     if let Some(allowed_servers) = &ctx.allowed_mcp_servers {
-        let server = extract_mcp_server_name(&parsed.tool_name).ok_or_else(|| {
+        let server = server_opt.ok_or_else(|| {
             format!(
                 "Native MCP tool '{}' does not identify an MCP server.",
                 parsed.tool_name
@@ -2353,7 +2371,7 @@ fn brace_character_class_members(inner: &[ShellWordChar]) -> Result<Vec<ShellWor
     while i < inner.len() {
         if i + 2 < inner.len() && inner[i + 1] == ('-', false) {
             let (lo, hi) = (inner[i].0 as u32, inner[i + 2].0 as u32);
-            if hi >= lo && hi - lo > MAX_BRACE_EXPANSIONS as u32 {
+            if lo.abs_diff(hi) > MAX_BRACE_EXPANSIONS as u32 {
                 return Err("Native shell brace expansion exceeded safety limit.".to_owned());
             }
             let quoted = inner[i].1 && inner[i + 2].1;

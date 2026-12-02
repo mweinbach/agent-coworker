@@ -201,6 +201,7 @@ pub struct ChildTurnResult {
 pub struct ChildTurnError {
     pub message: String,
     pub partial: Option<ChildTurnResult>,
+    interrupted: bool,
 }
 
 impl ChildTurnError {
@@ -208,7 +209,22 @@ impl ChildTurnError {
         Self {
             message: message.into(),
             partial: Some(partial),
+            interrupted: false,
         }
+    }
+
+    /// Constructs a typed cancellation error so `AgentControl` distinguishes genuine turn
+    /// cancellation from transport/provider errors whose text happens to mention "interrupted".
+    pub fn interrupted(message: impl Into<String>, partial: Option<ChildTurnResult>) -> Self {
+        Self {
+            message: message.into(),
+            partial,
+            interrupted: true,
+        }
+    }
+
+    pub fn is_interrupted(&self) -> bool {
+        self.interrupted
     }
 }
 
@@ -217,6 +233,7 @@ impl From<String> for ChildTurnError {
         Self {
             message,
             partial: None,
+            interrupted: false,
         }
     }
 }
@@ -343,11 +360,45 @@ impl ParentSlotTracker {
                 matches!(
                     c.summary.execution_state.as_str(),
                     "pending_init" | "running"
-                ) || (c.summary.lifecycle_state == "closed"
-                    && c.loop_finished.as_ref().is_some_and(|t| !t.is_cancelled()))
+                ) || c.loop_finished.as_ref().is_some_and(|t| !t.is_cancelled())
             })
             .count();
         self.reserved_spawns + running
+    }
+}
+
+/// Panic-safe RAII teardown guard for `AgentControl::launch_turn_loop`. Ensures that if the
+/// spawned turn loop panics or exits unexpectedly, the child transitions out of `"running"` /
+/// `busy = true`, clears `cancel_token` and `pending_inputs`, cancels `loop_finished`, and wakes
+/// `status_bus` waiters so slots cannot leak and `wait`/`quiesce_children` cannot deadlock.
+struct TurnLoopTeardownGuard {
+    state: Arc<Mutex<ParentSlotTracker>>,
+    status_bus: Arc<Notify>,
+    agent_id: String,
+    finished: Option<tokio_util::sync::DropGuard>,
+}
+
+impl Drop for TurnLoopTeardownGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.state.lock();
+            if let Some(entry) = guard.children.get_mut(&self.agent_id)
+                && (matches!(
+                    entry.summary.execution_state.as_str(),
+                    "pending_init" | "running"
+                ) || entry.summary.busy)
+            {
+                entry.cancel_token = None;
+                entry.pending_inputs.clear();
+                if entry.summary.lifecycle_state != "closed" {
+                    entry.summary.execution_state = "errored".to_owned();
+                }
+                entry.summary.busy = false;
+                entry.summary.updated_at = Utc::now().to_rfc3339();
+            }
+        }
+        self.finished.take();
+        self.status_bus.notify_waiters();
     }
 }
 
@@ -816,11 +867,16 @@ impl AgentControl {
             last_turn_usage: None,
         };
 
+        let initial_serialized_msgs: Vec<Value> = prep
+            .initial_messages
+            .iter()
+            .filter_map(|m| serde_json::to_value(m).ok())
+            .collect();
         let mutation = build_child_session_mutation(
             &agent_cfg,
             &summary,
             &prep.role_prompt,
-            &[],
+            &initial_serialized_msgs,
             &prep.todos,
             prep.harness_ctx.as_ref(),
             &prep.sandbox,
@@ -905,6 +961,12 @@ impl AgentControl {
 
         let finished = loop_finished.drop_guard();
         tokio::spawn(async move {
+            let _loop_guard = TurnLoopTeardownGuard {
+                state: Arc::clone(&state),
+                status_bus: Arc::clone(&status_bus),
+                agent_id: agent_id.clone(),
+                finished: Some(finished),
+            };
             let mut next_prompt = Some((initial_prompt, initial_cancel));
             let mut held_reservation = initial_reservation;
             while let Some((prompt, cancel_token)) = next_prompt.take() {
@@ -965,13 +1027,16 @@ impl AgentControl {
                 };
                 let was_cancelled = cancel_token.is_cancelled();
 
-                let (updated_summary, role_prompt, msgs, todos, hctx, sandbox) = {
+                // Update transcript/usage/preview and snapshot the DB mutation, but keep the
+                // in-memory `execution_state` as `"running"` / `busy = true` until SQLite
+                // persistence completes AND `ChildTurnReservation` is released.
+                let (desired_terminal_state, db_summary, role_prompt, msgs, todos, hctx, sandbox) = {
                     let mut guard = state.lock();
                     let Some(entry) = guard.children.get_mut(&agent_id) else {
                         break;
                     };
                     entry.summary.updated_at = Utc::now().to_rfc3339();
-                    match outcome {
+                    let desired_state = match outcome {
                         Ok(res) => {
                             record_child_turn_history_and_usage(entry, res.messages, &res.usage);
                             entry.latest_assistant_text = res.latest_assistant_text.clone();
@@ -981,23 +1046,17 @@ impl AgentControl {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(|s| s.chars().take(CHILD_PREVIEW_CHARS).collect());
-                            if entry.summary.lifecycle_state != "closed" {
-                                if let Some(queued) = entry.pending_inputs.pop_front() {
-                                    let tok = CancellationToken::new();
-                                    entry.cancel_token = Some(tok.clone());
-                                    entry.summary.execution_state = "running".to_owned();
-                                    entry.summary.busy = true;
-                                    next_prompt = Some((queued, tok));
-                                } else {
-                                    entry.cancel_token = None;
-                                    entry.summary.execution_state = "completed".to_owned();
-                                    entry.summary.busy = false;
-                                }
-                            }
+                            "completed"
                         }
                         Err(err) => {
                             // Keep the interrupted/failed turn's request, completed steps and
-                            // their usage so a follow-up resumes from what actually happened.
+                            // their usage so a follow-up resumes from what actually happened,
+                            // while replacing any stale previous-turn assistant text/report.
+                            let is_int = was_cancelled || err.is_interrupted();
+                            let partial_text = err
+                                .partial
+                                .as_ref()
+                                .and_then(|p| p.latest_assistant_text.clone());
                             if let Some(partial) = err.partial {
                                 record_child_turn_history_and_usage(
                                     entry,
@@ -1005,30 +1064,28 @@ impl AgentControl {
                                     &partial.usage,
                                 );
                             }
-                            let err = err.message;
-                            if entry.summary.lifecycle_state != "closed" {
-                                if let Some(queued) = entry.pending_inputs.pop_front() {
-                                    let tok = CancellationToken::new();
-                                    entry.cancel_token = Some(tok.clone());
-                                    entry.summary.execution_state = "running".to_owned();
-                                    entry.summary.busy = true;
-                                    next_prompt = Some((queued, tok));
-                                } else {
-                                    entry.cancel_token = None;
-                                    let is_int = was_cancelled
-                                        || err.to_ascii_lowercase().contains("interrupted");
-                                    entry.summary.execution_state = if is_int {
-                                        "completed".to_owned()
-                                    } else {
-                                        "errored".to_owned()
-                                    };
-                                    entry.summary.busy = false;
-                                }
-                            }
+                            entry.latest_assistant_text = partial_text.clone();
+                            entry.summary.last_message_preview = partial_text
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.chars().take(CHILD_PREVIEW_CHARS).collect());
+                            if is_int { "completed" } else { "errored" }
+                        }
+                    };
+                    let mut db_summary = entry.summary.clone();
+                    if db_summary.lifecycle_state != "closed" {
+                        if !entry.pending_inputs.is_empty() {
+                            db_summary.execution_state = "running".to_owned();
+                            db_summary.busy = true;
+                        } else {
+                            db_summary.execution_state = desired_state.to_owned();
+                            db_summary.busy = false;
                         }
                     }
                     (
-                        entry.summary.clone(),
+                        desired_state,
+                        db_summary,
                         entry.role_prompt.clone(),
                         entry.messages.clone(),
                         entry.todos.clone(),
@@ -1043,7 +1100,7 @@ impl AgentControl {
                     .collect();
                 let mutation = build_child_session_mutation(
                     &agent_cfg,
-                    &updated_summary,
+                    &db_summary,
                     &role_prompt,
                     &serialized_msgs,
                     &todos,
@@ -1051,36 +1108,79 @@ impl AgentControl {
                     &sandbox,
                     "agent_status",
                 );
-                let mut updated_summary = updated_summary;
-                if let Ok((seq, written)) = session_db
+                let persist_result = session_db
                     .persist_session_mutation_reconciled(mutation, keep_server_owned_child_metadata)
-                    .await
-                    && let Some(entry) = state.lock().children.get_mut(&agent_id)
-                {
-                    entry.persisted_seq = entry.persisted_seq.max(seq);
-                    entry.summary.title = written.title.clone();
-                    updated_summary.title = written.title;
-                }
-                // Keep the thread reserved straight into a queued follow-up; otherwise release it
-                // now that the run's history is persisted.
-                held_reservation = if next_prompt.is_some() {
-                    reservation
-                } else {
-                    None
+                    .await;
+
+                // Check if another input is queued; if so keep the reservation straight into the
+                // next turn. Otherwise release `reservation` BEFORE publishing the terminal state.
+                let continued_summary = {
+                    let mut guard = state.lock();
+                    if let Some(entry) = guard.children.get_mut(&agent_id) {
+                        if let Ok((seq, ref written)) = persist_result {
+                            entry.persisted_seq = entry.persisted_seq.max(seq);
+                            entry.summary.title = written.title.clone();
+                        }
+                        if entry.summary.lifecycle_state != "closed"
+                            && let Some(queued) = entry.pending_inputs.pop_front()
+                        {
+                            let tok = CancellationToken::new();
+                            entry.cancel_token = Some(tok.clone());
+                            entry.summary.execution_state = "running".to_owned();
+                            entry.summary.busy = true;
+                            next_prompt = Some((queued, tok));
+                            Some(entry.summary.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 };
 
-                (event_sink)(
-                    "cowork/session/agentStatus",
-                    json!({
-                        "type": "agent_status",
-                        "sessionId": parent_id,
-                        "agent": updated_summary,
-                    }),
-                );
-                status_bus.notify_waiters();
+                let updated_summary = if let Some(summary) = continued_summary {
+                    held_reservation = reservation;
+                    Some(summary)
+                } else {
+                    // Release the thread reservation before publishing `"completed"` / `"errored"`,
+                    // so callers woken by `wait()` can immediately start a direct turn.
+                    drop(reservation);
+                    let mut guard = state.lock();
+                    guard.children.get_mut(&agent_id).map(|entry| {
+                        if entry.summary.lifecycle_state != "closed"
+                            && let Some(queued) = entry.pending_inputs.pop_front()
+                        {
+                            let tok = CancellationToken::new();
+                            entry.cancel_token = Some(tok.clone());
+                            entry.summary.execution_state = "running".to_owned();
+                            entry.summary.busy = true;
+                            next_prompt = Some((queued, tok));
+                        } else {
+                            entry.cancel_token = None;
+                            if entry.summary.lifecycle_state != "closed" {
+                                entry.summary.execution_state = desired_terminal_state.to_owned();
+                            }
+                            entry.summary.busy = false;
+                        }
+                        entry.summary.clone()
+                    })
+                };
+
+                if let Some(updated_summary) = updated_summary {
+                    (event_sink)(
+                        "cowork/session/agentStatus",
+                        json!({
+                            "type": "agent_status",
+                            "sessionId": parent_id,
+                            "agent": updated_summary,
+                        }),
+                    );
+                }
+                if next_prompt.is_some() {
+                    status_bus.notify_waiters();
+                }
             }
-            drop(finished);
-            status_bus.notify_waiters();
+            // `_loop_guard` drops here: cancels `loop_finished` and wakes `status_bus` waiters.
         });
     }
 

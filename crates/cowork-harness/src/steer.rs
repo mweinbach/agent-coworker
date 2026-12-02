@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -46,9 +46,48 @@ struct ActiveCodexBinding {
 #[derive(Default)]
 struct SteerQueue {
     entries: VecDeque<SteerEntry>,
+    /// Steer request IDs whose native Codex `turn/steer` RPC is still in flight.
+    native_in_flight_ids: HashSet<String>,
     /// Set once the turn stops admitting steers (it is settling); later `turn/steer` requests are
     /// rejected instead of being queued where nothing would ever drain them.
     admission_closed: bool,
+}
+
+/// Default bounded wait for in-flight native Codex `turn/steer` RPCs to settle. Exceeds
+/// `CodexAppServerClient`'s 30s RPC timeout so slow native steers resolve before settlement.
+const DEFAULT_NATIVE_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(35);
+
+struct InFlightSteerGuard {
+    queue: Arc<Mutex<SteerQueue>>,
+    in_flight: Arc<AtomicUsize>,
+    settled: Arc<tokio::sync::Notify>,
+    steer_req_id: Option<String>,
+}
+
+impl InFlightSteerGuard {
+    fn finish(mut self, accepted: bool) {
+        if let Some(req_id) = self.steer_req_id.take() {
+            {
+                let mut q = self.queue.lock();
+                if accepted && let Some(e) = q.entries.iter_mut().find(|e| e.request_id == req_id) {
+                    e.delivered_natively = true;
+                }
+                q.native_in_flight_ids.remove(&req_id);
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.settled.notify_waiters();
+        }
+    }
+}
+
+impl Drop for InFlightSteerGuard {
+    fn drop(&mut self) {
+        if let Some(req_id) = self.steer_req_id.take() {
+            self.queue.lock().native_in_flight_ids.remove(&req_id);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.settled.notify_waiters();
+        }
+    }
 }
 
 pub struct SteerCoordinator {
@@ -59,6 +98,7 @@ pub struct SteerCoordinator {
     /// Native Codex `turn/steer` requests still awaiting a response.
     native_in_flight: Arc<AtomicUsize>,
     native_settled: Arc<tokio::sync::Notify>,
+    native_settlement_timeout: Duration,
     idempotency: Mutex<VecDeque<SteerIdempotencyRecord>>,
     codex_binding: Mutex<Option<ActiveCodexBinding>>,
 }
@@ -87,9 +127,16 @@ impl SteerCoordinator {
             queue: Arc::new(Mutex::new(SteerQueue::default())),
             native_in_flight: Arc::new(AtomicUsize::new(0)),
             native_settled: Arc::new(tokio::sync::Notify::new()),
+            native_settlement_timeout: DEFAULT_NATIVE_SETTLEMENT_TIMEOUT,
             idempotency: Mutex::new(VecDeque::new()),
             codex_binding: Mutex::new(None),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_native_settlement_timeout_for_tests(mut self, timeout: Duration) -> Self {
+        self.native_settlement_timeout = timeout;
+        self
     }
 
     pub fn turn_id(&self) -> &str {
@@ -235,16 +282,20 @@ impl SteerCoordinator {
             Some((binding, expected_turn_id, input_for_codex?))
         });
         if native.is_some() {
+            queue.native_in_flight_ids.insert(req_id.clone());
             self.native_in_flight.fetch_add(1, Ordering::SeqCst);
         }
         drop(queue);
 
         if let Some((binding, expected_turn_id, input)) = native {
-            let queue = Arc::clone(&self.queue);
-            let in_flight = Arc::clone(&self.native_in_flight);
-            let settled = Arc::clone(&self.native_settled);
-            let steer_req_id = req_id.clone();
+            let guard = InFlightSteerGuard {
+                queue: Arc::clone(&self.queue),
+                in_flight: Arc::clone(&self.native_in_flight),
+                settled: Arc::clone(&self.native_settled),
+                steer_req_id: Some(req_id.clone()),
+            };
             tokio::spawn(async move {
+                let guard = guard;
                 let accepted = binding
                     .client
                     .steer_turn(CodexTurnSteerParams {
@@ -255,17 +306,7 @@ impl SteerCoordinator {
                     })
                     .await
                     .is_ok();
-                if accepted
-                    && let Some(e) = queue
-                        .lock()
-                        .entries
-                        .iter_mut()
-                        .find(|e| e.request_id == steer_req_id)
-                {
-                    e.delivered_natively = true;
-                }
-                in_flight.fetch_sub(1, Ordering::SeqCst);
-                settled.notify_waiters();
+                guard.finish(accepted);
             });
         }
 
@@ -275,16 +316,28 @@ impl SteerCoordinator {
         }))
     }
 
-    /// Drains every queued steer. Entries with `delivered_natively` were already consumed by
-    /// the native Codex turn and must only be recorded, not resubmitted.
+    /// Drains queued steers that are still owed to the provider: excludes steers already
+    /// accepted natively (`delivered_natively`) and steers whose native `turn/steer` RPC is still
+    /// in flight, so an accepted or in-flight steer is never double-submitted or falsely rejected.
     pub fn drain_pending(&self) -> Vec<SteerEntry> {
-        self.queue.lock().entries.drain(..).collect()
+        let mut q = self.queue.lock();
+        let mut drained = Vec::new();
+        let mut retained = VecDeque::new();
+        while let Some(entry) = q.entries.pop_front() {
+            if !entry.delivered_natively && !q.native_in_flight_ids.contains(&entry.request_id) {
+                drained.push(entry);
+            } else {
+                retained.push_back(entry);
+            }
+        }
+        q.entries = retained;
+        drained
     }
 
     /// Waits (bounded) for in-flight native `turn/steer` requests to resolve so each queued
     /// entry is known to be either natively delivered or still owed to the provider.
     pub async fn settle_native_deliveries(&self) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + self.native_settlement_timeout;
         while self.native_in_flight.load(Ordering::SeqCst) > 0 {
             let notified = self.native_settled.notified();
             if self.native_in_flight.load(Ordering::SeqCst) == 0 {
@@ -305,13 +358,46 @@ impl SteerCoordinator {
         delivered
     }
 
-    /// Whether a steer is still owed to the provider (natively delivered ones are not).
+    /// Whether a steer is still owed to the provider (natively delivered and still-in-flight
+    /// steers are not).
     pub fn has_pending(&self) -> bool {
+        let q = self.queue.lock();
+        q.entries
+            .iter()
+            .any(|e| !e.delivered_natively && !q.native_in_flight_ids.contains(&e.request_id))
+    }
+
+    /// Clears the active native Codex turn binding (e.g. between steps or when a turn ends) so
+    /// steers arriving after a step finishes are not forwarded to the ended `codex_turn_id`.
+    pub fn clear_codex_binding(&self) {
+        *self.codex_binding.lock() = None;
+    }
+
+    /// Test hook: marks a queued steer as having a native `turn/steer` RPC currently in flight
+    /// and returns a RAII guard whose drop clears the in-flight state (simulating panic/finish).
+    #[doc(hidden)]
+    pub fn mark_native_in_flight_for_tests(&self, request_id: &str) -> impl Drop {
         self.queue
             .lock()
-            .entries
-            .iter()
-            .any(|e| !e.delivered_natively)
+            .native_in_flight_ids
+            .insert(request_id.to_owned());
+        self.native_in_flight.fetch_add(1, Ordering::SeqCst);
+        InFlightSteerGuard {
+            queue: Arc::clone(&self.queue),
+            in_flight: Arc::clone(&self.native_in_flight),
+            settled: Arc::clone(&self.native_settled),
+            steer_req_id: Some(request_id.to_owned()),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn native_in_flight_count_for_tests(&self) -> usize {
+        self.native_in_flight.load(Ordering::SeqCst)
+    }
+
+    #[doc(hidden)]
+    pub fn has_codex_binding_for_tests(&self) -> bool {
+        self.codex_binding.lock().is_some()
     }
 
     /// Test hook: marks a queued steer as accepted by the native Codex turn.

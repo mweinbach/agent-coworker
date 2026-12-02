@@ -333,12 +333,21 @@ impl TurnStepRunner {
         } else {
             false
         };
+        let teardown = TurnTeardownGuard {
+            tool_ctx,
+            installed_cost_bridge,
+            codex_catalog: self.codex_catalog.clone(),
+            steer: Arc::clone(steer),
+            interactions: Arc::clone(interactions),
+            completed_normally: false,
+        };
 
         let effective_tool_calling = self
             .tool_calling_override
             .clone()
             .or_else(|| {
-                tool_ctx
+                teardown
+                    .tool_ctx
                     .agent_config
                     .as_ref()
                     .map(|c| c.tool_calling.clone())
@@ -368,7 +377,7 @@ impl TurnStepRunner {
             self.codex_catalog.publish(BridgeCatalogState {
                 tools: empty_tools.clone(),
                 deferred: None,
-                cost_tracker_bridge: tool_ctx.cost_tracker_bridge.clone(),
+                cost_tracker_bridge: teardown.tool_ctx.cost_tracker_bridge.clone(),
             });
             (
                 empty_tools,
@@ -397,7 +406,7 @@ impl TurnStepRunner {
                 effective_tool_calling.deferred_tool_search && !use_native_tool_search;
             let use_harness_code_mode = effective_tool_calling.code_mode && !use_native_ptc;
 
-            let mut tools_map = create_builtin_tools(tool_ctx);
+            let mut tools_map = create_builtin_tools(teardown.tool_ctx);
             let mut catalog_tools = tools_map.clone();
             catalog_tools.remove("toolSearch");
             catalog_tools.remove("mcpCall");
@@ -413,24 +422,26 @@ impl TurnStepRunner {
             }
 
             if (effective_tool_calling.deferred_tool_search || effective_tool_calling.code_mode)
-                && let (Some(cache), Some(agent_cfg)) =
-                    (&tool_ctx.mcp_tool_cache, &tool_ctx.agent_config)
+                && let (Some(cache), Some(agent_cfg)) = (
+                    &teardown.tool_ctx.mcp_tool_cache,
+                    &teardown.tool_ctx.agent_config,
+                )
                 && agent_cfg.enable_mcp
             {
                 if use_native_tool_search || use_harness_tool_search || use_native_ptc {
                     tools_map.remove("mcpCall");
                 }
-                if cowork_tools::mcp_access_enabled(tool_ctx) {
+                if cowork_tools::mcp_access_enabled(teardown.tool_ctx) {
                     let agent_cfg_cloned = Arc::clone(agent_cfg);
-                    let env_cloned = tool_ctx.env.clone();
-                    let read_only_role = tool_ctx.read_only_role;
-                    let allowed_servers = tool_ctx.allowed_mcp_servers.clone();
+                    let env_cloned = teardown.tool_ctx.env.clone();
+                    let read_only_role = teardown.tool_ctx.read_only_role;
+                    let allowed_servers = teardown.tool_ctx.allowed_mcp_servers.clone();
                     let existing_keys: BTreeSet<String> = catalog_tools.keys().cloned().collect();
                     if let Ok(mcp_adapters) = cache
                         .with_tools(
                             &agent_cfg_cloned,
                             &env_cloned,
-                            &tool_ctx.session_id,
+                            &teardown.tool_ctx.session_id,
                             move |loaded, _| {
                                 let mut out: Vec<Arc<dyn cowork_tools::BuiltinTool>> = Vec::new();
                                 for t in loaded {
@@ -538,7 +549,7 @@ impl TurnStepRunner {
                 tools: tools_map.clone(),
                 deferred: use_harness_tool_search
                     .then(|| (deferred_catalog.clone(), Arc::clone(&shared_activated))),
-                cost_tracker_bridge: tool_ctx.cost_tracker_bridge.clone(),
+                cost_tracker_bridge: teardown.tool_ctx.cost_tracker_bridge.clone(),
             });
             (
                 tools_map,
@@ -564,12 +575,16 @@ impl TurnStepRunner {
         // Provider-executed MCP servers (Gemini `nativeMcpServer(s)`) are called by the provider,
         // never by Cowork, so this session's MCP permissions decide which ones are declared at
         // all: the same rule as the Cowork-executed MCP tools registered above.
-        let enable_mcp = tool_ctx.agent_config.as_ref().is_some_and(|c| c.enable_mcp);
+        let enable_mcp = teardown
+            .tool_ctx
+            .agent_config
+            .as_ref()
+            .is_some_and(|c| c.enable_mcp);
         retain_google_native_mcp_servers(&mut step_provider_options, |server| {
             native_mcp_server_allowed(
                 enable_mcp,
-                tool_ctx.read_only_role,
-                tool_ctx.allowed_mcp_servers.as_ref(),
+                teardown.tool_ctx.read_only_role,
+                teardown.tool_ctx.allowed_mcp_servers.as_ref(),
                 server,
             )
         });
@@ -842,6 +857,7 @@ impl TurnStepRunner {
             };
             let step_ok = match step_result {
                 Ok(res) => {
+                    steer.clear_codex_binding();
                     model_call(ModelCallOutcome::Completed {
                         assistant: &res.assistant,
                         usage: &res.usage,
@@ -849,12 +865,30 @@ impl TurnStepRunner {
                     res
                 }
                 Err(err) => {
+                    let is_abort = err.is_abort || self.cancel_token.is_cancelled();
+                    if is_abort {
+                        steer.interrupt_codex_if_bound();
+                    }
+                    steer.clear_codex_binding();
                     model_call(ModelCallOutcome::Failed {
                         message: &err.message,
                         code: err.code.as_deref(),
-                        aborted: err.is_abort || self.cancel_token.is_cancelled(),
+                        aborted: is_abort,
                     });
-                    if err.is_abort || self.cancel_token.is_cancelled() {
+                    // Settle natively delivered Codex steers causally before appending partial
+                    // assistant output or emitting `StreamEvent::Error` so history never places
+                    // a consumed steer after partial output or leaves a dangling `User` tail.
+                    steer.settle_native_deliveries().await;
+                    let delivered_steers = steer.take_natively_delivered();
+                    if is_abort {
+                        for entry in delivered_steers {
+                            emit_steer_user_message_event(
+                                &self.cfg.turn_id,
+                                &entry,
+                                &mut projector,
+                                &emit_stream_event,
+                            );
+                        }
                         status = "interrupted".to_owned();
                     } else {
                         status = "failed".to_owned();
@@ -862,8 +896,27 @@ impl TurnStepRunner {
                         // next request sees what the transcript shows (`pi/runTurn.ts` parity).
                         // Its tool calls never ran and are dropped. A user stop discards the
                         // in-flight step instead, as TS did (`codexAppServer/runTurn.ts`).
-                        if let Some(partial) = partial_output.into_inner().into_message() {
+                        let partial = partial_output.into_inner().into_message();
+                        if let Some(partial) = partial {
+                            for entry in delivered_steers {
+                                record_steer_message(
+                                    &self.cfg.turn_id,
+                                    entry,
+                                    &mut history,
+                                    &mut projector,
+                                    &emit_stream_event,
+                                );
+                            }
                             history.push(partial);
+                        } else {
+                            for entry in delivered_steers {
+                                emit_steer_user_message_event(
+                                    &self.cfg.turn_id,
+                                    &entry,
+                                    &mut projector,
+                                    &emit_stream_event,
+                                );
+                            }
                         }
                         emit_stream_event(
                             &mut projector,
@@ -936,7 +989,7 @@ impl TurnStepRunner {
                 last_assistant_text = Some(text);
             }
             let mut tool_calls = Vec::<ToolBatchCall>::new();
-            let mut caller_meta_by_id = HashMap::<String, Map<String, Value>>::new();
+            let mut caller_meta_by_index = Vec::<Option<Map<String, Value>>>::new();
             for block in &step_ok.assistant.content {
                 if let ContentBlock::ToolCall {
                     id,
@@ -952,9 +1005,7 @@ impl TurnStepRunner {
                             caller_extra.insert(key.to_owned(), val.clone());
                         }
                     }
-                    if !caller_extra.is_empty() {
-                        caller_meta_by_id.insert(id.clone(), caller_extra);
-                    }
+                    caller_meta_by_index.push((!caller_extra.is_empty()).then_some(caller_extra));
                     tool_calls.push(ToolBatchCall {
                         call_id: id.clone(),
                         tool_name: name.clone(),
@@ -1034,17 +1085,19 @@ impl TurnStepRunner {
             }
 
             // Partition deferred meta-tools (`toolSearch` / `toolCall`) + normal tools,
-            // preserving exact call order and parallel-read batching. When `tools_disabled` is
-            // active for this turn, refuse any hallucinated tool call without side effects.
-            let mut result_blocks = Vec::with_capacity(tool_calls.len());
+            // preserving exact call order and parallel-read batching. Pair every result by
+            // occurrence index so duplicate `call_id`s stay 1:1 with their own call metadata.
+            // When `tools_disabled` is active for this turn, refuse any hallucinated tool call
+            // without side effects.
+            let mut result_slots: Vec<Option<ContentBlock>> = vec![None; tool_calls.len()];
             let mut interrupted_mid_batch = false;
             if self.tools_disabled {
-                for call in &tool_calls {
+                for (call_idx, call) in tool_calls.iter().enumerate() {
                     if self.cancel_token.is_cancelled() || *self.cancel_rx.borrow() {
                         interrupted_mid_batch = true;
                         break;
                     }
-                    result_blocks.push(finalize_tool_call_result(
+                    result_slots[call_idx] = Some(finalize_tool_call_result(
                         &self.cfg.turn_id,
                         ToolCallIdent {
                             call_id: &call.call_id,
@@ -1055,7 +1108,7 @@ impl TurnStepRunner {
                             "Tool '{}' is unavailable because tools are disabled for this turn.",
                             call.tool_name
                         ))),
-                        tool_ctx,
+                        teardown.tool_ctx,
                         None,
                         &mut projector,
                         &emit_stream_event,
@@ -1074,7 +1127,7 @@ impl TurnStepRunner {
                         && matches!(call.tool_name.as_str(), "toolSearch" | "toolCall")
                     {
                         let (inner_name, raw_res) = if call.tool_name == "toolSearch" {
-                            match tool_ctx.check_before_tool_invocation("toolSearch") {
+                            match teardown.tool_ctx.check_before_tool_invocation("toolSearch") {
                                 Err(e) => (None, Err(e)),
                                 Ok(()) => {
                                     match deferred_catalog.execute_tool_search(&call.arguments) {
@@ -1099,12 +1152,12 @@ impl TurnStepRunner {
                                 shared_activated.lock().insert(n.clone());
                             }
                             let r = deferred_catalog
-                                .execute_tool_call(&call.arguments, tool_ctx)
+                                .execute_tool_call(&call.arguments, teardown.tool_ctx)
                                 .await;
                             (inner, r)
                         };
 
-                        result_blocks.push(finalize_tool_call_result(
+                        result_slots[idx] = Some(finalize_tool_call_result(
                             &self.cfg.turn_id,
                             ToolCallIdent {
                                 call_id: &call.call_id,
@@ -1112,7 +1165,7 @@ impl TurnStepRunner {
                                 inner_tool_name: inner_name.as_deref(),
                             },
                             raw_res,
-                            tool_ctx,
+                            teardown.tool_ctx,
                             self.cfg.overflow_threshold_chars,
                             &mut projector,
                             &emit_stream_event,
@@ -1135,36 +1188,36 @@ impl TurnStepRunner {
                     let batch_results = execute_tool_batch(
                         &tools_map,
                         &tool_calls[batch_start..idx],
-                        tool_ctx,
+                        teardown.tool_ctx,
                         None,
                     )
                     .await;
 
-                    for b_res in batch_results {
+                    for (offset, b_res) in batch_results.into_iter().enumerate() {
+                        let call_idx = batch_start + offset;
                         // `mcpCall` runs the MCP tool its arguments name; overflow handling
-                        // needs that name, as it does for the deferred `toolCall` above.
-                        let inner_name = tool_calls[batch_start..idx]
-                            .iter()
-                            .find(|call| call.call_id == b_res.call_id)
-                            .and_then(|call| {
-                                cowork_tools::overflow::wrapped_tool_name(
-                                    &b_res.tool_name,
-                                    &call.arguments,
-                                )
-                            });
-                        result_blocks.push(finalize_tool_call_result(
-                            &self.cfg.turn_id,
-                            ToolCallIdent {
-                                call_id: &b_res.call_id,
-                                tool_name: &b_res.tool_name,
-                                inner_tool_name: inner_name,
-                            },
-                            b_res.output,
-                            tool_ctx,
-                            self.cfg.overflow_threshold_chars,
-                            &mut projector,
-                            &emit_stream_event,
-                        ));
+                        // needs that occurrence's own name, even if call_ids collide.
+                        let inner_name = tool_calls.get(call_idx).and_then(|call| {
+                            cowork_tools::overflow::wrapped_tool_name(
+                                &b_res.tool_name,
+                                &call.arguments,
+                            )
+                        });
+                        if call_idx < result_slots.len() {
+                            result_slots[call_idx] = Some(finalize_tool_call_result(
+                                &self.cfg.turn_id,
+                                ToolCallIdent {
+                                    call_id: &b_res.call_id,
+                                    tool_name: &b_res.tool_name,
+                                    inner_tool_name: inner_name,
+                                },
+                                b_res.output,
+                                teardown.tool_ctx,
+                                self.cfg.overflow_threshold_chars,
+                                &mut projector,
+                                &emit_stream_event,
+                            ));
+                        }
                     }
 
                     if self.cancel_token.is_cancelled() || *self.cancel_rx.borrow() {
@@ -1176,20 +1229,13 @@ impl TurnStepRunner {
 
             if interrupted_mid_batch {
                 // The assistant's tool calls are already in history (and interrupted turns are
-                // persisted), so every call must be answered: keep collected results and
-                // synthesize an interruption result for each call that never ran.
-                let answered: HashSet<String> = result_blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                for call in &tool_calls {
-                    if answered.contains(&call.call_id) {
+                // persisted), so every occurrence must be answered: keep collected results and
+                // synthesize an interruption result for each call index that never ran.
+                for (call_idx, call) in tool_calls.iter().enumerate() {
+                    if result_slots[call_idx].is_some() {
                         continue;
                     }
-                    result_blocks.push(finalize_tool_call_result(
+                    result_slots[call_idx] = Some(finalize_tool_call_result(
                         &self.cfg.turn_id,
                         ToolCallIdent {
                             call_id: &call.call_id,
@@ -1199,7 +1245,7 @@ impl TurnStepRunner {
                         Err(cowork_tools::ToolError::Execution(
                             TOOL_INTERRUPTED_MESSAGE.to_owned(),
                         )),
-                        tool_ctx,
+                        teardown.tool_ctx,
                         None,
                         &mut projector,
                         &emit_stream_event,
@@ -1207,19 +1253,17 @@ impl TurnStepRunner {
                 }
             }
 
-            if !caller_meta_by_id.is_empty() {
-                for rb in &mut result_blocks {
-                    if let ContentBlock::ToolResult {
-                        tool_call_id,
-                        provider_meta,
-                        ..
-                    } = rb
-                        && let Some(caller_extra) = caller_meta_by_id.get(tool_call_id)
+            let mut result_blocks = Vec::with_capacity(tool_calls.len());
+            for (call_idx, slot) in result_slots.into_iter().enumerate() {
+                if let Some(mut rb) = slot {
+                    if let ContentBlock::ToolResult { provider_meta, .. } = &mut rb
+                        && let Some(Some(caller_extra)) = caller_meta_by_index.get(call_idx)
                     {
                         for (k, v) in caller_extra {
                             provider_meta.extra.insert(k.clone(), v.clone());
                         }
                     }
+                    result_blocks.push(rb);
                 }
             }
 
@@ -1241,7 +1285,7 @@ impl TurnStepRunner {
                 break 'step_loop;
             }
 
-            if tool_ctx.should_stop_after_tool_step() {
+            if teardown.tool_ctx.should_stop_after_tool_step() {
                 break 'step_loop;
             }
             steps_exhausted = true;
@@ -1254,14 +1298,16 @@ impl TurnStepRunner {
         }
 
         // Settle `turn/steer` admission before completing the turn on every exit path. Steers
-        // the native Codex turn already consumed are recorded; anything still queued (e.g. the
-        // provider or a tool call was interrupted before the next step boundary) is rejected
+        // the native Codex turn already consumed are recorded causally before any trailing
+        // assistant output (never leaving a dangling `User` tail); anything still queued (e.g.
+        // the provider or a tool call was interrupted before the next step boundary) is rejected
         // with its originating ids so clients can clear the pending submission instead of
         // losing the accepted guidance silently.
+        steer.clear_codex_binding();
         steer.close_admission();
         steer.settle_native_deliveries().await;
         for entry in steer.take_natively_delivered() {
-            record_steer_message(
+            record_late_native_steer_message(
                 &self.cfg.turn_id,
                 entry,
                 &mut history,
@@ -1289,10 +1335,8 @@ impl TurnStepRunner {
             );
         }
 
-        if installed_cost_bridge {
-            tool_ctx.cost_tracker_bridge = None;
-            self.codex_catalog.clear_cost_bridge();
-        }
+        interactions.cancel_all_pending("Turn ended.");
+        teardown.finish();
 
         emit_stream_event(
             &mut projector,
@@ -1376,6 +1420,41 @@ struct RestoreCostTrackerGuard<'a> {
 impl Drop for RestoreCostTrackerGuard<'_> {
     fn drop(&mut self) {
         *self.target = self.shared.take();
+    }
+}
+
+struct TurnTeardownGuard<'a> {
+    tool_ctx: &'a mut ToolExecutionContext,
+    installed_cost_bridge: bool,
+    codex_catalog: CodexBridgeCatalog,
+    steer: Arc<SteerCoordinator>,
+    interactions: Arc<InteractionManager>,
+    completed_normally: bool,
+}
+
+impl TurnTeardownGuard<'_> {
+    fn finish(mut self) {
+        if self.installed_cost_bridge {
+            self.tool_ctx.cost_tracker_bridge = None;
+            self.codex_catalog.clear_cost_bridge();
+        }
+        self.completed_normally = true;
+    }
+}
+
+impl Drop for TurnTeardownGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed_normally {
+            return;
+        }
+        if self.installed_cost_bridge {
+            self.tool_ctx.cost_tracker_bridge = None;
+            self.codex_catalog.clear_cost_bridge();
+        }
+        self.steer.clear_codex_binding();
+        self.steer.close_admission();
+        self.interactions
+            .cancel_all_pending("Turn aborted unexpectedly.");
     }
 }
 
@@ -1531,10 +1610,9 @@ fn history_requires_unmixed_continuation(history: &[CanonicalMessage]) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 /// Records a `turn/steer` prompt as a user message in history and on the stream.
-fn record_steer_message<F>(
+fn emit_steer_user_message_event<F>(
     turn_id: &str,
-    entry: crate::steer::SteerEntry,
-    history: &mut Vec<CanonicalMessage>,
+    entry: &crate::steer::SteerEntry,
     projector: &mut StreamEventProjector,
     emit: &F,
 ) where
@@ -1545,16 +1623,51 @@ fn record_steer_message<F>(
         &StreamEvent::UserMessage {
             turn_id: turn_id.to_owned(),
             text: entry.text.clone(),
-            client_message_id: entry.client_message_id,
-            steer_request_id: Some(entry.request_id),
+            client_message_id: entry.client_message_id.clone(),
+            steer_request_id: Some(entry.request_id.clone()),
             annotations: Vec::new(),
         },
     );
+}
+
+fn build_steer_user_message(entry: crate::steer::SteerEntry) -> CanonicalMessage {
     let mut msg = new_user_text_message(entry.text);
     if !entry.content.is_empty() {
         msg.content = entry.content;
     }
-    history.push(msg);
+    msg
+}
+
+fn record_steer_message<F>(
+    turn_id: &str,
+    entry: crate::steer::SteerEntry,
+    history: &mut Vec<CanonicalMessage>,
+    projector: &mut StreamEventProjector,
+    emit: &F,
+) where
+    F: Fn(&mut StreamEventProjector, &StreamEvent),
+{
+    emit_steer_user_message_event(turn_id, &entry, projector, emit);
+    history.push(build_steer_user_message(entry));
+}
+
+fn record_late_native_steer_message<F>(
+    turn_id: &str,
+    entry: crate::steer::SteerEntry,
+    history: &mut Vec<CanonicalMessage>,
+    projector: &mut StreamEventProjector,
+    emit: &F,
+) where
+    F: Fn(&mut StreamEventProjector, &StreamEvent),
+{
+    emit_steer_user_message_event(turn_id, &entry, projector, emit);
+    if history
+        .last()
+        .is_some_and(|m| m.role == MessageRole::Assistant)
+    {
+        let insert_idx = history.len() - 1;
+        history.insert(insert_idx, build_steer_user_message(entry));
+    }
 }
 
 /// Synthesized result for a tool call that never ran because the turn was interrupted.
@@ -2277,6 +2390,30 @@ fn assert_codex_approval_preserves_policy(
     is_file_change: bool,
     params: &Value,
 ) -> Result<(), String> {
+    if let Some(allowed) = &ctx.allowed_builtin_tools {
+        if !is_file_change {
+            let bash_allowed = allowed
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case("bash"));
+            if !bash_allowed {
+                return Err(
+                    "Command approval blocked: 'bash' is not permitted by this turn's allowed_builtin_tools."
+                        .into(),
+                );
+            }
+        } else {
+            let write_or_edit_allowed = allowed.iter().any(|entry| {
+                entry.eq_ignore_ascii_case("write") || entry.eq_ignore_ascii_case("edit")
+            });
+            if !write_or_edit_allowed {
+                return Err(
+                    "File approval blocked: neither 'write' nor 'edit' is permitted by this turn's allowed_builtin_tools."
+                        .into(),
+                );
+            }
+        }
+    }
+
     let policy = &ctx.sandbox_policy;
     let read_only = ctx.read_only_role
         || matches!(
@@ -2311,14 +2448,16 @@ fn assert_codex_approval_preserves_policy(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("Scoped file approval requires an explicit grantRoot.")?;
-    let cwd = params
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ctx.working_directory.clone());
+    let cwd = match params.get("cwd") {
+        None | Some(Value::Null) => ctx.working_directory.clone(),
+        Some(Value::String(s)) if !s.trim().is_empty() => PathBuf::from(s),
+        Some(_) => return Err("Invalid file approval cwd.".into()),
+    };
     let mut targets: Vec<&Value> = Vec::new();
-    if let Some(path) = params.get("path").filter(|v| !v.is_null()) {
-        targets.push(path);
+    for key in ["path", "filePath"] {
+        if let Some(path) = params.get(key).filter(|v| !v.is_null()) {
+            targets.push(path);
+        }
     }
     for key in ["paths", "files"] {
         match params.get(key) {

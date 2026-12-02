@@ -951,6 +951,7 @@ fn starts_with_ignore_ascii_case(path: &Path, root: &Path) -> bool {
 pub fn protected_credential_roots(ctx: &ToolExecutionContext) -> Vec<PathBuf> {
     let mut roots = vec![
         ctx.cowork_home.join("auth"),
+        ctx.cowork_home.join("config"),
         ctx.cowork_home.join("mobile-pairing"),
         // Workspace-scoped MCP credentials (see `cowork_mcp::credentials_path_for_scope`), which
         // are otherwise inside the readable workspace.

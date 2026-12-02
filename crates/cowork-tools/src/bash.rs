@@ -9,7 +9,7 @@ use cowork_env::{
 use cowork_sandbox::{
     CommandRiskLevel, SandboxCommand, SandboxDenialCategory, SandboxErrorCode,
     SandboxExecutionRequest, SandboxPolicy, SandboxRunner, SandboxType, classify_command_detailed,
-    host_platform,
+    host_platform, normalize_shell_command_for_classification,
 };
 use parking_lot::Mutex;
 use regex::Regex;
@@ -336,6 +336,7 @@ pub fn matches_ts_approval_patterns(command: &str, platform: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
+    let normalized = normalize_shell_command_for_classification(trimmed, platform);
     let shared = SHARED_RE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)",
@@ -359,7 +360,7 @@ pub fn matches_ts_approval_patterns(command: &str, platform: &str) -> bool {
         ))
         .expect("valid shared approval regex")
     });
-    if shared.is_match(trimmed) {
+    if shared.is_match(trimmed) || shared.is_match(&normalized) {
         return true;
     }
     if platform != "win32" {
@@ -379,5 +380,5 @@ pub fn matches_ts_approval_patterns(command: &str, platform: &str) -> bool {
         ))
         .expect("valid powershell approval regex")
     });
-    powershell.is_match(trimmed)
+    powershell.is_match(trimmed) || powershell.is_match(&normalized)
 }

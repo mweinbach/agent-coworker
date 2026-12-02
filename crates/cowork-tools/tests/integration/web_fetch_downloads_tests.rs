@@ -195,3 +195,24 @@ async fn web_fetch_saves_binary_downloads_exactly_and_enforces_permissions_and_s
     assert!(err.contains("read-only"), "{err}");
     assert_eq!(downloads(&dirs.ws).len(), 3);
 }
+
+#[tokio::test]
+async fn concurrent_web_fetch_downloads_retry_unique_filenames_without_collision() {
+    let dirs = Dirs::new();
+    let mock = spawn_mock().await;
+    let ctx = pinned_ctx(&dirs, mock);
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        fetch(&ctx, mock, "/files/report.pdf"),
+        fetch(&ctx, mock, "/files/report.pdf"),
+        fetch(&ctx, mock, "/files/report.pdf"),
+        fetch(&ctx, mock, "/files/report.pdf"),
+    );
+    for res in [&r1, &r2, &r3, &r4] {
+        assert!(res.is_ok(), "concurrent webFetch download failed: {res:?}");
+    }
+    assert_eq!(
+        downloads(&dirs.ws),
+        vec!["report-2.pdf", "report-3.pdf", "report-4.pdf", "report.pdf",]
+    );
+}

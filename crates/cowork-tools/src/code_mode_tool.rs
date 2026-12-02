@@ -103,6 +103,11 @@ struct HarnessCodeModeCatalogBridge {
     catalog: DeferredToolCatalog,
     ctx: ToolExecutionContext,
     activated: Option<Arc<Mutex<BTreeSet<String>>>>,
+    /// Enforces `ToolExecutionPolicy` parity with `execute_tool_batch`: `ParallelRead` tools take
+    /// a shared read lock (running concurrently), while `Sequential` tools take an exclusive write
+    /// lock across both `check_before_tool_invocation` and `tool.execute` so `Promise.all` inside
+    /// `codeMode` cannot overlap mutating calls or race the task-mutation lock.
+    execution_lock: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl HarnessCodeModeCatalogBridge {
@@ -226,6 +231,28 @@ impl CodeModeCatalog for HarnessCodeModeCatalogBridge {
             .ok_or_else(|| {
                 format!("Tool '{name}' does not exist or is not permitted in this session.")
             })?;
+
+        let _policy_guard = match tool.execution_policy() {
+            ToolExecutionPolicy::ParallelRead => {
+                let guard = tokio::select! {
+                    g = self.execution_lock.read() => g,
+                    _ = cancel.cancelled() => return Err("code mode cancelled".to_owned()),
+                };
+                CodeModePolicyGuard::Read(guard)
+            }
+            ToolExecutionPolicy::Sequential => {
+                let guard = tokio::select! {
+                    g = self.execution_lock.write() => g,
+                    _ = cancel.cancelled() => return Err("code mode cancelled".to_owned()),
+                };
+                CodeModePolicyGuard::Write(guard)
+            }
+        };
+
+        if cancel.is_cancelled() || self.ctx.is_cancelled() {
+            return Err("code mode cancelled".to_owned());
+        }
+
         self.ctx
             .check_before_tool_invocation(name)
             .map_err(|e| e.to_string())?;
@@ -261,6 +288,12 @@ impl CodeModeCatalog for HarnessCodeModeCatalogBridge {
         };
         Ok(out.to_json_value())
     }
+}
+
+#[allow(dead_code)]
+enum CodeModePolicyGuard<'a> {
+    Read(tokio::sync::RwLockReadGuard<'a, ()>),
+    Write(tokio::sync::RwLockWriteGuard<'a, ()>),
 }
 
 fn value_kind_label(v: &Value) -> &'static str {
@@ -349,6 +382,7 @@ impl CodeModeTool {
             catalog: self.catalog.clone(),
             ctx: ctx.clone(),
             activated: self.activated.clone(),
+            execution_lock: Arc::new(tokio::sync::RwLock::new(())),
         });
 
         let res = execute_code_mode(

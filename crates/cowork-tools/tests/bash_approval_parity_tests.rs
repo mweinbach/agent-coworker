@@ -391,3 +391,30 @@ async fn task_lock_taken_during_unsandboxed_fallback_approval_blocks_the_command
     assert_eq!(reqs[0].reason, "sandbox_denied");
     assert_eq!(reqs[0].category, None);
 }
+
+#[tokio::test]
+async fn bash_pre_exec_approval_catches_shell_quoted_and_git_global_option_bypasses() {
+    let (_ws, mut ctx) = setup();
+    let approver = Arc::new(RecordingApprover {
+        approve: false,
+        requests: Mutex::new(Vec::new()),
+    });
+    ctx.approval_handler = Some(approver.clone());
+
+    for cmd in [
+        "r''m -rf src/",
+        "\\rm -rf src/",
+        "/bin/rm -rf src/",
+        "git -C . push --force",
+        "git -C . push origin main",
+        "git -c foo=bar reset --hard",
+        "git --git-dir=.git clean -fd",
+    ] {
+        let out = run_bash(&ctx, cmd).await;
+        assert!(
+            not_approved(&out),
+            "obfuscated dangerous/review command must require pre-exec approval: {cmd:?} -> {out}"
+        );
+    }
+    assert_eq!(approver.requests.lock().len(), 7);
+}

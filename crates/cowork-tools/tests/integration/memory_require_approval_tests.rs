@@ -176,3 +176,94 @@ async fn approval_not_required_writes_without_asking() {
     assert_eq!(stored_entries(&f.store), vec!["Prefer small commits."]);
     assert!(handler.questions.lock().is_empty());
 }
+
+#[tokio::test]
+async fn memory_delete_and_all_manage_memory_mutations_require_approval() {
+    // 1. Legacy `memory` delete respects `memoryRequireApproval`.
+    let mut f = fixture(false);
+    let _ = write_memory(&f.ctx).await;
+    assert_eq!(stored_entries(&f.store).len(), 1);
+    let mut cfg = (*f.ctx.agent_config.as_ref().unwrap()).as_ref().clone();
+    cfg.memory_require_approval = true;
+    f.ctx.agent_config = Some(Arc::new(cfg));
+    let deny = asker("deny");
+    f.ctx.approval_handler = Some(deny.clone());
+
+    let tools = create_builtin_tools(&f.ctx);
+    let del_args: Map<String, Value> = serde_json::from_value(json!({
+        "action": "delete",
+        "key": "AGENT.md",
+        "scope": "workspace"
+    }))
+    .unwrap();
+    let out = tools["memory"]
+        .execute(del_args.clone(), &f.ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        out.as_text().as_deref(),
+        Some("Memory save denied by user.")
+    );
+    assert_eq!(stored_entries(&f.store).len(), 1);
+    assert_eq!(deny.questions.lock().len(), 1);
+
+    // 2. `manageMemory` create, update, edit, refresh_index, and delete all require approval.
+    let mut f2 = fixture(true);
+    f2.ctx.advanced_memory = true;
+    let tools2 = create_builtin_tools(&f2.ctx);
+    let manage = tools2.get("manageMemory").expect("manageMemory tool");
+
+    // Without approval handler, create is denied and writes nothing.
+    let create_args: Map<String, Value> = serde_json::from_value(json!({
+        "action": "create",
+        "scope": "workspace",
+        "name": "Rule One",
+        "description": "desc",
+        "body": "secret"
+    }))
+    .unwrap();
+    let out = manage.execute(create_args.clone(), &f2.ctx).await.unwrap();
+    assert_eq!(
+        out.as_text().as_deref(),
+        Some("Memory save denied by user.")
+    );
+
+    // With approval handler approving, create succeeds.
+    let approve = asker("approve");
+    f2.ctx.approval_handler = Some(approve.clone());
+    let out = manage.execute(create_args, &f2.ctx).await.unwrap();
+    assert_eq!(out.to_json_value()["ok"], json!(true), "{out:?}");
+    assert_eq!(approve.questions.lock().len(), 1);
+
+    // With handler denying, update / edit / refresh_index / delete are all denied.
+    let deny2 = asker("deny");
+    f2.ctx.approval_handler = Some(deny2.clone());
+    for payload in [
+        json!({ "action": "update", "scope": "workspace", "slug": "rule-one", "body": "mutated" }),
+        json!({ "action": "edit", "scope": "workspace", "slug": "rule-one", "body": "mutated" }),
+        json!({ "action": "refresh_index", "scope": "workspace" }),
+        json!({ "action": "delete", "scope": "workspace", "slug": "rule-one" }),
+    ] {
+        let args: Map<String, Value> = serde_json::from_value(payload).unwrap();
+        let out = manage.execute(args, &f2.ctx).await.unwrap();
+        assert_eq!(
+            out.as_text().as_deref(),
+            Some("Memory save denied by user.")
+        );
+    }
+    assert_eq!(deny2.questions.lock().len(), 4);
+
+    // Confirm original entry was never deleted or mutated.
+    let read_args: Map<String, Value> = serde_json::from_value(json!({
+        "action": "read",
+        "scope": "workspace",
+        "slug": "rule-one"
+    }))
+    .unwrap();
+    let read_out = manage
+        .execute(read_args, &f2.ctx)
+        .await
+        .unwrap()
+        .to_json_value();
+    assert_eq!(read_out["memory"]["body"], json!("secret"), "{read_out}");
+}

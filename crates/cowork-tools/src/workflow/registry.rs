@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use cowork_js_vm::{DEFAULT_INSPECTION_TIMEOUT_MS, inspect_workflow_source};
@@ -124,7 +124,97 @@ fn workflow_definition_roots(
     out
 }
 
-fn assert_safe_workflow_directory(dir: &Path) -> Result<(), String> {
+fn workflow_scope_base_dir(
+    paths: &WorkflowRegistryPaths,
+    scope: WorkflowDefinitionScope,
+) -> Option<&Path> {
+    match scope {
+        WorkflowDefinitionScope::Project => Some(&paths.project_cowork_dir),
+        WorkflowDefinitionScope::Global => Some(&paths.user_cowork_dir),
+        WorkflowDefinitionScope::Bundled => paths.built_in_dir.as_deref(),
+    }
+}
+
+fn is_symlink_or_reparse_point(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Ok(true);
+                }
+            }
+            Ok(meta.file_type().is_symlink())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "failed stating workflow path {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Ensures neither `base_dir` (e.g. `<workspace>/.cowork`) nor any component down to `target`
+/// traverses a symbolic link or reparse point, and verifies canonical containment whenever
+/// `base_dir` exists.
+fn assert_unlinked_workflow_path(base_dir: &Path, target: &Path) -> Result<(), String> {
+    let relative = target.strip_prefix(base_dir).map_err(|_| {
+        format!(
+            "workflow path {} escapes {}",
+            target.display(),
+            base_dir.display()
+        )
+    })?;
+
+    let mut current = base_dir.to_path_buf();
+    if is_symlink_or_reparse_point(&current)? {
+        return Err(
+            "workflow definition directory must be a real directory, not a symlink".to_owned(),
+        );
+    }
+    for component in relative.components() {
+        match component {
+            Component::Normal(_) => current.push(component),
+            _ => {
+                return Err(format!(
+                    "workflow path {} escapes {}",
+                    target.display(),
+                    base_dir.display()
+                ));
+            }
+        }
+        if is_symlink_or_reparse_point(&current)? {
+            return Err(
+                "workflow definition directory must be a real directory, not a symlink".to_owned(),
+            );
+        }
+    }
+
+    if let Ok(base_canon) = fs::canonicalize(base_dir) {
+        let mut probe = target.to_path_buf();
+        while !probe.exists() {
+            if !probe.pop() || probe == base_dir {
+                break;
+            }
+        }
+        if let Ok(probe_canon) = fs::canonicalize(&probe)
+            && !probe_canon.starts_with(&base_canon)
+        {
+            return Err(format!(
+                "workflow path {} resolves outside {}",
+                target.display(),
+                base_dir.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn assert_safe_workflow_directory(base_dir: &Path, dir: &Path) -> Result<(), String> {
+    assert_unlinked_workflow_path(base_dir, dir)?;
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -144,7 +234,8 @@ fn assert_safe_workflow_directory(dir: &Path) -> Result<(), String> {
     }
 }
 
-fn read_definition_source(path: &Path) -> Result<String, String> {
+fn read_definition_source(base_dir: &Path, path: &Path) -> Result<String, String> {
+    assert_unlinked_workflow_path(base_dir, path)?;
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("failed stating workflow file {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -158,8 +249,8 @@ fn read_definition_source(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))
 }
 
-fn list_names_in_dir(dir: &Path) -> Vec<String> {
-    if assert_safe_workflow_directory(dir).is_err() {
+fn list_names_in_dir(base_dir: &Path, dir: &Path) -> Vec<String> {
+    if assert_safe_workflow_directory(base_dir, dir).is_err() {
         return Vec::new();
     }
     let Ok(rd) = fs::read_dir(dir) else {
@@ -229,9 +320,10 @@ async fn inspect_workflow_meta_cached(source: &str) -> Result<CachedWorkflowMeta
 async fn inspect_definition(
     name: &str,
     scope: WorkflowDefinitionScope,
+    base_dir: &Path,
     path: &Path,
 ) -> Result<(WorkflowCatalogEntry, String), String> {
-    let source = read_definition_source(path)?;
+    let source = read_definition_source(base_dir, path)?;
     let meta = inspect_workflow_meta_cached(&source).await?;
     if meta.name != name {
         return Err(format!(
@@ -252,19 +344,26 @@ async fn inspect_definition(
 }
 
 pub async fn list_workflow_definitions(paths: &WorkflowRegistryPaths) -> WorkflowCatalogSnapshot {
-    let mut selected = BTreeMap::<String, (WorkflowDefinitionScope, PathBuf)>::new();
+    let mut selected = BTreeMap::<String, (WorkflowDefinitionScope, PathBuf, PathBuf)>::new();
     for (scope, root_dir) in workflow_definition_roots(paths) {
-        for name in list_names_in_dir(&root_dir) {
-            selected
-                .entry(name.clone())
-                .or_insert_with(|| (scope, root_dir.join(format!("{name}.ts"))));
+        let Some(base_dir) = workflow_scope_base_dir(paths, scope) else {
+            continue;
+        };
+        for name in list_names_in_dir(base_dir, &root_dir) {
+            selected.entry(name.clone()).or_insert_with(|| {
+                (
+                    scope,
+                    base_dir.to_path_buf(),
+                    root_dir.join(format!("{name}.ts")),
+                )
+            });
         }
     }
 
     let mut workflows = Vec::new();
     let mut diagnostics = Vec::new();
-    for (name, (scope, file_path)) in selected {
-        match inspect_definition(&name, scope, &file_path).await {
+    for (name, (scope, base_dir, file_path)) in selected {
+        match inspect_definition(&name, scope, &base_dir, &file_path).await {
             Ok((entry, _)) => workflows.push(entry),
             Err(message) => diagnostics.push(WorkflowCatalogDiagnostic {
                 name,
@@ -287,10 +386,13 @@ pub async fn resolve_workflow_definition_for_execution(
 ) -> Result<ResolvedWorkflowExecutionDefinition, String> {
     let safe_name = assert_workflow_definition_name(raw_name)?;
     for (scope, root_dir) in workflow_definition_roots(paths) {
-        assert_safe_workflow_directory(&root_dir)?;
+        let Some(base_dir) = workflow_scope_base_dir(paths, scope) else {
+            continue;
+        };
+        assert_safe_workflow_directory(base_dir, &root_dir)?;
         let target_path = root_dir.join(format!("{safe_name}.ts"));
         if target_path.exists() || fs::symlink_metadata(&target_path).is_ok() {
-            let source = read_definition_source(&target_path)?;
+            let source = read_definition_source(base_dir, &target_path)?;
             return Ok(ResolvedWorkflowExecutionDefinition {
                 name: safe_name,
                 scope,
@@ -336,20 +438,30 @@ pub async fn save_workflow_definition(
         ));
     }
 
-    let root_dir = match scope {
-        WorkflowDefinitionScope::Project => paths.project_cowork_dir.join("workflows"),
-        WorkflowDefinitionScope::Global => paths.user_cowork_dir.join("workflows"),
+    let (base_dir, root_dir) = match scope {
+        WorkflowDefinitionScope::Project => (
+            &paths.project_cowork_dir,
+            paths.project_cowork_dir.join("workflows"),
+        ),
+        WorkflowDefinitionScope::Global => (
+            &paths.user_cowork_dir,
+            paths.user_cowork_dir.join("workflows"),
+        ),
         WorkflowDefinitionScope::Bundled => unreachable!(),
     };
 
+    // Enforce full symlink confinement (including `<workspace>/.cowork` itself) BEFORE creating
+    // any directories, and re-verify afterwards.
+    assert_safe_workflow_directory(base_dir, &root_dir)?;
     fs::create_dir_all(&root_dir).map_err(|e| {
         format!(
             "failed creating workflow directory {}: {e}",
             root_dir.display()
         )
     })?;
-    assert_safe_workflow_directory(&root_dir)?;
+    assert_safe_workflow_directory(base_dir, &root_dir)?;
     let target_path = root_dir.join(format!("{name}.ts"));
+    assert_unlinked_workflow_path(base_dir, &target_path)?;
 
     if !overwrite {
         let mut f = OpenOptions::new()
@@ -392,7 +504,8 @@ pub async fn save_workflow_definition(
             f.write_all(source.as_bytes())
                 .and_then(|_| f.sync_all())
                 .map_err(|e| format!("failed writing temp workflow file: {e}"))?;
-            assert_safe_workflow_directory(&root_dir)?;
+            assert_safe_workflow_directory(base_dir, &root_dir)?;
+            assert_unlinked_workflow_path(base_dir, &target_path)?;
             if let Ok(existing) = fs::symlink_metadata(&target_path)
                 && (existing.file_type().is_symlink() || !existing.is_file())
             {

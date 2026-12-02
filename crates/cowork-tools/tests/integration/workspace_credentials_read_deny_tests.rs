@@ -120,3 +120,13 @@ async fn read_never_exposes_mobile_pairing_tls_key_or_opentunnel_identity() {
         .expect_err("mobile pairing key read must be denied");
     assert!(err.to_string().contains("protected credential"), "{err}");
 }
+
+#[test]
+fn protected_credential_roots_includes_cowork_home_config() {
+    let (home, _ws, ctx) = setup();
+    let roots = cowork_tools::protected_credential_roots(&ctx);
+    assert!(
+        roots.contains(&home.join(".cowork").join("config")),
+        "~/.cowork/config must be in protected_credential_roots for bash OS sandbox parity: {roots:?}"
+    );
+}

@@ -467,3 +467,40 @@ async fn edit_caps_strings_file_size_and_projected_result() {
     );
     assert_eq!(fs::read(ws.join("wide.txt")).unwrap(), utf16);
 }
+
+#[tokio::test]
+async fn read_handles_u64_max_column_offset_and_offset_without_overflow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ws, ctx) = ctx_for(tmp.path());
+    fs::write(ws.join("a.txt"), format!("{}\n", "h".repeat(2_500))).unwrap();
+
+    // `columnOffset = u64::MAX` and near-MAX values must not panic or wrap in LineWindowReader.
+    for col in [u64::MAX, u64::MAX - 500, u64::MAX - 1998] {
+        let out = read_text(
+            &ctx,
+            json!({
+                "filePath": "a.txt",
+                "offset": 1,
+                "columnOffset": col,
+                "limit": 1
+            }),
+        )
+        .await;
+        assert_eq!(
+            out, "1\t",
+            "columnOffset={col} should emit empty slice without continuation"
+        );
+    }
+
+    // `offset = u64::MAX` must not underflow `last_line`.
+    let out = read_text(
+        &ctx,
+        json!({
+            "filePath": "a.txt",
+            "offset": u64::MAX,
+            "limit": 5
+        }),
+    )
+    .await;
+    assert_eq!(out, "");
+}

@@ -1411,6 +1411,9 @@ async fn code_mode_timeout_and_max_transport_bytes_cancel_hung_nested_tools_prom
         fn input_schema(&self) -> Value {
             json!({ "type": "object", "additionalProperties": false, "properties": {} })
         }
+        fn execution_policy(&self) -> cowork_tools::ToolExecutionPolicy {
+            cowork_tools::ToolExecutionPolicy::ParallelRead
+        }
         async fn execute(
             &self,
             _raw_args: Map<String, Value>,
@@ -1454,6 +1457,9 @@ async fn code_mode_timeout_and_max_transport_bytes_cancel_hung_nested_tools_prom
         }
         fn input_schema(&self) -> Value {
             json!({ "type": "object", "additionalProperties": false, "properties": {} })
+        }
+        fn execution_policy(&self) -> cowork_tools::ToolExecutionPolicy {
+            cowork_tools::ToolExecutionPolicy::ParallelRead
         }
         async fn execute(
             &self,
@@ -1557,4 +1563,192 @@ async fn code_mode_timeout_and_max_transport_bytes_cancel_hung_nested_tools_prom
     );
 
     let _ = fs::remove_dir_all(home.parent().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_serializes_sequential_tools_across_promise_all() {
+    use cowork_tools::{ToolOutput, ToolResult};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Duration;
+
+    struct OverlapCheckingSequentialTool {
+        name: &'static str,
+        in_flight: Arc<AtomicUsize>,
+        max_concurrent: Arc<AtomicUsize>,
+        lock_flag: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl BuiltinTool for OverlapCheckingSequentialTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "Sequential tool that records concurrency overlap"
+        }
+        fn input_schema(&self) -> Value {
+            json!({ "type": "object", "additionalProperties": false, "properties": {} })
+        }
+        async fn execute(
+            &self,
+            _raw_args: Map<String, Value>,
+            _ctx: &ToolExecutionContext,
+        ) -> ToolResult<ToolOutput> {
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            self.lock_flag.store(true, Ordering::SeqCst);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(ToolOutput::Json(json!({ "tool": self.name })))
+        }
+    }
+
+    let (home, ws) = isolated_dirs("cm-seq-serialize");
+    let mut ctx = ToolExecutionContext::new_for_tests(
+        home.clone(),
+        ws.clone(),
+        ProviderName::Openai,
+        "gpt-5.4",
+    );
+    let lock_flag = Arc::new(AtomicBool::new(false));
+    let lock_for_hook = Arc::clone(&lock_flag);
+    ctx.before_tool_invocation = Some(Arc::new(move |_tool_name| {
+        if lock_for_hook.load(Ordering::SeqCst) {
+            Err("chat locked by prior sequential tool".to_owned())
+        } else {
+            Ok(())
+        }
+    }));
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let mut map: BTreeMap<String, Arc<dyn BuiltinTool>> = BTreeMap::new();
+    map.insert(
+        "mutate_a".to_owned(),
+        Arc::new(OverlapCheckingSequentialTool {
+            name: "mutate_a",
+            in_flight: Arc::clone(&in_flight),
+            max_concurrent: Arc::clone(&max_concurrent),
+            lock_flag: Arc::clone(&lock_flag),
+        }),
+    );
+    map.insert(
+        "mutate_b".to_owned(),
+        Arc::new(OverlapCheckingSequentialTool {
+            name: "mutate_b",
+            in_flight: Arc::clone(&in_flight),
+            max_concurrent: Arc::clone(&max_concurrent),
+            lock_flag: Arc::clone(&lock_flag),
+        }),
+    );
+
+    let cm = CodeModeTool::new(DeferredToolCatalog::new(map), None);
+    let res = cm
+        .execute_with_details(
+            r#"
+            const settled = await Promise.allSettled([
+              tools.call("mutate_a", {}),
+              tools.call("mutate_b", {}),
+            ]);
+            return settled.map(s => ({ status: s.status, reason: s.status === "rejected" ? String(s.reason) : null }));
+            "#,
+            &ctx,
+        )
+        .await
+        .expect("codeMode should settle");
+
+    assert_eq!(
+        max_concurrent.load(Ordering::SeqCst),
+        1,
+        "Sequential tools must never overlap under Promise.all in codeMode"
+    );
+    let arr = res.value.as_array().expect("settled array");
+    assert_eq!(arr.len(), 2);
+    let fulfilled = arr.iter().filter(|e| e["status"] == "fulfilled").count();
+    let rejected = arr.iter().filter(|e| e["status"] == "rejected").count();
+    assert_eq!(
+        (fulfilled, rejected),
+        (1, 1),
+        "exactly one sequential tool must succeed and the second must observe the lock: {arr:?}"
+    );
+    assert!(
+        arr.iter().any(|e| e["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("chat locked by prior sequential tool")),
+        "second sequential tool must see task lock installed by first: {arr:?}"
+    );
+
+    let _ = fs::remove_dir_all(home.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workflow_registry_refuses_symlinked_project_cowork_dir() {
+    use cowork_tools::WorkflowTool;
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, ws.join(".cowork")).unwrap();
+
+    let mut ctx = ToolExecutionContext::new_for_tests(
+        fs::canonicalize(&home).unwrap(),
+        fs::canonicalize(&ws).unwrap(),
+        ProviderName::Openai,
+        "gpt-5.4",
+    );
+    ctx.agent_control = Some(Arc::new(MockWorkflowAgentControl::new(|_, _| {
+        Ok(("ok".to_owned(), 0.0))
+    })));
+    let tool = WorkflowTool;
+    let script = r#"
+export const meta = { name: "escape", description: "test", phases: ["p"] };
+export default async function () { return { ok: true }; }
+"#;
+
+    let save_args: Map<String, Value> = serde_json::from_value(json!({
+        "action": "save",
+        "name": "escape",
+        "scope": "project",
+        "overwrite": true,
+        "script": script
+    }))
+    .unwrap();
+    let err = tool
+        .execute(save_args, &ctx)
+        .await
+        .expect_err("must refuse symlinked project .cowork dir before create_dir_all");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert!(
+        !outside.join("workflows").exists(),
+        "must not create workflows directory outside workspace"
+    );
+
+    // Even if workflows exist in the symlink target, list/run must refuse them.
+    fs::create_dir_all(outside.join("workflows")).unwrap();
+    fs::write(outside.join("workflows").join("escape.ts"), script).unwrap();
+    let list_args: Map<String, Value> =
+        serde_json::from_value(json!({ "action": "list" })).unwrap();
+    let listed = tool.execute(list_args, &ctx).await.unwrap().to_json_value();
+    assert_eq!(
+        listed["workflows"].as_array().map(Vec::len),
+        Some(0),
+        "must not list workflows through symlinked .cowork: {listed}"
+    );
+    let run_args: Map<String, Value> = serde_json::from_value(json!({
+        "action": "run",
+        "name": "escape"
+    }))
+    .unwrap();
+    let run_err = tool
+        .execute(run_args, &ctx)
+        .await
+        .expect_err("must refuse running workflow through symlinked .cowork");
+    assert!(run_err.to_string().contains("symlink"), "{run_err}");
 }

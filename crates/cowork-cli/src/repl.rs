@@ -281,7 +281,7 @@ impl ActiveReplSession {
             render_thread_history_if_any(&read_res, out)?;
         }
         session.rpc.drain_brief_notifications(20).await;
-        session.rpc.pending_notifications.clear();
+        session.rpc.clear_pending_events();
         out.flush()?;
 
         Ok(session)
@@ -465,7 +465,7 @@ impl ActiveReplSession {
                     )?;
                 }
                 self.rpc.drain_brief_notifications(15).await;
-                self.rpc.pending_notifications.clear();
+                self.rpc.clear_pending_events();
                 out.flush()?;
                 Ok(LineOutcome::Continue)
             }
@@ -573,7 +573,7 @@ impl ActiveReplSession {
                             render_thread_history_if_any(&read_res, out)?;
                         }
                         self.rpc.drain_brief_notifications(15).await;
-                        self.rpc.pending_notifications.clear();
+                        self.rpc.clear_pending_events();
                     }
                     Err(err) => {
                         writeln!(
@@ -1181,7 +1181,7 @@ impl ActiveReplSession {
                     .iter()
                     .any(|c| c["name"].as_str() == Some(name.as_str()))
                 {
-                    self.rpc.pending_notifications.clear();
+                    self.rpc.clear_pending_events();
                     let res = match self
                         .rpc
                         .request(
@@ -1237,7 +1237,7 @@ impl ActiveReplSession {
         prompt_source: &mut PromptInputSource,
         out: &mut dyn Write,
     ) -> anyhow::Result<TurnOutcome> {
-        self.rpc.pending_notifications.clear();
+        self.rpc.clear_pending_events();
 
         let client_message_id = Uuid::new_v4().to_string();
         let start_res = match self
@@ -1348,6 +1348,9 @@ impl ActiveReplSession {
                     return Err(err);
                 }
                 StepWake::Inbound(Ok(InboundRpcEvent::ServerRequest(req))) => {
+                    if !self.is_event_for_active_turn(req.params.as_ref(), &turn_thread_id) {
+                        continue;
+                    }
                     if in_reasoning || in_agent_text {
                         writeln!(out)?;
                         in_reasoning = false;
@@ -1370,13 +1373,10 @@ impl ActiveReplSession {
                     }
                 }
                 StepWake::Inbound(Ok(InboundRpcEvent::Notification(notif))) => {
-                    let params = notif.params.unwrap_or(Value::Null);
-                    if let Some(ev_tid) = params.get("threadId").and_then(Value::as_str)
-                        && ev_tid != self.thread_id
-                        && ev_tid != turn_thread_id
-                    {
+                    if !self.is_event_for_active_turn(notif.params.as_ref(), &turn_thread_id) {
                         continue;
                     }
+                    let params = notif.params.unwrap_or(Value::Null);
 
                     match notif.method.as_str() {
                         "item/reasoning/delta" => {
@@ -1582,6 +1582,10 @@ impl ActiveReplSession {
                 }
             }
         }
+    }
+
+    fn is_event_for_active_turn(&self, params: Option<&Value>, turn_thread_id: &str) -> bool {
+        event_matches_active_turn(params, &self.thread_id, turn_thread_id)
     }
 
     async fn handle_server_request(
@@ -2134,4 +2138,55 @@ pub async fn run_repl_interactive(
 
     session.shutdown().await;
     Ok(())
+}
+
+fn event_matches_active_turn(
+    params: Option<&Value>,
+    active_thread_id: &str,
+    turn_thread_id: &str,
+) -> bool {
+    match params
+        .and_then(|p| p.get("threadId"))
+        .and_then(Value::as_str)
+    {
+        Some(ev_tid) => ev_tid == active_thread_id || ev_tid == turn_thread_id,
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_matches_active_turn_rejects_foreign_thread_ids() {
+        let foreign = json!({ "threadId": "th-other", "command": "rm -rf /" });
+        assert!(!event_matches_active_turn(
+            Some(&foreign),
+            "th-active",
+            "th-turn"
+        ));
+
+        let active = json!({ "threadId": "th-active" });
+        assert!(event_matches_active_turn(
+            Some(&active),
+            "th-active",
+            "th-turn"
+        ));
+
+        let turn = json!({ "threadId": "th-turn" });
+        assert!(event_matches_active_turn(
+            Some(&turn),
+            "th-active",
+            "th-turn"
+        ));
+
+        let unscoped = json!({ "command": "ls" });
+        assert!(event_matches_active_turn(
+            Some(&unscoped),
+            "th-active",
+            "th-turn"
+        ));
+        assert!(event_matches_active_turn(None, "th-active", "th-turn"));
+    }
 }

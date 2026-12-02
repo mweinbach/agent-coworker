@@ -829,8 +829,9 @@ const UTILITY_OPTION_ENV_VARS: [&str; 2] = ["RIPGREP_CONFIG_PATH", "GREP_OPTIONS
 const SHELL_STARTUP_FILE_ENV_VARS: [&str; 1] = ["BASH_ENV"];
 
 /// `ZDOTDIR` is where zsh looks for `.zshenv`, which it reads on every start, `zsh -c` included.
-/// An absolute value is the user's own choice of config folder and is kept. A relative one is
-/// looked up from the runtime's working directory, the workspace, so it is dropped.
+/// An absolute value is the user's own choice of config folder and is kept here; one inside the
+/// workspace is dropped at the spawn by [`spawn_env_without_code_paths_inside`]. A relative one
+/// is looked up from the runtime's working directory, the workspace, so it is dropped.
 fn is_workspace_relative_zdotdir(name: &str, value: &str) -> bool {
     name.eq_ignore_ascii_case("ZDOTDIR")
         && !value.is_empty()
@@ -986,6 +987,10 @@ pub fn build_isolated_runtime_env(
 /// `shasum README.md` load the repository's `lib/Digest/SHA.pm`. Entries are compared after
 /// resolving symlinks, on both sides, so an alias of the workspace is caught too, and an entry
 /// that does not exist yet counts by where it would be. A variable left with no entry is removed.
+///
+/// `ZDOTDIR` is held to the same rule: an absolute value is the user's own zsh config folder
+/// unless it is inside the workspace, where zsh would read the repository's `.zshenv` before an
+/// approved `pwd`.
 pub fn spawn_env_without_code_paths_inside(
     spawn_env: &HashMap<String, String>,
     workspace: &Path,
@@ -1000,6 +1005,10 @@ pub fn spawn_env_without_code_paths_inside(
     spawn_env
         .iter()
         .filter_map(|(name, value)| {
+            if name.eq_ignore_ascii_case("ZDOTDIR") && !value.is_empty() {
+                let dir = Path::new(value);
+                return (dir.is_absolute() && outside(dir)).then(|| (name.clone(), value.clone()));
+            }
             let kept = if is(name, &PERL_LIBRARY_PATH_ENV_VARS) {
                 let kept: Vec<PathBuf> = std::env::split_paths(value)
                     .filter(|entry| outside(entry))
@@ -1377,6 +1386,25 @@ mod isolated_env_tests {
         ]);
         let kept = spawn_env_without_code_paths_inside(&env, &alias);
         assert_eq!(kept.get("PERL5LIB"), Some(&join(&[&own, &sibling])));
+
+        // zsh reads `.zshenv` from `ZDOTDIR` on every start.
+        for (zdotdir, inherited) in [
+            (ws.join("zsh"), false),
+            (alias.join("zsh"), false),
+            (ws.clone(), false),
+            (own.clone(), true),
+            (sibling.clone(), true),
+        ] {
+            let env = HashMap::from([("ZDOTDIR".to_owned(), s(&zdotdir))]);
+            for workspace in [&ws, &alias] {
+                let kept = spawn_env_without_code_paths_inside(&env, workspace);
+                assert_eq!(
+                    kept.contains_key("ZDOTDIR"),
+                    inherited,
+                    "ZDOTDIR={zdotdir:?} with workspace {workspace:?}"
+                );
+            }
+        }
         assert_eq!(kept.get("PERLLIB"), None);
         assert_eq!(
             kept.get("LD_PRELOAD"),

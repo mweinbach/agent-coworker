@@ -219,16 +219,27 @@ struct SessionHost {
     elicitations: Mutex<Vec<String>>,
     samplings: Mutex<usize>,
     approvals: Mutex<Vec<cowork_mcp::McpSkillApproval>>,
+    /// An agent profile's skill allowlist; `None`: unrestricted.
+    allowed_skills: Option<Vec<&'static str>>,
 }
 
 impl SessionHost {
     fn new(session: &str, has_user: bool) -> Arc<Self> {
+        Self::restricted(session, has_user, None)
+    }
+
+    fn restricted(
+        session: &str,
+        has_user: bool,
+        allowed_skills: Option<Vec<&'static str>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             session: session.to_owned(),
             has_user,
             elicitations: Mutex::new(Vec::new()),
             samplings: Mutex::new(0),
             approvals: Mutex::new(Vec::new()),
+            allowed_skills,
         })
     }
 
@@ -269,6 +280,11 @@ impl McpClientHost for SessionHost {
     async fn approve_skill(&self, _server: &str, skill: &cowork_mcp::McpSkillApproval) -> bool {
         self.approvals.lock().push(skill.clone());
         self.has_user
+    }
+    fn may_use_skill(&self, name: &str) -> bool {
+        self.allowed_skills
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&name))
     }
 }
 
@@ -1022,6 +1038,83 @@ async fn skills_over_mcp_are_listed_approved_verified_and_confined_to_their_mani
         5,
         "SKILL.md twice for alice and once for bob, checklist once, the tampered file once: {methods:?}"
     );
+
+    find(&tools, "mcp_skills_list").invoker.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profiles_skill_allowlist_holds_for_mcp_skills_before_any_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _log) = stdio_server(dir.path(), "skills", SKILLS_SERVER);
+    let tools = connect(server).await;
+    let call_as = |host: &Arc<SessionHost>, name: &'static str, args: Value| {
+        let tool = find(&tools, name).clone();
+        let ctx = host.ctx();
+        async move { tool.call_with(args, &ctx).await }
+    };
+    let review = "skill://code-review/SKILL.md";
+    let refunds = "repo://acme/skills/refunds/SKILL.md";
+    let checklist = json!({ "skill": review, "path": "references/checklist.md" });
+
+    // An unrestricted conversation loads after its user approves.
+    let alice = SessionHost::new("alice", true);
+    call_as(&alice, "mcp_skill_load", json!({ "uri": review }))
+        .await
+        .unwrap();
+    assert_eq!(alice.approvals.lock().len(), 1);
+
+    // A profile that allows no skills, or not this one, is refused without being asked.
+    for allowed in [vec![], vec!["refunds"]] {
+        let child = SessionHost::restricted("child", true, Some(allowed.clone()));
+        let refused = call_as(&child, "mcp_skill_load", json!({ "uri": review }))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("not available to this agent profile"),
+            "{allowed:?}: {refused}"
+        );
+        assert!(
+            child.approvals.lock().is_empty(),
+            "{allowed:?}: never asked"
+        );
+    }
+
+    // A skill the profile allows still loads after approval.
+    let child = SessionHost::restricted("child", true, Some(vec!["refunds"]));
+    let loaded = text(
+        &call_as(&child, "mcp_skill_load", json!({ "uri": refunds }))
+            .await
+            .unwrap(),
+    );
+    assert!(loaded.contains("Skill \"refunds\""), "{loaded}");
+    assert_eq!(child.approvals.lock().len(), 1);
+
+    // An approval the session holds from before does not outlast its profile: neither the
+    // cached load nor a file read gets through.
+    let alice_restricted = SessionHost::restricted("alice", true, Some(vec![]));
+    let refused = call_as(
+        &alice_restricted,
+        "mcp_skill_load",
+        json!({ "uri": review }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.contains("not available to this agent profile"),
+        "{refused}"
+    );
+    let unread = call_as(&alice_restricted, "mcp_skill_read_file", checklist.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        unread.contains("not available to this agent profile"),
+        "{unread}"
+    );
+    assert!(alice_restricted.approvals.lock().is_empty());
+    // The unrestricted session keeps its approval.
+    call_as(&alice, "mcp_skill_read_file", checklist)
+        .await
+        .unwrap();
 
     find(&tools, "mcp_skills_list").invoker.close().await;
 }

@@ -506,6 +506,12 @@ pub trait McpClientHost: Send + Sync {
     fn can_approve_skills(&self) -> bool {
         false
     }
+    /// Whether this caller's own policy (an agent profile's skill allowlist) lets it use the
+    /// skill named `name` at all. Checked before any approval prompt, before reusing an earlier
+    /// approval, and before reading the skill's files.
+    fn may_use_skill(&self, _name: &str) -> bool {
+        true
+    }
     /// A `notifications/progress` for the call: `progress`, optional `total` and `message`.
     fn on_progress(
         &self,

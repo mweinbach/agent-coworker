@@ -2136,6 +2136,14 @@ impl McpConnection {
         Ok((bytes, mime))
     }
 
+    fn skill_not_permitted(&self, entry: &SkillEntry) -> String {
+        format!(
+            "Skill \"{}\" from MCP server \"{}\" is not available to this agent profile",
+            entry.name(),
+            self.server_name
+        )
+    }
+
     async fn load_skill(&self, uri: &str, ctx: &McpCallContext) -> Result<Value, String> {
         let entry = self.skill_entry(uri, ctx).await?;
         if let Some(reason) = entry.unloadable_reason() {
@@ -2156,6 +2164,11 @@ impl McpConnection {
         let Some(host) = ctx.host.as_ref().filter(|h| h.can_approve_skills()) else {
             return Err(not_approved());
         };
+        // A caller whose policy excludes the skill is refused before it is asked, even when its
+        // session approved the skill before.
+        if !host.may_use_skill(entry.name()) {
+            return Err(self.skill_not_permitted(&entry));
+        }
         let approval = host
             .session_id()
             .map(|session| (session, entry.approval_fingerprint(&self.server_identity)));
@@ -2207,11 +2220,8 @@ impl McpConnection {
         ctx: &McpCallContext,
     ) -> Result<Value, String> {
         // The calling session must itself have approved the skill (and still be able to).
-        let session = ctx
-            .host
-            .as_ref()
-            .filter(|h| h.can_approve_skills())
-            .and_then(|h| h.session_id());
+        let host = ctx.host.as_ref().filter(|h| h.can_approve_skills());
+        let session = host.and_then(|h| h.session_id());
         let entry = self
             .skills
             .lock()
@@ -2228,6 +2238,9 @@ impl McpConnection {
             .ok_or_else(|| {
                 format!("Load skill {skill_uri} with {SKILL_LOAD} before reading its files")
             })?;
+        if host.is_some_and(|h| !h.may_use_skill(entry.name())) {
+            return Err(self.skill_not_permitted(&entry));
+        }
         let uri = entry
             .resolve(path)
             .ok_or_else(|| format!("{path} is not a file of skill {skill_uri}"))?;

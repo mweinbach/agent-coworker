@@ -3,7 +3,7 @@
 //! model after the user approves it), and the conversion of a `CallToolResult` into model
 //! content.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -51,6 +51,9 @@ pub struct SessionMcpHost {
     /// The session's provider and cost tracker, charged for each sampling request it runs.
     provider: cowork_config::ProviderName,
     cost: Option<Arc<dyn crate::context::CostTrackerBridge>>,
+    /// The agent profile's skill allowlist (`None`: unrestricted), held against server skills
+    /// as the local skill tool holds it against local ones.
+    allowed_skills: Option<BTreeSet<String>>,
 }
 
 impl SessionMcpHost {
@@ -71,6 +74,7 @@ impl SessionMcpHost {
             sampler: ctx.mcp_sampler.clone(),
             provider: ctx.provider,
             cost: ctx.cost_tracker_bridge.clone(),
+            allowed_skills: ctx.allowed_skill_names.clone(),
         }
     }
 
@@ -87,6 +91,7 @@ impl SessionMcpHost {
             sampler: None,
             provider: cowork_config::ProviderName::Anthropic,
             cost: None,
+            allowed_skills: None,
         }
     }
 }
@@ -127,6 +132,12 @@ impl McpClientHost for SessionMcpHost {
     /// whenever its files change).
     fn can_approve_skills(&self) -> bool {
         self.ask.is_some()
+    }
+
+    fn may_use_skill(&self, name: &str) -> bool {
+        self.allowed_skills
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(name))
     }
 
     async fn approve_skill(&self, server: &str, skill: &McpSkillApproval) -> bool {
@@ -1260,6 +1271,34 @@ mod tests {
         let headless =
             SessionMcpHost::for_tests(None, Arc::new(RecordingOpener(Mutex::new(vec![]))));
         assert!(!headless.approve_skill("reviews", &skill).await);
+    }
+
+    #[test]
+    fn a_sessions_profile_skill_allowlist_reaches_its_mcp_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = ToolExecutionContext::new_for_tests(
+            tmp.path().join("home"),
+            tmp.path().join("workspace"),
+            cowork_config::ProviderName::Openai,
+            "gpt-5.4",
+        );
+        let host = SessionMcpHost::from_ctx(&ctx);
+        assert!(
+            host.may_use_skill("code-review"),
+            "no profile: unrestricted"
+        );
+
+        ctx.allowed_skill_names = Some(BTreeSet::new());
+        let host = SessionMcpHost::from_ctx(&ctx);
+        assert!(
+            !host.may_use_skill("code-review"),
+            "a profile allowing none"
+        );
+
+        ctx.allowed_skill_names = Some(BTreeSet::from(["refunds".to_owned()]));
+        let host = SessionMcpHost::from_ctx(&ctx);
+        assert!(host.may_use_skill("refunds"));
+        assert!(!host.may_use_skill("code-review"));
     }
 
     #[test]

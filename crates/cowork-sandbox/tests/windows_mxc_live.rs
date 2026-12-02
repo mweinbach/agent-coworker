@@ -61,11 +61,10 @@ fn env_value<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str
         .map(|(_, value)| value.as_str())
 }
 
-/// Prints the host facts the sandbox policy is built from, on every run. On some Windows arm64
-/// CI runners every launch is refused with `CreateProcessSecurityEnvironment failed (HRESULT =
-/// 0x8007000F)` (`ERROR_INVALID_DRIVE`), on the same code and runner image that pass on other
-/// runners; the refusal lasts for minutes and does not depend on how long the host has been up.
-/// A refusing run can only be told from an accepting one if both print the same facts.
+/// Prints the host facts the sandbox policy is built from, on every run: the locations it reads
+/// from the environment, which drives and volumes exist and their filesystems, and the `PATH`
+/// entries off the system drive. A host that refuses a launch can only be told from one that
+/// accepts it if both print the same facts.
 fn report_host(cwd: &Path, env: &HashMap<String, String>) {
     let tag = "[windows_mxc_live] host:";
     eprintln!(
@@ -170,326 +169,67 @@ fn report_host(cwd: &Path, env: &HashMap<String, String>) {
     }
 }
 
-/// After a refused first launch, repeats it with one input changed at a time and prints each
-/// outcome, to show which input the refusal depends on. It changes no result: the caller still
-/// fails on the first launch.
-async fn probe_first_launch_failure(
-    first: &cowork_sandbox::SandboxExecutionResult,
-    policy: &SandboxPolicy,
-    cwd: &Path,
-    env: &HashMap<String, String>,
-) {
-    let tag = "[windows_mxc_live] first launch failed:";
-    eprintln!("{tag} {first:?}");
+const OUTSIDE_CARGO_ENV: &str = "COWORK_MXC_LIVE_OUTSIDE_CARGO";
 
-    let with = |changes: &[(&str, String)]| {
-        let mut changed: HashMap<String, String> = env
-            .iter()
-            .filter(|(key, _)| {
-                !changes
-                    .iter()
-                    .any(|(name, _)| key.eq_ignore_ascii_case(name))
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        for (name, value) in changes {
-            changed.insert((*name).to_owned(), value.clone());
-        }
-        changed
-    };
-    let system_root = env_value(env, "SystemRoot")
-        .unwrap_or("C:\\Windows")
-        .to_owned();
-    let system_path = format!(
-        "{system_root}\\System32;{system_root};{system_root}\\System32\\WindowsPowerShell\\v1.0"
-    );
-    let long_temp = canonicalize_sync(&std::env::temp_dir())
-        .to_string_lossy()
-        .into_owned();
-    let kept = [
-        "SystemRoot",
-        "SystemDrive",
-        "windir",
-        "ComSpec",
-        "PATHEXT",
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "ProgramData",
-        "ProgramFiles",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "USERNAME",
-    ];
-    let mut minimal: HashMap<String, String> = env
-        .iter()
-        .filter(|(key, _)| kept.iter().any(|name| key.eq_ignore_ascii_case(name)))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    minimal.insert("PATH".to_owned(), system_path.clone());
-    minimal.insert("TEMP".to_owned(), long_temp.clone());
-    minimal.insert("TMP".to_owned(), long_temp.clone());
-
-    // A workspace next to the test's own working directory, which CI keeps on another drive
-    // than the temporary folder.
-    let other_drive = std::env::current_dir()
-        .ok()
-        .and_then(|dir| tempfile::tempdir_in(dir).ok());
-    let other_ws = other_drive
-        .as_ref()
-        .map(|dir| canonicalize_sync(dir.path()));
-
-    let script = "Write-Output 'probe-launch'";
-    let mut probes: Vec<(&str, SandboxExecutionRequest)> = vec![
-        (
-            "same launch again",
-            new_req(script, policy.clone(), cwd, env),
-        ),
-        (
-            "PATH cut down to the system folders",
-            new_req(
-                script,
-                policy.clone(),
-                cwd,
-                &with(&[("PATH", system_path.clone())]),
-            ),
-        ),
-        (
-            "TEMP and TMP as a long path",
-            new_req(
-                script,
-                policy.clone(),
-                cwd,
-                &with(&[("TEMP", long_temp.clone()), ("TMP", long_temp.clone())]),
-            ),
-        ),
-        (
-            "environment cut down to system variables",
-            new_req(script, policy.clone(), cwd, &minimal),
-        ),
-        (
-            "read-only policy",
-            new_req(script, SandboxPolicy::ReadOnly { network: false }, cwd, env),
-        ),
-    ];
-    if let Some(other_ws) = &other_ws {
-        probes.push((
-            "workspace beside the working directory",
-            new_req(
-                script,
-                SandboxPolicy::WorkspaceWrite {
-                    writable_roots: vec![other_ws.clone()],
-                    writable_root_kinds: HashMap::new(),
-                    network: false,
-                },
-                other_ws,
-                env,
-            ),
-        ));
+/// Runs the named test of this binary again in a fresh process, started from the temporary
+/// folder and without cargo's own `PATH` entries, and returns how that run ended. Returns `None`
+/// when this process already is that second run.
+///
+/// `cargo test` starts the binary in the crate folder and puts its build-output folders at the
+/// front of `PATH`. On CI runners where the checkout is on a ReFS volume, the host refuses every
+/// policy that names an existing path there (`CreateProcessSecurityEnvironment failed (HRESULT =
+/// 0x8007000F)`), and tool folders taken from `PATH` are part of the policy, so every launch
+/// failed before any of the checks below ran. Runs that changed one input at a time showed a
+/// fresh process is accepted once its `PATH` has no folder on that volume, with the program file
+/// still there. The app is never started with cargo's folders on `PATH`, so the checks run in
+/// such a process.
+fn rerun_outside_cargo_environment(test_name: &str) -> Option<std::process::ExitStatus> {
+    if std::env::var_os(OUTSIDE_CARGO_ENV).is_some() {
+        return None;
     }
-    for (name, req) in probes {
-        let res = run_req(req).await;
-        eprintln!(
-            "{tag} probe {name:?}: exit_code={} error_code={:?} stdout={:?} stderr={:?}",
-            res.exit_code,
-            res.error_code,
-            res.stdout.trim(),
-            res.stderr
-        );
-    }
-
-    // Every probe above runs in this process, which CI starts from another drive than the
-    // temporary folder. These repeat one launch from a fresh process, moving one thing at a
-    // time off that drive: the working directory, the environment, then the program file.
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(scratch) = cwd.parent() else {
-        return;
-    };
-    let probe_ws = scratch.join("probe-ws");
-    let _ = std::fs::create_dir_all(&probe_ws);
-    let copied_exe = scratch.join("windows_mxc_live_probe.exe");
-    let copied = std::fs::copy(&exe, &copied_exe);
-    let home_drive = scratch
-        .to_string_lossy()
-        .chars()
-        .next()
-        .unwrap_or('C')
-        .to_ascii_uppercase();
-    let on_home_drive = |value: &str| {
-        let bytes = value.as_bytes();
-        !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-            || bytes[0].to_ascii_uppercase() as char == home_drive
-    };
-    let home_drive_env: HashMap<String, String> = env
-        .iter()
-        .filter_map(|(key, value)| {
-            if key.eq_ignore_ascii_case("PATH") {
-                let kept: Vec<&str> = value
-                    .split(';')
-                    .filter(|entry| !entry.is_empty() && on_home_drive(entry))
-                    .collect();
-                Some((key.clone(), kept.join(";")))
-            } else {
-                on_home_drive(value).then(|| (key.clone(), value.clone()))
-            }
+    let exe = std::env::current_exe().expect("current_exe");
+    // `<target>\<profile>\deps\<test>.exe`: cargo's entries are all under `<target>\<profile>`.
+    let cargo_output = exe
+        .parent()
+        .and_then(Path::parent)
+        .map(|dir| dir.to_string_lossy().to_ascii_lowercase());
+    let path = std::env::var("PATH").unwrap_or_default();
+    let kept: Vec<&str> = path
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            cargo_output
+                .as_deref()
+                .is_none_or(|output| !entry.to_ascii_lowercase().starts_with(output))
         })
         .collect();
-    // A fresh process whose environment names nothing off the temporary folder's drive is
-    // accepted, with the program file still on the other drive. The rest put one thing back at
-    // a time: `PATH` entries on the other drive, the other variables that point there, a single
-    // existing or missing folder there on `PATH`, and a workspace there.
-    let path_key = env
-        .keys()
-        .find(|key| key.eq_ignore_ascii_case("PATH"))
-        .cloned()
-        .unwrap_or_else(|| "PATH".to_owned());
-    let home_path = home_drive_env.get(&path_key).cloned().unwrap_or_default();
-    let mut only_path_moved = env.clone();
-    only_path_moved.insert(path_key.clone(), home_path.clone());
-    let mut path_kept: HashMap<String, String> = home_drive_env.clone();
-    if let Some(full_path) = env.get(&path_key) {
-        path_kept.insert(path_key.clone(), full_path.clone());
-    }
-    let with_path_entry = |entry: &Path| {
-        let mut changed = home_drive_env.clone();
-        changed.insert(
-            path_key.clone(),
-            format!("{home_path};{}", entry.to_string_lossy()),
-        );
-        changed
-    };
-    let elsewhere = std::env::current_dir().ok();
-    let existing_elsewhere = elsewhere.as_deref().map(with_path_entry);
-    let missing_elsewhere = elsewhere
-        .as_deref()
-        .and_then(|dir| dir.ancestors().last())
-        .map(|root| with_path_entry(&root.join("cowork-mxc-probe-missing")));
-
-    let mut child_probes: Vec<(&str, &Path, &HashMap<String, String>, &Path)> = vec![
-        (
-            "fresh process, nothing moved but the working directory",
-            &exe,
-            env,
-            &probe_ws,
-        ),
-        (
-            "fresh process, environment moved",
-            &exe,
-            &home_drive_env,
-            &probe_ws,
-        ),
-        (
-            "fresh process, only PATH entries moved",
-            &exe,
-            &only_path_moved,
-            &probe_ws,
-        ),
-        (
-            "fresh process, everything moved but PATH",
-            &exe,
-            &path_kept,
-            &probe_ws,
-        ),
-    ];
-    if let Some(changed) = &existing_elsewhere {
-        child_probes.push((
-            "fresh process, environment moved, one existing folder elsewhere on PATH",
-            &exe,
-            changed,
-            &probe_ws,
-        ));
-    }
-    if let Some(changed) = &missing_elsewhere {
-        child_probes.push((
-            "fresh process, environment moved, one missing folder elsewhere on PATH",
-            &exe,
-            changed,
-            &probe_ws,
-        ));
-    }
-    if let Some(other_ws) = &other_ws {
-        child_probes.push((
-            "fresh process, environment moved, workspace elsewhere",
-            &exe,
-            &home_drive_env,
-            other_ws,
-        ));
-    }
-    match &copied {
-        Ok(_) => child_probes.push((
-            "fresh process, environment and program file moved",
-            &copied_exe,
-            &home_drive_env,
-            &probe_ws,
-        )),
-        Err(err) => eprintln!("{tag} could not copy {exe:?} to {copied_exe:?}: {err}"),
-    }
-    for (name, program, child_env, child_ws) in child_probes {
-        let out = std::process::Command::new(program)
-            .args(["--ignored", "--exact", CHILD_PROBE_TEST, "--nocapture"])
-            .current_dir(scratch)
-            .env_clear()
-            .envs(child_env)
-            .env(CHILD_PROBE_WS_ENV, child_ws)
-            .output();
-        match out {
-            Ok(out) => {
-                let text = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                let lines: Vec<&str> = text
-                    .lines()
-                    .filter(|line| line.contains(CHILD_PROBE_TAG))
-                    .collect();
-                eprintln!("{tag} probe {name:?} ({program:?}, workspace {child_ws:?}): {lines:?}");
-            }
-            Err(err) => eprintln!("{tag} probe {name:?} ({program:?}) did not start: {err}"),
-        }
-    }
-}
-
-const CHILD_PROBE_TEST: &str = "child_probe_single_launch";
-const CHILD_PROBE_WS_ENV: &str = "COWORK_MXC_LIVE_PROBE_WS";
-const CHILD_PROBE_TAG: &str = "[windows_mxc_live] child probe:";
-
-/// One sandbox launch in the workspace `COWORK_MXC_LIVE_PROBE_WS` names, printing its outcome.
-/// [`probe_first_launch_failure`] runs it in a fresh process; it is ignored otherwise and never
-/// fails.
-#[tokio::test]
-#[ignore = "run by probe_first_launch_failure in a child process"]
-async fn child_probe_single_launch() {
-    let Some(ws) = std::env::var_os(CHILD_PROBE_WS_ENV).map(std::path::PathBuf::from) else {
-        return;
-    };
-    let env: HashMap<String, String> = std::env::vars().collect();
-    let res = run_req(new_req(
-        "Write-Output 'probe-launch'",
-        SandboxPolicy::WorkspaceWrite {
-            writable_roots: vec![ws.clone()],
-            writable_root_kinds: HashMap::new(),
-            network: false,
-        },
-        &ws,
-        &env,
-    ))
-    .await;
-    println!(
-        "{CHILD_PROBE_TAG} current_exe={:?} current_dir={:?} exit_code={} error_code={:?} stdout={:?} stderr={:?}",
-        std::env::current_exe(),
-        std::env::current_dir(),
-        res.exit_code,
-        res.error_code,
-        res.stdout.trim(),
-        res.stderr
+    eprintln!(
+        "[windows_mxc_live] running again from {:?} without cargo's {} PATH entries",
+        std::env::temp_dir(),
+        path.split(';').filter(|entry| !entry.is_empty()).count() - kept.len()
     );
+    let status = std::process::Command::new(&exe)
+        .args(["--exact", test_name, "--nocapture"])
+        .env(OUTSIDE_CARGO_ENV, "1")
+        .env("PATH", kept.join(";"))
+        .current_dir(std::env::temp_dir())
+        .status()
+        .expect("start the test again outside cargo's environment");
+    Some(status)
 }
 
 #[tokio::test]
 async fn windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent() {
+    if let Some(status) = rerun_outside_cargo_environment(
+        "windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent",
+    ) {
+        assert!(
+            status.success(),
+            "the run outside cargo's environment failed: {status}"
+        );
+        return;
+    }
+
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = canonicalize_sync(tmp.path());
     let ws = root.join("ws");
@@ -564,9 +304,6 @@ async fn windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent() {
         &env,
     ))
     .await;
-    if ok.exit_code != 0 {
-        probe_first_launch_failure(&ok, &ww_no_net, &ws, &env).await;
-    }
     assert_eq!(ok.exit_code, 0, "{ok:?}");
     assert_eq!(ok.sandbox, SandboxType::Windows);
     assert!(!ok.unsandboxed);

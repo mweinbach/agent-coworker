@@ -33,6 +33,12 @@ pub static ARROW_UP: Icon = stroke_icon!(
     r#"<path d="M5 12l7-7 7 7"/><path d="M12 19V5"/>"#
 );
 
+/// The return key: the composer's send glyph.
+pub static CORNER_DOWN_LEFT: Icon = stroke_icon!(
+    "chat-corner-down-left",
+    r#"<path d="M9 10l-5 5 5 5"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>"#
+);
+
 pub static ARROW_DOWN: Icon = stroke_icon!(
     "chat-arrow-down",
     r#"<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>"#

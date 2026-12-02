@@ -30,7 +30,7 @@ pub(super) fn image_decode_generation() -> u64 {
     IMAGE_DECODE_GENERATION.load(Ordering::Acquire)
 }
 
-fn shared_image_cache() -> &'static ImageCache {
+pub(super) fn shared_image_cache() -> &'static ImageCache {
     static CACHE: OnceLock<ImageCache> = OnceLock::new();
     CACHE.get_or_init(|| ImageCache::new(Arc::new(|| {})))
 }
@@ -274,11 +274,33 @@ pub(super) fn resolve_lexical_local_path(
 
 /// Resolves `raw_path` strictly inside `base_path`, blocking missing workspace roots, `..` traversal,
 /// non-file schemes, and symlinks pointing outside `base_path`.
+///
+/// On Windows a network (`\\server\share`) or device (`\\.\`) target is refused before anything
+/// touches the filesystem, unless the workspace itself is on that share.
 pub fn resolve_safe_local_path(raw_path: &str, base_path: Option<&str>) -> Option<PathBuf> {
     let (base, _, lexical_target) = parse_lexical_candidate(raw_path, base_path)?;
+    if is_unapproved_remote_target(base, &lexical_target, cowork_config::host_platform()) {
+        return None;
+    }
     let canon_base = cowork_config::canonicalize_sync(base);
     let canon_target = cowork_config::canonicalize_sync(&lexical_target);
     is_strictly_inside_normalized(&canon_base, &canon_target).then_some(canon_target)
+}
+
+/// Whether `target` is a Windows network share or device path that `base` does not vouch for.
+///
+/// Resolving such a path makes Windows connect to the server it names and offer the user's
+/// sign-in to it, so an image source like `file://attacker/share/photo.png` in a model's reply
+/// would do that just by being rendered. The check reads the path text only; the confinement
+/// check that follows still decides whether an allowed path is inside the workspace.
+fn is_unapproved_remote_target(base: &Path, target: &Path, platform: &str) -> bool {
+    crate::native::validation::assert_no_unapproved_remote_path(
+        &[base.to_path_buf()],
+        target,
+        "Image path",
+        platform,
+    )
+    .is_err()
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -605,6 +627,60 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// A network or device target must be refused from its text alone: canonicalizing it is
+    /// what contacts the server. The platform is passed in so the Windows rule runs everywhere.
+    #[test]
+    fn remote_image_targets_are_refused_before_any_filesystem_access() {
+        let local_ws = Path::new(r"C:\Users\me\project");
+        for target in [
+            r"\\attacker\share\photo.png",
+            r"\\attacker\share",
+            r"//attacker/share/photo.png",
+            r"\\?\UNC\attacker\share\photo.png",
+            r"\\.\pipe\secret",
+            r"\\?\GLOBALROOT\Device\Mup\attacker\share\photo.png",
+        ] {
+            assert!(
+                is_unapproved_remote_target(local_ws, Path::new(target), "win32"),
+                "{target} must be refused for a local workspace"
+            );
+        }
+        // Ordinary local targets pass on to the confinement check.
+        for target in [
+            r"C:\Users\me\project\assets\chart.png",
+            r"\\?\C:\Users\me\project\assets\chart.png",
+            r"D:\elsewhere\chart.png",
+        ] {
+            assert!(
+                !is_unapproved_remote_target(local_ws, Path::new(target), "win32"),
+                "{target} is a local path"
+            );
+        }
+        // A workspace that lives on a share may show images from that share, and no other.
+        let share_ws = Path::new(r"\\corp\projects\site");
+        assert!(!is_unapproved_remote_target(
+            share_ws,
+            Path::new(r"\\CORP\Projects\site\assets\chart.png"),
+            "win32"
+        ));
+        assert!(is_unapproved_remote_target(
+            share_ws,
+            Path::new(r"\\corp\other\chart.png"),
+            "win32"
+        ));
+        assert!(is_unapproved_remote_target(
+            share_ws,
+            Path::new(r"\\attacker\projects\site\chart.png"),
+            "win32"
+        ));
+        // Other systems have no such paths: the text is an ordinary (relative) name there.
+        assert!(!is_unapproved_remote_target(
+            Path::new("/repo/project"),
+            Path::new(r"\\attacker\share\photo.png"),
+            "darwin"
+        ));
+    }
+
     #[test]
     fn resolve_safe_local_path_blocks_symlink_escape_and_non_image_target() {
         let dir = tempfile::tempdir().expect("tempdir");

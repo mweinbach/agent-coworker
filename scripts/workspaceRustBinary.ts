@@ -9,7 +9,11 @@ import { home } from "../src/platform/paths";
 import { resolvePackagedSidecarFilename, resolveStagedBinariesDir } from "../src/platform/sidecar";
 import { resolveRustCompileTarget, runCommand } from "./releaseBuildUtils";
 
-type WorkspaceBinary = "cowork" | "cowork-server";
+export type WorkspaceBinary =
+  | "cowork"
+  | "cowork-server"
+  | "cowork-desktop"
+  | "cowork-protocol-manifest";
 
 function firstSubdir(dir: string): string | null {
   try {
@@ -109,23 +113,53 @@ export function buildWindowsRustCommandRunner(rustTarget: string): typeof runCom
 }
 
 function cargoPackage(name: WorkspaceBinary): string {
-  return name === "cowork" ? "cowork-cli" : "cowork-server";
+  switch (name) {
+    case "cowork":
+      return "cowork-cli";
+    case "cowork-server":
+      return "cowork-server";
+    case "cowork-desktop":
+      return "cowork-desktop";
+    case "cowork-protocol-manifest":
+      return "cowork-protocol";
+  }
 }
 
-/** Let Cargo check freshness and report the executable (including any custom target layout). */
-export function buildWorkspaceBinary(
-  root: string,
-  name: WorkspaceBinary,
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  const args = [
+export function buildWorkspaceDevBinaryArgs(
+  names: readonly WorkspaceBinary[],
+  options?: { unifyPackages?: readonly string[] },
+): string[] {
+  if (names.length === 0) {
+    throw new Error("buildWorkspaceDevBinaryArgs requires at least one binary name.");
+  }
+  const packages: string[] = [];
+  for (const name of names) {
+    const pkg = cargoPackage(name);
+    if (!packages.includes(pkg)) {
+      packages.push(pkg);
+    }
+  }
+  for (const pkg of options?.unifyPackages ?? []) {
+    if (!packages.includes(pkg)) {
+      packages.push(pkg);
+    }
+  }
+  return [
     "build",
-    "-p",
-    cargoPackage(name),
-    "--bin",
-    name,
+    ...packages.flatMap((pkg) => ["-p", pkg]),
+    ...names.flatMap((name) => ["--bin", name]),
     "--message-format=json-render-diagnostics",
   ];
+}
+
+/** Build one or more workspace binaries in a single Cargo invocation and return their paths. */
+export function buildWorkspaceDevBinaries<T extends WorkspaceBinary>(
+  root: string,
+  names: readonly T[],
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { unifyPackages?: readonly string[] },
+): Record<T, string> {
+  const args = buildWorkspaceDevBinaryArgs(names, options);
   const build = spawnSync("cargo", args, {
     cwd: root,
     env,
@@ -135,14 +169,28 @@ export function buildWorkspaceBinary(
   });
   if (build.error || build.status !== 0) {
     throw new Error(
-      `Failed to build ${name} with cargo ${args.join(" ")}: ${build.error?.message ?? `exit ${build.status ?? build.signal}`}`,
+      `Failed to build ${names.join(", ")} with cargo ${args.join(" ")}: ${build.error?.message ?? `exit ${build.status ?? build.signal}`}`,
     );
   }
-  return reportedExecutable(build.stdout, name);
+  const executables = {} as Record<T, string>;
+  for (const name of names) {
+    executables[name] = reportedExecutable(build.stdout, name);
+  }
+  return executables;
 }
 
-function reportedExecutable(output: string, name: WorkspaceBinary): string {
-  for (const line of output.trim().split("\n")) {
+/** Let Cargo check freshness and report the executable (including any custom target layout). */
+export function buildWorkspaceBinary(
+  root: string,
+  name: WorkspaceBinary,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return buildWorkspaceDevBinaries(root, [name], env)[name];
+}
+
+function reportedExecutable(output: string, name: string): string {
+  for (const rawLine of output.trim().split("\n")) {
+    const line = rawLine.trim();
     if (!line) continue;
     const event = JSON.parse(line);
     if (

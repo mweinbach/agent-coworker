@@ -225,10 +225,10 @@ async fn stalled_response(stall: Stall) -> Response {
     match stall {
         Stall::Headers => std::future::pending().await,
         Stall::Body => {
-            let body = futures::stream::once(async {
+            let body = futures_util::stream::once(async {
                 Ok::<_, std::convert::Infallible>(Bytes::from_static(b"{\"jsonrpc\":\"2.0\","))
             })
-            .chain(futures::stream::pending());
+            .chain(futures_util::stream::pending());
             Response::builder()
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(axum::body::Body::from_stream(body))
@@ -278,7 +278,7 @@ fn legacy_sse_app() -> Router {
                     tx.send("event: endpoint\ndata: /messages\n\n".to_owned())
                         .unwrap();
                     *events.lock() = Some(tx);
-                    let body = futures::stream::unfold(rx, |mut rx| async move {
+                    let body = futures_util::stream::unfold(rx, |mut rx| async move {
                         let chunk = rx.recv().await?;
                         Some((Ok::<_, std::convert::Infallible>(Bytes::from(chunk)), rx))
                     });
@@ -625,6 +625,174 @@ async fn stdio_transport_with_closed_stdout_is_unhealthy_and_fails_fast() {
     transport.close().await;
 }
 
+/// Legacy Streamable HTTP server whose POSTs work (and open a session) while its GET server
+/// stream answers `get_status`, counting the attempts.
+fn server_stream_app(get_status: StatusCode, gets: Arc<std::sync::atomic::AtomicU32>) -> Router {
+    server_stream_app_with(gets, move |_| get_status.into_response())
+}
+
+/// As [`server_stream_app`], with GET attempt `n` (from 1) answered by `get_response(n)`.
+fn server_stream_app_with(
+    gets: Arc<std::sync::atomic::AtomicU32>,
+    get_response: impl Fn(u32) -> Response + Clone + Send + Sync + 'static,
+) -> Router {
+    Router::new().route(
+        "/mcp",
+        post(|body: String| async move {
+            let msg: Value = serde_json::from_str(&body).unwrap();
+            let Some(id) = msg.get("id") else {
+                return StatusCode::ACCEPTED.into_response();
+            };
+            let mut resp =
+                axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true } }))
+                    .into_response();
+            resp.headers_mut()
+                .insert("mcp-session-id", "session-1".parse().unwrap());
+            resp
+        })
+        .get(move || {
+            let gets = Arc::clone(&gets);
+            let get_response = get_response.clone();
+            async move { get_response(gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1) }
+        }),
+    )
+}
+
+/// A server stream that cannot be reopened is given up on after a bounded number of attempts.
+/// The connection must then report itself unhealthy, so it is replaced: left "healthy" it would
+/// keep answering requests while never delivering another notification.
+#[tokio::test]
+async fn streamable_http_is_unhealthy_once_its_server_stream_is_given_up_on() {
+    let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let (addr, server) = serve(server_stream_app(
+        StatusCode::SERVICE_UNAVAILABLE,
+        Arc::clone(&gets),
+    ))
+    .await;
+    let transport = StreamableHttpTransport::new(
+        &format!("http://{addr}/mcp"),
+        None,
+        None,
+        TransportTimeouts::default(),
+    )
+    .unwrap();
+    transport
+        .server_stream_retry_base_ms
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    transport.request("initialize", None).await.unwrap();
+    assert!(transport.is_healthy());
+
+    Arc::clone(&transport).open_server_stream().await;
+    tokio::time::timeout(SAFETY_BOUND, async {
+        while transport.is_healthy() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a transport whose server stream was given up on must report itself unhealthy");
+    assert_eq!(
+        gets.load(std::sync::atomic::Ordering::SeqCst),
+        super::MAX_SERVER_STREAM_FAILURES + 1
+    );
+    // Requests still work, which is why health has to say otherwise.
+    transport.request("tools/list", None).await.unwrap();
+    server.abort();
+}
+
+/// A server that has no GET stream at all is not a failure: the connection stays healthy.
+#[tokio::test]
+async fn streamable_http_stays_healthy_when_the_server_has_no_server_stream() {
+    for status in [
+        StatusCode::METHOD_NOT_ALLOWED,
+        StatusCode::NOT_IMPLEMENTED,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+    ] {
+        let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (addr, server) = serve(server_stream_app(status, Arc::clone(&gets))).await;
+        let transport = StreamableHttpTransport::new(
+            &format!("http://{addr}/mcp"),
+            None,
+            None,
+            TransportTimeouts::default(),
+        )
+        .unwrap();
+        transport
+            .server_stream_retry_base_ms
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        transport.request("initialize", None).await.unwrap();
+        Arc::clone(&transport).open_server_stream().await;
+        tokio::time::timeout(SAFETY_BOUND, async {
+            while gets.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the server stream is attempted");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(transport.is_healthy(), "{status}");
+        assert_eq!(
+            gets.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{status}: no retry"
+        );
+        server.abort();
+    }
+}
+
+/// A server stream that was open and is then refused with `401`/`403` on reopening (its OAuth
+/// token expired) is lost for good. Requests still refresh their token and work, so only health
+/// can get the connection replaced; unlike a refusal on the first attempt, this is not "the
+/// server has no stream".
+#[tokio::test]
+async fn streamable_http_is_unhealthy_when_its_server_stream_is_refused_on_reopening() {
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        // The first GET opens a stream that ends at once; every later one is refused.
+        let app = server_stream_app_with(Arc::clone(&gets), move |attempt| {
+            if attempt == 1 {
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            } else {
+                status.into_response()
+            }
+        });
+        let (addr, server) = serve(app).await;
+        let transport = StreamableHttpTransport::new(
+            &format!("http://{addr}/mcp"),
+            None,
+            None,
+            TransportTimeouts::default(),
+        )
+        .unwrap();
+        transport
+            .server_stream_retry_base_ms
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        transport.request("initialize", None).await.unwrap();
+        Arc::clone(&transport).open_server_stream().await;
+        tokio::time::timeout(SAFETY_BOUND, async {
+            while transport.is_healthy() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{status}: a server stream refused on reopening must make the transport unhealthy"
+            )
+        });
+        assert_eq!(
+            gets.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "{status}: given up on at the first refusal, not retried"
+        );
+        transport.request("tools/list", None).await.unwrap();
+        server.abort();
+    }
+}
+
 /// Legacy SSE server whose `/sse` stream announces `/messages` and then either ends (`/sse-end`)
 /// or stays open while recording when the client goes away (`/sse-open`).
 fn sse_lifecycle_app(stream_dropped: Arc<std::sync::atomic::AtomicBool>) -> Router {
@@ -643,11 +811,12 @@ fn sse_lifecycle_app(stream_dropped: Arc<std::sync::atomic::AtomicBool>) -> Rout
         .route(
             "/sse-end",
             get(move || async move {
-                let body =
-                    futures::stream::iter([endpoint()]).chain(futures::stream::once(async {
+                let body = futures_util::stream::iter([endpoint()]).chain(
+                    futures_util::stream::once(async {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         Ok(Bytes::new())
-                    }));
+                    }),
+                );
                 Response::builder()
                     .header(header::CONTENT_TYPE, "text/event-stream")
                     .body(axum::body::Body::from_stream(body))
@@ -659,13 +828,12 @@ fn sse_lifecycle_app(stream_dropped: Arc<std::sync::atomic::AtomicBool>) -> Rout
             get(move || {
                 let flag = DropFlag(Arc::clone(&stream_dropped));
                 async move {
-                    let body = futures::stream::iter([endpoint()]).chain(futures::stream::unfold(
-                        flag,
-                        |flag| async move {
+                    let body = futures_util::stream::iter([endpoint()]).chain(
+                        futures_util::stream::unfold(flag, |flag| async move {
                             std::future::pending::<()>().await;
                             Some((Ok(Bytes::new()), flag))
-                        },
-                    ));
+                        }),
+                    );
                     Response::builder()
                         .header(header::CONTENT_TYPE, "text/event-stream")
                         .body(axum::body::Body::from_stream(body))

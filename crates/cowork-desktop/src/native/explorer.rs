@@ -5,6 +5,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use cowork_config::canonicalize_sync;
@@ -138,8 +139,9 @@ pub async fn rename_workspace_entry(
 
 /// Copies a one-time authorized user-picked file into the workspace's uploads directory
 /// (`<workspace>/uploads/User Uploads` by default, matching `cowork-harness` confinement).
+/// `registry` is locked only while the token is consumed, not during the copy.
 pub fn copy_authorized_upload_to_workspace(
-    registry: &mut AuthorizedUploadRegistry,
+    registry: &Mutex<AuthorizedUploadRegistry>,
     workspace_roots: &[PathBuf],
     workspace_path: &Path,
     source_path: &Path,
@@ -147,11 +149,41 @@ pub fn copy_authorized_upload_to_workspace(
     filename: &str,
     uploads_dir_override: Option<&Path>,
 ) -> Result<PathBuf> {
+    copy_authorized_upload_with(
+        registry,
+        workspace_roots,
+        workspace_path,
+        source_path,
+        auth_token,
+        filename,
+        uploads_dir_override,
+        |src, dst| io::copy(src, dst),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_authorized_upload_with(
+    registry: &Mutex<AuthorizedUploadRegistry>,
+    workspace_roots: &[PathBuf],
+    workspace_path: &Path,
+    source_path: &Path,
+    auth_token: &str,
+    filename: &str,
+    uploads_dir_override: Option<&Path>,
+    copy_contents: impl FnOnce(&mut dyn Read, &mut fs::File) -> io::Result<u64>,
+) -> Result<PathBuf> {
     let safe_workspace =
         assert_path_within_roots(workspace_roots, workspace_path, "workspacePath")?;
     validate_single_entry_name(filename, "filename")?;
 
-    let src_file = registry.consume_and_open(auth_token, source_path)?;
+    // Hold the registry lock only to consume the token and open the authorized file. The
+    // picker authorizes files under this lock on the UI thread, so it must not wait on the
+    // copy. Everything below reads from this handle, never from the path again, so swapping
+    // the file at the path after the lock is released cannot change what is copied.
+    let src_file = registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .consume_and_open(auth_token, source_path)?;
     let requested_uploads_dir = match uploads_dir_override {
         Some(rel_or_abs) if rel_or_abs.is_absolute() => rel_or_abs.to_path_buf(),
         Some(rel) => safe_workspace.join(rel),
@@ -210,7 +242,7 @@ pub fn copy_authorized_upload_to_workspace(
         {
             Ok(mut dst_file) => {
                 let mut reader = src_file.take(MAX_ATTACHMENT_UPLOAD_BYTE_SIZE + 1);
-                let copied = io::copy(&mut reader, &mut dst_file)?;
+                let copied = copy_contents(&mut reader, &mut dst_file)?;
                 if copied > MAX_ATTACHMENT_UPLOAD_BYTE_SIZE {
                     let _ = fs::remove_file(&target_path);
                     bail!("File too large to upload (max 100MB)");
@@ -263,12 +295,12 @@ mod tests {
         let src_file = src_dir.path().join("photo.png");
         fs::write(&src_file, b"png-bytes").unwrap();
 
-        let mut registry = AuthorizedUploadRegistry::new();
-        let tok1 = registry.authorize_file(&src_file).unwrap();
+        let registry = Mutex::new(AuthorizedUploadRegistry::new());
+        let tok1 = registry.lock().unwrap().authorize_file(&src_file).unwrap();
         let roots = vec![ws.path().to_path_buf()];
 
         let out1 = copy_authorized_upload_to_workspace(
-            &mut registry,
+            &registry,
             &roots,
             ws.path(),
             &src_file,
@@ -290,7 +322,7 @@ mod tests {
 
         // Reusing a consumed token must fail closed.
         let reuse_err = copy_authorized_upload_to_workspace(
-            &mut registry,
+            &registry,
             &roots,
             ws.path(),
             &src_file,
@@ -303,9 +335,9 @@ mod tests {
         assert!(reuse_err.contains("not authorized"));
 
         // Second valid token writes photo_1.png without clobbering.
-        let tok2 = registry.authorize_file(&src_file).unwrap();
+        let tok2 = registry.lock().unwrap().authorize_file(&src_file).unwrap();
         let out2 = copy_authorized_upload_to_workspace(
-            &mut registry,
+            &registry,
             &roots,
             ws.path(),
             &src_file,
@@ -318,6 +350,123 @@ mod tests {
             out2.file_name().and_then(|s| s.to_str()),
             Some("photo_1.png")
         );
+    }
+
+    #[test]
+    fn upload_copy_refuses_unauthorized_mismatched_and_swapped_sources() {
+        let ws = tempdir().unwrap();
+        let src_dir = tempdir().unwrap();
+        let picked = src_dir.path().join("picked.txt");
+        let other = src_dir.path().join("other.txt");
+        fs::write(&picked, b"picked").unwrap();
+        fs::write(&other, b"other").unwrap();
+        let roots = vec![ws.path().to_path_buf()];
+        let registry = Mutex::new(AuthorizedUploadRegistry::new());
+        let copy = |path: &Path, token: &str| {
+            copy_authorized_upload_to_workspace(
+                &registry,
+                &roots,
+                ws.path(),
+                path,
+                token,
+                "staged.txt",
+                None,
+            )
+            .unwrap_err()
+            .to_string()
+        };
+
+        // A file never picked has no token.
+        assert!(copy(&other, "not-a-token").contains("not authorized"));
+
+        // A token for one file does not admit another, and the attempt burns the token.
+        let token = registry.lock().unwrap().authorize_file(&picked).unwrap();
+        assert!(copy(&other, &token).contains("does not match"));
+        assert!(copy(&picked, &token).contains("not authorized"));
+
+        // A file replaced at the picked path after authorization is refused.
+        let token = registry.lock().unwrap().authorize_file(&picked).unwrap();
+        fs::remove_file(&picked).unwrap();
+        fs::write(&picked, b"swapped in after the pick").unwrap();
+        assert!(copy(&picked, &token).contains("changed after authorization"));
+
+        assert!(
+            !ws.path()
+                .join("uploads")
+                .join("User Uploads")
+                .join("staged.txt")
+                .exists(),
+            "nothing is staged for a refused source"
+        );
+    }
+
+    #[test]
+    fn picking_files_is_not_blocked_by_an_upload_copy_in_progress() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        use crate::native::local_logs::LocalLogger;
+
+        let ws = tempdir().unwrap();
+        let src_dir = tempdir().unwrap();
+        let log_dir = tempdir().unwrap();
+        let src_file = src_dir.path().join("large.bin");
+        let next_pick = src_dir.path().join("next.png");
+        fs::write(&src_file, b"large-bytes").unwrap();
+        fs::write(&next_pick, b"png-bytes").unwrap();
+        let roots = vec![ws.path().to_path_buf()];
+        let registry = Arc::new(Mutex::new(AuthorizedUploadRegistry::new()));
+        let token = registry.lock().unwrap().authorize_file(&src_file).unwrap();
+
+        // Stage the upload on a worker whose copy stalls until released, as a slow disk would.
+        let (copy_started_tx, copy_started_rx) = mpsc::channel::<()>();
+        let (release_copy_tx, release_copy_rx) = mpsc::channel::<()>();
+        let copier = {
+            let registry = registry.clone();
+            let ws_path = ws.path().to_path_buf();
+            let src_file = src_file.clone();
+            std::thread::spawn(move || {
+                copy_authorized_upload_with(
+                    &registry,
+                    &roots,
+                    &ws_path,
+                    &src_file,
+                    &token,
+                    "large.bin",
+                    None,
+                    move |src, dst| {
+                        copy_started_tx.send(()).unwrap();
+                        let _ = release_copy_rx.recv();
+                        io::copy(src, dst)
+                    },
+                )
+            })
+        };
+        copy_started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the upload copy starts");
+
+        // Meanwhile the user picks another file; the picker authorizes it on the UI thread.
+        let (picked_tx, picked_rx) = mpsc::channel();
+        let picker = {
+            let registry = registry.clone();
+            let logger = Arc::new(LocalLogger::new(log_dir.path()));
+            std::thread::spawn(move || {
+                let paths =
+                    crate::native::authorize_picked_files(vec![next_pick], &registry, &logger);
+                let _ = picked_tx.send(paths);
+            })
+        };
+        let picked = picked_rx.recv_timeout(Duration::from_secs(10));
+
+        // Always let the copy finish so a failing run does not hang.
+        release_copy_tx.send(()).unwrap();
+        picker.join().unwrap();
+        let staged = copier.join().unwrap().expect("the upload is staged");
+
+        let picked = picked.expect("picking a file must not wait for an upload copy in progress");
+        assert_eq!(picked.len(), 1, "the newly picked file is authorized");
+        assert_eq!(fs::read(staged).unwrap(), b"large-bytes");
     }
 
     #[tokio::test]

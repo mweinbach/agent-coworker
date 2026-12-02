@@ -211,9 +211,9 @@ describe("docs checker parity", () => {
     const manifest = loadRustProtocolSchemaManifest();
 
     expect(manifest.websocketProtocolVersion).toBe(WEBSOCKET_PROTOCOL_VERSION);
-    expect(manifest.namespaces).toHaveLength(21);
-    expect(manifest.methods.requests.length).toBeGreaterThanOrEqual(162);
-    expect(manifest.methods.notifications.length).toBeGreaterThanOrEqual(35);
+    expect(manifest.namespaces).toHaveLength(17);
+    expect(manifest.methods.requests.length).toBeGreaterThanOrEqual(120);
+    expect(manifest.methods.notifications.length).toBeGreaterThanOrEqual(30);
     expect(manifest.methods.serverRequests).toEqual([
       "item/tool/requestUserInput",
       "item/commandExecution/requestApproval",
@@ -266,10 +266,10 @@ describe("docs checker parity", () => {
     const topDocsDirFiles = await listMarkdownFiles("docs");
     const activeDocsDirFiles = topDocsDirFiles.filter((file) => !historicalDocs.has(file));
 
-    expect(agentDocFiles).toHaveLength(9);
-    expect(harnessDocFiles).toHaveLength(10);
-    // 18 active reference guides + docs/websocket-protocol.md
-    expect(activeDocsDirFiles).toHaveLength(19);
+    expect(agentDocFiles).toHaveLength(8);
+    expect(harnessDocFiles).toHaveLength(9);
+    // 14 active reference guides + docs/websocket-protocol.md
+    expect(activeDocsDirFiles).toHaveLength(15);
 
     for (const file of [
       "README.md",

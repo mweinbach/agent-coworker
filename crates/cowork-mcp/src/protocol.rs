@@ -121,13 +121,22 @@ impl ClientFeatures {
     }
 }
 
-/// The `Implementation` this client reports.
-pub fn client_info() -> Value {
+static CLIENT_INFO: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
     json!({
         "name": "cowork",
         "title": "Cowork",
         "version": env!("CARGO_PKG_VERSION"),
     })
+});
+
+/// Cached reference to the `Implementation` this client reports.
+pub fn client_info_value() -> &'static Value {
+    &CLIENT_INFO
+}
+
+/// The `Implementation` this client reports.
+pub fn client_info() -> Value {
+    CLIENT_INFO.clone()
 }
 
 /// Merges the modern per-request `_meta` (version, capabilities, client info) into `params`.
@@ -145,7 +154,7 @@ pub fn with_modern_meta(params: Option<Value>, version: &str, capabilities: &Val
     if let Value::Object(meta) = meta {
         meta.insert(META_PROTOCOL_VERSION.to_owned(), json!(version));
         meta.insert(META_CLIENT_CAPABILITIES.to_owned(), capabilities.clone());
-        meta.insert(META_CLIENT_INFO.to_owned(), client_info());
+        meta.insert(META_CLIENT_INFO.to_owned(), client_info_value().clone());
     }
     Value::Object(params)
 }
@@ -705,5 +714,16 @@ mod tests {
             Some("file:///a".to_owned())
         );
         assert_eq!(mcp_name_for("tools/list", None), None);
+    }
+
+    #[test]
+    fn client_info_value_returns_cached_static_implementation() {
+        let first = client_info_value();
+        let second = client_info_value();
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(first["name"], json!("cowork"));
+        assert_eq!(first["title"], json!("Cowork"));
+        assert_eq!(first["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(client_info(), *first);
     }
 }

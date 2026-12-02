@@ -989,7 +989,6 @@ fn render_test_presentation_root(s: &AppState, cx: &mut rune::Cx<AppState>) -> r
 #[test]
 fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_dark() {
     use super::state::{PresentationLayoutMode, PresentationPreviewData};
-    use crate::ws::WsCommand;
     use rune::{Key, KeyEvent, Mods};
 
     const PRES_VIEWPORT: (f32, f32) = (760.0, 560.0);
@@ -1399,34 +1398,6 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
             PRES_VIEWPORT,
             &rgba,
             2.0,
-        );
-        let retry_rect = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("pptx-retry-btn"))
-            .unwrap()
-            .rect;
-        rt.pointer_down(
-            retry_rect[0] + retry_rect[2] * 0.5,
-            retry_rect[1] + retry_rect[3] * 0.5,
-        );
-        rt.pointer_up(
-            retry_rect[0] + retry_rect[2] * 0.5,
-            retry_rect[1] + retry_rect[3] * 0.5,
-        );
-        rt.frame(0.02);
-        assert!(matches!(
-            rt.state.services.emitted_ws_commands.last(),
-            Some(WsCommand::SendRequest { method, params, .. })
-                if method == "cowork/workspace/presentation/preview"
-                    && params.get("path").and_then(|v| v.as_str()) == Some("/ws/legacy.ppt")
-        ));
-        assert!(
-            rt.state
-                .active_file_preview
-                .as_ref()
-                .and_then(|p| p.presentation.as_deref())
-                .is_some_and(|p| p.loading)
         );
     }
 }

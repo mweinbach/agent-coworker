@@ -61,7 +61,8 @@ pub use connection::{
 pub use endpoint_capabilities::{
     COWORK_NATIVE_TOOL_CALLING_OPTION_KEY, EndpointCapabilitySource, EndpointToolCapabilities,
     NATIVE_EAGER_CORE_TOOLS, NativeProgrammaticToolCallingKind, NativeToolCallingPlan,
-    NativeToolSearchKind, anthropic_model_supports_native_tool_features,
+    NativeToolSearchKind, anthropic_model_supports_native_ptc,
+    anthropic_model_supports_native_tool_features, anthropic_model_supports_native_tool_search,
     check_endpoint_capabilities, classify_static_endpoint_capabilities,
     clear_endpoint_capability_cache_for_tests, has_cached_endpoint_check,
     is_native_eager_core_tool, is_openrouter_host, is_programmatic_eligible_tool,
@@ -71,7 +72,7 @@ pub use endpoint_capabilities::{
 };
 pub use google_interactions::{
     GoogleInteractionsTransport, GoogleSignatureRepairOutcome, repair_google_tool_call_signatures,
-    sanitize_google_replay_messages,
+    retain_google_native_mcp_servers, sanitize_google_replay_messages,
 };
 pub use managed_runtime::{ManagedRuntimeInstallStatus, ManagedRuntimeTarget};
 pub use models_dev_refresh::{ModelsDevRefreshOutcome, refresh_models_dev_catalog};

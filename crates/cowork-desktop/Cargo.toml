@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[[bin]]
+name = "cowork-desktop"
+path = "src/main.rs"
+test = false
+
+[features]
+tooling = ["rune/tooling"]
+
 [dependencies]
 anyhow.workspace = true
 base64 = "0.23"
@@ -19,8 +27,7 @@ hex.workspace = true
 katex-native = { version = "0.1.1", features = ["raster"] }
 minisign-verify = "0.3"
 notify.workspace = true
-parking_lot.workspace = true
-qrcode = "0.15"
+pulldown-cmark = { version = "0.13", default-features = false }
 reqwest.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
@@ -28,11 +35,11 @@ rune-notify.workspace = true
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true
 trash = "5"
 url.workspace = true

@@ -24,15 +24,8 @@ const TRAY_ID: &str = "ai.cowork.desktop";
 /// Normalizes Electron-style accelerator strings (e.g. `CommandOrControl+Shift+Space`)
 /// into Rune's [`Shortcut`] syntax (`mod+shift+space`).
 pub fn parse_quick_chat_shortcut(raw: &str) -> Result<Shortcut, String> {
-    let trimmed = raw.trim();
-    let candidate = if trimmed.is_empty() {
-        DEFAULT_QUICK_CHAT_ACCELERATOR
-    } else {
-        trimmed
-    };
-
     let mut normalized_parts = Vec::new();
-    for segment in candidate.split('+') {
+    for segment in raw.trim().split('+') {
         let token = segment.trim();
         if token.is_empty() {
             continue;
@@ -51,6 +44,13 @@ pub fn parse_quick_chat_shortcut(raw: &str) -> Result<Shortcut, String> {
 
     let joined = normalized_parts.join("+");
     Shortcut::from_str(&joined).map_err(|err| err.to_string())
+}
+
+/// The accelerator the global Quick Chat shortcut should be registered under, or `None` when
+/// nothing should be registered: the shortcut is turned off, or the user cleared the binding.
+fn desired_quick_chat_accelerator(enabled: bool, accelerator: &str) -> Option<String> {
+    let accelerator = accelerator.trim();
+    (enabled && !accelerator.is_empty()).then(|| accelerator.to_string())
 }
 
 fn build_tray_bitmap_rgba(size: usize) -> Vec<u8> {
@@ -356,11 +356,7 @@ impl QuickChatTrayController {
             guard.menu_bar_enabled = menu_bar_enabled;
             guard.quick_chat_icon_enabled = settings.quick_chat_icon_enabled;
             guard.quick_chat_shortcut_enabled = settings.quick_chat_shortcut_enabled;
-            guard.quick_chat_accelerator = if settings.quick_chat_shortcut.trim().is_empty() {
-                DEFAULT_QUICK_CHAT_ACCELERATOR.to_string()
-            } else {
-                settings.quick_chat_shortcut.clone()
-            };
+            guard.quick_chat_accelerator = settings.quick_chat_shortcut.clone();
 
             self.sync_tray_locked(&mut guard, app_handle);
             self.sync_shortcut_locked(&mut guard, app_handle)
@@ -546,11 +542,10 @@ impl QuickChatTrayController {
     ) -> Option<Option<String>> {
         let handle = app_handle?;
 
-        let desired = if guard.quick_chat_shortcut_enabled {
-            Some(guard.quick_chat_accelerator.clone())
-        } else {
-            None
-        };
+        let desired = desired_quick_chat_accelerator(
+            guard.quick_chat_shortcut_enabled,
+            &guard.quick_chat_accelerator,
+        );
 
         if desired == guard.registered_accelerator && desired.is_some() {
             return Self::update_shortcut_status(guard, None);
@@ -628,6 +623,35 @@ mod tests {
         assert!(parse_quick_chat_shortcut("Alt+Space").is_ok());
         assert!(parse_quick_chat_shortcut("Option+Space").is_ok());
         assert!(parse_quick_chat_shortcut("not-a-valid-key-xyz").is_err());
+    }
+
+    #[test]
+    fn cleared_quick_chat_shortcut_is_not_registered() {
+        let desired = |settings: &DesktopSettings| {
+            desired_quick_chat_accelerator(
+                settings.quick_chat_shortcut_enabled,
+                &settings.quick_chat_shortcut,
+            )
+        };
+
+        let mut settings = DesktopSettings::default();
+        assert_eq!(
+            desired(&settings).as_deref(),
+            Some(DEFAULT_QUICK_CHAT_ACCELERATOR)
+        );
+
+        settings.quick_chat_shortcut = "Alt+Space".to_string();
+        assert_eq!(desired(&settings).as_deref(), Some("Alt+Space"));
+
+        // Clear leaves the shortcut enabled with no binding: nothing is registered.
+        settings.quick_chat_shortcut.clear();
+        assert_eq!(desired(&settings), None);
+        settings.quick_chat_shortcut = "  ".to_string();
+        assert_eq!(desired(&settings), None);
+
+        settings.quick_chat_shortcut = "Alt+Space".to_string();
+        settings.quick_chat_shortcut_enabled = false;
+        assert_eq!(desired(&settings), None);
     }
 
     #[test]

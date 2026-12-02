@@ -28,8 +28,6 @@
 //! Handlers are closures over `&mut AppState` (plus `&mut Tx` for the `_tx` variants), like the
 //! kit's own controls. Builders that wrap a kit control return the kit builder preconfigured
 //! (`secondary_button("Save").on_press(..).build(k)`), so every kit option stays available.
-//!
-//! `gallery` renders every primitive in its states for the headless `primitives` scene.
 
 use rune::{El, Tx};
 
@@ -38,7 +36,6 @@ use crate::state::AppState;
 pub mod badges;
 pub mod buttons;
 pub mod fields;
-pub(crate) mod gallery;
 pub mod icons;
 pub mod menu;
 pub mod nav;
@@ -62,8 +59,8 @@ pub use fields::{
     FilledField, FilledInput, SelectTrigger, filled_select, filled_text_area, search_field,
 };
 pub use menu::{
-    MenuRow, anchored_menu, context_menu_at, menu_disclosure_row, menu_header, menu_search,
-    menu_search_input, menu_section_label, menu_separator,
+    MenuRow, anchored_menu, anchored_submenu, context_menu_at, menu_disclosure_row, menu_header,
+    menu_search, menu_search_input, menu_section_label, menu_separator,
 };
 pub use nav::{NavHeader, NavRow, avatar, nav_empty_hint, nav_footer, nav_kit, nav_selected_fill};
 pub use notices::{Banner, Callout};

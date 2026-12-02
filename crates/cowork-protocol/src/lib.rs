@@ -5,10 +5,9 @@
 //!   top-level envelope key validation, and map canonical error codes (`-32700..-32603`,
 //!   `-32001..-32003`).
 //! - **Schema namespaces**: Typed request, result, notification, and server-request payloads across
-//!   all 21 protocol namespaces (`core`, `threadTurn`, `threadManagement`, `session`, `agents`,
+//!   all 17 protocol namespaces (`core`, `threadTurn`, `threadManagement`, `session`, `agents`,
 //!   `agentProfiles`, `connectors`, `creation`, `provider`, `runtime`, `mcp`, `plugins`, `skills`,
-//!   `marketplaces`, `import`, `memory`, `backups`, `skillImprovement`, `commands`, `workspace`,
-//!   `tasks`).
+//!   `marketplaces`, `memory`, `commands`, `workspace`).
 //! - **Occurrence-stable `item/*` projectors**: Deterministic turn item lifecycle projection,
 //!   `clientMessageId` preservation, and `toolRetryLineage` capability filtering.
 //! - **Schema & manifest codegen**: Deterministic `schemars` JSON Schema bundle export for
@@ -16,6 +15,7 @@
 
 pub mod envelope;
 pub mod methods;
+pub mod notifications;
 pub mod projector;
 pub mod schemas;
 
@@ -29,6 +29,12 @@ pub use methods::{
     NOTIFICATION_METHODS, REQUEST_METHODS, RESULT_METHODS, SERVER_REQUEST_METHODS,
     export_websocket_jsonrpc_schema, export_websocket_jsonrpc_schema_json,
 };
+pub use notifications::{
+    AlertCode, AlertSeverity, AlertSource, HarnessAlert, SessionBudgetEventType,
+    SessionBudgetNotification, SessionErrorNotification, SessionLogNotification,
+    SessionSteerAcceptedNotification, SessionTodosNotification, WorkspaceFileChangedNotification,
+    WorkspaceListChangedNotification,
+};
 pub use projector::{
     PersistedJournalEventView, ProjectedTurn, ThreadTurnProjector, make_item_id,
     occurrence_item_id, project_tool_retry_compatibility,
@@ -39,12 +45,12 @@ pub use schemas::{
     ConnectorsOpenAiNativeRefreshParams, ConnectorsOpenAiNativeSetEnabledParams,
     CreationPreflightParams, CreationPreflightResult, CreationReadinessCheck, CreationRepairAction,
     ExtractedTurnInput, FileChangeRequestApprovalParams, HarnessContextInput, InitializeParams,
-    InitializeResult, InitializedParams, JsonRpcThread, JsonRpcWorkspaceSummary, MapOrObject,
-    MemoryAdvancedDeleteParams, MemoryAdvancedFolderDeleteParams,
-    MemoryAdvancedFolderGenerateParams, MemoryAdvancedFolderListParams,
-    MemoryAdvancedFolderUpsertParams, MemoryAdvancedGenerateParams, MemoryAdvancedListParams,
-    MemoryAdvancedUpsertParams, MemoryDeleteParams, MemoryListParams, MemoryUpsertParams,
-    NAMESPACE_NAMES, NegotiatedServerCapabilities, ProviderAuthAuthorizeParams,
+    InitializeResult, InitializedParams, JsonRpcThread, JsonRpcThreadSection,
+    JsonRpcWorkspaceSummary, MapOrObject, MemoryAdvancedDeleteParams,
+    MemoryAdvancedFolderDeleteParams, MemoryAdvancedFolderGenerateParams,
+    MemoryAdvancedFolderListParams, MemoryAdvancedFolderUpsertParams, MemoryAdvancedGenerateParams,
+    MemoryAdvancedListParams, MemoryAdvancedUpsertParams, MemoryDeleteParams, MemoryListParams,
+    MemoryUpsertParams, NAMESPACE_NAMES, NegotiatedServerCapabilities, ProviderAuthAuthorizeParams,
     ProviderAuthCallbackParams, ProviderAuthCopyApiKeyParams, ProviderAuthLogoutParams,
     ProviderAuthMethodsReadParams, ProviderAuthSetApiKeyParams, ProviderAuthSetConfigParams,
     ProviderCapabilitiesCheckParams, ProviderCatalogReadParams, ProviderCodexAppServerStatusParams,
@@ -62,22 +68,39 @@ pub use schemas::{
     SessionHarnessContextGetParams, SessionHarnessContextSetParams, SessionModelSetParams,
     SessionStateReadParams, SessionTitleSetParams, SessionUsageBudgetSetParams,
     ThreadArchivedSetParams, ThreadEnvironment, ThreadForkParams, ThreadHydrateParams,
-    ThreadListParams, ThreadPinnedSetParams, ThreadReadParams, ThreadResumeParams,
-    ThreadStartParams, ThreadStatus, ThreadUnsubscribeParams, ToolRequestUserInputParams,
-    TransportDescriptor, TurnAttachmentInputPart, TurnInput, TurnInterruptParams, TurnReference,
-    TurnRetrySpec, TurnStartParams, TurnSteerParams, TurnToolsMode, WorkspaceBootstrapParams,
-    WorkspaceListParams, WorkspaceSwitchParams, WorktreeStartingState,
-    export_protocol_schema_manifest, parse_initialize_params, parse_initialized_params,
+    ThreadListParams, ThreadPinnedSetParams, ThreadProjectSetParams, ThreadReadParams,
+    ThreadResumeParams, ThreadSectionDeleteParams, ThreadSectionSetParams,
+    ThreadSectionUpsertParams, ThreadStartParams, ThreadStatus, ThreadUnreadSetParams,
+    ThreadUnsubscribeParams, ToolRequestUserInputParams, TransportDescriptor,
+    TurnAttachmentInputPart, TurnInput, TurnInterruptParams, TurnReference, TurnRetrySpec,
+    TurnStartParams, TurnSteerParams, TurnToolsMode, WorkspaceBootstrapParams, WorkspaceListParams,
+    WorkspaceSwitchParams, WorktreeStartingState, export_protocol_schema_manifest,
+    parse_initialize_params, parse_initialized_params,
 };
 
 /// Current Cowork WebSocket protocol version (`docs/websocket-protocol.md`).
-pub const WEBSOCKET_PROTOCOL_VERSION: &str = "7.49";
+pub const WEBSOCKET_PROTOCOL_VERSION: &str = "7.50";
 
 /// Current JSON-RPC-lite wire envelope version.
 pub const JSONRPC_PROTOCOL_VERSION: &str = "0.1";
 
 /// Required WebSocket subprotocol negotiated on `GET /ws`.
 pub const WEBSOCKET_SUBPROTOCOL: &str = "cowork.jsonrpc.v1";
+
+/// Shared figure budget: a PNG the tool emits must fit the native viewer's decoder limits.
+pub const VISUALIZATION_MAX_SIDE: u32 = 1600;
+pub const VISUALIZATION_MAX_PIXELS: u32 = 1_200_000;
+pub const VISUALIZATION_MAX_PNG_BYTES: usize = 700 * 1024;
+
+/// Map the content ID in a visualization embed to the tool's workspace-local PNG.
+/// Never interpret chat text as a filename, URL, or platform-specific path.
+pub fn visualization_path(id: &str) -> Option<String> {
+    (id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+    .then(|| format!("visualizations/{id}.png"))
+}
 
 /// Canonical JSON-RPC-lite error codes.
 pub mod error_codes {
@@ -97,7 +120,7 @@ mod tests {
 
     #[test]
     fn protocol_constants_match_wire_contract() {
-        assert_eq!(WEBSOCKET_PROTOCOL_VERSION, "7.49");
+        assert_eq!(WEBSOCKET_PROTOCOL_VERSION, "7.50");
         assert_eq!(JSONRPC_PROTOCOL_VERSION, "0.1");
         assert_eq!(WEBSOCKET_SUBPROTOCOL, "cowork.jsonrpc.v1");
         assert_eq!(error_codes::PARSE_ERROR, -32700);

@@ -208,10 +208,6 @@ pub(crate) fn build_shared_workspace_defaults_patch(
         "defaultEnableMcp".to_string(),
         Value::Bool(src.default_enable_mcp),
     );
-    patch.insert(
-        "defaultBackupsEnabled".to_string(),
-        Value::Bool(src.default_backups_enabled),
-    );
     patch.insert("yolo".to_string(), Value::Bool(src.yolo));
 
     patch.insert(
@@ -288,28 +284,6 @@ pub(crate) fn build_shared_workspace_defaults_patch(
         );
     }
 
-    // Clearable override 4: skill improvement model.
-    if let Some(skill_model) = pick_effective(
-        &["defaultSkillImprovementModel", "skillImprovementModel"],
-        &["skillImprovementModel"],
-    )
-    .and_then(|v| {
-        v.as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    }) {
-        patch.insert(
-            "defaultSkillImprovementModel".to_string(),
-            Value::String(skill_model),
-        );
-    } else {
-        patch.insert(
-            "clearDefaultSkillImprovementModel".to_string(),
-            Value::Bool(true),
-        );
-    }
-
     // Workflow concurrency.
     if let Some(concurrency) = pick_effective(
         &[
@@ -329,7 +303,7 @@ pub(crate) fn build_shared_workspace_defaults_patch(
         );
     }
 
-    // Memory & skill improvement settings.
+    // Memory settings.
     for (patch_key, default_keys, cfg_keys, fallback) in [
         (
             "defaultAdvancedMemory",
@@ -358,27 +332,6 @@ pub(crate) fn build_shared_workspace_defaults_patch(
             &["observabilityEnabled"][..],
             &["observabilityEnabled"][..],
             None,
-        ),
-        (
-            "defaultSkillImprovementEnabled",
-            &["defaultSkillImprovementEnabled", "skillImprovementEnabled"][..],
-            &["skillImprovementEnabled"][..],
-            Some(Value::Bool(false)),
-        ),
-        (
-            "defaultSkillImprovementScope",
-            &["defaultSkillImprovementScope", "skillImprovementScope"][..],
-            &["skillImprovementScope"][..],
-            None,
-        ),
-        (
-            "defaultSkillImprovementExcludedSkills",
-            &[
-                "defaultSkillImprovementExcludedSkills",
-                "skillImprovementExcludedSkills",
-            ][..],
-            &["skillImprovementExcludedSkills"][..],
-            Some(json!([])),
         ),
     ] {
         if let Some(val) = pick_effective(default_keys, cfg_keys).or(fallback) {

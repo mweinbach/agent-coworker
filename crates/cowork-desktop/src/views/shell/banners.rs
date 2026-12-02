@@ -71,7 +71,6 @@ pub fn build_primary_content(
     }
     let on_creation_screen = match s.route().view {
         ViewId::Chat => s.route().active_thread_id.is_none(),
-        ViewId::Task => s.active_task.is_none(),
         ViewId::Settings => false,
     };
     if on_creation_screen
@@ -565,7 +564,7 @@ fn build_updater_banner(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
     }
 }
 
-fn build_inline_file_preview(
+pub(crate) fn build_inline_file_preview(
     s: &AppState,
     preview: &FilePreviewState,
     k: &Kit,

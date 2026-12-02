@@ -16,11 +16,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Full debuginfo makes each workspace test binary ~0.5 GB, which exhausted the
-  # ubuntu-latest disk during `cargo test --workspace`. Line tables keep panic
-  # backtraces readable; dependencies need none.
+  # Keep debuginfo trimmed to line tables (matching root Cargo.toml, which also
+  # disables dependency/build-script debuginfo) and disable incremental compilation
+  # on ephemeral CI runners so target/ stays compact and cacheable.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  CARGO_PROFILE_DEV_PACKAGE____DEBUG: "false"
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   complexity:
@@ -69,20 +69,11 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
+      - name: Setup Rust cache
+        uses: ./.github/actions/setup-rust-cache
         with:
-          cache-scope: mobile
-          cache-dependency-path: |
-            .bun-version
-            bun.lock
-            package.json
-            packages/*/package.json
-            apps/mobile/bun.lock
-            apps/mobile/package.json
-
-      # knip resolves apps/mobile through its tsconfig (`extends: expo/tsconfig.base`
-      # and the `@/*` alias); without the mobile SDK it reports false dead exports.
-      - name: Install mobile dependencies
-        run: bun install --cwd apps/mobile --frozen-lockfile
+          cache-scope: linux-dev
+          save-cache: "false"
 
       - name: Check for tracked build artifacts
         run: |
@@ -115,22 +106,8 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
-        with:
-          cache-scope: mobile
-          cache-dependency-path: |
-            .bun-version
-            bun.lock
-            package.json
-            packages/*/package.json
-            apps/mobile/bun.lock
-            apps/mobile/package.json
-
-      - name: Install mobile dependencies
-        run: bun install --cwd apps/mobile --frozen-lockfile
-
       # The black-box rust-server suites compile and spawn the native server and
-      # run real sandboxed shell tools through it; bridge continuity tests also
-      # compile and execute cowork-desktop's persistence test binary.
+      # run real sandboxed shell tools through it.
       - name: Setup Linux sandbox
         uses: ./.github/actions/setup-linux-sandbox
 
@@ -141,6 +118,7 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: linux-dev
+          save-cache: "false"
 
       - name: Unit tests
         run: bun run test
@@ -171,22 +149,9 @@ jobs:
     name: Rust tests
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    env:
-      # Every integration test file links its own binary; full debuginfo made the
-      # workspace test build outgrow the runner's disk. Line tables keep panic
-      # locations and backtraces readable at a fraction of the size.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-
-      # The hosted image ships ~20+ GB of toolchains this job never uses.
-      - name: Free runner disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
 
       - name: Setup Linux sandbox
         uses: ./.github/actions/setup-linux-sandbox
@@ -232,6 +197,7 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: linux-dev
+          save-cache: ${{ matrix.arch == 'arm64' && 'true' || 'false' }}
 
       - name: Verify native runner architecture
         env:
@@ -246,6 +212,72 @@ jobs:
           bun run test --
           test/rust-server.http-and-rpc.integration.test.ts
           test/rust-server.jsonrpc-turns-and-tools.integration.test.ts
+
+  shell-differential:
+    name: Native shell approval vs real shells
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # The runner has Bash and dash; zsh is what a default macOS account runs commands with.
+      - name: Install zsh
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends zsh
+
+      - name: Setup Rust cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          cache-scope: linux-dev
+          save-cache: "false"
+
+      # Replays every command the validator approves through the runner's own bash, dash, sh
+      # and zsh, and writes the replay kit and fixture for the release-line run below.
+      - name: Approved commands in the runner's shells
+        env:
+          COWORK_SHELL_DIFFERENTIAL_EXPORT: ${{ runner.temp }}/shell-kit
+          COWORK_SHELL_DIFFERENTIAL_FIXTURE_DIR: ${{ runner.temp }}/shell-fixture
+        run: cargo test -p cowork-harness --test native_shell_differential -- --nocapture
+
+      # The official images carry every upstream patch for their release line. Each one replays
+      # the same approved commands on its own copy of the fixture, mounted at the path the
+      # commands were validated against.
+      - name: Approved commands in every Bash release line
+        env:
+          KIT: ${{ runner.temp }}/shell-kit
+          FIXTURE: ${{ runner.temp }}/shell-fixture
+          BASH_RELEASES: "3.2 4.0 4.1 4.2 4.3 4.4 5.0 5.1 5.2 5.3"
+        run: |
+          set -u
+          for release in $BASH_RELEASES; do
+            copy="$RUNNER_TEMP/shell-fixture-$release"
+            cp -a "$FIXTURE" "$copy"
+            (
+              docker run --rm --user "$(id -u):$(id -g)" \
+                -v "$KIT:$KIT:ro" -v "$copy:$FIXTURE" \
+                "bash:$release" \
+                sh "$KIT/run-shell-differential.sh" /usr/local/bin/bash "$FIXTURE" \
+                > "$RUNNER_TEMP/shell-differential-$release.log" 2>&1
+              echo "$?" > "$RUNNER_TEMP/shell-differential-$release.status"
+            ) &
+          done
+          wait
+          failed=""
+          for release in $BASH_RELEASES; do
+            status=$(cat "$RUNNER_TEMP/shell-differential-$release.status" 2>/dev/null || echo missing)
+            echo "::group::bash $release (exit $status)"
+            cat "$RUNNER_TEMP/shell-differential-$release.log"
+            echo "::endgroup::"
+            if [ "$status" != 0 ]; then
+              failed="$failed $release"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Approved native shell commands reached a protected file, or the replay could not run, in Bash:$failed"
+            exit 1
+          fi
 
   windows-smoke:
     name: Windows smoke (${{ matrix.arch }})
@@ -298,7 +330,6 @@ jobs:
           test/paths.test.ts
           test/cli-entrypoint.test.ts
           test/rust-server.http-and-rpc.integration.test.ts
-          test/rust-server.mobile-h3.integration.test.ts
 
       - name: Cross-platform task and server regressions
         run: >
@@ -358,6 +389,7 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: linux-dev
+          save-cache: "false"
 
       - name: Remote MCP smoke tests
         run: cargo test -p cowork-mcp --test remote_grep_smoke -- --nocapture
@@ -384,48 +416,3 @@ jobs:
       - name: Build cowork-server binary
         run: bun run build:server-binary
 
-  mobile:
-    name: Mobile
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      EXPO_NO_TELEMETRY: "1"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup dependencies
-        uses: ./.github/actions/setup-bun
-        with:
-          cache-scope: mobile
-          cache-dependency-path: |
-            .bun-version
-            bun.lock
-            package.json
-            packages/*/package.json
-            apps/mobile/bun.lock
-            apps/mobile/package.json
-
-      - name: Install mobile dependencies
-        run: bun install --cwd apps/mobile --frozen-lockfile
-
-      - name: Mobile typecheck
-        run: bun run app:mobile:typecheck
-
-      - name: Verify Expo autolinking
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd apps/mobile
-          bunx expo-modules-autolinking resolve --platform apple --json > "$RUNNER_TEMP/mobile-autolinking-ios.json"
-          grep -q '"packageName":"cowork-pinned-https"' "$RUNNER_TEMP/mobile-autolinking-ios.json"
-          grep -q '"CoworkPinnedHttpsModule"' "$RUNNER_TEMP/mobile-autolinking-ios.json"
-          bunx expo-modules-autolinking resolve --platform android --json > "$RUNNER_TEMP/mobile-autolinking-android.json"
-          grep -q '"packageName":"cowork-pinned-https"' "$RUNNER_TEMP/mobile-autolinking-android.json"
-          grep -q '"co.weinbach.cowork.mobile.pinnedhttps.CoworkPinnedHttpsModule"' "$RUNNER_TEMP/mobile-autolinking-android.json"
-
-      - name: Export iOS mobile bundle
-        run: cd apps/mobile && bunx expo export --platform ios --output-dir "$RUNNER_TEMP/cowork-mobile-ios" --clear
-
-      - name: Export Android mobile bundle
-        run: cd apps/mobile && bunx expo export --platform android --output-dir "$RUNNER_TEMP/cowork-mobile-android" --clear

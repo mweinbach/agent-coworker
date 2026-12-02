@@ -177,7 +177,8 @@ pub fn build_bwrap_command(
         }
 
         let mut seen_ro: HashSet<PathBuf> = HashSet::new();
-        let mut ro_targets: Vec<PathBuf> = Vec::new();
+        // Each target with whether it may be gone by the time bwrap mounts it (see below).
+        let mut ro_targets: Vec<(PathBuf, bool)> = Vec::new();
         // `lstat`-based so a symlinked or dangling `.git` / `.cowork` entry is never missed.
         let entry_exists = |p: &Path| {
             if custom_predicates {
@@ -186,10 +187,10 @@ pub fn build_bwrap_command(
                 std::fs::symlink_metadata(p).is_ok()
             }
         };
-        let mut protect_entry = |entry: PathBuf| {
+        let mut protect_entry = |entry: PathBuf, may_vanish: bool| {
             for target in protected_entry_ro_targets(&entry, custom_predicates) {
                 if seen_ro.insert(target.clone()) {
-                    ro_targets.push(target);
+                    ro_targets.push((target, may_vanish));
                 }
             }
         };
@@ -198,7 +199,7 @@ pub fn build_bwrap_command(
             for sub in PROTECTED_SUBDIRS {
                 let direct = dir_root.join(sub);
                 if entry_exists(&direct) {
-                    protect_entry(direct);
+                    protect_entry(direct, false);
                 }
             }
         }
@@ -214,13 +215,27 @@ pub fn build_bwrap_command(
                 },
             );
             for sub in protected_paths {
-                protect_entry(sub);
+                protect_entry(sub, true);
             }
         }
 
-        for sub_real in ro_targets {
+        // A root's own `.git` / `.cowork` is bound with `--ro-bind`, which makes bwrap refuse to
+        // start when the source is missing. Entries found deeper by the scan use
+        // `--ro-bind-try`, which skips a source that no longer exists: the scan covers every
+        // explicit writable root, the server's `/tmp` among them, so it lists metadata of trees
+        // this command has nothing to do with, and one of those being deleted between the scan
+        // and the mount must not fail the command. A skipped entry is in the same position as
+        // one that did not exist when the scan ran.
+        for (sub_real, may_vanish) in ro_targets {
             let sub_str = sub_real.to_string_lossy().into_owned();
-            args.push("--ro-bind".to_owned());
+            args.push(
+                if may_vanish {
+                    "--ro-bind-try"
+                } else {
+                    "--ro-bind"
+                }
+                .to_owned(),
+            );
             args.push(sub_str.clone());
             args.push(sub_str);
         }

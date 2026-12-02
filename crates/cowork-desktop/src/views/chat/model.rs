@@ -94,12 +94,97 @@ const QUICK_STARTER_PROMPTS: [StarterPrompt; 4] = [
     },
 ];
 
-/// Returns starter suggestions matching whether a project workspace is selected.
-pub fn landing_starter_prompts(has_workspace: bool) -> &'static [StarterPrompt] {
-    if has_workspace {
+const COMPARE_FILES: StarterPrompt = StarterPrompt {
+    id: "compare-files",
+    label: "Compare these",
+    detail: "See differences and trade-offs side by side",
+    prompt: "Compare these two workspace files in a concise side-by-side handoff. Link each source file, highlight the important differences, and call out any decision still open.",
+};
+const EXTRACT_DECISIONS: StarterPrompt = StarterPrompt {
+    id: "extract-decisions",
+    label: "Pull out decisions",
+    detail: "Find agreements, owners and open questions",
+    prompt: "Pull out the decisions recorded in these meeting notes. Separate confirmed decisions from open questions, and name owners where stated.",
+};
+const SUMMARIZE_FILES: StarterPrompt = StarterPrompt {
+    id: "summarize-files",
+    label: "Summarize the selection",
+    detail: "Bring the main points into one short brief",
+    prompt: "Write a concise brief of the main points in the selected workspace files.",
+};
+
+fn looks_like_meeting_notes(path: &str) -> bool {
+    let path = std::path::Path::new(path);
+    let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        [
+            "meeting",
+            "meetingnotes",
+            "meetingminutes",
+            "minutes",
+            "standup",
+            "sync",
+            "transcript",
+            "retro",
+        ]
+        .iter()
+        .any(|marker| word.eq_ignore_ascii_case(marker))
+    }) && path.extension().and_then(|s| s.to_str()).is_none_or(|ext| {
+        [
+            "txt", "md", "markdown", "doc", "docx", "odt", "rtf", "pdf", "vtt", "srt",
+        ]
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+    })
+}
+
+/// Suggestions only use explicit selections and already-cached root names, never a scan.
+pub(super) fn landing_starter_prompts(
+    files: &[String],
+    root: &[crate::state::WorkspaceFileEntry],
+) -> impl Iterator<Item = &'static StarterPrompt> {
+    let defaults: &[StarterPrompt] = if !files.is_empty() {
+        &[]
+    } else if root.iter().any(|e| {
+        !e.is_dir
+            && matches!(
+                e.name.as_str(),
+                "Cargo.toml" | "package.json" | "go.mod" | "pyproject.toml" | "CMakeLists.txt"
+            )
+    }) {
         &WORKSPACE_STARTER_PROMPTS
     } else {
         &QUICK_STARTER_PROMPTS
+    };
+    [
+        (files.len() == 2).then_some(&COMPARE_FILES),
+        files
+            .iter()
+            .any(|p| looks_like_meeting_notes(p))
+            .then_some(&EXTRACT_DECISIONS),
+        (!files.is_empty()).then_some(&SUMMARIZE_FILES),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(defaults)
+}
+
+impl StarterPrompt {
+    pub(super) fn draft_text(&self, files: &[String]) -> String {
+        use std::fmt::Write;
+        let mut draft = self.prompt.to_owned();
+        if !files.is_empty() {
+            draft.push_str("\n\nWorkspace files:");
+            for path in files {
+                if self.id != EXTRACT_DECISIONS.id || looks_like_meeting_notes(path) {
+                    // Quote delimiters, line breaks and other special characters in filenames.
+                    write!(draft, "\n- {path:?}").expect("writing to a String");
+                }
+            }
+        }
+        draft
     }
 }
 

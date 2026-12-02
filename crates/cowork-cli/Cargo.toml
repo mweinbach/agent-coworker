@@ -9,13 +9,13 @@ description = "Standalone native Rust interactive terminal REPL (`cowork` binary
 [[bin]]
 name = "cowork"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 cowork-config.workspace = true
 cowork-protocol.workspace = true
-cowork-providers.workspace = true
 cowork-sandbox.workspace = true
 cowork-server.workspace = true
 cowork-tools.workspace = true

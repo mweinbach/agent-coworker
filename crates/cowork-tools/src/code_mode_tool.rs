@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use cowork_inference::{MediaKind, MediaSource, ToolResultPart};
 use cowork_js_vm::{
     CodeModeCatalog, CodeModeExecutionResult, CodeModeLimits, CodeModeOptions, CodeModeToolInfo,
-    execute_code_mode,
+    RESERVED_CODE_MODE_TOOL_NAMES, execute_code_mode,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -35,10 +35,8 @@ pub fn code_mode_description(catalog: &DeferredToolCatalog, limits: &CodeModeLim
     )
 }
 
-const RESERVED_TOOL_NAMES: &[&str] = &["toolSearch", "toolCall", "codeMode", "prototype"];
-
 pub fn is_reserved_code_mode_tool(name: &str) -> bool {
-    RESERVED_TOOL_NAMES.contains(&name)
+    RESERVED_CODE_MODE_TOOL_NAMES.contains(&name)
 }
 
 /// Read-only `toolSearch` built-in backed by a `DeferredToolCatalog` (used when `codeMode` is

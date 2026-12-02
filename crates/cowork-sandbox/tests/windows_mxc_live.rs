@@ -54,8 +54,134 @@ fn new_req(
     req
 }
 
+/// Looks `name` up in `env` the way Windows does, ignoring case.
+fn env_value<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    env.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// Prints the host facts the sandbox policy is built from, on every run: the locations it reads
+/// from the environment, which drives and volumes exist and their filesystems, and the `PATH`
+/// entries off the system drive. A host that refuses a launch can only be told from one that
+/// accepts it if both print the same facts.
+fn report_host(cwd: &Path, env: &HashMap<String, String>) {
+    let tag = "[windows_mxc_live] host:";
+    eprintln!(
+        "{tag} cwd={cwd:?} current_dir={:?} current_exe={:?}",
+        std::env::current_dir(),
+        std::env::current_exe()
+    );
+    for name in [
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramData",
+        "SystemRoot",
+        "SystemDrive",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "COWORK_HOME",
+    ] {
+        eprintln!("{tag} {name}={:?}", env_value(env, name));
+    }
+    let drive_roots: Vec<String> = (b'A'..=b'Z')
+        .map(|letter| format!("{}:\\", letter as char))
+        .filter(|root| Path::new(root).exists())
+        .collect();
+    eprintln!("{tag} existing drive roots: {drive_roots:?}");
+
+    // Which variables name a location on which drive, and which of those drives is missing.
+    let mut names_by_drive: std::collections::BTreeMap<char, Vec<&str>> = Default::default();
+    for (name, value) in env {
+        let bytes = value.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            names_by_drive
+                .entry(bytes[0].to_ascii_uppercase() as char)
+                .or_default()
+                .push(name);
+        }
+    }
+    for (drive, names) in &mut names_by_drive {
+        names.sort_unstable();
+        let exists = Path::new(&format!("{drive}:\\")).exists();
+        if exists && *drive == 'C' {
+            eprintln!("{tag} {} variables start on C:", names.len());
+        } else {
+            eprintln!("{tag} variables starting on {drive}: (root exists: {exists}): {names:?}");
+        }
+    }
+
+    let path_entries: Vec<&str> = env_value(env, "PATH")
+        .unwrap_or("")
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    let odd_entries: Vec<&str> = path_entries
+        .iter()
+        .copied()
+        .filter(|entry| {
+            let bytes = entry.as_bytes();
+            let on_drive_letter = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/');
+            !on_drive_letter || !Path::new(entry).is_dir()
+        })
+        .collect();
+    eprintln!(
+        "{tag} PATH has {} entries; not an existing directory on a drive letter: {odd_entries:?}",
+        path_entries.len()
+    );
+    let off_system_drive: Vec<&str> = path_entries
+        .iter()
+        .copied()
+        .filter(|entry| !entry.as_bytes()[0].eq_ignore_ascii_case(&b'C'))
+        .collect();
+    eprintln!("{tag} PATH entries not on C: {off_system_drive:?}");
+
+    // Uptime, hardware and every volume, mounted on a letter or not.
+    let facts = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "'uptime_ms=' + [Environment]::TickCount; \
+             Get-CimInstance Win32_ComputerSystem | Format-List Manufacturer,Model,NumberOfLogicalProcessors,TotalPhysicalMemory; \
+             Get-CimInstance Win32_LogicalDisk | Format-Table -AutoSize DeviceID,DriveType,FileSystem,VolumeName,Size; \
+             Get-CimInstance Win32_Volume | Format-Table -AutoSize DriveLetter,Name,FileSystem,DriveType,Capacity; \
+             subst",
+        ])
+        .output();
+    match facts {
+        Ok(out) => {
+            for line in String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .chain(String::from_utf8_lossy(&out.stderr).lines())
+                .filter(|line| !line.trim().is_empty())
+            {
+                eprintln!("{tag} {}", line.trim_end());
+            }
+        }
+        Err(err) => eprintln!("{tag} could not query the host: {err}"),
+    }
+}
+
 #[tokio::test]
 async fn windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent() {
+    // The host refuses every launch while cargo's folders are on `PATH`; see the helper.
+    if let Some(status) = cowork_sandbox::test_support::rerun_test_outside_cargo_environment(
+        "windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent",
+    ) {
+        assert!(
+            status.success(),
+            "the run outside cargo's environment failed: {status}"
+        );
+        return;
+    }
+
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = canonicalize_sync(tmp.path());
     let ws = root.join("ws");
@@ -79,6 +205,8 @@ async fn windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent() {
         caps.windows_supports_ingress_host_loopback_allow,
         caps.warning
     );
+
+    report_host(&ws, &env);
 
     let ww_no_net = SandboxPolicy::WorkspaceWrite {
         writable_roots: vec![ws.clone()],

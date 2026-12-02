@@ -10,7 +10,7 @@
 //! interactive approvals. The server and any temporary config files are torn down immediately
 //! when the turn ends.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +33,20 @@ use crate::transport::ToolDefinition;
 /// Canonical MCP server name registered with managed runtimes for the Cowork harness bridge.
 pub(crate) const HARNESS_MCP_SERVER_NAME: &str = "cowork";
 const MAX_MCP_BRIDGE_REQUEST_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_MCP_PROTOCOL_VERSION: &str = SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
+
+fn negotiate_mcp_protocol_version(requested: Option<&str>) -> &'static str {
+    if let Some(version) = requested.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(&matched) = SUPPORTED_MCP_PROTOCOL_VERSIONS
+            .iter()
+            .find(|&&supported| supported == version)
+    {
+        return matched;
+    }
+    DEFAULT_MCP_PROTOCOL_VERSION
+}
 
 /// Returns `true` for local shell, filesystem, and web-search tools handled natively by the
 /// managed CLI runtimes (and validated per-invocation by Cowork's native approval policy).
@@ -182,7 +195,7 @@ struct BridgeState {
     bearer_token: String,
     session_id: String,
     wire_tools: Vec<Value>,
-    allowed_tools: HashMap<String, String>,
+    allowed_tools: HashSet<String>,
     handler: Arc<dyn DynamicToolHandler>,
 }
 
@@ -208,10 +221,10 @@ impl HarnessMcpBridge {
         let session_id = Uuid::new_v4().to_string();
 
         let lookup = Arc::new(BridgedToolLookup::new(&tools));
-        let mut allowed_tools = HashMap::with_capacity(tools.len());
+        let mut allowed_tools = HashSet::with_capacity(tools.len());
         let mut wire_tools = Vec::with_capacity(tools.len());
         for tool in &tools {
-            allowed_tools.insert(tool.name.clone(), tool.name.clone());
+            allowed_tools.insert(tool.name.clone());
             wire_tools.push(json!({
                 "name": tool.name,
                 "description": tool.description,
@@ -525,12 +538,9 @@ async fn handle_mcp_request(
     let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
     let response_payload = match method {
         "initialize" => {
-            let negotiated = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_MCP_PROTOCOL_VERSION);
+            let negotiated = negotiate_mcp_protocol_version(
+                params.get("protocolVersion").and_then(Value::as_str),
+            );
             jsonrpc_result(
                 id,
                 json!({
@@ -594,16 +604,16 @@ async fn handle_mcp_request(
                 }
             };
             let outcome = state.handler.call_tool(canonical_name, args).await;
+            let is_error = outcome.is_error;
+            let content = outcome.into_content_items(
+                |text| json!({ "type": "text", "text": text }),
+                |mime, data| json!({ "type": "image", "mimeType": mime, "data": data }),
+            );
             jsonrpc_result(
                 id,
                 json!({
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": outcome.text,
-                        }
-                    ],
-                    "isError": outcome.is_error,
+                    "content": content,
+                    "isError": is_error,
                 }),
             )
         }
@@ -611,4 +621,41 @@ async fn handle_mcp_request(
     };
 
     json_response(StatusCode::OK, &state.session_id, response_payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiate_protocol_version_selects_supported_or_defaults_to_latest() {
+        assert_eq!(
+            negotiate_mcp_protocol_version(Some("2025-11-25")),
+            "2025-11-25"
+        );
+        assert_eq!(
+            negotiate_mcp_protocol_version(Some("2025-06-18")),
+            "2025-06-18"
+        );
+        assert_eq!(
+            negotiate_mcp_protocol_version(Some(" 2025-03-26 ")),
+            "2025-03-26"
+        );
+        assert_eq!(
+            negotiate_mcp_protocol_version(Some("2024-11-05")),
+            "2024-11-05"
+        );
+        assert_eq!(
+            negotiate_mcp_protocol_version(Some("2099-01-01")),
+            DEFAULT_MCP_PROTOCOL_VERSION
+        );
+        assert_eq!(
+            negotiate_mcp_protocol_version(Some("   ")),
+            DEFAULT_MCP_PROTOCOL_VERSION
+        );
+        assert_eq!(
+            negotiate_mcp_protocol_version(None),
+            DEFAULT_MCP_PROTOCOL_VERSION
+        );
+    }
 }

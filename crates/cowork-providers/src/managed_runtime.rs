@@ -17,7 +17,7 @@
 //!    `~/.cowork/auth/<provider>`, strips inherited provider env vars, and spawns in its own
 //!    process group so cancellation/close cleans up all descendants.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -799,10 +799,133 @@ const AMBIENT_CREDENTIAL_ENV_PREFIXES: &[&str] = &[
     "LANGFUSE_PUBLIC_KEY",
 ];
 
+/// Environment variables that change where a shell command's relative paths point, which no
+/// runtime's shell tool may inherit. With `CDPATH` set, `cd dir` looks `dir` up there before
+/// the working directory, so a command approved as staying in the workspace could run in a
+/// same-named directory somewhere else.
+const SHELL_PATH_REDIRECT_ENV_VARS: [&str; 1] = ["CDPATH"];
+
+/// Environment variables through which a search utility takes options that are not on its
+/// command line, which no runtime's shell tool may inherit. An unsandboxed shell command is
+/// approved by its words alone, so the words have to be everything the utility is told:
+///
+/// - `RIPGREP_CONFIG_PATH` names a file of `rg` flags. One line of `--pre=<program>` makes an
+///   approved `rg needle file` run that program, and a relative value (or one a project's
+///   environment setup points into the workspace) is a file the repository supplies.
+/// - `GREP_OPTIONS` is put in front of `grep`'s arguments by BSD grep (macOS) and older GNU
+///   grep, which adds flags such as `-R` (follow links out of the workspace) or `-f <file>`.
+///
+/// `rg` reads no config file without the variable, so dropping it is the same as `--no-config`.
+const UTILITY_OPTION_ENV_VARS: [&str; 2] = ["RIPGREP_CONFIG_PATH", "GREP_OPTIONS"];
+
+/// Environment variables that name a file a shell runs before the command it was given, which
+/// no runtime's shell tool may inherit. `bash -c` sources `$BASH_ENV` first. The runtime starts
+/// in the workspace, so a relative value, or one a project's environment setup points into the
+/// workspace, is a script the repository supplies: it would run ahead of an approved `pwd`,
+/// outside Cowork's sandbox.
+///
+/// `ENV` is left alone: sh, dash and ksh read it only when interactive, which a `-c` command is
+/// not, and projects commonly use the name for their own settings.
+const SHELL_STARTUP_FILE_ENV_VARS: [&str; 1] = ["BASH_ENV"];
+
+/// `ZDOTDIR` is where zsh looks for `.zshenv`, which it reads on every start, `zsh -c` included.
+/// An absolute value is the user's own choice of config folder and is kept here; one inside the
+/// workspace is dropped at the spawn by [`spawn_env_without_code_paths_inside`]. A relative one
+/// is looked up from the runtime's working directory, the workspace, so it is dropped.
+fn is_workspace_relative_zdotdir(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case("ZDOTDIR")
+        && !value.is_empty()
+        && !value.starts_with('/')
+        && !Path::new(value).is_absolute()
+}
+
+/// Environment variables through which Perl takes options or code that are not on its command
+/// line, which no runtime's shell tool may inherit. `shasum` is a Perl script on macOS and most
+/// Linux systems, so an approved `shasum README.md` starts Perl: `PERL5OPT` adds switches such as
+/// `-Ilib` or `-M<module>`, and `PERL5DB` is code the `-d` switch runs.
+const PERL_OPTION_ENV_VARS: [&str; 2] = ["PERL5OPT", "PERL5DB"];
+
+/// Environment variables that list directories Perl searches for modules ahead of its own.
+/// See [`absolute_perl_library_path`] for what a runtime's shell tool inherits of them.
+const PERL_LIBRARY_PATH_ENV_VARS: [&str; 2] = ["PERL5LIB", "PERLLIB"];
+
+/// The absolute directories of a `PERL5LIB` or `PERLLIB` value, or `None` when it has none.
+///
+/// A relative entry is looked up from the runtime's working directory, the workspace, where
+/// `lib/Digest/SHA.pm` is a file the repository supplies and `shasum` would load it. An absolute
+/// entry, such as the one `local::lib` adds, is the user's own module folder and is kept.
+fn absolute_perl_library_path(value: &str) -> Option<String> {
+    let kept: Vec<PathBuf> = std::env::split_paths(value)
+        .filter(|entry| entry.is_absolute())
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()?.into_string().ok()
+}
+
+/// Environment variables that list directories the dynamic loader searches for libraries, on
+/// Linux (`LD_`) and macOS (`DYLD_`). A relative or empty entry is looked up from the working
+/// directory of every process the runtime starts, which is the workspace.
+const LOADER_SEARCH_PATH_ENV_VARS: [&str; 7] = [
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH",
+    "DYLD_VERSIONED_LIBRARY_PATH",
+    "DYLD_VERSIONED_FRAMEWORK_PATH",
+];
+
+/// Environment variables that name libraries the dynamic loader puts into every process before
+/// its own code runs. `LD_PRELOAD=./hook.so` loads a file the repository supplies into the
+/// managed runtime itself and into each command it runs, approved or not.
+const LOADER_PRELOAD_ENV_VARS: [&str; 3] = ["LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES"];
+
+/// What a runtime inherits of a dynamic-loader variable: the entries that do not depend on the
+/// working directory. `None` means the variable is not one of them and is inherited as it is;
+/// `Some(None)` means nothing is left and it is dropped.
+///
+/// An absolute entry is the user's own choice and is kept. In `LD_PRELOAD` and `LD_AUDIT` a name
+/// without a slash is kept too: the Linux loader looks it up in its library directories, never
+/// in the working directory, once the relative search-path entries are gone. macOS reads a
+/// slashless `DYLD_INSERT_LIBRARIES` entry from the working directory, so it goes.
+///
+/// Windows has none of these variables and uses `:` in every path, so values are left alone.
+fn workspace_independent_loader_value(name: &str, value: &str) -> Option<Option<String>> {
+    if cfg!(windows) {
+        return None;
+    }
+    let is = |names: &[&str]| names.iter().any(|known| name.eq_ignore_ascii_case(known));
+    let kept: Vec<&str> = if is(&LOADER_SEARCH_PATH_ENV_VARS) {
+        value
+            .split(':')
+            .filter(|entry| entry.starts_with('/'))
+            .collect()
+    } else if is(&LOADER_PRELOAD_ENV_VARS) {
+        let slashless_is_safe = !name.eq_ignore_ascii_case("DYLD_INSERT_LIBRARIES");
+        value
+            // glibc separates `LD_PRELOAD` entries with spaces as well as colons.
+            .split(|c: char| c == ':' || (slashless_is_safe && c.is_ascii_whitespace()))
+            .filter(|entry| {
+                entry.starts_with('/')
+                    || (slashless_is_safe && !entry.is_empty() && !entry.contains('/'))
+            })
+            .collect()
+    } else {
+        return None;
+    };
+    Some((!kept.is_empty()).then(|| kept.join(":")))
+}
+
 /// Builds a stripped, isolated child environment for a Cowork-managed provider runtime:
 /// creates `<cowork_home>/auth/<provider_dir>` with `0700` permissions, removes any variable
 /// matching `strip_prefixes` or ambient provider credentials (case-insensitive) plus
-/// `COWORK_DESKTOP_PARENT_MANAGED`, and inserts `set_vars`.
+/// `COWORK_DESKTOP_PARENT_MANAGED`, [`SHELL_PATH_REDIRECT_ENV_VARS`],
+/// [`UTILITY_OPTION_ENV_VARS`], [`SHELL_STARTUP_FILE_ENV_VARS`], [`PERL_OPTION_ENV_VARS`] and a
+/// relative `ZDOTDIR`, keeps only the absolute entries of [`PERL_LIBRARY_PATH_ENV_VARS`] and the
+/// working-directory-independent entries of [`LOADER_SEARCH_PATH_ENV_VARS`] and
+/// [`LOADER_PRELOAD_ENV_VARS`], and inserts `set_vars`.
 pub fn build_isolated_runtime_env(
     cowork_home: &Path,
     provider_auth_dir: &str,
@@ -823,7 +946,29 @@ pub fn build_isolated_runtime_env(
                 .iter()
                 .any(|prefix| upper.starts_with(prefix))
             || k.eq_ignore_ascii_case(cowork_sandbox::PARENT_MANAGED_ENV_VAR)
+            || SHELL_PATH_REDIRECT_ENV_VARS
+                .iter()
+                .chain(&UTILITY_OPTION_ENV_VARS)
+                .chain(&SHELL_STARTUP_FILE_ENV_VARS)
+                .chain(&PERL_OPTION_ENV_VARS)
+                .any(|name| k.eq_ignore_ascii_case(name))
+            || is_workspace_relative_zdotdir(k, v)
         {
+            continue;
+        }
+        if PERL_LIBRARY_PATH_ENV_VARS
+            .iter()
+            .any(|name| k.eq_ignore_ascii_case(name))
+        {
+            if let Some(kept) = absolute_perl_library_path(v) {
+                spawn_env.insert(k.clone(), kept);
+            }
+            continue;
+        }
+        if let Some(kept) = workspace_independent_loader_value(k, v) {
+            if let Some(kept) = kept {
+                spawn_env.insert(k.clone(), kept);
+            }
             continue;
         }
         spawn_env.insert(k.clone(), v.clone());
@@ -834,7 +979,65 @@ pub fn build_isolated_runtime_env(
     (auth_home, spawn_env)
 }
 
-/// Spawns a managed stdio subprocess in its own process group with a clean environment.
+/// `spawn_env` without the entries of its code search paths that are inside `workspace`.
+///
+/// [`build_isolated_runtime_env`] keeps the absolute entries of `PERL5LIB`, `PERLLIB` and the
+/// dynamic-loader variables because they are the user's own folders. One that points into the
+/// workspace the runtime is about to start in is not: `PERL5LIB=<workspace>/lib` makes an approved
+/// `shasum README.md` load the repository's `lib/Digest/SHA.pm`. Entries are compared after
+/// resolving symlinks, on both sides, so an alias of the workspace is caught too, and an entry
+/// that does not exist yet counts by where it would be. A variable left with no entry is removed.
+///
+/// `ZDOTDIR` is held to the same rule: an absolute value is the user's own zsh config folder
+/// unless it is inside the workspace, where zsh would read the repository's `.zshenv` before an
+/// approved `pwd`.
+pub fn spawn_env_without_code_paths_inside(
+    spawn_env: &HashMap<String, String>,
+    workspace: &Path,
+) -> HashMap<String, String> {
+    let workspace = cowork_config::canonicalize_sync(workspace);
+    let outside = |entry: &Path| {
+        // A loader entry without a slash is a library name, not a location.
+        !entry.is_absolute() || !cowork_config::canonicalize_sync(entry).starts_with(&workspace)
+    };
+    let is =
+        |name: &str, names: &[&str]| names.iter().any(|known| name.eq_ignore_ascii_case(known));
+    spawn_env
+        .iter()
+        .filter_map(|(name, value)| {
+            if name.eq_ignore_ascii_case("ZDOTDIR") && !value.is_empty() {
+                let dir = Path::new(value);
+                return (dir.is_absolute() && outside(dir)).then(|| (name.clone(), value.clone()));
+            }
+            let kept = if is(name, &PERL_LIBRARY_PATH_ENV_VARS) {
+                let kept: Vec<PathBuf> = std::env::split_paths(value)
+                    .filter(|entry| outside(entry))
+                    .collect();
+                if kept.is_empty() {
+                    return None;
+                }
+                std::env::join_paths(kept).ok()?.into_string().ok()?
+            } else if !cfg!(windows)
+                && (is(name, &LOADER_SEARCH_PATH_ENV_VARS) || is(name, &LOADER_PRELOAD_ENV_VARS))
+            {
+                let kept: Vec<&str> = value
+                    .split(':')
+                    .filter(|entry| outside(Path::new(entry)))
+                    .collect();
+                if kept.is_empty() {
+                    return None;
+                }
+                kept.join(":")
+            } else {
+                value.clone()
+            };
+            Some((name.clone(), kept))
+        })
+        .collect()
+}
+
+/// Spawns a managed stdio subprocess in its own process group with a clean environment, less
+/// the code search path entries inside `cwd` (see [`spawn_env_without_code_paths_inside`]).
 pub fn spawn_managed_stdio_process(
     command: &str,
     args: &[String],
@@ -842,11 +1045,12 @@ pub fn spawn_managed_stdio_process(
     spawn_env: &HashMap<String, String>,
     label: &str,
 ) -> Result<Child, String> {
+    let spawn_env = spawn_env_without_code_paths_inside(spawn_env, cwd);
     let mut cmd = Command::new(command);
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
-        .envs(spawn_env)
+        .envs(&spawn_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -860,6 +1064,32 @@ pub fn spawn_managed_stdio_process(
     }
     cmd.spawn()
         .map_err(|err| format!("Failed to spawn {label} ({command}): {err}"))
+}
+
+/// Bounds of the stderr tail a managed runtime keeps for diagnosing an unexpected exit.
+const STDERR_TAIL_LINES: usize = 20;
+const STDERR_TAIL_LINE_CHARS: usize = 400;
+
+/// Appends one stderr line to a runtime's bounded diagnostic tail: blank lines are skipped, a
+/// long line is cut at a character boundary, and only the newest lines are kept.
+pub(crate) fn push_stderr_tail(tail: &mut VecDeque<String>, line: String) {
+    let line = line.trim_end();
+    if line.is_empty() {
+        return;
+    }
+    let line = match line.char_indices().nth(STDERR_TAIL_LINE_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_owned(),
+    };
+    if tail.len() == STDERR_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(line);
+}
+
+/// The retained stderr lines, oldest first, or `None` when nothing was written.
+pub(crate) fn format_stderr_tail(tail: &VecDeque<String>) -> Option<String> {
+    (!tail.is_empty()).then(|| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
 }
 
 #[cfg(any(windows, test))]
@@ -919,6 +1149,330 @@ pub async fn kill_managed_process_tree(mut child: Child) {
 }
 
 #[cfg(test)]
+mod isolated_env_tests {
+    use super::*;
+
+    #[test]
+    fn isolated_runtime_env_drops_cdpath_and_keeps_the_rest() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = HashMap::from([
+            ("CDPATH".to_owned(), "/Users/someone".to_owned()),
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("SHELL".to_owned(), "/bin/zsh".to_owned()),
+        ]);
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        assert!(!env.contains_key("CDPATH"), "{env:?}");
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(env.get("SHELL").map(String::as_str), Some("/bin/zsh"));
+    }
+
+    /// Bash runs the file `BASH_ENV` names, and zsh the `.zshenv` under `ZDOTDIR`, before the
+    /// command it was asked to run. Inherited by a runtime that starts in
+    /// the workspace, a relative value names a file the repository supplies.
+    #[test]
+    fn isolated_runtime_env_drops_shell_startup_file_variables() {
+        let home = tempfile::tempdir().unwrap();
+        for (name, value) in [
+            ("BASH_ENV", "./.cowork-bash-env"),
+            ("BASH_ENV", "/Users/someone/.bashenv"),
+            ("bash_env", "x"),
+            ("ZDOTDIR", "."),
+            ("ZDOTDIR", "config/zsh"),
+        ] {
+            let parent = HashMap::from([
+                (name.to_owned(), value.to_owned()),
+                ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ]);
+            let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+            assert!(!env.contains_key(name), "{name}={value}: {env:?}");
+            assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        }
+        // An absolute `ZDOTDIR` is the user's own config folder. `ENV` is read by interactive
+        // shells only and is a common name for a project's own setting.
+        let absolute_zdotdir = "/Users/someone/.config/zsh";
+        let parent = HashMap::from([
+            ("ZDOTDIR".to_owned(), absolute_zdotdir.to_owned()),
+            ("ENV".to_owned(), "staging".to_owned()),
+            ("NODE_ENV".to_owned(), "test".to_owned()),
+        ]);
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        assert_eq!(
+            env.get("ZDOTDIR").map(String::as_str),
+            Some(absolute_zdotdir)
+        );
+        assert_eq!(env.get("ENV").map(String::as_str), Some("staging"));
+        assert_eq!(env.get("NODE_ENV").map(String::as_str), Some("test"));
+    }
+
+    /// `shasum` is a Perl script. With `PERL5LIB=lib` inherited by a runtime that starts in the
+    /// workspace, an approved `shasum README.md` loads the repository's `lib/Digest/SHA.pm`.
+    #[test]
+    fn isolated_runtime_env_drops_perl_hooks_the_workspace_could_supply() {
+        let home = tempfile::tempdir().unwrap();
+        for (name, value) in [
+            ("PERL5LIB", "lib"),
+            ("PERL5LIB", "."),
+            ("PERL5LIB", "./lib"),
+            ("PERLLIB", "lib"),
+            ("perl5lib", "lib"),
+            ("PERL5OPT", "-Ilib"),
+            ("PERL5OPT", "-MDigest::Hook"),
+            ("Perl5Opt", "-d"),
+            ("PERL5DB", "BEGIN { require './hook.pl' }"),
+        ] {
+            let parent = HashMap::from([
+                (name.to_owned(), value.to_owned()),
+                ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ]);
+            let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+            assert!(!env.contains_key(name), "{name}={value}: {env:?}");
+            assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        }
+
+        // The user's own module folders are absolute and stay, in order; relative and empty
+        // entries beside them go.
+        let own = home.path().join("perl5").join("lib");
+        let site = home.path().join("site");
+        let join = |entries: &[&Path]| {
+            std::env::join_paths(entries)
+                .unwrap()
+                .into_string()
+                .unwrap()
+        };
+        let mixed = join(&[Path::new("lib"), &own, Path::new(""), Path::new("."), &site]);
+        let parent = HashMap::from([
+            ("PERL5LIB".to_owned(), mixed),
+            ("PERLLIB".to_owned(), join(&[&own])),
+            ("PERL_LOCAL_LIB_ROOT".to_owned(), "perl5".to_owned()),
+        ]);
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        assert_eq!(env.get("PERL5LIB"), Some(&join(&[&own, &site])));
+        assert_eq!(env.get("PERLLIB"), Some(&join(&[&own])));
+        // A variable Perl itself does not read is not touched.
+        assert_eq!(
+            env.get("PERL_LOCAL_LIB_ROOT").map(String::as_str),
+            Some("perl5")
+        );
+    }
+
+    /// `LD_PRELOAD=./hook.so` inherited by a runtime that starts in the workspace loads the
+    /// repository's file into the runtime and into every command it runs, before their own code.
+    #[cfg(unix)]
+    #[test]
+    fn isolated_runtime_env_drops_loader_hooks_the_workspace_could_supply() {
+        let home = tempfile::tempdir().unwrap();
+        let inherit = |name: &str, value: &str| {
+            let parent = HashMap::from([
+                (name.to_owned(), value.to_owned()),
+                ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ]);
+            let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+            assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+            env.get(name).cloned()
+        };
+        for (name, value) in [
+            ("LD_PRELOAD", "./hook.so"),
+            ("LD_PRELOAD", "build/hook.so"),
+            ("ld_preload", "./hook.so"),
+            ("LD_AUDIT", "./audit.so"),
+            ("DYLD_INSERT_LIBRARIES", "./hook.dylib"),
+            // macOS reads a slashless entry from the working directory.
+            ("DYLD_INSERT_LIBRARIES", "hook.dylib"),
+            ("LD_LIBRARY_PATH", "."),
+            ("LD_LIBRARY_PATH", "lib"),
+            // An empty entry means the working directory.
+            ("LD_LIBRARY_PATH", ":"),
+            ("DYLD_LIBRARY_PATH", "lib"),
+            ("DYLD_FRAMEWORK_PATH", "Frameworks"),
+            ("DYLD_FALLBACK_LIBRARY_PATH", "./lib"),
+        ] {
+            assert_eq!(inherit(name, value), None, "{name}={value}");
+        }
+
+        // The user's own absolute entries stay, in order, and so does a preload named without a
+        // slash, which Linux finds in its library directories.
+        for (name, value, kept) in [
+            (
+                "LD_PRELOAD",
+                "/usr/lib/libjemalloc.so.2",
+                "/usr/lib/libjemalloc.so.2",
+            ),
+            ("LD_PRELOAD", "libjemalloc.so.2", "libjemalloc.so.2"),
+            (
+                "LD_PRELOAD",
+                "./hook.so /opt/a.so libb.so:lib/c.so",
+                "/opt/a.so:libb.so",
+            ),
+            (
+                "LD_LIBRARY_PATH",
+                "lib:/opt/lib::./x:/usr/local/lib",
+                "/opt/lib:/usr/local/lib",
+            ),
+            (
+                "DYLD_INSERT_LIBRARIES",
+                "hook.dylib:/opt/lib/a.dylib",
+                "/opt/lib/a.dylib",
+            ),
+            (
+                "DYLD_LIBRARY_PATH",
+                "/opt/homebrew/lib",
+                "/opt/homebrew/lib",
+            ),
+        ] {
+            assert_eq!(
+                inherit(name, value).as_deref(),
+                Some(kept),
+                "{name}={value}"
+            );
+        }
+        // A variable the loader does not load code from is not touched.
+        assert_eq!(inherit("LD_BIND_NOW", "1").as_deref(), Some("1"));
+    }
+
+    /// An absolute `PERL5LIB` or loader entry is the user's own folder unless it is inside the
+    /// workspace the runtime starts in, where the repository supplies what it holds.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_env_drops_code_paths_inside_the_workspace_and_its_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = cowork_config::canonicalize_sync(tmp.path());
+        let ws = root.join("ws");
+        let own = root.join("own").join("lib");
+        // Shares the workspace's name as a prefix without being inside it.
+        let sibling = root.join("ws-tools").join("lib");
+        for dir in [&ws.join("lib"), &own, &sibling] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Two other ways to name the workspace: a symlink to it, and a path through `..`.
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&ws, &alias).unwrap();
+        let dotted = ws.join("lib").join("..").join("lib");
+        let join = |entries: &[&Path]| {
+            std::env::join_paths(entries)
+                .unwrap()
+                .into_string()
+                .unwrap()
+        };
+        let s = |path: &Path| path.to_string_lossy().into_owned();
+
+        let env = HashMap::from([
+            (
+                "PERL5LIB".to_owned(),
+                join(&[
+                    &ws.join("lib"),
+                    &own,
+                    &alias.join("lib"),
+                    &dotted,
+                    // Not there yet: the agent could create it.
+                    &ws.join("not-yet"),
+                    &sibling,
+                ]),
+            ),
+            ("PERLLIB".to_owned(), join(&[&ws.join("lib")])),
+            (
+                "LD_PRELOAD".to_owned(),
+                format!(
+                    "{}:libjemalloc.so.2:{}",
+                    s(&ws.join("hook.so")),
+                    s(&own.join("a.so"))
+                ),
+            ),
+            ("LD_LIBRARY_PATH".to_owned(), s(&alias.join("lib"))),
+            (
+                "DYLD_INSERT_LIBRARIES".to_owned(),
+                format!("{}:{}", s(&own.join("a.dylib")), s(&ws.join("b.dylib"))),
+            ),
+            ("PATH".to_owned(), s(&ws.join("bin"))),
+        ]);
+        let kept = spawn_env_without_code_paths_inside(&env, &alias);
+        assert_eq!(kept.get("PERL5LIB"), Some(&join(&[&own, &sibling])));
+
+        // zsh reads `.zshenv` from `ZDOTDIR` on every start.
+        for (zdotdir, inherited) in [
+            (ws.join("zsh"), false),
+            (alias.join("zsh"), false),
+            (ws.clone(), false),
+            (own.clone(), true),
+            (sibling.clone(), true),
+        ] {
+            let env = HashMap::from([("ZDOTDIR".to_owned(), s(&zdotdir))]);
+            for workspace in [&ws, &alias] {
+                let kept = spawn_env_without_code_paths_inside(&env, workspace);
+                assert_eq!(
+                    kept.contains_key("ZDOTDIR"),
+                    inherited,
+                    "ZDOTDIR={zdotdir:?} with workspace {workspace:?}"
+                );
+            }
+        }
+        assert_eq!(kept.get("PERLLIB"), None);
+        assert_eq!(
+            kept.get("LD_PRELOAD"),
+            Some(&format!("libjemalloc.so.2:{}", s(&own.join("a.so"))))
+        );
+        assert_eq!(kept.get("LD_LIBRARY_PATH"), None);
+        assert_eq!(
+            kept.get("DYLD_INSERT_LIBRARIES"),
+            Some(&s(&own.join("a.dylib")))
+        );
+        // Variables that are not code search paths are passed on untouched.
+        assert_eq!(kept.get("PATH"), Some(&s(&ws.join("bin"))));
+    }
+
+    /// The managed spawn applies it with the working directory it starts the runtime in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_spawn_starts_without_code_paths_inside_its_working_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = cowork_config::canonicalize_sync(tmp.path());
+        let ws = root.join("ws");
+        let own = root.join("own");
+        std::fs::create_dir_all(ws.join("lib")).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let env = HashMap::from([
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            (
+                "PERL5LIB".to_owned(),
+                format!("{}:{}", ws.join("lib").display(), own.display()),
+            ),
+        ]);
+        let args = ["-c".to_owned(), "printf %s \"$PERL5LIB\"".to_owned()];
+        let child = spawn_managed_stdio_process("/bin/sh", &args, &ws, &env, "test").unwrap();
+        let out = child.wait_with_output().await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            own.display().to_string()
+        );
+    }
+
+    /// The shell validator approves `rg needle file` and `grep needle file` by their words. A
+    /// config file of `rg` flags (`--pre=./payload` runs a workspace program) or a `GREP_OPTIONS`
+    /// prefix would add flags it never saw.
+    #[test]
+    fn isolated_runtime_env_drops_search_utility_option_variables() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = HashMap::from([
+            ("RIPGREP_CONFIG_PATH".to_owned(), ".ripgreprc".to_owned()),
+            ("GREP_OPTIONS".to_owned(), "-R".to_owned()),
+            // Windows environment names are case-insensitive.
+            (
+                "Ripgrep_Config_Path".to_owned(),
+                "C:\\ws\\.ripgreprc".to_owned(),
+            ),
+            ("GREP_COLORS".to_owned(), "mt=01;31".to_owned()),
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ]);
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        for dropped in ["RIPGREP_CONFIG_PATH", "GREP_OPTIONS", "Ripgrep_Config_Path"] {
+            assert!(!env.contains_key(dropped), "{dropped}: {env:?}");
+        }
+        // Variables that only style output are kept.
+        assert_eq!(env.get("GREP_COLORS").map(String::as_str), Some("mt=01;31"));
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+    }
+}
+
+#[cfg(test)]
 mod kill_tree_tests {
     use super::*;
 
@@ -958,5 +1512,38 @@ mod kill_tree_tests {
             !alive,
             "grandchild pid {grandchild_pid} must be terminated with its process group"
         );
+    }
+}
+
+#[cfg(test)]
+mod stderr_tail_tests {
+    use super::*;
+
+    #[test]
+    fn non_ascii_lines_are_cut_at_a_character_boundary_and_the_newest_line_is_kept() {
+        let mut tail = VecDeque::new();
+        push_stderr_tail(&mut tail, "€".repeat(1366));
+        push_stderr_tail(&mut tail, "final diagnostic".to_owned());
+        let text = format_stderr_tail(&tail).unwrap();
+        assert_eq!(
+            text,
+            format!("{}…\nfinal diagnostic", "€".repeat(STDERR_TAIL_LINE_CHARS))
+        );
+    }
+
+    #[test]
+    fn ascii_tail_keeps_the_newest_lines_and_skips_blank_ones() {
+        let mut tail = VecDeque::new();
+        assert_eq!(format_stderr_tail(&tail), None);
+        push_stderr_tail(&mut tail, "x".repeat(STDERR_TAIL_LINE_CHARS + 5));
+        assert_eq!(tail[0], format!("{}…", "x".repeat(STDERR_TAIL_LINE_CHARS)));
+        for i in 0..STDERR_TAIL_LINES + 3 {
+            push_stderr_tail(&mut tail, format!("line {i}  "));
+            push_stderr_tail(&mut tail, "   ".to_owned());
+        }
+        let lines: Vec<String> = (3..STDERR_TAIL_LINES + 3)
+            .map(|i| format!("line {i}"))
+            .collect();
+        assert_eq!(format_stderr_tail(&tail).unwrap(), lines.join("\n"));
     }
 }

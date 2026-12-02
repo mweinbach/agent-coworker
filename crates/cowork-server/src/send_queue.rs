@@ -66,6 +66,46 @@ pub struct SocketSendQueue {
     inner: Mutex<InnerQueue>,
 }
 
+/// Caches per-capability JSON serialization of one outbound broadcast frame across recipients.
+pub struct PreparedBroadcastFrame<'a> {
+    payload: &'a Value,
+    method: Option<&'a str>,
+    is_notification: bool,
+    /// Cached `(serialized, is_delta)` for `tool_retry_lineage = false` and `true`.
+    encoded: [Option<Option<(String, bool)>>; 2],
+}
+
+impl<'a> PreparedBroadcastFrame<'a> {
+    pub fn new(payload: &'a Value) -> Self {
+        let method = payload.get("method").and_then(Value::as_str);
+        let is_notification = payload.get("id").is_none();
+        Self {
+            payload,
+            method,
+            is_notification,
+            encoded: [None, None],
+        }
+    }
+
+    fn encode_for(&mut self, retry_lineage: bool) -> Result<Option<(&str, bool)>, ()> {
+        let slot = usize::from(retry_lineage);
+        if self.encoded[slot].is_none() {
+            let Some(effective) =
+                cowork_protocol::project_tool_retry_compatibility(retry_lineage, self.payload)
+            else {
+                self.encoded[slot] = Some(None);
+                return Ok(None);
+            };
+            let is_delta = is_evictable_stream_delta(&effective);
+            let serialized = serde_json::to_string(&effective).map_err(|_| ())?;
+            self.encoded[slot] = Some(Some((serialized, is_delta)));
+        }
+        Ok(self.encoded[slot]
+            .as_ref()
+            .and_then(|opt| opt.as_ref().map(|(s, d)| (s.as_str(), *d))))
+    }
+}
+
 impl Default for SocketSendQueue {
     fn default() -> Self {
         Self::new(MAX_OUTBOUND_QUEUE_CAPACITY)
@@ -216,6 +256,98 @@ impl SocketSendQueue {
         guard.dropped_deltas += dropped_deltas_inc;
         guard.dropped_important += dropped_important_inc;
         guard.queued_sends += queued_inc;
+        if new_depth > guard.max_queue_depth {
+            guard.max_queue_depth = new_depth;
+        }
+    }
+
+    /// Sends a pre-prepared broadcast frame, avoiding redundant JSON serialization across subscribers.
+    pub fn send_prepared<F>(
+        &self,
+        connection_id: &str,
+        prepared: &mut PreparedBroadcastFrame<'_>,
+        mut try_write: F,
+    ) where
+        F: FnMut(&str) -> SendSinkOutcome,
+    {
+        let mut guard = self.inner.lock();
+        let max_capacity = guard.max_capacity;
+        let (opted_out, retry_lineage) = guard
+            .connections
+            .get(connection_id)
+            .map(|s| {
+                let opted_out = prepared.is_notification
+                    && prepared
+                        .method
+                        .is_some_and(|m| s.opt_out_methods.contains(m));
+                (opted_out, s.tool_retry_lineage)
+            })
+            .unwrap_or((false, false));
+        if opted_out {
+            return;
+        }
+        let encoded = match prepared.encode_for(retry_lineage) {
+            Ok(Some((s, is_delta))) => (s, is_delta),
+            Ok(None) => return,
+            Err(()) => {
+                guard.serialization_failures += 1;
+                return;
+            }
+        };
+        let (serialized, is_delta) = encoded;
+        let has_backlog = guard
+            .connections
+            .get(connection_id)
+            .is_some_and(|s| s.paused_for_drain || !s.queue.is_empty());
+        if !has_backlog {
+            match try_write(serialized) {
+                SendSinkOutcome::Accepted => return,
+                SendSinkOutcome::AcceptedThenBackpressured => {
+                    guard
+                        .connections
+                        .entry(connection_id.to_owned())
+                        .or_default()
+                        .paused_for_drain = true;
+                    return;
+                }
+                SendSinkOutcome::Closed => {
+                    guard.connections.remove(connection_id);
+                    return;
+                }
+                SendSinkOutcome::Backpressured => {}
+            }
+        }
+        let mut dropped_deltas_inc = 0u64;
+        let mut dropped_important_inc = 0u64;
+        let new_depth;
+        {
+            let state = guard
+                .connections
+                .entry(connection_id.to_owned())
+                .or_default();
+            state.paused_for_drain = true;
+            if state.queue.len() >= max_capacity {
+                if let Some(oldest_delta_idx) = state.queue.iter().position(|item| item.is_delta) {
+                    state.queue.remove(oldest_delta_idx);
+                    dropped_deltas_inc += 1;
+                } else if is_delta {
+                    dropped_deltas_inc += 1;
+                    guard.dropped_deltas += dropped_deltas_inc;
+                    return;
+                } else {
+                    state.queue.pop_front();
+                    dropped_important_inc += 1;
+                }
+            }
+            state.queue.push_back(QueuedFrame {
+                serialized: serialized.to_owned(),
+                is_delta,
+            });
+            new_depth = state.queue.len();
+        }
+        guard.dropped_deltas += dropped_deltas_inc;
+        guard.dropped_important += dropped_important_inc;
+        guard.queued_sends += 1;
         if new_depth > guard.max_queue_depth {
             guard.max_queue_depth = new_depth;
         }

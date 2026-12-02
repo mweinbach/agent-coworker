@@ -8,7 +8,6 @@ description = "oxc TypeScript stripping plus the psychoscript (codeMode) and Qui
 
 [dependencies]
 async-trait.workspace = true
-cowork-storage.workspace = true
 hex.workspace = true
 jsonschema.workspace = true
 oxc_allocator.workspace = true
@@ -31,4 +30,5 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+cowork-storage.workspace = true
 tempfile.workspace = true

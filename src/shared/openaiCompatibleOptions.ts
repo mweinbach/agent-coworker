@@ -4,8 +4,6 @@ import {
   isGoogleThinkingLevel,
 } from "./googleThinking";
 
-const OPENAI_COMPATIBLE_PROVIDER_NAMES = ["openai", "codex-cli"] as const;
-type OpenAiCompatibleProviderName = (typeof OPENAI_COMPATIBLE_PROVIDER_NAMES)[number];
 const EDITABLE_PROVIDER_OPTIONS_PROVIDER_NAMES = [
   "openai",
   "codex-cli",
@@ -38,20 +36,6 @@ export const OPENAI_REASONING_EFFORT_VALUES = [
 ] as const;
 export type OpenAiReasoningEffort = (typeof OPENAI_REASONING_EFFORT_VALUES)[number];
 
-/**
- * Effort values every OpenAI-compatible model is assumed to accept when it
- * does not declare `supportedReasoningEfforts`. "light" and "max" are opt-in:
- * a model (or live discovery) must advertise them explicitly.
- */
-export const DEFAULT_OPENAI_REASONING_EFFORT_VALUES = [
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-] as const satisfies readonly OpenAiReasoningEffort[];
-
 export const CATALOG_REASONING_EFFORT_VALUES = [
   "none",
   GOOGLE_DYNAMIC_REASONING_EFFORT,
@@ -63,7 +47,6 @@ export const CATALOG_REASONING_EFFORT_VALUES = [
   "xhigh",
   "max",
 ] as const;
-export type CatalogReasoningEffort = (typeof CATALOG_REASONING_EFFORT_VALUES)[number];
 
 export const OPENAI_REASONING_SUMMARY_VALUES = ["auto", "concise", "detailed"] as const;
 type OpenAiReasoningSummary = (typeof OPENAI_REASONING_SUMMARY_VALUES)[number];
@@ -192,24 +175,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isOpenAiCompatibleProviderName(value: unknown): value is OpenAiCompatibleProviderName {
-  return (
-    typeof value === "string" &&
-    (OPENAI_COMPATIBLE_PROVIDER_NAMES as readonly string[]).includes(value)
-  );
-}
-
-export function isOpenAiReasoningEffort(value: unknown): value is OpenAiReasoningEffort {
+function isOpenAiReasoningEffort(value: unknown): value is OpenAiReasoningEffort {
   return (
     typeof value === "string" &&
     (OPENAI_REASONING_EFFORT_VALUES as readonly string[]).includes(value)
-  );
-}
-
-function isCatalogReasoningEffort(value: unknown): value is CatalogReasoningEffort {
-  return (
-    typeof value === "string" &&
-    (CATALOG_REASONING_EFFORT_VALUES as readonly string[]).includes(value)
   );
 }
 

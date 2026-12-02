@@ -1,0 +1,264 @@
+mod render;
+
+use std::ffi::OsStr;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use async_trait::async_trait;
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions};
+use cowork_inference::{MediaKind, MediaSource, ToolResultPart};
+use data_encoding::BASE64;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::context::{
+    BuiltinTool, ToolError, ToolExecutionContext, ToolOutput, ToolResult,
+    assert_write_path_allowed, normalize_and_validate_args,
+};
+use crate::fs_tools::model_supports_image_input;
+use crate::mutation::{assert_can_mutate, authorize_file_change, with_cancellable_file_lock};
+
+const MAX_HTML_BYTES: usize = 64 * 1024;
+const MAX_TITLE_BYTES: usize = 256;
+
+pub(crate) struct VisualizeTool;
+
+#[async_trait]
+impl BuiltinTool for VisualizeTool {
+    fn name(&self) -> &str {
+        "visualize"
+    }
+
+    fn description(&self) -> &str {
+        "Draw a chart, diagram, or illustration as a static PNG in this workspace. Inspect the returned image and place its exact [## visualization …] marker anywhere in your response, on its own line where practical. In codeMode, return await tools.visualize(...) directly to see the preview."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object", "additionalProperties": false,
+            "properties": {
+                "html": {"type":"string", "minLength":1, "maxLength":MAX_HTML_BYTES,
+                    "description":"Well-formed SVG, optionally wrapped in <figure>. Set width/height (each ≤1600, at most 1.2M pixels) or viewBox. Use shapes, paths, groups, SVG text labels and local gradients. CSS: inline styles or <style> with tag, .class and #id selectors. No browser layout, scripts, images, external resources or URLs. Maximum 64 KiB UTF-8."},
+                "title": {"type":"string", "maxLength":MAX_TITLE_BYTES, "description":"Optional short description of the visualization (up to 256 UTF-8 bytes)."}
+            }, "required":["html"]
+        })
+    }
+
+    async fn execute(
+        &self,
+        raw: Map<String, Value>,
+        ctx: &ToolExecutionContext,
+    ) -> ToolResult<ToolOutput> {
+        for (key, limit) in [("html", MAX_HTML_BYTES), ("title", MAX_TITLE_BYTES)] {
+            if raw
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.len() > limit)
+            {
+                return Err(ToolError::InvalidArguments(format!(
+                    "{key} exceeds {limit} UTF-8 bytes"
+                )));
+            }
+        }
+        let mut args = normalize_and_validate_args(&self.input_schema(), &raw)?;
+        let Some(Value::String(html)) = args.remove("html") else {
+            return Err(ToolError::InvalidArguments("html is required".into()));
+        };
+        assert_can_mutate(ctx, self.name(), &ctx.working_directory)?;
+        let (png, id) = tokio::task::spawn_blocking(move || {
+            render::render(&html).map(|png| {
+                let id = hex::encode(Sha256::digest(&png));
+                (png, id)
+            })
+        })
+        .await
+        .map_err(|e| ToolError::Execution(e.to_string()))?
+        .map_err(ToolError::InvalidArguments)?;
+        let rel =
+            cowork_protocol::visualization_path(&id).expect("SHA-256 is 64 lowercase hex digits");
+        let rel = Path::new(&rel);
+        let path = ctx.working_directory.join(rel);
+        // Pin the workspace before a potentially asynchronous approval prompt. Unlike an
+        // ordinary write, the artifact directory and file may never be aliases, even in YOLO.
+        let root = Dir::open_ambient_dir(&ctx.working_directory, cap_std::ambient_authority())
+            .map_err(store_error)?;
+        if !cowork_config::paths::is_confined_below(&ctx.working_directory, &path) {
+            return Err(ToolError::PathDenied(
+                "Visualization path must not traverse links".into(),
+            ));
+        }
+        let expected = std::fs::canonicalize(&ctx.working_directory)
+            .map_err(store_error)?
+            .join(rel);
+        let authorized = authorize_file_change(&path, ctx, self.name()).await?;
+        if authorized != expected {
+            return Err(ToolError::PathDenied(
+                "Visualization destination changed".into(),
+            ));
+        }
+        let parent = rel
+            .parent()
+            .expect("visualization has a directory")
+            .to_owned();
+        let name = rel
+            .file_name()
+            .expect("visualization has a filename")
+            .to_owned();
+        let worker_ctx = ctx.clone();
+        let png = tokio::task::spawn_blocking(move || {
+            let root_id = directory_id(&root)?;
+            let check = || {
+                assert_can_mutate(&worker_ctx, "visualize", &path)?;
+                let current_root = Dir::open_ambient_dir(
+                    &worker_ctx.working_directory,
+                    cap_std::ambient_authority(),
+                )
+                .map_err(store_error)?;
+                if directory_id(&current_root)? != root_id
+                    || assert_write_path_allowed(&path, &worker_ctx)? != authorized
+                {
+                    return Err(ToolError::PathDenied(
+                        "Visualization destination changed".into(),
+                    ));
+                }
+                Ok(())
+            };
+            with_cancellable_file_lock(&authorized, &worker_ctx.lock_root, &worker_ctx, || {
+                check()?;
+                match root.create_dir(&parent) {
+                    Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                        return Err(store_error(e));
+                    }
+                    _ => {}
+                }
+                let dir = root.open_dir_nofollow(&parent).map_err(store_error)?;
+                let dir_id = directory_id(&dir)?;
+                let check_binding = || {
+                    check()?;
+                    let current = root.open_dir_nofollow(&parent).map_err(store_error)?;
+                    if directory_id(&current)? != dir_id {
+                        return Err(ToolError::PathDenied(
+                            "Visualization directory changed".into(),
+                        ));
+                    }
+                    Ok(())
+                };
+                persist(&dir, &name, &png, check_binding)?;
+                check_binding()?;
+                Ok(png)
+            })
+        })
+        .await
+        .map_err(|e| ToolError::Execution(e.to_string()))??;
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut text = match title {
+            Some(title) => format!("{title}\n[## visualization {id}]"),
+            None => format!("[## visualization {id}]"),
+        };
+        if !model_supports_image_input(ctx) {
+            text.push_str("\nSaved. This model does not support image previews.");
+            return Ok(ToolOutput::Text(text));
+        }
+        Ok(ToolOutput::Content(vec![
+            ToolResultPart::Text { text },
+            ToolResultPart::Media {
+                kind: MediaKind::Image,
+                source: MediaSource::Base64 {
+                    mime_type: "image/png".into(),
+                    data: BASE64.encode(&png),
+                },
+            },
+        ]))
+    }
+}
+
+fn directory_id(dir: &Dir) -> ToolResult<(u64, u64)> {
+    let meta = dir.dir_metadata().map_err(store_error)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn store_error(e: io::Error) -> ToolError {
+    ToolError::Execution(format!("Cannot store visualization: {e}"))
+}
+
+// Compare without trusting the existing file's length as an allocation bound, following
+// symlinks, blocking on a FIFO, or accepting an alias to a file outside the workspace.
+fn matches_existing(dir: &Dir, name: &OsStr, png: &[u8]) -> io::Result<bool> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match dir.open_with(name, &opts) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    let mismatch =
+        || io::Error::other("artifact is not the original, unlinked PNG; refusing to overwrite it");
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() != png.len() as u64 {
+        return Err(mismatch());
+    }
+    let mut buf = [0u8; 8192];
+    for chunk in png.chunks(buf.len()) {
+        let block = &mut buf[..chunk.len()];
+        file.read_exact(block)?;
+        if block != chunk {
+            return Err(mismatch());
+        }
+    }
+    Ok(true)
+}
+
+fn persist(
+    dir: &Dir,
+    name: &OsStr,
+    png: &[u8],
+    check: impl Fn() -> ToolResult<()>,
+) -> ToolResult<()> {
+    if matches_existing(dir, name, png).map_err(store_error)? {
+        return Ok(());
+    }
+    let stage = format!(".cowork-stage-{}.tmp", Uuid::new_v4());
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = dir.open_with(&stage, &opts).map_err(store_error)?;
+    let publish = (|| {
+        file.write_all(png)
+            .and_then(|()| file.sync_all())
+            .map_err(store_error)?;
+        check()?;
+        // Unlike rename, linking the staged file cannot clobber an existing entry.
+        match dir.hard_link(&stage, dir, name) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(store_error(e)),
+            _ => Ok(()),
+        }
+    })();
+    drop(file);
+    let cleanup = dir.remove_file(&stage);
+    publish?;
+    cleanup.map_err(store_error)?;
+    if !matches_existing(dir, name, png).map_err(store_error)? {
+        return Err(ToolError::Execution(
+            "Visualization disappeared during publication".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

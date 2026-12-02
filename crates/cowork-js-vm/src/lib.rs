@@ -60,6 +60,6 @@ mod tests {
         assert_eq!(DEFAULT_ISOLATE_HEAP_LIMIT_BYTES, 64 * 1024 * 1024);
         assert_eq!(DEFAULT_ISOLATE_MAX_STACK_BYTES, 1024 * 1024);
         assert_eq!(DEFAULT_WALL_CLOCK_TIMEOUT_MS, 30_000);
-        assert_eq!(cowork_storage::LATEST_SESSION_DB_SCHEMA_VERSION, 28);
+        assert_eq!(cowork_storage::LATEST_SESSION_DB_SCHEMA_VERSION, 29);
     }
 }

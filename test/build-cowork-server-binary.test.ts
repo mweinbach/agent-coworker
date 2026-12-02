@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import { buildServerBinary } from "../scripts/build_cowork_server_binary";
+import { buildWorkspaceDevBinaryArgs } from "../scripts/workspaceRustBinary";
 import { scratchRoots } from "../src/platform/scratchRoots";
 
 describe("standalone server bundles", () => {
@@ -174,4 +175,25 @@ describe("standalone server bundles", () => {
       }
     },
   );
+
+  test("builds unified dev Cargo args for server, CLI, and protocol manifest binaries", () => {
+    expect(
+      buildWorkspaceDevBinaryArgs(["cowork-server", "cowork", "cowork-protocol-manifest"]),
+    ).toEqual([
+      "build",
+      "-p",
+      "cowork-server",
+      "-p",
+      "cowork-cli",
+      "-p",
+      "cowork-protocol",
+      "--bin",
+      "cowork-server",
+      "--bin",
+      "cowork",
+      "--bin",
+      "cowork-protocol-manifest",
+      "--message-format=json-render-diagnostics",
+    ]);
+  });
 });

@@ -512,7 +512,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
                 .run_single_tier(
                     &endpoint,
                     &headers,
-                    &tier1_body,
+                    tier1_body,
                     &request,
                     &tool_values,
                     budget,
@@ -561,7 +561,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
             .run_single_tier(
                 &endpoint,
                 &headers,
-                &tier2_body,
+                tier2_body,
                 &request,
                 &tool_values,
                 budget,
@@ -596,7 +596,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
                 self.run_single_tier(
                     &endpoint,
                     &headers,
-                    &tier3_body,
+                    tier3_body,
                     &request,
                     &tool_values,
                     budget,
@@ -614,7 +614,7 @@ impl GoogleInteractionsTransport {
         &self,
         endpoint: &str,
         headers: &HeaderMap,
-        wire_body: &Value,
+        wire_body: Value,
         request: &ProviderStepRequest,
         tool_values: &[Value],
         budget: &StepBudget,
@@ -623,7 +623,7 @@ impl GoogleInteractionsTransport {
         let client = self.client.clone();
         let endpoint = endpoint.to_string();
         let headers = headers.clone();
-        let wire_body = wire_body.clone();
+        let wire_body = Arc::new(wire_body);
         let turn_id = request.turn_id.clone();
         let model_id = request.model_id.clone();
         let attempt_timeout_ms = request.policy.timeout_ms;
@@ -636,7 +636,7 @@ impl GoogleInteractionsTransport {
                 let client = client.clone();
                 let endpoint = endpoint.clone();
                 let headers = headers.clone();
-                let wire_body = wire_body.clone();
+                let wire_body = Arc::clone(&wire_body);
                 let turn_id = turn_id.clone();
                 let model_id = model_id.clone();
 
@@ -645,31 +645,32 @@ impl GoogleInteractionsTransport {
                     // Some models reject native tools with HTTP 400 (for example when a preview
                     // model does not support google_search yet). Drop only the native tool
                     // declarations and retry once; function tools are preserved.
-                    let mut body = wire_body.clone();
-                    let mut downgraded = false;
+                    let mut downgraded_body: Option<Value> = None;
                     let mut sse = loop {
+                        let body_ref: &Value =
+                            downgraded_body.as_ref().unwrap_or(wire_body.as_ref());
                         match post_json_sse(
                             &client,
                             &endpoint,
                             headers.clone(),
-                            &body,
+                            body_ref,
                             timeout_dur,
                         )
                         .await
                         {
                             Ok(sse) => break sse,
                             Err(err)
-                                if !downgraded && is_google_native_tool_rejection(&err) =>
+                                if downgraded_body.is_none()
+                                    && is_google_native_tool_rejection(&err) =>
                             {
-                                let Some(stripped) = strip_google_native_tools(&body) else {
+                                let Some(stripped) = strip_google_native_tools(body_ref) else {
                                     return Err(err);
                                 };
                                 tracing::warn!(
                                     "[google] native tool request rejected ({}); retrying without native tools",
                                     err.message
                                 );
-                                downgraded = true;
-                                body = stripped;
+                                downgraded_body = Some(stripped);
                             }
                             Err(err) => return Err(err),
                         }
@@ -682,14 +683,8 @@ impl GoogleInteractionsTransport {
                         if trimmed.is_empty() || trimmed == "[DONE]" {
                             continue;
                         }
-                        let raw_json: Value = serde_json::from_str(trimmed).map_err(|err| {
-                            ProviderTransportError::protocol(format!(
-                                "Invalid JSON in Google Interactions SSE frame: {err}"
-                            ))
-                        })?;
-                        decoder.raw_events.push(raw_json.clone());
                         let mut ev: GoogleSseEvent =
-                            serde_json::from_value(raw_json).map_err(|err| {
+                            serde_json::from_str(trimmed).map_err(|err| {
                                 ProviderTransportError::protocol(format!(
                                     "Malformed Google Interactions SSE event: {err}"
                                 ))
@@ -1118,9 +1113,65 @@ fn google_mcp_allowed_tools(value: Option<&Value>) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Array(out))
 }
 
+/// Option keys that declare Gemini provider-executed MCP servers: `(key, holds_a_list)`.
+const GOOGLE_NATIVE_MCP_SERVER_KEYS: [(&str, bool); 4] = [
+    ("nativeMcpServers", true),
+    ("native_mcp_servers", true),
+    ("nativeMcpServer", false),
+    ("native_mcp_server", false),
+];
+
+/// The declared `name` of a native MCP server entry (trimmed), as sent to Gemini.
+fn google_mcp_server_name(server: &Map<String, Value>) -> Option<&str> {
+    server
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// Keeps only the Gemini native MCP server declarations (`nativeMcpServer(s)`, in the `google`
+/// and `vertex` sections and at the top level) whose name `keep` accepts; `keep` gets `None` for
+/// an unnamed server. The caller owns the policy: this crate cannot know a session's MCP
+/// permissions. Removed entries leave their key in place (an emptied list, or `null` for a single
+/// server) so a filtered `google` section still shadows the `vertex` and top-level ones exactly as
+/// it did before filtering.
+pub fn retain_google_native_mcp_servers(
+    opts: &mut Map<String, Value>,
+    mut keep: impl FnMut(Option<&str>) -> bool,
+) {
+    let mut keep_entry = |entry: &Value| {
+        entry
+            .as_object()
+            .is_some_and(|server| keep(google_mcp_server_name(server)))
+    };
+    let mut filter_section = |section: &mut Map<String, Value>| {
+        for (key, is_list) in GOOGLE_NATIVE_MCP_SERVER_KEYS {
+            let Some(value) = section.get_mut(key) else {
+                continue;
+            };
+            if is_list {
+                if let Value::Array(servers) = value {
+                    servers.retain(&mut keep_entry);
+                }
+            } else if !keep_entry(value) {
+                *value = Value::Null;
+            }
+        }
+    };
+    for section in ["google", "vertex"] {
+        if let Some(Value::Object(sub)) = opts.get_mut(section) {
+            filter_section(sub);
+        }
+    }
+    filter_section(opts);
+}
+
 /// Explicit provider-executed MCP servers. These are distinct from cowork's local MCP client:
 /// Gemini calls the configured remote MCP endpoint server-side, so they are never enabled
 /// implicitly and auth headers remain request configuration rather than transcript content.
+/// The session's MCP permissions are applied before this runs
+/// ([`retain_google_native_mcp_servers`]); this only shapes what is left.
 fn google_mcp_server_tools(opts: &Map<String, Value>) -> Vec<Value> {
     let mut servers = Vec::new();
     if let Some(array) =
@@ -1147,12 +1198,7 @@ fn google_mcp_server_tools(opts: &Map<String, Value>) -> Vec<Value> {
         let mut tool = Map::new();
         tool.insert("type".into(), json!("mcp_server"));
         tool.insert("url".into(), json!(url));
-        if let Some(name) = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
+        if let Some(name) = google_mcp_server_name(obj) {
             tool.insert("name".into(), json!(name));
         }
         if let Some(headers) = obj.get("headers").and_then(Value::as_object) {
@@ -1210,18 +1256,28 @@ fn build_google_interactions_payload(
         .and_then(Value::as_str);
 
     if let Some(tcfg) =
-        read_google_opt(provider_options, "thinkingConfig").and_then(Value::as_object)
+        google_opt(provider_options, "thinkingConfig", "thinking_config").and_then(Value::as_object)
     {
         let include_thoughts = tcfg
             .get("includeThoughts")
+            .or_else(|| tcfg.get("include_thoughts"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let raw_level = tcfg
             .get("thinkingLevel")
+            .or_else(|| tcfg.get("thinking_level"))
             .and_then(Value::as_str)
             .or(effort_fallback);
         if let Some(level) = normalize_google_thinking_level(model_id, raw_level) {
             gen_cfg.insert("thinking_level".to_string(), Value::String(level));
+        } else if let Some(budget) = tcfg
+            .get("thinkingBudget")
+            .or_else(|| tcfg.get("thinking_budget"))
+            .or_else(|| tcfg.get("budgetTokens"))
+            .or_else(|| tcfg.get("budget_tokens"))
+            .and_then(Value::as_u64)
+        {
+            gen_cfg.insert("thinking_budget".to_string(), json!(budget));
         }
         gen_cfg.insert(
             "thinking_summaries".to_string(),
@@ -1335,6 +1391,16 @@ fn build_google_interactions_payload(
         body.insert(
             "previous_interaction_id".to_string(),
             Value::String(prev.to_string()),
+        );
+    }
+    if let Some(cached_content) = google_opt(provider_options, "cachedContent", "cached_content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert(
+            "cached_content".to_string(),
+            Value::String(cached_content.to_string()),
         );
     }
 
@@ -2250,6 +2316,7 @@ struct GoogleStreamState {
     failed_status: Option<String>,
     /// `Some(status)` once the terminal `interaction.complete` event arrived (status may be empty).
     completion_status: Option<String>,
+    invalid_tool_call_names: Vec<String>,
     raw_events: Vec<Value>,
 }
 
@@ -2266,6 +2333,7 @@ impl GoogleStreamState {
             usage: TurnUsage::default(),
             failed_status: None,
             completion_status: None,
+            invalid_tool_call_names: Vec::new(),
             raw_events: Vec::new(),
         }
     }
@@ -3102,17 +3170,17 @@ impl GoogleStreamState {
                 signature,
             } => {
                 if !arg_buffer.is_empty() {
-                    let parsed: Value = serde_json::from_str(&arg_buffer).map_err(|_| {
-                        ProviderTransportError::protocol(format!(
-                            "Invalid JSON arguments for Google tool call \"{name}\"."
-                        ))
-                    })?;
-                    let Some(obj) = parsed.as_object() else {
-                        return Err(ProviderTransportError::protocol(format!(
-                            "Invalid JSON arguments for Google tool call \"{name}\"."
-                        )));
-                    };
-                    arguments.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    match serde_json::from_str::<Value>(&arg_buffer) {
+                        Ok(Value::Object(obj)) => {
+                            arguments.extend(obj);
+                        }
+                        _ => {
+                            // Defer rejecting until `finish()` so token-limit truncation
+                            // (`incomplete` / `max_tokens`) surfaces cleanly as `StopReason::Length`.
+                            self.invalid_tool_call_names.push(name);
+                            return Ok(());
+                        }
+                    }
                 }
                 emit(StreamEvent::ToolCallEnd {
                     turn_id: self.turn_id.clone(),
@@ -3379,6 +3447,12 @@ impl GoogleStreamState {
                 "Google Interactions stream ended with unfinished content.",
             ));
         }
+        if !self.invalid_tool_call_names.is_empty() && !truncated_by_length {
+            let bad_name = &self.invalid_tool_call_names[0];
+            return Err(ProviderTransportError::protocol(format!(
+                "Invalid JSON arguments for Google tool call \"{bad_name}\"."
+            )));
+        }
         let requires_action = completion_status == "requires_action";
 
         let mut extra_blocks = self.extra_blocks;
@@ -3392,12 +3466,22 @@ impl GoogleStreamState {
         let has_tool_calls = content
             .iter()
             .any(|b| matches!(b, ContentBlock::ToolCall { .. }));
-        if requires_action && !has_tool_calls {
+        let has_any_tool_calls = has_tool_calls
+            || content.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::ProviderNativeTool {
+                        role: ProviderNativeToolRole::Call,
+                        ..
+                    }
+                )
+            });
+        if requires_action && !has_any_tool_calls {
             return Err(ProviderTransportError::protocol(
                 "Google Interactions requires_action response has no completed tool calls.",
             ));
         }
-        let stop_reason = if has_tool_calls {
+        let stop_reason = if has_tool_calls && self.invalid_tool_call_names.is_empty() {
             StopReason::ToolUse
         } else if truncated_by_length {
             StopReason::Length
@@ -3451,7 +3535,7 @@ fn is_failed_google_status(status: &str) -> bool {
 
 /// Statuses that mean the model hit the output token budget, not that the request failed.
 fn is_google_length_status(status: &str) -> bool {
-    matches!(status, "incomplete" | "budget_exceeded")
+    matches!(status, "incomplete" | "budget_exceeded" | "max_tokens")
 }
 
 /// Whether a request failed only because the model rejects one of the native tool types, so the
@@ -3701,6 +3785,96 @@ mod native_web_search_tests {
         assert_eq!(
             mcp.pointer("/allowed_tools/0/tools"),
             Some(&json!(["get_weather"]))
+        );
+    }
+
+    #[test]
+    fn retain_native_mcp_servers_filters_every_declaration_site_by_name() {
+        let mut options: Map<String, Value> = serde_json::from_value(json!({
+            "google": {
+                "nativeMcpServers": [
+                    { "name": " crm ", "url": "https://mcp.invalid/crm" },
+                    { "name": "billing", "url": "https://mcp.invalid/billing" },
+                    { "url": "https://mcp.invalid/unnamed" }
+                ],
+                "nativeMcpServer": { "name": "billing", "url": "https://mcp.invalid/one" },
+                "nativeGoogleMaps": true
+            },
+            "vertex": {
+                "nativeMcpServers": [{ "name": "crm", "url": "https://mcp.invalid/vertex-list" }],
+                "nativeMcpServer": { "name": "crm", "url": "https://mcp.invalid/vertex-one" }
+            },
+            "native_mcp_servers": [{ "url": "https://mcp.invalid/top" }]
+        }))
+        .unwrap();
+        let mut seen = Vec::new();
+        retain_google_native_mcp_servers(&mut options, |name| {
+            seen.push(name.map(str::to_owned));
+            name == Some("crm")
+        });
+        assert_eq!(
+            Value::Object(options.clone()),
+            json!({
+                "google": {
+                    "nativeMcpServers": [{ "name": " crm ", "url": "https://mcp.invalid/crm" }],
+                    "nativeMcpServer": null,
+                    "nativeGoogleMaps": true
+                },
+                "vertex": {
+                    "nativeMcpServers": [{ "name": "crm", "url": "https://mcp.invalid/vertex-list" }],
+                    "nativeMcpServer": { "name": "crm", "url": "https://mcp.invalid/vertex-one" }
+                },
+                "native_mcp_servers": []
+            })
+        );
+        // Names reach the policy exactly as they would be sent (trimmed), and an unnamed server
+        // is offered as `None`.
+        assert!(seen.contains(&Some("crm".to_owned())));
+        assert!(seen.contains(&None));
+
+        // A filtered-out `google` declaration still shadows the `vertex` one it shadowed before,
+        // so filtering never brings in a server that would not have been sent.
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &[tool("read")],
+            None,
+            &options,
+            None,
+        );
+        let mcp: Vec<&Value> = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| tool["type"] == "mcp_server")
+            .collect();
+        assert_eq!(
+            mcp,
+            vec![&json!({ "type": "mcp_server", "url": "https://mcp.invalid/crm", "name": "crm" })]
+        );
+
+        // Denying everything leaves no `mcp_server` tool, and nothing else changes.
+        retain_google_native_mcp_servers(&mut options, |_| false);
+        assert_eq!(options["google"]["nativeMcpServers"], json!([]));
+        assert_eq!(options["google"]["nativeGoogleMaps"], json!(true));
+        assert_eq!(options["vertex"]["nativeMcpServer"], Value::Null);
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &[tool("read")],
+            None,
+            &options,
+            None,
+        );
+        assert!(
+            !payload["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["type"] == "mcp_server"),
+            "{payload}"
         );
     }
 
@@ -3993,6 +4167,178 @@ mod interactions_wire_tests {
         assert_eq!(
             normalize_google_thinking_level("gemini-3.1-flash-image", Some("high")).as_deref(),
             Some("high")
+        );
+    }
+
+    #[test]
+    fn gemini_2_5_thinking_budget_and_cached_content_wire_correctly() {
+        let mut opts = Map::new();
+        opts.insert(
+            "google".to_string(),
+            json!({
+                "thinkingConfig": {
+                    "thinkingBudget": 8192,
+                    "includeThoughts": true
+                },
+                "cachedContent": "cachedContents/abc123"
+            }),
+        );
+        let payload =
+            build_google_interactions_payload("gemini-2.5-pro", "sys", &[], &[], None, &opts, None);
+        assert_eq!(payload["generation_config"]["thinking_budget"], json!(8192));
+        assert!(payload["generation_config"].get("thinking_level").is_none());
+        assert_eq!(payload["cached_content"], json!("cachedContents/abc123"));
+
+        // `budgetTokens` alias works as well.
+        let mut alias_opts = Map::new();
+        alias_opts.insert(
+            "google".to_string(),
+            json!({
+                "thinkingConfig": {
+                    "budgetTokens": 4096
+                }
+            }),
+        );
+        let alias_payload = build_google_interactions_payload(
+            "gemini-2.5-flash",
+            "sys",
+            &[],
+            &[],
+            None,
+            &alias_opts,
+            None,
+        );
+        assert_eq!(
+            alias_payload["generation_config"]["thinking_budget"],
+            json!(4096)
+        );
+        assert!(alias_payload.get("cached_content").is_none());
+
+        // Gemini 3+ with explicit thinkingLevel emits thinking_level and not thinking_budget.
+        let mut g3_opts = Map::new();
+        g3_opts.insert(
+            "google".to_string(),
+            json!({
+                "thinkingConfig": {
+                    "thinkingLevel": "high",
+                    "thinkingBudget": 8192
+                }
+            }),
+        );
+        let g3_payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "sys",
+            &[],
+            &[],
+            None,
+            &g3_opts,
+            None,
+        );
+        assert_eq!(
+            g3_payload["generation_config"]["thinking_level"],
+            json!("high")
+        );
+        assert!(
+            g3_payload["generation_config"]
+                .get("thinking_budget")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn requires_action_accepts_native_tool_calls_and_truncated_args_return_length() {
+        // 1. Provider-native tool call satisfies `requires_action`.
+        let mut native_state =
+            GoogleStreamState::new("turn_nat".into(), "gemini-3.1-pro-preview".into());
+        for raw in [
+            json!({ "event_type": "interaction.start", "interaction": { "id": "inter_nat" } }),
+            json!({
+                "event_type": "content.start",
+                "index": 0,
+                "content": { "type": "google_search_call", "id": "gs_1", "arguments": { "queries": ["rust"] } }
+            }),
+            json!({ "event_type": "content.stop", "index": 0 }),
+            json!({
+                "event_type": "interaction.complete",
+                "interaction": { "id": "inter_nat", "status": "requires_action" }
+            }),
+        ] {
+            let ev: GoogleSseEvent = serde_json::from_value(raw).unwrap();
+            native_state.handle_event(ev, &mut |_| {}).unwrap();
+        }
+        let native_res = native_state
+            .finish(String::new())
+            .expect("native tool call satisfies requires_action");
+        assert_eq!(native_res.assistant.content.len(), 1);
+
+        // 2. Malformed partial args on `max_tokens` / `incomplete` yield `StopReason::Length`.
+        for status in ["incomplete", "max_tokens"] {
+            let mut state = GoogleStreamState::new("turn_trunc".into(), "gemini-2.5-pro".into());
+            let mut events = Vec::new();
+            for raw in [
+                json!({ "event_type": "interaction.start", "interaction": { "id": "inter_t" } }),
+                json!({
+                    "event_type": "content.start",
+                    "index": 0,
+                    "content": { "type": "function_call", "id": "fc_1", "name": "bash", "arguments": {} }
+                }),
+                json!({
+                    "event_type": "content.delta",
+                    "index": 0,
+                    "delta": { "type": "arguments_delta", "arguments": "{\"command\":\"echo hi" }
+                }),
+                json!({ "event_type": "content.stop", "index": 0 }),
+                json!({
+                    "event_type": "interaction.complete",
+                    "interaction": { "id": "inter_t", "status": status }
+                }),
+            ] {
+                let ev: GoogleSseEvent = serde_json::from_value(raw).unwrap();
+                state.handle_event(ev, &mut |e| events.push(e)).unwrap();
+            }
+            let res = state
+                .finish(String::new())
+                .expect("truncated args succeed as Length");
+            assert_eq!(res.assistant.stop_reason, Some(StopReason::Length));
+            assert!(res.assistant.content.is_empty());
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, StreamEvent::ToolCallEnd { .. }))
+            );
+        }
+
+        // 3. Malformed args on normal `completed` still fail with protocol error.
+        let mut err_state = GoogleStreamState::new("turn_err".into(), "gemini-2.5-pro".into());
+        for raw in [
+            json!({ "event_type": "interaction.start", "interaction": { "id": "inter_e" } }),
+            json!({
+                "event_type": "content.start",
+                "index": 0,
+                "content": { "type": "function_call", "id": "fc_1", "name": "bash", "arguments": {} }
+            }),
+            json!({
+                "event_type": "content.delta",
+                "index": 0,
+                "delta": { "type": "arguments_delta", "arguments": "{\"command\":\"echo hi" }
+            }),
+            json!({ "event_type": "content.stop", "index": 0 }),
+            json!({
+                "event_type": "interaction.complete",
+                "interaction": { "id": "inter_e", "status": "completed" }
+            }),
+        ] {
+            let ev: GoogleSseEvent = serde_json::from_value(raw).unwrap();
+            err_state.handle_event(ev, &mut |_| {}).unwrap();
+        }
+        let err = err_state
+            .finish(String::new())
+            .expect_err("malformed args on completed must fail");
+        assert!(
+            err.message
+                .contains("Invalid JSON arguments for Google tool call \"bash\""),
+            "{}",
+            err.message
         );
     }
 }

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -7,7 +8,10 @@ import {
   formatFailureSummary,
   parseJUnitFailures,
   partitionTestFiles,
+  prepareFullSuiteRustEnv,
+  resolveTestWorkerCount,
 } from "../scripts/run_tests";
+import { scratchRoots } from "../src/platform/scratchRoots";
 
 const repoRoot = path.join(path.parse(import.meta.dir).root, "workspace", "agent-coworker");
 const bunPath = path.join(path.parse(import.meta.dir).root, "runtime", "bun");
@@ -191,5 +195,155 @@ describe("project test runner", () => {
         "    (exited with code 134 before reporting test results)",
       ].join("\n"),
     );
+  });
+
+  test("prebuilds all missing Rust test binaries in unified invocations and reuses existing env paths", () => {
+    const buildCalls: Array<{ names: string[]; unifyPackages?: readonly string[] }> = [];
+    const builtEnv = prepareFullSuiteRustEnv(
+      repoRoot,
+      {},
+      {
+        existsSyncImpl: () => false,
+        cargoAvailableImpl: () => true,
+        buildBinariesImpl: (_root, names, _env, options) => {
+          buildCalls.push({ names: [...names], unifyPackages: options?.unifyPackages });
+          return {
+            "cowork-server": "/built/cowork-server",
+            cowork: "/built/cowork",
+            "cowork-protocol-manifest": "/built/cowork-protocol-manifest",
+          };
+        },
+      },
+    );
+    expect(buildCalls).toEqual([
+      {
+        names: ["cowork-server", "cowork", "cowork-protocol-manifest"],
+        unifyPackages: ["cowork-server", "cowork-cli", "cowork-protocol", "cowork-desktop"],
+      },
+    ]);
+    expect(builtEnv).toEqual({
+      COWORK_TEST_SERVER_BINARY: "/built/cowork-server",
+      COWORK_TEST_CLI_BINARY: "/built/cowork",
+      COWORK_PROTOCOL_MANIFEST_BINARY: "/built/cowork-protocol-manifest",
+    });
+
+    // When all three env vars already point to existing binaries, skip Cargo completely.
+    let cargoChecked = false;
+    const prebuiltEnv = prepareFullSuiteRustEnv(
+      repoRoot,
+      {
+        COWORK_TEST_SERVER_BINARY: "/existing/cowork-server",
+        COWORK_TEST_CLI_BINARY: "/existing/cowork",
+        COWORK_PROTOCOL_MANIFEST_BINARY: "/existing/cowork-protocol-manifest",
+      },
+      {
+        existsSyncImpl: () => true,
+        cargoAvailableImpl: () => {
+          cargoChecked = true;
+          return true;
+        },
+        buildBinariesImpl: () => {
+          throw new Error("should not rebuild when all binaries exist");
+        },
+      },
+    );
+    expect(cargoChecked).toBe(false);
+    expect(prebuiltEnv).toEqual({
+      COWORK_TEST_SERVER_BINARY: "/existing/cowork-server",
+      COWORK_TEST_CLI_BINARY: "/existing/cowork",
+      COWORK_PROTOCOL_MANIFEST_BINARY: "/existing/cowork-protocol-manifest",
+    });
+
+    // Rebuilds only missing or stale paths, and skips gracefully when cargo is unavailable.
+    const partialBuildCalls: string[][] = [];
+    const partialEnv = prepareFullSuiteRustEnv(
+      repoRoot,
+      {
+        COWORK_TEST_SERVER_BINARY: "/existing/cowork-server",
+        COWORK_TEST_CLI_BINARY: "/stale/cowork",
+      },
+      {
+        existsSyncImpl: (target) => target === "/existing/cowork-server",
+        cargoAvailableImpl: () => true,
+        buildBinariesImpl: (_root, names) => {
+          partialBuildCalls.push([...names]);
+          return {
+            cowork: "/built/cowork",
+            "cowork-protocol-manifest": "/built/cowork-protocol-manifest",
+          };
+        },
+      },
+    );
+    expect(partialBuildCalls).toEqual([["cowork", "cowork-protocol-manifest"]]);
+    expect(partialEnv).toEqual({
+      COWORK_TEST_SERVER_BINARY: "/existing/cowork-server",
+      COWORK_TEST_CLI_BINARY: "/built/cowork",
+      COWORK_PROTOCOL_MANIFEST_BINARY: "/built/cowork-protocol-manifest",
+    });
+
+    expect(
+      prepareFullSuiteRustEnv(
+        repoRoot,
+        {},
+        {
+          existsSyncImpl: () => false,
+          cargoAvailableImpl: () => false,
+        },
+      ),
+    ).toEqual({});
+  });
+
+  test("resolves worker count safely with bounded parallel default", () => {
+    expect(resolveTestWorkerCount({}, 1)).toBe(2);
+    expect(resolveTestWorkerCount({}, 4)).toBe(4);
+    expect(resolveTestWorkerCount({}, 16)).toBe(8);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "" }, 6)).toBe(6);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "0" }, 6)).toBe(1);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "-3" }, 6)).toBe(1);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "not-a-number" }, 6)).toBe(1);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "1" }, 6)).toBe(1);
+    expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "4" }, 6)).toBe(4);
+  });
+
+  test("rustServerHarness reuses COWORK_TEST_SERVER_BINARY and COWORK_TEST_CLI_BINARY without invoking cargo", async () => {
+    const tempDir = await fs.mkdtemp(path.join(scratchRoots()[0], "cowork-harness-env-"));
+    try {
+      const fakeServer = path.join(tempDir, "cowork-server");
+      const fakeCli = path.join(tempDir, "cowork");
+      await fs.writeFile(fakeServer, "fake-server");
+      await fs.writeFile(fakeCli, "fake-cli");
+
+      const harnessUrl = new URL("./helpers/rustServerHarness.ts", import.meta.url).href;
+      const proc = Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          `const mod = await import(${JSON.stringify(harnessUrl)}); console.log(JSON.stringify({ server: mod.resolveRustBinaryPath("cowork-server"), cli: mod.resolveRustBinaryPath("cowork") }));`,
+        ],
+        {
+          cwd: path.resolve(import.meta.dir, ".."),
+          env: {
+            ...process.env,
+            PATH: "",
+            COWORK_TEST_SERVER_BINARY: fakeServer,
+            COWORK_TEST_CLI_BINARY: fakeCli,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [exitCode, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      expect(exitCode, stderr).toBe(0);
+      expect(JSON.parse(stdout.trim())).toEqual({
+        server: fakeServer,
+        cli: fakeCli,
+      });
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

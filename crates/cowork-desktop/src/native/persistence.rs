@@ -734,7 +734,7 @@ impl PersistenceService {
             }
         }
 
-        let formatted = serde_json::to_string_pretty(&sanitized)?;
+        let formatted = serde_json::to_string(&sanitized)?;
         let state_path = self.state_file_path();
         cowork_config::write_text_file_atomic(&state_path, &formatted, Some(0o600)).map_err(
             |source| PersistenceError::Config {
@@ -1235,10 +1235,6 @@ pub fn merge_core_snapshot_into_document(base: Value, snapshot: &PersistedDeskto
             );
             map.insert("yolo".to_string(), json!(ws.yolo));
             map.insert("defaultEnableMcp".to_string(), json!(ws.default_enable_mcp));
-            map.insert(
-                "defaultBackupsEnabled".to_string(),
-                json!(ws.default_backups_enabled),
-            );
             set_or_remove_trimmed_str(&mut map, "defaultProvider", ws.default_provider.as_deref());
             set_or_remove_trimmed_str(&mut map, "defaultModel", ws.default_model.as_deref());
             set_or_remove_trimmed_str(
@@ -1389,6 +1385,9 @@ pub fn merge_core_snapshot_into_document(base: Value, snapshot: &PersistedDeskto
             );
             map.insert("pinned".to_string(), json!(th.pinned));
             map.insert("archived".to_string(), json!(th.archived));
+            set_or_remove_trimmed_str(&mut map, "projectId", th.project_id.as_deref());
+            set_or_remove_trimmed_str(&mut map, "sectionId", th.section_id.as_deref());
+            map.insert("unread".to_string(), json!(th.unread));
             if th.archived {
                 if let Some(archived_at) = th.archived_at {
                     map.insert(
@@ -2196,11 +2195,6 @@ fn sanitize_workspaces(raw: Option<&Vec<Value>>, one_off_root: &Path) -> Vec<Val
         } else {
             map.insert("defaultEnableMcp".to_string(), json!(true));
         }
-        if let Some(backups) = map.get("defaultBackupsEnabled").and_then(Value::as_bool) {
-            map.insert("defaultBackupsEnabled".to_string(), json!(backups));
-        } else {
-            map.insert("defaultBackupsEnabled".to_string(), json!(false));
-        }
         if let Some(yolo) = map.get("yolo").and_then(Value::as_bool) {
             map.insert("yolo".to_string(), json!(yolo));
         } else {
@@ -2325,6 +2319,26 @@ fn sanitize_threads(raw: Option<&Vec<Value>>, workspace_ids: &HashSet<String>) -
                     .unwrap_or(false)
             ),
         );
+        match non_empty_string(map.get("projectId")) {
+            Some(project_id) if workspace_ids.contains(&project_id) => {
+                map.insert("projectId".to_string(), json!(project_id));
+            }
+            _ => {
+                map.remove("projectId");
+            }
+        }
+        match safe_id_from_value(map.get("sectionId")) {
+            Some(section_id) => {
+                map.insert("sectionId".to_string(), json!(section_id));
+            }
+            None => {
+                map.remove("sectionId");
+            }
+        }
+        map.insert(
+            "unread".to_string(),
+            json!(map.get("unread").and_then(Value::as_bool).unwrap_or(false)),
+        );
         let msg_count = map.get("messageCount").and_then(Value::as_u64).unwrap_or(0);
         let last_seq = map.get("lastEventSeq").and_then(Value::as_u64).unwrap_or(0);
         map.insert("messageCount".to_string(), json!(msg_count));
@@ -2362,7 +2376,7 @@ fn sanitize_desktop_settings(
         .and_then(Value::as_bool)
         .unwrap_or(defaults.quick_chat_shortcut_enabled);
     let shortcut_acc = quick_chat_obj
-        .and_then(|q| non_empty_string(q.get("shortcutAccelerator")))
+        .and_then(|q| stored_quick_chat_shortcut(q.get("shortcutAccelerator")))
         .unwrap_or_else(|| defaults.quick_chat_shortcut.clone());
     map.insert(
         "quickChat".to_string(),
@@ -2693,7 +2707,7 @@ fn core_desktop_settings_from_document(obj: &Map<String, Value>) -> DesktopSetti
             if let Some(v) = qc.get("shortcutEnabled").and_then(Value::as_bool) {
                 settings.quick_chat_shortcut_enabled = v;
             }
-            if let Some(v) = non_empty_string(qc.get("shortcutAccelerator")) {
+            if let Some(v) = stored_quick_chat_shortcut(qc.get("shortcutAccelerator")) {
                 settings.quick_chat_shortcut = v;
             }
         }
@@ -2809,13 +2823,6 @@ fn sync_lmstudio_hidden_models_into_document(doc: &mut Map<String, Value>, hidde
 const WORKSPACE_DEFAULT_KEY_PAIRS: &[(&str, &str)] = &[
     ("defaultAdvancedMemory", "advancedMemory"),
     ("defaultMemoryGenerationModel", "memoryGenerationModel"),
-    ("defaultSkillImprovementEnabled", "skillImprovementEnabled"),
-    ("defaultSkillImprovementModel", "skillImprovementModel"),
-    ("defaultSkillImprovementScope", "skillImprovementScope"),
-    (
-        "defaultSkillImprovementExcludedSkills",
-        "skillImprovementExcludedSkills",
-    ),
     ("defaultToolOutputOverflowChars", "toolOutputOverflowChars"),
     (
         "defaultWorkflowMaxConcurrentAgents",
@@ -2929,9 +2936,6 @@ pub(crate) fn core_workspace_from_value(value: &Value) -> Option<WorkspaceRecord
     if let Some(mcp) = map.get("defaultEnableMcp").and_then(Value::as_bool) {
         ws.default_enable_mcp = mcp;
     }
-    if let Some(backups) = map.get("defaultBackupsEnabled").and_then(Value::as_bool) {
-        ws.default_backups_enabled = backups;
-    }
 
     let mut defaults_map = map
         .get("defaults")
@@ -2996,6 +3000,9 @@ fn core_thread_from_value(value: &Value) -> Option<ThreadRecord> {
         legacy_transcript_id: safe_id_from_value(map.get("legacyTranscriptId")),
         pinned: map.get("pinned").and_then(Value::as_bool).unwrap_or(false),
         archived,
+        project_id: non_empty_string(map.get("projectId")),
+        section_id: safe_id_from_value(map.get("sectionId")),
+        unread: map.get("unread").and_then(Value::as_bool).unwrap_or(false),
         archived_at,
         draft: map.get("draft").and_then(Value::as_bool).unwrap_or(false),
         provider: non_empty_string(map.get("provider").or_else(|| map.get("modelProvider"))),
@@ -3013,6 +3020,12 @@ fn non_empty_env(env: &HashMap<String, String>, key: &str) -> Option<String> {
     env.get(key)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Reads the saved Quick Chat accelerator. A stored string is the user's choice, and a blank one
+/// means they cleared the shortcut; only a missing (or non-string) field means "use the default".
+fn stored_quick_chat_shortcut(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).map(|s| s.trim().to_string())
 }
 
 fn non_empty_string(value: Option<&Value>) -> Option<String> {
@@ -3441,6 +3454,75 @@ mod tests {
         assert_eq!(reloaded.task_creation_draft.title, "Dependency audit");
     }
 
+    /// Loads `state.json` into an `AppState` the way startup does, makes an unrelated change
+    /// that saves, and writes that save through the native worker's merge.
+    fn save_through_app_state_after_unrelated_change(
+        service: &PersistenceService,
+    ) -> (Value, PersistedDesktopState) {
+        use crate::actions::{Action, NativeCommand, ShellAction, SidebarSectionKey, StoreEvent};
+        use crate::state::AppState;
+
+        let loaded = service.load_core_state().unwrap();
+        let mut state = AppState::default();
+        state.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(loaded),
+            is_packaged: false,
+            system_dark: None,
+        });
+        state.dispatch(Action::Shell(ShellAction::ToggleSidebarSectionCollapsed(
+            SidebarSectionKey::Chats,
+        )));
+        let snapshot = state
+            .services
+            .emitted_native_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                NativeCommand::SavePersistedState(snap) => Some(snap.as_ref().clone()),
+                _ => None,
+            })
+            .expect("the unrelated change saves state");
+        let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+        (saved, service.load_core_state().unwrap())
+    }
+
+    #[test]
+    fn legacy_task_draft_survives_an_unrelated_save_through_app_state() {
+        let (_tmp, service) = task_draft_test_service("ws-a", legacy_full_task_draft("ws-a"));
+        let expected = TaskCreationDraftState {
+            workspace_id: "ws-a".to_string(),
+            title: "Dependency audit".to_string(),
+            objective: LEGACY_FULL_TASK_OBJECTIVE.to_string(),
+            idempotency_key: "legacy-key".to_string(),
+        };
+
+        let (saved, reloaded) = save_through_app_state_after_unrelated_change(&service);
+        assert_eq!(
+            saved["creationDrafts"]["task"]["objective"],
+            LEGACY_FULL_TASK_OBJECTIVE
+        );
+        assert_no_legacy_task_draft_keys(&saved);
+        assert!(
+            reloaded
+                .collapsed_sidebar_sections
+                .contains(&crate::actions::SidebarSectionKey::Chats),
+            "the unrelated change itself was saved"
+        );
+        assert_eq!(reloaded.task_creation_draft, expected);
+
+        // A second ordinary save keeps it too.
+        let (_, reloaded_again) = save_through_app_state_after_unrelated_change(&service);
+        assert_eq!(reloaded_again.task_creation_draft, expected);
+    }
+
+    #[test]
+    fn app_state_save_without_a_task_draft_stays_empty() {
+        let (_tmp, service) = task_draft_test_service("ws-a", json!({}));
+        let (saved, reloaded) = save_through_app_state_after_unrelated_change(&service);
+        assert!(reloaded.task_creation_draft.is_empty());
+        assert_eq!(saved["creationDrafts"]["task"]["objective"], "");
+    }
+
     #[test]
     fn discarded_legacy_task_draft_clears_its_old_sections_too() {
         let (_tmp, service) = task_draft_test_service("ws-a", legacy_full_task_draft("ws-a"));
@@ -3860,7 +3942,6 @@ mod tests {
         );
         ws.yolo = true;
         ws.default_enable_mcp = false;
-        ws.default_backups_enabled = true;
         ws.default_provider = Some("openai".to_string());
         ws.default_model = Some("gpt-5.4".to_string());
 
@@ -3868,9 +3949,9 @@ mod tests {
             workspaces: vec![ws.clone()],
             workspace_order: vec![ws.id.clone()],
             collapsed_sidebar_sections: vec![
-                SidebarSectionKey::Tasks,
+                SidebarSectionKey::Workspaces,
                 SidebarSectionKey::Chats,
-                SidebarSectionKey::Tasks,
+                SidebarSectionKey::Workspaces,
             ],
             active_workspace_id: Some(ws.id.clone()),
             ..PersistedDesktopState::default()
@@ -3880,13 +3961,12 @@ mod tests {
         let loaded = service.load_core_state().unwrap();
         assert_eq!(
             loaded.collapsed_sidebar_sections,
-            vec![SidebarSectionKey::Tasks, SidebarSectionKey::Chats]
+            vec![SidebarSectionKey::Workspaces, SidebarSectionKey::Chats]
         );
         assert_eq!(loaded.workspaces.len(), 1);
         let reloaded_ws = &loaded.workspaces[0];
         assert!(reloaded_ws.yolo);
         assert!(!reloaded_ws.default_enable_mcp);
-        assert!(reloaded_ws.default_backups_enabled);
         assert_eq!(reloaded_ws.default_provider.as_deref(), Some("openai"));
         assert_eq!(reloaded_ws.default_model.as_deref(), Some("gpt-5.4"));
 
@@ -4687,6 +4767,9 @@ mod tests {
             legacy_transcript_id: None,
             pinned: true,
             archived: false,
+            project_id: Some("ws-b".to_string()),
+            section_id: Some("section-beta".to_string()),
+            unread: true,
             archived_at: None,
             draft: false,
             provider: Some("anthropic".to_string()),
@@ -4707,6 +4790,9 @@ mod tests {
             legacy_transcript_id: None,
             pinned: false,
             archived: true,
+            project_id: None,
+            section_id: None,
+            unread: false,
             archived_at: Some(1_700_000_050_000),
             draft: false,
             provider: None,
@@ -4756,6 +4842,9 @@ mod tests {
         assert_eq!(threads_arr[0]["messageCount"], 7);
         assert_eq!(threads_arr[0]["status"], "disconnected");
         assert_eq!(threads_arr[0]["pinned"], true);
+        assert_eq!(threads_arr[0]["projectId"], "ws-b");
+        assert_eq!(threads_arr[0]["sectionId"], "section-beta");
+        assert_eq!(threads_arr[0]["unread"], true);
         assert!(threads_arr[0]["lastMessageAt"].is_string());
         assert!(threads_arr[0].get("updatedAt").is_none());
         assert_eq!(threads_arr[2]["id"], "th-task");
@@ -4883,6 +4972,75 @@ mod tests {
         assert_eq!(
             service.load_core_state().unwrap().settings.accent_palette,
             AccentPalette::default()
+        );
+    }
+
+    #[test]
+    fn quick_chat_shortcut_keeps_a_cleared_binding_and_defaults_only_when_missing() {
+        let tmp = tempdir().unwrap();
+        let user_data = tmp.path().join("Cowork");
+        let service = PersistenceService::new(user_data.clone(), None, true, None);
+        let saved_accelerator =
+            |doc: &Value| doc["desktopSettings"]["quickChat"]["shortcutAccelerator"].clone();
+
+        // A cleared binding is saved as cleared and still cleared after a restart.
+        let mut snapshot = PersistedDesktopState::default();
+        snapshot.settings.quick_chat_shortcut.clear();
+        let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+        assert_eq!(saved_accelerator(&saved), json!(""));
+        let restarted = PersistenceService::new(user_data.clone(), None, true, None);
+        assert_eq!(
+            saved_accelerator(&restarted.load_state_value().unwrap()),
+            json!("")
+        );
+        let reloaded = restarted.load_core_state().unwrap();
+        assert_eq!(reloaded.settings.quick_chat_shortcut, "");
+        assert!(reloaded.settings.quick_chat_shortcut_enabled);
+
+        // A custom binding round-trips unchanged.
+        snapshot.settings.quick_chat_shortcut = "Alt+Space".to_string();
+        let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+        assert_eq!(saved_accelerator(&saved), json!("Alt+Space"));
+        assert_eq!(
+            service
+                .load_core_state()
+                .unwrap()
+                .settings
+                .quick_chat_shortcut,
+            "Alt+Space"
+        );
+
+        // A settings file that never had the field (or the quickChat block) gets the default.
+        let default_accelerator = DesktopSettings::default().quick_chat_shortcut;
+        let mut legacy_doc = service.load_state_value().unwrap();
+        legacy_doc["desktopSettings"]["quickChat"]
+            .as_object_mut()
+            .unwrap()
+            .remove("shortcutAccelerator");
+        let saved_legacy = service.save_state_value(legacy_doc).unwrap();
+        assert_eq!(saved_accelerator(&saved_legacy), json!(default_accelerator));
+        assert_eq!(
+            service
+                .load_core_state()
+                .unwrap()
+                .settings
+                .quick_chat_shortcut,
+            default_accelerator
+        );
+
+        let mut no_block_doc = service.load_state_value().unwrap();
+        no_block_doc["desktopSettings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("quickChat");
+        service.save_state_value(no_block_doc).unwrap();
+        assert_eq!(
+            service
+                .load_core_state()
+                .unwrap()
+                .settings
+                .quick_chat_shortcut,
+            default_accelerator
         );
     }
 

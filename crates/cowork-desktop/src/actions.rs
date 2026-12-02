@@ -18,8 +18,8 @@ use crate::router::{NavigationSnapshot, SettingsPageId, ViewId};
 use crate::state::{
     AgentProfileUpsertInputWire, ConfirmDialogRequest, DesktopSettings, DiagnosticsBundleState,
     FilePreviewState, LmStudioStartModalState, NotificationTone, PersistedDesktopState,
-    PrivacyTelemetrySettings, ReasoningEffortValue, RemoteAccessState, SubagentProfile,
-    ThreadBusyPolicy, UpdaterState, WindowMode, WorkspaceFileEntry, WorkspaceRecord,
+    PrivacyTelemetrySettings, ReasoningEffortValue, SubagentProfile, ThreadBusyPolicy,
+    UpdaterState, WindowMode, WorkspaceFileEntry, WorkspaceRecord,
 };
 use crate::theme::{AccentPalette, ThemePreference};
 use crate::ws::{WsConnectionState, WsRpcError};
@@ -29,7 +29,6 @@ use crate::ws::{WsConnectionState, WsRpcError};
 #[serde(rename_all = "camelCase")]
 pub enum SidebarSectionKey {
     Pinned,
-    Tasks,
     Chats,
     Workspaces,
 }
@@ -49,7 +48,6 @@ pub enum Action {
     Navigate(NavAction),
     Shell(ShellAction),
     Chat(ChatAction),
-    Task(TaskAction),
     Settings(SettingsAction),
     Native(NativeAction),
 }
@@ -61,7 +59,6 @@ pub enum NavAction {
     OpenNewChat {
         workspace_id: Option<String>,
     },
-    OpenTask(String),
     OpenSettings(Option<SettingsPageId>),
     OpenSettingsIntent {
         page: SettingsPageId,
@@ -154,6 +151,25 @@ pub enum ChatAction {
         thread_id: String,
         pinned: bool,
     },
+    SetThreadUnread {
+        thread_id: String,
+        unread: bool,
+    },
+    MoveThreadToProject {
+        thread_id: String,
+        project_id: String,
+    },
+    SetThreadSection {
+        thread_id: String,
+        section_id: Option<String>,
+    },
+    CreateThreadSection {
+        thread_id: String,
+        name: String,
+    },
+    OpenThreadWindow {
+        thread_id: String,
+    },
     ArchiveThread(String),
     RestoreThread(String),
     DeleteThread(String),
@@ -241,35 +257,6 @@ pub enum ChatAction {
     StartLmStudioAndRetry {
         workspace_id: String,
         thread_id: String,
-    },
-    OpenCanvasDocument {
-        workspace_id: String,
-        path: String,
-    },
-    ReloadCanvasDocument,
-    UpdateCanvasDraft {
-        document_id: String,
-        generation: u64,
-        content: String,
-    },
-    SaveCanvasDocument,
-    SaveCanvasDocumentAs {
-        path: String,
-    },
-    CloseCanvasDocument,
-    ConfirmDiscardCanvasTransition,
-    CancelCanvasTransition,
-    SendCanvasEditPrompt {
-        prompt: String,
-    },
-    /// Collaborative Canvas edit request from the document footer. The reducer saves any
-    /// unsaved draft first and sends `text` only once that save succeeds.
-    SubmitCanvasEditRequest {
-        thread_id: String,
-        request: String,
-        text: String,
-        busy_policy: ThreadBusyPolicy,
-        references: Vec<TurnReference>,
     },
 }
 
@@ -395,22 +382,6 @@ pub enum SettingsAction {
     ListArchivedThreads {
         workspace_id: String,
     },
-    ListBackups {
-        workspace_id: String,
-    },
-    RestoreBackup {
-        workspace_id: String,
-        backup_id: String,
-    },
-    RestoreBackupCheckpoint {
-        workspace_id: String,
-        target_session_id: String,
-        checkpoint_id: Option<String>,
-    },
-    ForgetTrustedPhone {
-        phone_id: String,
-    },
-    RevokeAllTrustedPhones,
     ExportDiagnosticsBundle,
     OpenLogsFolder,
     RevealDiagnosticsBundle {
@@ -531,16 +502,6 @@ pub enum SettingsAction {
         workspace_id: String,
         id: String,
     },
-    RefreshSkillImprovementStatus {
-        workspace_id: String,
-    },
-    RunSkillImprovement {
-        workspace_id: String,
-    },
-    RestoreSkillImprovement {
-        workspace_id: String,
-        skill_name: String,
-    },
     RefreshPluginsAndSkills {
         workspace_id: String,
     },
@@ -620,36 +581,6 @@ pub enum SettingsAction {
         enabled: bool,
     },
     DismissSettingsMutationError,
-    CreateBackup {
-        workspace_id: String,
-        target_session_id: String,
-    },
-    InspectBackup {
-        workspace_id: String,
-        target_session_id: String,
-        checkpoint_id: String,
-    },
-    DeleteBackup {
-        workspace_id: String,
-        target_session_id: String,
-        checkpoint_id: String,
-    },
-    DeleteBackupEntry {
-        workspace_id: String,
-        target_session_id: String,
-    },
-    PreviewConversationImport,
-    ExecuteConversationImport,
-    SetRemoteAccessEnabled(bool),
-    RotateRemoteAccessSession,
-    RefreshRemoteAccess,
-    /// Flips one permission on a paired phone. Only `key` is sent to the server, so a
-    /// toggle never re-sends (and re-grants) permissions it did not touch.
-    SetTrustedPhonePermission {
-        phone_id: String,
-        key: String,
-        enabled: bool,
-    },
     UpdatePrivacyTelemetry(PrivacyTelemetrySettings),
     RefreshTelemetryStatus,
     DownloadUpdate,
@@ -701,128 +632,11 @@ pub enum NativeAction {
     OpenExternalUrl(String),
     RevealInOs(String),
     OpenInDefaultApp(String),
-    OpenArtifactPreview {
-        version_id: String,
-        filename: String,
-        mime_type: String,
-        data_url: String,
-    },
     TrashPath(String),
     RenameWorkspaceEntry {
         workspace_id: String,
         path: String,
         new_name: String,
-    },
-}
-
-/// Answer entry for `task/questions/resolve` (`questionId` + either `optionId` or `text`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskQuestionAnswerParam {
-    pub question_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub option_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-}
-
-/// Interactive task mode actions dispatched to `task/*` JSON-RPC methods.
-#[derive(Clone, Debug)]
-pub enum TaskAction {
-    ListTasks {
-        workspace_id: String,
-    },
-    ReadTask {
-        workspace_id: String,
-        task_id: String,
-    },
-    CreateTask {
-        workspace_id: String,
-        title: String,
-        objective: String,
-        context: Option<String>,
-        review_required: Option<bool>,
-        provider: Option<String>,
-        model: Option<String>,
-        idempotency_key: Option<String>,
-        requirements: Vec<Value>,
-        work_items: Vec<Value>,
-    },
-    UpdateBrief {
-        workspace_id: String,
-        task_id: String,
-        expected_revision: i64,
-        title: Option<String>,
-        objective: Option<String>,
-    },
-    ResolveQuestions {
-        workspace_id: String,
-        task_id: String,
-        expected_revision: i64,
-        answers: Vec<TaskQuestionAnswerParam>,
-    },
-    ReadArtifact {
-        workspace_id: String,
-        task_id: String,
-        artifact_id: String,
-    },
-    PreviewArtifactVersion {
-        workspace_id: String,
-        task_id: String,
-        artifact_id: String,
-        version_id: String,
-    },
-    AcceptArtifactVersion {
-        workspace_id: String,
-        task_id: String,
-        artifact_id: String,
-        version_id: Option<String>,
-        expected_revision: i64,
-    },
-    RestoreArtifactVersion {
-        workspace_id: String,
-        task_id: String,
-        artifact_id: String,
-        version_id: String,
-        expected_revision: i64,
-        change_summary: Option<String>,
-    },
-    CreateTaskThread {
-        workspace_id: String,
-        task_id: String,
-        expected_revision: i64,
-        title: String,
-        work_item_id: Option<String>,
-        provider: Option<String>,
-        model: Option<String>,
-    },
-    AcceptTask {
-        workspace_id: String,
-        task_id: String,
-        expected_revision: i64,
-    },
-    RequestChanges {
-        workspace_id: String,
-        task_id: String,
-        expected_revision: i64,
-        feedback: String,
-    },
-    CancelTask {
-        workspace_id: String,
-        task_id: String,
-        expected_revision: i64,
-        reason: Option<String>,
-    },
-    ReopenTask {
-        workspace_id: String,
-        task_id: String,
-        expected_revision: i64,
-        reason: Option<String>,
-    },
-    RetryTask {
-        workspace_id: String,
-        task_id: String,
-        expected_revision: i64,
     },
 }
 
@@ -868,7 +682,6 @@ pub enum NativeCommand {
         workspace_id: String,
     },
     SavePersistedState(Box<PersistedDesktopState>),
-    LoadImportedWorkspaces(Vec<String>),
     PickFolder {
         request_id: String,
     },
@@ -921,25 +734,8 @@ pub enum NativeCommand {
         path: String,
         confirmed: bool,
     },
-    OpenArtifactPreview {
-        version_id: String,
-        filename: String,
-        mime_type: String,
-        data_url: String,
-    },
     TrashPath(String),
     CopyText(String),
-    SetRemoteAccessEnabled(bool),
-    RotateRemoteAccessSession,
-    RefreshRemoteAccessTrustedDevices,
-    /// One-key permission patch for a paired phone, applied in dispatch order.
-    SetTrustedPhonePermission {
-        phone_id: String,
-        key: String,
-        enabled: bool,
-    },
-    ForgetTrustedPhone(String),
-    RevokeAllTrustedPhones,
     RefreshTelemetryStatus,
     DownloadUpdate,
     ShowDesktopNotification {
@@ -1015,7 +811,6 @@ pub enum StoreEvent {
         result: Result<ComposerInlineReadOutcome, String>,
     },
     WorkspaceAdded(WorkspaceRecord),
-    ImportedWorkspacesLoaded(Vec<WorkspaceRecord>),
     WorkspaceFilesListed {
         workspace_id: String,
         dir: String,
@@ -1085,7 +880,6 @@ pub enum StoreEvent {
     },
     DiagnosticsBundleUpdated(Option<DiagnosticsBundleState>),
     UpdaterChanged(UpdaterState),
-    RemoteAccessChanged(RemoteAccessState),
     TelemetryStatusChanged(Value),
     QuickChatShortcutStatus {
         error: Option<String>,

@@ -1,0 +1,35 @@
+// bwrap re-executes the current binary as `__sandbox-exec --linux-seccomp`; dispatch it pre-libtest.
+cowork_sandbox::install_sandbox_exec_test_hook!();
+
+mod attachment_model_capability_gating;
+mod attachment_upload_path_safety;
+mod attachment_uploaded_file_confinement;
+mod child_legacy_transcript_hydration_tests;
+mod child_model_lmstudio_connected_check;
+mod child_model_ref_parent_provider_fallback;
+mod child_reasoning_effort_inheritance;
+mod child_turn_partial_results_tests;
+mod codemode_and_workflow_harness_tests;
+mod codex_native_approval_policy_tests;
+mod codex_native_steer_content_tests;
+mod idempotency_references_and_memory_model_tests;
+mod interaction_reply_parsing_tests;
+mod marketplace_registry_ts_compat;
+mod memory_generator_batching_tests;
+mod memory_generator_note_identity_tests;
+mod memory_generator_storage_failure_tests;
+mod model_call_retry_budget_tests;
+mod plugin_install_path_safety;
+mod plugin_legacy_install_metadata;
+mod plugin_multiple_skills_dirs;
+mod plugin_reference_catalog_resolution;
+mod project_instructions_tests;
+mod remote_extension_source_refs;
+mod scoped_child_readonly_and_review_timeout_tests;
+mod skill_installation_update_copy_tests;
+mod skills_plugins_marketplaces_and_watcher_tests;
+mod steer_admission_race_tests;
+mod subagent_wait_ready_ids_tests;
+mod subagents_profiles_and_routing_tests;
+mod tool_output_overflow_threshold_tests;
+mod turn_runner_integration_tests;

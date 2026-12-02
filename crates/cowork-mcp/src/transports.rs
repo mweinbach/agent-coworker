@@ -17,7 +17,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 use url::Url;
 
-use crate::client::{ClientHandler, ConnectOptions, McpConnection};
+use crate::client::{ClientHandler, ConnectOptions, ListedTool, McpConnection};
 use crate::oauth::refresh_oauth_access_token;
 use crate::protocol::{METHOD_NOT_FOUND, RpcError};
 use crate::registry::resolve_target_mcp_server;
@@ -1089,6 +1089,12 @@ struct StreamableHttpTransport {
     modern: AtomicBool,
     /// The legacy server stream found the session gone: the cache reconnects.
     session_lost: Arc<AtomicBool>,
+    /// The legacy server stream could not be reopened and was given up on. Requests may still
+    /// work, but server notifications (a changed tool list among them) no longer arrive, so the
+    /// connection is unhealthy and the cache replaces it.
+    server_stream_lost: Arc<AtomicBool>,
+    /// Base delay between attempts to reopen the legacy server stream, in milliseconds.
+    server_stream_retry_base_ms: AtomicU64,
     request_timeout: Duration,
     sink: Arc<dyn ServerMessageSink>,
     stream_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1106,6 +1112,10 @@ impl Drop for StreamableHttpTransport {
 enum ServerStreamEnd {
     /// The server has no GET stream (`405`, or any other refusal): stop trying.
     Unsupported,
+    /// `401`/`403`. On the first attempt the server simply does not offer us the stream; after
+    /// the stream has been open, the credentials it was opened with (an expired OAuth token,
+    /// say) stopped working.
+    Unauthorized,
     /// `404` for our session: the session is gone.
     SessionExpired,
     /// The stream ended or broke after opening: reconnect (resuming with `Last-Event-ID`).
@@ -1116,6 +1126,8 @@ enum ServerStreamEnd {
 
 /// Most consecutive failed attempts to (re)open the legacy GET server stream.
 const MAX_SERVER_STREAM_FAILURES: u32 = 5;
+/// Base delay between those attempts; it doubles per failure, up to sixteen times.
+const SERVER_STREAM_RETRY_BASE_MS: u64 = 500;
 
 impl StreamableHttpTransport {
     #[cfg(test)]
@@ -1159,6 +1171,8 @@ impl StreamableHttpTransport {
             closed: AtomicBool::new(false),
             modern: AtomicBool::new(false),
             session_lost: Arc::new(AtomicBool::new(false)),
+            server_stream_lost: Arc::new(AtomicBool::new(false)),
+            server_stream_retry_base_ms: AtomicU64::new(SERVER_STREAM_RETRY_BASE_MS),
             request_timeout: timeouts.request,
             sink,
             stream_task: Mutex::new(None),
@@ -1341,10 +1355,12 @@ impl StreamableHttpTransport {
             s if s.is_success() => {}
             StatusCode::NOT_FOUND => return ServerStreamEnd::SessionExpired,
             StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED
             | StatusCode::BAD_REQUEST
-            | StatusCode::NOT_ACCEPTABLE
-            | StatusCode::UNAUTHORIZED
-            | StatusCode::FORBIDDEN => return ServerStreamEnd::Unsupported,
+            | StatusCode::NOT_ACCEPTABLE => return ServerStreamEnd::Unsupported,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return ServerStreamEnd::Unauthorized;
+            }
             _ => return ServerStreamEnd::Failed,
         }
         let mut stream = resp.bytes_stream().eventsource();
@@ -1459,20 +1475,40 @@ impl RpcTransport for StreamableHttpTransport {
         }
         let weak = Arc::downgrade(&self);
         let session_lost = Arc::clone(&self.session_lost);
+        let stream_lost = Arc::clone(&self.server_stream_lost);
+        let retry_base_ms = self.server_stream_retry_base_ms.load(Ordering::SeqCst);
         let task = tokio::spawn(async move {
             let mut last_event_id = None;
             let mut failures = 0u32;
+            let mut opened = false;
             loop {
                 match Self::server_stream_once(&weak, &mut last_event_id).await {
                     ServerStreamEnd::Unsupported => break,
+                    ServerStreamEnd::Unauthorized => {
+                        // Refused from the start: the server does not offer us the stream, and
+                        // the connection is fine without it. Refused only on reopening: the
+                        // credentials expired, and notifications stop for good. Replacing the
+                        // connection refreshes them through the handshake's POSTs, and a server
+                        // that keeps refusing then lands in the first case, so this cannot loop.
+                        if opened {
+                            stream_lost.store(true, Ordering::SeqCst);
+                        }
+                        break;
+                    }
                     ServerStreamEnd::SessionExpired => {
                         session_lost.store(true, Ordering::SeqCst);
                         break;
                     }
-                    ServerStreamEnd::Ended => failures = 0,
+                    ServerStreamEnd::Ended => {
+                        opened = true;
+                        failures = 0;
+                    }
                     ServerStreamEnd::Failed => {
                         failures += 1;
                         if failures > MAX_SERVER_STREAM_FAILURES {
+                            // Giving up silently would leave a connection that still answers
+                            // requests but never hears a notification again.
+                            stream_lost.store(true, Ordering::SeqCst);
                             break;
                         }
                     }
@@ -1481,7 +1517,7 @@ impl RpcTransport for StreamableHttpTransport {
                     Some(this) if !this.closed.load(Ordering::SeqCst) => {}
                     _ => break,
                 }
-                tokio::time::sleep(Duration::from_millis(500 << failures.min(4))).await;
+                tokio::time::sleep(Duration::from_millis(retry_base_ms << failures.min(4))).await;
             }
         });
         *self.stream_task.lock() = Some(task);
@@ -1509,7 +1545,9 @@ impl RpcTransport for StreamableHttpTransport {
     }
 
     fn is_healthy(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst) && !self.session_lost.load(Ordering::SeqCst)
+        !self.closed.load(Ordering::SeqCst)
+            && !self.session_lost.load(Ordering::SeqCst)
+            && !self.server_stream_lost.load(Ordering::SeqCst)
     }
 }
 
@@ -1520,7 +1558,7 @@ impl RpcTransport for StreamableHttpTransport {
 pub(crate) struct ServerConnectionBundle {
     pub server_name: String,
     pub invoker: Arc<dyn McpToolInvoker>,
-    pub raw_tools: Vec<(String, String, Value)>,
+    pub raw_tools: Vec<ListedTool>,
 }
 
 pub(crate) async fn connect_single_server_with_retries(
@@ -1617,12 +1655,10 @@ async fn connect_and_list_once(
     .await?;
     let raw_tools = listed
         .into_iter()
-        .map(|tool| {
-            (
-                tool.name,
-                truncate_mcp_description(&tool.description),
-                normalize_mcp_json_schema(&tool.input_schema, true),
-            )
+        .map(|mut tool| {
+            tool.description = truncate_mcp_description(&tool.description);
+            tool.input_schema = normalize_mcp_json_schema(&tool.input_schema, true);
+            tool
         })
         .collect();
     Ok(ServerConnectionBundle {
@@ -1638,8 +1674,8 @@ pub(crate) fn assign_collision_safe_tool_names(
     let mut used = BTreeSet::new();
     let mut out = Vec::new();
     for bundle in bundles {
-        for (raw_name, description, schema) in &bundle.raw_tools {
-            let base = build_mcp_tool_name(&bundle.server_name, raw_name);
+        for tool in &bundle.raw_tools {
+            let base = build_mcp_tool_name(&bundle.server_name, &tool.name);
             let mut candidate = base.clone();
             let mut suffix = 2usize;
             while !used.insert(candidate.clone()) {
@@ -1649,9 +1685,12 @@ pub(crate) fn assign_collision_safe_tool_names(
             out.push(LoadedMcpTool {
                 qualified_name: candidate,
                 server_name: bundle.server_name.clone(),
-                raw_tool_name: raw_name.clone(),
-                description: description.clone(),
-                input_schema: schema.clone(),
+                raw_tool_name: tool.name.clone(),
+                title: tool.title.clone(),
+                description: tool.description.clone(),
+                input_schema: tool.input_schema.clone(),
+                output_schema: tool.output_schema.clone(),
+                annotations: tool.annotations.clone(),
                 invoker: Arc::clone(&bundle.invoker),
             });
         }
@@ -1764,12 +1803,12 @@ pub async fn validate_mcp_server_with_env(
             let tools: Vec<McpValidatedToolSummary> = bundle
                 .raw_tools
                 .iter()
-                .map(|(n, desc, _)| McpValidatedToolSummary {
-                    name: n.clone(),
-                    description: if desc.is_empty() {
+                .map(|tool| McpValidatedToolSummary {
+                    name: tool.name.clone(),
+                    description: if tool.description.is_empty() {
                         None
                     } else {
-                        Some(desc.clone())
+                        Some(tool.description.clone())
                     },
                 })
                 .collect();

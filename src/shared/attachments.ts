@@ -25,15 +25,6 @@ export function getAttachmentUploadByteLengthValidationMessage(
   return null;
 }
 
-function getAttachmentTotalBase64Size(
-  attachments?: readonly Pick<{ contentBase64: string }, "contentBase64">[],
-): number {
-  if (!attachments || attachments.length === 0) {
-    return 0;
-  }
-  return attachments.reduce((total, attachment) => total + attachment.contentBase64.length, 0);
-}
-
 function formatAttachmentDisplayText(fileNames: readonly string[]): string {
   const visibleNames = fileNames.map((name) => name.trim()).filter((name) => name.length > 0);
   if (visibleNames.length === 0) {

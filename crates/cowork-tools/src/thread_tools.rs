@@ -171,9 +171,6 @@ const TURN_STARTING_THREAD_ACTIONS: &[&str] =
 /// `workspace-write` + network) sandbox and `read_thread` returns its result, escaping this
 /// session's floor.
 pub fn thread_action_denial(ctx: &ToolExecutionContext, action: &str) -> Option<String> {
-    if ctx.in_task_context {
-        return Some("Thread management tools are unavailable inside a task.".to_owned());
-    }
     if ctx.target_paths.as_ref().is_some_and(|t| !t.is_empty()) {
         return Some(
             "Thread management tools are unavailable to path-scoped (targetPaths) sessions."

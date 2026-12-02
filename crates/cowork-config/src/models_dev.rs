@@ -11,7 +11,9 @@
 //!    (`cowork_providers::models_dev_refresh`), trims it to the same shape, validates it, writes
 //!    `~/.cowork/cache/models-dev.json` and [`install_models_dev_catalog`]s it. A refreshed cache
 //!    is only accepted when it is newer than the bundled snapshot and not suspiciously smaller.
-//!    `COWORK_MODELS_DEV_REFRESH=0` turns the network refresh off.
+//!    Every server start (binary or embedded, e.g. the CLI) installs that cache from its own
+//!    home before resolving models ([`ensure_models_dev_cache_loaded`]); only the binary
+//!    downloads. `COWORK_MODELS_DEV_REFRESH=0` turns the network refresh off.
 //!
 //! Local `config/models/<provider>/*.json` overlays (see [`crate::models`]) always win over
 //! models.dev values, and everything read here is clamped by [`ModelsDevSnapshot::sanitize`].
@@ -60,10 +62,43 @@ pub struct ModelsDevSnapshot {
     pub providers: BTreeMap<String, ModelsDevProviderModels>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelsDevProviderModels {
     #[serde(default)]
     pub models: BTreeMap<String, ModelsDevModel>,
+    /// Precomputed `id.to_ascii_lowercase() -> canonical id` index for O(1) case-insensitive lookup.
+    #[serde(skip)]
+    lowercase_index: HashMap<String, String>,
+}
+
+impl PartialEq for ModelsDevProviderModels {
+    fn eq(&self, other: &Self) -> bool {
+        self.models == other.models
+    }
+}
+
+impl ModelsDevProviderModels {
+    fn rebuild_lowercase_index(&mut self) {
+        self.lowercase_index.clear();
+        self.lowercase_index.reserve(self.models.len());
+        for id in self.models.keys() {
+            self.lowercase_index
+                .entry(id.to_ascii_lowercase())
+                .or_insert_with(|| id.clone());
+        }
+    }
+
+    fn find_model(&self, id: &str) -> Option<&ModelsDevModel> {
+        self.models.get(id).or_else(|| {
+            if !self.lowercase_index.is_empty() {
+                self.lowercase_index
+                    .get(&id.to_ascii_lowercase())
+                    .and_then(|canonical| self.models.get(canonical))
+            } else {
+                self.models.values().find(|m| m.id.eq_ignore_ascii_case(id))
+            }
+        })
+    }
 }
 
 /// One models.dev model, limited to the fields the catalog layer reads (models.dev field names).
@@ -282,6 +317,7 @@ impl ModelsDevSnapshot {
                 .filter_map(ModelsDevModel::sanitize)
                 .map(|m| (m.id.clone(), m))
                 .collect();
+            provider.rebuild_lowercase_index();
         }
         self
     }
@@ -303,16 +339,13 @@ impl ModelsDevSnapshot {
     /// Looks `model_id` up for `provider`: exact key, then case-insensitive id, then (Bedrock)
     /// without a cross-region inference-profile prefix.
     pub fn model(&self, provider: ProviderName, model_id: &str) -> Option<&ModelsDevModel> {
-        let models = self.provider_models(provider)?;
+        let mapping = provider.spec().models_dev.as_ref()?;
+        let provider_models = self.providers.get(&mapping.provider)?;
         let trimmed = model_id.trim();
         if trimmed.is_empty() {
             return None;
         }
-        let lookup = |id: &str| {
-            models
-                .get(id)
-                .or_else(|| models.values().find(|m| m.id.eq_ignore_ascii_case(id)))
-        };
+        let lookup = |id: &str| provider_models.find_model(id);
         lookup(trimmed).or_else(|| {
             if provider != ProviderName::Bedrock {
                 return None;
@@ -591,9 +624,12 @@ pub fn install_models_dev_catalog(snapshot: ModelsDevSnapshot) -> Result<(), Mod
 
 /// Restores the bundled snapshot (tests).
 pub fn reset_models_dev_catalog() {
-    let mut active = ACTIVE.write();
-    *active = Arc::clone(&BUNDLED);
-    GENERATION.fetch_add(1, Ordering::AcqRel);
+    {
+        let mut active = ACTIVE.write();
+        *active = Arc::clone(&BUNDLED);
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+    LOADED_CACHES.lock().clear();
 }
 
 /// Trims a raw `https://models.dev/api.json` payload to the mapped providers and catalog fields.
@@ -618,7 +654,13 @@ pub fn parse_models_dev_api(
             .filter_map(|m| serde_json::from_value::<ModelsDevModel>(m.clone()).ok())
             .map(|m| (m.id.clone(), m))
             .collect();
-        providers.insert(provider_id, ModelsDevProviderModels { models });
+        providers.insert(
+            provider_id,
+            ModelsDevProviderModels {
+                models,
+                lowercase_index: HashMap::new(),
+            },
+        );
     }
     Ok(ModelsDevSnapshot {
         source: MODELS_DEV_API_URL.to_owned(),
@@ -655,6 +697,30 @@ pub fn write_models_dev_cache_sync(
 /// Loads the cached refresh into the active catalog when it is valid and newer than the bundle.
 pub fn load_models_dev_cache(paths: &AiCoworkerPaths) -> bool {
     read_models_dev_cache_sync(paths).is_some_and(|cache| install_models_dev_catalog(cache).is_ok())
+}
+
+/// Cache files [`ensure_models_dev_cache_loaded`] already read, with the `(mtime, len)` seen.
+static LOADED_CACHES: LazyLock<parking_lot::Mutex<HashMap<PathBuf, CacheStamp>>> =
+    LazyLock::new(Default::default);
+type CacheStamp = (Option<std::time::SystemTime>, u64);
+
+/// Server startup: installs the on-disk refresh cache under `paths` (no network) once per file
+/// version. A missing, invalid or not-newer cache is ignored, so an older cache never replaces a
+/// newer catalog already in effect; repeat calls for an unchanged file cost one `stat`.
+/// Returns whether this call installed a catalog.
+pub fn ensure_models_dev_cache_loaded(paths: &AiCoworkerPaths) -> bool {
+    let path = models_dev_cache_path(paths);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    let stamp = (meta.modified().ok(), meta.len());
+    // Held across the load so a concurrent start of the same home waits for the install.
+    let mut loaded = LOADED_CACHES.lock();
+    if loaded.get(&path) == Some(&stamp) {
+        return false;
+    }
+    loaded.insert(path, stamp);
+    load_models_dev_cache(paths)
 }
 
 /// Whether `snapshot` was fetched less than [`MODELS_DEV_CACHE_TTL_MS`] before `now_ms`.
@@ -777,9 +843,13 @@ mod tests {
             "anthropic.claude-z".to_owned(),
             model(serde_json::json!({"id": "anthropic.claude-z", "name": "Claude Z"})),
         );
-        snapshot
-            .providers
-            .insert("amazon-bedrock".into(), ModelsDevProviderModels { models });
+        snapshot.providers.insert(
+            "amazon-bedrock".into(),
+            ModelsDevProviderModels {
+                models,
+                ..Default::default()
+            },
+        );
         assert!(
             snapshot
                 .model(ProviderName::Bedrock, "us.anthropic.claude-z")
@@ -830,5 +900,43 @@ mod tests {
         assert!(!is_models_dev_refresh_disabled(&env));
         env.insert(MODELS_DEV_REFRESH_ENV.into(), "off".into());
         assert!(is_models_dev_refresh_disabled(&env));
+    }
+    #[test]
+    fn sanitized_snapshot_builds_lowercase_index_for_case_insensitive_lookup() {
+        let mut snapshot = ModelsDevSnapshot::default();
+        let mut models = BTreeMap::new();
+        models.insert(
+            "MiniMax-M3".to_owned(),
+            model(serde_json::json!({"id": "MiniMax-M3", "name": "MiniMax M3"})),
+        );
+        snapshot.providers.insert(
+            "minimax".into(),
+            ModelsDevProviderModels {
+                models,
+                ..Default::default()
+            },
+        );
+        let sanitized = snapshot.sanitize();
+        let provider_models = sanitized.providers.get("minimax").unwrap();
+        assert_eq!(
+            provider_models
+                .lowercase_index
+                .get("minimax-m3")
+                .map(String::as_str),
+            Some("MiniMax-M3")
+        );
+        assert_eq!(
+            sanitized
+                .model(ProviderName::Minimax, "MINIMAX-M3")
+                .map(|m| m.id.as_str()),
+            Some("MiniMax-M3")
+        );
+        assert_eq!(
+            sanitized
+                .model(ProviderName::Minimax, "minimax-m3")
+                .map(|m| m.id.as_str()),
+            Some("MiniMax-M3")
+        );
+        assert!(sanitized.model(ProviderName::Minimax, "unknown").is_none());
     }
 }

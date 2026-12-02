@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use cowork_config::{AgentConfig, ProviderName, SandboxConfig, SandboxMode, UserProfile};
+use cowork_config::{
+    AgentConfig, ProviderName, SandboxConfig, SandboxMode, ToolCallingConfig, UserProfile,
+};
 use cowork_inference::{
     CanonicalMessage, MessageRole, SessionCostTracker, SessionUsageSnapshot, TurnUsage,
     migrate_stored_message,
@@ -161,6 +163,7 @@ pub struct AgentSpawnRequest {
 #[derive(Debug, Clone)]
 pub struct ChildTurnInput {
     pub agent_id: String,
+    pub tool_calling: ToolCallingConfig,
     pub parent_session_id: String,
     pub prompt: String,
     pub role: String,
@@ -401,8 +404,6 @@ impl Drop for SpawnReservation {
 pub type ParentSnapshotProvider =
     Arc<dyn Fn() -> (Vec<CanonicalMessage>, Vec<Value>, Option<Value>) + Send + Sync>;
 
-pub type ParentTaskLockChecker = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
-
 pub struct AgentControl {
     cfg: AgentControlConfig,
     state: Arc<Mutex<ParentSlotTracker>>,
@@ -410,7 +411,6 @@ pub struct AgentControl {
     executor: Arc<dyn ChildTurnExecutor>,
     event_sink: AgentEventSink,
     parent_snapshot_provider: Mutex<Option<ParentSnapshotProvider>>,
-    task_lock_checker: Mutex<Option<ParentTaskLockChecker>>,
     /// Current parent config (seeded from `cfg.agent_config`); replaced when the parent
     /// session's effective config changes, e.g. child model routing set per session.
     agent_config: Mutex<Arc<AgentConfig>>,
@@ -575,7 +575,6 @@ impl AgentControl {
             executor,
             event_sink,
             parent_snapshot_provider: Mutex::new(None),
-            task_lock_checker: Mutex::new(None),
         }
     }
 
@@ -597,22 +596,6 @@ impl AgentControl {
         *self.parent_snapshot_provider.lock() = Some(Arc::new(provider));
     }
 
-    pub fn set_task_lock_checker<F>(&self, checker: F)
-    where
-        F: Fn(&str) -> Option<String> + Send + Sync + 'static,
-    {
-        *self.task_lock_checker.lock() = Some(Arc::new(checker));
-    }
-
-    fn ensure_not_task_locked(&self) -> Result<(), String> {
-        if let Some(checker) = self.task_lock_checker.lock().clone()
-            && let Some(msg) = checker(&self.cfg.parent_session_id)
-        {
-            return Err(msg);
-        }
-        Ok(())
-    }
-
     /// Synchronously enforces `MAX_SPAWN_DEPTH = 1` AND reserves an active child slot (`<= 16`)
     /// BEFORE the first `.await` so concurrent spawns can never race past 16!
     pub async fn spawn(
@@ -622,7 +605,6 @@ impl AgentControl {
         parent_todos: &[Value],
         parent_harness_context: Option<&Value>,
     ) -> Result<PersistentAgentSummary, String> {
-        self.ensure_not_task_locked()?;
         let child_depth = self.cfg.parent_depth + 1;
         if child_depth > MAX_SPAWN_DEPTH {
             return Err(format!(
@@ -944,8 +926,17 @@ impl AgentControl {
                     if let Some(stored) = &stored {
                         refresh_child_from_stored_row(entry, stored);
                     }
+                    let mut tool_calling = agent_cfg.tool_calling.clone();
+                    if let Some(po) = stored
+                        .as_ref()
+                        .and_then(|row| row.provider_options.as_ref())
+                        .and_then(Value::as_object)
+                    {
+                        tool_calling.apply_session_provider_options(po);
+                    }
                     ChildTurnInput {
                         agent_id: agent_id.clone(),
+                        tool_calling,
                         parent_session_id: parent_id.clone(),
                         prompt,
                         role: entry.summary.role.clone(),
@@ -1118,7 +1109,6 @@ impl AgentControl {
         // outside the state lock once the child looks idle and re-validated under it.
         let mut reservation: Option<ChildTurnReservation> = None;
         let (summary, tok, finished, held_reservation) = loop {
-            self.ensure_not_task_locked()?;
             let previous = {
                 let mut guard = self.state.lock();
                 let at_capacity =
@@ -1387,9 +1377,6 @@ impl AgentControl {
             Arc::clone(&entry.lifecycle_lock)
         };
         let _transition = lifecycle_lock.lock().await;
-        if status == SessionPersistenceStatus::Active {
-            self.ensure_not_task_locked()?;
-        }
         let finished = {
             let mut guard = self.state.lock();
             let entry = guard.children.get_mut(agent_id).ok_or_else(missing)?;
@@ -1410,9 +1397,6 @@ impl AgentControl {
         };
         if let Some(finished) = finished {
             finished.cancelled().await;
-        }
-        if status == SessionPersistenceStatus::Active {
-            self.ensure_not_task_locked()?;
         }
 
         let (summary, mutation) = {

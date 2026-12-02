@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use cowork_protocol::{JsonRpcLiteError, error_codes};
+use cowork_protocol::{JsonRpcLiteError, SessionLogNotification, error_codes};
 use cowork_tools::{
     ASK_SKIP_TOKEN, ApprovalDecisionRequest, ApprovalHandler, StructuredUserQuestion,
 };
@@ -386,16 +386,12 @@ impl InteractionManager {
                     PromptKind::Approval => "; denying",
                     PromptKind::Ask => "",
                 };
-                self.sink.send_notification(
-                    "cowork/log",
-                    json!({
-                        "type": "log",
-                        "sessionId": self.thread_id,
-                        "line": format!(
-                            "[warn] {label} {request_id} timed out without a response{suffix}"
-                        ),
-                    }),
+                let log = SessionLogNotification::warn(
+                    self.thread_id.clone(),
+                    format!("[warn] {label} {request_id} timed out without a response{suffix}"),
                 );
+                self.sink
+                    .send_notification("cowork/log", log.to_json_value());
                 T::timed_out()
             }
         }

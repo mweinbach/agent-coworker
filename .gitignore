@@ -16,7 +16,6 @@ coverage/
 *.tsbuildinfo.*
 .tsbuildinfo-*
 *.tgz
-/apps/mobile/dist-export/
 
 # Tooling & runtime caches
 .turbo/

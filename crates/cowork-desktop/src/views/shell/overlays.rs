@@ -18,7 +18,7 @@ use crate::views::base::{
     EmptyState, FilledInput, MenuRow, Tone, Trailing, danger_button, dialog_sheet, ghost_button,
     hairline, menu_section_label, primary_button, secondary_button,
 };
-use crate::views::chat::components::{status_badge_for, status_presentation};
+use crate::views::chat::components::status_badge_for;
 
 pub(crate) use super::onboarding::is_onboarding_visible;
 use super::{helpers, icons, onboarding, palette};
@@ -89,6 +89,7 @@ pub fn build_overlays(
         &mut subview_overlays,
     );
     push_delete_thread_confirm_dialog(s, k, t, &mut subview_overlays);
+    push_new_thread_section_dialog(s, k, t, &mut subview_overlays);
     push_trash_entry_confirm_dialog(s, k, t, &mut subview_overlays);
     push_workflow_run_detail_dialog(s, k, t, &mut subview_overlays);
 
@@ -513,42 +514,6 @@ pub(crate) fn collect_search_overlay_items(s: &AppState) -> Vec<SearchOverlayIte
         });
     }
 
-    if helpers::tasks_feature_enabled(s) {
-        let mut task_count = 0usize;
-        for sum in &s.tasks {
-            if let Some(wid) = ws_filter
-                && sum.workspace_id != wid
-            {
-                continue;
-            }
-            let matches = query.is_empty()
-                || helpers::contains_case_insensitive(&sum.title, &query)
-                || helpers::contains_case_insensitive(&sum.objective, &query)
-                || helpers::contains_case_insensitive(&sum.status, &query);
-            if !matches {
-                continue;
-            }
-            let ws_name = ws_names
-                .get(sum.workspace_id.as_str())
-                .copied()
-                .unwrap_or("Workspace");
-            let status = status_presentation(&sum.status);
-            items.push(SearchOverlayItem {
-                key: format!("sr-task-{}", sum.id),
-                section: "Tasks",
-                title: sum.title.clone(),
-                subtitle: format!("{ws_name} · {}", status.label),
-                icon_glyph: status.icon,
-                status_tone: Some(status.tone),
-                action: Action::Navigate(NavAction::OpenTask(sum.id.clone())),
-            });
-            task_count += 1;
-            if task_count >= 10 {
-                break;
-            }
-        }
-    }
-
     items.truncate(32);
     items
 }
@@ -865,6 +830,71 @@ fn push_delete_thread_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, lay
         .build(k, layer);
 }
 
+fn push_new_thread_section_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
+    let Some(thread_id) = s.shell_ui.new_thread_section_thread_id.clone() else {
+        return;
+    };
+    let tid_input = thread_id.clone();
+    let tid_create = thread_id.clone();
+    let input = FilledInput::new(
+        TextInput::new(&s.shell_ui.new_thread_section_edit)
+            .placeholder("Section name")
+            .label("Section name")
+            .on_edit(|s: &mut AppState| &mut s.shell_ui.new_thread_section_edit)
+            .on_submit(move |s: &mut AppState, _| {
+                let name = s.shell_ui.new_thread_section_edit.text.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                s.shell_ui.new_thread_section_thread_id = None;
+                s.dispatch(Action::Chat(ChatAction::CreateThreadSection {
+                    thread_id: tid_input.clone(),
+                    name,
+                }));
+            }),
+        &s.shell_ui.new_thread_section_edit,
+    )
+    .build(k, t);
+    let footer = dialog_footer([
+        secondary_button("Cancel")
+            .on_press_tx(|s: &mut AppState, _| {
+                s.shell_ui.new_thread_section_thread_id = None;
+            })
+            .build(k),
+        primary_button("Create section")
+            .on_press_tx(move |s: &mut AppState, _| {
+                let name = s.shell_ui.new_thread_section_edit.text.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                s.shell_ui.new_thread_section_thread_id = None;
+                s.dispatch(Action::Chat(ChatAction::CreateThreadSection {
+                    thread_id: tid_create.clone(),
+                    name,
+                }));
+            })
+            .build(k),
+    ]);
+    Dialog::new("new-thread-section-dialog", "New section")
+        .open(true)
+        .width(420.0)
+        .fit()
+        .click_outside(true)
+        .on_close(|s: &mut AppState| {
+            s.shell_ui.new_thread_section_thread_id = None;
+        })
+        .child(padded_dialog_body(
+            Some("Group related chats under a section in the sidebar."),
+            col()
+                .w_full()
+                .gap(layout::SPACE_MD)
+                .child(input)
+                .child(footer),
+            t,
+        ))
+        .build(k, layer);
+}
+
 fn push_trash_entry_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
     let Some(entry) = s.shell_ui.pending_trash_entry.as_ref() else {
         return;
@@ -913,15 +943,10 @@ fn push_trash_entry_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
 }
 
 fn find_workflow_run<'a>(s: &'a AppState, run_id: &str) -> Option<&'a WorkflowRunView> {
-    s.active_task
-        .as_ref()
-        .and_then(|task| task.runs.iter().find(|r| r.id == run_id))
-        .or_else(|| {
-            s.thread_runtime_by_id
-                .values()
-                .flat_map(|rt| rt.workflow_runs.iter())
-                .find(|r| r.id == run_id)
-        })
+    s.thread_runtime_by_id
+        .values()
+        .flat_map(|rt| rt.workflow_runs.iter())
+        .find(|r| r.id == run_id)
         .or_else(|| s.workflow_runs.iter().find(|r| r.id == run_id))
 }
 
@@ -1077,7 +1102,7 @@ mod tests {
 
     #[test]
     fn search_overlay_collects_and_filters_items() {
-        use crate::state::{TaskSummaryView, ThreadRecord, WorkspaceRecord};
+        use crate::state::{ThreadRecord, WorkspaceRecord};
 
         let mut s = AppState::default();
         s.workspaces.push(WorkspaceRecord {
@@ -1106,30 +1131,14 @@ mod tests {
             updated_at: 100,
             ..Default::default()
         });
-        s.tasks.push(TaskSummaryView {
-            id: "task-1".into(),
-            workspace_id: "ws-a".into(),
-            title: "Refactor auth".into(),
-            status: "running".into(),
-            ..Default::default()
-        });
-
         let initial = collect_search_overlay_items(&s);
         assert!(initial.iter().any(|i| i.key == "sr-th-th-1"));
         assert!(initial.iter().any(|i| i.key == "sr-th-th-2"));
-        assert!(!initial.iter().any(|i| i.section == "Tasks"));
 
-        s.feature_flags.insert("tasks".into(), true);
         s.shell_ui.search_workspace_filter = Some("ws-a".into());
         let scoped = collect_search_overlay_items(&s);
         assert!(scoped.iter().any(|i| i.key == "sr-th-th-1"));
         assert!(!scoped.iter().any(|i| i.key == "sr-th-th-2"));
-        assert!(scoped.iter().any(|i| i.key == "sr-task-task-1"));
-
-        s.shell_ui.search_edit.text = "auth".into();
-        let queried = collect_search_overlay_items(&s);
-        assert_eq!(queried.len(), 1);
-        assert_eq!(queried[0].key, "sr-task-task-1");
     }
 
     #[test]

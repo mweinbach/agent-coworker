@@ -3,27 +3,180 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use cowork_config::{AgentConfig, canonicalize_sync};
 use dashmap::DashMap;
 
-use crate::client::ConnectOptions;
-use crate::credentials::now_epoch_ms;
-use crate::registry::load_mcp_servers;
+use crate::client::{ConnectOptions, ListedTool};
+use crate::credentials::{credentials_path_for_scope, now_epoch_ms};
+use crate::plugin_overrides::{PluginScope, plugin_overrides_path};
+use crate::registry::{layer_file_path, load_mcp_servers};
 use crate::task_store::{TaskClaims, canonical_json};
 use crate::transports::{
     ServerConnectionBundle, assign_collision_safe_tool_names, connect_single_server_with_retries,
 };
-use crate::types::{HydratedMcpServer, LoadedMcpTool, McpToolErrorEntry, McpToolInvoker};
+use crate::types::{
+    HydratedMcpServer, LoadedMcpTool, McpAuthScope, McpConfigSource, McpToolErrorEntry,
+    McpToolInvoker,
+};
 
 const FAILURE_RETRY_BACKOFF_MS: u64 = 30_000;
+const CONFIG_SNAPSHOT_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStatStamp {
+    exists: bool,
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStatStamp {
+    fn capture(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                let ino = {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.ino()
+                };
+                Self {
+                    exists: true,
+                    modified: meta.modified().ok(),
+                    len: meta.len(),
+                    #[cfg(unix)]
+                    ino,
+                }
+            }
+            Err(_) => Self {
+                exists: false,
+                modified: None,
+                len: 0,
+                #[cfg(unix)]
+                ino: 0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigStamp {
+    trust_workspace_mcp: bool,
+    paths: Vec<(PathBuf, FileStatStamp)>,
+}
+
+impl ConfigStamp {
+    fn capture(config: &AgentConfig) -> Self {
+        let mut watched = Vec::with_capacity(15);
+        for source in [
+            McpConfigSource::System,
+            McpConfigSource::User,
+            McpConfigSource::Workspace,
+        ] {
+            if let Some(path) = layer_file_path(config, source) {
+                watched.push(path);
+            }
+        }
+        watched.push(plugin_overrides_path(config, PluginScope::Workspace));
+        watched.push(plugin_overrides_path(config, PluginScope::User));
+        watched.push(credentials_path_for_scope(config, McpAuthScope::Workspace));
+        watched.push(credentials_path_for_scope(config, McpAuthScope::User));
+
+        let workspace_agents_plugins = config.workspace_agents_dir.join("plugins");
+        let user_agents_plugins = config.user_agents_dir.join("plugins");
+        for plugin_dir in [
+            &config.workspace_plugins_dir,
+            &workspace_agents_plugins,
+            &config.user_plugins_dir,
+            &user_agents_plugins,
+        ] {
+            watched.push(plugin_dir.clone());
+            watched.push(plugin_dir.join("marketplace.json"));
+        }
+
+        let paths = watched
+            .into_iter()
+            .map(|path| {
+                let stat = FileStatStamp::capture(&path);
+                (path, stat)
+            })
+            .collect();
+
+        Self {
+            trust_workspace_mcp: config.trust_workspace_mcp,
+            paths,
+        }
+    }
+}
+
+struct ConfigSnapshotEntry {
+    stamp: ConfigStamp,
+    captured_at: Instant,
+    desired_servers: Arc<Vec<HydratedMcpServer>>,
+    desired_fp: String,
+}
+
+#[derive(Default)]
+struct McpConfigSnapshotCache {
+    entries: DashMap<PathBuf, ConfigSnapshotEntry>,
+    /// Monotonic counter bumped on explicit invalidations so an in-flight load that raced
+    /// with `invalidate_workspace` / `invalidate_all` never installs a stale snapshot.
+    invalidation_seq: AtomicU64,
+}
+
+impl McpConfigSnapshotCache {
+    fn load_or_cached(
+        &self,
+        ws_key: &Path,
+        config: &AgentConfig,
+    ) -> Result<(Arc<Vec<HydratedMcpServer>>, String), String> {
+        let stamp = ConfigStamp::capture(config);
+        let now = Instant::now();
+        if let Some(entry) = self.entries.get(ws_key)
+            && entry.stamp == stamp
+            && now.duration_since(entry.captured_at) < CONFIG_SNAPSHOT_TTL
+        {
+            return Ok((Arc::clone(&entry.desired_servers), entry.desired_fp.clone()));
+        }
+
+        let seq_before = self.invalidation_seq.load(Ordering::Acquire);
+        let desired_servers = Arc::new(load_mcp_servers(config, false, |_| {})?);
+        let desired_fp = WorkspaceMcpToolCache::desired_generation_fingerprint(&desired_servers);
+
+        if self.invalidation_seq.load(Ordering::Acquire) == seq_before {
+            self.entries.insert(
+                ws_key.to_path_buf(),
+                ConfigSnapshotEntry {
+                    stamp,
+                    captured_at: Instant::now(),
+                    desired_servers: Arc::clone(&desired_servers),
+                    desired_fp: desired_fp.clone(),
+                },
+            );
+        }
+
+        Ok((desired_servers, desired_fp))
+    }
+
+    fn invalidate_workspace(&self, ws_key: &Path) {
+        self.invalidation_seq.fetch_add(1, Ordering::AcqRel);
+        self.entries.remove(ws_key);
+    }
+
+    fn invalidate_all(&self) {
+        self.invalidation_seq.fetch_add(1, Ordering::AcqRel);
+        self.entries.clear();
+    }
+}
 
 struct SharedServerConnection {
     config_fingerprint: String,
     server_name: String,
     invoker: Arc<dyn McpToolInvoker>,
-    raw_tools: Vec<(String, String, serde_json::Value)>,
+    raw_tools: Vec<ListedTool>,
     ref_count: AtomicUsize,
 }
 
@@ -276,6 +429,7 @@ type SharedWorkspaceState = Arc<parking_lot::Mutex<WorkspaceCacheState>>;
 pub struct WorkspaceMcpToolCache {
     workspaces: DashMap<PathBuf, SharedWorkspaceState>,
     session_to_workspace: DashMap<String, PathBuf>,
+    config_snapshots: McpConfigSnapshotCache,
     /// The recorded MCP tasks this Cowork's live calls are following, across all its
     /// connections (see [`TaskClaims`]).
     task_claims: Arc<TaskClaims>,
@@ -349,9 +503,16 @@ impl WorkspaceMcpToolCache {
             self.detach_session(&previous_ws, session_id).await;
         }
 
-        let (lease, to_retire) =
-            Self::acquire_generation(&ws_state, config, base_env, session_id, &self.task_claims)
-                .await?;
+        let (lease, to_retire) = Self::acquire_generation(
+            &ws_key,
+            &ws_state,
+            config,
+            base_env,
+            session_id,
+            &self.task_claims,
+            &self.config_snapshots,
+        )
+        .await?;
 
         if let Some(old_gen) = to_retire {
             Self::mark_retired(&old_gen).await;
@@ -371,11 +532,13 @@ impl WorkspaceMcpToolCache {
     /// previous generation, or the leased one itself when it was built in an epoch that was
     /// invalidated mid-connect (served to this caller once, never cached).
     async fn acquire_generation(
+        ws_key: &Path,
         ws_state: &SharedWorkspaceState,
         config: &AgentConfig,
         base_env: &HashMap<String, String>,
         session_id: &str,
         task_claims: &Arc<TaskClaims>,
+        config_snapshots: &McpConfigSnapshotCache,
     ) -> Result<(GenerationLease, Option<Arc<CacheGeneration>>), String> {
         let opts = ConnectOptions {
             workspace_root: Some(config.working_directory.clone()),
@@ -383,9 +546,7 @@ impl WorkspaceMcpToolCache {
             task_claims: Arc::clone(task_claims),
         };
         loop {
-            let desired_servers = load_mcp_servers(config, false, |_| {})?;
-            let desired_fp = Self::desired_generation_fingerprint(&desired_servers);
-
+            let (desired_servers, desired_fp) = config_snapshots.load_or_cached(ws_key, config)?;
             let (epoch, loader) = {
                 let state = ws_state.lock();
                 if let Some(lease) = state.lease_reusable(&desired_fp) {
@@ -404,6 +565,7 @@ impl WorkspaceMcpToolCache {
                     // Invalidated while waiting: the config may have changed, so start over
                     // under the new epoch (and its fresh gate). Session membership is not
                     // re-added here: a `close_session` that ran meanwhile must stay closed.
+                    config_snapshots.invalidate_workspace(ws_key);
                     continue;
                 }
                 if let Some(lease) = state.lease_reusable(&desired_fp) {
@@ -470,7 +632,7 @@ impl WorkspaceMcpToolCache {
             .iter()
             .filter(|srv| !refs.0.contains_key(&srv.config.name))
             .collect();
-        let results = futures::future::join_all(
+        let results = futures_util::future::join_all(
             to_connect
                 .iter()
                 .map(|srv| connect_single_server_with_retries(srv, base_env, opts)),
@@ -592,6 +754,7 @@ impl WorkspaceMcpToolCache {
 
     pub async fn invalidate_workspace(&self, working_dir: &Path) {
         let key = canonicalize_sync(working_dir);
+        self.config_snapshots.invalidate_workspace(&key);
         let Some(ws_state) = self.workspaces.get(&key).map(|e| Arc::clone(e.value())) else {
             return;
         };
@@ -603,6 +766,7 @@ impl WorkspaceMcpToolCache {
 
     /// Force-invalidates cached MCP connections across every workspace (e.g. after user-scope config/credential mutation).
     pub async fn invalidate_all(&self) {
+        self.config_snapshots.invalidate_all();
         let retired: Vec<Arc<CacheGeneration>> = self
             .workspace_states()
             .iter()
@@ -633,6 +797,7 @@ impl WorkspaceMcpToolCache {
             let mut state = ws_state.lock();
             state.sessions.remove(session_id);
             if state.sessions.is_empty() {
+                self.config_snapshots.invalidate_workspace(ws_key);
                 state.invalidate()
             } else {
                 None
@@ -645,6 +810,7 @@ impl WorkspaceMcpToolCache {
 
     /// Retires and closes all cached MCP generations across every workspace on server shutdown.
     pub async fn close_all(&self) {
+        self.config_snapshots.invalidate_all();
         self.session_to_workspace.clear();
         let states = self.workspace_states();
         self.workspaces.clear();
@@ -821,5 +987,65 @@ mod tests {
         .expect("cancelled call never released the retired generation");
         assert_eq!(generation.lifecycle.lock().active_calls, 0);
         assert_eq!(shared.ref_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn config_snapshot_cache_reuses_unchanged_and_reloads_on_change_or_invalidation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let ws_dir = tmp.path().join("workspace");
+        let builtin_dir = tmp.path().join("builtin");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&builtin_dir).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("HOME".to_owned(), home_dir.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".to_owned(),
+            home_dir.join(".cowork").to_string_lossy().into_owned(),
+        );
+        let mut config = cowork_config::load_config(cowork_config::LoadConfigOptions {
+            cwd: Some(ws_dir.clone()),
+            homedir: Some(home_dir),
+            built_in_dir: Some(builtin_dir),
+            env: Some(env),
+        })
+        .expect("load test config");
+        config.trust_workspace_mcp = true;
+        let ws_key = WorkspaceMcpToolCache::workspace_key(&config);
+        let snapshots = McpConfigSnapshotCache::default();
+        // Initial load populates cache; immediate repeat reuses the exact Arc without re-reading.
+        let (first_servers, first_fp) = snapshots.load_or_cached(&ws_key, &config).unwrap();
+        let (second_servers, second_fp) = snapshots.load_or_cached(&ws_key, &config).unwrap();
+        assert!(Arc::ptr_eq(&first_servers, &second_servers));
+        assert_eq!(first_fp, second_fp);
+        assert!(first_servers.is_empty());
+
+        // Writing workspace `.cowork/mcp-servers.json` changes the file stamp and reloads immediately.
+        let ws_mcp_path = layer_file_path(&config, McpConfigSource::Workspace).unwrap();
+        std::fs::create_dir_all(ws_mcp_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ws_mcp_path,
+            r#"{"servers":[{"name":"demo","transport":{"type":"http","url":"https://example.test/mcp"}}]}"#,
+        )
+        .unwrap();
+
+        let (third_servers, third_fp) = snapshots.load_or_cached(&ws_key, &config).unwrap();
+        assert!(!Arc::ptr_eq(&second_servers, &third_servers));
+        assert_ne!(second_fp, third_fp);
+        assert_eq!(third_servers.len(), 1);
+        assert_eq!(third_servers[0].config.name, "demo");
+
+        // Explicit invalidation forces a reload even when files on disk did not change.
+        snapshots.invalidate_workspace(&ws_key);
+        let (fourth_servers, fourth_fp) = snapshots.load_or_cached(&ws_key, &config).unwrap();
+        assert!(!Arc::ptr_eq(&third_servers, &fourth_servers));
+        assert_eq!(third_fp, fourth_fp);
+
+        // Flipping `trust_workspace_mcp` changes the stamp and filters out workspace servers.
+        config.trust_workspace_mcp = false;
+        let (fifth_servers, _) = snapshots.load_or_cached(&ws_key, &config).unwrap();
+        assert!(fifth_servers.is_empty());
     }
 }

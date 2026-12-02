@@ -295,7 +295,7 @@ impl RunnerVmBridge {
         }) else {
             return true;
         };
-        let registry = ModelRegistry::load_from_builtin_dir(built_in_dir);
+        let registry = ModelRegistry::shared(built_in_dir);
         if registry.get(parsed_provider, &effective_model).is_some() {
             return true;
         }

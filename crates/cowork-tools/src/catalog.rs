@@ -6,7 +6,7 @@ use std::sync::Arc;
 use cowork_config::ProviderName;
 use cowork_inference::ToolDefinition;
 use cowork_storage::SessionKind;
-use futures::stream::{self, StreamExt};
+use futures_util::stream::{self, StreamExt};
 use serde_json::{Map, Value, json};
 
 use crate::agent_tools::all_subagent_tools;
@@ -26,8 +26,8 @@ use crate::mcp_tools::{
 };
 use crate::memory::{ManageMemoryTool, MemoryTool, ReadPastConversationTool, RecallMemoryTool};
 use crate::search_tools::{GlobTool, GrepTool};
-use crate::task_tools::{CreateTaskTool, ReviewTaskTool, TaskUpdateTool};
 use crate::thread_tools::ThreadManagementTool;
+use crate::visualize::VisualizeTool;
 use crate::web::{WebFetchTool, WebSearchTool};
 use crate::workflow::WorkflowTool;
 
@@ -72,6 +72,13 @@ pub fn create_builtin_tools(ctx: &ToolExecutionContext) -> ToolMap {
     if !ctx.read_only_role {
         register(Arc::new(WriteTool));
         register(Arc::new(EditTool));
+        if !matches!(
+            ctx.sandbox_policy,
+            cowork_sandbox::SandboxPolicy::ReadOnly { .. }
+                | cowork_sandbox::SandboxPolicy::NoProjectWrite { .. }
+        ) {
+            register(Arc::new(VisualizeTool));
+        }
     }
     register(Arc::new(GlobTool));
     register(Arc::new(GrepTool));
@@ -79,31 +86,10 @@ pub fn create_builtin_tools(ctx: &ToolExecutionContext) -> ToolMap {
     if includes_custom_web_search(ctx) {
         register(Arc::new(WebSearchTool));
     }
-    if !ctx.in_task_context && ctx.can_ask_user && ctx.session_kind == SessionKind::Root {
+    if ctx.can_ask_user && ctx.session_kind == SessionKind::Root {
         register(Arc::new(AskUserQuestionTool));
     }
-    if ctx.in_task_context && ctx.task_bridge.is_some() {
-        register(Arc::new(TaskUpdateTool));
-    } else {
-        register(Arc::new(TodoWriteTool));
-    }
-    if ctx.in_task_context
-        && ctx.task_bridge.is_some()
-        && ctx.agent_control.is_some()
-        && !ctx.read_only_role
-        && !has_target_paths
-    {
-        register(Arc::new(ReviewTaskTool));
-    }
-    if !ctx.in_task_context
-        && ctx.session_kind == SessionKind::Root
-        && !ctx.read_only_role
-        && !has_target_paths
-        && ctx.task_bridge.is_some()
-        && ctx.agent_config.as_ref().is_some_and(|c| c.tasks_enabled)
-    {
-        register(Arc::new(CreateTaskTool));
-    }
+    register(Arc::new(TodoWriteTool));
     register(Arc::new(SkillTool));
 
     // Memory tools are withheld when `targetPaths` confines the child agent
@@ -124,11 +110,7 @@ pub fn create_builtin_tools(ctx: &ToolExecutionContext) -> ToolMap {
         }
     }
 
-    if !ctx.in_task_context
-        && ctx.session_kind == SessionKind::Root
-        && ctx.thread_control.is_some()
-        && !has_target_paths
-    {
+    if ctx.session_kind == SessionKind::Root && ctx.thread_control.is_some() && !has_target_paths {
         // Read-only thread actions stay available; mutating / turn-starting ones are withheld
         // from sessions that cannot write or have no network (`thread_action_denial`).
         for t in ThreadManagementTool::tools_for(ctx) {
@@ -160,11 +142,10 @@ pub fn create_builtin_tools(ctx: &ToolExecutionContext) -> ToolMap {
         for agent_tool in all_subagent_tools() {
             register(agent_tool);
         }
-        if !ctx.in_task_context
-            && ctx
-                .agent_config
-                .as_ref()
-                .is_some_and(|c| c.workflows_enabled)
+        if ctx
+            .agent_config
+            .as_ref()
+            .is_some_and(|c| c.workflows_enabled)
         {
             register(Arc::new(WorkflowTool));
         }

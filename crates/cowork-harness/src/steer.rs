@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cowork_inference::ContentBlock;
-use cowork_protocol::{JsonRpcLiteError, error_codes};
+use cowork_protocol::{JsonRpcLiteError, SessionSteerAcceptedNotification, error_codes};
 use cowork_providers::codex_app_server::{
     CodexAppServerClient, CodexTurnObserver, CodexTurnSteerParams, codex_steer_input,
 };
@@ -211,26 +211,20 @@ impl SteerCoordinator {
         }
         queue.entries.push_back(entry.clone());
 
-        let mut notif = serde_json::Map::new();
-        notif.insert(
-            "type".to_owned(),
-            Value::String("steer_accepted".to_owned()),
-        );
-        notif.insert(
-            "sessionId".to_owned(),
-            Value::String(self.thread_id.clone()),
-        );
-        notif.insert("turnId".to_owned(), Value::String(self.turn_id.clone()));
-        notif.insert("steerRequestId".to_owned(), Value::String(req_id.clone()));
-        notif.insert("text".to_owned(), Value::String(entry.text));
+        let mut notif = SessionSteerAcceptedNotification::new(
+            self.thread_id.clone(),
+            self.turn_id.clone(),
+            entry.text,
+        )
+        .with_steer_request_id(req_id.clone());
         if let Some(cid) = entry.client_message_id {
-            notif.insert("clientMessageId".to_owned(), Value::String(cid));
+            notif = notif.with_client_message_id(cid);
         }
 
         // Emitted before the lock is released so a rejection from the turn's final drain can
         // never reach the client ahead of the acceptance it refers to.
         self.sink
-            .send_notification("cowork/session/steerAccepted", Value::Object(notif));
+            .send_notification("cowork/session/steerAccepted", notif.to_json_value());
 
         // If bound to a live Codex App-Server turn, also forward `turn/steer` over stdio!
         // The in-flight count is registered before the lock is released so settlement after

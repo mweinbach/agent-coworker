@@ -13,6 +13,13 @@ concurrency:
   group: cowork-server-release-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Keep debuginfo trimmed to line tables (matching root Cargo.toml, which also
+  # disables dependency/build-script debuginfo) and disable incremental compilation
+  # on ephemeral CI runners so target/ stays compact and cacheable.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   validate:
     name: Validate
@@ -20,27 +27,13 @@ jobs:
     # Runs the Rust workspace and Bun suites back to back; ci.yml splits them
     # across 35- and 30-minute jobs.
     timeout-minutes: 60
-    env:
-      # Mirror ci.yml: full debuginfo makes each workspace test binary ~0.5 GB,
-      # which exhausts the ubuntu-latest disk during `cargo test --workspace`.
-      # Line tables keep panic backtraces readable; dependencies need none.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_DEV_PACKAGE____DEBUG: "false"
-      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # The hosted image ships ~20+ GB of toolchains this job never uses.
-      - name: Free runner disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
-
       # Rust sandbox tests and the black-box rust-server suites run real
       # sandboxed shell tools, which need bubblewrap and unprivileged userns;
-      # workspace and bridge tests also link and run cowork-desktop on Linux.
+      # workspace tests also link and run cowork-desktop on Linux.
       - name: Setup Linux sandbox
         uses: ./.github/actions/setup-linux-sandbox
 
@@ -49,23 +42,11 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
-        with:
-          cache-scope: mobile
-          cache-dependency-path: |
-            .bun-version
-            bun.lock
-            package.json
-            packages/*/package.json
-            apps/mobile/bun.lock
-            apps/mobile/package.json
-
-      - name: Install mobile dependencies
-        run: bun install --cwd apps/mobile --frozen-lockfile
-
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
-          cache-scope: server-release-validate
+          cache-scope: linux-dev
+          save-cache: "false"
 
       - name: Rust workspace tests
         run: cargo test --workspace

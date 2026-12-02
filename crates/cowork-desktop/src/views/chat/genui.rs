@@ -10,9 +10,11 @@
 //! ````
 //!
 //! Supported types: `image` (hero image with caption), `gallery` (image grid), `card`
-//! (titled card with Markdown body), `stats` (label/value grid), `callout` (accented
-//! info/success/warning/error banner with Markdown body). Unknown or invalid specs degrade
-//! to an explanatory frame instead of breaking the surrounding Markdown.
+//! (titled card with Markdown body), `stats` (label/value grid), `callout` (accented banner),
+//! and `handoff` (an agent's result, workspace file previews, comparison, and open question).
+//! Unknown or invalid specs degrade to an explanatory frame instead of breaking the Markdown.
+
+pub(crate) mod handoff;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -85,9 +87,10 @@ pub fn split_ui_blocks(src: &str, streaming: bool) -> Vec<UiSegment> {
     for line in normalized.split_inclusive('\n') {
         if ui_open.is_some() {
             let (ch, len, mut body) = ui_open.take().expect("checked above");
-            if let Some((close_ch, close_len, _)) = fence_marker(line)
+            if let Some((close_ch, close_len, rest)) = fence_marker(line)
                 && close_ch == ch
                 && close_len >= len
+                && rest.trim().is_empty()
             {
                 flush_md(&mut md, &mut out);
                 out.push(UiSegment::Block {
@@ -103,7 +106,9 @@ pub fn split_ui_blocks(src: &str, streaming: bool) -> Vec<UiSegment> {
 
         if let Some((ch, len, rest)) = fence_marker(line) {
             match md_fence {
-                Some((open_ch, open_len)) if open_ch == ch && len >= open_len => {
+                Some((open_ch, open_len))
+                    if open_ch == ch && len >= open_len && rest.trim().is_empty() =>
+                {
                     md_fence = None;
                     md.push_str(line);
                     continue;
@@ -156,7 +161,7 @@ fn flush_md(md: &mut String, out: &mut Vec<UiSegment>) {
     }
 }
 
-fn spec_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn spec_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -249,8 +254,9 @@ pub fn render_ui_spec(
     render_md: &dyn Fn(&str, &str) -> El,
 ) -> El {
     let kind = spec_str(spec, "type").unwrap_or("").to_ascii_lowercase();
-    let _ = (k, streaming, reduce_motion, workspace_id);
+    let _ = (streaming, reduce_motion);
     match kind.as_str() {
+        "handoff" => handoff::render(k, t, spec, key_prefix, workspace_id),
         "image" => {
             let src = spec_str(spec, "src").unwrap_or("");
             let alt = spec_str(spec, "alt");

@@ -539,10 +539,14 @@ pub fn item_has_images(item: &FeedItem) -> bool {
             content,
             attachments,
             ..
-        } => !attachments.is_empty() || content.contains("!["),
-        FeedItem::Reasoning { content, .. } => content.contains("!["),
+        } => !attachments.is_empty() || markdown_has_images(content),
+        FeedItem::Reasoning { content, .. } => markdown_has_images(content),
         _ => false,
     }
+}
+
+fn markdown_has_images(content: &str) -> bool {
+    content.contains("![") || content.contains(super::visualization::MARKER)
 }
 
 pub fn group_has_math(group: &ActivityGroup<'_>) -> bool {

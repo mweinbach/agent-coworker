@@ -363,8 +363,8 @@ async fn handle_proxy_request(
 
     let mut out_headers = reqwest::header::HeaderMap::new();
     for (name, value) in &parts.headers {
-        let lower = name.as_str().to_ascii_lowercase();
-        if is_hop_by_hop_or_blocked_request_header(&lower) {
+        // `HeaderName::as_str()` is guaranteed lowercase ASCII by `http`.
+        if is_hop_by_hop_or_blocked_request_header(name.as_str()) {
             continue;
         }
         out_headers.append(name.clone(), value.clone());
@@ -396,8 +396,7 @@ async fn handle_proxy_request(
     let mut builder = Response::builder().status(upstream_resp.status());
     if let Some(resp_headers) = builder.headers_mut() {
         for (name, value) in upstream_resp.headers() {
-            let lower = name.as_str().to_ascii_lowercase();
-            if is_hop_by_hop_or_blocked_response_header(&lower) {
+            if is_hop_by_hop_or_blocked_response_header(name.as_str()) {
                 continue;
             }
             resp_headers.append(name.clone(), value.clone());

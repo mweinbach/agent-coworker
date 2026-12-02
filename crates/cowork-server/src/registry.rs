@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64_helper::decode_base64_permissive;
@@ -25,6 +25,7 @@ use cowork_storage::{
     PersistedSessionMutation, PersistedSessionRecord, PersistedSessionSnapshotData,
     PersistedThreadMetadata, PersistedThreadMetadataPatch, SessionDb, SessionKind,
     SessionPersistenceStatus, SessionTitleSource, ThreadJournal, ThreadJournalEventInput,
+    ThreadSection, UpsertThreadSectionInput,
 };
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
@@ -35,7 +36,6 @@ use uuid::Uuid;
 
 use crate::http_desktop::WebDesktopService;
 use crate::send_queue::{SendSinkOutcome, SocketSendQueue};
-use crate::startup::MobileH3AdminState;
 
 pub const DEFAULT_IDLE_EVICTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 pub const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -466,6 +466,26 @@ impl LiveSession {
         self.stored_seq = stored.last_event_seq;
     }
 
+    /// Adopt another process's committed root session without replacing this runtime's
+    /// subscription and session-only settings. Called when idle or to discard a rejected turn.
+    fn refresh_root(&mut self, mut fresh: Self) {
+        fresh.subscribers = std::mem::take(&mut self.subscribers);
+        fresh.idle_since = self.idle_since;
+        for (key, value) in std::mem::take(&mut self.config_overrides) {
+            if !matches!(
+                key.as_str(),
+                "providerOptions"
+                    | "backupsEnabled"
+                    | "toolCalling"
+                    | "codeMode"
+                    | "deferredToolSearch"
+            ) {
+                fresh.config_overrides.insert(key, value);
+            }
+        }
+        *self = fresh;
+    }
+
     pub(crate) fn from_persisted(record: PersistedSessionRecord) -> Self {
         let warn_at_usd = record
             .cost_tracker
@@ -629,28 +649,6 @@ fn adopt_stored_child_agent_state(
     Some(usage)
 }
 
-pub(crate) type SkillImprovementHandle = (
-    Arc<cowork_harness::skill_improvement::SkillImprovementService>,
-    Option<tokio::task::JoinHandle<()>>,
-);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConnectionAccessFlags {
-    pub workspace_control_events_allowed: bool,
-    pub task_read_allowed: bool,
-    pub task_mutation_allowed: bool,
-}
-
-impl Default for ConnectionAccessFlags {
-    fn default() -> Self {
-        Self {
-            workspace_control_events_allowed: true,
-            task_read_allowed: true,
-            task_mutation_allowed: true,
-        }
-    }
-}
-
 pub struct ServerRuntimeState {
     pub working_directory: PathBuf,
     pub homedir: PathBuf,
@@ -662,7 +660,6 @@ pub struct ServerRuntimeState {
     pub journal: Arc<ThreadJournal>,
     pub send_queue: Arc<SocketSendQueue>,
     pub desktop_service: Option<Arc<WebDesktopService>>,
-    pub mobile_h3: RwLock<Option<Arc<MobileH3AdminState>>>,
     pub browser_access_token: Option<String>,
     pub network_exposed_listener: bool,
     pub max_pending_requests: usize,
@@ -670,15 +667,8 @@ pub struct ServerRuntimeState {
     pub soffice_runner: Arc<cowork_env::SofficeRunner>,
     pub worktree_service: Arc<cowork_tools::WorktreeService>,
     pub mcp_tool_cache: Arc<cowork_mcp::WorkspaceMcpToolCache>,
-    pub artifact_store: Arc<cowork_storage::ArtifactVersionStore>,
-    pub task_coordinator: Arc<cowork_harness::tasks::TaskCoordinator>,
-    pub task_subscribers: Arc<crate::task_routes::WorkspaceTaskSubscribers>,
-    pub canvas_documents: Arc<cowork_harness::canvas::CanvasDocumentPersistenceService>,
-    pub backup_manager: Arc<cowork_harness::backups::WorkspaceBackupManager>,
     pub observability: Arc<crate::observability::ServerObservability>,
     pub(crate) workspace_list_revision: std::sync::atomic::AtomicU64,
-    pub(crate) skill_improvement: Mutex<Option<SkillImprovementHandle>>,
-    pub(crate) task_notif_runtime: Arc<Mutex<Option<Weak<ServerRuntimeState>>>>,
     pub(crate) turn_settled_notify: Arc<Notify>,
     pub(crate) skill_mutation_bus: Mutex<Option<Arc<cowork_harness::SkillMutationBus>>>,
     pub(crate) skill_watcher_seq: std::sync::atomic::AtomicU64,
@@ -701,7 +691,7 @@ pub struct ServerRuntimeState {
     /// Sessions deleted (or being deleted) by `cowork/session/delete`. Session ids are never
     /// reused, so a tombstone makes late writers (a cancelled turn's final persist, title or
     /// memory jobs) no-ops instead of resurrecting the deleted rows.
-    pub(crate) deleted_sessions: DashMap<String, ()>,
+    deleted_sessions: RwLock<HashSet<String>>,
     /// Per-thread advanced-memory generation queue (TS `AgentSession.memoryGenerationQueue`).
     /// An entry exists only while a generation holds or waits on it; the last guard to release
     /// removes it (see `MemoryGenerationGuard`).
@@ -726,9 +716,16 @@ pub struct ServerRuntimeState {
     pub(crate) sessions: DashMap<String, Arc<Mutex<LiveSession>>>,
     pub(crate) creation_keys: DashMap<String, String>,
     pub(crate) ws_sinks: DashMap<String, mpsc::Sender<String>>,
-    pub(crate) connection_access: DashMap<String, ConnectionAccessFlags>,
     pub(crate) workspace_state_ids: DashMap<String, String>,
     pub(crate) workspace_subscribers: DashMap<String, HashSet<String>>,
+    /// Short-TTL cache for per-workspace `PromptProviderCatalog` snapshots built at turn start.
+    pub(crate) prompt_provider_catalog_cache: DashMap<
+        PathBuf,
+        (
+            Instant,
+            cowork_harness::system_prompt::PromptProviderCatalog,
+        ),
+    >,
 }
 
 impl ServerRuntimeState {
@@ -742,7 +739,6 @@ impl ServerRuntimeState {
         session_db: Arc<SessionDb>,
         journal: Arc<ThreadJournal>,
         desktop_service: Option<Arc<WebDesktopService>>,
-        mobile_h3: Option<Arc<MobileH3AdminState>>,
         browser_access_token: Option<String>,
         network_exposed_listener: bool,
         max_pending_requests: usize,
@@ -765,54 +761,10 @@ impl ServerRuntimeState {
             Some("1" | "true" | "yes" | "on")
         );
         let ai_paths = get_ai_coworker_paths(Some(&homedir), &env);
-        let artifact_store = Arc::new(cowork_storage::ArtifactVersionStore::new(
-            cowork_storage::ArtifactVersionStoreOptions {
-                root_dir: Some(ai_paths.root_dir.join("artifacts")),
-                homedir: Some(homedir.clone()),
-            },
-        ));
-        let task_subscribers = Arc::new(crate::task_routes::WorkspaceTaskSubscribers::new());
-        let task_notif_runtime: Arc<Mutex<Option<Weak<ServerRuntimeState>>>> =
-            Arc::new(Mutex::new(None));
-        let subs_for_sink = Arc::clone(&task_subscribers);
-        let rt_slot_for_sink = Arc::clone(&task_notif_runtime);
-        let task_notify: cowork_harness::tasks::TaskNotificationSink = Arc::new(move |notif| {
-            let weak_opt = rt_slot_for_sink.lock().clone();
-            if let Some(rt) = weak_opt.and_then(|w| w.upgrade()) {
-                subs_for_sink.notify(&rt, notif);
-            }
-        });
-        let task_coordinator = cowork_harness::tasks::TaskCoordinator::new(
-            cowork_harness::tasks::TaskCoordinatorOptions {
-                session_db: Arc::clone(&session_db),
-                notify: Some(task_notify),
-                artifact_store: Some(Arc::clone(&artifact_store)),
-                quiesce_task_threads: None,
-            },
-        )
-        .expect("TaskCoordinator::new is infallible with explicit artifact_store");
         let worktree_service = Arc::new(cowork_tools::WorktreeService::with_cowork_home(
             ai_paths.root_dir.clone(),
             env.clone(),
         ));
-        let canvas_documents = Arc::new(
-            cowork_harness::canvas::CanvasDocumentPersistenceService::new(
-                ai_paths.root_dir.clone(),
-            ),
-        );
-        let fallback_backup_tmp = env
-            .get("TMPDIR")
-            .or_else(|| env.get("TMP"))
-            .or_else(|| env.get("TEMP"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| ai_paths.root_dir.join("tmp"))
-            .join("cowork-session-backups");
-        let backup_manager = Arc::new(
-            cowork_harness::backups::WorkspaceBackupManager::with_fallback_root(
-                ai_paths.root_dir.clone(),
-                fallback_backup_tmp,
-            ),
-        );
         let initial_cfg = {
             let mut cfg_env = env.clone();
             cfg_env.insert(
@@ -860,7 +812,6 @@ impl ServerRuntimeState {
             journal,
             send_queue: Arc::new(SocketSendQueue::default()),
             desktop_service,
-            mobile_h3: RwLock::new(mobile_h3),
             browser_access_token,
             network_exposed_listener,
             max_pending_requests,
@@ -868,15 +819,8 @@ impl ServerRuntimeState {
             soffice_runner,
             worktree_service,
             mcp_tool_cache: Arc::new(cowork_mcp::WorkspaceMcpToolCache::new()),
-            artifact_store,
-            task_coordinator,
-            task_subscribers,
-            canvas_documents,
-            backup_manager,
             observability,
             workspace_list_revision: std::sync::atomic::AtomicU64::new(0),
-            skill_improvement: Mutex::new(None),
-            task_notif_runtime,
             turn_settled_notify: Arc::new(Notify::new()),
             skill_mutation_bus: Mutex::new(None),
             skill_watcher_seq: std::sync::atomic::AtomicU64::new(0),
@@ -897,7 +841,7 @@ impl ServerRuntimeState {
             codex_pool: Arc::new(cowork_providers::codex_app_server::CodexAppServerPool::new()),
             pending_codex_logins: DashMap::new(),
             active_turns: DashMap::new(),
-            deleted_sessions: DashMap::new(),
+            deleted_sessions: RwLock::new(HashSet::new()),
             memory_generation_locks: DashMap::new(),
             interaction_managers: DashMap::new(),
             retired_interaction_managers: DashMap::new(),
@@ -908,9 +852,9 @@ impl ServerRuntimeState {
             sessions: DashMap::new(),
             creation_keys: DashMap::new(),
             ws_sinks: DashMap::new(),
-            connection_access: DashMap::new(),
             workspace_state_ids: DashMap::new(),
             workspace_subscribers: DashMap::new(),
+            prompt_provider_catalog_cache: DashMap::new(),
         }
     }
 
@@ -922,6 +866,33 @@ impl ServerRuntimeState {
     /// catalog, so a background catalog refresh reaches turn validation as well as the picker.
     pub fn model_registry(&self) -> Arc<ModelRegistry> {
         ModelRegistry::shared(&self.built_in_dir)
+    }
+
+    /// Returns a cached `PromptProviderCatalog` (10s TTL) for `cwd` so consecutive turns avoid
+    /// re-scanning all 16 provider stores and running Bedrock auth probes.
+    pub(crate) async fn cached_prompt_provider_catalog(
+        &self,
+        cwd: &Path,
+    ) -> cowork_harness::system_prompt::PromptProviderCatalog {
+        const TTL: Duration = Duration::from_secs(10);
+        if let Some(entry) = self.prompt_provider_catalog_cache.get(cwd)
+            && entry.0.elapsed() < TTL
+        {
+            return entry.1.clone();
+        }
+        let catalog = cowork_harness::system_prompt::PromptProviderCatalog::from_snapshot(
+            cowork_providers::read_provider_catalog_snapshot(
+                &self.catalog_build_options(cwd, false),
+            )
+            .await,
+        );
+        self.prompt_provider_catalog_cache
+            .insert(cwd.to_path_buf(), (Instant::now(), catalog.clone()));
+        catalog
+    }
+
+    pub(crate) fn invalidate_prompt_provider_catalog_cache(&self) {
+        self.prompt_provider_catalog_cache.clear();
     }
 
     pub fn load_workspace_config(&self, cwd: &Path) -> anyhow::Result<AgentConfig> {
@@ -942,43 +913,9 @@ impl ServerRuntimeState {
         self.ws_sinks.insert(connection_id.to_owned(), tx);
     }
 
-    pub fn set_mobile_h3(&self, mobile_h3: Option<Arc<MobileH3AdminState>>) {
-        *self.mobile_h3.write() = mobile_h3;
-    }
-
-    pub fn mobile_h3(&self) -> Option<Arc<MobileH3AdminState>> {
-        self.mobile_h3.read().clone()
-    }
-
-    pub fn set_connection_access(&self, connection_id: &str, flags: ConnectionAccessFlags) {
-        self.connection_access
-            .insert(connection_id.to_owned(), flags);
-        if !flags.workspace_control_events_allowed {
-            for mut entry in self.workspace_subscribers.iter_mut() {
-                entry.value_mut().remove(connection_id);
-            }
-        }
-    }
-
-    pub fn is_workspace_control_events_allowed(&self, connection_id: &str) -> bool {
-        self.connection_access
-            .get(connection_id)
-            .map(|r| r.value().workspace_control_events_allowed)
-            .unwrap_or(true)
-    }
-
-    pub fn is_task_read_allowed(&self, connection_id: &str) -> bool {
-        self.connection_access
-            .get(connection_id)
-            .map(|r| r.value().task_read_allowed)
-            .unwrap_or(true)
-    }
-
     pub fn remove_connection(&self, connection_id: &str) {
         self.ws_sinks.remove(connection_id);
-        self.connection_access.remove(connection_id);
         self.send_queue.remove_connection(connection_id);
-        self.task_subscribers.remove_connection(connection_id);
         for mut entry in self.workspace_subscribers.iter_mut() {
             entry.value_mut().remove(connection_id);
         }
@@ -1004,9 +941,6 @@ impl ServerRuntimeState {
         fallback_connection_id: Option<&str>,
         outbound: &JsonRpcLiteOutbound,
     ) {
-        let Ok(payload) = serde_json::to_value(outbound) else {
-            return;
-        };
         let mut recipients: Vec<String> = self
             .get_live_thread(thread_id)
             .map(|arc| arc.lock().subscribers.iter().cloned().collect())
@@ -1016,18 +950,44 @@ impl ServerRuntimeState {
         {
             recipients.push(fb.to_owned());
         }
-        for cid in recipients {
-            self.send_value_to_connection(&cid, &payload);
+        if recipients.is_empty() {
+            return;
         }
-    }
-
-    pub fn broadcast_to_all(&self, outbound: &JsonRpcLiteOutbound) {
         let Ok(payload) = serde_json::to_value(outbound) else {
             return;
         };
+        self.broadcast_value_to_connections(&recipients, &payload);
+    }
+
+    pub fn broadcast_to_all(&self, outbound: &JsonRpcLiteOutbound) {
         let cids: Vec<String> = self.ws_sinks.iter().map(|r| r.key().clone()).collect();
+        if cids.is_empty() {
+            return;
+        }
+        let Ok(payload) = serde_json::to_value(outbound) else {
+            return;
+        };
+        self.broadcast_value_to_connections(&cids, &payload);
+    }
+
+    fn broadcast_value_to_connections(&self, cids: &[String], payload: &Value) {
+        if cids.len() == 1 {
+            self.send_value_to_connection(&cids[0], payload);
+            return;
+        }
+        let mut prepared = crate::send_queue::PreparedBroadcastFrame::new(payload);
         for cid in cids {
-            self.send_value_to_connection(&cid, &payload);
+            let Some(tx) = self.ws_sinks.get(cid).map(|r| r.value().clone()) else {
+                continue;
+            };
+            self.send_queue
+                .send_prepared(cid, &mut prepared, |serialized| {
+                    match tx.try_send(serialized.to_owned()) {
+                        Ok(()) => SendSinkOutcome::Accepted,
+                        Err(mpsc::error::TrySendError::Full(_)) => SendSinkOutcome::Backpressured,
+                        Err(mpsc::error::TrySendError::Closed(_)) => SendSinkOutcome::Closed,
+                    }
+                });
         }
     }
 
@@ -1038,30 +998,25 @@ impl ServerRuntimeState {
             + 1;
         let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
             method: "workspace/listChanged".to_owned(),
-            params: Some(json!({ "revision": rev })),
+            params: Some(
+                cowork_protocol::WorkspaceListChangedNotification::new(rev).to_json_value(),
+            ),
         });
         self.broadcast_to_all(&outbound);
     }
 
-    pub(crate) fn emit_session_backup_state(
-        &self,
-        thread_id: &str,
-        fallback_conn_id: Option<&str>,
-        reason: &str,
-        backup: &cowork_harness::backups::SessionBackupPublicState,
-    ) {
-        let evt = cowork_harness::backups::SessionBackupStateEvent {
-            event_type: "session_backup_state".to_owned(),
-            session_id: thread_id.to_owned(),
-            reason: reason.to_owned(),
-            backup: backup.clone(),
-        };
-        if let Ok(val) = serde_json::to_value(&evt) {
-            let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
-                method: "cowork/session/backupState".to_owned(),
-                params: Some(val),
-            });
-            self.broadcast_to_thread(thread_id, fallback_conn_id, &outbound);
+    pub(crate) fn interrupt_session_for_quiesce(&self, session_id: &str, reason: &str) {
+        self.interrupt_turn_setup(session_id);
+        if let Some(ctrl) = self.active_turns.get(session_id) {
+            ctrl.cancel.interrupt(reason);
+            ctrl.steer.interrupt_codex_if_bound();
+            ctrl.interactions.cancel_all_pending(reason);
+        }
+        if let Some(live_arc) = self.get_live_thread(session_id) {
+            let mut live = live_arc.lock();
+            live.provider_state = None;
+            live.has_pending_approval = false;
+            live.has_pending_ask = false;
         }
     }
 
@@ -1245,6 +1200,10 @@ impl ServerRuntimeState {
                 pinned_at: None,
                 archived: false,
                 archived_at: None,
+                project_id: None,
+                project_path: None,
+                section_id: None,
+                unread: false,
                 updated_at: String::new(),
             })
     }
@@ -1287,6 +1246,9 @@ impl ServerRuntimeState {
             pinned_at: meta.pinned_at,
             archived: meta.archived,
             archived_at: meta.archived_at,
+            project_id: meta.project_id,
+            section_id: meta.section_id,
+            unread: meta.unread,
             turns: None,
         }
     }
@@ -1316,6 +1278,9 @@ impl ServerRuntimeState {
             pinned_at: meta.pinned_at,
             archived: meta.archived,
             archived_at: meta.archived_at,
+            project_id: meta.project_id,
+            section_id: meta.section_id,
+            unread: meta.unread,
             turns: None,
         }
     }
@@ -1702,6 +1667,38 @@ impl ServerRuntimeState {
         })
     }
 
+    /// At admission, refresh idle root chats shared with another CLI/server. Keep the
+    /// canonical history paired with its revision; a subsequent commit still needs the CAS.
+    pub(crate) async fn refresh_idle_root(
+        &self,
+        live_arc: &Arc<Mutex<LiveSession>>,
+    ) -> anyhow::Result<()> {
+        let thread_id = {
+            let live = live_arc.lock();
+            if live.session_kind != SessionKind::Root {
+                return Ok(());
+            }
+            live.id.clone()
+        };
+        let persist_lock = Arc::clone(
+            self.session_persist_locks
+                .entry(thread_id.clone())
+                .or_default()
+                .value(),
+        );
+        let _persisting = persist_lock.lock().await;
+        let mut live = live_arc.lock();
+        if !live.busy
+            && !self.active_turns.contains_key(&thread_id)
+            && let Some(record) = self
+                .session_db
+                .get_newer_session_record(&thread_id, live.stored_seq)?
+        {
+            live.refresh_root(self.hydrate_session(record));
+        }
+        Ok(())
+    }
+
     /// Writes the session's full snapshot from its live state.
     ///
     /// For a child agent session that this server is not running a turn on, the transcript and
@@ -1747,13 +1744,14 @@ impl ServerRuntimeState {
                 .value(),
         );
         let _persisting = persist_lock.lock().await;
-        let (session_id, snapshot_data, child_budget) = {
+        let (session_id, snapshot_data, root_revision, child_budget) = {
             let live = live_arc.lock();
             let reconcile_child =
                 !live_is_authoritative && live.session_kind != SessionKind::Root && !live.busy;
             (
                 live.id.clone(),
                 live.to_snapshot_data(),
+                (live.session_kind == SessionKind::Root).then_some(live.stored_seq),
                 reconcile_child.then_some((live.stored_seq, live.warn_at_usd, live.stop_at_usd)),
             )
         };
@@ -1770,7 +1768,25 @@ impl ServerRuntimeState {
             snapshot: snapshot_data,
         };
         let seq = match child_budget {
-            None => self.session_db.persist_session_mutation(mutation).await?,
+            None => match self
+                .session_db
+                .persist_session_mutation_at_revision(mutation, root_revision)
+                .await
+            {
+                Ok(seq) => seq,
+                Err(err @ cowork_storage::StorageError::Conflict(_)) => {
+                    if let Some(record) = self.session_db.get_session_record(&session_id)? {
+                        let mut live = live_arc.lock();
+                        if live_is_authoritative
+                            || (!live.busy && !self.active_turns.contains_key(&session_id))
+                        {
+                            live.refresh_root(self.hydrate_session(record));
+                        }
+                    }
+                    return Err(err.into());
+                }
+                Err(err) => return Err(err.into()),
+            },
             Some((known_seq, warn_at_usd, stop_at_usd)) => {
                 let mut stored_usage = None;
                 let (seq, written) = self
@@ -1802,7 +1818,7 @@ impl ServerRuntimeState {
             self.build_session_snapshot_for_live(&live)
         };
         self.session_db
-            .persist_session_snapshot(&session_id, &snapshot_json)
+            .persist_session_snapshot_at_revision(&session_id, &snapshot_json, Some(seq))
             .await?;
         // A delete may have committed between the check above and these writes; undo them so
         // the deleted session cannot reappear.
@@ -1844,7 +1860,23 @@ impl ServerRuntimeState {
     }
 
     pub(crate) fn is_session_deleted(&self, session_id: &str) -> bool {
-        self.deleted_sessions.contains_key(session_id)
+        self.deleted_sessions.read().contains(session_id)
+    }
+
+    /// Hold across publication of a setup reservation or active runner. A delete that wins
+    /// first excludes both; one that follows publication can see and cancel the turn.
+    pub(crate) fn turn_admission_guard(
+        &self,
+        thread_id: &str,
+    ) -> Result<parking_lot::RwLockReadGuard<'_, HashSet<String>>, JsonRpcLiteError> {
+        let deleted = self.deleted_sessions.read();
+        if deleted.contains(thread_id) {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                format!("Unknown thread: {thread_id}"),
+            ));
+        }
+        Ok(deleted)
     }
 
     /// Starts a new thread or returns the existing thread bound to `(cwd, clientThreadId)`.
@@ -2055,7 +2087,7 @@ impl ServerRuntimeState {
             self.build_session_snapshot_for_live(&live)
         };
         self.session_db
-            .persist_session_snapshot(&session_id, &snapshot_json)
+            .persist_session_snapshot_at_revision(&session_id, &snapshot_json, Some(seq))
             .await?;
         // A delete may have committed meanwhile; undo the write so it cannot reappear.
         if self.is_session_deleted(&session_id) {
@@ -2114,16 +2146,7 @@ impl ServerRuntimeState {
         else {
             return Ok(None);
         };
-        let mut live = LiveSession::from_persisted(record);
-        if let Some(snap) = self
-            .session_db
-            .get_session_snapshot(thread_id)
-            .ok()
-            .flatten()
-            && let Some(runs) = snap.get("workflowRuns").and_then(Value::as_array)
-        {
-            live.workflow_runs = runs.clone();
-        }
+        let live = self.hydrate_session(record);
         let hydrated = Arc::new(Mutex::new(live));
         // Requests run concurrently, so another caller may have hydrated (or created) this
         // thread since the miss above. Keep whichever instance was installed first so every
@@ -2165,6 +2188,20 @@ impl ServerRuntimeState {
                 format!("Unknown thread: {thread_id}"),
             )
         })
+    }
+
+    fn hydrate_session(&self, record: PersistedSessionRecord) -> LiveSession {
+        let mut live = LiveSession::from_persisted(record);
+        if let Some(snap) = self
+            .session_db
+            .get_session_snapshot(&live.id)
+            .ok()
+            .flatten()
+            && let Some(runs) = snap.get("workflowRuns").and_then(Value::as_array)
+        {
+            live.workflow_runs = runs.clone();
+        }
+        live
     }
 
     pub fn subscribe(
@@ -2569,18 +2606,18 @@ impl ServerRuntimeState {
     }
 
     pub(crate) fn list_root_threads(&self, cwd: Option<&str>) -> Vec<JsonRpcThread> {
-        let mut stored: HashMap<_, _> = self
+        let mut listing = self
             .session_db
             .list_root_thread_summaries(cwd)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut stored: HashMap<_, _> = std::mem::take(&mut listing.rows)
             .into_iter()
             .map(|row| (row.session.session_id.clone(), row))
             .collect();
         let mut threads = Vec::with_capacity(stored.len());
         for entry in self.sessions.iter() {
             let live = entry.value().lock();
-            if cwd.is_some_and(|cwd| live.cwd != cwd)
-                || live.session_kind != SessionKind::Root
+            if live.session_kind != SessionKind::Root
                 || live.parent_session_id.is_some()
                 || live.role.is_some()
             {
@@ -2594,13 +2631,15 @@ impl ServerRuntimeState {
             {
                 continue;
             }
+            // Project membership comes from storage, not `live.cwd`: moving a chat to another
+            // project keeps its execution cwd.
             if let Some(row) = stored.remove(&live.id) {
                 threads.push(Self::live_thread_summary(
                     &live,
                     row.metadata,
                     row.journal_tail_seq,
                 ));
-            } else if !self.task_coordinator.is_task_thread(&live.id) {
+            } else if listing.includes_live_without_row(&live.id, &live.cwd) {
                 // A live thread need not have had a durable session row at the time of the read.
                 threads.push(self.build_thread_from_live(&live));
             }
@@ -2637,6 +2676,9 @@ impl ServerRuntimeState {
                 pinned_at: row.metadata.pinned_at,
                 archived: row.metadata.archived,
                 archived_at: row.metadata.archived_at,
+                project_id: row.project_id,
+                section_id: row.section_id,
+                unread: row.unread,
                 turns: None,
             });
         }
@@ -2648,9 +2690,6 @@ impl ServerRuntimeState {
         thread_id: &str,
         pinned: bool,
     ) -> Result<JsonRpcThread, String> {
-        if self.task_coordinator.is_task_thread(thread_id) {
-            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
-        }
         if self.load_thread(thread_id).is_none() {
             return Err(format!("Unknown thread: {thread_id}"));
         }
@@ -2663,6 +2702,7 @@ impl ServerRuntimeState {
                 archived: None,
                 archived_at: None,
                 updated_at: Some(now),
+                ..Default::default()
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -2679,9 +2719,6 @@ impl ServerRuntimeState {
         thread_id: &str,
         archived: bool,
     ) -> Result<JsonRpcThread, String> {
-        if self.task_coordinator.is_task_thread(thread_id) {
-            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
-        }
         if self.load_thread(thread_id).is_none() {
             return Err(format!("Unknown thread: {thread_id}"));
         }
@@ -2694,6 +2731,7 @@ impl ServerRuntimeState {
                 archived: Some(archived),
                 archived_at: Some(archived.then(|| now.clone())),
                 updated_at: Some(now),
+                ..Default::default()
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -2705,10 +2743,127 @@ impl ServerRuntimeState {
         Ok(out)
     }
 
+    pub(crate) fn ensure_thread_execution_workspace(&self, thread_id: &str) -> Result<(), String> {
+        let cwd = if let Some(live_arc) = self.try_load_thread(thread_id)? {
+            live_arc.lock().cwd.clone()
+        } else {
+            let record = self
+                .session_db
+                .get_session_record(thread_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
+            record.working_directory
+        };
+        if same_workspace_path(&cwd, &self.working_directory.to_string_lossy()) {
+            return Ok(());
+        }
+        let canonical = canonicalize_sync(Path::new(&cwd));
+        let one_off_root = canonicalize_sync(&get_one_off_chats_root(&self.homedir));
+        let worktree_root = canonicalize_sync(&self.worktree_service.worktrees_root());
+        if is_inside(&one_off_root, &canonical) || is_inside(&worktree_root, &canonical) {
+            Ok(())
+        } else {
+            Err("Chat content must be handled by its execution workspace".to_owned())
+        }
+    }
+
+    pub(crate) fn manageable_thread_snapshot(
+        &self,
+        thread_id: &str,
+    ) -> Result<JsonRpcThread, String> {
+        if let Some(live_arc) = self.try_load_thread(thread_id)? {
+            return Ok(self.build_thread_from_live(&live_arc.lock()));
+        }
+        let record = self
+            .session_db
+            .get_session_record(thread_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
+        if record.session_kind != SessionKind::Root
+            || record.parent_session_id.is_some()
+            || record.role.is_some()
+        {
+            return Err("Only root chats can be organized".to_owned());
+        }
+        Ok(self.build_thread_from_record(&record))
+    }
+
+    pub async fn set_thread_project(
+        &self,
+        thread_id: &str,
+        project_id: Option<String>,
+        project_path: Option<String>,
+    ) -> Result<JsonRpcThread, String> {
+        self.manageable_thread_snapshot(thread_id)?;
+        self.session_db
+            .set_thread_project_override(thread_id, project_id, project_path)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.manageable_thread_snapshot(thread_id)
+    }
+
+    pub async fn set_thread_unread(
+        &self,
+        thread_id: &str,
+        unread: bool,
+    ) -> Result<JsonRpcThread, String> {
+        self.manageable_thread_snapshot(thread_id)?;
+        self.session_db
+            .set_thread_unread(thread_id, unread)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.manageable_thread_snapshot(thread_id)
+    }
+
+    pub async fn set_thread_section(
+        &self,
+        thread_id: &str,
+        section_id: Option<String>,
+    ) -> Result<JsonRpcThread, String> {
+        self.manageable_thread_snapshot(thread_id)?;
+        self.session_db
+            .set_thread_section(thread_id, section_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.manageable_thread_snapshot(thread_id)
+    }
+
+    pub async fn upsert_thread_section(
+        &self,
+        section_id: String,
+        project_path: String,
+        name: String,
+        position: Option<i64>,
+    ) -> Result<ThreadSection, String> {
+        self.session_db
+            .upsert_thread_section(UpsertThreadSectionInput {
+                section_id,
+                project_path,
+                name,
+                position,
+            })
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn delete_thread_section(
+        &self,
+        project_path: &str,
+        section_id: &str,
+    ) -> Result<bool, String> {
+        self.session_db
+            .delete_thread_section(project_path, section_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub async fn set_session_title(&self, thread_id: &str, title: &str) -> Result<Value, String> {
         let Some(live_arc) = self.try_load_thread(thread_id)? else {
             return Err("cowork/session/title/set requires threadId and title".to_owned());
         };
+        self.refresh_idle_root(&live_arc)
+            .await
+            .map_err(|e| e.to_string())?;
         let trimmed = title.trim();
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let (event, changed) = {
@@ -3112,49 +3267,10 @@ impl ServerRuntimeState {
             config_obj["providerOptions"] = Value::Object(po);
         }
         let mut effective_tc = cfg.tool_calling.clone();
-        if let Some(po) = session_po {
-            if let Some(b) = po.get("codeMode").and_then(Value::as_bool) {
-                effective_tc.code_mode = b;
-            }
-            if let Some(b) = po.get("deferredToolSearch").and_then(Value::as_bool) {
-                effective_tc.deferred_tool_search = b;
-            }
-            if let Some(s) = po
-                .get("toolCallingStrategy")
-                .and_then(Value::as_str)
-                .and_then(ToolCallingStrategy::parse)
-            {
-                effective_tc.strategy = s;
-            }
+        if let Some(overrides) = overrides {
+            crate::jsonrpc_turn::apply_session_tool_calling_overrides(&mut effective_tc, overrides);
         }
-        if let Some(ovr) = overrides {
-            if let Some(b) = ovr.get("codeMode").and_then(Value::as_bool) {
-                effective_tc.code_mode = b;
-            }
-            if let Some(b) = ovr.get("deferredToolSearch").and_then(Value::as_bool) {
-                effective_tc.deferred_tool_search = b;
-            }
-            if let Some(tc_obj) = ovr.get("toolCalling").and_then(Value::as_object) {
-                if let Some(b) = tc_obj.get("codeMode").and_then(Value::as_bool) {
-                    effective_tc.code_mode = b;
-                }
-                if let Some(b) = tc_obj.get("deferredToolSearch").and_then(Value::as_bool) {
-                    effective_tc.deferred_tool_search = b;
-                }
-                if let Some(s) = tc_obj
-                    .get("strategy")
-                    .and_then(Value::as_str)
-                    .and_then(ToolCallingStrategy::parse)
-                {
-                    effective_tc.strategy = s;
-                }
-            }
-        }
-        config_obj["toolCalling"] = json!({
-            "codeMode": effective_tc.code_mode,
-            "deferredToolSearch": effective_tc.deferred_tool_search,
-            "strategy": effective_tc.strategy,
-        });
+        config_obj["toolCalling"] = json!(effective_tc);
         // The effective profile: the session's stored `userProfile` fields layered over the
         // workspace profile one field at a time (TS `buildNextConfig` spread the patch over
         // `effectiveUserProfile`, and `getSessionConfigEvent` emitted all three fields). The
@@ -3234,11 +3350,10 @@ impl ServerRuntimeState {
                 .load_workspace_config(&cwd)
                 .map_err(|e| e.to_string())?;
         }
-        let backups_toggled = patch.get("backupsEnabled").and_then(Value::as_bool);
         let refreshes_prompt = SYSTEM_PROMPT_REFRESH_CONFIG_KEYS
             .iter()
             .any(|k| patch.contains_key(*k));
-        let (event, meta_for_backup, refreshed_child_prompt, config_changed) = {
+        let (event, refreshed_child_prompt, config_changed) = {
             let mut live = live_arc.lock();
             let before =
                 self.build_session_config_event(&live.id, &cfg, Some(&live.config_overrides));
@@ -3273,19 +3388,13 @@ impl ServerRuntimeState {
                     );
                     (live.parent_session_id.clone(), live.system_prompt.clone())
                 });
-            let meta = (
-                live.id.clone(),
-                live.title.clone(),
-                live.provider.as_str().to_owned(),
-                live.model.clone(),
-            );
             let config_changed = self.build_session_config_event(
                 &live.id,
                 &cfg_before,
                 Some(&prior_overrides),
             )["config"]
                 != evt["config"];
-            (evt, meta, refreshed_child_prompt, config_changed)
+            (evt, refreshed_child_prompt, config_changed)
         };
         // The parent's hydrated controller runs the child's executor turns and persists the
         // child with its own copy of the prompt; update it before persisting so neither path
@@ -3307,29 +3416,6 @@ impl ServerRuntimeState {
         // persisted; an update that leaves the effective config unchanged emitted nothing.
         if config_changed {
             self.broadcast_session_event(thread_id, "cowork/session/config", &event);
-        }
-        if let Some(enabled) = backups_toggled {
-            let state = if enabled {
-                self.backup_manager
-                    .ensure_initial_backup(
-                        &meta_for_backup.0,
-                        &cwd,
-                        Some(meta_for_backup.1),
-                        Some(meta_for_backup.2),
-                        Some(meta_for_backup.3),
-                    )
-                    .unwrap_or_else(|_| {
-                        self.backup_manager.read_session_backup_state(
-                            &meta_for_backup.0,
-                            &cwd,
-                            true,
-                        )
-                    })
-            } else {
-                self.backup_manager
-                    .read_session_backup_state(&meta_for_backup.0, &cwd, false)
-            };
-            self.emit_session_backup_state(&meta_for_backup.0, None, "requested", &state);
         }
         Ok(event)
     }
@@ -3446,7 +3532,7 @@ impl ServerRuntimeState {
     fn check_session_defaults_target(
         &self,
         cwd: &Path,
-        thread_id: &str,
+        _thread_id: &str,
         live_arc: &Arc<Mutex<LiveSession>>,
     ) -> Result<(), String> {
         {
@@ -3457,13 +3543,6 @@ impl ServerRuntimeState {
             if live.busy {
                 return Err("Agent is busy".to_owned());
             }
-        }
-        if let Some(active_task) = self
-            .session_db
-            .get_active_task_for_source_session(thread_id)
-            .map_err(|e| e.to_string())?
-        {
-            return Err(format!("Chat is locked by active task {}", active_task.id));
         }
         Ok(())
     }
@@ -3690,15 +3769,16 @@ impl ServerRuntimeState {
         cwd: &Path,
         target_session_id: &str,
     ) -> Result<Value, String> {
-        if self.task_coordinator.is_task_thread(target_session_id) {
-            return Err("Task threads must be managed through the task lifecycle".to_owned());
-        }
-        if let Ok(Some(active_task)) = self
-            .session_db
-            .get_active_task_for_source_session(target_session_id)
-        {
-            return Err(format!("Chat is locked by active task {}", active_task.id));
-        }
+        self.delete_session_with_condition(cwd, target_session_id, None)
+            .await
+    }
+
+    pub(crate) async fn delete_session_with_condition(
+        &self,
+        cwd: &Path,
+        target_session_id: &str,
+        if_archived_at: Option<&str>,
+    ) -> Result<Value, String> {
         // Workspace-scoped (SessionRegistry.ts `deleteSessionImpl`): a target whose live or
         // persisted working directory is another workspace is rejected before any side effect.
         let target_cwd = if let Some(live) = self.get_live_thread(target_session_id) {
@@ -3714,9 +3794,18 @@ impl ServerRuntimeState {
         {
             return Err("Target session is outside the active workspace".to_owned());
         }
-        // Tombstone first: no new turn can load the thread and no late persist can recreate it.
-        self.deleted_sessions
-            .insert(target_session_id.to_owned(), ());
+        // On a conditional delete, atomically check the archive token and delete the tree
+        // before touching any live turns. Keep the IDs: their parent links are now gone.
+        let mut tree = vec![target_session_id.to_owned()];
+        if let Some(expected) = if_archived_at {
+            let removed = self
+                .session_db
+                .delete_session_tree(target_session_id, Some(expected))
+                .await
+                .map_err(|e| e.to_string())?;
+            tree.extend(removed.into_iter().filter(|id| id != target_session_id));
+        }
+        self.deleted_sessions.write().extend(tree.iter().cloned());
         // Signal the children now; they are awaited below once the root turn has settled.
         if let Some(ctrl) = self
             .agent_controls
@@ -3735,7 +3824,7 @@ impl ServerRuntimeState {
         // cancel and await every descendant so their final persists land before the tree's rows
         // are removed. `SessionDb` also drops late writes for deleted ids if a wait times out.
         let tree_ids = self
-            .quiesce_session_tree_for_delete(target_session_id)
+            .quiesce_session_tree_for_delete(target_session_id, tree)
             .await;
         for id in &tree_ids {
             self.journal.wait_for_idle(id).await;
@@ -3744,13 +3833,19 @@ impl ServerRuntimeState {
             self.thread_emit_gates.remove(id);
             self.session_persist_locks.remove(id);
             self.retired_interaction_managers.remove(id);
-            self.turn_setup_interrupts.remove(id);
         }
         self.creation_keys
             .retain(|_, bound_id| !tree_ids.contains(bound_id));
-        if let Err(e) = self.session_db.delete_session(target_session_id).await {
+        // Normally this is the first durable delete. For retention, sweep any final writes
+        // against the captured IDs after the turns and journal have drained.
+        if if_archived_at.is_some() {
+            self.session_db
+                .sweep_deleted_session_rows(&tree_ids)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else if let Err(e) = self.session_db.delete_session(target_session_id).await {
             for id in &tree_ids {
-                self.deleted_sessions.remove(id);
+                self.deleted_sessions.write().remove(id);
             }
             return Err(e.to_string());
         }
@@ -3766,10 +3861,12 @@ impl ServerRuntimeState {
     async fn wait_for_turns_to_settle(&self, session_ids: &[String], deadline: Instant) {
         loop {
             let notified = self.turn_settled_notify.notified();
-            let Some(busy) = session_ids
-                .iter()
-                .find(|id| self.active_turns.contains_key(id.as_str()))
-            else {
+            // In the handoff the runner is installed before its setup flag is removed.
+            // Look at setup first so we cannot miss a turn that activates between the reads.
+            let Some(busy) = session_ids.iter().find(|id| {
+                self.turn_setup_interrupts.contains_key(id.as_str())
+                    || self.active_turns.contains_key(id.as_str())
+            }) else {
                 return;
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3787,15 +3884,18 @@ impl ServerRuntimeState {
     /// Tombstones `root` and all its live and persisted descendants, cancels their child agents
     /// and turns, and waits (bounded) until each child's loop has stored its final state.
     /// Returns the whole tree, `root` first.
-    async fn quiesce_session_tree_for_delete(&self, root: &str) -> Vec<String> {
+    async fn quiesce_session_tree_for_delete(
+        &self,
+        root: &str,
+        mut tree: Vec<String>,
+    ) -> Vec<String> {
         let deadline = Instant::now() + DELETE_SESSION_SETTLE_TIMEOUT;
-        let mut tree = vec![root.to_owned()];
         let mut seen: HashSet<String> = tree.iter().cloned().collect();
         let mut next = 0;
         while next < tree.len() {
             let session_id = tree[next].clone();
             next += 1;
-            self.deleted_sessions.insert(session_id.clone(), ());
+            self.deleted_sessions.write().insert(session_id.clone());
             if session_id != root {
                 self.interrupt_session_for_quiesce(&session_id, "Chat deleted");
             }
@@ -3846,14 +3946,10 @@ impl ServerRuntimeState {
                 sub.value_mut().remove(connection_id);
             }
         }
-        if self.is_workspace_control_events_allowed(connection_id) {
-            self.workspace_subscribers
-                .entry(key)
-                .or_default()
-                .insert(connection_id.to_owned());
-        } else if let Some(mut sub) = self.workspace_subscribers.get_mut(&key) {
-            sub.value_mut().remove(connection_id);
-        }
+        self.workspace_subscribers
+            .entry(key)
+            .or_default()
+            .insert(connection_id.to_owned());
 
         let cfg = self.load_workspace_config(cwd).map_err(|e| e.to_string())?;
         let session_id = self.get_or_create_workspace_state_id(cwd);
@@ -4468,10 +4564,6 @@ impl ServerRuntimeState {
     }
 
     pub async fn shutdown(&self) {
-        let mobile_h3 = self.mobile_h3.write().take();
-        if let Some(h3) = mobile_h3 {
-            h3.stop().await;
-        }
         if let Some(task) = self.bootstrap_task.lock().take() {
             task.abort();
         }
@@ -4486,11 +4578,6 @@ impl ServerRuntimeState {
         if let Some(bus) = self.skill_mutation_bus.lock().take() {
             bus.stop();
         }
-        if let Some((_, ticker)) = self.skill_improvement.lock().take()
-            && let Some(h) = ticker
-        {
-            h.abort();
-        }
         for entry in self.agent_controls.iter() {
             entry.value().interrupt_running_children();
         }
@@ -4500,8 +4587,6 @@ impl ServerRuntimeState {
         *self.runtime_lease.lock() = None;
         self.pending_codex_logins.clear();
         self.codex_pool.close_all().await;
-        self.task_subscribers.clear();
-        self.connection_access.clear();
         self.ws_sinks.clear();
         self.sessions.clear();
         self.journal.close().await;
@@ -5917,7 +6002,6 @@ mod tests {
             false,
             session_db,
             journal,
-            None,
             None,
             None,
             false,

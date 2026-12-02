@@ -2,10 +2,8 @@
 //!
 //! Ported from `apps/desktop/src/ui/settings/` and `apps/desktop/src/ui/settings/pages/`.
 
-pub mod backup;
 pub mod chats;
 pub mod connectors;
-pub(crate) mod conversation_import;
 pub mod desktop;
 pub mod developer;
 pub mod experiments;
@@ -18,7 +16,6 @@ pub mod primitives;
 pub mod privacy_telemetry;
 pub mod providers;
 pub mod providers_utils;
-pub mod remote_access;
 pub mod shell;
 pub mod state;
 pub mod subagents;
@@ -45,8 +42,7 @@ use crate::views::settings::shell::{resolve_active_page_with_groups, settings_la
 
 /// Builds the structural Settings pieces for `views::shell::build_settings_frame`.
 pub fn build_layout(s: &AppState, _cx: &Cx<AppState>, k: &Kit, t: &ThemeTokens) -> SettingsLayout {
-    let (active_page, remote_access_available, include_dev, groups) =
-        resolve_active_page_with_groups(s);
+    let (active_page, include_dev, groups) = resolve_active_page_with_groups(s);
     let content = match active_page {
         SettingsPageId::Models | SettingsPageId::Providers => providers::view(s, k, t),
         SettingsPageId::Subagents => subagents::view(s, k, t),
@@ -55,8 +51,6 @@ pub fn build_layout(s: &AppState, _cx: &Cx<AppState>, k: &Kit, t: &ThemeTokens) 
         | SettingsPageId::Mcp => tool_access::view(s, k, t),
         SettingsPageId::Defaults | SettingsPageId::Workspaces => workspaces::view(s, k, t),
         SettingsPageId::ProfileMemory | SettingsPageId::Memory => memory::view(s, k, t),
-        SettingsPageId::RemoteAccess => remote_access::view(s, k, t),
-        SettingsPageId::Backup => backup::view(s, k, t),
         SettingsPageId::Chats | SettingsPageId::ArchivedChats => chats::view(s, k, t),
         SettingsPageId::Desktop => desktop::view(s, k, t),
         SettingsPageId::Diagnostics | SettingsPageId::Developer => developer::view(s, k, t),
@@ -66,16 +60,7 @@ pub fn build_layout(s: &AppState, _cx: &Cx<AppState>, k: &Kit, t: &ThemeTokens) 
         SettingsPageId::PrivacyTelemetry => privacy_telemetry::view(s, k, t),
     };
 
-    settings_layout_with_groups(
-        s,
-        k,
-        t,
-        active_page,
-        remote_access_available,
-        include_dev,
-        &groups,
-        content,
-    )
+    settings_layout_with_groups(s, k, t, active_page, include_dev, &groups, content)
 }
 
 /// Renders the full-window Settings shell in a standalone `SplitView` (used by settings tests).

@@ -333,6 +333,21 @@ pub fn anchored_menu(
         .modal(true, on_close)
 }
 
+/// A non-modal submenu anchored to a row in an open menu. The parent menu owns dismissal and
+/// the background scrim; the submenu stays above it and closes through the same app state.
+pub fn anchored_submenu(
+    key: impl Into<String>,
+    anchor_key: impl Into<String>,
+    rows: Vec<El>,
+    k: &Kit,
+    t: &ThemeTokens,
+) -> El {
+    super::menu_card(k, t, rows)
+        .key(key.into())
+        .focus_group()
+        .anchored_fit(anchor_key, Side::Right, Align::Start, 0.0)
+}
+
 /// A context menu: [`anchored_menu`] opened at window point (`x`, `y`), where the secondary
 /// press landed. Returns one overlay holding a zero-size anchor at the point and the menu.
 pub fn context_menu_at(

@@ -260,6 +260,30 @@ enum CallReply {
     Fatal(String),
 }
 
+/// Zero-allocation byte counter for measuring serialized JSON size.
+#[derive(Default)]
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_serialized_byte_len(value: &Value) -> usize {
+    let mut counter = JsonByteCounter::default();
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
+}
+
 /// State shared by one run's host functions.
 struct HostState {
     catalog: Arc<dyn CodeModeCatalog>,
@@ -309,7 +333,7 @@ impl HostState {
             return Err(program_error("code mode cancelled"));
         }
         let payload = payload.map_err(program_error)?;
-        let payload_len = serde_json::to_string(&payload).map_or(usize::MAX, |s| s.len());
+        let payload_len = json_serialized_byte_len(&payload);
         if payload_len > self.limits.max_argument_bytes {
             return Err(program_error(
                 "code mode tool input exceeds maxArgumentBytes",
@@ -365,7 +389,8 @@ impl HostState {
             return CallReply::Error("code mode cancelled".to_owned());
         };
 
-        let call_id = Uuid::new_v4().to_string();
+        let observe = self.on_event.is_some();
+        let call_id = observe.then(|| Uuid::new_v4().to_string());
         let name = match operation {
             Operation::Search => "toolSearch".to_owned(),
             Operation::Call => payload
@@ -374,41 +399,50 @@ impl HostState {
                 .unwrap_or("unknown")
                 .to_owned(),
         };
-        self.emit(CodeModeCallEvent::Start {
-            execution_id: self.execution_id.clone(),
-            call_id: call_id.clone(),
-            operation: operation.as_str().to_owned(),
-            name: name.clone(),
-            input: payload.clone(),
-        });
+        if let Some(cid) = &call_id {
+            self.emit(CodeModeCallEvent::Start {
+                execution_id: self.execution_id.clone(),
+                call_id: cid.clone(),
+                operation: operation.as_str().to_owned(),
+                name: name.clone(),
+                input: payload.clone(),
+            });
+        }
 
-        let started = Instant::now();
+        let started = observe.then(Instant::now);
         let result = match operation {
             Operation::Search => {
                 let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
                 self.catalog.search(query, call_cancel.clone()).await
             }
             Operation::Call => {
-                let arguments = payload.get("arguments").cloned().unwrap_or(Value::Null);
+                let arguments = match payload {
+                    Value::Object(mut map) => map.remove("arguments").unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
                 self.catalog
                     .call(&name, arguments, call_cancel.clone())
                     .await
             }
         };
         drop(permit);
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let duration_ms = started.map_or(0, |t| {
+            u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
 
         let end = |status: &str, output: Option<Value>, error: Option<String>| {
-            self.emit(CodeModeCallEvent::End {
-                execution_id: self.execution_id.clone(),
-                call_id: call_id.clone(),
-                operation: operation.as_str().to_owned(),
-                name: name.clone(),
-                status: status.to_owned(),
-                duration_ms,
-                output,
-                error,
-            });
+            if let Some(cid) = &call_id {
+                self.emit(CodeModeCallEvent::End {
+                    execution_id: self.execution_id.clone(),
+                    call_id: cid.clone(),
+                    operation: operation.as_str().to_owned(),
+                    name: name.clone(),
+                    status: status.to_owned(),
+                    duration_ms,
+                    output,
+                    error,
+                });
+            }
         };
         let settled_status = if call_cancel.is_cancelled() {
             "cancelled"
@@ -418,7 +452,7 @@ impl HostState {
 
         match result {
             Ok(value) => {
-                let value_len = serde_json::to_string(&value).map_or(usize::MAX, |s| s.len());
+                let value_len = json_serialized_byte_len(&value);
                 let envelope_len = value_len.saturating_add(RESULT_ENVELOPE_BYTES);
                 let transport_out = self
                     .transport_bytes
@@ -426,25 +460,33 @@ impl HostState {
                     .saturating_add(envelope_len);
                 if transport_out > self.limits.max_transport_bytes {
                     let message = "code mode exceeded maxTransportBytes".to_owned();
-                    end("failed", None, Some(message.clone()));
+                    if observe {
+                        end("failed", None, Some(message.clone()));
+                    }
                     CallReply::Fatal(message)
                 } else if value_len > self.limits.max_output_bytes {
                     let message = "code mode tool output exceeds maxOutputBytes".to_owned();
-                    end("failed", None, Some(message.clone()));
+                    if observe {
+                        end("failed", None, Some(message.clone()));
+                    }
                     CallReply::Error(message)
                 } else {
-                    end(settled_status, Some(value.clone()), None);
+                    if observe {
+                        end(settled_status, Some(value.clone()), None);
+                    }
                     CallReply::Value(value)
                 }
             }
             Err(message) => {
                 let clipped: String = message.chars().take(MAX_TOOL_ERROR_CHARS).collect();
-                let status = if call_cancel.is_cancelled() {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
-                end(status, None, Some(clipped.clone()));
+                if observe {
+                    let status = if call_cancel.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    end(status, None, Some(clipped.clone()));
+                }
                 CallReply::Error(clipped)
             }
         }

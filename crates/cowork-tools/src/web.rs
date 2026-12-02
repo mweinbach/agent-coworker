@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cowork_sandbox::policy_allows_network;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use htmd::HtmlToMarkdown;
 use reqwest::redirect::Policy as RedirectPolicy;
 use scraper::{Html, Selector};

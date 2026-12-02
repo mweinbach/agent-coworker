@@ -7,20 +7,19 @@ use cowork_config::{ProviderName, SandboxConfig, SandboxMode, same_workspace_pat
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::error::{Result, StorageError, is_corruption_error};
 use crate::hardening::{ensure_private_directory, harden_sqlite_family, quarantine_corrupted_db};
 use crate::legacy_import::{create_legacy_session_snapshot, import_legacy_snapshots_from_dir};
 use crate::migrations::{bootstrap_session_db, get_applied_migration_versions};
 use crate::types::{
-    AgentExecutionState, ConversationImportPersistResult, CreateTaskInput,
-    PersistedExternalConversationImport, PersistedExternalConversationImportMutation,
-    PersistedSessionMutation, PersistedSessionRecord, PersistedSessionSnapshotData,
-    PersistedSessionSummary, PersistedThreadJournalEvent, PersistedThreadJournalFailure,
-    PersistedThreadMetadata, PersistedThreadMetadataPatch, RootThreadListRow, SessionDbOptions,
-    SessionKind, SessionPersistenceStatus, SessionTitleSource, StartupReconciliationReport,
-    ThreadJournalEventInput,
+    AgentExecutionState, ConversationImportPersistResult, PersistedExternalConversationImport,
+    PersistedExternalConversationImportMutation, PersistedSessionMutation, PersistedSessionRecord,
+    PersistedSessionSnapshotData, PersistedSessionSummary, PersistedThreadJournalEvent,
+    PersistedThreadJournalFailure, PersistedThreadMetadata, PersistedThreadMetadataPatch,
+    RootThreadListRow, RootThreadListing, SessionDbOptions, SessionKind, SessionPersistenceStatus,
+    SessionTitleSource, StartupReconciliationReport, ThreadJournalEventInput, ThreadSection,
+    UpsertThreadSectionInput,
 };
 use crate::write_coordinator::{
     SessionDbWriteCoordinator, SessionDbWriteCoordinatorOptions, SessionDbWriteLockDiagnostics,
@@ -32,6 +31,58 @@ const ANONYMOUS_IN_MEMORY_DB_PATH: &str = ":memory:";
 // Legacy JS tool results may exceed serde_json's default limit of 128. Keep the
 // resulting Value bounded for subsequent recursive clones, serialization and drop.
 const MAX_STORED_JSON_DEPTH: usize = 192;
+const MAX_THREAD_SECTIONS_PER_PROJECT: usize = 100;
+const MAX_THREAD_SECTION_ID_LEN: usize = 64;
+const MAX_THREAD_SECTION_NAME_LEN: usize = 80;
+
+fn thread_organization_validation(field: &str, message: impl Into<String>) -> StorageError {
+    StorageError::Validation {
+        field: field.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn validate_thread_section_id(section_id: &str) -> Result<()> {
+    let valid = !section_id.is_empty()
+        && section_id.len() <= MAX_THREAD_SECTION_ID_LEN
+        && section_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    if !valid {
+        return Err(thread_organization_validation(
+            "sectionId",
+            format!(
+                "must be 1..{MAX_THREAD_SECTION_ID_LEN} ASCII letters, digits, hyphens, or underscores"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_thread_project_path(project_path: &str) -> Result<()> {
+    if project_path.trim().is_empty() {
+        return Err(thread_organization_validation(
+            "projectPath",
+            "must not be empty",
+        ));
+    }
+    Ok(())
+}
+
+fn increment_thread_organization_revision(conn: &Connection) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE thread_organization_revision
+         SET revision = revision + 1
+         WHERE singleton = 1",
+        [],
+    )?;
+    if changed != 1 {
+        return Err(StorageError::Conflict(
+            "Thread organization revision singleton is missing".to_owned(),
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) fn decode_stored_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     if let Ok(value) = serde_json::from_str(raw) {
@@ -76,7 +127,7 @@ pub(crate) fn decode_stored_json<T: serde::de::DeserializeOwned>(raw: &str) -> R
 ///
 /// Maintains a WAL read-write handle and an isolated committed read-only handle,
 /// enforces `0600` file permissions, quarantines corrupted DB files to `.corrupt.<ISO>.bak`,
-/// applies schema migrations `1..28`, and coordinates writes via `SessionDbWriteCoordinator`.
+/// applies schema migrations `1..29`, and coordinates writes via `SessionDbWriteCoordinator`.
 pub struct SessionDb {
     db_path: PathBuf,
     sessions_dir: PathBuf,
@@ -232,13 +283,30 @@ impl SessionDb {
         &self,
         mutation: PersistedSessionMutation,
     ) -> Result<u64> {
+        self.persist_session_mutation_at_revision(mutation, None)
+            .await
+    }
+
+    /// Compare-and-swap for writers holding a cached full session. Revision zero denotes
+    /// creation. Do not let a serialized but stale writer replace a newer canonical transcript.
+    pub async fn persist_session_mutation_at_revision(
+        &self,
+        mutation: PersistedSessionMutation,
+        expected_revision: Option<u64>,
+    ) -> Result<u64> {
         self.write_coordinator
             .run_exclusive("persist_session_mutation", || async {
                 // Checked under the write lock so it is ordered against `delete_session`.
                 if self.is_deleted_session_or_child(&mutation) {
                     return Ok(0);
                 }
-                self.with_rw_conn_mut(|conn| persist_session_mutation_sync(conn, &mutation))
+                self.with_rw_conn_mut(|conn| {
+                    let tx = conn.transaction()?;
+                    let seq =
+                        persist_session_mutation_in_tx(&tx, &mutation, None, expected_revision)?;
+                    tx.commit()?;
+                    Ok(seq)
+                })
             })
             .await
     }
@@ -269,7 +337,7 @@ impl SessionDb {
                     let tx = conn.transaction()?;
                     let stored = read_session_record_from_conn(&tx, &mutation.session_id)?;
                     reconcile(stored.as_ref(), &mut mutation.snapshot);
-                    let next_seq = persist_session_mutation_in_tx(&tx, &mutation, None)?;
+                    let next_seq = persist_session_mutation_in_tx(&tx, &mutation, None, None)?;
                     tx.commit()?;
                     Ok((next_seq, mutation.snapshot))
                 })
@@ -288,6 +356,18 @@ impl SessionDb {
     }
 
     pub async fn persist_session_snapshot(&self, session_id: &str, snapshot: &Value) -> Result<()> {
+        self.persist_session_snapshot_at_revision(session_id, snapshot, None)
+            .await
+    }
+
+    /// A concurrent session commit owns the newer projection; never replace it with a
+    /// snapshot built for an earlier revision.
+    pub async fn persist_session_snapshot_at_revision(
+        &self,
+        session_id: &str,
+        snapshot: &Value,
+        revision: Option<u64>,
+    ) -> Result<()> {
         let updated_at = snapshot
             .get("updatedAt")
             .and_then(|v| v.as_str())
@@ -295,17 +375,22 @@ impl SessionDb {
             .unwrap_or_else(now_iso);
         let serialized = serde_json::to_string(snapshot)?;
         let sid = session_id.to_string();
+        // SQLite integers are signed 64-bit; `last_event_seq` never exceeds that, so a larger
+        // revision simply matches no row.
+        let revision_param = revision.map(|r| i64::try_from(r).unwrap_or(i64::MAX));
 
         self.write_coordinator
             .run_exclusive("persist_session_snapshot", || async move {
                 self.with_rw_conn_mut(|conn| {
                     conn.execute(
                         "INSERT INTO session_snapshots (session_id, updated_at, snapshot_json)
-                         VALUES (?1, ?2, ?3)
+                         SELECT ?1, ?2, ?3 WHERE ?4 IS NULL OR EXISTS (
+                             SELECT 1 FROM sessions WHERE session_id = ?1 AND last_event_seq = ?4
+                         )
                          ON CONFLICT(session_id) DO UPDATE SET
                            updated_at = excluded.updated_at,
                            snapshot_json = excluded.snapshot_json",
-                        params![sid, updated_at, serialized],
+                        params![sid, updated_at, serialized, revision_param],
                     )?;
                     Ok(())
                 })
@@ -487,6 +572,34 @@ impl SessionDb {
         self.with_read_conn(|conn| read_session_record_from_conn(conn, session_id))
     }
 
+    /// Avoid decoding the canonical messages on every cache hit. The caller's subsequent
+    /// write still has to check the revision in its transaction.
+    pub fn get_newer_session_record(
+        &self,
+        session_id: &str,
+        known_revision: u64,
+    ) -> Result<Option<PersistedSessionRecord>> {
+        self.with_read_conn(|conn| {
+            let revision = conn
+                .query_row(
+                    "SELECT last_event_seq FROM sessions WHERE session_id = ?1",
+                    params![session_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .map(|seq| seq.max(0) as u64);
+            match revision {
+                Some(current) if current != known_revision => {
+                    read_session_record_from_conn(conn, session_id)?
+                        .map(Some)
+                        .ok_or_else(|| StorageError::NotFound(session_id.to_owned()))
+                }
+                None if known_revision > 0 => Err(StorageError::NotFound(session_id.to_owned())),
+                _ => Ok(None),
+            }
+        })
+    }
+
     pub fn get_session_working_directory(&self, session_id: &str) -> Result<Option<String>> {
         self.with_read_conn(|conn| {
             Ok(conn
@@ -503,7 +616,7 @@ impl SessionDb {
     /// excluding `session_id` itself (`sessionDb.listSessionTreeIds` parity).
     pub fn list_session_tree_ids(&self, session_id: &str) -> Result<Vec<String>> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "WITH RECURSIVE session_tree(session_id) AS (
                    SELECT ?1
                    UNION
@@ -529,7 +642,7 @@ impl SessionDb {
             return Ok(Vec::new());
         }
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT session_id
                  FROM sessions
                  WHERE parent_session_id = ?1 AND session_kind != 'root'
@@ -556,7 +669,7 @@ impl SessionDb {
         let filter_ws = working_directory.map(str::trim).filter(|s| !s.is_empty());
 
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT
                    session_id, title, title_source, title_model, provider, model,
                    created_at, updated_at, message_count, last_event_seq,
@@ -567,11 +680,17 @@ impl SessionDb {
             )?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
+            let mut path_matches = HashMap::new();
             while let Some(row) = rows.next()? {
-                if let Some(target) = filter_ws
-                    && !same_workspace_path(&row.get::<_, String>("working_directory")?, target)
-                {
-                    continue;
+                if let Some(target) = filter_ws {
+                    let wd: String = row.get("working_directory")?;
+                    if wd != target
+                        && !*path_matches
+                            .entry(wd.clone())
+                            .or_insert_with(|| same_workspace_path(&wd, target))
+                    {
+                        continue;
+                    }
                 }
                 if let Some(summary) = read_session_summary(row)? {
                     out.push(summary);
@@ -582,18 +701,18 @@ impl SessionDb {
     }
 
     /// List chat summaries in one read. Keep idle roots here: a busy live session may
-    /// override an otherwise unlistable row. The server merges live state before paging.
-    pub fn list_root_thread_summaries(
-        &self,
-        workspace: Option<&str>,
-    ) -> Result<Vec<RootThreadListRow>> {
+    /// override an otherwise unlistable row. The server merges live state before paging,
+    /// using `listed_elsewhere` so loaded chats follow the same project membership.
+    pub fn list_root_thread_summaries(&self, workspace: Option<&str>) -> Result<RootThreadListing> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT s.session_id, s.title, s.title_source, s.title_model, s.provider, s.model,
                         s.created_at, s.updated_at, s.message_count, s.last_event_seq,
                         s.has_pending_ask, s.has_pending_approval, s.working_directory,
                         s.execution_state, s.last_message_preview, m.pinned, m.pinned_at,
-                        m.archived, m.archived_at, m.updated_at AS metadata_updated_at,
+                        m.archived, m.archived_at, m.project_id, m.project_path, m.section_id,
+                        m.unread, m.updated_at AS metadata_updated_at,
+                        COALESCE(m.project_path, s.working_directory) AS effective_project_path,
                         (SELECT MAX(seq) FROM thread_journal_events WHERE thread_id = s.session_id) AS journal_tail
                  FROM sessions s
                  LEFT JOIN thread_metadata m ON m.thread_id = s.session_id
@@ -604,39 +723,85 @@ impl SessionDb {
             )?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
+            let mut listed_elsewhere = HashSet::new();
             let mut path_matches = HashMap::new();
             while let Some(row) = rows.next()? {
-                let wd: String = row.get("working_directory")?;
-                if let Some(target) = workspace && wd != target
-                    && !*path_matches.entry(wd.clone()).or_insert_with(|| same_workspace_path(&wd, target))
-                { continue; }
+                let effective_project_path: String = row.get("effective_project_path")?;
+                if let Some(target) = workspace
+                    && effective_project_path != target
+                    && !*path_matches.entry(effective_project_path.clone()).or_insert_with(|| {
+                        same_workspace_path(&effective_project_path, target)
+                    })
+                {
+                    listed_elsewhere.insert(row.get("session_id")?);
+                    continue;
+                }
                 let Some(session) = read_session_summary(row)? else { continue };
+                let metadata = PersistedThreadMetadata {
+                    thread_id: session.session_id.clone(),
+                    pinned: row.get::<_, Option<bool>>("pinned")?.unwrap_or(false),
+                    pinned_at: row.get("pinned_at")?,
+                    archived: row.get::<_, Option<bool>>("archived")?.unwrap_or(false),
+                    archived_at: row.get("archived_at")?,
+                    project_id: row.get("project_id")?,
+                    project_path: row.get("project_path")?,
+                    section_id: row.get("section_id")?,
+                    unread: row.get::<_, Option<bool>>("unread")?.unwrap_or(false),
+                    updated_at: row.get::<_, Option<String>>("metadata_updated_at")?.unwrap_or_default(),
+                };
                 out.push(RootThreadListRow {
-                    working_directory: wd,
+                    working_directory: row.get("working_directory")?,
+                    project_path: metadata
+                        .project_path
+                        .clone()
+                        .unwrap_or_else(|| effective_project_path.clone()),
+                    project_id: metadata.project_id.clone(),
+                    section_id: metadata.section_id.clone(),
+                    unread: metadata.unread,
                     last_message_preview: row.get::<_, Option<String>>("last_message_preview")?.unwrap_or_default(),
                     execution_state: row.get::<_, Option<String>>("execution_state")?.as_deref().and_then(AgentExecutionState::from_db),
-                    metadata: PersistedThreadMetadata {
-                        thread_id: session.session_id.clone(),
-                        pinned: row.get::<_, Option<bool>>("pinned")?.unwrap_or(false),
-                        pinned_at: row.get("pinned_at")?,
-                        archived: row.get::<_, Option<bool>>("archived")?.unwrap_or(false),
-                        archived_at: row.get("archived_at")?,
-                        updated_at: row.get::<_, Option<String>>("metadata_updated_at")?.unwrap_or_default(),
-                    },
+                    metadata,
                     journal_tail_seq: row.get::<_, Option<i64>>("journal_tail")?.unwrap_or(0).max(0) as u64,
                     session,
                 });
             }
-            Ok(out)
+            Ok(RootThreadListing {
+                workspace: workspace.map(str::to_owned),
+                rows: out,
+                listed_elsewhere,
+            })
         })
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<()> {
-        let sid = session_id.to_string();
+        self.delete_session_tree(session_id, None).await.map(drop)
+    }
+
+    /// Checks the archive token (when supplied) and removes the tree in one transaction.
+    /// Returns its IDs so callers can still retire cached descendants after the links are gone.
+    pub async fn delete_session_tree(
+        &self,
+        session_id: &str,
+        if_archived_at: Option<&str>,
+    ) -> Result<Vec<String>> {
         self.write_coordinator
-            .run_exclusive("delete_session", || async move {
+            .run_exclusive("delete_session", || async {
                 self.with_rw_conn_mut(|conn| {
                     let tx = conn.transaction()?;
+                    if let Some(expected) = if_archived_at {
+                        let matches: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sessions s
+                             JOIN thread_metadata m ON m.thread_id = s.session_id
+                             WHERE s.session_id = ?1 AND m.archived = 1 AND m.archived_at = ?2)",
+                            params![session_id, expected],
+                            |row| row.get(0),
+                        )?;
+                        if !matches {
+                            return Err(StorageError::Conflict(
+                                "Session is no longer archived at ifArchivedAt".to_owned(),
+                            ));
+                        }
+                    }
                     let tree_ids: Vec<String> = {
                         let mut stmt = tx.prepare(
                             "WITH RECURSIVE session_tree(session_id) AS (
@@ -647,38 +812,56 @@ impl SessionDb {
                              )
                              SELECT session_id FROM session_tree",
                         )?;
-                        let mapped = stmt.query_map(params![sid], |r| r.get::<_, String>(0))?;
-                        let mut v = Vec::new();
-                        for item in mapped {
-                            v.push(item?);
-                        }
-                        v
+                        let mapped = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+                        mapped.collect::<rusqlite::Result<_>>()?
                     };
-                    for id in &tree_ids {
-                        tx.execute(
-                            "DELETE FROM thread_journal_events WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM thread_journal_failures WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM thread_metadata WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM thread_creation_keys WHERE thread_id = ?1",
-                            params![id],
-                        )?;
-                        tx.execute("DELETE FROM sessions WHERE session_id = ?1", params![id])?;
-                    }
-                    tx.commit()?;
-                    self.deleted_session_ids.lock().extend(tree_ids);
-                    Ok(())
+                    self.delete_session_rows(tx, &tree_ids)?;
+                    Ok(tree_ids)
                 })
             })
             .await
+    }
+
+    /// Drains any late writes for a retired tree; never discovers extra targets on this pass.
+    pub async fn sweep_deleted_session_rows(&self, tree_ids: &[String]) -> Result<()> {
+        self.write_coordinator
+            .run_exclusive("sweep_deleted_session_rows", || async {
+                self.with_rw_conn_mut(|conn| {
+                    self.delete_session_rows(conn.transaction()?, tree_ids)
+                })
+            })
+            .await
+    }
+
+    fn delete_session_rows(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        tree_ids: &[String],
+    ) -> Result<()> {
+        for id in tree_ids {
+            tx.execute(
+                "DELETE FROM thread_journal_events WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM thread_journal_failures WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM thread_metadata WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM thread_creation_keys WHERE thread_id = ?1",
+                params![id],
+            )?;
+            tx.execute("DELETE FROM sessions WHERE session_id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        self.deleted_session_ids
+            .lock()
+            .extend(tree_ids.iter().cloned());
+        Ok(())
     }
 
     pub fn get_messages(
@@ -761,7 +944,7 @@ impl SessionDb {
             };
 
             let raw_rows: Vec<_> = if let Some(lim) = limit {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
                      FROM thread_journal_events
                      WHERE thread_id = ?1 AND seq > ?2
@@ -774,7 +957,7 @@ impl SessionDb {
                 )?;
                 iter.collect::<rusqlite::Result<Vec<_>>>()?
             } else {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
                      FROM thread_journal_events
                      WHERE thread_id = ?1 AND seq > ?2
@@ -968,68 +1151,438 @@ impl SessionDb {
         self.write_coordinator
             .run_exclusive("upsert_thread_metadata", || async move {
                 self.with_rw_conn_mut(|conn| {
-                    let existing: Option<(i64, Option<String>, i64, Option<String>)> = conn
+                    let PersistedThreadMetadataPatch {
+                        thread_id,
+                        pinned,
+                        pinned_at,
+                        archived,
+                        archived_at,
+                        project_id,
+                        project_path,
+                        section_id,
+                        unread,
+                        updated_at,
+                    } = patch;
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let working_directory: String = tx
                         .query_row(
-                            "SELECT pinned, pinned_at, archived, archived_at
-                             FROM thread_metadata WHERE thread_id = ?1",
-                            params![patch.thread_id],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                            "SELECT working_directory FROM sessions WHERE session_id = ?1",
+                            params![thread_id],
+                            |row| row.get(0),
                         )
-                        .optional()?;
-                    let (cur_pinned, cur_pinned_at, cur_archived, cur_archived_at) =
-                        existing.unwrap_or((0, None, 0, None));
+                        .optional()?
+                        .ok_or_else(|| StorageError::NotFound(thread_id.clone()))?;
+                    let existing = tx
+                        .query_row(
+                            "SELECT thread_id, pinned, pinned_at, archived, archived_at,
+                                    project_id, project_path, section_id, unread, updated_at
+                             FROM thread_metadata WHERE thread_id = ?1",
+                            params![thread_id],
+                            |row| {
+                                Ok(PersistedThreadMetadata {
+                                    thread_id: row.get(0)?,
+                                    pinned: row.get::<_, i64>(1)? != 0,
+                                    pinned_at: row.get(2)?,
+                                    archived: row.get::<_, i64>(3)? != 0,
+                                    archived_at: row.get(4)?,
+                                    project_id: row.get(5)?,
+                                    project_path: row.get(6)?,
+                                    section_id: row.get(7)?,
+                                    unread: row.get::<_, i64>(8)? != 0,
+                                    updated_at: row.get(9)?,
+                                })
+                            },
+                        )
+                        .optional()?
+                        .unwrap_or_default();
 
-                    let next_pinned = patch.pinned.unwrap_or(cur_pinned != 0);
-                    let next_pinned_at = match patch.pinned_at {
-                        Some(val) => val,
-                        None if next_pinned => cur_pinned_at.or_else(|| Some(now_iso())),
+                    let next_pinned = pinned.unwrap_or(existing.pinned);
+                    let next_pinned_at = match pinned_at {
+                        Some(value) => value,
+                        None if next_pinned => existing.pinned_at.or_else(|| Some(now_iso())),
                         None => None,
                     };
-                    let next_archived = patch.archived.unwrap_or(cur_archived != 0);
-                    let next_archived_at = match patch.archived_at {
-                        Some(val) => val,
-                        None if next_archived => cur_archived_at.or_else(|| Some(now_iso())),
+                    let next_archived = archived.unwrap_or(existing.archived);
+                    let next_archived_at = match archived_at {
+                        Some(value) => value,
+                        None if next_archived => existing.archived_at.or_else(|| Some(now_iso())),
                         None => None,
                     };
-                    let updated_at = patch.updated_at.unwrap_or_else(now_iso);
+                    let next_project_id = match project_id {
+                        Some(value) => value,
+                        None => existing.project_id,
+                    };
+                    let next_project_path = match project_path {
+                        Some(value) => value,
+                        None => existing.project_path.clone(),
+                    };
+                    if next_project_id.is_some() != next_project_path.is_some() {
+                        return Err(thread_organization_validation(
+                            "projectOverride",
+                            "projectId and projectPath must be set or cleared together",
+                        ));
+                    }
+                    if let Some(project_id) = next_project_id.as_deref()
+                        && project_id.trim().is_empty()
+                    {
+                        return Err(thread_organization_validation(
+                            "projectId",
+                            "must not be empty",
+                        ));
+                    }
+                    if let Some(project_path) = next_project_path.as_deref() {
+                        validate_thread_project_path(project_path)?;
+                    }
+                    let effective_project_path = next_project_path
+                        .clone()
+                        .unwrap_or_else(|| working_directory.clone());
 
-                    conn.execute(
+                    let section_was_patched = section_id.is_some();
+                    let mut next_section_id = match section_id {
+                        Some(value) => value,
+                        None => existing.section_id,
+                    };
+                    if next_project_path != existing.project_path && !section_was_patched {
+                        next_section_id = None;
+                    }
+                    if let Some(section_id) = next_section_id.as_deref() {
+                        validate_thread_section_id(section_id)?;
+                        let section_project_path: Option<String> = tx
+                            .query_row(
+                                "SELECT project_path FROM thread_sections WHERE section_id = ?1",
+                                params![section_id],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        let section_project_path = section_project_path
+                            .ok_or_else(|| StorageError::NotFound(section_id.to_owned()))?;
+                        if section_project_path != effective_project_path {
+                            return Err(StorageError::Conflict(
+                                "Section belongs to a different project".to_owned(),
+                            ));
+                        }
+                    }
+                    let next_unread = unread.unwrap_or(existing.unread);
+                    let next_updated_at = updated_at.unwrap_or_else(now_iso);
+
+                    let changed = tx.execute(
                         "INSERT INTO thread_metadata (
-                           thread_id, pinned, pinned_at, archived, archived_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                           thread_id, pinned, pinned_at, archived, archived_at,
+                           project_id, project_path, section_id, unread, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                          ON CONFLICT(thread_id) DO UPDATE SET
                            pinned = excluded.pinned,
                            pinned_at = excluded.pinned_at,
                            archived = excluded.archived,
                            archived_at = excluded.archived_at,
+                           project_id = excluded.project_id,
+                           project_path = excluded.project_path,
+                           section_id = excluded.section_id,
+                           unread = excluded.unread,
                            updated_at = excluded.updated_at",
                         params![
-                            patch.thread_id,
+                            thread_id,
                             if next_pinned { 1_i64 } else { 0_i64 },
                             next_pinned_at,
                             if next_archived { 1_i64 } else { 0_i64 },
                             next_archived_at,
-                            updated_at,
+                            next_project_id,
+                            next_project_path,
+                            next_section_id,
+                            if next_unread { 1_i64 } else { 0_i64 },
+                            next_updated_at,
                         ],
                     )?;
-
+                    if changed == 0 {
+                        return Err(StorageError::NotFound(thread_id));
+                    }
+                    increment_thread_organization_revision(&tx)?;
+                    tx.commit()?;
                     Ok(PersistedThreadMetadata {
-                        thread_id: patch.thread_id,
+                        thread_id,
                         pinned: next_pinned,
                         pinned_at: next_pinned_at,
                         archived: next_archived,
                         archived_at: next_archived_at,
-                        updated_at,
+                        project_id: next_project_id,
+                        project_path: next_project_path,
+                        section_id: next_section_id,
+                        unread: next_unread,
+                        updated_at: next_updated_at,
                     })
                 })
             })
             .await
     }
 
+    pub async fn set_thread_project_override(
+        &self,
+        thread_id: &str,
+        project_id: Option<String>,
+        project_path: Option<String>,
+    ) -> Result<PersistedThreadMetadata> {
+        self.upsert_thread_metadata(PersistedThreadMetadataPatch {
+            thread_id: thread_id.to_owned(),
+            project_id: Some(project_id),
+            project_path: Some(project_path),
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn set_thread_unread(
+        &self,
+        thread_id: &str,
+        unread: bool,
+    ) -> Result<PersistedThreadMetadata> {
+        self.upsert_thread_metadata(PersistedThreadMetadataPatch {
+            thread_id: thread_id.to_owned(),
+            unread: Some(unread),
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn set_thread_section(
+        &self,
+        thread_id: &str,
+        section_id: Option<String>,
+    ) -> Result<PersistedThreadMetadata> {
+        self.upsert_thread_metadata(PersistedThreadMetadataPatch {
+            thread_id: thread_id.to_owned(),
+            section_id: Some(section_id),
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn upsert_thread_section(
+        &self,
+        input: UpsertThreadSectionInput,
+    ) -> Result<ThreadSection> {
+        self.write_coordinator
+            .run_exclusive("upsert_thread_section", || async move {
+                self.with_rw_conn_mut(|conn| {
+                    validate_thread_section_id(&input.section_id)?;
+                    validate_thread_project_path(&input.project_path)?;
+                    if input.name.chars().any(char::is_control) {
+                        return Err(thread_organization_validation(
+                            "sectionName",
+                            "must not contain control characters",
+                        ));
+                    }
+                    let name = input.name.trim();
+                    if name.is_empty() || name.chars().count() > MAX_THREAD_SECTION_NAME_LEN {
+                        return Err(thread_organization_validation(
+                            "sectionName",
+                            format!(
+                                "must contain 1..{MAX_THREAD_SECTION_NAME_LEN} characters after trimming"
+                            ),
+                        ));
+                    }
+                    if input.position.is_some_and(|position| position < 0) {
+                        return Err(thread_organization_validation(
+                            "sectionPosition",
+                            "must be nonnegative",
+                        ));
+                    }
+
+                    let tx = conn.transaction_with_behavior(
+                        rusqlite::TransactionBehavior::Immediate,
+                    )?;
+                    let existing: Option<(String, i64, String)> = tx
+                        .query_row(
+                            "SELECT project_path, position, created_at
+                             FROM thread_sections WHERE section_id = ?1",
+                            params![input.section_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()?;
+                    if let Some((existing_project_path, _, _)) = &existing
+                        && existing_project_path != &input.project_path
+                    {
+                        return Err(StorageError::Conflict(
+                            "Section already belongs to a different project".to_owned(),
+                        ));
+                    }
+                    let conflicting_section: Option<String> = tx
+                        .query_row(
+                            "SELECT section_id FROM thread_sections
+                             WHERE project_path = ?1 AND name = ?2 AND section_id <> ?3",
+                            params![input.project_path, name, input.section_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if conflicting_section.is_some() {
+                        return Err(StorageError::Conflict(
+                            "A section with this name already exists in the project".to_owned(),
+                        ));
+                    }
+
+                    let mut other_sections: Vec<(String, i64)> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT section_id, position FROM thread_sections
+                             WHERE project_path = ?1 AND section_id <> ?2
+                             ORDER BY position ASC, section_id ASC",
+                        )?;
+                        let rows = stmt.query_map(
+                            params![input.project_path, input.section_id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?;
+                        rows.collect::<rusqlite::Result<_>>()?
+                    };
+                    if existing.is_none()
+                        && other_sections.len() >= MAX_THREAD_SECTIONS_PER_PROJECT
+                    {
+                        return Err(thread_organization_validation(
+                            "sectionId",
+                            format!(
+                                "a project can contain at most {MAX_THREAD_SECTIONS_PER_PROJECT} sections"
+                            ),
+                        ));
+                    }
+                    let last_position = other_sections.len() as i64;
+                    let position = match input.position {
+                        Some(position) => position.min(last_position),
+                        None => existing
+                            .as_ref()
+                            .map(|(_, position, _)| *position)
+                            .unwrap_or(last_position)
+                            .min(last_position),
+                    };
+                    let now = now_iso();
+                    if existing.is_some() {
+                        tx.execute(
+                            "UPDATE thread_sections
+                             SET project_path = ?2, name = ?3, position = ?4, updated_at = ?5
+                             WHERE section_id = ?1",
+                            params![input.section_id, input.project_path, name, position, now],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO thread_sections (
+                               section_id, project_path, name, position, created_at, updated_at
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![input.section_id, input.project_path, name, position, now, now],
+                        )?;
+                    }
+
+                    other_sections.insert(position as usize, (input.section_id.clone(), position));
+                    for (index, (section_id, _)) in other_sections.iter().enumerate() {
+                        tx.execute(
+                            "UPDATE thread_sections SET position = ?1, updated_at = ?2
+                             WHERE section_id = ?3",
+                            params![index as i64, now, section_id],
+                        )?;
+                    }
+                    increment_thread_organization_revision(&tx)?;
+                    tx.commit()?;
+                    Ok(ThreadSection {
+                        section_id: input.section_id,
+                        project_path: input.project_path,
+                        name: name.to_owned(),
+                        position,
+                        created_at: existing
+                            .map(|(_, _, created_at)| created_at)
+                            .unwrap_or_else(|| now.clone()),
+                        updated_at: now,
+                    })
+                })
+            })
+            .await
+    }
+
+    pub async fn delete_thread_section(
+        &self,
+        project_path: &str,
+        section_id: &str,
+    ) -> Result<bool> {
+        let project_path = project_path.to_owned();
+        let section_id = section_id.to_owned();
+        self.write_coordinator
+            .run_exclusive("delete_thread_section", || async move {
+                self.with_rw_conn_mut(|conn| {
+                    validate_thread_project_path(&project_path)?;
+                    validate_thread_section_id(&section_id)?;
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let existing_project_path: Option<String> = tx
+                        .query_row(
+                            "SELECT project_path FROM thread_sections WHERE section_id = ?1",
+                            params![section_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let Some(existing_project_path) = existing_project_path else {
+                        return Ok(false);
+                    };
+                    if existing_project_path != project_path {
+                        return Err(StorageError::Conflict(
+                            "Section belongs to a different project".to_owned(),
+                        ));
+                    }
+                    let now = now_iso();
+                    tx.execute(
+                        "UPDATE thread_metadata SET section_id = NULL, updated_at = ?1
+                         WHERE section_id = ?2",
+                        params![now, section_id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM thread_sections WHERE section_id = ?1",
+                        params![section_id],
+                    )?;
+                    increment_thread_organization_revision(&tx)?;
+                    tx.commit()?;
+                    Ok(true)
+                })
+            })
+            .await
+    }
+
+    pub fn list_thread_sections(&self, project_path: &str) -> Result<Vec<ThreadSection>> {
+        validate_thread_project_path(project_path)?;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT section_id, project_path, name, position, created_at, updated_at
+                 FROM thread_sections
+                 WHERE project_path = ?1
+                 ORDER BY position ASC, section_id ASC",
+            )?;
+            let rows = stmt.query_map(params![project_path], |row| {
+                Ok(ThreadSection {
+                    section_id: row.get(0)?,
+                    project_path: row.get(1)?,
+                    name: row.get(2)?,
+                    position: row.get(3)?,
+                    created_at: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })?;
+            let mut sections = Vec::new();
+            for section in rows {
+                sections.push(section?);
+            }
+            Ok(sections)
+        })
+    }
+
+    pub fn get_thread_organization_revision(&self) -> Result<u64> {
+        self.with_read_conn(|conn| {
+            let revision = conn.query_row(
+                "SELECT revision FROM thread_organization_revision WHERE singleton = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            Ok(revision.max(0) as u64)
+        })
+    }
+
     pub fn get_thread_metadata(&self, thread_id: &str) -> Result<Option<PersistedThreadMetadata>> {
         self.with_read_conn(|conn| {
             conn.query_row(
-                "SELECT thread_id, pinned, pinned_at, archived, archived_at, updated_at
+                "SELECT thread_id, pinned, pinned_at, archived, archived_at,
+                        project_id, project_path, section_id, unread, updated_at
                  FROM thread_metadata WHERE thread_id = ?1",
                 params![thread_id],
                 |r| {
@@ -1039,7 +1592,11 @@ impl SessionDb {
                         pinned_at: r.get(2)?,
                         archived: r.get::<_, i64>(3)? != 0,
                         archived_at: r.get(4)?,
-                        updated_at: r.get(5)?,
+                        project_id: r.get(5)?,
+                        project_path: r.get(6)?,
+                        section_id: r.get(7)?,
+                        unread: r.get::<_, i64>(8)? != 0,
+                        updated_at: r.get(9)?,
                     })
                 },
             )
@@ -1130,7 +1687,7 @@ impl SessionDb {
                             params![key, initial.session_id, now],
                         )?;
                     }
-                    let seq = persist_session_mutation_in_tx(&tx, &initial, None)?;
+                    let seq = persist_session_mutation_in_tx(&tx, &initial, None, None)?;
                     tx.commit()?;
                     Ok((initial.session_id.clone(), Some(seq)))
                 })
@@ -1221,6 +1778,7 @@ impl SessionDb {
                         &tx,
                         &input.mutation,
                         override_msg_count,
+                        None,
                     )?;
 
                     let mut full_snapshot = input.snapshot.clone();
@@ -1323,102 +1881,6 @@ impl SessionDb {
                 })
             })
             .await
-    }
-
-    pub async fn create_task(&self, input: CreateTaskInput) -> Result<()> {
-        self.write_coordinator
-            .run_exclusive("create_task", || async move {
-                self.with_rw_conn_mut(|conn| {
-                    let tx = conn.transaction()?;
-                    let now = input.thread.created_at.clone();
-                    tx.execute(
-                        "INSERT INTO tasks (
-                           task_id, workspace_path, title, objective, context,
-                           source_session_id, creation_origin, creation_idempotency_key,
-                           status, revision, review_required, review_rounds,
-                           created_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13)",
-                        params![
-                            input.id,
-                            input.workspace_path,
-                            input.title,
-                            input.objective,
-                            input.context,
-                            input.source_session_id,
-                            input.creation_origin,
-                            input.creation_idempotency_key,
-                            input.initial_status,
-                            if input.review_required { 1_i64 } else { 0_i64 },
-                            input.review_rounds,
-                            now,
-                            now,
-                        ],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO task_threads (
-                           thread_id, task_id, session_id, title, created_by, created_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![
-                            input.thread.id,
-                            input.id,
-                            input.thread.session_id,
-                            input.thread.title,
-                            input.thread.created_by,
-                            input.thread.created_at,
-                            input.thread.updated_at,
-                        ],
-                    )?;
-                    for wi in &input.work_items {
-                        let outputs_json = serde_json::to_string(&wi.expected_outputs)?;
-                        tx.execute(
-                            "INSERT INTO task_work_items (
-                               work_item_id, task_id, title, description, status,
-                               assigned_thread_id, expected_outputs_json, completion_evidence,
-                               position, created_at, updated_at
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL, ?7, ?8, ?9)",
-                            params![
-                                wi.id,
-                                input.id,
-                                wi.title,
-                                wi.description,
-                                wi.status,
-                                outputs_json,
-                                wi.position,
-                                wi.created_at,
-                                wi.updated_at,
-                            ],
-                        )?;
-                    }
-                    tx.execute(
-                        "INSERT INTO task_activity (
-                           activity_id, task_id, seq, thread_id, work_item_id,
-                           kind, summary, detail, created_at
-                         ) VALUES (?1, ?2, 1, ?3, NULL, 'task_created', ?4, NULL, ?5)",
-                        params![
-                            Uuid::new_v4().to_string(),
-                            input.id,
-                            input.thread.id,
-                            format!("Task created: {}", input.title),
-                            now,
-                        ],
-                    )?;
-                    tx.commit()?;
-                    Ok(())
-                })
-            })
-            .await
-    }
-
-    pub fn get_task_status(&self, task_id: &str) -> Result<Option<String>> {
-        self.with_read_conn(|conn| {
-            conn.query_row(
-                "SELECT status FROM tasks WHERE task_id = ?1",
-                params![task_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(StorageError::from)
-        })
     }
 
     /// Startup crash-recovery reconciliation scoped optionally to a single workspace.
@@ -1565,20 +2027,11 @@ fn read_external_conversation_import_from_conn(
     }))
 }
 
-fn persist_session_mutation_sync(
-    conn: &mut Connection,
-    input: &PersistedSessionMutation,
-) -> Result<u64> {
-    let tx = conn.transaction()?;
-    let next_seq = persist_session_mutation_in_tx(&tx, input, None)?;
-    tx.commit()?;
-    Ok(next_seq)
-}
-
 fn persist_session_mutation_in_tx(
     tx: &Connection,
     input: &PersistedSessionMutation,
     override_message_count: Option<usize>,
+    expected_revision: Option<u64>,
 ) -> Result<u64> {
     let existing_seq: Option<i64> = tx
         .query_row(
@@ -1587,7 +2040,14 @@ fn persist_session_mutation_in_tx(
             |r| r.get(0),
         )
         .optional()?;
-    let next_seq = (existing_seq.unwrap_or(0).max(0) as u64) + 1;
+    let current_revision = existing_seq.unwrap_or(0).max(0) as u64;
+    if expected_revision.is_some_and(|expected| expected != current_revision) {
+        return Err(StorageError::Conflict(format!(
+            "Session {} changed in another writer. Reload the thread and retry.",
+            input.session_id
+        )));
+    }
+    let next_seq = current_revision + 1;
 
     let snap = &input.snapshot;
     let target_paths_json = snap
@@ -1916,86 +2376,15 @@ fn reconcile_stale_execution_states_sync(
         }
     }
 
-    // Reconcile active tasks in ('working', 'planning') scoped to target workspace whose
-    // *primary* task thread crashed. The primary thread is the first thread in task order
-    // (`ORDER BY created_at, thread_id`, matching `get_task` / TS `getTask().threads[0]`).
-    // An errored secondary thread must not fail the task: `TaskCoordinator::fail_primary_task_run`
-    // and TS `reconcileFailedRuns` both ignore non-primary threads, and failing here would also
-    // drop every work-item claim and block in-progress items of a recoverable task.
-    let active_tasks: Vec<(String, String, String)> = {
-        let mut stmt = tx.prepare(
-            "SELECT t.task_id, t.workspace_path, tt.thread_id
-             FROM tasks t
-             JOIN task_threads tt ON tt.thread_id = (
-                 SELECT first.thread_id
-                 FROM task_threads first
-                 WHERE first.task_id = t.task_id
-                 ORDER BY first.created_at, first.thread_id
-                 LIMIT 1
-             )
-             JOIN sessions s ON s.session_id = tt.session_id
-             WHERE t.status IN ('working', 'planning')
-               AND s.execution_state = 'errored'",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    let mut tasks_reconciled = 0_usize;
-    for (task_id, ws_path, primary_thread_id) in active_tasks {
-        if let Some(target_ws) = workspace_filter
-            && !same_workspace_path(&ws_path, target_ws)
-        {
-            continue;
-        }
-        let changed = tx.execute(
-            "UPDATE tasks
-             SET status = 'failed',
-                 revision = revision + 1,
-                 updated_at = ?2
-             WHERE task_id = ?1
-               AND status IN ('working', 'planning')",
-            params![task_id, now],
-        )?;
-        if changed > 0 {
-            // Same terminal side effects as `set_status_in_open_tx` (cancel active artifact
-            // revisions, log `status_changed`) before the crash-specific claim/item cleanup.
-            crate::tasks::record_startup_task_failure_in_open_tx(
-                &tx,
-                &task_id,
-                Some(&primary_thread_id),
-                &now,
-            )?;
-            tx.execute(
-                "DELETE FROM task_work_item_claims WHERE task_id = ?1",
-                params![task_id],
-            )?;
-            tx.execute(
-                "UPDATE task_work_items
-                 SET status = 'blocked', updated_at = ?2
-                 WHERE task_id = ?1 AND status = 'in_progress'",
-                params![task_id, now],
-            )?;
-            tasks_reconciled += changed;
-        }
-    }
-
     tx.commit()?;
     Ok(StartupReconciliationReport {
         sessions_reconciled: reconciled_session_ids.len(),
         turns_interrupted,
-        tasks_reconciled,
     })
 }
 
 fn find_open_journal_turns(conn: &Connection, thread_id: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT event_type, turn_id
          FROM thread_journal_events
          WHERE thread_id = ?1

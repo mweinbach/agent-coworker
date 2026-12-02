@@ -128,6 +128,16 @@ fn parse_provider_param(raw: &str) -> Result<ProviderName, JsonRpcLiteError> {
 }
 
 impl ServerRuntimeState {
+    /// Project directories an installed Antigravity CLI must not be taken from: the request's
+    /// workspace and the one this server was started for.
+    fn antigravity_workspace_roots(&self, cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut roots = vec![cwd.to_path_buf()];
+        if self.working_directory != cwd {
+            roots.push(self.working_directory.clone());
+        }
+        roots
+    }
+
     pub(crate) fn catalog_build_options(&self, cwd: &Path, refresh: bool) -> CatalogBuildOptions {
         let provider_options = self
             .load_workspace_config(cwd)
@@ -168,6 +178,9 @@ impl ServerRuntimeState {
     }
 
     pub async fn read_provider_catalog(&self, cwd: &Path, refresh: bool) -> Value {
+        if refresh {
+            self.invalidate_prompt_provider_catalog_cache();
+        }
         let opts = self.catalog_build_options(cwd, refresh);
         let payload = cowork_providers::build_provider_catalog(&opts).await;
         let mut defaults: Map<String, Value> = payload
@@ -298,9 +311,10 @@ impl ServerRuntimeState {
             .and_then(|cfg| cfg.provider_options.clone())
             .unwrap_or_default();
         if let Some((_, _, _, _, Some(ref session_po))) = thread_snapshot {
-            for (k, v) in session_po {
-                merged_provider_opts.insert(k.clone(), v.clone());
-            }
+            crate::registry::overlay_session_provider_options(
+                &mut merged_provider_opts,
+                session_po.clone(),
+            );
         }
 
         let provider = if let Some(raw) = params
@@ -345,12 +359,6 @@ impl ServerRuntimeState {
                     format!("Invalid toolCalling strategy: {raw}"),
                 )
             })?
-        } else if let Some(raw) = merged_provider_opts
-            .get("toolCallingStrategy")
-            .and_then(Value::as_str)
-            .and_then(ToolCallingStrategy::parse)
-        {
-            raw
         } else {
             workspace_cfg
                 .as_ref()
@@ -366,7 +374,7 @@ impl ServerRuntimeState {
                 provider,
                 &merged_provider_opts,
                 &self.env,
-                true,
+                false,
             ),
         };
         let requested_base_url = params
@@ -463,7 +471,7 @@ impl ServerRuntimeState {
         &self,
         params: &ProviderRuntimeStatusParams,
     ) -> Result<Value, JsonRpcLiteError> {
-        let _cwd = self
+        let cwd = self
             .resolve_workspace_path(params.cwd.as_deref(), "cowork/provider/runtime/status")
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let provider = parse_provider_param(&params.provider)?;
@@ -494,8 +502,9 @@ impl ServerRuntimeState {
                 // Resolution can run a blocking system `agy --version` probe.
                 let root = paths.root_dir.clone();
                 let env = self.env.clone();
+                let roots = self.antigravity_workspace_roots(&cwd);
                 let status = tokio::task::spawn_blocking(move || {
-                    resolve_antigravity_acp_status(&root, &env)
+                    resolve_antigravity_acp_status(&root, &env, &roots)
                 })
                 .await
                 .map_err(|e| {
@@ -528,7 +537,7 @@ impl ServerRuntimeState {
         &self,
         params: &ProviderRuntimeUpdateParams,
     ) -> Result<Value, JsonRpcLiteError> {
-        let _cwd = self
+        let cwd = self
             .resolve_workspace_path(params.cwd.as_deref(), "cowork/provider/runtime/update")
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let provider = parse_provider_param(&params.provider)?;
@@ -573,14 +582,17 @@ impl ServerRuntimeState {
                 let st = if antigravity_acp_override_configured(&self.env) {
                     let root = paths.root_dir.clone();
                     let env = self.env.clone();
-                    tokio::task::spawn_blocking(move || resolve_antigravity_acp_status(&root, &env))
-                        .await
-                        .map_err(|e| {
-                            JsonRpcLiteError::new(
-                                error_codes::INTERNAL_ERROR,
-                                format!("runtime status probe failed: {e}"),
-                            )
-                        })?
+                    let roots = self.antigravity_workspace_roots(&cwd);
+                    tokio::task::spawn_blocking(move || {
+                        resolve_antigravity_acp_status(&root, &env, &roots)
+                    })
+                    .await
+                    .map_err(|e| {
+                        JsonRpcLiteError::new(
+                            error_codes::INTERNAL_ERROR,
+                            format!("runtime status probe failed: {e}"),
+                        )
+                    })?
                 } else {
                     update_managed_antigravity_acp(
                         &paths.root_dir,
@@ -958,6 +970,7 @@ impl ServerRuntimeState {
                     .map_err(|e| {
                         JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
                     })?;
+                    self.invalidate_prompt_provider_catalog_cache();
                     return Ok(json!({
                         "event": {
                             "type": "provider_auth_result",
@@ -1097,6 +1110,7 @@ impl ServerRuntimeState {
         }
 
         let session_id = self.get_or_create_workspace_state_id(&cwd);
+        self.invalidate_prompt_provider_catalog_cache();
         Ok(json!({
             "event": {
                 "type": "provider_auth_result",
@@ -1245,6 +1259,7 @@ impl ServerRuntimeState {
         )
         .await
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+        self.invalidate_prompt_provider_catalog_cache();
 
         Ok(json!({
             "event": {
@@ -1353,6 +1368,7 @@ impl ServerRuntimeState {
         )
         .await
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+        self.invalidate_prompt_provider_catalog_cache();
 
         Ok(json!({
             "event": {
@@ -1442,6 +1458,7 @@ impl ServerRuntimeState {
         )
         .await
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+        self.invalidate_prompt_provider_catalog_cache();
 
         Ok(json!({
             "event": {

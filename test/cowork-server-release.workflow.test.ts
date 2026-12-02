@@ -30,15 +30,6 @@ describe("cowork-server release workflow", () => {
     expect(workflow).toContain("rustup target add aarch64-pc-windows-msvc");
   });
 
-  test("installs locked mobile dependencies before running the full release test suite", () => {
-    const validateJob = workflow.match(/validate:[\s\S]*?\n {2}build:/)?.[0] ?? "";
-    const install = validateJob.indexOf("bun install --cwd apps/mobile --frozen-lockfile");
-    expect(install).toBeGreaterThan(-1);
-    expect(install).toBeLessThan(validateJob.indexOf("run: bun run test"));
-    expect(validateJob).toContain("apps/mobile/bun.lock");
-    expect(validateJob).toContain("apps/mobile/package.json");
-  });
-
   test("builds separate Windows x64 and ARM64 server bundles", () => {
     expect(workflow).toContain("label: Windows x64");
     expect(workflow).toContain("artifact_name: cowork-server-windows-x64");

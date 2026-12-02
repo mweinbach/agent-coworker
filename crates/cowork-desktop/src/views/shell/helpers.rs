@@ -29,8 +29,6 @@ pub enum AdaptiveTier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RightRailKind {
     Context,
-    Task,
-    Canvas,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,11 +63,9 @@ pub fn resolve_adaptive_layout(
     };
 
     let (right_min, right_max): (f32, f32) = match right_kind {
-        RightRailKind::Canvas => (320.0, 900.0),
-        RightRailKind::Task => (360.0, 600.0),
         RightRailKind::Context => (200.0, 600.0),
     };
-    let right_overlay_allowed = right_kind != RightRailKind::Context;
+    let right_overlay_allowed = false;
     let left_overlay = tier == AdaptiveTier::Narrow;
     let right_overlay = has_right_rail && right_overlay_allowed && tier != AdaptiveTier::Full;
     let left_inline = !left_overlay && sidebar_open;
@@ -204,14 +200,20 @@ pub fn format_bytes(bytes: u64) -> String {
 
 /// Resolves live indicator status (`Busy`, `Attention`, `Unread`) for a sidebar thread row.
 pub fn thread_row_status(s: &AppState, thread_id: &str) -> Option<RowStatus> {
-    let rt = s.thread_runtime_by_id.get(thread_id)?;
-    if !rt.pending_interactions.is_empty() {
+    let rt = s.thread_runtime_by_id.get(thread_id);
+    if rt.is_some_and(|rt| !rt.pending_interactions.is_empty()) {
         return Some(RowStatus::Attention);
     }
-    if rt.streaming || rt.pending_turn_count > 0 || rt.active_turn_id.is_some() {
+    if rt.is_some_and(|rt| rt.streaming || rt.pending_turn_count > 0 || rt.active_turn_id.is_some())
+    {
         return Some(RowStatus::Busy);
     }
-    if rt.unread {
+    let manual_unread = s
+        .threads
+        .iter()
+        .find(|thread| thread.id == thread_id)
+        .is_some_and(|thread| thread.unread);
+    if manual_unread || rt.is_some_and(|rt| rt.unread) {
         return Some(RowStatus::Unread);
     }
     None
@@ -233,8 +235,12 @@ pub fn any_background_unread(s: &AppState) -> bool {
     s.threads
         .iter()
         .filter(|t| !t.archived && Some(t.id.as_str()) != active_id)
-        .filter_map(|t| s.thread_runtime_by_id.get(&t.id))
-        .any(|rt| rt.unread || !rt.pending_interactions.is_empty())
+        .any(|thread| {
+            thread.unread
+                || s.thread_runtime_by_id
+                    .get(&thread.id)
+                    .is_some_and(|rt| rt.unread || !rt.pending_interactions.is_empty())
+        })
 }
 
 /// Zero-allocation ASCII case-insensitive substring check when `needle_lower` is ASCII,
@@ -314,11 +320,6 @@ pub fn split_workspaces(s: &AppState) -> (Vec<&WorkspaceRecord>, HashSet<&str>, 
     (projects, one_off_ids, primary_one_off_id)
 }
 
-/// Whether durable Tasks surfaces are enabled (`feature_flags["tasks"] == true`, default `false`).
-pub fn tasks_feature_enabled(s: &AppState) -> bool {
-    s.feature_flags.get("tasks").copied().unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,13 +342,6 @@ mod tests {
         assert!(full.right_inline);
         assert!(!full.left_overlay && !full.right_overlay);
         assert!(full.primary_width >= MIN_PRIMARY_WORKSPACE_WIDTH);
-
-        let compact_canvas =
-            resolve_adaptive_layout(900.0, true, 268.0, true, true, 400.0, RightRailKind::Canvas);
-        assert_eq!(compact_canvas.tier, AdaptiveTier::Compact);
-        assert!(compact_canvas.left_inline);
-        assert!(compact_canvas.right_overlay);
-        assert!(!compact_canvas.right_inline);
 
         let narrow = resolve_adaptive_layout(
             680.0,
@@ -445,21 +439,5 @@ mod tests {
             Some(RowStatus::Attention)
         ));
         assert_eq!(pending_input_count(&s), 1);
-    }
-
-    #[test]
-    fn tasks_feature_flag_uses_tasks_key_default_false() {
-        let mut s = AppState::default();
-        assert!(!tasks_feature_enabled(&s));
-
-        // Legacy/wrong key must not unlock Tasks.
-        s.feature_flags.insert("tasks_enabled".into(), true);
-        assert!(!tasks_feature_enabled(&s));
-
-        s.feature_flags.insert("tasks".into(), true);
-        assert!(tasks_feature_enabled(&s));
-
-        s.feature_flags.insert("tasks".into(), false);
-        assert!(!tasks_feature_enabled(&s));
     }
 }

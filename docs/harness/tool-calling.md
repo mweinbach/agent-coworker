@@ -98,7 +98,7 @@ The tool catalog (both native and harness) is assembled **after** provider owner
 - **Wall-clock deadline & call budgets**: a `30s` deadline (halting `while (true) {}` loops), bounded concurrency (`4`), call/search count caps (`64`), and transport/output byte caps, all enforced host-side. The `codeMode` VM runs on its own thread, so the deadline and Stop return on time even if psychoscript is between its clock checks.
 - **Cascading cancellation**: `turn/interrupt` or `codeMode` timeout cancels nested in-flight tool calls via a derived cancellation channel.
 
-`toolCall` preserves underlying tool results and citation metadata. `read` and `skill` results remain exempt from `.cowork/.cowork-scratchpad` overflow spilling (`crates/cowork-tools/src/overflow.rs`) so full skill instructions and requested file slices stay inline.
+`toolCall` preserves underlying tool results and citation metadata. `read` and `skill` results remain exempt from `.cowork/.cowork-scratchpad` overflow spilling (`crates/cowork-tools/src/overflow.rs`) so full skill instructions and requested file slices stay inline. The same holds for an MCP server's `mcp_skill_load` and `mcp_skill_read_file` tools, called directly or through `mcpCall` / `toolCall`: neither takes an offset, so a cut-off result could not be read further.
 
 ## Verification
 

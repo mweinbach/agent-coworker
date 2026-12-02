@@ -185,8 +185,12 @@ fn normalize_workspace_kind(
     }
 }
 
-/// `normalizeQuickChatShortcutAccelerator`.
+/// The stored Quick Chat shortcut in canonical form. A blank string is a binding the user
+/// cleared and stays blank; only a missing or unusable value gets the default.
 pub fn normalize_quick_chat_shortcut_accelerator(value: Option<&str>) -> String {
+    if value.is_some_and(|accelerator| accelerator.trim().is_empty()) {
+        return String::new();
+    }
     value
         .and_then(parse_accelerator)
         .unwrap_or_else(|| DEFAULT_QUICK_CHAT_SHORTCUT_ACCELERATOR.to_owned())
@@ -456,6 +460,26 @@ fn normalize_threads(raw: Option<&Value>, workspace_ids: &HashSet<String>) -> Ve
         record.insert("sessionId".to_owned(), json!(session_id));
         record.insert("messageCount".to_owned(), message_count);
         record.insert("lastEventSeq".to_owned(), last_event_seq);
+        match as_safe_id(item.get("projectId")) {
+            Some(project_id) if workspace_ids.contains(&project_id) => {
+                record.insert("projectId".to_owned(), json!(project_id));
+            }
+            _ => {
+                record.remove("projectId");
+            }
+        }
+        match as_safe_id(item.get("sectionId")) {
+            Some(section_id) => {
+                record.insert("sectionId".to_owned(), json!(section_id));
+            }
+            None => {
+                record.remove("sectionId");
+            }
+        }
+        record.insert(
+            "unread".to_owned(),
+            json!(as_boolean(item.get("unread"), false)),
+        );
         seen.insert(id);
         threads.push(Value::Object(record));
     }
@@ -574,6 +598,43 @@ pub fn build_fallback_workspace(fallback_cwd: &Path, homedir: &Path) -> Option<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The desktop saves a cleared Quick Chat shortcut as an empty string. Rewriting the state
+    /// must not hand the default binding back.
+    #[test]
+    fn normalize_state_keeps_a_cleared_quick_chat_shortcut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accelerator = |quick_chat: Value| {
+            let raw = json!({
+                "version": 2,
+                "workspaces": [],
+                "threads": [],
+                "desktopSettings": { "quickChat": quick_chat },
+            });
+            normalize_state(&raw, tmp.path())["desktopSettings"]["quickChat"]["shortcutAccelerator"]
+                .clone()
+        };
+        assert_eq!(accelerator(json!({ "shortcutAccelerator": "" })), "");
+        assert_eq!(accelerator(json!({ "shortcutAccelerator": "  " })), "");
+        // A usable binding is kept in canonical form.
+        assert_eq!(
+            accelerator(json!({ "shortcutAccelerator": "ctrl+shift+k" })),
+            "Ctrl+Shift+K"
+        );
+        // A state that never had one, or holds something unusable, gets the default.
+        for missing in [
+            json!({}),
+            json!({ "shortcutAccelerator": null }),
+            json!({ "shortcutAccelerator": 7 }),
+            json!({ "shortcutAccelerator": "not a shortcut" }),
+        ] {
+            assert_eq!(
+                accelerator(missing.clone()),
+                DEFAULT_QUICK_CHAT_SHORTCUT_ACCELERATOR,
+                "{missing}"
+            );
+        }
+    }
 
     #[test]
     fn normalize_state_migrates_legacy_default_sub_agent_model() {

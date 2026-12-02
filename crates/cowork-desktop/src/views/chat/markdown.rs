@@ -30,6 +30,7 @@ use super::math::{
 };
 use super::model::display_domain;
 use super::state::CitationSource;
+use super::visualization::{self, Segment};
 
 const CITATION_SCHEME: &str = "cowork-citation:";
 const WORKSPACE_FILE_SCHEME: &str = "cowork-file:";
@@ -795,6 +796,7 @@ pub fn desktop_markdown(
                 .key(format!("{key_prefix}:ui-root"))
                 .w_full()
                 .gap(if compact { 6.0 } else { 10.0 });
+            let count = segments.len();
             for (idx, seg) in segments.into_iter().enumerate() {
                 let seg_key = format!("{key_prefix}:ui:{idx}");
                 match seg {
@@ -805,7 +807,7 @@ pub fn desktop_markdown(
                             &md,
                             &seg_key,
                             compact,
-                            streaming,
+                            streaming && idx + 1 == count,
                             reduce_motion,
                             workspace_id,
                             workspace_path,
@@ -865,6 +867,68 @@ pub fn desktop_markdown(
             return stack;
         }
     }
+    let render_body = |md: &str, key: &str, live: bool, cache| {
+        desktop_markdown_body(
+            k,
+            t,
+            md,
+            key,
+            compact,
+            live,
+            reduce_motion,
+            workspace_id,
+            workspace_path,
+            citations,
+            cache,
+            &hooks,
+        )
+    };
+    if let Some(segments) = visualization::split(src, streaming) {
+        let mut stack = col()
+            .key(format!("{key_prefix}:visualizations"))
+            .w_full()
+            .gap(if compact { 6.0 } else { 10.0 });
+        let count = segments.len();
+        for (idx, segment) in segments.into_iter().enumerate() {
+            let key = format!("{key_prefix}:viz:{idx}");
+            stack = stack.child(match segment {
+                Segment::Markdown(md) => render_body(
+                    md,
+                    &key,
+                    streaming && idx + 1 == count,
+                    external_cache.clone(),
+                ),
+                Segment::Reference(id) => visualization::embed_with_cache(
+                    k,
+                    t,
+                    id,
+                    workspace_id,
+                    workspace_path,
+                    external_cache.as_deref(),
+                )
+                .key(key),
+            });
+        }
+        return stack;
+    }
+    render_body(src, key_prefix, streaming, external_cache)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn desktop_markdown_body(
+    k: &Kit,
+    t: &ThemeTokens,
+    src: &str,
+    key_prefix: &str,
+    compact: bool,
+    streaming: bool,
+    reduce_motion: bool,
+    workspace_id: Option<&str>,
+    workspace_path: Option<&str>,
+    citations: &[CitationSource],
+    external_cache: Option<Arc<ImageCache>>,
+    hooks: &MarkdownHooks,
+) -> El {
     let normalized = normalize_citation_links_cow(src, citations);
     if normalized.contains("$$") {
         let block_segments = split_math_blocks(&normalized, streaming);
@@ -904,7 +968,7 @@ pub fn desktop_markdown(
                     workspace_path,
                     citations,
                     external_cache.as_ref(),
-                    &hooks,
+                    hooks,
                 )
             });
             let raster_gen = if streaming { raster_generation() } else { 0 };
@@ -1017,7 +1081,7 @@ pub fn desktop_markdown(
                                                 workspace_path,
                                                 citations,
                                                 external_cache.clone(),
-                                                &hooks,
+                                                hooks,
                                             ))
                                         })
                                     } else {
@@ -1033,7 +1097,7 @@ pub fn desktop_markdown(
                                             workspace_path,
                                             citations,
                                             external_cache.clone(),
-                                            &hooks,
+                                            hooks,
                                         )
                                     };
                                     push_child(node, starts_list, ends_list);
@@ -1072,7 +1136,7 @@ pub fn desktop_markdown(
                                                 workspace_path,
                                                 citations,
                                                 external_cache.clone(),
-                                                &hooks,
+                                                hooks,
                                             ))
                                         })
                                     } else {
@@ -1088,7 +1152,7 @@ pub fn desktop_markdown(
                                             workspace_path,
                                             citations,
                                             external_cache.clone(),
-                                            &hooks,
+                                            hooks,
                                         )
                                     };
                                     push_child(
@@ -1166,7 +1230,7 @@ pub fn desktop_markdown(
         workspace_path,
         citations,
         external_cache,
-        &hooks,
+        hooks,
     )
 }
 

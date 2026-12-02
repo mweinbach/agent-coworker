@@ -7,14 +7,13 @@ use rune::{El, Icon, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{ControlSize, Kit, TextInput};
 
 use crate::actions::{Action, NativeAction, NavAction, ShellAction};
-use crate::router::{SettingsPageId, ViewId};
+use crate::router::SettingsPageId;
 use crate::state::AppState;
 use crate::theme::{ThemePreference, ThemeTokens, layout};
 use crate::views::base::{
     EmptyState, FilledInput, MenuRow, Tone, Trailing, dialog_sheet, ghost_button, hairline,
     menu_section_label, soft_badge,
 };
-use crate::views::chat::components::status_presentation;
 
 use super::icons;
 
@@ -71,18 +70,13 @@ pub fn build_command_palette(
     }
 
     let query = s.command_palette_query.trim().to_lowercase();
-    let tasks_enabled = super::helpers::tasks_feature_enabled(s);
     let items = collect_palette_items(s, &query);
     let selected_idx = s
         .shell_ui
         .command_palette_selected
         .min(items.len().saturating_sub(1));
 
-    let placeholder = if tasks_enabled {
-        "Jump to workspace, thread, task, command, or settings..."
-    } else {
-        "Jump to workspace, thread, command, or settings..."
-    };
+    let placeholder = "Jump to workspace, thread, command, or settings...";
     let search_input = TextInput::new(&s.command_palette_edit)
         .placeholder(placeholder)
         .label("Command palette search")
@@ -263,7 +257,6 @@ fn matches_query(query: &str, title: &str, subtitle: &str) -> bool {
 
 pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteItem> {
     let mut out = Vec::new();
-    let tasks_enabled = super::helpers::tasks_feature_enabled(s);
     let active_ws_id = s
         .active_workspace_id
         .as_deref()
@@ -303,16 +296,6 @@ pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteIte
             workspace_id: active_ws_id.map(str::to_owned),
         }),
     );
-    if tasks_enabled {
-        push_static(
-            &mut out,
-            "pal-act-new-task",
-            "New task",
-            "Create or inspect a structured workspace task",
-            &icons::CHECK_SQUARE,
-            Action::Navigate(NavAction::OpenView(ViewId::Task)),
-        );
-    }
     push_static(
         &mut out,
         "pal-act-quick-chat",
@@ -448,26 +431,6 @@ pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteIte
         }
     }
 
-    if tasks_enabled {
-        for task in s
-            .tasks
-            .iter()
-            .filter(|task| matches_query(query, &task.title, &task.status))
-            .take(6)
-        {
-            let status = status_presentation(&task.status);
-            out.push(PaletteItem {
-                key: format!("pal-task-{}", task.id),
-                section: "Tasks",
-                title: task.title.clone(),
-                subtitle: status.label,
-                icon_glyph: status.icon,
-                status_tone: Some(status.tone),
-                action: Action::Navigate(NavAction::OpenTask(task.id.clone())),
-            });
-        }
-    }
-
     for ws in s.workspaces.iter().filter(|w| !w.one_off_chat) {
         if matches_query(query, &ws.name, &ws.path) {
             out.push(PaletteItem {
@@ -535,35 +498,16 @@ pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteIte
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::TaskSummaryView;
 
     #[test]
-    fn tasks_palette_entries_require_tasks_feature_flag() {
-        let mut s = AppState::default();
-        s.tasks.push(TaskSummaryView {
-            id: "task-1".into(),
-            workspace_id: "ws-1".into(),
-            title: "Build native shell".into(),
-            status: "running".into(),
-            ..Default::default()
-        });
-
-        let default_items = collect_palette_items(&s, "");
-        assert!(!default_items.iter().any(|i| i.key == "pal-act-new-task"));
-        assert!(!default_items.iter().any(|i| i.key == "pal-task-task-1"));
-
-        s.feature_flags.insert("tasks".into(), true);
-        let enabled_items = collect_palette_items(&s, "");
-        assert!(enabled_items.iter().any(|i| i.key == "pal-act-new-task"));
-        assert!(enabled_items.iter().any(|i| i.key == "pal-task-task-1"));
-
+    fn zoom_palette_entries_are_searchable() {
+        let s = AppState::default();
         let zoom_items = collect_palette_items(&s, "zoom");
         let zoom_keys: Vec<_> = zoom_items.iter().map(|i| i.key.as_str()).collect();
         assert!(zoom_keys.contains(&"pal-act-zoom-in"));
         assert!(zoom_keys.contains(&"pal-act-zoom-out"));
         assert!(zoom_keys.contains(&"pal-act-zoom-reset"));
     }
-
     #[test]
     fn command_palette_and_search_overlay_top_and_bottom_corners_match() {
         use std::path::PathBuf;

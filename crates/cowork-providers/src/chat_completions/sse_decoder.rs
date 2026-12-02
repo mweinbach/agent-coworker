@@ -4,6 +4,7 @@
 //! telemetry fields (such as LM Studio's `"stats"` and `"model_info"`) never cause parse failures.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::Utc;
 use cowork_config::ProviderName;
@@ -59,6 +60,8 @@ pub struct ChatMessageDelta {
     pub reasoning: Option<String>,
     #[serde(default)]
     pub reasoning_text: Option<String>,
+    #[serde(default)]
+    pub reasoning_details: Option<Vec<Value>>,
     #[serde(default)]
     pub tool_calls: Option<Vec<ChatToolCallDelta>>,
 }
@@ -120,6 +123,10 @@ pub struct CompletionTokensDetails {
 /// write it back under the same field (pi `thinkingSignature` parity).
 pub const CHAT_COMPLETIONS_REASONING_FIELD_META_KEY: &str = "openaiCompletionsReasoningField";
 
+/// Assistant `provider_meta.extra` key storing accumulated `reasoning_details[]` items
+/// (OpenRouter / MiniMax interleaved / xAI encrypted thinking) for verbatim same-model replay.
+pub const CHAT_COMPLETIONS_REASONING_DETAILS_META_KEY: &str = "openaiCompletionsReasoningDetails";
+
 /// Delta fields that carry reasoning text, in pi's lookup order (first non-empty wins, so
 /// providers that duplicate reasoning across fields, e.g. chutes.ai, are not double counted).
 pub const CHAT_COMPLETIONS_REASONING_FIELDS: [&str; 3] =
@@ -167,6 +174,7 @@ pub struct ChatCompletionsStreamAccumulator {
     thinking_closed: bool,
     thinking_text: String,
     thinking_field: Option<&'static str>,
+    reasoning_details: Vec<Value>,
     /// Text segments, split whenever a tool call interrupts the text stream.
     text_segments: Vec<String>,
     /// Index of the currently open segment in `text_segments`.
@@ -179,7 +187,7 @@ pub struct ChatCompletionsStreamAccumulator {
     finish_reason: Option<String>,
     usage: TurnUsage,
     response_id: Option<String>,
-    tool_schemas: HashMap<String, Value>,
+    tool_schemas: Arc<HashMap<String, Value>>,
     raw_events: Vec<Value>,
 }
 
@@ -191,10 +199,26 @@ impl ChatCompletionsStreamAccumulator {
         split_inline_think: bool,
         tools: &[ToolDefinition],
     ) -> Self {
-        let mut tool_schemas = HashMap::new();
+        let mut tool_schemas = HashMap::with_capacity(tools.len());
         for tool in tools {
             tool_schemas.insert(tool.name.clone(), tool.parameters.clone());
         }
+        Self::with_tool_schemas(
+            provider,
+            model_id,
+            turn_id,
+            split_inline_think,
+            Arc::new(tool_schemas),
+        )
+    }
+
+    pub fn with_tool_schemas(
+        provider: ProviderName,
+        model_id: String,
+        turn_id: String,
+        split_inline_think: bool,
+        tool_schemas: Arc<HashMap<String, Value>>,
+    ) -> Self {
         let think_stream_id = format!("{turn_id}:think");
         Self {
             provider,
@@ -207,6 +231,7 @@ impl ChatCompletionsStreamAccumulator {
             thinking_closed: false,
             thinking_text: String::new(),
             thinking_field: None,
+            reasoning_details: Vec::new(),
             text_segments: Vec::new(),
             current_text: None,
             block_order: Vec::new(),
@@ -303,37 +328,144 @@ impl ChatCompletionsStreamAccumulator {
     /// (DeepSeek), then top-level `cached_tokens` (Kimi); cache writes come from
     /// `prompt_tokens_details.cache_write_tokens`. `prompt_tokens` stays the inclusive total.
     fn apply_usage(&mut self, u: ChatUsageChunk) {
-        let prompt = u.prompt_tokens.unwrap_or(self.usage.prompt_tokens);
-        let completion = u.completion_tokens.unwrap_or(self.usage.completion_tokens);
-        let total = u.total_tokens.unwrap_or(prompt + completion);
+        let prompt = u
+            .prompt_tokens
+            .filter(|&n| n > 0)
+            .unwrap_or(self.usage.prompt_tokens);
+        let completion = u
+            .completion_tokens
+            .filter(|&n| n > 0)
+            .unwrap_or(self.usage.completion_tokens);
+        let total = u
+            .total_tokens
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| self.usage.total_tokens.max(prompt + completion));
         self.usage.prompt_tokens = prompt;
         self.usage.completion_tokens = completion;
         self.usage.total_tokens = total;
+
+        let merge_opt_u64 = |slot: &mut Option<u64>, incoming: Option<u64>| {
+            if let Some(val) = incoming
+                && (val > 0 || slot.is_none_or(|prev| prev == 0))
+            {
+                *slot = Some(val);
+            }
+        };
         let details = u.prompt_tokens_details.as_ref();
-        if let Some(cached) = details
+        let cached = details
             .and_then(|d| d.cached_tokens)
             .or(u.prompt_cache_hit_tokens)
-            .or(u.cached_tokens)
-        {
-            self.usage.cached_prompt_tokens = Some(cached);
-        }
-        if let Some(cache_write) = details.and_then(|d| d.cache_write_tokens) {
-            self.usage.cache_write_prompt_tokens = Some(cache_write);
-        }
-        if let Some(reasoning) = u.completion_tokens_details.and_then(|d| d.reasoning_tokens) {
-            self.usage.reasoning_output_tokens = Some(reasoning);
+            .or(u.cached_tokens);
+        merge_opt_u64(&mut self.usage.cached_prompt_tokens, cached);
+        merge_opt_u64(
+            &mut self.usage.cache_write_prompt_tokens,
+            details.and_then(|d| d.cache_write_tokens),
+        );
+        merge_opt_u64(
+            &mut self.usage.reasoning_output_tokens,
+            u.completion_tokens_details.and_then(|d| d.reasoning_tokens),
+        );
+    }
+
+    /// Merges streamed `reasoning_details[]` entries (OpenRouter / MiniMax / xAI) so incremental
+    /// `reasoning.text` and `reasoning.summary` chunks concatenate cleanly while opaque/encrypted
+    /// entries are preserved verbatim.
+    fn merge_reasoning_details(&mut self, details: Vec<Value>) {
+        for detail in details {
+            let Some(incoming) = detail.as_object() else {
+                self.reasoning_details.push(detail);
+                continue;
+            };
+            let kind = incoming.get("type").and_then(Value::as_str);
+            let text_field = match kind {
+                Some("reasoning.text") => Some("text"),
+                Some("reasoning.summary") => Some("summary"),
+                _ => None,
+            };
+            let incoming_index = incoming.get("index");
+            let incoming_id = incoming.get("id");
+
+            if let Some(field) = text_field {
+                let target = if incoming_index.is_some() || incoming_id.is_some() {
+                    self.reasoning_details.iter_mut().rev().find(|existing| {
+                        existing.as_object().is_some_and(|obj| {
+                            obj.get("type").and_then(Value::as_str) == kind
+                                && obj.get("index") == incoming_index
+                                && obj.get("id") == incoming_id
+                        })
+                    })
+                } else {
+                    self.reasoning_details.last_mut().filter(|existing| {
+                        existing.as_object().is_some_and(|obj| {
+                            obj.get("type").and_then(Value::as_str) == kind
+                                && obj.get("index").is_none()
+                                && obj.get("id").is_none()
+                        })
+                    })
+                };
+
+                if let Some(Value::Object(target_obj)) = target {
+                    if let Some(delta_text) = incoming.get(field).and_then(Value::as_str) {
+                        match target_obj.get_mut(field) {
+                            Some(Value::String(existing_text)) => {
+                                existing_text.push_str(delta_text)
+                            }
+                            _ => {
+                                target_obj.insert(
+                                    field.to_string(),
+                                    Value::String(delta_text.to_string()),
+                                );
+                            }
+                        }
+                    }
+                    for (k, v) in incoming {
+                        if k != field && !v.is_null() {
+                            target_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                    continue;
+                }
+            } else if incoming_id.is_some_and(|v| !v.is_null()) {
+                let duplicate = self.reasoning_details.iter().any(|existing| {
+                    existing.as_object().is_some_and(|obj| {
+                        obj.get("type").and_then(Value::as_str) == kind
+                            && obj.get("index") == incoming_index
+                            && obj.get("id") == incoming_id
+                            && obj.get("data") == incoming.get("data")
+                    })
+                });
+                if duplicate {
+                    continue;
+                }
+            }
+
+            self.reasoning_details.push(detail);
         }
     }
 
     /// pi `ensureToolCallBlock` parity: look the call up by stream `index` when present, else by
-    /// `id`, else allocate a new slot. Parallel calls that omit `index` therefore stay distinct
-    /// instead of all merging into slot 0.
-    fn ensure_tool_call_slot(&mut self, index: Option<usize>, id: Option<&str>) -> usize {
+    /// `id`. When neither `index` nor `id` is sent, an argument continuation delta (no function
+    /// name) appends to the last open tool-call slot instead of spawning an `unknown_tool` slot;
+    /// a new tool call carrying a function name still allocates a distinct slot.
+    fn ensure_tool_call_slot(
+        &mut self,
+        index: Option<usize>,
+        id: Option<&str>,
+        has_func_name: bool,
+    ) -> usize {
         let mut slot = index.and_then(|i| self.tool_calls_by_index.get(&i).copied());
         if slot.is_none()
             && let Some(id) = id
         {
             slot = self.tool_calls_by_id.get(id).copied();
+        }
+        if slot.is_none()
+            && index.is_none()
+            && id.is_none()
+            && !has_func_name
+            && !self.tool_calls.is_empty()
+        {
+            slot = Some(self.tool_calls.len() - 1);
         }
         let slot = match slot {
             Some(slot) => slot,
@@ -374,14 +506,7 @@ impl ChatCompletionsStreamAccumulator {
             return Ok(true);
         }
 
-        let raw_val: Value = serde_json::from_str(trimmed).map_err(|err| {
-            ProviderTransportError::protocol(format!(
-                "Invalid Chat Completions SSE JSON chunk: {err}"
-            ))
-        })?;
-        self.raw_events.push(raw_val.clone());
-
-        let chunk: ChatCompletionsChunk = serde_json::from_value(raw_val).map_err(|err| {
+        let chunk: ChatCompletionsChunk = serde_json::from_str(trimmed).map_err(|err| {
             ProviderTransportError::protocol(format!(
                 "Failed to decode Chat Completions SSE chunk: {err}"
             ))
@@ -438,6 +563,7 @@ impl ChatCompletionsStreamAccumulator {
             ]
             .into_iter()
             .find_map(|(field, value)| value.filter(|s| !s.is_empty()).map(|v| (field, v)));
+            let has_scalar_reasoning = reasoning.is_some();
             if let Some((field, rc)) = reasoning {
                 // pi `ensureThinkingBlock`: the first reasoning field seen labels the block.
                 // opencode-go streams `reasoning` but requires `reasoning_content` on replay.
@@ -451,6 +577,24 @@ impl ChatCompletionsStreamAccumulator {
                     );
                 }
                 self.emit_thinking_delta(&rc, emit);
+            }
+
+            if let Some(details) = delta.reasoning_details.filter(|d| !d.is_empty()) {
+                if !has_scalar_reasoning {
+                    for detail in &details {
+                        let text = match detail.get("type").and_then(Value::as_str) {
+                            Some("reasoning.text") => detail.get("text").and_then(Value::as_str),
+                            Some("reasoning.summary") => {
+                                detail.get("summary").and_then(Value::as_str)
+                            }
+                            _ => None,
+                        };
+                        if let Some(t) = text.filter(|s| !s.is_empty()) {
+                            self.emit_thinking_delta(t, emit);
+                        }
+                    }
+                }
+                self.merge_reasoning_details(details);
             }
 
             if let Some(content) = delta.content.filter(|s| !s.is_empty()) {
@@ -473,7 +617,13 @@ impl ChatCompletionsStreamAccumulator {
                     self.close_text_if_open(emit);
 
                     let provider_id = tc.id.filter(|s| !s.is_empty());
-                    let slot = self.ensure_tool_call_slot(tc.index, provider_id.as_deref());
+                    let has_func_name = tc
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.name.as_deref())
+                        .is_some_and(|n| !n.is_empty());
+                    let slot =
+                        self.ensure_tool_call_slot(tc.index, provider_id.as_deref(), has_func_name);
                     if !self
                         .block_order
                         .iter()
@@ -695,10 +845,16 @@ impl ChatCompletionsStreamAccumulator {
             mapped_stop_reason
         };
 
-        let provider_meta = ProviderOpaqueMeta {
+        let mut provider_meta = ProviderOpaqueMeta {
             openai_response_id: self.response_id,
             ..Default::default()
         };
+        if !self.reasoning_details.is_empty() {
+            provider_meta.extra.insert(
+                CHAT_COMPLETIONS_REASONING_DETAILS_META_KEY.to_string(),
+                Value::Array(self.reasoning_details),
+            );
+        }
 
         let assistant = CanonicalMessage {
             id: format!("msg-{}", Uuid::new_v4()),

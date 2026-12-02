@@ -146,6 +146,30 @@ pub static MORE_HORIZONTAL: Icon = Icon {
     body: r#"<circle cx="3.5" cy="8" r="1.1" fill="currentColor"/><circle cx="8" cy="8" r="1.1" fill="currentColor"/><circle cx="12.5" cy="8" r="1.1" fill="currentColor"/>"#,
 };
 
+pub static ARCHIVE: Icon = Icon {
+    name: "cowork-archive",
+    view: 16.0,
+    body: r#"<rect x="2.25" y="3" width="11.5" height="3" rx="0.8" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M3.25 6.25V12.5C3.25 13.05 3.7 13.5 4.25 13.5H11.75C12.3 13.5 12.75 13.05 12.75 12.5V6.25M6.25 8.75H9.75" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static TRASH: Icon = Icon {
+    name: "cowork-trash",
+    view: 16.0,
+    body: r#"<path d="M3.25 4.5H12.75M6 4.5V3.25H10V4.5M4.25 4.5L4.75 13.25H11.25L11.75 4.5M6.75 7V11.25M9.25 7V11.25" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static MAIL: Icon = Icon {
+    name: "cowork-mail",
+    view: 16.0,
+    body: r#"<rect x="2.25" y="3.25" width="11.5" height="9.5" rx="1.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M2.75 4.25L8 8.4L13.25 4.25" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static FOLDER_INPUT: Icon = Icon {
+    name: "cowork-folder-input",
+    view: 16.0,
+    body: r#"<path d="M2 5.25C2 4.43 2.67 3.75 3.5 3.75H6.4L7.7 5.25H12.5C13.33 5.25 14 5.92 14 6.75V10.5" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M8 8.25V13.25M5.75 10.75L8 13.25L10.25 10.75" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 pub static PENCIL: Icon = Icon {
     name: "cowork-pencil",
     view: 16.0,

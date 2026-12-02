@@ -12,7 +12,6 @@ use rune::{El, Key, ScrollSpec, Transition, col, el, memo, row, spacer, text, te
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, glyphs};
 
 use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
-use crate::router::ViewId;
 use crate::state::{AppState, ThreadRuntime, WorkflowRunView};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
@@ -246,34 +245,6 @@ fn hash_workflow_run(run: &WorkflowRunView, h: &mut DefaultHasher) {
 }
 
 fn hash_active_context_workflow_runs(s: &AppState, h: &mut DefaultHasher) {
-    if s.route().view == ViewId::Task {
-        1u8.hash(h);
-        if let Some(task) = s.active_task.as_ref() {
-            (
-                &task.summary.id,
-                &task.summary.workspace_id,
-                task.runs.len(),
-            )
-                .hash(h);
-            for run in &task.runs {
-                hash_workflow_run(run, h);
-            }
-            for linked in &task.threads {
-                linked.session_id.hash(h);
-                if let Some(rt) = s.thread_runtime_by_id.get(&linked.session_id) {
-                    for run in &rt.workflow_runs {
-                        hash_workflow_run(run, h);
-                    }
-                }
-                for run in &s.workflow_runs {
-                    if run.session_id.as_deref() == Some(linked.session_id.as_str()) {
-                        hash_workflow_run(run, h);
-                    }
-                }
-            }
-        }
-        return;
-    }
     2u8.hash(h);
     if let Some(tid) = s.route().active_thread_id.as_deref() {
         if let Some(rt) = s.thread_runtime_by_id.get(tid) {
@@ -298,7 +269,6 @@ fn context_sidebar_version(s: &AppState, t: &ThemeTokens, files_ver: u64) -> u64
     (
         std::mem::discriminant(&route.view),
         &route.active_thread_id,
-        &route.active_task_id,
         &s.active_workspace_id,
     )
         .hash(&mut h);
@@ -771,10 +741,7 @@ fn open_or_toggle_explorer_entry(s: &mut AppState, ws_id: &str, path: &str, is_d
             }));
         }
     } else {
-        s.shell_ui.canvas_overlay_dismissed_key = None;
-        if !(s.is_canvas_enabled() && crate::views::chat::is_canvas_document_path(path)) {
-            close_context_inspector(s);
-        }
+        close_context_inspector(s);
         s.dispatch(Action::Native(NativeAction::LoadFilePreview {
             workspace_id: ws_id.to_string(),
             path: path.to_string(),
@@ -1528,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_non_canvas_file_from_context_closes_context_and_menu_has_full_width() {
+    fn opening_file_from_context_closes_context_and_menu_has_full_width() {
         let mut s = AppState::default();
         s.workspaces.push(crate::state::WorkspaceRecord {
             id: "ws-1".into(),
@@ -1537,22 +1504,14 @@ mod tests {
             ..Default::default()
         });
         s.active_workspace_id = Some("ws-1".into());
-        s.feature_flags.insert("canvas".into(), true);
         s.dispatch(Action::Shell(ShellAction::SetContextSidebarOpen(true)));
         s.shell_ui.right_overlay_open = true;
-
-        open_or_toggle_explorer_entry(&mut s, "ws-1", "notes.md", false);
-        assert!(
-            s.context_sidebar.is_open(),
-            "Canvas-supported file replaces context rail cleanly without closing context preference"
-        );
 
         open_or_toggle_explorer_entry(&mut s, "ws-1", "budget.csv", false);
         assert!(
             !s.context_sidebar.is_open() && !s.shell_ui.right_overlay_open,
-            "Non-canvas inline preview should close Context to avoid a 4-pane squeeze"
+            "Inline preview should close Context to avoid a 4-pane squeeze"
         );
-
         let mut s_menu = AppState::default();
         s_menu.workspaces.push(crate::state::WorkspaceRecord {
             id: "ws-1".into(),

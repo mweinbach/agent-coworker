@@ -42,7 +42,7 @@ Notes:
 - `COWORK_CODE_MODE` or `toolCalling.codeMode` (defaults to `false`; enables programmatic tool calling)
 - `COWORK_DEFERRED_TOOL_SEARCH` or `toolCalling.deferredToolSearch` (defaults to `false`; enables deferred tool discovery)
 - `COWORK_TOOL_CALLING_STRATEGY` or `toolCalling.strategy` (`"auto"` | `"native"` | `"harness"`, defaults to `"auto"`; see [`tool-calling.md`](./tool-calling.md))
-- `providerOptions`
+- `providerOptions`: configure custom inference endpoints in user config as `providerOptions.<provider>.baseUrl`. A legacy top-level `providerOptions.baseUrl` belongs to the provider selected in user config (otherwise `AGENT_PROVIDER` or the built-in default); changing providers for a project, thread, or capability check does not redirect that provider’s credentials.
 - `command`
 
 Backups are opt-in and are not part of the default chat hot path. For git workspaces, prefer git-native checkpointing with `git diff`, `git stash`, and `git worktree`. Enable `backupsEnabled` only when a workspace needs Cowork-managed manual recovery snapshots, such as non-git projects.
@@ -106,4 +106,3 @@ The session runtime path does not currently enforce raw-loop strict validation s
 Feature flags are defined in `crates/cowork-config/src/feature_flags.rs` (and mirrored in the native desktop client `crates/cowork-desktop/src/native/security.rs`). Resolution order is: build-time default (`defaultEnabled`) → env override → experimental-env gate → locally persisted override → packaged `forced-off`.
 
 - **Production builds ignore locally flipped overrides.** When `isPackaged` is true (packaged desktop app; surfaced to the server as `COWORK_IS_PACKAGED=true`), the persisted/config override layer is skipped entirely. Every flag resolves to its build-time default plus any env override. A flag flipped in development (via the dev-only Feature Flags settings page) therefore never leaks into a production build on the same machine. To change a flag's production value, change its compiled `defaultEnabled`.
-- `tasks` / `COWORK_ENABLE_TASKS` — gates the durable Tasks feature: the desktop Tasks UI, the model's `createTask` tool, and the `task/*` JSON-RPC routes. Defaults **off**; `restartRequired` (the desktop passes the resolved value to its sidecar server via env at spawn). `config.tasksEnabled` is the resolved boolean read by the Rust server task coordinator (`crates/cowork-harness/src/tasks/`). Enable in development with `COWORK_ENABLE_TASKS=1` or the desktop toggle.

@@ -40,7 +40,6 @@ describe("main CI workflow", () => {
   });
 
   test("caches dependencies", () => {
-    expect(workflow).toContain("cache-scope: mobile");
     expect(setupBunAction).toContain("save-cache:");
     expect(setupBunAction).toContain("uses: actions/cache@v4");
     expect(setupBunAction).toContain("uses: actions/cache/restore@v4");
@@ -51,37 +50,6 @@ describe("main CI workflow", () => {
     expect(setupBunAction).not.toContain("apps/desktop/package.json");
     expect(setupBunAction).toContain("bun install --frozen-lockfile");
     expect(setupBunAction).not.toContain("node_modules");
-    expect(workflow).toContain("run: bun install --cwd apps/mobile --frozen-lockfile");
-  });
-
-  test("installs locked mobile SDK dependencies before the full test suite", () => {
-    const steps = jobs.test.steps;
-    const setupIndex = steps.findIndex((step) => step.uses === "./.github/actions/setup-bun");
-    const installIndex = steps.findIndex(
-      (step) => step.run === "bun install --cwd apps/mobile --frozen-lockfile",
-    );
-    const testIndex = steps.findIndex((step) => step.run === "bun run test");
-
-    expect(setupIndex).toBeGreaterThanOrEqual(0);
-    expect(installIndex).toBeGreaterThan(setupIndex);
-    expect(testIndex).toBeGreaterThan(installIndex);
-    expect(steps[installIndex].if).toBeUndefined();
-    expect(steps[installIndex]["continue-on-error"]).toBeUndefined();
-  });
-
-  test("shares the mobile dependency cache and lock inputs with the Mobile job", () => {
-    const testSetup = jobs.test.steps.find((step) => step.uses === "./.github/actions/setup-bun");
-    const mobileSetup = jobs.mobile.steps.find(
-      (step) => step.uses === "./.github/actions/setup-bun",
-    );
-    const inputs = testSetup?.with;
-    const cachePaths = inputs?.["cache-dependency-path"]?.trim().split(/\s+/) ?? [];
-
-    expect(inputs?.["cache-scope"]).toBe("mobile");
-    expect(inputs).toEqual(mobileSetup?.with);
-    expect(cachePaths).toContain("bun.lock");
-    expect(cachePaths).toContain("apps/mobile/bun.lock");
-    expect(cachePaths).toContain("apps/mobile/package.json");
   });
 
   test("keeps the core reliability guardrails", () => {
@@ -102,16 +70,13 @@ describe("main CI workflow", () => {
     expect(workflow).not.toContain("run: bun run test:stable");
   });
 
-  test("shares the root compiler without coupling raw-loop or mobile commands", () => {
+  test("shares the root compiler without coupling raw-loop commands", () => {
     const harnessPackage = JSON.parse(
       readFileSync(new URL("../packages/harness/package.json", import.meta.url), "utf8"),
     );
     expect(rootPackage.scripts?.typecheck).toBe("bunx tsc --noEmit");
     expect(rootPackage.scripts?.start).toBe(
       "cargo build --quiet -p cowork-server --bin cowork-server && cargo run --quiet -p cowork-desktop --bin cowork-desktop --",
-    );
-    expect(rootPackage.scripts?.["app:mobile:typecheck"]).toBe(
-      "cd apps/mobile && bun run typecheck",
     );
     expect(rootPackage.scripts?.["harness:run"]).toBe(
       "bun packages/harness/src/run_raw_agent_loops.ts",
@@ -144,7 +109,6 @@ describe("main CI workflow", () => {
     expect(workflow).toContain("test/build-desktop-resources.test.ts");
     expect(workflow).toContain("- name: Windows path and server smoke tests");
     expect(workflow).toContain("test/rust-server.http-and-rpc.integration.test.ts");
-    expect(workflow).toContain("test/rust-server.mobile-h3.integration.test.ts");
     expect(workflow).toContain("test/rust-server.jsonrpc-turns-and-tools.integration.test.ts");
     expect(workflow).toContain("test/rust-server.extensions-and-office.integration.test.ts");
   });
@@ -159,31 +123,6 @@ describe("main CI workflow", () => {
     expect(workflow).toContain("test/build-desktop-resources.test.ts");
     expect(workflow).not.toContain("electron-quality:");
     expect(workflow).not.toContain("apps/desktop/");
-  });
-
-  test("runs the mobile install, typecheck, autolinking, and dual-platform export lane", () => {
-    expect(workflow).toContain("mobile:");
-    expect(workflow).toContain("name: Mobile");
-    expect(workflow).toContain("timeout-minutes: 10");
-    expect(workflow).toContain("- name: Install mobile dependencies");
-    expect(workflow).toContain("run: bun install --cwd apps/mobile");
-    expect(workflow).toContain("- name: Mobile typecheck");
-    expect(workflow).toContain("run: bun run app:mobile:typecheck");
-    expect(workflow).toContain("- name: Verify Expo autolinking");
-    expect(workflow).toContain("expo-modules-autolinking resolve --platform apple --json");
-    expect(workflow).toContain("expo-modules-autolinking resolve --platform android --json");
-    expect(workflow).toContain('"packageName":"cowork-pinned-https"');
-    expect(workflow).toContain("- name: Export iOS mobile bundle");
-    expect(workflow).toContain(
-      'bunx expo export --platform ios --output-dir "$RUNNER_TEMP/cowork-mobile-ios" --clear',
-    );
-    expect(workflow).toContain("- name: Export Android mobile bundle");
-    expect(workflow).toContain(
-      'bunx expo export --platform android --output-dir "$RUNNER_TEMP/cowork-mobile-android" --clear',
-    );
-    expect(workflow).not.toContain("- name: Android native build smoke");
-    expect(workflow).not.toContain("./gradlew :app:assembleDebug");
-    expect(workflow).not.toContain("actions/setup-java@v4");
   });
 
   test("keeps remote MCP smoke opt-in via secrets-backed environment", () => {
@@ -269,28 +208,53 @@ describe("main CI workflow", () => {
     }
   });
 
-  test("release validate jobs mirror CI sandbox setup, Cargo debuginfo bounds, and disk cleanup", () => {
+  test("enforces Cargo dev debuginfo bounds and release validate parity", () => {
+    const cargoToml = Bun.TOML.parse(
+      readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8"),
+    ) as {
+      profile?: {
+        dev?: {
+          debug?: string | boolean | number;
+          "build-override"?: { debug?: string | boolean | number };
+          package?: Record<string, { debug?: string | boolean | number }>;
+        };
+      };
+    };
+    expect(cargoToml.profile?.dev?.debug).toBe("line-tables-only");
+    expect(cargoToml.profile?.dev?.["build-override"]?.debug).toBe(false);
+    expect(cargoToml.profile?.dev?.package?.["*"]?.debug).toBe(false);
+
     // Release workflows only run on tags, so a drift from ci.yml stays hidden
     // until a release fails in `validate`.
     const ciWorkflow = Bun.YAML.parse(workflow) as {
       env: Record<string, string>;
       jobs: Record<
         string,
-        { env?: Record<string, string>; steps: Array<{ name?: string; run?: string }> }
+        {
+          env?: Record<string, string>;
+          steps: Array<{
+            name?: string;
+            uses?: string;
+            run?: string;
+            with?: Record<string, string>;
+          }>;
+        }
       >;
     };
-    const ciDiskCleanup = ciWorkflow.jobs["rust-test"]?.steps.find(
-      (step) => step.name === "Free runner disk space",
-    )?.run;
-    expect(ciDiskCleanup).toBeDefined();
     const expectedEnv = { ...ciWorkflow.env, ...ciWorkflow.jobs["rust-test"]?.env };
     expect(expectedEnv).toMatchObject({
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only",
-      CARGO_PROFILE_DEV_PACKAGE____DEBUG: "false",
       CARGO_INCREMENTAL: "0",
     });
+    expect(expectedEnv.CARGO_PROFILE_DEV_PACKAGE____DEBUG).toBeUndefined();
+    expect(
+      ciWorkflow.jobs["rust-test"]?.steps.some((step) => step.name === "Free runner disk space"),
+    ).toBe(false);
 
-    for (const relWorkflow of [".github/workflows/cowork-server-release.yml"]) {
+    for (const relWorkflow of [
+      ".github/workflows/cowork-server-release.yml",
+      ".github/workflows/desktop-rune-release.yml",
+    ]) {
       const release = Bun.YAML.parse(
         readFileSync(new URL(`../${relWorkflow}`, import.meta.url), "utf8"),
       ) as {
@@ -299,36 +263,59 @@ describe("main CI workflow", () => {
           string,
           {
             env?: Record<string, string>;
-            steps: Array<{ name?: string; uses?: string; run?: string }>;
+            steps: Array<{
+              name?: string;
+              uses?: string;
+              run?: string;
+              with?: Record<string, string>;
+            }>;
           }
         >;
       };
       const validate = release.jobs.validate;
       expect(validate, relWorkflow).toBeDefined();
-      expect({ ...release.env, ...validate?.env }, relWorkflow).toMatchObject(expectedEnv);
+      const validateEnv = { ...release.env, ...validate?.env };
+      expect(validateEnv, relWorkflow).toMatchObject(expectedEnv);
+      expect(validateEnv.CARGO_PROFILE_DEV_PACKAGE____DEBUG, relWorkflow).toBeUndefined();
       const steps = validate?.steps ?? [];
       const indexOf = (predicate: (step: (typeof steps)[number]) => boolean) =>
         steps.findIndex(predicate);
-      const cleanup = indexOf((step) => step.name === "Free runner disk space");
+      expect(
+        steps.some((step) => step.name === "Free runner disk space"),
+        relWorkflow,
+      ).toBe(false);
       const sandbox = indexOf((step) => step.uses === "./.github/actions/setup-linux-sandbox");
       const cargoTest = indexOf((step) => step.run?.startsWith("cargo test") ?? false);
       const bunTest = indexOf((step) => step.run === "bun run test");
-      expect(steps[cleanup]?.run, relWorkflow).toBe(ciDiskCleanup);
-      expect(cleanup, relWorkflow).toBeGreaterThanOrEqual(0);
       expect(sandbox, relWorkflow).toBeGreaterThanOrEqual(0);
-      expect(cargoTest, relWorkflow).toBeGreaterThan(Math.max(cleanup, sandbox));
+      expect(cargoTest, relWorkflow).toBeGreaterThan(sandbox);
       expect(bunTest, relWorkflow).toBeGreaterThan(sandbox);
+      const rustCacheStep = steps.find(
+        (step) => step.uses === "./.github/actions/setup-rust-cache",
+      );
+      expect(rustCacheStep?.with?.["cache-scope"], relWorkflow).toBe("linux-dev");
+      expect(rustCacheStep?.with?.["save-cache"], relWorkflow).toBe("false");
     }
   });
 
-  test("installs mobile dependencies before the dead-export check", () => {
-    const steps = jobs.lint.steps;
-    const installIndex = steps.findIndex(
-      (step) => step.run === "bun install --cwd apps/mobile --frozen-lockfile",
+  test("prevents linux-dev x64 cache poisoning so rust-test is the sole writer", () => {
+    const rustCacheWith = (job: string) =>
+      jobs[job]?.steps.find((step) => step.uses === "./.github/actions/setup-rust-cache")?.with;
+
+    expect(rustCacheWith("rust-test")?.["cache-scope"]).toBe("linux-dev");
+    expect(rustCacheWith("rust-test")?.["save-cache"]).not.toBe("false");
+
+    for (const readerJob of ["lint", "test", "shell-differential", "remote-mcp-smoke"]) {
+      const inputs = rustCacheWith(readerJob);
+      expect(inputs?.["cache-scope"], readerJob).toBe("linux-dev");
+      expect(inputs?.["save-cache"], readerJob).toBe("false");
+    }
+
+    const linuxSandboxInputs = rustCacheWith("linux-sandbox");
+    expect(linuxSandboxInputs?.["cache-scope"]).toBe("linux-dev");
+    expect(linuxSandboxInputs?.["save-cache"]).toBe(
+      "${{ matrix.arch == 'arm64' && 'true' || 'false' }}",
     );
-    const knipIndex = steps.findIndex((step) => step.run === "bun run knip");
-    expect(installIndex).toBeGreaterThanOrEqual(0);
-    expect(knipIndex).toBeGreaterThan(installIndex);
   });
 
   test("pins the Rust toolchain and uses a portable, pruning Cargo cache", () => {

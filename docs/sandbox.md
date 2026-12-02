@@ -143,7 +143,8 @@ scratch roots, preventing a temp-based checkout from regaining blanket temp writ
   bwrap backend. Capability detection accepts only the fixed, root-owned,
   non-writable `/usr/bin/sandbox-exec` after its Apple code signature verifies.
 - **Linux — bubblewrap** (`crates/cowork-sandbox/src/bwrap.rs`): `--ro-bind / /` for reads, `--bind` per
-  writable root, `--ro-bind` to re-protect `.git`/`.cowork`, `--unshare-net` when
+  writable root, `--ro-bind` to re-protect a root's own `.git`/`.cowork` (`--ro-bind-try` for
+  nested ones the scan finds, so one deleted before launch is skipped), `--unshare-net` when
   network is restricted, plus user/pid namespaces and a fresh `/proc`. `bwrap` is
   resolved only from trusted system dirs (`/usr/bin`, `/bin`, …) or an absolute
   `COWORK_BWRAP_PATH` — never `$PATH` — so a workspace-planted binary can't hijack
@@ -196,12 +197,9 @@ scratch roots, preventing a temp-based checkout from regaining blanket temp writ
 ## Verification
 
 - Unit & Rust integration: `cargo test -p cowork-sandbox -p cowork-server` asserts exact argv / policy text per policy × platform, cached `.git`/`.cowork` discovery, credential read-deny masks, escalate-on-failure detection, and the `__sandbox-exec` CLI (including `--print-command`, which prints the transformed backend launch as one JSON line without executing it).
-- **Enforcement (real OS sandbox):** `crates/cowork-sandbox/tests/backends_and_seccomp.rs`,
-  `seatbelt_live_macos.rs`, `windows_mxc_live.rs`, and `crates/cowork-server/tests/sandbox_exec_e2e.rs` spawn the
+- **Enforcement (real OS sandbox):** `crates/cowork-sandbox/tests/integration/backends_and_seccomp.rs`,
+  `crates/cowork-sandbox/tests/integration/seatbelt_live_macos.rs`, `windows_mxc_live.rs`, and `crates/cowork-server/tests/integration/sandbox_exec_e2e.rs` spawn the
   actual backend and assert allow/deny on a real kernel. Dedicated GitHub Linux x64/ARM64,
   macOS ARM64, and Windows x64/ARM64 jobs run `cargo test -p cowork-sandbox` natively.
   - Linux: production `cowork-server __sandbox-exec` uses native Rust seccomp-BPF (`crates/cowork-sandbox/src/linux_seccomp.rs`) with zero Python runtime dependency; install `bubblewrap` and enable usable user namespaces.
   - Windows: `cargo test -p cowork-sandbox --test windows_mxc_live` verifies live MXC `ProcessContainer` kernel enforcement on PSEC-capable Windows hosts and fail-closed `SANDBOX_REQUIRED` gating on hosts without PSEC. CI runs this natively on both x64 (`windows-latest`) and ARM64 (`windows-11-arm`).
-- The Office conversion qualification (`scripts/officeWasmQualification.ts`) runs its
-  converter under the Rust sandbox via `cowork-server __sandbox-exec --print-command`
-  and only tightens the printed launch (positive Linux mount view, extra Seatbelt denies).

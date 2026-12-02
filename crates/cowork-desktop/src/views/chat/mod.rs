@@ -6,7 +6,7 @@
 pub mod activity;
 pub mod agent_run_viewer;
 pub mod attachments;
-pub mod canvas;
+pub(crate) mod comparison;
 pub mod components;
 pub mod composer;
 pub mod dialogs;
@@ -19,12 +19,10 @@ pub mod landing;
 pub mod markdown;
 mod math;
 pub mod model;
-#[cfg(test)]
-mod parity_tests;
 mod row_version;
 pub mod state;
+pub(crate) mod visualization;
 
-pub use canvas::{canvas_pane, is_canvas_document_path, is_canvas_maximized};
 pub use state::ChatUiState;
 
 use std::cell::Cell;
@@ -38,7 +36,7 @@ use crate::views::SubviewOutput;
 
 use self::agent_run_viewer::build_agent_run_drawer;
 use self::attachments::shared_waker_image_cache;
-use self::components::{locked_task_bar, read_only_notice_bar};
+use self::components::read_only_notice_bar;
 use self::dialogs::{build_cancel_subagents_dialog, build_transcript_recovery_banner};
 use self::feed::{ChatFeedProps, FeedSource, build_chat_feed_surface};
 use self::feed_row::render_active_feed_popovers;
@@ -84,6 +82,23 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
     let chat_view_width = cx.layout_size("chat-view").map(|[w, _]| w);
     let mut overlays = Vec::new();
     let content = if let Some(thread) = s.active_thread() {
+        if let Some(detail) = s
+            .chat_ui
+            .comparison
+            .as_ref()
+            .filter(|v| v.thread_id == thread.id)
+        {
+            let content = match s.active_file_preview.as_ref() {
+                Some(preview)
+                    if s.window_mode != crate::state::WindowMode::Main
+                        && detail.workspace_id.as_deref() == Some(&preview.workspace_id) =>
+                {
+                    crate::views::shell::banners::build_inline_file_preview(s, preview, k, &t)
+                }
+                _ => comparison::detail::view(k, &t, detail),
+            };
+            return SubviewOutput { content, overlays };
+        }
         let rt = s.active_thread_runtime();
         let ws = s.workspaces.iter().find(|w| w.id == thread.workspace_id);
         let ws_rt = s.workspace_runtime_by_id.get(&thread.workspace_id);
@@ -141,36 +156,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
             main_col = main_col.child(build_transcript_recovery_banner(k, &t, &thread.id, failure));
         }
 
-        if let Some(task) = s.active_task.as_ref().filter(|task| {
-            thread.source_task_id.as_ref() == Some(&task.summary.id) && task.summary.is_terminal()
-        }) {
-            main_col = main_col.child(
-                read_only_notice_bar(
-                    k,
-                    &t,
-                    "This task conversation is read-only.",
-                    if task.summary.status == "failed" {
-                        "Retry the task to continue this conversation."
-                    } else {
-                        "Reopen the task to continue this conversation."
-                    },
-                    None,
-                )
-                .key("task-conversation-read-only"),
-            );
-        } else if let Some(lock) = rt
-            .and_then(|r| r.source_task.as_ref())
-            .filter(|l| l.read_only)
-        {
-            main_col = main_col.child(locked_task_bar(
-                k,
-                &t,
-                lock.task_id.clone(),
-                lock.task_title.clone(),
-            ));
-        } else {
-            main_col = main_col.child(composer::build_composer(s, k, &t, &mut overlays, false));
-        }
+        main_col = main_col.child(composer::build_composer(s, k, &t, &mut overlays, false));
 
         let mut split = row()
             .key("chat-view")

@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 pub enum ViewId {
     #[default]
     Chat,
-    Task,
     Settings,
 }
 
@@ -26,8 +25,6 @@ pub enum SettingsPageId {
     Desktop,
     Defaults,
     ProfileMemory,
-    RemoteAccess,
-    Backup,
     Chats,
     Usage,
     PrivacyTelemetry,
@@ -70,8 +67,6 @@ impl SettingsPageId {
             SettingsPageId::ToolAccess,
             SettingsPageId::Defaults,
             SettingsPageId::ProfileMemory,
-            SettingsPageId::RemoteAccess,
-            SettingsPageId::Backup,
             SettingsPageId::Chats,
             SettingsPageId::Usage,
             SettingsPageId::PrivacyTelemetry,
@@ -90,8 +85,6 @@ impl SettingsPageId {
             SettingsPageId::Desktop => "Desktop",
             SettingsPageId::Defaults => "Behavior",
             SettingsPageId::ProfileMemory => "Profile & Memory",
-            SettingsPageId::RemoteAccess => "Remote access",
-            SettingsPageId::Backup => "Backups",
             SettingsPageId::Chats => "Chats",
             SettingsPageId::Usage => "Usage",
             SettingsPageId::PrivacyTelemetry => "Privacy & Telemetry",
@@ -114,10 +107,6 @@ impl SettingsPageId {
             SettingsPageId::ProfileMemory => {
                 "How Cowork should understand you and what it should remember."
             }
-            SettingsPageId::RemoteAccess => {
-                "Pair a phone to this folder or chat over the relay when the app is open."
-            }
-            SettingsPageId::Backup => "Recovery snapshots and restore points for chat sessions.",
             SettingsPageId::Chats => "Archived chat history, restore actions, and retention.",
             SettingsPageId::Usage => "Token usage and estimated cost across sessions.",
             SettingsPageId::PrivacyTelemetry => {
@@ -145,8 +134,6 @@ impl SettingsPageId {
             "desktop" => SettingsPageId::Desktop,
             "defaults" | "behavior" | "workspaces" => SettingsPageId::Defaults,
             "profileMemory" | "memory" => SettingsPageId::ProfileMemory,
-            "remoteAccess" => SettingsPageId::RemoteAccess,
-            "backup" => SettingsPageId::Backup,
             "chats" | "archivedChats" => SettingsPageId::Chats,
             "usage" => SettingsPageId::Usage,
             "privacyTelemetry" => SettingsPageId::PrivacyTelemetry,
@@ -168,7 +155,6 @@ pub struct NavigationSnapshot {
     pub settings_section: Option<String>,
     pub new_provider_intent: bool,
     pub active_thread_id: Option<String>,
-    pub active_task_id: Option<String>,
 }
 
 /// Partial update patch for `NavigationHistory::update`.
@@ -181,7 +167,6 @@ pub struct NavigationPatch {
     pub settings_section: Option<Option<String>>,
     pub new_provider_intent: Option<bool>,
     pub active_thread_id: Option<Option<String>>,
-    pub active_task_id: Option<Option<String>>,
 }
 
 /// Bounded browser-style navigation history stack with return-context preservation.
@@ -314,7 +299,6 @@ impl NavigationHistory {
             settings_section: patch.settings_section.unwrap_or(cur.settings_section),
             new_provider_intent: patch.new_provider_intent.unwrap_or(cur.new_provider_intent),
             active_thread_id: patch.active_thread_id.unwrap_or(cur.active_thread_id),
-            active_task_id: patch.active_task_id.unwrap_or(cur.active_task_id),
         };
 
         if self.current() == &next {
@@ -396,26 +380,6 @@ impl NavigationHistory {
         changed
     }
 
-    /// Clears `active_task_id` across every history entry (current and back/forward)
-    /// that points to any ID in `removed_ids`.
-    pub fn clear_task_ids(&mut self, removed_ids: &[String]) -> bool {
-        if removed_ids.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        for entry in &mut self.entries {
-            if entry
-                .active_task_id
-                .as_deref()
-                .is_some_and(|tid| removed_ids.iter().any(|id| id == tid))
-            {
-                entry.active_task_id = None;
-                changed = true;
-            }
-        }
-        changed
-    }
-
     pub fn can_go_back_to_non_settings(&self) -> bool {
         self.current().view == ViewId::Settings
             && self.entries[..self.cursor]
@@ -468,14 +432,14 @@ mod tests {
             Some(NavigationPatch {
                 view: Some(ViewId::Settings),
                 settings_page: Some(SettingsPageId::Providers),
-                last_non_settings_view: Some(ViewId::Task),
+                last_non_settings_view: Some(ViewId::Chat),
                 ..Default::default()
             }),
             false,
         );
         assert_eq!(nav.current().view, ViewId::Settings);
         assert_eq!(nav.current().settings_page, SettingsPageId::Models);
-        assert_eq!(nav.current().last_non_settings_view, ViewId::Task);
+        assert_eq!(nav.current().last_non_settings_view, ViewId::Chat);
 
         nav.update(NavigationPatch {
             settings_page: Some(SettingsPageId::Updates),
@@ -501,7 +465,7 @@ mod tests {
         });
         nav.initialize_once(
             Some(NavigationPatch {
-                view: Some(ViewId::Task),
+                view: Some(ViewId::Chat),
                 settings_page: Some(SettingsPageId::Updates),
                 ..Default::default()
             }),
@@ -532,36 +496,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_page_changes_preserve_task_return_context_across_back_forward() {
-        let mut nav = NavigationHistory::new(NavigationSnapshot {
-            view: ViewId::Task,
-            last_non_settings_view: ViewId::Task,
-            ..Default::default()
-        });
-        nav.initialize_once(None, false);
-        nav.update(NavigationPatch {
-            view: Some(ViewId::Settings),
-            settings_page: Some(SettingsPageId::Updates),
-            ..Default::default()
-        });
-        nav.update(NavigationPatch {
-            settings_page: Some(SettingsPageId::Usage),
-            ..Default::default()
-        });
-        assert_eq!(nav.current().last_non_settings_view, ViewId::Task);
-        assert!(nav.go_back());
-        assert_eq!(nav.current().settings_page, SettingsPageId::Updates);
-        assert!(nav.go_forward());
-        assert_eq!(nav.current().settings_page, SettingsPageId::Usage);
-        let return_view = nav.current().last_non_settings_view;
-        nav.update(NavigationPatch {
-            view: Some(return_view),
-            ..Default::default()
-        });
-        assert_eq!(nav.current().view, ViewId::Task);
-    }
-
-    #[test]
     fn remembering_settings_page_does_not_open_settings_or_grow_history() {
         let mut nav = NavigationHistory::new(NavigationSnapshot::default());
         nav.update(NavigationPatch {
@@ -589,7 +523,7 @@ mod tests {
         nav.update(NavigationPatch::default());
         assert_eq!(nav.len(), 1);
         nav.update(NavigationPatch {
-            view: Some(ViewId::Task),
+            view: Some(ViewId::Settings),
             ..Default::default()
         });
         assert!(nav.is_creation_intent_current(intent));

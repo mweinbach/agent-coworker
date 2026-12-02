@@ -507,12 +507,7 @@ impl ProviderTransport for CodexAppServerTransport {
         }
 
         let turn_id = request.turn_id.clone();
-        let mut thinking_segment: usize = 0;
-        let mut think_stream_id = format!("{turn_id}:codex-think");
-        let mut thinking_started = false;
-        let mut thinking_closed = false;
-        let mut thinking_text = String::new();
-        let mut thinking_segment_text = String::new();
+        let mut reasoning = CodexReasoningStream::new(turn_id.clone());
         let mut items = CodexAssistantItems::new();
         let mut text_started: Vec<bool> = Vec::new();
         let mut text_ended: Vec<bool> = Vec::new();
@@ -520,69 +515,30 @@ impl ProviderTransport for CodexAppServerTransport {
         let mut tool_activity = CodexToolActivity::new();
         let mut code_mode = CodexCodeModeActivity::new();
         let mut completed_turn: Option<Value> = None;
-        let mut raw_events = Vec::new();
+        let raw_events = Vec::new();
 
         // Codex turns are whole agentic loops: like the TS Codex runtime they are bounded only
         // by the step budget the harness hands us (unbounded for Codex) and cancellation.
         let wait_res = budget
             .run(async {
-                // Closes the active reasoning stream segment; a later post-tool reasoning delta
-                // starts a fresh stream segment with its own ThinkingStart/ThinkingEnd pair.
-                macro_rules! close_thinking {
-                    () => {
-                        if thinking_started && !thinking_closed {
-                            thinking_closed = true;
-                            on_event(StreamEvent::ThinkingEnd {
-                                turn_id: turn_id.clone(),
-                                stream_id: think_stream_id.clone(),
-                                mode: ReasoningStreamMode::Summary,
-                                text: std::mem::take(&mut thinking_segment_text),
-                                signature: None,
-                                redacted: false,
-                            });
-                        }
-                    };
-                }
                 while let Some(notif) = notif_rx.recv().await {
-                    raw_events.push(json!({
-                        "method": notif.method,
-                        "params": notif.params,
-                    }));
                     let params = &notif.params;
                     let item = params.get("item");
                     let item_type = item.and_then(|i| i.get("type")).and_then(Value::as_str);
                     let is_agent_message = item_type == Some("agentMessage");
                     match notif.method.as_str() {
+                        "item/reasoning/summaryPartAdded" => {
+                            if !targets_codex_turn(params, &thread_id, codex_turn_id.as_deref()) {
+                                continue;
+                            }
+                            reasoning.on_summary_part_added();
+                        }
                         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                             if !targets_codex_turn(params, &thread_id, codex_turn_id.as_deref()) {
                                 continue;
                             }
-                            if let Some(d) = params.get("delta").and_then(Value::as_str)
-                                && !d.is_empty()
-                            {
-                                if !thinking_started || thinking_closed {
-                                    if thinking_closed {
-                                        thinking_segment += 1;
-                                        think_stream_id =
-                                            format!("{turn_id}:codex-think-{thinking_segment}");
-                                        thinking_closed = false;
-                                    }
-                                    thinking_started = true;
-                                    thinking_segment_text.clear();
-                                    on_event(StreamEvent::ThinkingStart {
-                                        turn_id: turn_id.clone(),
-                                        stream_id: think_stream_id.clone(),
-                                        mode: ReasoningStreamMode::Summary,
-                                    });
-                                }
-                                thinking_text.push_str(d);
-                                thinking_segment_text.push_str(d);
-                                on_event(StreamEvent::ThinkingDelta {
-                                    turn_id: turn_id.clone(),
-                                    stream_id: think_stream_id.clone(),
-                                    mode: ReasoningStreamMode::Summary,
-                                    delta: d.to_string(),
-                                });
+                            if let Some(d) = params.get("delta").and_then(Value::as_str) {
+                                reasoning.on_delta(d, on_event);
                             }
                         }
                         // Every agentMessage item streams live as its own text block carrying its
@@ -602,7 +558,7 @@ impl ProviderTransport for CodexAppServerTransport {
                             text_started.resize(items.len(), false);
                             text_ended.resize(items.len(), false);
                             if !text_started[index] {
-                                close_thinking!();
+                                reasoning.close(on_event);
                                 text_started[index] = true;
                                 on_event(StreamEvent::TextStart {
                                     turn_id: turn_id.clone(),
@@ -626,7 +582,7 @@ impl ProviderTransport for CodexAppServerTransport {
                             if delta.is_empty() {
                                 continue;
                             }
-                            close_thinking!();
+                            reasoning.close(on_event);
                             let phase = codex_text_phase(phase.as_deref());
                             if !text_started[index] {
                                 text_started[index] = true;
@@ -672,7 +628,7 @@ impl ProviderTransport for CodexAppServerTransport {
                                     continue;
                                 }
                                 // Completed without streamed deltas: surface the whole item.
-                                close_thinking!();
+                                reasoning.close(on_event);
                                 text_started[index] = true;
                                 on_event(StreamEvent::TextStart {
                                     turn_id: turn_id.clone(),
@@ -750,7 +706,7 @@ impl ProviderTransport for CodexAppServerTransport {
                                 events.push(ev)
                             });
                             if !events.is_empty() {
-                                close_thinking!();
+                                reasoning.close(on_event);
                                 events.into_iter().for_each(&mut *on_event);
                             }
                         }
@@ -767,7 +723,7 @@ impl ProviderTransport for CodexAppServerTransport {
                             {
                                 continue;
                             }
-                            close_thinking!();
+                            reasoning.close(on_event);
                             tool_activity.handle(method, params, &turn_id, &mut *on_event);
                         }
                         "thread/tokenUsage/updated" => {
@@ -839,16 +795,7 @@ impl ProviderTransport for CodexAppServerTransport {
         client.close().await;
         wait_res?;
 
-        if thinking_started && !thinking_closed {
-            on_event(StreamEvent::ThinkingEnd {
-                turn_id: turn_id.clone(),
-                stream_id: think_stream_id,
-                mode: ReasoningStreamMode::Summary,
-                text: thinking_text.clone(),
-                signature: None,
-                redacted: false,
-            });
-        }
+        let thinking_text = reasoning.finish(on_event);
         for index in 0..items.len() {
             if text_started.get(index).copied().unwrap_or(false)
                 && !text_ended.get(index).copied().unwrap_or(false)
@@ -1319,19 +1266,127 @@ fn codex_developer_instructions(
     sections.join("\n\n")
 }
 
+/// Tracks Codex reasoning stream segments and paragraph breaks between summary parts.
+struct CodexReasoningStream {
+    turn_id: String,
+    segment: usize,
+    stream_id: String,
+    started: bool,
+    closed: bool,
+    total_text: String,
+    segment_text: String,
+    pending_summary_part_break: bool,
+}
+
+impl CodexReasoningStream {
+    fn new(turn_id: String) -> Self {
+        let stream_id = format!("{turn_id}:codex-think");
+        Self {
+            turn_id,
+            segment: 0,
+            stream_id,
+            started: false,
+            closed: false,
+            total_text: String::new(),
+            segment_text: String::new(),
+            pending_summary_part_break: false,
+        }
+    }
+
+    fn on_summary_part_added(&mut self) {
+        if self.started && !self.closed && !self.segment_text.is_empty() {
+            self.pending_summary_part_break = true;
+        }
+    }
+
+    fn on_delta(&mut self, delta: &str, on_event: &mut StreamEventCallback<'_>) {
+        if delta.is_empty() {
+            return;
+        }
+        if !self.started || self.closed {
+            if self.closed {
+                self.segment += 1;
+                self.stream_id = format!("{}:codex-think-{}", self.turn_id, self.segment);
+                self.closed = false;
+            }
+            self.started = true;
+            self.segment_text.clear();
+            self.pending_summary_part_break = false;
+            on_event(StreamEvent::ThinkingStart {
+                turn_id: self.turn_id.clone(),
+                stream_id: self.stream_id.clone(),
+                mode: ReasoningStreamMode::Summary,
+            });
+        }
+        let separator = if self.pending_summary_part_break {
+            self.pending_summary_part_break = false;
+            if self.segment_text.is_empty() || self.segment_text.ends_with("\n\n") {
+                ""
+            } else if self.segment_text.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            }
+        } else {
+            ""
+        };
+        let emitted = if separator.is_empty() {
+            self.total_text.push_str(delta);
+            self.segment_text.push_str(delta);
+            delta.to_owned()
+        } else {
+            let mut combined = String::with_capacity(separator.len() + delta.len());
+            combined.push_str(separator);
+            combined.push_str(delta);
+            self.total_text.push_str(&combined);
+            self.segment_text.push_str(&combined);
+            combined
+        };
+        on_event(StreamEvent::ThinkingDelta {
+            turn_id: self.turn_id.clone(),
+            stream_id: self.stream_id.clone(),
+            mode: ReasoningStreamMode::Summary,
+            delta: emitted,
+        });
+    }
+
+    fn close(&mut self, on_event: &mut StreamEventCallback<'_>) {
+        self.pending_summary_part_break = false;
+        if self.started && !self.closed {
+            self.closed = true;
+            on_event(StreamEvent::ThinkingEnd {
+                turn_id: self.turn_id.clone(),
+                stream_id: self.stream_id.clone(),
+                mode: ReasoningStreamMode::Summary,
+                text: std::mem::take(&mut self.segment_text),
+                signature: None,
+                redacted: false,
+            });
+        }
+    }
+
+    fn finish(mut self, on_event: &mut StreamEventCallback<'_>) -> String {
+        self.close(on_event);
+        self.total_text
+    }
+}
+
 /// `isInvalidCodexThreadError` parity: a stored thread the app-server no longer knows about.
 fn is_invalid_codex_thread_error(message: &str) -> bool {
     let normalized = message.to_lowercase();
-    normalized.contains("thread")
-        && [
-            "not found",
-            "invalid",
-            "expired",
-            "unknown",
-            "does not exist",
-        ]
-        .iter()
-        .any(|needle| normalized.contains(needle))
+    normalized.contains("no rollout")
+        || (normalized.contains("thread")
+            && [
+                "not found",
+                "not_found",
+                "invalid",
+                "expired",
+                "unknown",
+                "does not exist",
+                "does_not_exist",
+            ]
+            .iter()
+            .any(|needle| normalized.contains(needle)))
 }
 
 /// Builds Codex `turn/start` input parts (`turnInput.ts` parity). For a resumed thread only the new
@@ -1864,5 +1919,60 @@ mod turn_outcome_tests {
         let mut opts = serde_json::Map::new();
         opts.insert("codex-cli".into(), json!({ "reasoningEffort": "none" }));
         assert_eq!(codex_reasoning_effort(&opts).as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn invalid_codex_thread_error_matches_no_rollout_and_rpc_metadata() {
+        assert!(is_invalid_codex_thread_error(
+            "no rollout found for thread thr-123"
+        ));
+        assert!(is_invalid_codex_thread_error(
+            "no rollout found for thread thr-123 (code=-32600)"
+        ));
+        assert!(is_invalid_codex_thread_error(
+            "resume failed (code=-32600, type=thread_not_found)"
+        ));
+        assert!(is_invalid_codex_thread_error("Thread does not exist"));
+        assert!(!is_invalid_codex_thread_error("rate limit exceeded"));
+        assert!(!is_invalid_codex_thread_error("connection reset by peer"));
+    }
+
+    #[test]
+    fn reasoning_summary_part_added_inserts_paragraph_boundary_only_between_parts() {
+        let mut reasoning = CodexReasoningStream::new("t1".to_owned());
+        let mut events = Vec::new();
+        let mut emit = |ev: StreamEvent| events.push(ev);
+
+        // Leading summaryPartAdded (index 0) before any text must not add leading newlines.
+        reasoning.on_summary_part_added();
+        reasoning.on_delta("First summary.", &mut emit);
+        // Subsequent summaryPartAdded inserts a paragraph break before the next part's delta.
+        reasoning.on_summary_part_added();
+        reasoning.on_delta("Second summary.\n", &mut emit);
+        // If prior part already ended in one newline, only one additional newline is added.
+        reasoning.on_summary_part_added();
+        reasoning.on_delta("Third summary.", &mut emit);
+        // Trailing summaryPartAdded with no following delta leaves no trailing newlines.
+        reasoning.on_summary_part_added();
+        let total = reasoning.finish(&mut emit);
+
+        let expected = "First summary.\n\nSecond summary.\n\nThird summary.";
+        assert_eq!(total, expected);
+        let streamed_deltas: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ThinkingDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed_deltas, expected);
+        let ended = events
+            .iter()
+            .find_map(|ev| match ev {
+                StreamEvent::ThinkingEnd { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("ThinkingEnd emitted");
+        assert_eq!(ended, expected);
     }
 }

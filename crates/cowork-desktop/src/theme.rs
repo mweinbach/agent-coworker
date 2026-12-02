@@ -149,9 +149,35 @@ pub mod layout {
     pub const RADIUS_POPOVER: f32 = 14.0;
     /// Dialogs and other large floating sheets.
     pub const RADIUS_XL: f32 = 16.0;
-    /// The message composer's rounded card.
-    pub const RADIUS_COMPOSER: f32 = 20.0;
+    /// The message composer's input bar.
+    pub const RADIUS_COMPOSER: f32 = 14.0;
     pub const RADIUS_PILL: f32 = 9999.0;
+
+    /// The chat transcript's content column: rows are at most this wide, centred inside
+    /// `TRANSCRIPT_PX` of side padding. The composer bar shares the column so their edges line up.
+    pub const TRANSCRIPT_MAX_WIDTH: f32 = 768.0;
+    pub const TRANSCRIPT_PX: f32 = 24.0;
+    /// Space under the last transcript row, the only gap between the conversation and the bar.
+    pub const TRANSCRIPT_BOTTOM_GAP: f32 = 10.0;
+
+    /// Composer input bar: text inset from the leading edge, inset of the send slot from the
+    /// trailing edge, and the vertical padding around the text (one line tall when empty).
+    pub const COMPOSER_BAR_PL: f32 = 16.0;
+    pub const COMPOSER_BAR_PR: f32 = 10.0;
+    pub const COMPOSER_BAR_PY: f32 = 10.0;
+    /// Lines of text the bar grows to before it scrolls (`auto_grow`'s cap).
+    pub const COMPOSER_MAX_LINES: usize = 8;
+    /// The row of controls under the bar (attach, status hint, model, effort).
+    pub const COMPOSER_UNDER_BAR_HEIGHT: f32 = 30.0;
+    /// The quiet text triggers in that row.
+    pub const COMPOSER_TRIGGER_HEIGHT: f32 = 24.0;
+    pub const COMPOSER_TRIGGER_PX: f32 = 6.0;
+    /// Narrowest a long model name truncates to before the row runs out of room.
+    pub const COMPOSER_MODEL_LABEL_MIN_WIDTH: f32 = 56.0;
+    /// Widest the model name grows before it truncates.
+    pub const COMPOSER_MODEL_LABEL_MAX_WIDTH: f32 = 200.0;
+    /// Space under the composer at the bottom of the window.
+    pub const COMPOSER_DOCK_PB: f32 = 10.0;
 
     /// Height of a navigation or menu row (sidebar items, popover rows, settings nav).
     pub const NAV_ROW_HEIGHT: f32 = 32.0;

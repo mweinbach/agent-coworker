@@ -32,8 +32,8 @@ pub use ast::{
     split_openai_tool_call_id,
 };
 pub use continuation::{
-    ContinuationFingerprintInput, ProviderContinuationState, compute_continuation_fingerprint,
-    validate_continuation_state,
+    ClaudeSdkModelUsageTotals, ContinuationFingerprintInput, ProviderContinuationState,
+    compute_continuation_fingerprint, validate_continuation_state,
 };
 pub use cost_tracker::{
     BudgetStatus, BudgetThresholdUpdate, BudgetThresholds, COMPACT_SNAPSHOT_TURNS_LIMIT,

@@ -12,7 +12,35 @@ describe("desktop resource build helpers", () => {
     const inputs = __internal.resolveSidecarInputs(root);
     expect(inputs.some((entry) => entry.includes(path.join("apps", "desktop")))).toBe(false);
     expect(inputs).toContain(path.join(root, "src", "platform", "sidecar.ts"));
+    expect(inputs).toContain(path.join(root, "rust-toolchain.toml"));
+    expect(inputs).toContain(path.join(root, "crates", "cowork-server"));
+    expect(inputs).not.toContain(path.join(root, "crates", "cowork-desktop"));
+    expect(inputs).not.toContain(path.join(root, "crates", "cowork-cli"));
     expect(resolveStagedBinariesDir(root)).toBe(path.join(root, "dist", "binaries"));
+  });
+
+  test("resolves prebuilt sidecar binary paths from CLI flags or environment", () => {
+    const root = path.resolve(import.meta.dir, "..");
+    expect(
+      __internal.resolvePrebuiltSidecarBinary(
+        ["--sidecar-binary", "target/bin/cowork-server"],
+        root,
+        {},
+      ),
+    ).toBe(path.resolve(root, "target/bin/cowork-server"));
+    expect(
+      __internal.resolvePrebuiltSidecarBinary(
+        ["--sidecar-binary=target/bin/cowork-server"],
+        root,
+        {},
+      ),
+    ).toBe(path.resolve(root, "target/bin/cowork-server"));
+    expect(
+      __internal.resolvePrebuiltSidecarBinary([], root, {
+        COWORK_PREBUILT_SIDECAR_BINARY: "target/bin/from-env",
+      }),
+    ).toBe(path.resolve(root, "target/bin/from-env"));
+    expect(__internal.resolvePrebuiltSidecarBinary([], root, {})).toBeNull();
   });
 
   test("invalidates sidecar fingerprints when only the compiler revision changes", async () => {

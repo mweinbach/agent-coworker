@@ -36,12 +36,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cowork_config::canonicalize_sync;
-use cowork_harness::ooxml::{FileChangeVersion, file_change_version_from_metadata};
-use cowork_protocol::{JsonRpcLiteNotification, JsonRpcLiteOutbound};
+use cowork_protocol::{
+    JsonRpcLiteNotification, JsonRpcLiteOutbound, WorkspaceFileChangedNotification,
+};
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Condvar, Mutex};
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 
 use crate::registry::ServerRuntimeState;
 
@@ -57,6 +58,63 @@ pub const DEFAULT_WORKSPACE_FILE_CHANGE_DEBOUNCE: Duration = Duration::from_mill
 /// Top-level workspace entries whose subtrees never produce events.
 pub const IGNORED_WORKSPACE_DIRECTORIES: [&str; 4] =
     [".cowork", ".cowork-trash", ".git", "node_modules"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileChangeVersion {
+    pub modified_at_ms: f64,
+    pub change_time_ms: f64,
+    pub size: u64,
+    pub fingerprint: String,
+}
+
+pub fn file_change_version_from_metadata(meta: &std::fs::Metadata) -> FileChangeVersion {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let modified_at_ms =
+            (meta.mtime() as f64) * 1000.0 + (meta.mtime_nsec() as f64) / 1_000_000.0;
+        let change_time_ms =
+            (meta.ctime() as f64) * 1000.0 + (meta.ctime_nsec() as f64) / 1_000_000.0;
+        let size = meta.len();
+        let dev = meta.dev();
+        let ino = meta.ino();
+        let fingerprint = format!("{dev}:{ino}:{modified_at_ms}:{change_time_ms}:{size}");
+        FileChangeVersion {
+            modified_at_ms,
+            change_time_ms,
+            size,
+            fingerprint,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let modified_at_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        let size = meta.len();
+        let fingerprint = format!("{modified_at_ms}:{modified_at_ms}:{size}");
+        FileChangeVersion {
+            modified_at_ms,
+            change_time_ms: modified_at_ms,
+            size,
+            fingerprint,
+        }
+    }
+}
+
+pub fn read_file_change_version(path: &Path) -> Result<FileChangeVersion, std::io::Error> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Path is not a file",
+        ));
+    }
+    Ok(file_change_version_from_metadata(&meta))
+}
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const ROOT_RECURSIVE_MODE: RecursiveMode = RecursiveMode::NonRecursive;
@@ -108,14 +166,21 @@ impl WorkspaceFileChangeEvent {
 
     /// The `cowork/workspace/fileChanged` notification: `{ cwd, kind, path, version }`.
     pub fn to_notification(&self, cwd: &Path) -> JsonRpcLiteNotification {
+        let version = self
+            .version
+            .as_ref()
+            .and_then(|v| serde_json::to_value(v).ok());
         JsonRpcLiteNotification {
             method: WORKSPACE_FILE_CHANGED_METHOD.to_owned(),
-            params: Some(json!({
-                "cwd": cwd.to_string_lossy(),
-                "kind": self.kind.as_str(),
-                "path": self.path.to_string_lossy(),
-                "version": self.version,
-            })),
+            params: Some(
+                WorkspaceFileChangedNotification::new(
+                    cwd.to_string_lossy().into_owned(),
+                    self.kind.as_str(),
+                    self.path.to_string_lossy().into_owned(),
+                    version,
+                )
+                .to_json_value(),
+            ),
         }
     }
 }
@@ -138,7 +203,6 @@ pub fn broadcast_workspace_file_changed(
         .ws_sinks
         .iter()
         .map(|entry| entry.key().clone())
-        .filter(|cid| runtime.is_workspace_control_events_allowed(cid))
         .collect();
     for cid in recipients {
         runtime.send_value_to_connection(&cid, &payload);
@@ -561,6 +625,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn ignores_only_top_level_ignored_directories() {

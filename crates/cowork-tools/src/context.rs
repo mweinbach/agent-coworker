@@ -13,10 +13,7 @@ use cowork_sandbox::{
     ResolveSandboxPolicyInput, SandboxConfig, SandboxPolicy, resolve_sandbox_policy, scratch_roots,
     tmp_scratch_roots,
 };
-use cowork_storage::{
-    MemoryStore, SessionDb, SessionKind, TaskContextSnapshot, TaskCreationResult, TaskDirective,
-    TaskDirectiveResult, TaskReviewMaterialReference, ValidatedTaskCreationInput,
-};
+use cowork_storage::{MemoryStore, SessionDb, SessionKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -186,25 +183,6 @@ pub trait AgentControlBridge: Send + Sync {
     async fn close_agent(&self, parent_session_id: &str, args: Value) -> Result<Value, String>;
 }
 
-#[async_trait]
-pub trait TaskToolBridge: Send + Sync {
-    fn get_task_context(&self, session_id: &str) -> Option<TaskContextSnapshot>;
-    async fn get_task_review_material(
-        &self,
-        session_id: &str,
-    ) -> Result<TaskReviewMaterialReference, String>;
-    async fn apply_task_directive(
-        &self,
-        session_id: &str,
-        directive: TaskDirective,
-    ) -> Result<TaskDirectiveResult, String>;
-    async fn create_task(
-        &self,
-        session_id: &str,
-        input: ValidatedTaskCreationInput,
-    ) -> Result<TaskCreationResult, String>;
-}
-
 pub type DnsOverrideFn =
     Arc<dyn Fn(&str, u16) -> Result<(Vec<IpAddr>, Option<SocketAddr>), String> + Send + Sync>;
 
@@ -253,8 +231,6 @@ pub struct ToolExecutionContext {
     pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
     pub thread_control: Option<Arc<dyn ThreadControlBridge>>,
     pub agent_control: Option<Arc<dyn AgentControlBridge>>,
-    pub task_bridge: Option<Arc<dyn TaskToolBridge>>,
-    pub in_task_context: bool,
     pub stop_after_step: Arc<AtomicBool>,
     pub before_tool_invocation: Option<BeforeToolInvocationHook>,
     pub agent_config: Option<Arc<AgentConfig>>,
@@ -370,8 +346,6 @@ impl ToolExecutionContext {
             approval_handler: None,
             thread_control: None,
             agent_control: None,
-            task_bridge: None,
-            in_task_context: false,
             stop_after_step: Arc::new(AtomicBool::new(false)),
             before_tool_invocation: None,
             agent_config: None,
@@ -448,8 +422,7 @@ pub fn normalize_and_validate_args(
 ) -> ToolResult<Map<String, Value>> {
     let mut value = Value::Object(raw_args.clone());
     strip_null_optional_properties(schema, &mut value);
-    let validator = jsonschema::validator_for(schema)
-        .map_err(|e| ToolError::InvalidArguments(format!("invalid tool schema: {e}")))?;
+    let validator = cached_jsonschema_validator(schema)?;
     if let Err(err) = validator.validate(&value) {
         return Err(ToolError::InvalidArguments(format!(
             "Invalid tool arguments: {err}"
@@ -461,6 +434,33 @@ pub fn normalize_and_validate_args(
             "Tool arguments must be a JSON object".to_owned(),
         )),
     }
+}
+
+pub(crate) fn cached_jsonschema_validator(
+    schema: &Value,
+) -> ToolResult<Arc<jsonschema::Validator>> {
+    use std::sync::{LazyLock, RwLock};
+    const MAX_CACHED_VALIDATORS: usize = 512;
+    static CACHE: LazyLock<RwLock<HashMap<String, Arc<jsonschema::Validator>>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    let key = serde_json::to_string(schema)
+        .map_err(|e| ToolError::InvalidArguments(format!("invalid tool schema: {e}")))?;
+    if let Ok(guard) = CACHE.read()
+        && let Some(existing) = guard.get(&key)
+    {
+        return Ok(Arc::clone(existing));
+    }
+    let compiled = Arc::new(
+        jsonschema::validator_for(schema)
+            .map_err(|e| ToolError::InvalidArguments(format!("invalid tool schema: {e}")))?,
+    );
+    if let Ok(mut guard) = CACHE.write() {
+        if guard.len() >= MAX_CACHED_VALIDATORS {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&compiled));
+    }
+    Ok(compiled)
 }
 
 fn strip_null_optional_properties(schema: &Value, value: &mut Value) {

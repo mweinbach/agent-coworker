@@ -73,6 +73,26 @@ pub struct ToolCallingConfig {
     pub strategy: ToolCallingStrategy,
 }
 
+impl ToolCallingConfig {
+    /// Overlays the legacy aliases from a session's own stored provider options. Never apply
+    /// a merged workspace provider-options map: those tiers were resolved at config load.
+    pub fn apply_session_provider_options(&mut self, options: &Map<String, Value>) {
+        if let Some(b) = options.get("codeMode").and_then(Value::as_bool) {
+            self.code_mode = b;
+        }
+        if let Some(b) = options.get("deferredToolSearch").and_then(Value::as_bool) {
+            self.deferred_tool_search = b;
+        }
+        if let Some(s) = options
+            .get("toolCallingStrategy")
+            .and_then(Value::as_str)
+            .and_then(ToolCallingStrategy::parse)
+        {
+            self.strategy = s;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserProfile {
@@ -616,7 +636,33 @@ pub fn load_config(options: LoadConfigOptions) -> Result<AgentConfig> {
         crate::patch_store::load_workspace_config_object(&project_cowork_dir, &user_cowork_dir)?,
     );
 
-    let inherited_merged = deep_merge_objects(&built_in_defaults, &user_config);
+    let mut inherited_merged = deep_merge_objects(&built_in_defaults, &user_config);
+    // A legacy top-level endpoint belongs to the configured provider, not to whichever
+    // provider a workspace, thread, or capability probe selects later.
+    let endpoint_owner = resolve_provider_name(user_config.get("provider"))
+        .or_else(|| {
+            env.get("AGENT_PROVIDER")
+                .and_then(|s| ProviderName::parse(s))
+        })
+        .or_else(|| resolve_provider_name(built_in_defaults.get("provider")))
+        .unwrap_or(ProviderName::Google);
+    if let Some(opts) = inherited_merged
+        .get_mut("providerOptions")
+        .and_then(Value::as_object_mut)
+    {
+        let camel = opts.remove("baseUrl");
+        let snake = opts.remove("base_url");
+        if let Some(url) = camel.or(snake)
+            && let Some(section) = opts
+                .entry(endpoint_owner.as_str())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+            && !section.contains_key("baseUrl")
+            && !section.contains_key("base_url")
+        {
+            section.insert("baseUrl".to_owned(), url);
+        }
+    }
     let merged = deep_merge_objects(&inherited_merged, &project_config);
 
     let provider = env

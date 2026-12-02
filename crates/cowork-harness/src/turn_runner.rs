@@ -13,11 +13,12 @@ use cowork_inference::{
     StepBudget, StreamEvent, StreamEventProjector, TextPhase, ToolDefinition, ToolResultPart,
     TurnUsage, compute_continuation_fingerprint, execute_step_with_sink,
 };
+use cowork_protocol::SessionBudgetNotification;
 use cowork_providers::codex_app_server::{DynamicToolCallOutput, DynamicToolHandler};
 use cowork_providers::{
     COWORK_TOOLS_DISABLED_OPTION_KEY, NATIVE_EAGER_CORE_TOOLS, NativeProgrammaticToolCallingKind,
     NativeToolCallingPlan, ProviderStepRequest, ProviderTransport, is_programmatic_eligible_tool,
-    write_native_tool_calling_plan,
+    retain_google_native_mcp_servers, write_native_tool_calling_plan,
 };
 use cowork_sandbox::{SandboxPolicy, policy_allows_network};
 use cowork_tools::{
@@ -25,6 +26,7 @@ use cowork_tools::{
     CostTrackerBridge, DeferredToolCatalog, StructuredQuestionOption, StructuredUserQuestion,
     ToolBatchCall, ToolExecutionContext, ToolMap, ToolOutput, assert_write_path_allowed,
     create_builtin_tools, execute_tool_batch, maybe_spill_tool_output_with_inner,
+    native_mcp_server_allowed,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -332,7 +334,7 @@ impl TurnStepRunner {
             false
         };
 
-        let mut effective_tool_calling = self
+        let effective_tool_calling = self
             .tool_calling_override
             .clone()
             .or_else(|| {
@@ -341,19 +343,17 @@ impl TurnStepRunner {
                     .as_ref()
                     .map(|c| c.tool_calling.clone())
             })
-            .unwrap_or_default();
-        if self.cfg.deferred_tool_search {
-            effective_tool_calling.deferred_tool_search = true;
-        }
-        if let Some(raw_strategy) = self
-            .cfg
-            .provider_options
-            .get("toolCallingStrategy")
-            .and_then(Value::as_str)
-            && let Some(parsed) = ToolCallingStrategy::parse(raw_strategy)
-        {
-            effective_tool_calling.strategy = parsed;
-        }
+            .unwrap_or_else(|| ToolCallingConfig {
+                deferred_tool_search: self.cfg.deferred_tool_search,
+                strategy: self
+                    .cfg
+                    .provider_options
+                    .get("toolCallingStrategy")
+                    .and_then(Value::as_str)
+                    .and_then(ToolCallingStrategy::parse)
+                    .unwrap_or_default(),
+                ..Default::default()
+            });
 
         let shared_activated = Arc::new(Mutex::new(BTreeSet::<String>::new()));
         let (
@@ -561,6 +561,18 @@ impl TurnStepRunner {
                 write_native_tool_calling_plan(&mut step_provider_options, &native_plan);
             }
         }
+        // Provider-executed MCP servers (Gemini `nativeMcpServer(s)`) are called by the provider,
+        // never by Cowork, so this session's MCP permissions decide which ones are declared at
+        // all: the same rule as the Cowork-executed MCP tools registered above.
+        let enable_mcp = tool_ctx.agent_config.as_ref().is_some_and(|c| c.enable_mcp);
+        retain_google_native_mcp_servers(&mut step_provider_options, |server| {
+            native_mcp_server_allowed(
+                enable_mcp,
+                tool_ctx.read_only_role,
+                tool_ctx.allowed_mcp_servers.as_ref(),
+                server,
+            )
+        });
 
         let mut projector = StreamEventProjector::new(
             &self.cfg.thread_id,
@@ -606,6 +618,33 @@ impl TurnStepRunner {
         // True only when the final loop iteration ran to completion (no `break`), i.e. the turn
         // used up its step budget.
         let mut steps_exhausted = false;
+        // Precompute static tool definitions once per turn; only harness `toolSearch` mutates them.
+        let static_step_tools: Option<(Vec<ToolDefinition>, Vec<String>)> = if self.tools_disabled {
+            Some((Vec::new(), Vec::new()))
+        } else if !use_harness_tool_search {
+            let defs: Vec<ToolDefinition> = if use_native_tool_search {
+                let deferred_set: HashSet<&str> = native_plan
+                    .deferred_tool_names
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let mut defs: Vec<ToolDefinition> =
+                    tools_map.values().map(|t| t.definition()).collect();
+                defs.sort_by(|a, b| {
+                    let a_def = deferred_set.contains(a.name.as_str());
+                    let b_def = deferred_set.contains(b.name.as_str());
+                    a_def.cmp(&b_def).then_with(|| a.name.cmp(&b.name))
+                });
+                defs
+            } else {
+                tools_map.values().map(|t| t.definition()).collect()
+            };
+            let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+            Some((defs, names))
+        } else {
+            None
+        };
+        let mut cached_deferred_tools: Option<(usize, Vec<ToolDefinition>, Vec<String>)> = None;
 
         'step_loop: for step_index in 0..max_steps {
             steps_exhausted = false;
@@ -631,16 +670,13 @@ impl TurnStepRunner {
             };
             if let Some((cur, thr, msg, emit_notif)) = budget_exceeded_msg {
                 if emit_notif {
-                    sink.send_notification(
-                        "cowork/session/budgetExceeded",
-                        json!({
-                            "type": "budget_exceeded",
-                            "sessionId": self.cfg.thread_id,
-                            "currentCostUsd": cur,
-                            "thresholdUsd": thr,
-                            "message": msg,
-                        }),
+                    let notif = SessionBudgetNotification::exceeded(
+                        self.cfg.thread_id.clone(),
+                        cur,
+                        thr,
+                        msg.clone(),
                     );
+                    sink.send_notification(notif.method_name(), notif.to_json_value());
                 }
                 emit_stream_event(
                     &mut projector,
@@ -672,31 +708,26 @@ impl TurnStepRunner {
                 }
             }
 
-            let step_tool_defs: Vec<ToolDefinition> = if self.tools_disabled {
-                Vec::new()
-            } else if use_harness_tool_search {
-                deferred_catalog.active_tool_definitions_with_code_mode(
-                    &shared_activated.lock(),
-                    tools_map.contains_key("codeMode"),
-                )
-            } else if use_native_tool_search {
-                let deferred_set: HashSet<&str> = native_plan
-                    .deferred_tool_names
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                let mut defs: Vec<ToolDefinition> =
-                    tools_map.values().map(|t| t.definition()).collect();
-                defs.sort_by(|a, b| {
-                    let a_def = deferred_set.contains(a.name.as_str());
-                    let b_def = deferred_set.contains(b.name.as_str());
-                    a_def.cmp(&b_def).then_with(|| a.name.cmp(&b.name))
-                });
-                defs
-            } else {
-                tools_map.values().map(|t| t.definition()).collect()
-            };
-            let auth_names: Vec<String> = step_tool_defs.iter().map(|d| d.name.clone()).collect();
+            let (step_tool_defs, auth_names): (Vec<ToolDefinition>, Vec<String>) =
+                if let Some((defs, names)) = &static_step_tools {
+                    (defs.clone(), names.clone())
+                } else {
+                    let activated = shared_activated.lock();
+                    let act_len = activated.len();
+                    if let Some((prev_len, defs, names)) = &cached_deferred_tools
+                        && *prev_len == act_len
+                    {
+                        (defs.clone(), names.clone())
+                    } else {
+                        let defs = deferred_catalog.active_tool_definitions_with_code_mode(
+                            &activated,
+                            tools_map.contains_key("codeMode"),
+                        );
+                        let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+                        cached_deferred_tools = Some((act_len, defs.clone(), names.clone()));
+                        (defs, names)
+                    }
+                };
 
             // The stored fingerprint covers the post-assistant prefix, while `history` already
             // holds the new tool results / user message. Fingerprint validation therefore belongs
@@ -742,7 +773,9 @@ impl TurnStepRunner {
                     break 'step_loop;
                 }
             };
-            let req_template = ProviderStepRequest {
+            let req_tools_for_fp = step_tool_defs.clone();
+            let req_auth_for_fp = auth_names.clone();
+            let mut req_slot = Some(ProviderStepRequest {
                 model_id: self.cfg.model_id.clone(),
                 base_url: self.cfg.base_url.clone(),
                 api_key: self.cfg.api_key.clone(),
@@ -758,7 +791,7 @@ impl TurnStepRunner {
                     ..policy
                 },
                 turn_id: self.cfg.turn_id.clone(),
-            };
+            });
 
             let budget = if exempt_from_step_budget {
                 StepBudget::unbounded(Some(self.cancel_token.clone()))
@@ -772,15 +805,24 @@ impl TurnStepRunner {
             };
             let transport_step = Arc::clone(&transport);
             let step_started = std::time::Instant::now();
+            let max_attempts = policy.max_attempts.max(1);
             let step_result = execute_step_with_sink(
                 &policy,
                 &budget,
                 &mut sink_fn,
-                &mut |_attempt, mut emit_cb| {
+                &mut |attempt, mut emit_cb| {
                     // Only the attempt that ends the step can leave partial output behind.
                     partial_output.lock().clear();
                     let t = Arc::clone(&transport_step);
-                    let r = req_template.clone();
+                    // Move without cloning on the final/single attempt (saves cloning full history).
+                    let r = if attempt >= max_attempts {
+                        req_slot.take().expect("req_slot present on final attempt")
+                    } else {
+                        req_slot
+                            .as_ref()
+                            .expect("req_slot present on retry attempt")
+                            .clone()
+                    };
                     let b = budget.clone();
                     async move { t.stream_step(r, &b, &mut *emit_cb).await }
                 },
@@ -793,8 +835,8 @@ impl TurnStepRunner {
                     provider: self.cfg.provider,
                     model_id: &self.cfg.model_id,
                     duration_ms: step_started.elapsed().as_millis() as u64,
-                    system_prompt: &req_template.system_prompt,
-                    messages: &req_template.messages,
+                    system_prompt: &self.cfg.system_prompt,
+                    messages: &history,
                     outcome,
                 });
             };
@@ -870,28 +912,24 @@ impl TurnStepRunner {
                 (warn_evt, stop_evt)
             };
             if let Some((cur, thr)) = warn_notif {
-                sink.send_notification(
-                    "cowork/session/budgetWarning",
-                    json!({
-                        "type": "budget_warning",
-                        "sessionId": self.cfg.thread_id,
-                        "currentCostUsd": cur,
-                        "thresholdUsd": thr,
-                        "message": format!("Session cost (${cur:.4}) reached budget warning threshold (${thr:.4})."),
-                    }),
+                let notif = SessionBudgetNotification::warning(
+                    self.cfg.thread_id.clone(),
+                    cur,
+                    thr,
+                    format!(
+                        "Session cost (${cur:.4}) reached budget warning threshold (${thr:.4})."
+                    ),
                 );
+                sink.send_notification(notif.method_name(), notif.to_json_value());
             }
             if let Some((cur, thr)) = stop_notif {
-                sink.send_notification(
-                    "cowork/session/budgetExceeded",
-                    json!({
-                        "type": "budget_exceeded",
-                        "sessionId": self.cfg.thread_id,
-                        "currentCostUsd": cur,
-                        "thresholdUsd": thr,
-                        "message": format!("Session cost budget exceeded (${cur:.4} >= ${thr:.4} stopAtUsd)."),
-                    }),
+                let notif = SessionBudgetNotification::exceeded(
+                    self.cfg.thread_id.clone(),
+                    cur,
+                    thr,
+                    format!("Session cost budget exceeded (${cur:.4} >= ${thr:.4} stopAtUsd)."),
                 );
+                sink.send_notification(notif.method_name(), notif.to_json_value());
             }
 
             if let Some(text) = assistant_content_text(&step_ok.assistant.content) {
@@ -963,8 +1001,7 @@ impl TurnStepRunner {
                 } = &mut next_cont
                     && request_fingerprint.is_empty()
                 {
-                    let tools: Vec<_> = req_template
-                        .tools
+                    let tools: Vec<_> = req_tools_for_fp
                         .iter()
                         .filter_map(|d| serde_json::to_value(d).ok())
                         .collect();
@@ -974,7 +1011,7 @@ impl TurnStepRunner {
                             model_id: &self.cfg.model_id,
                             system_prompt: &self.cfg.system_prompt,
                             tools: &tools,
-                            authorized_tool_names: req_template.authorized_tool_names.as_deref(),
+                            authorized_tool_names: Some(req_auth_for_fp.as_slice()),
                             canonical_prefix: &history,
                             stream_options: &step_provider_options,
                         });
@@ -1104,12 +1141,23 @@ impl TurnStepRunner {
                     .await;
 
                     for b_res in batch_results {
+                        // `mcpCall` runs the MCP tool its arguments name; overflow handling
+                        // needs that name, as it does for the deferred `toolCall` above.
+                        let inner_name = tool_calls[batch_start..idx]
+                            .iter()
+                            .find(|call| call.call_id == b_res.call_id)
+                            .and_then(|call| {
+                                cowork_tools::overflow::wrapped_tool_name(
+                                    &b_res.tool_name,
+                                    &call.arguments,
+                                )
+                            });
                         result_blocks.push(finalize_tool_call_result(
                             &self.cfg.turn_id,
                             ToolCallIdent {
                                 call_id: &b_res.call_id,
                                 tool_name: &b_res.tool_name,
-                                inner_tool_name: None,
+                                inner_tool_name: inner_name,
                             },
                             b_res.output,
                             tool_ctx,
@@ -1368,28 +1416,24 @@ impl TurnSharedCostBridge {
             (warn_evt, stop_evt)
         };
         if let Some((cur, thr)) = warn_evt {
-            self.sink.send_notification(
-                "cowork/session/budgetWarning",
-                json!({
-                    "type": "budget_warning",
-                    "sessionId": self.session_id,
-                    "currentCostUsd": cur,
-                    "thresholdUsd": thr,
-                    "message": format!("Session cost (${cur:.4}) reached budget warning threshold (${thr:.4})."),
-                }),
+            let notif = SessionBudgetNotification::warning(
+                self.session_id.clone(),
+                cur,
+                thr,
+                format!("Session cost (${cur:.4}) reached budget warning threshold (${thr:.4})."),
             );
+            self.sink
+                .send_notification(notif.method_name(), notif.to_json_value());
         }
         if let Some((cur, thr)) = stop_evt {
-            self.sink.send_notification(
-                "cowork/session/budgetExceeded",
-                json!({
-                    "type": "budget_exceeded",
-                    "sessionId": self.session_id,
-                    "currentCostUsd": cur,
-                    "thresholdUsd": thr,
-                    "message": format!("Session cost budget exceeded (${cur:.4} >= ${thr:.4} stopAtUsd)."),
-                }),
+            let notif = SessionBudgetNotification::exceeded(
+                self.session_id.clone(),
+                cur,
+                thr,
+                format!("Session cost budget exceeded (${cur:.4} >= ${thr:.4} stopAtUsd)."),
             );
+            self.sink
+                .send_notification(notif.method_name(), notif.to_json_value());
         }
         Ok(())
     }
@@ -2015,10 +2059,7 @@ struct CodexDynamicBridge {
 impl DynamicToolHandler for CodexDynamicBridge {
     async fn call_tool(&self, name: &str, arguments: Map<String, Value>) -> DynamicToolCallOutput {
         if let Err(err) = self.tool_ctx.check_before_tool_invocation(name) {
-            return DynamicToolCallOutput {
-                text: err.to_string(),
-                is_error: true,
-            };
+            return DynamicToolCallOutput::text(err.to_string(), true);
         }
         let published = self.catalog.as_ref().and_then(CodexBridgeCatalog::snapshot);
         // Nested tools charge the turn's live cost bridge, which the turn installs after this
@@ -2035,6 +2076,8 @@ impl DynamicToolHandler for CodexDynamicBridge {
             _ => Cow::Borrowed(&self.tool_ctx),
         };
         let tool_ctx = tool_ctx.as_ref();
+        let inner_name =
+            cowork_tools::overflow::wrapped_tool_name(name, &arguments).map(str::to_owned);
         let raw_res = match published.as_ref().and_then(|p| p.deferred.as_ref()) {
             // Deferred meta-tools dispatch through the turn's catalog, like the harness loop.
             Some((catalog, activated)) if name == "toolSearch" => {
@@ -2052,10 +2095,10 @@ impl DynamicToolHandler for CodexDynamicBridge {
             _ => {
                 let tools = published.as_ref().map_or(&self.tools, |p| &p.tools);
                 let Some(tool) = tools.get(name) else {
-                    return DynamicToolCallOutput {
-                        text: format!("Unknown dynamic tool '{name}'"),
-                        is_error: true,
-                    };
+                    return DynamicToolCallOutput::text(
+                        format!("Unknown dynamic tool '{name}'"),
+                        true,
+                    );
                 };
                 tool.execute(arguments, tool_ctx).await
             }
@@ -2064,24 +2107,26 @@ impl DynamicToolHandler for CodexDynamicBridge {
             Ok(out) => {
                 let processed = maybe_spill_tool_output_with_inner(
                     name,
-                    None,
+                    inner_name.as_deref(),
                     &Uuid::new_v4().to_string(),
                     out,
                     tool_ctx,
                     self.overflow_threshold,
                 )
                 .unwrap_or_else(|e| ToolOutput::Text(e.to_string()));
-                DynamicToolCallOutput {
-                    text: processed
-                        .as_text()
-                        .unwrap_or_else(|| processed.to_json_value().to_string()),
-                    is_error: false,
+                match processed {
+                    ToolOutput::Content(parts) => DynamicToolCallOutput {
+                        parts,
+                        is_error: false,
+                    },
+                    ToolOutput::Text(text) => DynamicToolCallOutput::text(text, false),
+                    ToolOutput::Json(value) => DynamicToolCallOutput::text(
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
+                        false,
+                    ),
                 }
             }
-            Err(err) => DynamicToolCallOutput {
-                text: err.to_string(),
-                is_error: true,
-            },
+            Err(err) => DynamicToolCallOutput::text(err.to_string(), true),
         }
     }
 
@@ -2471,7 +2516,10 @@ mod tests {
             .await
             .expect("nested bridge tool must observe Stop")
             .unwrap();
-        assert_eq!(out.text, "cancelled");
+        assert!(matches!(
+            out.parts.as_slice(),
+            [cowork_inference::ToolResultPart::Text { text }] if text == "cancelled"
+        ));
     }
 
     #[test]
@@ -3267,14 +3315,14 @@ mod tests {
             .await;
         assert_eq!(outcome.status, "completed");
         let outputs = transport.outputs.lock();
-        assert!(!outputs[0].is_error, "toolSearch: {}", outputs[0].text);
-        assert!(outputs[0].text.contains("read"), "{}", outputs[0].text);
-        assert!(!outputs[1].is_error, "toolCall: {}", outputs[1].text);
-        assert!(
-            outputs[1].text.contains("META-TOOL-CONTENT"),
-            "{}",
-            outputs[1].text
-        );
+        assert_eq!(outputs.len(), 2);
+        for (out, expected) in outputs.iter().zip(["read", "META-TOOL-CONTENT"]) {
+            assert!(!out.is_error, "{out:?}");
+            assert!(
+                matches!(&out.parts[..], [ToolResultPart::Text { text }] if text.contains(expected)),
+                "{out:?}"
+            );
+        }
     }
 
     /// Two tool iterations then a final answer, each step reporting usage.

@@ -540,38 +540,6 @@ mod tests {
             evaluate_window_close(&coord, "quick-chat", &busy_state, true, true),
             WindowCloseOutcome::AllowHideOnly
         );
-
-        // Dirty chat canvas UI also triggers the close guard for the main window, while secondary
-        // hide-only windows ("quick-chat", "utility") always hide without prompting.
-        let mut dirty_canvas = AppState::default();
-        dirty_canvas.chat_ui.canvas.sync_session(
-            "ws:notes.md",
-            "ws:notes.md:gen1",
-            1,
-            "before",
-            "before",
-            true,
-            false,
-            false,
-        );
-        dirty_canvas
-            .chat_ui
-            .canvas
-            .source_edit
-            .replace_text("after");
-        assert!(has_unsaved_or_busy_work(&dirty_canvas));
-        assert!(matches!(
-            evaluate_window_close(&coord, "main", &dirty_canvas, false, false),
-            WindowCloseOutcome::PromptUser { .. }
-        ));
-        assert_eq!(
-            evaluate_window_close(&coord, "quick-chat", &dirty_canvas, false, false),
-            WindowCloseOutcome::AllowHideOnly
-        );
-        assert_eq!(
-            evaluate_window_close(&coord, "utility", &dirty_canvas, false, true),
-            WindowCloseOutcome::AllowHideOnly
-        );
     }
 
     #[test]

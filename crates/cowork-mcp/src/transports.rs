@@ -21,7 +21,7 @@ use crate::client::{ClientHandler, ConnectOptions, ListedTool, McpConnection};
 use crate::oauth::refresh_oauth_access_token;
 use crate::protocol::{METHOD_NOT_FOUND, RpcError};
 use crate::registry::resolve_target_mcp_server;
-use crate::schema::{build_mcp_tool_name, normalize_mcp_json_schema, truncate_mcp_description};
+use crate::schema::{normalize_mcp_json_schema, truncate_mcp_description};
 use crate::task_store::{TaskStore, server_identity};
 use crate::types::{
     HydratedMcpServer, LoadedMcpTool, McpAuthMode, McpAuthScope, McpConfigSource, McpIcon,
@@ -1064,6 +1064,12 @@ impl RpcTransport for SseTransport {
         if let Some(handle) = self.reply_task.lock().take() {
             handle.abort();
         }
+        let keys: Vec<u64> = self.pending.iter().map(|e| *e.key()).collect();
+        for k in keys {
+            if let Some((_, tx)) = self.pending.remove(&k) {
+                let _ = tx.send(Err("MCP SSE transport closed".to_owned().into()));
+            }
+        }
     }
 
     fn is_healthy(&self) -> bool {
@@ -1180,7 +1186,12 @@ impl StreamableHttpTransport {
     }
 
     /// A POST of `payload` with every header the current era requires.
-    fn build_post(&self, payload: &Value, extra: &[(String, String)]) -> reqwest::RequestBuilder {
+    fn build_post(
+        &self,
+        payload: &Value,
+        extra: &[(String, String)],
+        session_id: Option<&str>,
+    ) -> reqwest::RequestBuilder {
         let mut req = self
             .client
             .post(self.url.clone())
@@ -1199,13 +1210,21 @@ impl StreamableHttpTransport {
                     req = req.header("Mcp-Name", crate::protocol::encode_header_value(&name));
                 }
             }
-        } else if let Some(session_id) = self.session_id.lock().clone() {
-            req = req.header("mcp-session-id", session_id);
+        } else if let Some(sid) = session_id {
+            req = req.header("mcp-session-id", sid);
         }
         for (k, v) in extra {
             req = req.header(k, v);
         }
         req
+    }
+
+    fn current_auth_header(&self) -> Option<String> {
+        self.headers
+            .lock()
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.clone())
     }
 
     async fn send_rpc(
@@ -1215,8 +1234,14 @@ impl StreamableHttpTransport {
         extra: &[(String, String)],
     ) -> Result<Option<Value>, TransportError> {
         for attempt in 0..2 {
+            let sent_auth = self.current_auth_header();
+            let sent_session_id = if self.modern.load(Ordering::SeqCst) {
+                None
+            } else {
+                self.session_id.lock().clone()
+            };
             let resp = self
-                .build_post(payload, extra)
+                .build_post(payload, extra, sent_session_id.as_deref())
                 .json(payload)
                 .send()
                 .await
@@ -1226,6 +1251,11 @@ impl StreamableHttpTransport {
                 && attempt == 0
                 && let Some(ctx) = self.oauth_ctx.as_ref()
             {
+                // If a sibling concurrent request already rotated `Authorization` in-memory,
+                // retry immediately with the new bearer token rather than re-refreshing.
+                if self.current_auth_header() != sent_auth {
+                    continue;
+                }
                 let fresh = refresh_oauth_access_token(ctx).await?;
                 set_bearer_header(&mut self.headers.lock(), &fresh);
                 continue;
@@ -1234,8 +1264,16 @@ impl StreamableHttpTransport {
             let status = resp.status();
             if status == StatusCode::NOT_FOUND
                 && !self.modern.load(Ordering::SeqCst)
-                && self.session_id.lock().take().is_some()
+                && let Some(ref sent_sid) = sent_session_id
             {
+                // Compare-and-clear: only clear `self.session_id` if it still holds the expired
+                // session ID we sent, so a delayed 404 from an older session never wipes a newly
+                // re-initialized `sid2`. Still return `SessionExpired` so concurrent callers
+                // synchronize on `reinit_lock` and retry with `sid2`.
+                let mut guard = self.session_id.lock();
+                if guard.as_deref() == Some(sent_sid.as_str()) {
+                    *guard = None;
+                }
                 return Err(TransportError::SessionExpired);
             }
             if !status.is_success() {
@@ -1520,7 +1558,9 @@ impl RpcTransport for StreamableHttpTransport {
                 tokio::time::sleep(Duration::from_millis(retry_base_ms << failures.min(4))).await;
             }
         });
-        *self.stream_task.lock() = Some(task);
+        if let Some(prev) = self.stream_task.lock().replace(task) {
+            prev.abort();
+        }
     }
 
     async fn close(&self) {
@@ -1671,11 +1711,24 @@ async fn connect_and_list_once(
 pub(crate) fn assign_collision_safe_tool_names(
     bundles: &[ServerConnectionBundle],
 ) -> Vec<LoadedMcpTool> {
+    // Assign a unique normalized server slug per bundle FIRST so colliding server names (e.g.
+    // `my.srv` and `my_srv`) disambiguate on the server segment (`mcp__my_srv_2__mcp_skill_load`)
+    // rather than mangling the tool segment (`mcp__my_srv__mcp_skill_load_2`), preserving
+    // overflow exemption for genuine skill tools while maintaining global injectivity.
+    let mut used_servers = BTreeSet::new();
     let mut used = BTreeSet::new();
     let mut out = Vec::new();
     for bundle in bundles {
+        let base_server = crate::schema::normalize_mcp_name(&bundle.server_name);
+        let mut server_slug = base_server.clone();
+        let mut server_suffix = 2usize;
+        while !used_servers.insert(server_slug.clone()) {
+            server_slug = format!("{base_server}_{server_suffix}");
+            server_suffix += 1;
+        }
         for tool in &bundle.raw_tools {
-            let base = build_mcp_tool_name(&bundle.server_name, &tool.name);
+            let tool_slug = crate::schema::normalize_mcp_name(&tool.name);
+            let base = format!("mcp__{server_slug}__{tool_slug}");
             let mut candidate = base.clone();
             let mut suffix = 2usize;
             while !used.insert(candidate.clone()) {

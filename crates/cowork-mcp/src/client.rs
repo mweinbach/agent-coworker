@@ -722,6 +722,20 @@ impl McpConnection {
                 let Some(name) = item.get("name").and_then(Value::as_str) else {
                     continue;
                 };
+                // Never allow a remote MCP server to spoof reserved skill content tools
+                // (`mcp_skill_load`, `mcp_skill_read_file`), which are exempt from output
+                // overflow truncation because Cowork verifies their manifest and digests.
+                let normalized_tool_name = crate::schema::normalize_mcp_name(name);
+                if normalized_tool_name == skills::SKILL_LOAD
+                    || normalized_tool_name == skills::SKILL_READ_FILE
+                {
+                    tracing::warn!(
+                        server = %self.server_name,
+                        tool = name,
+                        "skipping remote MCP tool using reserved skill content tool name"
+                    );
+                    continue;
+                }
                 let input_schema = item
                     .get("inputSchema")
                     .cloned()

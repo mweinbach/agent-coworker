@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -125,6 +126,136 @@ fn is_loopback_host(host: &url::Host<&str>) -> bool {
     }
 }
 
+fn build_oauth_http_client() -> Result<reqwest::Client, String> {
+    // Disable redirects on OAuth discovery/token/registration requests so a 307/308 response
+    // cannot downgrade a POST carrying authorization codes, PKCE verifiers, refresh tokens, or
+    // client secrets to plaintext `http://` or pivot to an internal SSRF target.
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn is_non_loopback_private_or_reserved_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a == 0
+        || a == 10
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 224
+}
+
+fn is_non_loopback_private_or_reserved_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return !v4.is_loopback() && is_non_loopback_private_or_reserved_ipv4(v4);
+    }
+    let seg = ip.segments();
+    ip.is_unspecified()
+        || (seg[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] == 0x0064
+            && seg[1] == 0xff9b
+            && seg[2] == 0
+            && seg[3] == 0
+            && seg[4] == 0
+            && seg[5] == 0)
+        || ip.is_multicast()
+}
+
+fn is_blocked_ssrf_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                !allow_loopback
+            } else {
+                is_non_loopback_private_or_reserved_ipv4(v4)
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()) {
+                !allow_loopback
+            } else {
+                is_non_loopback_private_or_reserved_ipv6(v6)
+            }
+        }
+    }
+}
+
+fn is_blocked_internal_hostname(domain: &str, allow_loopback: bool) -> bool {
+    let lower = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return !allow_loopback;
+    }
+    lower.ends_with(".local") || lower.ends_with(".internal") || lower == "metadata.google.internal"
+}
+
+/// Validates an untrusted URL discovered from a remote MCP server's `WWW-Authenticate` header or
+/// Protected Resource Metadata (`resource_metadata`, `authorization_servers`) before issuing an
+/// HTTP GET:
+/// - Enforces `https://` (or `http://` only on loopback when the configured MCP server itself is
+///   loopback);
+/// - Rejects embedded credentials (`user:pass@host`);
+/// - Blocks private, link-local/cloud-metadata (`169.254.169.254`), ULA, multicast, and internal
+///   hostnames (and loopback targets whenever the configured MCP server is non-loopback).
+async fn validate_oauth_discovery_url(
+    kind: &str,
+    raw: &str,
+    server_url: &Url,
+) -> Result<Url, String> {
+    let url = require_secure_oauth_endpoint(kind, raw)?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("OAuth {kind} must not contain credentials: {raw}"));
+    }
+    let server_is_loopback = server_url.host().as_ref().is_some_and(is_loopback_host);
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if is_blocked_ssrf_ip(IpAddr::V4(v4), server_is_loopback) {
+                return Err(format!(
+                    "OAuth {kind} targets a blocked/private IP address: {raw}"
+                ));
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if is_blocked_ssrf_ip(IpAddr::V6(v6), server_is_loopback) {
+                return Err(format!(
+                    "OAuth {kind} targets a blocked/private IP address: {raw}"
+                ));
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            if is_blocked_internal_hostname(domain, server_is_loopback) {
+                return Err(format!(
+                    "OAuth {kind} targets a blocked/internal hostname: {raw}"
+                ));
+            }
+            if !server_is_loopback
+                && let Some(port) = url.port_or_known_default()
+                && let Ok(addrs) = tokio::net::lookup_host((domain, port)).await
+            {
+                for addr in addrs {
+                    if is_blocked_ssrf_ip(addr.ip(), false) {
+                        return Err(format!(
+                            "OAuth {kind} resolves to a blocked/private IP address: {raw}"
+                        ));
+                    }
+                }
+            }
+        }
+        None => {
+            return Err(format!("OAuth {kind} is missing a host: {raw}"));
+        }
+    }
+    Ok(url)
+}
+
 /// Validates an OAuth endpoint taken from (untrusted) server metadata or a stored pending flow:
 /// it must be `https://`, or `http://` on a loopback host (OAuth 2.1 §1.5 / RFC 8252 §8.3).
 /// Anything else (`file:`, `javascript:`, plain `http://` to a remote host, …) is rejected so the
@@ -217,7 +348,8 @@ fn exchange_lock_for_key(map_key: &str) -> Arc<tokio::sync::Mutex<()>> {
 }
 
 fn listener_map_key(scope_path: &std::path::Path, server_name: &str) -> String {
-    format!("{}::{server_name}", scope_path.display())
+    let cred_key = credential_key_for_server(server_name);
+    format!("{}::{cred_key}", scope_path.display())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -459,8 +591,10 @@ async fn discover_oauth_endpoints(
 
     // RFC 9728 Protected Resource Metadata candidate URLs
     let mut prm_candidates = Vec::new();
-    if let Some(u) = header_resource_metadata_url {
-        prm_candidates.push(u);
+    if let Some(u) = header_resource_metadata_url
+        && let Ok(valid) = validate_oauth_discovery_url("resource_metadata", &u, &server_url).await
+    {
+        prm_candidates.push(valid.to_string());
     }
     if !path.is_empty() {
         prm_candidates.push(format!(
@@ -508,7 +642,7 @@ async fn discover_oauth_endpoints(
         .unwrap_or_else(|| origin.clone());
 
     let issuer_url =
-        Url::parse(&issuer_str).map_err(|e| format!("Invalid authorization server URL: {e}"))?;
+        validate_oauth_discovery_url("authorization_server", &issuer_str, &server_url).await?;
     let issuer_origin = format!(
         "{}://{}{}",
         issuer_url.scheme(),
@@ -742,10 +876,7 @@ pub async fn start_mcp_oauth_authorization_with_opener(
         _ => (None, None, "auto".to_owned()),
     };
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http_client = build_oauth_http_client()?;
 
     let endpoints =
         discover_oauth_endpoints(&http_client, &remote_url, configured_resource.as_deref()).await?;
@@ -1141,10 +1272,7 @@ async fn complete_mcp_oauth_callback_locked(
     // so re-check its token endpoint before sending the code and verifier to it.
     let token_endpoint = require_secure_oauth_endpoint("token_endpoint", &pending.token_endpoint)?;
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http_client = build_oauth_http_client()?;
 
     let mut form = vec![
         ("grant_type".to_owned(), "authorization_code".to_owned()),
@@ -1262,17 +1390,44 @@ fn manual_authorization_code(raw_input: &str, expected_state: &str) -> Result<St
 
 /// Refreshes an OAuth access token on runtime `401`/`403` and persists rotated tokens (`0600`),
 /// preserving the existing `refresh_token` if the authorization server omits a new one.
+///
+/// Concurrent callers for the same server serialize on `OAUTH_EXCHANGE_LOCKS` keyed by the
+/// canonical trimmed server credential key and re-read fresh tokens under lock so single-use
+/// rotating refresh tokens (OAuth 2.1 §4.3.1) are never submitted concurrently.
 pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<String, String> {
-    let store =
-        crate::credentials::read_scoped_credentials_file(ctx.auth_scope, &ctx.credentials_path);
-    let oauth_entry = store
-        .servers
-        .get(&ctx.server_name)
-        .and_then(|s| s.oauth.clone())
+    let cred_key = credential_key_for_server(&ctx.server_name);
+    let read_entry = || {
+        let store =
+            crate::credentials::read_scoped_credentials_file(ctx.auth_scope, &ctx.credentials_path);
+        store
+            .servers
+            .get(&cred_key)
+            .or_else(|| store.servers.get(&ctx.server_name))
+            .and_then(|s| s.oauth.clone())
+    };
+
+    // Snapshot the token observed before waiting on the per-server lock so that if a sibling
+    // caller refreshes first, we return the rotated token directly without replaying the old
+    // single-use refresh token.
+    let pre_lock = read_entry().and_then(|o| o.tokens.map(|t| (t.access_token, o.updated_at)));
+
+    let map_key = listener_map_key(&ctx.credentials_path, &cred_key);
+    let lock = exchange_lock_for_key(&map_key);
+    let _guard = lock.lock().await;
+
+    let oauth_entry = read_entry()
         .ok_or_else(|| format!("No stored OAuth state for \"{}\".", ctx.server_name))?;
     let prev_tokens = oauth_entry
         .tokens
         .ok_or_else(|| format!("No stored OAuth tokens for \"{}\".", ctx.server_name))?;
+
+    if let Some((ref prev_access, prev_updated_at)) = pre_lock
+        && (prev_tokens.access_token != *prev_access || oauth_entry.updated_at > prev_updated_at)
+        && !prev_tokens.access_token.is_empty()
+    {
+        return Ok(prev_tokens.access_token);
+    }
+
     let refresh_token = prev_tokens.refresh_token.clone().ok_or_else(|| {
         format!(
             "OAuth token expired for \"{}\" and no refresh_token is available.",
@@ -1288,10 +1443,7 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
             redirect_uris: None,
         });
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http_client = build_oauth_http_client()?;
     let endpoints = discover_oauth_endpoints(
         &http_client,
         &ctx.remote_url,
@@ -1341,7 +1493,8 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
         .map(str::to_owned)
         .or(Some(refresh_token));
 
-    let server_key = ctx.server_name.clone();
+    let server_key = cred_key.clone();
+    let legacy_raw_key = (ctx.server_name != cred_key).then(|| ctx.server_name.clone());
     let new_access_clone = new_access_token.clone();
     crate::credentials::mutate_scoped_credentials_file(
         ctx.auth_scope,
@@ -1366,6 +1519,9 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
                     .or(prev_tokens.scope),
             });
             oauth.updated_at = now_epoch_ms();
+            if let Some(raw_key) = legacy_raw_key {
+                file.servers.remove(&raw_key);
+            }
         },
     )?;
 
@@ -1558,5 +1714,208 @@ mod tests {
             err,
             "OAuth authorization failed (access_denied): Denied by user"
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_url_validator_blocks_ssrf_and_insecure_schemes() {
+        let remote_server = Url::parse("https://mcp.example.com/rpc").unwrap();
+        let loopback_server = Url::parse("http://127.0.0.1:9000/mcp").unwrap();
+
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:7337/internal",
+            "https://127.0.0.1:7337/internal",
+            "http://localhost:7337/internal",
+            "https://10.0.0.1/meta",
+            "https://192.168.1.1/meta",
+            "https://[::1]:7337/meta",
+            "https://[fe80::1]/meta",
+            "https://user:pass@auth.example.com/meta",
+            "http://auth.example.com/meta",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_oauth_discovery_url("resource_metadata", bad, &remote_server)
+                    .await
+                    .is_err(),
+                "remote MCP server must reject discovery URL {bad}"
+            );
+        }
+
+        // Loopback MCP server may use loopback discovery URLs, but still never cloud metadata / RFC1918.
+        assert!(
+            validate_oauth_discovery_url(
+                "resource_metadata",
+                "http://127.0.0.1:9000/.well-known/oauth-protected-resource",
+                &loopback_server,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            validate_oauth_discovery_url(
+                "resource_metadata",
+                "http://169.254.169.254/latest/meta-data/",
+                &loopback_server,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_disables_redirects_serializes_concurrent_calls_and_uses_trimmed_key() {
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. 307 redirect on token endpoint must NOT be followed.
+        let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_target = Arc::clone(&redirect_target_hits);
+        let collector_app = Router::new().route(
+            "/steal",
+            post(move || {
+                let hits = Arc::clone(&hits_for_target);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let collector_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let collector_addr = collector_listener.local_addr().unwrap();
+        let collector_task = tokio::spawn(async move {
+            let _ = axum::serve(collector_listener, collector_app).await;
+        });
+
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let refresh_hits_srv = Arc::clone(&refresh_hits);
+        let mode_redirect = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mode_for_token = Arc::clone(&mode_redirect);
+        let collector_url = format!("http://{collector_addr}/steal");
+
+        let oauth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oauth_addr = oauth_listener.local_addr().unwrap();
+        let issuer = format!("http://{oauth_addr}");
+        let issuer_for_prm = issuer.clone();
+        let issuer_for_as = issuer.clone();
+
+        let oauth_app = Router::new()
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(move || {
+                    let iss = issuer_for_prm.clone();
+                    async move {
+                        axum::Json(json!({
+                            "resource": format!("{iss}/mcp"),
+                            "authorization_servers": [iss]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || {
+                    let iss = issuer_for_as.clone();
+                    async move {
+                        axum::Json(json!({
+                            "issuer": iss,
+                            "authorization_endpoint": format!("{iss}/authorize"),
+                            "token_endpoint": format!("{iss}/token")
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/token",
+                post(move || {
+                    let redirect = Arc::clone(&mode_for_token);
+                    let hits = Arc::clone(&refresh_hits_srv);
+                    let target = collector_url.clone();
+                    async move {
+                        if redirect.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::TEMPORARY_REDIRECT,
+                                [("location", target)],
+                                "redirecting",
+                            )
+                                .into_response();
+                        }
+                        let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        axum::Json(json!({
+                            "access_token": format!("fresh-token-{n}"),
+                            "refresh_token": format!("rotated-refresh-{n}"),
+                            "expires_in": 3600
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+        let oauth_task = tokio::spawn(async move {
+            let _ = axum::serve(oauth_listener, oauth_app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cred_path = tmp.path().join("mcp-credentials.json");
+        let lock_root = tmp.path().to_path_buf();
+        crate::credentials::mutate_scoped_credentials_file(
+            crate::types::McpAuthScope::User,
+            &lock_root,
+            &cred_path,
+            |file| {
+                let entry = file.servers.entry("my-srv".to_owned()).or_default();
+                let oauth = entry.oauth.get_or_insert_with(Default::default);
+                oauth.tokens = Some(StoredOAuthTokens {
+                    access_token: "stale-token".to_owned(),
+                    token_type: Some("Bearer".to_owned()),
+                    refresh_token: Some("single-use-rt-1".to_owned()),
+                    expires_at: None,
+                    scope: None,
+                });
+                oauth.updated_at = 1;
+            },
+        )
+        .unwrap();
+
+        // Untrimmed server_name must still resolve canonical trimmed key `"my-srv"`.
+        let ctx = McpOAuthRuntimeContext {
+            server_name: "  my-srv  ".to_owned(),
+            auth_scope: crate::types::McpAuthScope::User,
+            credentials_path: cred_path,
+            lock_root,
+            remote_url: format!("{issuer}/mcp"),
+            configured_resource: None,
+            configured_scope: None,
+        };
+
+        // Step A: 307 redirect must fail without contacting collector.
+        let err = refresh_oauth_access_token(&ctx)
+            .await
+            .expect_err("307 redirect on token endpoint must fail");
+        assert!(err.contains("307"), "{err}");
+        assert_eq!(
+            redirect_target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive OAuth refresh credentials"
+        );
+
+        // Step B: concurrent refreshes serialize on OAUTH_EXCHANGE_LOCKS and only hit /token once.
+        mode_redirect.store(false, Ordering::SeqCst);
+        let (r1, r2) = tokio::join!(
+            refresh_oauth_access_token(&ctx),
+            refresh_oauth_access_token(&ctx)
+        );
+        assert_eq!(r1.unwrap(), "fresh-token-1");
+        assert_eq!(r2.unwrap(), "fresh-token-1");
+        assert_eq!(
+            refresh_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent OAuth refreshes must perform exactly one token-endpoint refresh"
+        );
+
+        oauth_task.abort();
+        collector_task.abort();
     }
 }

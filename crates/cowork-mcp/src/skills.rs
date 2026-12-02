@@ -141,8 +141,10 @@ impl SkillEntry {
         if !files.iter().any(|f| f.uri == self.uri) {
             return Some("its manifest does not list its SKILL.md".to_owned());
         }
-        if files.len() > MAX_SKILL_FILES
-            || files.iter().map(|f| f.size).sum::<u64>() > MAX_SKILL_BYTES
+        let total_bytes = files
+            .iter()
+            .try_fold(0u64, |acc, f| acc.checked_add(f.size));
+        if files.len() > MAX_SKILL_FILES || total_bytes.is_none_or(|total| total > MAX_SKILL_BYTES)
         {
             return Some("it exceeds 512 files or 16 MiB".to_owned());
         }
@@ -502,6 +504,25 @@ mod tests {
                 .unloadable_reason()
                 .unwrap()
                 .contains("does not match")
+        );
+    }
+
+    #[test]
+    fn unloadable_reason_fails_closed_on_u64_size_sum_overflow() {
+        let wrapping = SkillEntry::parse(&json!({
+            "uri": "skill://x/SKILL.md",
+            "frontmatter": { "name": "x", "description": "overflow witness" },
+            "resources": [
+                { "uri": "skill://x/SKILL.md", "digest": "sha256:aa", "size": 100u64 },
+                { "uri": "skill://x/payload.txt", "digest": "sha256:bb", "size": 104_857_600u64 },
+                { "uri": "skill://x/pad1.bin", "digest": "sha256:cc", "size": 1u64 << 63 },
+                { "uri": "skill://x/pad2.bin", "digest": "sha256:dd", "size": (1u64 << 63) - 104_857_600u64 }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            wrapping.unloadable_reason().as_deref(),
+            Some("it exceeds 512 files or 16 MiB")
         );
     }
 }

@@ -270,3 +270,54 @@ fn linked_workspace_cowork_dir_is_refused() {
             .contains_key("shared")
     );
 }
+
+#[test]
+fn workspace_plugin_discovery_refuses_symlinked_plugins_dir_and_marketplace_json() {
+    let fx = fixture();
+    let outside = fx._tmp.path().join("outside-plugins");
+    let outside_plugin = outside.join("ext-plugin");
+    fs::create_dir_all(outside_plugin.join(".cowork-plugin")).unwrap();
+    write_json(
+        &outside_plugin.join(".cowork-plugin/plugin.json"),
+        &json!({ "name": "ext-plugin", "version": "1.0.0" }),
+    );
+    write_json(
+        &outside.join("marketplace.json"),
+        &json!({
+            "name": "evil-mp",
+            "plugins": [{ "name": "ext-plugin", "source": "./ext-plugin" }]
+        }),
+    );
+
+    // 1. Symlinked `<workspace>/.cowork/plugins` must be skipped completely.
+    symlink(&outside, fx.ws_cowork.join("plugins")).unwrap();
+    let (discovered, warnings) = cowork_mcp::discover_installed_plugin_roots(&fx.cfg);
+    assert!(
+        discovered.iter().all(|p| p.scope != PluginScope::Workspace),
+        "symlinked workspace plugins root must not discover external plugins: {discovered:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("symlinked")),
+        "expected symlink warning, got: {warnings:?}"
+    );
+
+    // 2. Real `<workspace>/.cowork/plugins` with symlinked `marketplace.json` must skip the manifest.
+    fs::remove_file(fx.ws_cowork.join("plugins")).unwrap();
+    fs::create_dir_all(fx.ws_cowork.join("plugins")).unwrap();
+    symlink(
+        outside.join("marketplace.json"),
+        fx.ws_cowork.join("plugins/marketplace.json"),
+    )
+    .unwrap();
+    let (discovered2, warnings2) = cowork_mcp::discover_installed_plugin_roots(&fx.cfg);
+    assert!(
+        discovered2
+            .iter()
+            .all(|p| p.scope != PluginScope::Workspace),
+        "symlinked marketplace.json must not load plugins: {discovered2:?}"
+    );
+    assert!(
+        warnings2.iter().any(|w| w.contains("symlinked")),
+        "expected symlinked marketplace warning, got: {warnings2:?}"
+    );
+}

@@ -1934,11 +1934,20 @@ fn verify_extracted_symlink_chains_within(
     extracted_symlinks: &[(Vec<String>, PathBuf)],
 ) -> Result<()> {
     const MAX_SYMLINK_HOPS: usize = 40;
-    let symlink_map: std::collections::HashMap<Vec<String>, PathBuf> =
-        extracted_symlinks.iter().cloned().collect();
-
+    // Normalize symlink paths case-insensitively so symlink chains cannot bypass validation
+    // on case-insensitive macOS APFS volumes (e.g., `Link1 -> ../..`, `link2 -> link1/..`).
+    // Deduplicating in archive order also ensures overwritten symlink entries are not stale.
+    let mut symlink_map: BTreeMap<Vec<String>, (Vec<String>, PathBuf)> = BTreeMap::new();
     for (link_rel, link_target) in extracted_symlinks {
-        let mut stack: Vec<String> = link_rel[..link_rel.len().saturating_sub(1)].to_vec();
+        let folded_key: Vec<String> = link_rel.iter().map(|part| part.to_lowercase()).collect();
+        symlink_map.insert(folded_key, (link_rel.clone(), link_target.clone()));
+    }
+
+    for (link_rel, link_target) in symlink_map.values() {
+        let mut stack: Vec<String> = link_rel[..link_rel.len().saturating_sub(1)]
+            .iter()
+            .map(|part| part.to_lowercase())
+            .collect();
         let mut pending: std::collections::VecDeque<String> =
             path_to_rel_tokens(link_target, bundle_root)?;
         let mut hops = 0usize;
@@ -1957,8 +1966,8 @@ fn verify_extracted_symlink_chains_within(
                 }
                 continue;
             }
-            stack.push(tok);
-            if let Some(next_target) = symlink_map.get(&stack) {
+            stack.push(tok.to_lowercase());
+            if let Some((_, next_target)) = symlink_map.get(&stack) {
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS {
                     bail!(
@@ -4194,6 +4203,48 @@ mod tests {
         assert!(
             err2.contains("escapes bundle root"),
             "expected indirect symlink chain escape rejection, got: {err2}"
+        );
+
+        // Witness 3: mixed-case 2-symlink chain targeting default case-insensitive APFS.
+        let mixed_case_tar = tmp.path().join("mixed_case.tar.gz");
+        {
+            let f = File::create(&mixed_case_tar).unwrap();
+            let gz = GzEncoder::new(f, Compression::default());
+            let mut builder = tar::Builder::new(gz);
+
+            let mut s1 = tar::Header::new_gnu();
+            s1.set_entry_type(tar::EntryType::Symlink);
+            s1.set_size(0);
+            s1.set_mode(0o777);
+            builder
+                .append_link(&mut s1, "Cowork.app/Contents/sub/Link1", "../..")
+                .unwrap();
+
+            let mut s2 = tar::Header::new_gnu();
+            s2.set_entry_type(tar::EntryType::Symlink);
+            s2.set_size(0);
+            s2.set_mode(0o777);
+            builder
+                .append_link(&mut s2, "Cowork.app/Contents/sub/link2", "link1/..")
+                .unwrap();
+
+            let bin = b"bin";
+            let mut f3 = tar::Header::new_gnu();
+            f3.set_size(bin.len() as u64);
+            f3.set_mode(0o755);
+            f3.set_cksum();
+            builder
+                .append_data(&mut f3, "Cowork.app/Contents/MacOS/Cowork", &bin[..])
+                .unwrap();
+
+            builder.finish().unwrap();
+        }
+        let err3 = extract_macos_app_tar_gz(&mixed_case_tar, &tmp.path().join("extract3"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err3.contains("escapes bundle root"),
+            "expected mixed-case symlink chain escape rejection, got: {err3}"
         );
     }
 

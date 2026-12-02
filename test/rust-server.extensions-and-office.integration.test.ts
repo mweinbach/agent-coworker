@@ -36,7 +36,7 @@ describe("Rust cowork-server skills and MCP routes", () => {
 
       await rpc.request("cowork/mcp/server/upsert", {
         cwd: srv.workspaceDir,
-        scope: "workspace",
+        source: "workspace",
         server: {
           name: "echo-stdio",
           transport: {
@@ -53,7 +53,7 @@ describe("Rust cowork-server skills and MCP routes", () => {
 
       await rpc.request("cowork/mcp/server/delete", {
         cwd: srv.workspaceDir,
-        scope: "workspace",
+        source: "workspace",
         name: "echo-stdio",
       });
       rpc.close();

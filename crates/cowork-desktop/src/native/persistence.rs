@@ -2376,7 +2376,7 @@ fn sanitize_desktop_settings(
         .and_then(Value::as_bool)
         .unwrap_or(defaults.quick_chat_shortcut_enabled);
     let shortcut_acc = quick_chat_obj
-        .and_then(|q| non_empty_string(q.get("shortcutAccelerator")))
+        .and_then(|q| stored_quick_chat_shortcut(q.get("shortcutAccelerator")))
         .unwrap_or_else(|| defaults.quick_chat_shortcut.clone());
     map.insert(
         "quickChat".to_string(),
@@ -2707,7 +2707,7 @@ fn core_desktop_settings_from_document(obj: &Map<String, Value>) -> DesktopSetti
             if let Some(v) = qc.get("shortcutEnabled").and_then(Value::as_bool) {
                 settings.quick_chat_shortcut_enabled = v;
             }
-            if let Some(v) = non_empty_string(qc.get("shortcutAccelerator")) {
+            if let Some(v) = stored_quick_chat_shortcut(qc.get("shortcutAccelerator")) {
                 settings.quick_chat_shortcut = v;
             }
         }
@@ -3020,6 +3020,12 @@ fn non_empty_env(env: &HashMap<String, String>, key: &str) -> Option<String> {
     env.get(key)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Reads the saved Quick Chat accelerator. A stored string is the user's choice, and a blank one
+/// means they cleared the shortcut; only a missing (or non-string) field means "use the default".
+fn stored_quick_chat_shortcut(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).map(|s| s.trim().to_string())
 }
 
 fn non_empty_string(value: Option<&Value>) -> Option<String> {
@@ -4966,6 +4972,75 @@ mod tests {
         assert_eq!(
             service.load_core_state().unwrap().settings.accent_palette,
             AccentPalette::default()
+        );
+    }
+
+    #[test]
+    fn quick_chat_shortcut_keeps_a_cleared_binding_and_defaults_only_when_missing() {
+        let tmp = tempdir().unwrap();
+        let user_data = tmp.path().join("Cowork");
+        let service = PersistenceService::new(user_data.clone(), None, true, None);
+        let saved_accelerator =
+            |doc: &Value| doc["desktopSettings"]["quickChat"]["shortcutAccelerator"].clone();
+
+        // A cleared binding is saved as cleared and still cleared after a restart.
+        let mut snapshot = PersistedDesktopState::default();
+        snapshot.settings.quick_chat_shortcut.clear();
+        let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+        assert_eq!(saved_accelerator(&saved), json!(""));
+        let restarted = PersistenceService::new(user_data.clone(), None, true, None);
+        assert_eq!(
+            saved_accelerator(&restarted.load_state_value().unwrap()),
+            json!("")
+        );
+        let reloaded = restarted.load_core_state().unwrap();
+        assert_eq!(reloaded.settings.quick_chat_shortcut, "");
+        assert!(reloaded.settings.quick_chat_shortcut_enabled);
+
+        // A custom binding round-trips unchanged.
+        snapshot.settings.quick_chat_shortcut = "Alt+Space".to_string();
+        let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+        assert_eq!(saved_accelerator(&saved), json!("Alt+Space"));
+        assert_eq!(
+            service
+                .load_core_state()
+                .unwrap()
+                .settings
+                .quick_chat_shortcut,
+            "Alt+Space"
+        );
+
+        // A settings file that never had the field (or the quickChat block) gets the default.
+        let default_accelerator = DesktopSettings::default().quick_chat_shortcut;
+        let mut legacy_doc = service.load_state_value().unwrap();
+        legacy_doc["desktopSettings"]["quickChat"]
+            .as_object_mut()
+            .unwrap()
+            .remove("shortcutAccelerator");
+        let saved_legacy = service.save_state_value(legacy_doc).unwrap();
+        assert_eq!(saved_accelerator(&saved_legacy), json!(default_accelerator));
+        assert_eq!(
+            service
+                .load_core_state()
+                .unwrap()
+                .settings
+                .quick_chat_shortcut,
+            default_accelerator
+        );
+
+        let mut no_block_doc = service.load_state_value().unwrap();
+        no_block_doc["desktopSettings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("quickChat");
+        service.save_state_value(no_block_doc).unwrap();
+        assert_eq!(
+            service
+                .load_core_state()
+                .unwrap()
+                .settings
+                .quick_chat_shortcut,
+            default_accelerator
         );
     }
 

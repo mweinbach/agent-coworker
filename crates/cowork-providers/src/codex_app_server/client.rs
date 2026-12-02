@@ -151,6 +151,28 @@ impl CodexAppServerClient {
         env: &HashMap<String, String>,
         tool_handler: Option<Arc<dyn DynamicToolHandler>>,
     ) -> Result<Arc<Self>, ProviderTransportError> {
+        Self::spawn_stdio_with_authorized_tools(
+            command,
+            args,
+            cwd,
+            cowork_home,
+            env,
+            tool_handler,
+            None,
+        )
+        .await
+    }
+
+    pub async fn spawn_stdio_with_authorized_tools(
+        command: &str,
+        args: &[String],
+        cwd: &Path,
+        cowork_home: &Path,
+        env: &HashMap<String, String>,
+        tool_handler: Option<Arc<dyn DynamicToolHandler>>,
+        authorized_tool_names: Option<Vec<String>>,
+    ) -> Result<Arc<Self>, ProviderTransportError> {
+        let authorized_tool_names = Arc::new(authorized_tool_names);
         let spawn_env = crate::managed_runtime::spawn_env_without_code_paths_inside(
             &build_codex_spawn_env(cowork_home, env),
             cwd,
@@ -288,6 +310,7 @@ impl CodexAppServerClient {
                         let params = obj.get("params").cloned().unwrap_or(Value::Null);
                         let tx_reply = tx_for_server_reqs.clone();
                         let handler = tool_handler.clone();
+                        let authorized = Arc::clone(&authorized_tool_names);
                         let shutdown_req = shutdown_reader.clone();
                         tokio::spawn(async move {
                             // Closing the client aborts the handler (e.g. a dynamic tool call or
@@ -295,7 +318,12 @@ impl CodexAppServerClient {
                             let response = tokio::select! {
                                 biased;
                                 () = shutdown_req.cancelled() => return,
-                                res = handle_server_initiated_request(&method, &params, handler) => res,
+                                res = handle_server_initiated_request(
+                                    &method,
+                                    &params,
+                                    handler,
+                                    authorized.as_deref(),
+                                ) => res,
                             };
                             let reply = match response {
                                 Ok(res) => json!({ "id": req_id, "result": res }),
@@ -776,10 +804,23 @@ fn id_value_to_key(val: &Value) -> String {
     }
 }
 
+fn authorized_allows_any(authorized_tool_names: Option<&[String]>, names: &[&str]) -> bool {
+    let Some(allowlist) = authorized_tool_names else {
+        return true;
+    };
+    allowlist.iter().any(|allowed| {
+        let trimmed = allowed.trim();
+        names
+            .iter()
+            .any(|candidate| trimmed.eq_ignore_ascii_case(candidate))
+    })
+}
+
 async fn handle_server_initiated_request(
     method: &str,
     params: &Value,
     tool_handler: Option<Arc<dyn DynamicToolHandler>>,
+    authorized_tool_names: Option<&[String]>,
 ) -> Result<Value, String> {
     match method {
         "item/tool/call" => {
@@ -795,6 +836,21 @@ async fn handle_server_initiated_request(
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             let canonical_name = from_codex_mcp_tool_name(raw_tool_name);
+            // Defense in depth: enforce `authorized_tool_names` inbound on `item/tool/call`
+            // so a runtime subprocess cannot invoke unadvertised tools on a broader handler.
+            if let Some(allowlist) = authorized_tool_names
+                && !allowlist
+                    .iter()
+                    .any(|allowed| allowed.trim().eq_ignore_ascii_case(&canonical_name))
+            {
+                return Ok(json!({
+                    "contentItems": [{
+                        "type": "inputText",
+                        "text": format!("Tool '{canonical_name}' is not authorized for this turn.")
+                    }],
+                    "success": false
+                }));
+            }
             let args = params
                 .get("arguments")
                 .and_then(Value::as_object)
@@ -812,13 +868,25 @@ async fn handle_server_initiated_request(
                 "success": success
             }))
         }
-        "item/commandExecution/requestApproval"
-        | "item/fileChange/requestApproval"
-        | "execCommandApproval"
-        | "applyPatchApproval" => {
-            let approved = match tool_handler {
-                Some(h) => h.request_approval(method, params).await,
-                None => false,
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let approved = if !authorized_allows_any(authorized_tool_names, &["bash", "shell"]) {
+                false
+            } else {
+                match tool_handler {
+                    Some(h) => h.request_approval(method, params).await,
+                    None => false,
+                }
+            };
+            Ok(json!({ "decision": if approved { "accept" } else { "decline" } }))
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            let approved = if !authorized_allows_any(authorized_tool_names, &["write", "edit"]) {
+                false
+            } else {
+                match tool_handler {
+                    Some(h) => h.request_approval(method, params).await,
+                    None => false,
+                }
             };
             Ok(json!({ "decision": if approved { "accept" } else { "decline" } }))
         }
@@ -876,9 +944,79 @@ mod tests {
             "item/permissions/requestApproval",
             &json!({ "permissions": { "fileSystem": { "write": ["/etc"] } } }),
             None,
+            None,
         )
         .await
         .expect("permissions approval must return fail-closed result");
         assert_eq!(res, json!({ "permissions": {} }));
+    }
+
+    #[tokio::test]
+    async fn inbound_tool_call_and_approvals_enforce_authorized_tool_names() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHandler(Arc<AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl DynamicToolHandler for CountingHandler {
+            async fn call_tool(
+                &self,
+                name: &str,
+                _arguments: serde_json::Map<String, Value>,
+            ) -> DynamicToolCallOutput {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                DynamicToolCallOutput::text(format!("called:{name}"), false)
+            }
+
+            async fn request_approval(&self, _method: &str, _params: &Value) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler: Arc<dyn DynamicToolHandler> = Arc::new(CountingHandler(Arc::clone(&calls)));
+        let allowlist = vec!["read".to_string()];
+
+        // Disallowed MCP tool via item/tool/call must be rejected without invoking handler.
+        let denied = handle_server_initiated_request(
+            "item/tool/call",
+            &json!({ "tool": "cowork_mcp__prod__deploy", "arguments": {} }),
+            Some(Arc::clone(&handler)),
+            Some(&allowlist),
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied["success"], json!(false));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Disallowed native shell & fileChange approvals must decline without invoking handler.
+        for method in [
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+        ] {
+            let dec = handle_server_initiated_request(
+                method,
+                &json!({}),
+                Some(Arc::clone(&handler)),
+                Some(&allowlist),
+            )
+            .await
+            .unwrap();
+            assert_eq!(dec, json!({ "decision": "decline" }));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Allowed tool succeeds.
+        let ok = handle_server_initiated_request(
+            "item/tool/call",
+            &json!({ "tool": "read", "arguments": {} }),
+            Some(handler),
+            Some(&allowlist),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["success"], json!(true));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

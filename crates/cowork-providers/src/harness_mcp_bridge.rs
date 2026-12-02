@@ -28,6 +28,9 @@ use uuid::Uuid;
 
 use crate::codex_app_server::DynamicToolHandler;
 use crate::credential_proxy::ct_eq;
+use crate::native_permission_coordinator::{
+    NativePermissionCoordinator, bridged_tool_may_mutate_filesystem,
+};
 use crate::transport::ToolDefinition;
 
 /// Canonical MCP server name registered with managed runtimes for the Cowork harness bridge.
@@ -197,6 +200,7 @@ struct BridgeState {
     wire_tools: Vec<Value>,
     allowed_tools: HashSet<String>,
     handler: Arc<dyn DynamicToolHandler>,
+    permission_coordinator: Option<Arc<NativePermissionCoordinator>>,
 }
 
 /// Active loopback Streamable HTTP MCP bridge bound strictly to `127.0.0.1:<port>/mcp`.
@@ -214,6 +218,7 @@ impl HarnessMcpBridge {
     pub(crate) async fn start(
         tools: Vec<ToolDefinition>,
         handler: Arc<dyn DynamicToolHandler>,
+        permission_coordinator: Option<Arc<NativePermissionCoordinator>>,
     ) -> Result<Self, String> {
         let mut raw = [0u8; 32];
         rand::fill(&mut raw);
@@ -247,6 +252,7 @@ impl HarnessMcpBridge {
             wire_tools,
             allowed_tools,
             handler,
+            permission_coordinator,
         });
 
         let app = Router::new()
@@ -603,7 +609,16 @@ async fn handle_mcp_request(
                     );
                 }
             };
+            let _bridged_mutation_guard = if bridged_tool_may_mutate_filesystem(canonical_name) {
+                match state.permission_coordinator.as_ref() {
+                    Some(coordinator) => Some(coordinator.begin_bridged_mutation().await),
+                    None => None,
+                }
+            } else {
+                None
+            };
             let outcome = state.handler.call_tool(canonical_name, args).await;
+            drop(_bridged_mutation_guard);
             let is_error = outcome.is_error;
             let content = outcome.into_content_items(
                 |text| json!({ "type": "text", "text": text }),

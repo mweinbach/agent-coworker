@@ -36,8 +36,8 @@ use crate::managed_runtime::{
     format_stderr_tail, kill_managed_process_tree, push_stderr_tail, spawn_managed_stdio_process,
 };
 use crate::native_permission_coordinator::{
-    NativePermissionCoordinator, canonical_tool_accesses_filesystem,
-    canonical_tool_mutates_filesystem,
+    NativePermissionCoordinator, bridged_tool_may_mutate_filesystem,
+    canonical_tool_accesses_filesystem, canonical_tool_mutates_filesystem,
 };
 use crate::transport::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
@@ -617,12 +617,13 @@ fn antigravity_fingerprint(
     request: &ProviderStepRequest,
     wire_bridged_tools: &[Value],
     prefix: &[CanonicalMessage],
+    disable_tools: bool,
 ) -> String {
     let mut safe_opts = Map::new();
     if let Some(effort) = antigravity_effort(&request.provider_options) {
         safe_opts.insert("reasoningEffort".into(), Value::String(effort.to_owned()));
     }
-    if request_disables_all_tools(&request.provider_options) {
+    if disable_tools || request_disables_all_tools(&request.provider_options) {
         safe_opts.insert("toolsDisabled".into(), Value::Bool(true));
     }
     compute_continuation_fingerprint(&ContinuationFingerprintInput {
@@ -639,13 +640,19 @@ fn antigravity_fingerprint(
 fn resolve_resume_acp_session<'a>(
     request: &'a ProviderStepRequest,
     wire_bridged_tools: &[Value],
+    disable_tools: bool,
 ) -> Option<(&'a str, usize)> {
     let cont = request.continuation.as_ref()?;
-    let ProviderContinuationState::AntigravityAcp { session_id, .. } = cont else {
+    let ProviderContinuationState::AntigravityAcp {
+        session_id,
+        request_fingerprint: Some(_),
+        ..
+    } = cont
+    else {
         return None;
     };
     for (prefix, delta) in candidate_continuation_splits(&request.messages) {
-        let fp = antigravity_fingerprint(request, wire_bridged_tools, prefix);
+        let fp = antigravity_fingerprint(request, wire_bridged_tools, prefix, disable_tools);
         if validate_continuation_state(Some(cont), "antigravity-acp", &request.model_id, &fp)
             .is_some()
             && !delta.is_empty()
@@ -1160,14 +1167,19 @@ impl ProviderTransport for AntigravityAcpTransport {
         } else {
             Vec::new()
         };
+        let permission_coordinator = Arc::new(NativePermissionCoordinator::default());
         let wire_bridged_tools = bridged_tools_fingerprint_values(&bridged_tools);
         let mcp_bridge = if !bridged_tools.is_empty()
             && let Some(handler) = self.tool_handler.clone()
         {
             Some(
-                HarnessMcpBridge::start(bridged_tools.clone(), handler)
-                    .await
-                    .map_err(ProviderTransportError::protocol)?,
+                HarnessMcpBridge::start(
+                    bridged_tools.clone(),
+                    handler,
+                    Some(Arc::clone(&permission_coordinator)),
+                )
+                .await
+                .map_err(ProviderTransportError::protocol)?,
             )
         } else {
             None
@@ -1285,7 +1297,6 @@ impl ProviderTransport for AntigravityAcpTransport {
 
         let pending: Arc<Mutex<PendingAcpMap>> = Arc::new(Mutex::new(HashMap::new()));
         let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<(String, Value)>();
-        let permission_coordinator = Arc::new(NativePermissionCoordinator::default());
 
         let authorized_tools_for_reqs = Arc::new(request.authorized_tool_names.clone());
 
@@ -1336,15 +1347,25 @@ impl ProviderTransport for AntigravityAcpTransport {
                         tokio::spawn(async move {
                             let reply_fut = async move {
                                 if method == "session/request_permission" {
-                                    let bridged = handler.is_some()
-                                        && acp_bridged_tool_if_authorized(
-                                            &params,
-                                            tools_disabled,
-                                            authorized_tools.as_deref(),
-                                            mcp_lookup_req.as_deref(),
-                                        )
-                                        .is_some();
-                                    let approved = if bridged {
+                                    let bridged_canonical = handler
+                                        .is_some()
+                                        .then(|| {
+                                            acp_bridged_tool_if_authorized(
+                                                &params,
+                                                tools_disabled,
+                                                authorized_tools.as_deref(),
+                                                mcp_lookup_req.as_deref(),
+                                            )
+                                        })
+                                        .flatten();
+                                    let approved = if let Some(bridged_name) = bridged_canonical {
+                                        if bridged_tool_may_mutate_filesystem(bridged_name) {
+                                            let _serialization_permit =
+                                                coordinator.begin_filesystem_decision().await;
+                                            if let Some(id) = acp_permission_tool_call_id(&params) {
+                                                coordinator.track_mutation(Some(id)).await;
+                                            }
+                                        }
                                         true
                                     } else if acp_permission_accesses_filesystem(&params) {
                                         let _serialization_permit =
@@ -1484,7 +1505,8 @@ impl ProviderTransport for AntigravityAcpTransport {
 
         let cancel = budget.cancellation_token().clone();
         let turn_id = request.turn_id.clone();
-        let resume_plan = resolve_resume_acp_session(&request, &wire_bridged_tools);
+        let resume_plan =
+            resolve_resume_acp_session(&request, &wire_bridged_tools, self.disable_tools);
         let mcp_servers_payload = mcp_bridge
             .as_ref()
             .map(HarnessMcpBridge::acp_mcp_servers_json)
@@ -2166,7 +2188,12 @@ impl ProviderTransport for AntigravityAcpTransport {
 
         let mut next_prefix = request.messages.clone();
         next_prefix.push(persisted_assistant.as_ref().unwrap_or(&assistant).clone());
-        let fp = antigravity_fingerprint(&request, &wire_bridged_tools, &next_prefix);
+        let fp = antigravity_fingerprint(
+            &request,
+            &wire_bridged_tools,
+            &next_prefix,
+            self.disable_tools,
+        );
         // Within the turn `merge_acp_usage` keeps the latest cumulative report, so this charges
         // the session's growth over the whole turn once.
         let (turn_cost_usd, session_cost_usd) =
@@ -2363,5 +2390,68 @@ mod tests {
         assert!(!should_publish_acp_tool_args(
             true, true, false, false, true
         ));
+    }
+
+    #[test]
+    fn antigravity_resume_requires_fingerprint_and_covers_disable_tools() {
+        let user_msg = CanonicalMessage {
+            id: "u1".into(),
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: "hello".into(),
+                phase: None,
+                citations: Vec::new(),
+                provider_meta: ProviderOpaqueMeta::default(),
+            }],
+            phase: None,
+            provider: None,
+            api: None,
+            model: None,
+            stop_reason: None,
+            provider_meta: ProviderOpaqueMeta::default(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let asst_msg = CanonicalMessage {
+            id: "a1".into(),
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "hi".into(),
+                phase: None,
+                citations: Vec::new(),
+                provider_meta: ProviderOpaqueMeta::default(),
+            }],
+            phase: None,
+            provider: Some("antigravity-acp".into()),
+            api: None,
+            model: Some("gemini-2.5-pro".into()),
+            stop_reason: Some(StopReason::Stop),
+            provider_meta: ProviderOpaqueMeta::default(),
+            created_at: "2026-01-01T00:00:01Z".into(),
+        };
+        let req = ProviderStepRequest {
+            model_id: "gemini-2.5-pro".into(),
+            base_url: None,
+            api_key: None,
+            extra_headers: HashMap::new(),
+            system_prompt: "Sys".into(),
+            messages: vec![user_msg.clone(), asst_msg, user_msg],
+            tools: Vec::new(),
+            authorized_tool_names: None,
+            provider_options: Map::new(),
+            continuation: Some(ProviderContinuationState::AntigravityAcp {
+                model: "gemini-2.5-pro".into(),
+                session_id: "acp-1".into(),
+                updated_at: "2026-01-01T00:00:01Z".into(),
+                request_fingerprint: None,
+                session_cost_usd: None,
+            }),
+            policy: cowork_inference::RequestPolicy::default(),
+            turn_id: "t1".into(),
+        };
+        assert!(resolve_resume_acp_session(&req, &[], false).is_none());
+
+        let fp_on = antigravity_fingerprint(&req, &[], &req.messages[..2], false);
+        let fp_disabled = antigravity_fingerprint(&req, &[], &req.messages[..2], true);
+        assert_ne!(fp_on, fp_disabled);
     }
 }

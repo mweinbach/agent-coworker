@@ -308,13 +308,28 @@ impl ProviderTransport for CodexAppServerTransport {
             self.sandbox_restrictions.as_ref(),
             &request.provider_options,
         );
+        let authorized_is_empty = request
+            .authorized_tool_names
+            .as_deref()
+            .is_some_and(|names| names.is_empty());
         let tools_disabled = self.disable_tools
-            || crate::transport::request_disables_all_tools(&request.provider_options);
+            || crate::transport::request_disables_all_tools(&request.provider_options)
+            || authorized_is_empty;
         if tools_disabled {
             restrictions.mode = Some(SandboxMode::ReadOnly);
             restrictions.network = Some(false);
             restrictions.yolo = Some(false);
             restrictions.read_only_role = true;
+        } else if let Some(authorized) = request.authorized_tool_names.as_deref() {
+            let allow_shell = codex_authorized_allows(Some(authorized), &["bash", "shell"]);
+            let allow_file_edits = codex_authorized_allows(Some(authorized), &["write", "edit"]);
+            if !allow_file_edits {
+                restrictions.mode = Some(SandboxMode::ReadOnly);
+                restrictions.read_only_role = true;
+            }
+            if !allow_shell || !allow_file_edits {
+                restrictions.yolo = Some(false);
+            }
         }
         // Scoped children keep Cowork's path-checked read/glob/grep (`runTurn.ts` parity).
         let dynamic_tools = if tools_disabled {
@@ -327,7 +342,9 @@ impl ProviderTransport for CodexAppServerTransport {
             if let Some(authorized) = request.authorized_tool_names.as_deref() {
                 filtered.retain(|tool| {
                     let canonical = from_codex_mcp_tool_name(&tool.name);
-                    authorized.iter().any(|name| name == &canonical)
+                    authorized
+                        .iter()
+                        .any(|name| name.trim().eq_ignore_ascii_case(&canonical))
                 });
             }
             filtered
@@ -364,15 +381,26 @@ impl ProviderTransport for CodexAppServerTransport {
             })
             .collect();
 
-        let resume_plan = resolve_codex_resume_plan(&request, &wire_dynamic_tools);
+        let resume_plan = resolve_codex_resume_plan(
+            &request,
+            &wire_dynamic_tools,
+            self.disable_tools,
+            self.sandbox_restrictions.as_ref(),
+        );
 
-        let client = CodexAppServerClient::spawn_stdio(
+        let inbound_authorized_tools = if tools_disabled {
+            Some(Vec::new())
+        } else {
+            request.authorized_tool_names.clone()
+        };
+        let client = CodexAppServerClient::spawn_stdio_with_authorized_tools(
             &command,
             &args,
             &cwd,
             &resolved_cowork_home,
             &env,
             effective_tool_handler,
+            inbound_authorized_tools,
         )
         .await?;
 
@@ -383,6 +411,7 @@ impl ProviderTransport for CodexAppServerTransport {
             &request.provider_options,
             !policy.force_disable_web_search,
             tools_disabled,
+            request.authorized_tool_names.as_deref(),
         );
 
         let thread_payload = json!({
@@ -867,7 +896,13 @@ impl ProviderTransport for CodexAppServerTransport {
         next_prefix.push(codex_fingerprint_message(
             persisted_assistant.as_ref().unwrap_or(&assistant),
         ));
-        let fp = codex_continuation_fingerprint(&request, &wire_dynamic_tools, &next_prefix);
+        let fp = codex_continuation_fingerprint(
+            &request,
+            &wire_dynamic_tools,
+            &next_prefix,
+            self.disable_tools,
+            self.sandbox_restrictions.as_ref(),
+        );
         let continuation = Some(ProviderContinuationState::CodexCli {
             model: request.model_id,
             thread_id,
@@ -999,6 +1034,8 @@ fn codex_turn_error(error: Option<&Value>, message: &str) -> ProviderTransportEr
 fn resolve_codex_resume_plan(
     request: &ProviderStepRequest,
     wire_dynamic_tools: &[Value],
+    disable_tools: bool,
+    sandbox_restrictions: Option<&CodexSandboxRestrictions>,
 ) -> Option<(String, usize)> {
     let stored = request.continuation.as_ref()?;
     let ProviderContinuationState::CodexCli {
@@ -1015,7 +1052,13 @@ fn resolve_codex_resume_plan(
         }
         let normalized: Vec<CanonicalMessage> =
             prefix.iter().map(codex_fingerprint_message).collect();
-        let fp = codex_continuation_fingerprint(request, wire_dynamic_tools, &normalized);
+        let fp = codex_continuation_fingerprint(
+            request,
+            wire_dynamic_tools,
+            &normalized,
+            disable_tools,
+            sandbox_restrictions,
+        );
         if validate_continuation_state(Some(stored), "codex-cli", &request.model_id, &fp).is_some()
         {
             return Some((thread_id.clone(), prefix.len()));
@@ -1025,12 +1068,38 @@ fn resolve_codex_resume_plan(
 }
 
 /// Continuation fingerprint over a prefix already normalized by [`codex_fingerprint_message`] /
-/// [`codex_fingerprint_steer`].
+/// [`codex_fingerprint_steer`]. Covers transport-level `disable_tools` and `sandbox_restrictions`
+/// in addition to `request.provider_options` so tightening sandbox/tool policy never resumes a
+/// more permissive Codex thread.
 fn codex_continuation_fingerprint(
     request: &ProviderStepRequest,
     wire_dynamic_tools: &[Value],
     normalized_prefix: &[CanonicalMessage],
+    disable_tools: bool,
+    sandbox_restrictions: Option<&CodexSandboxRestrictions>,
 ) -> String {
+    let mut stream_options = request.provider_options.clone();
+    if disable_tools {
+        stream_options.insert("__coworkTransportDisableTools".into(), Value::Bool(true));
+    }
+    if let Some(restrictions) = sandbox_restrictions {
+        let mut target_paths: Vec<String> = restrictions
+            .target_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        target_paths.sort();
+        stream_options.insert(
+            "__coworkSandboxRestrictions".into(),
+            json!({
+                "mode": restrictions.mode.map(|m| format!("{m:?}")),
+                "network": restrictions.network,
+                "yolo": restrictions.yolo,
+                "readOnlyRole": restrictions.read_only_role,
+                "targetPaths": target_paths,
+            }),
+        );
+    }
     compute_continuation_fingerprint(&ContinuationFingerprintInput {
         provider: "codex-cli",
         model_id: &request.model_id,
@@ -1038,7 +1107,7 @@ fn codex_continuation_fingerprint(
         tools: wire_dynamic_tools,
         authorized_tool_names: request.authorized_tool_names.as_deref(),
         canonical_prefix: normalized_prefix,
-        stream_options: &request.provider_options,
+        stream_options: &stream_options,
     })
 }
 
@@ -1609,17 +1678,34 @@ fn codex_provider_option_str<'a>(
     codex_provider_option(provider_options, key).and_then(Value::as_str)
 }
 
+fn codex_authorized_allows(authorized_tool_names: Option<&[String]>, names: &[&str]) -> bool {
+    let Some(allowlist) = authorized_tool_names else {
+        return true;
+    };
+    allowlist.iter().any(|allowed| {
+        let trimmed = allowed.trim();
+        names
+            .iter()
+            .any(|candidate| trimmed.eq_ignore_ascii_case(candidate))
+    })
+}
+
 /// `codexThreadConfig` parity: the `thread/start` / `thread/resume` `config` overrides.
 /// Without network access web search is forced off and its tool config dropped; otherwise
 /// `webSearchMode` and the `webSearch` tool options (`contextSize`, `allowedDomains`,
-/// `location`) pass through when valid.
+/// `location`) pass through when valid. Also propagates per-turn `authorized_tool_names`
+/// restrictions to disable native Codex shell, file-edit, code-mode, and web-search tools when
+/// disallowed.
 fn codex_thread_config(
     provider_options: &serde_json::Map<String, Value>,
     web_search_allowed: bool,
     tools_disabled: bool,
+    authorized_tool_names: Option<&[String]>,
 ) -> serde_json::Map<String, Value> {
     let mut config = serde_json::Map::new();
-    if tools_disabled {
+    let effective_tools_disabled =
+        tools_disabled || authorized_tool_names.is_some_and(|names| names.is_empty());
+    if effective_tools_disabled {
         config.insert(
             "features".into(),
             json!({
@@ -1627,6 +1713,7 @@ fn codex_thread_config(
                 "multi_agent_v2": false,
                 "shell_tool": false,
                 "unified_exec": false,
+                "apply_patch_freeform": false,
                 "view_image": false,
                 "sleep_tool": false,
                 "apps": false,
@@ -1646,10 +1733,25 @@ fn codex_thread_config(
         }
         return config;
     }
+
+    let allow_shell = codex_authorized_allows(authorized_tool_names, &["bash", "shell"]);
+    let allow_file_edits = codex_authorized_allows(authorized_tool_names, &["write", "edit"]);
+    let allow_web_search = web_search_allowed
+        && codex_authorized_allows(authorized_tool_names, &["webSearch", "web_search"]);
+    let allow_code_mode =
+        codex_authorized_allows(authorized_tool_names, &["codeMode", "code_mode"]);
+
     // Child lifecycle, scopes, and budgets belong to Cowork's agent control.
     let mut features = serde_json::Map::new();
     features.insert("multi_agent".into(), Value::Bool(false));
     features.insert("multi_agent_v2".into(), Value::Bool(false));
+    if !allow_shell {
+        features.insert("shell_tool".into(), Value::Bool(false));
+        features.insert("unified_exec".into(), Value::Bool(false));
+    }
+    if !allow_file_edits {
+        features.insert("apply_patch_freeform".into(), Value::Bool(false));
+    }
     let explicit_code_mode =
         crate::endpoint_capabilities::read_native_tool_calling_plan(provider_options)
             .and_then(|plan| plan.codex_code_mode)
@@ -1659,11 +1761,13 @@ fn codex_thread_config(
                     .and_then(|o| o.get("codeMode"))
                     .and_then(Value::as_bool)
             });
-    if let Some(cm) = explicit_code_mode {
+    if !allow_code_mode {
+        features.insert("code_mode".into(), Value::Bool(false));
+    } else if let Some(cm) = explicit_code_mode {
         features.insert("code_mode".into(), Value::Bool(cm));
     }
     config.insert("features".into(), Value::Object(features));
-    if !web_search_allowed {
+    if !allow_web_search {
         config.insert("web_search".into(), Value::String("disabled".into()));
     } else if let Some(mode) = codex_provider_option_str(provider_options, "webSearchMode")
         .filter(|v| matches!(*v, "disabled" | "cached" | "live"))
@@ -1673,8 +1777,7 @@ fn codex_thread_config(
     if let Some(verbosity) = codex_text_verbosity(provider_options) {
         config.insert("model_verbosity".into(), Value::String(verbosity));
     }
-    if web_search_allowed && let Some(tool_config) = codex_web_search_tool_config(provider_options)
-    {
+    if allow_web_search && let Some(tool_config) = codex_web_search_tool_config(provider_options) {
         config.insert("tools".into(), json!({ "web_search": tool_config }));
     }
     config
@@ -1974,5 +2077,60 @@ mod turn_outcome_tests {
             })
             .expect("ThinkingEnd emitted");
         assert_eq!(ended, expected);
+    }
+
+    #[test]
+    fn codex_thread_config_and_fingerprint_respect_authorized_tools_and_restrictions() {
+        let mut opts = serde_json::Map::new();
+        opts.insert(
+            "codex-cli".into(),
+            json!({ "webSearchMode": "live", "codeMode": true }),
+        );
+
+        // Empty allowlist disables all tools identically to tools_disabled == true.
+        let empty_cfg = codex_thread_config(&opts, true, false, Some(&[]));
+        assert_eq!(empty_cfg["web_search"], json!("disabled"));
+        assert_eq!(empty_cfg["features"]["shell_tool"], json!(false));
+        assert_eq!(empty_cfg["features"]["unified_exec"], json!(false));
+        assert_eq!(empty_cfg["features"]["apply_patch_freeform"], json!(false));
+        assert_eq!(empty_cfg["features"]["code_mode"], json!(false));
+
+        // Read-only allowlist disables shell, file edits, web search, and code mode.
+        let ro_tools = vec!["read".to_string(), "glob".to_string(), "grep".to_string()];
+        let ro_cfg = codex_thread_config(&opts, true, false, Some(&ro_tools));
+        assert_eq!(ro_cfg["web_search"], json!("disabled"));
+        assert_eq!(ro_cfg["features"]["shell_tool"], json!(false));
+        assert_eq!(ro_cfg["features"]["unified_exec"], json!(false));
+        assert_eq!(ro_cfg["features"]["apply_patch_freeform"], json!(false));
+        assert_eq!(ro_cfg["features"]["code_mode"], json!(false));
+
+        // Continuation fingerprint changes when disable_tools or sandbox_restrictions changes.
+        let req = ProviderStepRequest {
+            model_id: "gpt-5.4".into(),
+            base_url: None,
+            api_key: None,
+            extra_headers: HashMap::new(),
+            system_prompt: "Sys".into(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            authorized_tool_names: None,
+            provider_options: opts,
+            continuation: None,
+            policy: cowork_inference::RequestPolicy::default(),
+            turn_id: "t1".into(),
+        };
+        let fp_base = codex_continuation_fingerprint(&req, &[], &[], false, None);
+        let fp_disabled = codex_continuation_fingerprint(&req, &[], &[], true, None);
+        let restricted = CodexSandboxRestrictions {
+            mode: Some(SandboxMode::ReadOnly),
+            network: Some(false),
+            yolo: Some(false),
+            read_only_role: true,
+            target_paths: Vec::new(),
+        };
+        let fp_restricted =
+            codex_continuation_fingerprint(&req, &[], &[], false, Some(&restricted));
+        assert_ne!(fp_base, fp_disabled);
+        assert_ne!(fp_base, fp_restricted);
     }
 }

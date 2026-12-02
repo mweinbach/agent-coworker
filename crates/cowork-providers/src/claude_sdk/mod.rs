@@ -33,8 +33,8 @@ use crate::managed_runtime::{
     format_stderr_tail, kill_managed_process_tree, push_stderr_tail, spawn_managed_stdio_process,
 };
 use crate::native_permission_coordinator::{
-    NativePermissionCoordinator, canonical_tool_accesses_filesystem,
-    canonical_tool_mutates_filesystem,
+    NativePermissionCoordinator, bridged_tool_may_mutate_filesystem,
+    canonical_tool_accesses_filesystem, canonical_tool_mutates_filesystem,
 };
 use crate::transport::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
@@ -323,14 +323,24 @@ impl ClaudeCanUseToolDecision {
     async fn decide(&self, req_body: &Value) -> (bool, String) {
         let authorized = self.authorized_tool_names.as_deref();
         if self.tool_handler.is_some()
-            && claude_bridged_tool_if_authorized(
+            && let Some(bridged_canonical) = claude_bridged_tool_if_authorized(
                 req_body,
                 self.tools_disabled,
                 authorized,
                 self.mcp_lookup.as_deref(),
             )
-            .is_some()
         {
+            if bridged_tool_may_mutate_filesystem(bridged_canonical) {
+                let tool_use_id = req_body
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty());
+                let _serialization_permit = self.coordinator.begin_filesystem_decision().await;
+                if let Some(id) = tool_use_id {
+                    self.coordinator.track_mutation(Some(id)).await;
+                }
+            }
             return (true, String::new());
         }
         let canonical =
@@ -636,12 +646,16 @@ fn claude_fingerprint(
     request: &ProviderStepRequest,
     wire_bridged_tools: &[Value],
     prefix: &[CanonicalMessage],
+    disable_tools: bool,
 ) -> String {
     let mut safe_opts = Map::new();
     if let Some(effort) = claude_sdk_effort(&request.provider_options) {
         safe_opts.insert("reasoningEffort".into(), Value::String(effort.to_owned()));
     }
-    if request_disables_all_tools(&request.provider_options) {
+    if claude_sdk_thinking_disabled(&request.provider_options) {
+        safe_opts.insert("thinkingDisabled".into(), Value::Bool(true));
+    }
+    if disable_tools || request_disables_all_tools(&request.provider_options) {
         safe_opts.insert("toolsDisabled".into(), Value::Bool(true));
     }
     compute_continuation_fingerprint(&ContinuationFingerprintInput {
@@ -658,13 +672,19 @@ fn claude_fingerprint(
 fn resolve_resume_session<'a>(
     request: &'a ProviderStepRequest,
     wire_bridged_tools: &[Value],
+    disable_tools: bool,
 ) -> Option<(&'a str, usize)> {
     let cont = request.continuation.as_ref()?;
-    let ProviderContinuationState::ClaudeSdk { session_id, .. } = cont else {
+    let ProviderContinuationState::ClaudeSdk {
+        session_id,
+        request_fingerprint: Some(_),
+        ..
+    } = cont
+    else {
         return None;
     };
     for (prefix, delta) in candidate_continuation_splits(&request.messages) {
-        let fp = claude_fingerprint(request, wire_bridged_tools, prefix);
+        let fp = claude_fingerprint(request, wire_bridged_tools, prefix, disable_tools);
         if validate_continuation_state(Some(cont), "claude-sdk", &request.model_id, &fp).is_some()
             && !delta.is_empty()
         {
@@ -1160,7 +1180,7 @@ impl ClaudeSdkTransport {
         let wire_bridged_tools = bridged_tools_fingerprint_values(&bridged_tools);
 
         let resume_plan = if allow_resume {
-            resolve_resume_session(request, &wire_bridged_tools)
+            resolve_resume_session(request, &wire_bridged_tools, self.disable_tools)
         } else {
             None
         };
@@ -1177,13 +1197,18 @@ impl ClaudeSdkTransport {
             .into());
         }
 
+        let permission_coordinator = Arc::new(NativePermissionCoordinator::default());
         let mut mcp_bridge = if !bridged_tools.is_empty()
             && let Some(handler) = self.tool_handler.clone()
         {
             Some(
-                HarnessMcpBridge::start(bridged_tools.clone(), handler)
-                    .await
-                    .map_err(ProviderTransportError::protocol)?,
+                HarnessMcpBridge::start(
+                    bridged_tools.clone(),
+                    handler,
+                    Some(Arc::clone(&permission_coordinator)),
+                )
+                .await
+                .map_err(ProviderTransportError::protocol)?,
             )
         } else {
             None
@@ -1356,7 +1381,6 @@ impl ClaudeSdkTransport {
         let tool_handler = self.tool_handler.clone();
         let stdin_for_ctrl = stdin_tx.clone();
         let authorized_tool_names = Arc::new(request.authorized_tool_names.clone());
-        let permission_coordinator = Arc::new(NativePermissionCoordinator::default());
         let mut approval_tasks = tokio::task::JoinSet::new();
 
         let stream_res = budget
@@ -1931,7 +1955,12 @@ impl ClaudeSdkTransport {
 
         let mut next_prefix = request.messages.clone();
         next_prefix.push(persisted_assistant.as_ref().unwrap_or(&assistant).clone());
-        let fp = claude_fingerprint(request, &wire_bridged_tools, &next_prefix);
+        let fp = claude_fingerprint(
+            request,
+            &wire_bridged_tools,
+            &next_prefix,
+            self.disable_tools,
+        );
         let continuation = session_id.map(|sid| ProviderContinuationState::ClaudeSdk {
             model: request.model_id.clone(),
             session_id: sid,
@@ -2109,5 +2138,76 @@ mod model_usage_tests {
         assert_eq!(valid.get("command"), Some(&json!("echo hi")));
         assert!(parse_claude_tool_input_json(r#"{"command":"#).is_err());
         assert!(parse_claude_tool_input_json(r#"[1, 2, 3]"#).is_err());
+    }
+
+    #[test]
+    fn claude_resume_requires_fingerprint_and_covers_disable_tools_and_thinking() {
+        let user_msg = CanonicalMessage {
+            id: "u1".into(),
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: "hello".into(),
+                phase: None,
+                citations: Vec::new(),
+                provider_meta: ProviderOpaqueMeta::default(),
+            }],
+            phase: None,
+            provider: None,
+            api: None,
+            model: None,
+            stop_reason: None,
+            provider_meta: ProviderOpaqueMeta::default(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let asst_msg = CanonicalMessage {
+            id: "a1".into(),
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "hi".into(),
+                phase: None,
+                citations: Vec::new(),
+                provider_meta: ProviderOpaqueMeta::default(),
+            }],
+            phase: None,
+            provider: Some("claude-sdk".into()),
+            api: None,
+            model: Some("claude-sonnet-4-6".into()),
+            stop_reason: Some(StopReason::Stop),
+            provider_meta: ProviderOpaqueMeta::default(),
+            created_at: "2026-01-01T00:00:01Z".into(),
+        };
+        let req = ProviderStepRequest {
+            model_id: "claude-sonnet-4-6".into(),
+            base_url: None,
+            api_key: None,
+            extra_headers: HashMap::new(),
+            system_prompt: "Sys".into(),
+            messages: vec![user_msg.clone(), asst_msg, user_msg.clone()],
+            tools: Vec::new(),
+            authorized_tool_names: None,
+            provider_options: Map::new(),
+            continuation: Some(ProviderContinuationState::ClaudeSdk {
+                model: "claude-sonnet-4-6".into(),
+                session_id: "sess-1".into(),
+                updated_at: "2026-01-01T00:00:01Z".into(),
+                request_fingerprint: None,
+                model_usage_totals: None,
+            }),
+            policy: cowork_inference::RequestPolicy::default(),
+            turn_id: "t1".into(),
+        };
+        assert!(resolve_resume_session(&req, &[], false).is_none());
+
+        let fp_on = claude_fingerprint(&req, &[], &req.messages[..2], false);
+        let fp_disabled = claude_fingerprint(&req, &[], &req.messages[..2], true);
+        assert_ne!(fp_on, fp_disabled);
+
+        let mut no_think_req = req;
+        no_think_req
+            .provider_options
+            .insert("reasoningEffort".into(), json!("off"));
+        let fp_no_think =
+            claude_fingerprint(&no_think_req, &[], &no_think_req.messages[..2], false);
+        assert_ne!(fp_on, fp_no_think);
     }
 }

@@ -98,7 +98,7 @@ fn bwrap_freezes_directories_holding_symlinked_metadata_entries() {
     let ro: Vec<&str> = cmd
         .args
         .windows(3)
-        .filter(|w| w[0] == "--ro-bind" && w[1] == w[2])
+        .filter(|w| (w[0] == "--ro-bind" || w[0] == "--ro-bind-try") && w[1] == w[2])
         .map(|w| w[1].as_str())
         .collect();
     let ws_bind = cmd
@@ -171,4 +171,90 @@ async fn live_bwrap_cannot_unlink_or_replace_symlinked_metadata() {
         );
     }
     assert!(!f.external_gitdir.join("hooks").join("pre-commit").exists());
+}
+
+/// Workspace with its own `.git` directory and a nested checkout's `sub/.git` directory.
+fn nested_checkout_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::Builder::new()
+        .prefix("cowork-meta-vanish-")
+        .tempdir()
+        .expect("tempdir");
+    let ws = canonicalize_sync(tmp.path()).join("ws");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::create_dir_all(ws.join("sub").join(".git")).unwrap();
+    std::fs::write(ws.join("readme.txt"), "WORKSPACE-OK").unwrap();
+    (tmp, ws)
+}
+
+/// The scan for nested metadata covers every explicit writable root, and the server makes `/tmp`
+/// one, so it lists `.git` / `.cowork` folders of unrelated trees. bwrap aborts on a `--ro-bind`
+/// whose source is gone, so only the root's own entries may use it.
+#[test]
+fn bwrap_binds_scanned_metadata_so_a_vanished_entry_is_skipped() {
+    let (_tmp, ws) = nested_checkout_fixture();
+    let cmd = build_bwrap_command(
+        Path::new("/usr/bin/bwrap"),
+        &SandboxCommand::new("/bin/true", Vec::<String>::new()),
+        &ww_policy(&ws, true),
+        &ws,
+        BwrapBuildOptions {
+            sandbox_exec_path: Some(Path::new("/opt/cowork/bin/cowork-server")),
+            ..Default::default()
+        },
+    );
+    let flag_for = |target: &Path| -> Vec<&str> {
+        cmd.args
+            .windows(3)
+            .filter(|w| w[1] == s(target) && w[2] == s(target))
+            .map(|w| w[0].as_str())
+            .collect()
+    };
+    assert_eq!(flag_for(&ws.join(".git")), ["--ro-bind"], "{:?}", cmd.args);
+    assert_eq!(
+        flag_for(&ws.join("sub").join(".git")),
+        ["--ro-bind-try"],
+        "{:?}",
+        cmd.args
+    );
+}
+
+/// A nested `.git` that is deleted after the command is built and before bwrap mounts it does
+/// not stop the command, and the workspace's own `.git` stays read-only.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bwrap_starts_when_scanned_metadata_vanishes_before_the_mount() {
+    let (_tmp, ws) = nested_checkout_fixture();
+    let bwrap = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("bwrap"))
+                .find(|candidate| candidate.is_file())
+        })
+        .expect("bwrap on PATH");
+    let script = "cat readme.txt; echo; touch .git/HEAD && echo WROTE-GIT; true";
+    let cmd = build_bwrap_command(
+        &bwrap,
+        &SandboxCommand::new("/bin/sh", ["-c", script]),
+        &ww_policy(&ws, false),
+        &ws,
+        BwrapBuildOptions::default(),
+    );
+    std::fs::remove_dir_all(ws.join("sub")).unwrap();
+
+    let out = std::process::Command::new(&cmd.file)
+        .args(&cmd.args)
+        .envs(&cmd.env)
+        .output()
+        .expect("spawn bwrap");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout:?} stderr={stderr:?}");
+    assert!(
+        stdout.contains("WORKSPACE-OK"),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        !stdout.contains("WROTE-GIT"),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
 }

@@ -143,7 +143,8 @@ scratch roots, preventing a temp-based checkout from regaining blanket temp writ
   bwrap backend. Capability detection accepts only the fixed, root-owned,
   non-writable `/usr/bin/sandbox-exec` after its Apple code signature verifies.
 - **Linux — bubblewrap** (`crates/cowork-sandbox/src/bwrap.rs`): `--ro-bind / /` for reads, `--bind` per
-  writable root, `--ro-bind` to re-protect `.git`/`.cowork`, `--unshare-net` when
+  writable root, `--ro-bind` to re-protect a root's own `.git`/`.cowork` (`--ro-bind-try` for
+  nested ones the scan finds, so one deleted before launch is skipped), `--unshare-net` when
   network is restricted, plus user/pid namespaces and a fresh `/proc`. `bwrap` is
   resolved only from trusted system dirs (`/usr/bin`, `/bin`, …) or an absolute
   `COWORK_BWRAP_PATH` — never `$PATH` — so a workspace-planted binary can't hijack

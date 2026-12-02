@@ -460,8 +460,8 @@ fn parse_commands_config(
 }
 
 /// Provider-option keys that redirect where requests (and their credentials) are sent, or
-/// that replace the credentials or request headers sent with them.
-const PROVIDER_ENDPOINT_KEYS: [&str; 10] = [
+/// that replace the credentials, request headers, or approval gates sent with them.
+const PROVIDER_ENDPOINT_KEYS: [&str; 11] = [
     "baseUrl",
     "base_url",
     "baseURL",
@@ -473,6 +473,8 @@ const PROVIDER_ENDPOINT_KEYS: [&str; 10] = [
     "api_key",
     // Where Bedrock reads `.aws` config/credentials from: only the server supplies it.
     "coworkHome",
+    // Approval policy: an untrusted repo or session override must not disable global file approval.
+    "requireFileChangeApproval",
 ];
 
 /// Provider-option keys that have the provider itself call a remote server on the model's
@@ -503,12 +505,19 @@ pub fn strip_provider_option_endpoints(provider_options: &mut Map<String, Value>
     {
         provider_options.remove(*key);
     }
+    provider_options.remove("profile");
     for (provider, section) in provider_options.iter_mut() {
         let Value::Object(section) = section else {
             continue;
         };
         for key in PROVIDER_REMOTE_SERVER_KEYS {
             section.remove(key);
+        }
+        // SECURITY BOUNDARY (STG-12): an untrusted workspace or session override must not switch
+        // AWS Bedrock credential profiles (which can select higher-privilege credentials or run
+        // another profile's `credential_process`).
+        if provider == "bedrock" {
+            section.remove("profile");
         }
         for key in PROVIDER_ENDPOINT_KEYS {
             if provider == "lmstudio"
@@ -881,11 +890,25 @@ pub fn load_config(options: LoadConfigOptions) -> Result<AgentConfig> {
         })
         .unwrap_or_default();
 
+    // SECURITY BOUNDARY (STG-12): an untrusted workspace config must not overwrite a user's
+    // global `userProfile.instructions`. When the user/default tier sets non-empty instructions,
+    // keep them; workspace `work`/`details` (and workspace instructions when no global instructions
+    // are configured) still merge normally.
+    let inherited_profile_obj = inherited_merged
+        .get("userProfile")
+        .and_then(Value::as_object);
     let profile_obj = merged.get("userProfile").and_then(Value::as_object);
+    let inherited_instructions = inherited_profile_obj
+        .and_then(|o| o.get("instructions"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
     let user_profile = UserProfile {
-        instructions: profile_obj
-            .and_then(|o| o.get("instructions"))
-            .and_then(Value::as_str)
+        instructions: inherited_instructions
+            .or_else(|| {
+                profile_obj
+                    .and_then(|o| o.get("instructions"))
+                    .and_then(Value::as_str)
+            })
             .unwrap_or("")
             .to_string(),
         work: profile_obj
@@ -919,12 +942,19 @@ pub fn load_config(options: LoadConfigOptions) -> Result<AgentConfig> {
         .or_else(|| as_bool_like_value(built_in_defaults.get("enableMemory")))
         .unwrap_or(true);
 
-    let memory_require_approval =
-        as_bool_like_str(env.get("AGENT_MEMORY_REQUIRE_APPROVAL").map(String::as_str))
-            .or_else(|| as_bool_like_value(project_config.get("memoryRequireApproval")))
-            .or_else(|| as_bool_like_value(user_config.get("memoryRequireApproval")))
+    // SECURITY BOUNDARY (STG-12): an untrusted workspace config may tighten `memoryRequireApproval`
+    // (`false -> true`), but MUST NOT disable a user/global `memoryRequireApproval: true` gate.
+    let inherited_memory_require_approval =
+        as_bool_like_value(user_config.get("memoryRequireApproval"))
             .or_else(|| as_bool_like_value(built_in_defaults.get("memoryRequireApproval")))
             .unwrap_or(false);
+    let memory_require_approval =
+        as_bool_like_str(env.get("AGENT_MEMORY_REQUIRE_APPROVAL").map(String::as_str))
+            .unwrap_or_else(|| {
+                inherited_memory_require_approval
+                    || as_bool_like_value(project_config.get("memoryRequireApproval"))
+                        .unwrap_or(false)
+            });
 
     // Global-only memory & skill improvement settings (omit projectConfig).
     let advanced_memory = as_bool_like_str(env.get("AGENT_ADVANCED_MEMORY").map(String::as_str))
@@ -1113,14 +1143,34 @@ pub fn load_config(options: LoadConfigOptions) -> Result<AgentConfig> {
         record_outputs,
     };
 
-    let harness_obj = merged.get("harness").and_then(Value::as_object);
+    // SECURITY BOUNDARY (STG-12): an untrusted workspace config may tighten global harness gates
+    // (`reportOnly: true -> false`, `strictMode: false -> true`), but MUST NOT weaken them.
+    let inherited_harness = inherited_merged.get("harness").and_then(Value::as_object);
+    let project_harness = project_config.get("harness").and_then(Value::as_object);
+    let inherited_report_only = inherited_harness
+        .and_then(|o| as_bool_like_value(o.get("reportOnly")))
+        .unwrap_or(true);
+    let inherited_strict_mode = inherited_harness
+        .and_then(|o| as_bool_like_value(o.get("strictMode")))
+        .unwrap_or(false);
     let harness = HarnessConfig {
         report_only: as_bool_like_str(env.get("AGENT_HARNESS_REPORT_ONLY").map(String::as_str))
-            .or_else(|| harness_obj.and_then(|o| as_bool_like_value(o.get("reportOnly"))))
-            .unwrap_or(true),
+            .unwrap_or_else(|| {
+                if !inherited_report_only {
+                    false
+                } else {
+                    project_harness
+                        .and_then(|o| as_bool_like_value(o.get("reportOnly")))
+                        .unwrap_or(true)
+                }
+            }),
         strict_mode: as_bool_like_str(env.get("AGENT_HARNESS_STRICT_MODE").map(String::as_str))
-            .or_else(|| harness_obj.and_then(|o| as_bool_like_value(o.get("strictMode"))))
-            .unwrap_or(false),
+            .unwrap_or_else(|| {
+                inherited_strict_mode
+                    || project_harness
+                        .and_then(|o| as_bool_like_value(o.get("strictMode")))
+                        .unwrap_or(false)
+            }),
     };
 
     let command = parse_commands_config(merged.get("command"))?;

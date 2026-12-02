@@ -310,6 +310,12 @@ impl ModelsDevSnapshot {
     pub fn sanitize(mut self) -> Self {
         self.source = clamp_text(Some(self.source), MAX_TEXT_CHARS).unwrap_or_default();
         self.etag = clamp_text(self.etag, 200);
+        self.fetched_at = self
+            .fetched_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|ts| chrono::DateTime::parse_from_rfc3339(ts).is_ok())
+            .map(ToOwned::to_owned);
         for provider in self.providers.values_mut() {
             let models = std::mem::take(&mut provider.models);
             provider.models = models
@@ -608,13 +614,27 @@ pub fn validate_models_dev_catalog(snapshot: &ModelsDevSnapshot) -> Result<(), M
     Ok(())
 }
 
-/// Installs a refreshed catalog when it validates and is newer than the catalog in effect.
+/// Installs a refreshed catalog when it validates and is strictly newer in UTC than the
+/// catalog in effect. Rejects missing or invalid RFC 3339 `fetchedAt` timestamps so a malformed
+/// cache entry can never replace or lock out future refreshes.
 pub fn install_models_dev_catalog(snapshot: ModelsDevSnapshot) -> Result<(), ModelsDevRejection> {
     let snapshot = snapshot.sanitize();
+    let candidate_at = snapshot
+        .fetched_at
+        .as_deref()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .ok_or_else(|| {
+            ModelsDevRejection::Incomplete("missing or invalid RFC 3339 fetchedAt".to_owned())
+        })?;
     validate_models_dev_catalog(&snapshot)?;
     let mut active = ACTIVE.write();
-    let current_at = active.fetched_at.as_deref().unwrap_or_default();
-    if snapshot.fetched_at.as_deref().unwrap_or_default() <= current_at {
+    let current_at = active
+        .fetched_at
+        .as_deref()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+    if current_at.is_some_and(|cur| candidate_at <= cur) {
         return Err(ModelsDevRejection::NotNewer);
     }
     *active = Arc::new(snapshot);
@@ -874,6 +894,37 @@ mod tests {
             install_models_dev_catalog(stale.clone()),
             Err(ModelsDevRejection::NotNewer)
         );
+        // STG-24 Witness A: timezone-offset timestamp earlier in UTC must be rejected even if
+        // its raw string sorts lexicographically after the active `Z` timestamp.
+        let bundled_utc = chrono::DateTime::parse_from_rfc3339(
+            stale.fetched_at.as_deref().expect("bundled fetched_at"),
+        )
+        .expect("valid bundled fetched_at")
+        .with_timezone(&chrono::Utc);
+        let earlier_utc = bundled_utc - chrono::Duration::hours(1);
+        let offset_plus_5 = chrono::FixedOffset::east_opt(5 * 3600).unwrap();
+        let offset_str = earlier_utc.with_timezone(&offset_plus_5).to_rfc3339();
+        assert!(
+            offset_str.as_str() > stale.fetched_at.as_deref().unwrap(),
+            "expected {offset_str} to sort lexicographically after {:?}",
+            stale.fetched_at
+        );
+        let mut tz_downgrade = stale.clone();
+        tz_downgrade.fetched_at = Some(offset_str);
+        assert_eq!(
+            install_models_dev_catalog(tz_downgrade),
+            Err(ModelsDevRejection::NotNewer)
+        );
+
+        // STG-24 Witness B: malformed timestamp like "zzzz" must be rejected instead of
+        // replacing the active catalog and permanently locking out future refreshes.
+        let mut malformed_ts = stale.clone();
+        malformed_ts.fetched_at = Some("zzzz".into());
+        assert!(matches!(
+            install_models_dev_catalog(malformed_ts),
+            Err(ModelsDevRejection::Incomplete(_))
+        ));
+
         stale.providers.clear();
         stale.fetched_at = Some("2999-01-01T00:00:00Z".into());
         assert!(matches!(

@@ -45,6 +45,9 @@ pub struct ModelOrigin {
     pub family: Option<String>,
     /// models.dev ISO release date.
     pub release_date: Option<String>,
+    /// Optional `modelsDevId` declared by a renamed overlay so `layer_catalog_models` does not
+    /// emit a duplicate catalog-only entry for the same underlying models.dev model.
+    pub models_dev_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -187,6 +190,7 @@ pub fn resolve_model_overlay(overlay: ModelOverlay, catalog: &ModelsDevSnapshot)
             catalog_only: false,
             family: caps.as_ref().and_then(|c| c.family.clone()),
             release_date: caps.as_ref().and_then(|c| c.release_date.clone()),
+            models_dev_id: overlay.models_dev_id,
         },
         id: overlay.id,
         provider,
@@ -264,6 +268,7 @@ fn catalog_only_model(
             catalog_only: true,
             family: caps.family.clone(),
             release_date: caps.release_date.clone(),
+            models_dev_id: None,
         },
         id: caps.id.clone(),
         provider,
@@ -286,10 +291,13 @@ pub fn layer_catalog_models(
             .filter(|m| m.provider == provider)
             .cloned()
             .collect();
-        let covered: HashSet<String> = provider_curated
-            .iter()
-            .map(|m| m.id.to_ascii_lowercase())
-            .collect();
+        let mut covered: HashSet<String> = HashSet::with_capacity(provider_curated.len() * 2);
+        for m in &provider_curated {
+            covered.insert(m.id.to_ascii_lowercase());
+            if let Some(md_id) = m.origin.models_dev_id.as_deref() {
+                covered.insert(md_id.to_ascii_lowercase());
+            }
+        }
         for model in models.values() {
             if !is_listable_catalog_model(provider, model)
                 || covered.contains(&model.id.to_ascii_lowercase())
@@ -305,7 +313,7 @@ pub fn layer_catalog_models(
 }
 
 /// Parses every overlay under `models_root/<provider>/*.json` (sorted), failing on the first
-/// unreadable or invalid file.
+/// unreadable, invalid, misplaced (directory != provider), or duplicate `(provider, id)` file.
 pub fn read_model_overlays_strict(
     models_root: &Path,
 ) -> std::result::Result<Vec<ModelOverlay>, String> {
@@ -322,7 +330,13 @@ pub fn read_model_overlays_strict(
         .collect();
     provider_dirs.sort();
     let mut overlays = Vec::new();
+    let mut seen: HashSet<(ProviderName, String)> = HashSet::new();
     for dir in provider_dirs {
+        let dir_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
         let mut files: Vec<PathBuf> = fs::read_dir(&dir)
             .map_err(|err| {
                 format!(
@@ -341,36 +355,71 @@ pub fn read_model_overlays_strict(
             })?;
             let overlay: ModelOverlay = serde_json::from_str(&raw)
                 .map_err(|err| format!("Invalid model manifest {}: {err}", path.display()))?;
+            if overlay.provider.as_str() != dir_name {
+                return Err(format!(
+                    "Model manifest {} declares provider {:?} inside directory {:?}",
+                    path.display(),
+                    overlay.provider.as_str(),
+                    dir_name
+                ));
+            }
+            let dedup_key = (overlay.provider, overlay.id.to_ascii_lowercase());
+            if !seen.insert(dedup_key) {
+                return Err(format!(
+                    "Duplicate model manifest for ({}, {}) at {}",
+                    overlay.provider.as_str(),
+                    overlay.id,
+                    path.display()
+                ));
+            }
             overlays.push(overlay);
         }
     }
     Ok(overlays)
 }
 
-/// Lenient variant of [`read_model_overlays_strict`]: invalid files are skipped.
+/// Lenient variant of [`read_model_overlays_strict`]: invalid, misplaced, or duplicate files are
+/// skipped in deterministic sorted path order.
 fn read_model_overlays_lenient(models_root: &Path) -> Vec<ModelOverlay> {
-    let Ok(provider_dirs) = fs::read_dir(models_root) else {
+    let Ok(provider_dirs_iter) = fs::read_dir(models_root) else {
         return Vec::new();
     };
-    let mut overlays = Vec::new();
-    for dir in provider_dirs
+    let mut provider_dirs: Vec<PathBuf> = provider_dirs_iter
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_dir())
-    {
-        let Ok(files) = fs::read_dir(&dir) else {
+        .collect();
+    provider_dirs.sort();
+    let mut overlays = Vec::new();
+    let mut seen: HashSet<(ProviderName, String)> = HashSet::new();
+    for dir in provider_dirs {
+        let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        for path in files.flatten().map(|e| e.path()) {
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Some(overlay) = fs::read_to_string(&path)
+        let Ok(files_iter) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = files_iter
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        for path in files {
+            let Some(overlay) = fs::read_to_string(&path)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<ModelOverlay>(&raw).ok())
-            {
-                overlays.push(overlay);
+            else {
+                continue;
+            };
+            if overlay.provider.as_str() != dir_name {
+                continue;
             }
+            let dedup_key = (overlay.provider, overlay.id.to_ascii_lowercase());
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+            overlays.push(overlay);
         }
     }
     overlays.sort_by(|a, b| (a.provider.as_str(), &a.id).cmp(&(b.provider.as_str(), &b.id)));

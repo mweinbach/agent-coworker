@@ -95,10 +95,119 @@ fn secret_key_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(^|[_-])(api[_-]?key|authorization|auth|bearer|credential|password|secret|token)([_-]|$)",
+            r"(?i)(^|[_-])(api[_-]?keys?|authorization|auth|bearer|credentials?|passwords?|passwd|passphrase|secrets?|tokens?|headers?|cookies?|jwt)([_-]|$)",
         )
         .expect("valid secret key regex")
     })
+}
+
+/// Splits an identifier into lowercase words across delimiters (`_`, `-`, `.`, etc.) and
+/// camelCase/PascalCase boundaries so keys like `accessToken`, `clientSecret`, `openaiApiKey`,
+/// `secretKey`, `credentials`, and `extraHeaders` are reliably classified.
+fn split_identifier_words(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.chars().collect();
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !ch.is_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let is_camel_boundary = !cur.is_empty()
+            && ch.is_uppercase()
+            && (chars[idx - 1].is_lowercase()
+                || chars[idx - 1].is_numeric()
+                || chars.get(idx + 1).is_some_and(|next| next.is_lowercase()));
+        if is_camel_boundary {
+            words.push(std::mem::take(&mut cur));
+        }
+        for lower in ch.to_lowercase() {
+            cur.push(lower);
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn is_secret_runtime_key(key: &str) -> bool {
+    if secret_key_regex().is_match(key) {
+        return true;
+    }
+    let words = split_identifier_words(key);
+    for (idx, word) in words.iter().enumerate() {
+        if matches!(
+            word.as_str(),
+            "authorization"
+                | "auth"
+                | "bearer"
+                | "credential"
+                | "credentials"
+                | "password"
+                | "passwords"
+                | "passwd"
+                | "passphrase"
+                | "secret"
+                | "secrets"
+                | "apikey"
+                | "apikeys"
+                | "header"
+                | "headers"
+                | "cookie"
+                | "cookies"
+                | "jwt"
+                | "privatekey"
+        ) {
+            return true;
+        }
+        if matches!(word.as_str(), "token" | "tokens") {
+            let prev = idx
+                .checked_sub(1)
+                .and_then(|i| words.get(i))
+                .map(String::as_str);
+            let is_budget_metric = matches!(
+                prev,
+                Some(
+                    "max"
+                        | "min"
+                        | "output"
+                        | "input"
+                        | "context"
+                        | "budget"
+                        | "prompt"
+                        | "completion"
+                        | "reasoning"
+                        | "thinking"
+                        | "cache"
+                        | "cached"
+                        | "total"
+                        | "limit"
+                        | "window"
+                        | "per"
+                        | "default"
+                )
+            );
+            if !is_budget_metric {
+                return true;
+            }
+        }
+        if matches!(word.as_str(), "key" | "keys")
+            && let Some(prev) = idx
+                .checked_sub(1)
+                .and_then(|i| words.get(i))
+                .map(String::as_str)
+            && matches!(
+                prev,
+                "api" | "access" | "private" | "secret" | "signing" | "client" | "encryption"
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn cache_dir(paths: &AiCoworkerPaths) -> PathBuf {
@@ -147,7 +256,7 @@ fn sanitize_runtime_value(value: &Value, depth: usize) -> Option<Value> {
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map.iter().take(MAX_SANITIZED_OBJECT_KEYS) {
-                if k.trim().is_empty() || secret_key_regex().is_match(k) {
+                if k.trim().is_empty() || is_secret_runtime_key(k) {
                     continue;
                 }
                 if let Some(sanitized) = sanitize_runtime_value(v, depth + 1) {

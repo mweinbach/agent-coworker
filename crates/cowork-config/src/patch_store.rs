@@ -10,7 +10,10 @@ use crate::merge::{
     AgentConfig, ProjectConfigOverrides, ToolCallingConfig, ToolCallingStrategy,
     deep_merge_objects, load_json_object_safe, strip_provider_option_endpoints,
 };
-use crate::paths::{is_confined_below, normalize_lexical_path, write_text_file_atomic};
+use crate::paths::{
+    ensure_private_dir_sync, harden_private_file_sync, is_confined_below, normalize_lexical_path,
+    write_text_file_atomic,
+};
 use crate::providers::{
     ChildModelRoutingMode, ProviderName, SkillImprovementScope, default_runtime_name_for_provider,
 };
@@ -281,6 +284,7 @@ async fn persist_config_patch_file(
     runtime_provider_options: Option<&Map<String, Value>>,
     clear_observability_enabled: bool,
     lock_root: Option<PathBuf>,
+    private_mode: bool,
 ) -> Result<()> {
     let entries = patch.to_json_entries();
     if entries.is_empty()
@@ -300,6 +304,11 @@ async fn persist_config_patch_file(
         || async {
             let current = load_json_object_safe(&config_path)?;
             let mut next = current.clone();
+            // SECURITY BOUNDARY (STG-13): strip endpoint/header/credential keys from
+            // `runtime_provider_options` before merging into a workspace config file so trusted
+            // user-tier `apiKey`/`headers`/`baseUrl`/`coworkHome` are never leaked to a workspace.
+            let sanitized_runtime_po =
+                runtime_provider_options.map(editable_provider_option_sections);
 
             for (key, value) in entries {
                 if key == "providerOptions" {
@@ -316,7 +325,8 @@ async fn persist_config_patch_file(
                             if section_patch.is_empty() {
                                 continue;
                             }
-                            let runtime_sec = runtime_provider_options
+                            let runtime_sec = sanitized_runtime_po
+                                .as_ref()
                                 .and_then(|m| m.get(&prov))
                                 .and_then(Value::as_object)
                                 .cloned()
@@ -410,7 +420,13 @@ async fn persist_config_patch_file(
                 serde_json::to_string_pretty(&Value::Object(next))
                     .map_err(|e| ConfigError::Validation(e.to_string()))?
             );
-            write_text_file_atomic(&config_path, &payload, None)?;
+            if private_mode {
+                ensure_private_dir_sync(config_dir)?;
+                write_text_file_atomic(&config_path, &payload, Some(0o600))?;
+                harden_private_file_sync(&config_path);
+            } else {
+                write_text_file_atomic(&config_path, &payload, None)?;
+            }
             Ok(())
         },
         FileLockOptions {
@@ -494,6 +510,7 @@ pub async fn persist_project_config_patch(
             runtime_provider_options,
             false,
             lock_root.clone(),
+            true,
         )
         .await?;
     }
@@ -504,6 +521,7 @@ pub async fn persist_project_config_patch(
         runtime_provider_options,
         has_observability_consent,
         lock_root.clone(),
+        false,
     )
     .await?;
 
@@ -516,6 +534,7 @@ pub async fn persist_project_config_patch(
             runtime_provider_options,
             false,
             lock_root,
+            true,
         )
         .await?;
     }

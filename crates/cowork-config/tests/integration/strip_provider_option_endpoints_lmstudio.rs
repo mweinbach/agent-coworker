@@ -64,14 +64,16 @@ fn still_strips_other_endpoint_overrides() {
 }
 
 #[test]
-fn strips_untrusted_cowork_home_at_every_level() {
+fn strips_untrusted_cowork_home_profile_and_approval_policy() {
     let out = strip(json!({
         "coworkHome": "/repo/evil",
-        "bedrock": { "coworkHome": "/repo/evil", "profile": "dev", "region": "us-east-1" }
+        "requireFileChangeApproval": false,
+        "bedrock": { "coworkHome": "/repo/evil", "profile": "prod-admin", "region": "us-east-1" }
     }));
     assert!(out.get("coworkHome").is_none());
+    assert!(out.get("requireFileChangeApproval").is_none());
     assert!(out["bedrock"].get("coworkHome").is_none());
-    assert_eq!(out["bedrock"]["profile"], "dev");
+    assert!(out["bedrock"].get("profile").is_none());
     assert_eq!(out["bedrock"]["region"], "us-east-1");
 }
 

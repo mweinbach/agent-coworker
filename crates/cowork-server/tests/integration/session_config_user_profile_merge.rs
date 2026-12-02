@@ -68,12 +68,29 @@ impl Iso {
         }
     }
 
+    fn user_config_path(&self) -> PathBuf {
+        self.home.join(".cowork").join("config").join("config.json")
+    }
+
     fn workspace_config_path(&self) -> PathBuf {
         self.workspace.join(".cowork").join("config.json")
     }
 
-    /// Writes the workspace `.cowork/config.json` with a complete user profile.
+    /// Writes user `~/.cowork/config/config.json` with `userProfile.instructions` (since `STG-12`
+    /// isolates instructions from untrusted workspace config) and workspace `.cowork/config.json`
+    /// with the workspace profile fields.
     fn write_workspace_profile(&self) {
+        fs::create_dir_all(self.user_config_path().parent().unwrap()).unwrap();
+        fs::write(
+            self.user_config_path(),
+            json!({
+                "userProfile": {
+                    "instructions": "Be concise"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
         fs::write(
             self.workspace_config_path(),
             json!({

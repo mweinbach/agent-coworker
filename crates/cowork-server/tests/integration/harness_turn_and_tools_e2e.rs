@@ -320,12 +320,23 @@ async fn websocket_turn_runner_executes_builtin_tools_idempotency_attachments_st
     )
     .unwrap();
     // Saved profile fields render into the bundled template's `{{...}}` variables.
+    // `userProfile.instructions` is isolated to user config (`STG-12`).
+    let user_config_dir = iso.home.join(".cowork").join("config");
+    fs::create_dir_all(&user_config_dir).unwrap();
+    fs::write(
+        user_config_dir.join("config.json"),
+        json!({
+            "userProfile": { "instructions": "PROFILE-RULE-42" }
+        })
+        .to_string(),
+    )
+    .unwrap();
     fs::create_dir_all(iso.workspace.join(".cowork")).unwrap();
     fs::write(
         iso.workspace.join(".cowork").join("config.json"),
         json!({
             "userName": "Ada Lovelace",
-            "userProfile": { "instructions": "PROFILE-RULE-42", "work": "", "details": "" }
+            "userProfile": { "work": "", "details": "" }
         })
         .to_string(),
     )

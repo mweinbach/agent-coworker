@@ -211,10 +211,14 @@ export function resolveUpdaterPayloadDescriptor(
     return null;
   }
   if (platform === "linux" && formats.includes("appimage")) {
-    const linuxArch = normArch === "arm64" ? "aarch64" : "x86_64";
-    return { format: "appimage", fileName: `Cowork_${normVersion}_${linuxArch}.AppImage` };
+    return { format: "appimage", fileName: resolveLinuxAppImageName(normArch, normVersion) };
   }
   return null;
+}
+
+function resolveLinuxAppImageName(arch: string, version: string): string {
+  const linuxArch = normalizeArchName(arch) === "arm64" ? "aarch64" : "x86_64";
+  return `${EXPECTED_PRODUCT_NAME}_${normalizeSemverVersion(version)}_${linuxArch}.AppImage`;
 }
 
 export function resolveMacArchiveNames(arch: string, version: string) {
@@ -1124,6 +1128,48 @@ async function normalizeGeneratedInstallerName(
   return destPath;
 }
 
+/**
+ * Gives the Windows and Linux installers cargo-packager wrote into `outDir` their release
+ * names and returns their paths. cargo-packager names an AppImage after the main executable
+ * (`cowork-desktop_<version>_<arch>.AppImage`), while the updater payload that gets signed
+ * and listed in `latest.json` is `Cowork_<version>_<arch>.AppImage`.
+ */
+export async function collectInstallerArtifacts(params: {
+  platform: NodeJS.Platform;
+  arch: string;
+  version: string;
+  outDir: string;
+}): Promise<string[]> {
+  const { platform, arch, version, outDir } = params;
+  const artifacts: string[] = [];
+  if (platform === "win32") {
+    const normArch = normalizeArchName(arch) === "arm64" ? "arm64" : "x64";
+    const renamedExe = await normalizeGeneratedInstallerName(
+      outDir,
+      "-setup.exe",
+      resolveWindowsInstallerName(normArch, version),
+    );
+    if (renamedExe) artifacts.push(renamedExe);
+    const renamedMsi = await normalizeGeneratedInstallerName(
+      outDir,
+      ".msi",
+      `Cowork_${version}_${normArch}.msi`,
+    );
+    if (renamedMsi) artifacts.push(renamedMsi);
+  } else if (platform === "linux") {
+    const renamedAppImage = await normalizeGeneratedInstallerName(
+      outDir,
+      ".AppImage",
+      resolveLinuxAppImageName(arch, version),
+    );
+    if (renamedAppImage) artifacts.push(renamedAppImage);
+    for (const entry of (await fs.readdir(outDir)).sort()) {
+      if (entry.endsWith(".deb")) artifacts.push(path.join(outDir, entry));
+    }
+  }
+  return artifacts;
+}
+
 async function signUpdaterPayloadWithMinisign(params: {
   cargoPackagerBin: string;
   payloadPath: string;
@@ -1448,31 +1494,15 @@ export async function runRunePackage(
       if (hasApp) {
         artifacts.push(appPath, tarGzPath);
       }
-    } else if (cli.platform === "win32") {
-      const normArch = normalizeArchName(cli.arch) === "arm64" ? "arm64" : "x64";
-      const targetExeName = resolveWindowsInstallerName(normArch, version);
-      const renamedExe = await normalizeGeneratedInstallerName(outDir, "-setup.exe", targetExeName);
-      if (renamedExe) {
-        artifacts.push(renamedExe);
-      }
-      const renamedMsi = await normalizeGeneratedInstallerName(
-        outDir,
-        ".msi",
-        `Cowork_${version}_${normArch}.msi`,
+    } else {
+      artifacts.push(
+        ...(await collectInstallerArtifacts({
+          platform: cli.platform,
+          arch: cli.arch,
+          version,
+          outDir,
+        })),
       );
-      if (renamedMsi) artifacts.push(renamedMsi);
-      const linuxArch = normalizeArchName(cli.arch) === "arm64" ? "aarch64" : "x86_64";
-      const renamedAppImage = await normalizeGeneratedInstallerName(
-        outDir,
-        ".AppImage",
-        `Cowork_${version}_${linuxArch}.AppImage`,
-      );
-      if (renamedAppImage) artifacts.push(renamedAppImage);
-      for (const entry of await fs.readdir(outDir)) {
-        if (entry.endsWith(".deb")) {
-          artifacts.push(path.join(outDir, entry));
-        }
-      }
     }
 
     const updaterDescriptor = resolveUpdaterPayloadDescriptor(

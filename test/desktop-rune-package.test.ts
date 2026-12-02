@@ -7,6 +7,7 @@ import {
   buildDesktopCargoArgs,
   buildDesktopResourcesArgs,
   buildPackagerConfig,
+  collectInstallerArtifacts,
   loadPackagerBaseConfig,
   parsePackageCliArgs,
   prepareMacSigningEnv,
@@ -184,6 +185,58 @@ describe("desktop_rune_package CLI and build config helpers", () => {
       "--sidecar-binary",
       "/tmp/cowork-server",
     ]);
+  });
+
+  test("gives Linux packages the names the updater payload is signed under", async () => {
+    for (const [arch, packagerArch] of [
+      ["x64", "x86_64"],
+      ["arm64", "aarch64"],
+    ] as const) {
+      const outDir = await makeTempDir("cowork-rune-linux-artifacts-");
+      try {
+        // What cargo-packager writes: both packages are named after the main executable.
+        const debName = `cowork-desktop_1.3.1_${arch === "arm64" ? "arm64" : "amd64"}.deb`;
+        await fs.writeFile(path.join(outDir, `cowork-desktop_1.3.1_${packagerArch}.AppImage`), "");
+        await fs.writeFile(path.join(outDir, debName), "");
+
+        const artifacts = await collectInstallerArtifacts({
+          platform: "linux",
+          arch,
+          version: "1.3.1",
+          outDir,
+        });
+
+        const payload = resolveUpdaterPayloadDescriptor("linux", arch, "1.3.1", [
+          "deb",
+          "appimage",
+        ]);
+        if (!payload) throw new Error("expected a Linux updater payload");
+        expect(artifacts.map((item) => path.basename(item))).toEqual([payload.fileName, debName]);
+        expect((await fs.readdir(outDir)).sort()).toEqual([payload.fileName, debName].sort());
+      } finally {
+        await fs.rm(outDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("gives the Windows installer its release name and leaves Linux packages alone", async () => {
+    const outDir = await makeTempDir("cowork-rune-windows-artifacts-");
+    try {
+      await fs.writeFile(path.join(outDir, "cowork-desktop_1.3.1_x64-setup.exe"), "");
+
+      const artifacts = await collectInstallerArtifacts({
+        platform: "win32",
+        arch: "x64",
+        version: "1.3.1",
+        outDir,
+      });
+
+      const payload = resolveUpdaterPayloadDescriptor("win32", "x64", "1.3.1", ["nsis"]);
+      if (!payload) throw new Error("expected a Windows updater payload");
+      expect(artifacts.map((item) => path.basename(item))).toEqual([payload.fileName]);
+    } finally {
+      await fs.rm(outDir, { recursive: true, force: true });
+    }
   });
 
   test("resolves platform keys, updater payload descriptors, and mac archive names", () => {

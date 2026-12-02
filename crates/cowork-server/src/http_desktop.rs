@@ -130,6 +130,21 @@ impl WebDesktopService {
         self.user_data_dir.join("state.json")
     }
 
+    fn acquire_state_file_lock(&self) -> anyhow::Result<std::fs::File> {
+        ensure_private_dir_sync(&self.user_data_dir)?;
+        let lock_path = self.user_data_dir.join("state.json.lock");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let lock_file = opts.open(&lock_path)?;
+        lock_file.lock()?;
+        Ok(lock_file)
+    }
+
     pub fn state_changes(&self) -> &StateChangeHub {
         &self.state_changes
     }
@@ -180,26 +195,68 @@ impl WebDesktopService {
     }
 
     /// TS `saveState(state)`: normalizes the full incoming state (it replaces,
-    /// not merges, the persisted state), writes it atomically, notifies
-    /// `state.json` listeners (`workspace/listChanged`), and returns what was
-    /// persisted.
+    /// not merges, the persisted state), writes it atomically under an exclusive
+    /// file lock, notifies `state.json` listeners (`workspace/listChanged`), and
+    /// returns what was persisted.
     pub fn save_state_json(&self, incoming: Value) -> anyhow::Result<Value> {
         let normalized = normalize_state(&incoming, &self.homedir);
-        ensure_private_dir_sync(&self.user_data_dir)?;
         let serialized = serde_json::to_string(&normalized)?;
         let state_file = self.state_file_path();
         {
-            // One save at a time, from the write to the cache entry. Two saves that overlap
-            // would otherwise let the earlier one cache its own state under the signature of
-            // the file the later one wrote, and every load after that would return the state
-            // that is not on disk.
+            // One save at a time across both threads and processes, from the write to the cache
+            // entry.
             let mut cached = self.cached_state.lock();
+            let _file_lock = self.acquire_state_file_lock()?;
             write_text_file_atomic(&state_file, &serialized, Some(0o600))?;
             *cached = read_state_file_sig(&state_file).map(|s| (s, normalized.clone()));
             self.state_changes.record_signature(&state_file);
         }
         self.state_changes.notify();
         Ok(normalized)
+    }
+
+    /// Atomically loads, mutates, and persists `state.json` under both the in-process mutex and
+    /// the cross-process advisory file lock so concurrent desktop/server writers do not clobber
+    /// each other (`XCORE-04`). If `mutator` returns `Ok((result, false))`, nothing is written.
+    pub fn update_state_json<T>(
+        &self,
+        fallback_cwd: &Path,
+        mutator: impl FnOnce(&mut Value) -> (T, bool),
+    ) -> anyhow::Result<T> {
+        let state_file = self.state_file_path();
+        let (result, changed) = {
+            let mut cached = self.cached_state.lock();
+            let _file_lock = self.acquire_state_file_lock()?;
+            let mut state = match std::fs::read_to_string(&state_file) {
+                Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(parsed) => normalize_state(&parsed, &self.homedir),
+                    Err(_) => default_state(),
+                },
+                Err(_) => default_state(),
+            };
+            let has_workspaces = state
+                .get("workspaces")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if !has_workspaces
+                && let Some(fallback) = build_fallback_workspace(fallback_cwd, &self.homedir)
+            {
+                state["workspaces"] = json!([fallback]);
+            }
+            let (out, should_save) = mutator(&mut state);
+            if should_save {
+                let normalized = normalize_state(&state, &self.homedir);
+                let serialized = serde_json::to_string(&normalized)?;
+                write_text_file_atomic(&state_file, &serialized, Some(0o600))?;
+                *cached = read_state_file_sig(&state_file).map(|s| (s, normalized));
+                self.state_changes.record_signature(&state_file);
+            }
+            (out, should_save)
+        };
+        if changed {
+            self.state_changes.notify();
+        }
+        Ok(result)
     }
 
     /// Typed read-only view of the persisted workspaces. Never write these

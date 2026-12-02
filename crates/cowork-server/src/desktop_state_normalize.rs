@@ -114,9 +114,23 @@ fn resolve_path(candidate: &str) -> PathBuf {
     normalize_lexical_path(&abs)
 }
 
-/// `isPathInsideOneOffChatsRoot`: canonical containment, root itself included.
+/// `isPathInsideOneOffChatsRoot`: strict canonical containment strictly *inside*
+/// `~/.cowork/chats` (never accepting `~/.cowork/chats` itself).
 fn is_path_inside_one_off_chats_root(target: &Path, homedir: &Path) -> bool {
-    is_inside(&get_one_off_chats_root(homedir), target)
+    let root = get_one_off_chats_root(homedir);
+    if !is_inside(&root, target) {
+        return false;
+    }
+    let canonical_root =
+        std::fs::canonicalize(&root).unwrap_or_else(|_| normalize_lexical_path(&root));
+    let canonical_target =
+        std::fs::canonicalize(target).unwrap_or_else(|_| normalize_lexical_path(target));
+    if cfg!(windows) {
+        cowork_config::windows_path_compare_key(&canonical_target)
+            != cowork_config::windows_path_compare_key(&canonical_root)
+    } else {
+        canonical_target != canonical_root
+    }
 }
 
 /// `ensureOneOffChatWorkspacePath`: creates the private directory and returns
@@ -416,7 +430,10 @@ fn normalize_workspaces(raw: Option<&Value>, homedir: &Path) -> Vec<Value> {
             record.remove("defaultPreferredChildModel");
         }
         record.remove("defaultSubAgentModel");
-        record.insert("yolo".to_owned(), json!(false));
+        record.insert(
+            "yolo".to_owned(),
+            json!(as_boolean(item.get("yolo"), false)),
+        );
         seen.insert(id);
         workspaces.push(Value::Object(record));
     }
@@ -521,7 +538,24 @@ pub fn normalize_state(raw: &Value, homedir: &Path) -> Value {
         .cloned()
         .unwrap_or_else(|| json!(0));
 
-    let mut out = Map::new();
+    let mut normalized_quick_chat = quick_chat.cloned().unwrap_or_default();
+    normalized_quick_chat.insert("iconEnabled".to_owned(), json!(icon_enabled));
+    normalized_quick_chat.insert("shortcutEnabled".to_owned(), json!(shortcut_enabled));
+    normalized_quick_chat.insert(
+        "shortcutAccelerator".to_owned(),
+        json!(shortcut_accelerator),
+    );
+    let mut normalized_desktop_settings = desktop_settings.cloned().unwrap_or_default();
+    normalized_desktop_settings
+        .insert("quickChat".to_owned(), Value::Object(normalized_quick_chat));
+    normalized_desktop_settings.insert("archivedChatsAutoDeleteDays".to_owned(), archived_days);
+
+    // Start from the incoming raw top-level object so all native desktop keys
+    // (workspaceOrder, collapsedWorkspaceIds, collapsedSidebarSections, activeWorkspaceId,
+    // activeThreadId, composerDrafts, taskCreationDraft, productAnalytics,
+    // privacyTelemetrySettings, providerState, providerUiState, onboarding, etc.) round-trip
+    // intact (`XCORE-04` / `CLI-26`).
+    let mut out = raw.clone();
     out.insert("version".to_owned(), version);
     out.insert("workspaces".to_owned(), Value::Array(workspaces));
     out.insert("threads".to_owned(), Value::Array(threads));
@@ -539,14 +573,7 @@ pub fn normalize_state(raw: &Value, homedir: &Path) -> Value {
     );
     out.insert(
         "desktopSettings".to_owned(),
-        json!({
-            "quickChat": {
-                "iconEnabled": icon_enabled,
-                "shortcutEnabled": shortcut_enabled,
-                "shortcutAccelerator": shortcut_accelerator,
-            },
-            "archivedChatsAutoDeleteDays": archived_days,
-        }),
+        Value::Object(normalized_desktop_settings),
     );
     out.insert(
         "cloudSync".to_owned(),
@@ -556,11 +583,6 @@ pub fn normalize_state(raw: &Value, homedir: &Path) -> Value {
         "desktopFeatureFlagOverrides".to_owned(),
         normalize_feature_flag_overrides(raw.get("desktopFeatureFlagOverrides")),
     );
-    for key in ["providerState", "providerUiState", "onboarding"] {
-        if let Some(v) = raw.get(key) {
-            out.insert(key.to_owned(), v.clone());
-        }
-    }
     Value::Object(out)
 }
 

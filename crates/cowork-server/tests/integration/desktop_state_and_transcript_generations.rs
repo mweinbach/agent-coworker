@@ -402,7 +402,7 @@ fn post_state_normalizes_replaces_and_returns_persisted_state() {
     assert_eq!(ws_a["path"], json!(canon_project.to_string_lossy()));
     assert_eq!(ws_a["workspaceKind"], "project");
     assert_eq!(ws_a["wsProtocol"], "jsonrpc");
-    assert_eq!(ws_a["yolo"], false);
+    assert_eq!(ws_a["yolo"], true);
     assert_eq!(ws_a["defaultEnableMcp"], true);
     assert_eq!(ws_a["defaultBackupsEnabled"], false);
     assert_eq!(
@@ -434,13 +434,17 @@ fn post_state_normalizes_replaces_and_returns_persisted_state() {
         persisted["developerMode"], false,
         "POST replaces, not merges"
     );
-    assert!(persisted.get("unknownTopLevel").is_none());
+    assert_eq!(
+        persisted["unknownTopLevel"], 42,
+        "native/unknown top-level desktop keys are preserved across normalization"
+    );
     assert_eq!(persisted["onboarding"]["done"], true);
     assert_eq!(
         persisted["desktopSettings"],
         json!({
             "quickChat": { "iconEnabled": true, "shortcutEnabled": false, "shortcutAccelerator": "Ctrl+Shift+K" },
-            "archivedChatsAutoDeleteDays": 0
+            "archivedChatsAutoDeleteDays": 0,
+            "other": 1
         })
     );
     assert_eq!(

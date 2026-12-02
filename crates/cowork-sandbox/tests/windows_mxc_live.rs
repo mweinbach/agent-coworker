@@ -136,6 +136,12 @@ fn report_host(cwd: &Path, env: &HashMap<String, String>) {
         "{tag} PATH has {} entries; not an existing directory on a drive letter: {odd_entries:?}",
         path_entries.len()
     );
+    let off_system_drive: Vec<&str> = path_entries
+        .iter()
+        .copied()
+        .filter(|entry| !entry.as_bytes()[0].eq_ignore_ascii_case(&b'C'))
+        .collect();
+    eprintln!("{tag} PATH entries not on C: {off_system_drive:?}");
 
     // Uptime, hardware and every volume, mounted on a letter or not.
     let facts = std::process::Command::new("powershell.exe")
@@ -330,29 +336,103 @@ async fn probe_first_launch_failure(
             }
         })
         .collect();
-    let mut child_probes: Vec<(&str, &Path, &HashMap<String, String>)> = vec![
-        ("fresh process, working directory moved", &exe, env),
+    // A fresh process whose environment names nothing off the temporary folder's drive is
+    // accepted, with the program file still on the other drive. The rest put one thing back at
+    // a time: `PATH` entries on the other drive, the other variables that point there, a single
+    // existing or missing folder there on `PATH`, and a workspace there.
+    let path_key = env
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case("PATH"))
+        .cloned()
+        .unwrap_or_else(|| "PATH".to_owned());
+    let home_path = home_drive_env.get(&path_key).cloned().unwrap_or_default();
+    let mut only_path_moved = env.clone();
+    only_path_moved.insert(path_key.clone(), home_path.clone());
+    let mut path_kept: HashMap<String, String> = home_drive_env.clone();
+    if let Some(full_path) = env.get(&path_key) {
+        path_kept.insert(path_key.clone(), full_path.clone());
+    }
+    let with_path_entry = |entry: &Path| {
+        let mut changed = home_drive_env.clone();
+        changed.insert(
+            path_key.clone(),
+            format!("{home_path};{}", entry.to_string_lossy()),
+        );
+        changed
+    };
+    let elsewhere = std::env::current_dir().ok();
+    let existing_elsewhere = elsewhere.as_deref().map(with_path_entry);
+    let missing_elsewhere = elsewhere
+        .as_deref()
+        .and_then(|dir| dir.ancestors().last())
+        .map(|root| with_path_entry(&root.join("cowork-mxc-probe-missing")));
+
+    let mut child_probes: Vec<(&str, &Path, &HashMap<String, String>, &Path)> = vec![
         (
-            "fresh process, working directory and environment moved",
+            "fresh process, nothing moved but the working directory",
+            &exe,
+            env,
+            &probe_ws,
+        ),
+        (
+            "fresh process, environment moved",
             &exe,
             &home_drive_env,
+            &probe_ws,
+        ),
+        (
+            "fresh process, only PATH entries moved",
+            &exe,
+            &only_path_moved,
+            &probe_ws,
+        ),
+        (
+            "fresh process, everything moved but PATH",
+            &exe,
+            &path_kept,
+            &probe_ws,
         ),
     ];
+    if let Some(changed) = &existing_elsewhere {
+        child_probes.push((
+            "fresh process, environment moved, one existing folder elsewhere on PATH",
+            &exe,
+            changed,
+            &probe_ws,
+        ));
+    }
+    if let Some(changed) = &missing_elsewhere {
+        child_probes.push((
+            "fresh process, environment moved, one missing folder elsewhere on PATH",
+            &exe,
+            changed,
+            &probe_ws,
+        ));
+    }
+    if let Some(other_ws) = &other_ws {
+        child_probes.push((
+            "fresh process, environment moved, workspace elsewhere",
+            &exe,
+            &home_drive_env,
+            other_ws,
+        ));
+    }
     match &copied {
         Ok(_) => child_probes.push((
-            "fresh process, program file moved as well",
+            "fresh process, environment and program file moved",
             &copied_exe,
             &home_drive_env,
+            &probe_ws,
         )),
         Err(err) => eprintln!("{tag} could not copy {exe:?} to {copied_exe:?}: {err}"),
     }
-    for (name, program, child_env) in child_probes {
+    for (name, program, child_env, child_ws) in child_probes {
         let out = std::process::Command::new(program)
             .args(["--ignored", "--exact", CHILD_PROBE_TEST, "--nocapture"])
             .current_dir(scratch)
             .env_clear()
             .envs(child_env)
-            .env(CHILD_PROBE_WS_ENV, &probe_ws)
+            .env(CHILD_PROBE_WS_ENV, child_ws)
             .output();
         match out {
             Ok(out) => {
@@ -365,7 +445,7 @@ async fn probe_first_launch_failure(
                     .lines()
                     .filter(|line| line.contains(CHILD_PROBE_TAG))
                     .collect();
-                eprintln!("{tag} probe {name:?} ({program:?}): {lines:?}");
+                eprintln!("{tag} probe {name:?} ({program:?}, workspace {child_ws:?}): {lines:?}");
             }
             Err(err) => eprintln!("{tag} probe {name:?} ({program:?}) did not start: {err}"),
         }

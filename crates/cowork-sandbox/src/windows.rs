@@ -36,9 +36,10 @@ const RUNTIME_READONLY_FILE_ENV_VARS: &[&str] = &[
 ];
 
 /// Non-credential subdirectories inside `~/.cowork` that sandboxed tools may read (skills,
-/// plugins, managed runtime, config). Never grants `~/.cowork` itself so `~/.cowork/auth` and
-/// `~/.cowork/mobile-pairing` stay outside the allowlist even on hosts without `deniedPaths`.
-const COWORK_HOME_READONLY_SUBDIRS: &[&str] = &["skills", "plugins", "runtime", "config"];
+/// plugins, managed runtime). Never grants `~/.cowork` itself or `~/.cowork/config` so
+/// `~/.cowork/auth`, `~/.cowork/config`, and `~/.cowork/mobile-pairing` stay outside the
+/// allowlist even on hosts without `deniedPaths`.
+const COWORK_HOME_READONLY_SUBDIRS: &[&str] = &["skills", "plugins", "runtime"];
 
 /// Options controlling Windows MXC ProcessContainer policy generation and CLI wrapping.
 #[derive(Default)]
@@ -441,10 +442,17 @@ fn build_windows_mxc_spec_with(
 
     // Collect normalized denied roots first so overlapping grants can NEVER re-expose them
     // (in BaseContainer a more-specific child grant overrides a denied parent!).
+    let identity_canon = |p: &Path| p.to_path_buf();
     let mut normalized_denied: Vec<String> = Vec::new();
     let mut seen_denied: HashSet<String> = HashSet::new();
     for denied in opts.read_denied_roots {
-        if let Some(norm) = normalize_mxc_windows_path_with(denied, canon, false) {
+        for norm in [
+            normalize_mxc_windows_path_with(denied, &identity_canon, false),
+            normalize_mxc_windows_path_with(denied, canon, false),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let key = norm.to_ascii_lowercase();
             if seen_denied.insert(key) {
                 normalized_denied.push(norm);
@@ -465,9 +473,19 @@ fn build_windows_mxc_spec_with(
     let mut protected_ro: Vec<String> = Vec::new();
     let mut seen_protected: HashSet<String> = HashSet::new();
     let mut push_protected = |p: &Path| {
-        if let Some(norm) = normalize_mxc_windows_path_with(p, canon, false) {
+        // Protect BOTH the lexical entry (e.g. `C:\work\repo\.git`, which may be a live symlink or
+        // NTFS junction that would otherwise remain `rmdir`-able under writable `C:\work\repo`)
+        // AND its canonicalized target (`C:\external\gitdir`), matching macOS Seatbelt and Linux
+        // bwrap.
+        for norm in [
+            normalize_mxc_windows_path_with(p, &identity_canon, false),
+            normalize_mxc_windows_path_with(p, canon, false),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if is_covered_by_any_win(&norm, &normalized_denied) {
-                return;
+                continue;
             }
             let key = norm.to_ascii_lowercase();
             if seen_protected.insert(key) {
@@ -557,7 +575,7 @@ fn build_windows_mxc_spec_with(
         push_general_ro(Path::new(&parent));
     }
 
-    // Non-credential Cowork home subdirectories (`~/.cowork/{skills,plugins,runtime,config}`).
+    // Non-credential Cowork home subdirectories (`~/.cowork/{skills,plugins,runtime}`).
     let sandbox_home = windows_sandbox_home_for_platform(host_env, "win32");
     for subdir in COWORK_HOME_READONLY_SUBDIRS {
         push_general_ro(&join_win_child(&sandbox_home, subdir));
@@ -2375,5 +2393,69 @@ mod tests {
             .err()
             .expect("dangling protected symlink must fail closed");
         assert!(err.contains("dangling symlink"), "{err}");
+    }
+
+    #[test]
+    fn mxc_spec_protects_lexical_and_canonical_paths_of_live_symlinked_git_and_omits_cowork_config()
+    {
+        let ws = PathBuf::from(r"C:\work\repo");
+        let external_git = PathBuf::from(r"C:\external\gitdir");
+        let host_env = HashMap::from([
+            ("USERPROFILE".to_owned(), r"C:\Users\Alice".to_owned()),
+            ("SYSTEMROOT".to_owned(), r"C:\Windows".to_owned()),
+        ]);
+        let child_env = host_env.clone();
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![ws.clone()],
+            writable_root_kinds: HashMap::new(),
+            network: false,
+        };
+        let canon = |p: &Path| -> PathBuf {
+            if p.to_string_lossy()
+                .eq_ignore_ascii_case(r"C:\work\repo\.git")
+            {
+                external_git.clone()
+            } else {
+                p.to_path_buf()
+            }
+        };
+        let spec = build_windows_mxc_spec_with(
+            &SandboxCommand::new("powershell.exe", ["-Command", "echo ok"]),
+            &policy,
+            &ws,
+            &child_env,
+            &host_env,
+            &WindowsMxcBuildOptions {
+                supports_deny_paths: true,
+                read_denied_roots: &[PathBuf::from(r"C:\Users\Alice\.cowork\config")],
+                ..Default::default()
+            },
+            &[],
+            &canon,
+        )
+        .expect("build spec");
+
+        assert!(
+            spec.protected_readonly_paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(r"C:\work\repo\.git")),
+            "lexical symlink/junction path C:\\work\\repo\\.git must be protected: {:?}",
+            spec.protected_readonly_paths
+        );
+        assert!(
+            spec.protected_readonly_paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(r"C:\external\gitdir")),
+            "canonical symlink/junction target C:\\external\\gitdir must be protected: {:?}",
+            spec.protected_readonly_paths
+        );
+        assert!(
+            !spec
+                .readonly_paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(r"C:\Users\Alice\.cowork\config")),
+            "~/.cowork/config must not be granted read-only in Windows MXC: {:?}",
+            spec.readonly_paths
+        );
     }
 }

@@ -422,9 +422,20 @@ pub fn default_credential_read_denied_roots(
     for home in &homes {
         let cowork_home = home.join(".cowork");
         push(cowork_home.join("auth"));
+        push(cowork_home.join("config"));
         push(cowork_home.join("mobile-pairing"));
     }
     push(cwd.join(".cowork").join("auth"));
+    // Cover `<project>/.cowork/auth` when `cwd` is a subdirectory or worktree inside a project.
+    let cwd_canon = canonicalize_sync(cwd);
+    for ancestor in cwd_canon.ancestors().skip(1) {
+        if homes.iter().any(|h| h == ancestor) {
+            break;
+        }
+        if ancestor.join(".cowork").exists() || ancestor.join(".git").exists() {
+            push(ancestor.join(".cowork").join("auth"));
+        }
+    }
     for home in &homes {
         for dir_name in [".ssh", ".aws", ".gnupg", ".kube", ".azure"] {
             push(home.join(dir_name));

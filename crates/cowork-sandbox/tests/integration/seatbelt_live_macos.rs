@@ -195,3 +195,62 @@ async fn live_macos_seatbelt_enforces_workspace_git_cowork_target_paths_and_netw
     assert!(!ro_probe_file.exists());
     assert_eq!(ro_res.escalation, None);
 }
+
+#[tokio::test]
+async fn live_macos_seatbelt_blocks_absent_case_variant_and_nested_metadata_creation() {
+    let _cache_guard = crate::detection_cache_lock().read().await;
+    assert!(has_seatbelt());
+
+    let (_tmp, root) = canonical_private_tmp_dir("cowork-seatbelt-ci-");
+    // Place workspace inside an ancestor `.cowork/chats/...` (one-off chat layout) to prove
+    // ancestor `.cowork` remains writable while `.GIT`/`.COWORK` inside the workspace are blocked.
+    let ws = root.join(".cowork").join("chats").join("ws");
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+
+    let runner = SandboxRunner::default();
+    let policy = SandboxPolicy::WorkspaceWrite {
+        writable_roots: vec![ws.clone()],
+        writable_root_kinds: Default::default(),
+        network: false,
+    };
+
+    // Normal writes inside the `.cowork/chats/ws` workspace succeed.
+    let ok_req = SandboxExecutionRequest::new(
+        SandboxCommand::new("/bin/bash", ["-c", "echo hi > sub/notes.txt"]),
+        policy.clone(),
+        &ws,
+    );
+    let ok_res = runner
+        .run_with_approval(
+            ok_req,
+            None,
+            None::<fn(Option<&str>) -> std::future::Ready<bool>>,
+        )
+        .await;
+    assert_eq!(ok_res.exit_code, 0, "stderr: {}", ok_res.stderr);
+
+    // Creating `.COWORK`, `.GIT`, or nested `sub/.git` / `sub/.CoWoRk` when absent must be denied.
+    for cmd_str in [
+        "mkdir .COWORK && echo '{}' > .COWORK/config.json",
+        "mkdir -p .GIT/hooks && echo '#!/bin/sh' > .GIT/hooks/pre-commit",
+        "mkdir -p sub/.git/hooks && echo '#!/bin/sh' > sub/.git/hooks/pre-commit",
+        "mkdir -p sub/.CoWoRk && echo '{}' > sub/.CoWoRk/config.json",
+    ] {
+        let req = SandboxExecutionRequest::new(
+            SandboxCommand::new("/bin/bash", ["-c", cmd_str]),
+            policy.clone(),
+            &ws,
+        );
+        let res = runner
+            .run_with_approval(
+                req,
+                None,
+                None::<fn(Option<&str>) -> std::future::Ready<bool>>,
+            )
+            .await;
+        assert_ne!(
+            res.exit_code, 0,
+            "expected Seatbelt to deny `{cmd_str}` on case-insensitive APFS"
+        );
+    }
+}

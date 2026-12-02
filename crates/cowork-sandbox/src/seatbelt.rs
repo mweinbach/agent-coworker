@@ -188,11 +188,35 @@ pub fn build_seatbelt_command_with_read_denies(
                 format!("(require-any {})", root_clauses.join(" "))
             };
 
-            let mut exclude_clauses = Vec::with_capacity(excluded_roots.len());
+            let mut exclude_clauses =
+                Vec::with_capacity(excluded_roots.len() + writable_entries.len());
             for (idx, excluded) in excluded_roots.iter().enumerate() {
                 let param = format!("WRITABLE_EXCLUDED_{idx}");
                 dir_params.push(format!("-D{param}={}", excluded.to_string_lossy()));
                 exclude_clauses.push(format!("(require-not (subpath (param \"{param}\")))"));
+            }
+            // Enforce case-insensitive `.git` / `.cowork` write denial directly in SBPL (POSIX
+            // ERE) for every directory writable root so absent `.GIT`/`.COWORK` entries on
+            // case-insensitive APFS and freshly created nested `sub/.git` directories cannot
+            // bypass `(subpath ...)` or async FSEvents delivery. Paths stay in `-D` params so
+            // zero untrusted text is ever interpolated into the SBPL source.
+            for (idx, (root, is_file)) in writable_entries.iter().enumerate() {
+                if *is_file {
+                    continue;
+                }
+                let param = format!("WRITABLE_ROOT_RE_{idx}");
+                dir_params.push(format!(
+                    "-D{param}={}",
+                    escape_seatbelt_posix_ere(root, true)
+                ));
+                let tail = if explicit_scan_set.contains(root) {
+                    "(/.*)?/(\\.[gG][iI][tT]|\\.[cC][oO][wW][oO][rR][kK])(/|$)"
+                } else {
+                    "/(\\.[gG][iI][tT]|\\.[cC][oO][wW][oO][rR][kK])(/|$)"
+                };
+                exclude_clauses.push(format!(
+                    "(require-not (regex (string-append \"^\" (param \"{param}\") \"{tail}\")))"
+                ));
             }
 
             if exclude_clauses.is_empty() {
@@ -263,6 +287,35 @@ fn push_lexical_and_canonical(
     }
 }
 
+/// Escapes a literal filesystem path for POSIX Extended Regular Expressions (macOS Seatbelt
+/// `(regex ...)`), optionally case-folding ASCII letters for case-insensitive APFS matching.
+fn escape_seatbelt_posix_ere(path: &Path, case_insensitive: bool) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = if raw.len() > 1 {
+        raw.trim_end_matches('/')
+    } else {
+        raw.as_ref()
+    };
+    let fold_case = case_insensitive && trimmed.len() <= 256;
+    let mut out = String::with_capacity(trimmed.len() * if fold_case { 4 } else { 2 });
+    for ch in trimmed.chars() {
+        match ch {
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c if fold_case && c.is_ascii_alphabetic() => {
+                out.push('[');
+                out.push(c.to_ascii_lowercase());
+                out.push(c.to_ascii_uppercase());
+                out.push(']');
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Renders `(deny file-read* file-write* (subpath ...))` for each read-denied root, binding the
 /// paths as `-DREAD_DENIED_<n>=<path>` parameters (never interpolated into the profile text).
 fn read_deny_section(read_denied_roots: &[PathBuf], dir_params: &mut Vec<String>) -> String {
@@ -281,11 +334,19 @@ fn read_deny_section(read_denied_roots: &[PathBuf], dir_params: &mut Vec<String>
     if paths.is_empty() {
         return String::new();
     }
-    let mut clauses = Vec::with_capacity(paths.len());
+    let mut clauses = Vec::with_capacity(paths.len() * 2);
     for (idx, path) in paths.iter().enumerate() {
         let param = format!("READ_DENIED_{idx}");
         dir_params.push(format!("-D{param}={}", path.to_string_lossy()));
         clauses.push(format!("(subpath (param \"{param}\"))"));
+        let re_param = format!("READ_DENIED_RE_{idx}");
+        dir_params.push(format!(
+            "-D{re_param}={}",
+            escape_seatbelt_posix_ere(path, true)
+        ));
+        clauses.push(format!(
+            "(regex (string-append \"^\" (param \"{re_param}\") \"(/|$)\"))"
+        ));
     }
     format!(
         "; deny credential paths (reads and writes)\n(deny file-read* file-write*\n  {}\n)",

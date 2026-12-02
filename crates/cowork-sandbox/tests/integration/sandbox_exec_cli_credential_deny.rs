@@ -17,6 +17,7 @@ fn default_credential_deny_set_covers_cowork_auth_pairing_and_cloud_stores() {
     let roots = default_credential_read_denied_roots(&env, "linux", &cwd);
     let mut expected: Vec<PathBuf> = vec![
         home.join(".cowork").join("auth"),
+        home.join(".cowork").join("config"),
         home.join(".cowork").join("mobile-pairing"),
         cwd.join(".cowork").join("auth"),
     ];
@@ -24,6 +25,29 @@ fn default_credential_deny_set_covers_cowork_auth_pairing_and_cloud_stores() {
         expected.push(home.join(dir));
     }
     assert_eq!(roots, expected);
+}
+
+#[test]
+fn default_credential_deny_set_covers_ancestor_project_cowork_auth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = canonicalize_sync(&tmp.path().join("home"));
+    let project = tmp.path().join("repo");
+    let subdir = project.join("packages").join("app");
+    std::fs::create_dir_all(project.join(".cowork")).unwrap();
+    std::fs::create_dir_all(&subdir).unwrap();
+    let project_canon = canonicalize_sync(&project);
+    let subdir_canon = canonicalize_sync(&subdir);
+    let env = HashMap::from([("HOME".to_owned(), home.to_string_lossy().into_owned())]);
+
+    let roots = default_credential_read_denied_roots(&env, "linux", &subdir_canon);
+    assert!(
+        roots.contains(&home.join(".cowork").join("config")),
+        "{roots:?}"
+    );
+    assert!(
+        roots.contains(&project_canon.join(".cowork").join("auth")),
+        "ancestor project .cowork/auth must be denied: {roots:?}"
+    );
 }
 
 #[test]
@@ -44,6 +68,7 @@ fn cowork_home_override_does_not_unhide_the_real_home_credentials() {
     for base in [&home, &override_home] {
         for required in [
             base.join(".cowork").join("auth"),
+            base.join(".cowork").join("config"),
             base.join(".cowork").join("mobile-pairing"),
             base.join(".ssh"),
             base.join(".aws"),

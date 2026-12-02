@@ -143,6 +143,21 @@ impl WorkspaceProtectedPathsCache {
         self.entries.lock().clear();
     }
 
+    /// Evicts cached entries covering any of `roots` so the next lookup rescans synchronously
+    /// rather than waiting for asynchronous OS watcher events (e.g. macOS FSEvents).
+    pub fn invalidate_roots(&self, roots: &[PathBuf]) {
+        if roots.is_empty() {
+            return;
+        }
+        let canon_roots: Vec<PathBuf> = roots.iter().map(|r| canonicalize_sync(r)).collect();
+        let mut guard = self.entries.lock();
+        guard.retain(|cached, _| {
+            !canon_roots.iter().any(|r| {
+                r == cached || is_lexical_inside(cached, r) || is_lexical_inside(r, cached)
+            })
+        });
+    }
+
     /// Returns all existing `.git` and `.cowork` directories and files (direct + nested) inside
     /// `roots`, populating any unseen root via `ignore::WalkBuilder` once and maintaining it
     /// incrementally via `notify`.
@@ -190,7 +205,12 @@ impl WorkspaceProtectedPathsCache {
 
             if let Some(covered_by) = covering_root {
                 self.cache_hits.fetch_add(1, Ordering::AcqRel);
-                if let Some(entry) = guard.get(&covered_by) {
+                if let Some(entry) = guard.get_mut(&covered_by) {
+                    // Synchronously revalidate existing cached candidates and direct metadata
+                    // children of `root` (O(1) non-recursive check) so newly created or deleted
+                    // `.git`/`.cowork` entries are reflected immediately even before async OS
+                    // watcher events (e.g. macOS FSEvents) arrive in `rx`.
+                    revalidate_entry_direct_and_existing(entry, &root);
                     collect_filtered_candidates(
                         &entry.candidates,
                         &root,
@@ -566,6 +586,26 @@ fn scan_protected_subpaths_parallel(root: &Path, dirs_walked: &AtomicUsize) -> B
     });
 
     found.into_inner()
+}
+
+fn revalidate_entry_direct_and_existing(entry: &mut WatchedRootEntry, query_root: &Path) {
+    // Drop cached candidates that no longer exist on disk.
+    entry
+        .candidates
+        .retain(|cand| std::fs::symlink_metadata(cand).is_ok());
+
+    // Non-recursive check of direct children of `query_root` so a freshly planted `.git`/`.cowork`
+    // (in any case) is never missed due to watcher delivery lag.
+    if let Ok(rd) = std::fs::read_dir(query_root) {
+        for item in rd.flatten() {
+            let name = item.file_name();
+            if let Some(name_str) = name.to_str()
+                && is_protected_metadata_name(name_str, true)
+            {
+                entry.candidates.insert(item.path());
+            }
+        }
+    }
 }
 
 fn collect_filtered_candidates(

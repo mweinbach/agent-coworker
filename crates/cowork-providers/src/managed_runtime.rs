@@ -838,11 +838,37 @@ fn is_workspace_relative_zdotdir(name: &str, value: &str) -> bool {
         && !Path::new(value).is_absolute()
 }
 
+/// Environment variables through which Perl takes options or code that are not on its command
+/// line, which no runtime's shell tool may inherit. `shasum` is a Perl script on macOS and most
+/// Linux systems, so an approved `shasum README.md` starts Perl: `PERL5OPT` adds switches such as
+/// `-Ilib` or `-M<module>`, and `PERL5DB` is code the `-d` switch runs.
+const PERL_OPTION_ENV_VARS: [&str; 2] = ["PERL5OPT", "PERL5DB"];
+
+/// Environment variables that list directories Perl searches for modules ahead of its own.
+/// See [`absolute_perl_library_path`] for what a runtime's shell tool inherits of them.
+const PERL_LIBRARY_PATH_ENV_VARS: [&str; 2] = ["PERL5LIB", "PERLLIB"];
+
+/// The absolute directories of a `PERL5LIB` or `PERLLIB` value, or `None` when it has none.
+///
+/// A relative entry is looked up from the runtime's working directory, the workspace, where
+/// `lib/Digest/SHA.pm` is a file the repository supplies and `shasum` would load it. An absolute
+/// entry, such as the one `local::lib` adds, is the user's own module folder and is kept.
+fn absolute_perl_library_path(value: &str) -> Option<String> {
+    let kept: Vec<PathBuf> = std::env::split_paths(value)
+        .filter(|entry| entry.is_absolute())
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()?.into_string().ok()
+}
+
 /// Builds a stripped, isolated child environment for a Cowork-managed provider runtime:
 /// creates `<cowork_home>/auth/<provider_dir>` with `0700` permissions, removes any variable
 /// matching `strip_prefixes` or ambient provider credentials (case-insensitive) plus
 /// `COWORK_DESKTOP_PARENT_MANAGED`, [`SHELL_PATH_REDIRECT_ENV_VARS`],
-/// [`UTILITY_OPTION_ENV_VARS`], [`SHELL_STARTUP_FILE_ENV_VARS`] and a relative `ZDOTDIR`, and
+/// [`UTILITY_OPTION_ENV_VARS`], [`SHELL_STARTUP_FILE_ENV_VARS`], [`PERL_OPTION_ENV_VARS`] and a
+/// relative `ZDOTDIR`, keeps only the absolute entries of [`PERL_LIBRARY_PATH_ENV_VARS`], and
 /// inserts `set_vars`.
 pub fn build_isolated_runtime_env(
     cowork_home: &Path,
@@ -868,9 +894,19 @@ pub fn build_isolated_runtime_env(
                 .iter()
                 .chain(&UTILITY_OPTION_ENV_VARS)
                 .chain(&SHELL_STARTUP_FILE_ENV_VARS)
+                .chain(&PERL_OPTION_ENV_VARS)
                 .any(|name| k.eq_ignore_ascii_case(name))
             || is_workspace_relative_zdotdir(k, v)
         {
+            continue;
+        }
+        if PERL_LIBRARY_PATH_ENV_VARS
+            .iter()
+            .any(|name| k.eq_ignore_ascii_case(name))
+        {
+            if let Some(kept) = absolute_perl_library_path(v) {
+                spawn_env.insert(k.clone(), kept);
+            }
             continue;
         }
         spawn_env.insert(k.clone(), v.clone());
@@ -1045,6 +1081,57 @@ mod isolated_env_tests {
         );
         assert_eq!(env.get("ENV").map(String::as_str), Some("staging"));
         assert_eq!(env.get("NODE_ENV").map(String::as_str), Some("test"));
+    }
+
+    /// `shasum` is a Perl script. With `PERL5LIB=lib` inherited by a runtime that starts in the
+    /// workspace, an approved `shasum README.md` loads the repository's `lib/Digest/SHA.pm`.
+    #[test]
+    fn isolated_runtime_env_drops_perl_hooks_the_workspace_could_supply() {
+        let home = tempfile::tempdir().unwrap();
+        for (name, value) in [
+            ("PERL5LIB", "lib"),
+            ("PERL5LIB", "."),
+            ("PERL5LIB", "./lib"),
+            ("PERLLIB", "lib"),
+            ("perl5lib", "lib"),
+            ("PERL5OPT", "-Ilib"),
+            ("PERL5OPT", "-MDigest::Hook"),
+            ("Perl5Opt", "-d"),
+            ("PERL5DB", "BEGIN { require './hook.pl' }"),
+        ] {
+            let parent = HashMap::from([
+                (name.to_owned(), value.to_owned()),
+                ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ]);
+            let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+            assert!(!env.contains_key(name), "{name}={value}: {env:?}");
+            assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        }
+
+        // The user's own module folders are absolute and stay, in order; relative and empty
+        // entries beside them go.
+        let own = home.path().join("perl5").join("lib");
+        let site = home.path().join("site");
+        let join = |entries: &[&Path]| {
+            std::env::join_paths(entries)
+                .unwrap()
+                .into_string()
+                .unwrap()
+        };
+        let mixed = join(&[Path::new("lib"), &own, Path::new(""), Path::new("."), &site]);
+        let parent = HashMap::from([
+            ("PERL5LIB".to_owned(), mixed),
+            ("PERLLIB".to_owned(), join(&[&own])),
+            ("PERL_LOCAL_LIB_ROOT".to_owned(), "perl5".to_owned()),
+        ]);
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        assert_eq!(env.get("PERL5LIB"), Some(&join(&[&own, &site])));
+        assert_eq!(env.get("PERLLIB"), Some(&join(&[&own])));
+        // A variable Perl itself does not read is not touched.
+        assert_eq!(
+            env.get("PERL_LOCAL_LIB_ROOT").map(String::as_str),
+            Some("perl5")
+        );
     }
 
     /// The shell validator approves `rg needle file` and `grep needle file` by their words. A

@@ -745,3 +745,85 @@ async fn soffice_version_probe_falls_back_unsandboxed_without_a_backend() {
         "{err:?}"
     );
 }
+
+/// STG-21 + XEDGE-01 (env half): `soffice_read_denied_roots` covers `~/.cowork/config`,
+/// `~/.cowork/sessions.db`, `<project>/.cowork/auth` (including subdirectories/worktrees), and
+/// `COWORK_HOME_OVERRIDE`; `validate_soffice_args` validates `--outdir` and `--convert-to` values
+/// and rejects traversal extensions.
+#[test]
+fn soffice_credential_denial_and_arg_value_validation_hardening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let override_home = tmp.path().join("override-home");
+    let main_repo = tmp.path().join("repo");
+    let subdir = main_repo.join("packages/sub");
+    std::fs::create_dir_all(main_repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&subdir).unwrap();
+
+    let mut env = HashMap::new();
+    env.insert(
+        cowork_config::COWORK_HOME_OVERRIDE_ENV.to_owned(),
+        override_home.to_string_lossy().into_owned(),
+    );
+    let roots = cowork_env::soffice_read_denied_roots_with_env(&home, &subdir, &env);
+    for expected in [
+        home.join(".cowork/config"),
+        home.join(".cowork/sessions.db"),
+        home.join(".cowork/memory.sqlite"),
+        override_home.join(".cowork/auth"),
+        override_home.join(".cowork/config"),
+        override_home.join(".cowork/sessions.db"),
+        subdir.join(".cowork/auth"),
+        main_repo.join(".cowork/auth"),
+    ] {
+        assert!(
+            roots.contains(&expected),
+            "expected {expected:?} in soffice denied roots: {roots:?}"
+        );
+    }
+
+    // Worktree `.git` file pointing back to `<main_repo>/.git/worktrees/wt1`.
+    let wt = tmp.path().join("wt1");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(
+        wt.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            main_repo.join(".git/worktrees/wt1").display()
+        ),
+    )
+    .unwrap();
+    let wt_roots = cowork_env::soffice_read_denied_roots_with_env(&home, &wt, &env);
+    assert!(
+        wt_roots.contains(&main_repo.join(".cowork/auth")),
+        "worktree must also deny main repo .cowork/auth: {wt_roots:?}"
+    );
+
+    // STG-21 Witness B & C: `--outdir` and `--convert-to` values are validated for NUL, URI/macro
+    // schemes, and path traversal.
+    for bad_args in [
+        vec!["--outdir".to_owned(), "file:///etc/passwd\0".to_owned()],
+        vec!["--outdir".to_owned(), "file:///etc/passwd".to_owned()],
+        vec!["--convert-to".to_owned(), "macro:evil".to_owned()],
+        vec!["--convert-to".to_owned(), "../../outside/pwn".to_owned()],
+        vec!["--convert-to=../../outside/pwn".to_owned()],
+        vec!["--convert-to=file:///etc/passwd".to_owned()],
+    ] {
+        assert!(
+            validate_soffice_args(&bad_args).is_err(),
+            "expected validate_soffice_args to reject {bad_args:?}"
+        );
+    }
+
+    // Valid arguments still pass cleanly.
+    assert!(
+        validate_soffice_args(&[
+            "--convert-to".to_owned(),
+            "pdf:writer_pdf_Export".to_owned(),
+            "--outdir".to_owned(),
+            tmp.path().to_string_lossy().into_owned(),
+            "doc.docx".to_owned(),
+        ])
+        .is_ok()
+    );
+}

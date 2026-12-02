@@ -543,3 +543,46 @@ echo "PARENT=${COWORK_DESKTOP_PARENT_MANAGED:-stripped}"
         }
     }
 }
+
+/// STG-20: `build_canonical_shell_env` strips sensitive secret keys even when passed via
+/// `extra_env` under `sandboxed: true`, while preserving benign caller env vars.
+#[test]
+fn sandboxed_canonical_shell_env_strips_secrets_from_extra_env() {
+    let base = HashMap::new();
+    let extra = HashMap::from([
+        ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+        ("GITHUB_TOKEN".to_owned(), "ghp_secret".to_owned()),
+        ("AWS_SECRET_ACCESS_KEY".to_owned(), "aws-secret".to_owned()),
+        ("CLIENT_SECRET".to_owned(), "cs-secret".to_owned()),
+        ("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()),
+        ("CUSTOM_TOOL_FLAG".to_owned(), "enabled".to_owned()),
+    ]);
+    let built = build_canonical_shell_env(ShellEnvOptions {
+        base_env: &base,
+        runtime: None,
+        uv_env: None,
+        extra_env: Some(&extra),
+        platform: "darwin",
+        sandboxed: true,
+        cowork_home: None,
+    });
+    for forbidden in [
+        "OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "CLIENT_SECRET",
+    ] {
+        assert!(
+            !built.contains_key(forbidden),
+            "secret extra_env key {forbidden} leaked under sandboxed=true"
+        );
+    }
+    assert_eq!(
+        built.get("PYTHONDONTWRITEBYTECODE").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        built.get("CUSTOM_TOOL_FLAG").map(String::as_str),
+        Some("enabled")
+    );
+}

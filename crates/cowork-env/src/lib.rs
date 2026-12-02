@@ -69,7 +69,8 @@ pub use shell::{
 pub use soffice::{
     LibreOfficeCapabilityDiagnostic, LibreOfficeCheckStatus, LibreOfficeSmokeResult,
     PdftoppmJobRequest, SofficeConvertRequest, SofficeConvertResult, SofficeRunner,
-    SofficeRunnerConfig, soffice_read_denied_roots, validate_pdftoppm_args, validate_soffice_args,
+    SofficeRunnerConfig, soffice_read_denied_roots, soffice_read_denied_roots_with_env,
+    validate_pdftoppm_args, validate_soffice_args,
 };
 pub use uv::{EphemeralPythonEnv, UvEnvironmentPaths, UvManagerConfig, UvPythonManager};
 

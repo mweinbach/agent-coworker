@@ -232,3 +232,55 @@ fn failed_promotion_restores_the_previous_installation() {
         .collect();
     assert!(stray.is_empty(), "stray trees {stray:?}");
 }
+
+/// STG-23: Simulates a SIGKILL right after `promote_staged_runtime` renamed `<version>` to
+/// `.replaced-<version>-<uuid>` (leaving `current.json` dangling) and verifies automatic recovery
+/// + `.staging-*` cleanup and rejection of traversal `pointer.asset`.
+#[test]
+fn crash_after_backup_rename_recovers_replaced_runtime_and_pointer_rejects_asset_traversal() {
+    let fx = Fixture::new();
+    install_v2_pack_set(&fx.full_set(), &fx.opts(false)).expect("install complete pack set");
+    let rt_root = runtime_root_dir(&fx.home);
+    let version = VERSION;
+
+    // Simulate SIGKILL between backup rename and staged promotion, plus an orphaned staging dir.
+    let backup = rt_root.join(format!(".replaced-{version}-deadbeef"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(fx.installed_dir(), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    std::fs::rename(fx.installed_dir(), &backup).unwrap();
+    let orphan_staging = rt_root.join(".staging-v2-orphaned");
+    std::fs::create_dir_all(&orphan_staging).unwrap();
+    assert!(!fx.installed_dir().exists());
+
+    // Prune recovers the missing `<version>` from `.replaced-<version>-*`.
+    cowork_env::prune_installed_runtimes(&fx.home, 2).unwrap();
+    assert!(
+        fx.installed_dir().is_dir(),
+        "interrupted .replaced backup must be restored back to <version>"
+    );
+    assert!(!backup.exists());
+    fx.assert_complete_install_intact("after crash recovery");
+
+    // Next install cleans orphaned `.staging-*` as well.
+    install_v2_pack_set(&fx.full_set(), &fx.opts(false)).expect("re-verify after recovery");
+    assert!(!orphan_staging.exists());
+
+    // STG-23 Witness B: `InstalledRuntimePointer::resolve_runtime_dir` must reject traversal asset.
+    let evil_ptr = cowork_env::InstalledRuntimePointer {
+        schema_version: 1,
+        version: version.to_owned(),
+        asset: "../../../../tmp/other".to_owned(),
+        installed_at: "2026-06-22T00:00:00Z".to_owned(),
+        confirmed_at: None,
+        runtime_dir: None,
+        installed_packs: vec!["core".to_owned()],
+    };
+    assert!(
+        evil_ptr.resolve_runtime_dir(&fx.home).is_err(),
+        "resolve_runtime_dir must reject path traversal in pointer.asset"
+    );
+}

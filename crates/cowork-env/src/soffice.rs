@@ -162,48 +162,84 @@ impl Drop for InFlightCounterGuard {
     }
 }
 
+const FORBIDDEN_SOFFICE_SCHEMES: [&str; 12] = [
+    "macro:",
+    "vnd.sun.star.script:",
+    ".uno:",
+    "slot:",
+    "service:",
+    "http://",
+    "https://",
+    "ftp://",
+    "smb://",
+    "dav://",
+    "davs://",
+    "file://",
+];
+
+fn validate_soffice_arg_token(raw: &str, idx: usize) -> Result<()> {
+    if raw.contains('\0') {
+        return Err(EnvError::SofficeForbiddenFlag(format!(
+            "NUL byte in argument at index {idx}"
+        )));
+    }
+    let arg = raw.trim();
+    if arg.is_empty() {
+        return Err(EnvError::SofficeForbiddenFlag(format!(
+            "Empty argument at index {idx}"
+        )));
+    }
+    let lower = arg.to_ascii_lowercase();
+    for scheme in FORBIDDEN_SOFFICE_SCHEMES {
+        if lower.starts_with(scheme) || lower.contains(&format!("={scheme}")) {
+            return Err(EnvError::SofficeForbiddenFlag(format!(
+                "Forbidden URI/macro scheme in argument {arg:?}"
+            )));
+        }
+    }
+    if lower.starts_with("-env:") || lower.starts_with("--env:") {
+        return Err(EnvError::SofficeForbiddenFlag(format!(
+            "Caller -env: overrides are forbidden ({arg:?})"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a `--convert-to` value (`<ext>` or `<ext>:<filter>`), ensuring `<ext>` is a safe
+/// single filename extension without path separators, traversal segments, or control chars.
+fn validate_convert_to_value(raw: &str) -> Result<()> {
+    validate_soffice_arg_token(raw, 0)?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('-') {
+        return Err(EnvError::SofficeForbiddenFlag(format!(
+            "Invalid --convert-to format {raw:?}"
+        )));
+    }
+    let ext = trimmed.split(':').next().unwrap_or("").trim();
+    if ext.is_empty()
+        || ext.starts_with('.')
+        || ext.contains("..")
+        || ext.contains('/')
+        || ext.contains('\\')
+        || !ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(EnvError::SofficeForbiddenFlag(format!(
+            "Invalid --convert-to target extension {raw:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Strictly validates caller-supplied `soffice` arguments before spawn, rejecting interactive UI,
 /// macro/script execution, printing, remote URLs, and `-env:UserInstallation` overrides.
 pub fn validate_soffice_args(args: &[String]) -> Result<()> {
     let mut idx = 0usize;
     while idx < args.len() {
+        validate_soffice_arg_token(&args[idx], idx)?;
         let arg = args[idx].trim();
-        if arg.is_empty() || arg.contains('\0') {
-            return Err(EnvError::SofficeForbiddenFlag(format!(
-                "Empty or NUL argument at index {idx}"
-            )));
-        }
-
         let lower = arg.to_ascii_lowercase();
-
-        // Reject macro / script / UNO / remote URL schemes anywhere in positional or flag args.
-        for scheme in [
-            "macro:",
-            "vnd.sun.star.script:",
-            ".uno:",
-            "slot:",
-            "service:",
-            "http://",
-            "https://",
-            "ftp://",
-            "smb://",
-            "dav://",
-            "davs://",
-            "file://",
-        ] {
-            if lower.starts_with(scheme) || lower.contains(&format!("={scheme}")) {
-                return Err(EnvError::SofficeForbiddenFlag(format!(
-                    "Forbidden URI/macro scheme in argument {arg:?}"
-                )));
-            }
-        }
-
-        // Reject caller attempts to override isolated `-env:UserInstallation`.
-        if lower.starts_with("-env:") || lower.starts_with("--env:") {
-            return Err(EnvError::SofficeForbiddenFlag(format!(
-                "Caller -env: overrides are forbidden ({arg:?})"
-            )));
-        }
 
         if arg.starts_with('-') {
             match lower.as_str() {
@@ -227,14 +263,25 @@ pub fn validate_soffice_args(args: &[String]) -> Result<()> {
                             "Flag {arg} requires a value"
                         )));
                     };
-                    if val.trim().is_empty() || val.starts_with('-') {
+                    validate_soffice_arg_token(val, idx + 1)?;
+                    if val.trim().starts_with('-') {
                         return Err(EnvError::SofficeForbiddenFlag(format!(
                             "Invalid value {val:?} for {arg}"
                         )));
                     }
+                    if lower == "--convert-to" {
+                        validate_convert_to_value(val)?;
+                    }
                     idx += 2;
                 }
-                _ if lower.starts_with("--infilter=") || lower.starts_with("--convert-to=") => {
+                _ if lower.starts_with("--infilter=") => {
+                    let val = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
+                    validate_soffice_arg_token(val, idx)?;
+                    idx += 1;
+                }
+                _ if lower.starts_with("--convert-to=") => {
+                    let val = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
+                    validate_convert_to_value(val)?;
                     idx += 1;
                 }
                 _ => {
@@ -443,20 +490,110 @@ pub struct SofficeRunner {
     homedir: PathBuf,
 }
 
-/// Credential directories hidden from sandboxed LibreOffice / `pdftoppm` runs, so a crafted
-/// document using linked sections, frames, or `file://` inclusions cannot render their contents
-/// into a preview: provider/MCP credentials (`~/.cowork/auth`, `<cwd>/.cowork/auth`), the mobile
-/// pairing identity (`~/.cowork/mobile-pairing`), and the well-known SSH/cloud credential stores
-/// under `$HOME`. Mirrors `cowork_tools::protected_credential_roots` (the `bash` read-deny set).
-pub fn soffice_read_denied_roots(homedir: &Path, cwd: &Path) -> Vec<PathBuf> {
-    let cowork_home = homedir.join(".cowork");
-    let mut roots = vec![
-        cowork_home.join("auth"),
-        cowork_home.join("mobile-pairing"),
-        cwd.join(".cowork").join("auth"),
-    ];
+fn push_unique_path(roots: &mut Vec<PathBuf>, path: PathBuf) {
+    if !roots.contains(&path) {
+        roots.push(path);
+    }
+}
+
+fn append_cowork_home_denied_roots(roots: &mut Vec<PathBuf>, home: &Path) {
+    let cowork_home = home.join(".cowork");
+    for rel in [
+        "auth",
+        "config",
+        "mobile-pairing",
+        "sessions.db",
+        "sessions.db-wal",
+        "sessions.db-shm",
+        "memory.sqlite",
+        "memory.sqlite-wal",
+        "memory.sqlite-shm",
+    ] {
+        push_unique_path(roots, cowork_home.join(rel));
+    }
     for dir_name in [".ssh", ".aws", ".gnupg", ".kube", ".azure"] {
-        roots.push(homedir.join(dir_name));
+        push_unique_path(roots, home.join(dir_name));
+    }
+}
+
+/// Discovers the enclosing git project root (handling both subdirectories and git worktrees
+/// whose `.git` file points at `<main-repo>/.git/worktrees/<name>`).
+fn discover_project_roots(cwd: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut cur = Some(cwd);
+    let mut depth = 0usize;
+    while let Some(dir) = cur {
+        if depth > 64 {
+            break;
+        }
+        depth += 1;
+        let git_entry = dir.join(".git");
+        if git_entry.is_dir() {
+            push_unique_path(&mut found, dir.to_path_buf());
+            break;
+        }
+        if git_entry.is_file() {
+            push_unique_path(&mut found, dir.to_path_buf());
+            if let Ok(raw) = std::fs::read_to_string(&git_entry)
+                && let Some(gitdir_raw) = raw
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("gitdir:"))
+                    .map(str::trim)
+            {
+                let gitdir = if Path::new(gitdir_raw).is_absolute() {
+                    PathBuf::from(gitdir_raw)
+                } else {
+                    dir.join(gitdir_raw)
+                };
+                // `<main>/.git/worktrees/<name>` -> parent of `.git` is `<main>`.
+                if let Some(worktrees_dir) = gitdir.parent()
+                    && worktrees_dir.file_name().and_then(|n| n.to_str()) == Some("worktrees")
+                    && let Some(main_git_dir) = worktrees_dir.parent()
+                    && let Some(main_repo) = main_git_dir.parent()
+                {
+                    push_unique_path(&mut found, main_repo.to_path_buf());
+                }
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    found
+}
+
+/// Credential directories and sensitive stores hidden from sandboxed LibreOffice / `pdftoppm` runs,
+/// so a crafted document using linked sections, frames, or `file://` inclusions cannot render their
+/// contents into a preview: `~/.cowork/{auth,config,mobile-pairing,sessions.db,memory.sqlite}`,
+/// `<cwd>/.cowork/auth`, `<project>/.cowork/auth`, `COWORK_HOME_OVERRIDE` equivalents, and the
+/// well-known SSH/cloud credential stores under `$HOME`.
+pub fn soffice_read_denied_roots(homedir: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let mut env = HashMap::new();
+    if let Ok(val) = std::env::var(cowork_config::COWORK_HOME_OVERRIDE_ENV)
+        && !val.trim().is_empty()
+    {
+        env.insert(cowork_config::COWORK_HOME_OVERRIDE_ENV.to_owned(), val);
+    }
+    soffice_read_denied_roots_with_env(homedir, cwd, &env)
+}
+
+/// Variant of [`soffice_read_denied_roots`] that also honors `COWORK_HOME_OVERRIDE` from `env`.
+pub fn soffice_read_denied_roots_with_env(
+    homedir: &Path,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    append_cowork_home_denied_roots(&mut roots, homedir);
+    if let Some(override_home) = env
+        .get(cowork_config::COWORK_HOME_OVERRIDE_ENV)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        append_cowork_home_denied_roots(&mut roots, Path::new(override_home));
+    }
+    push_unique_path(&mut roots, cwd.join(".cowork").join("auth"));
+    for project_root in discover_project_roots(cwd) {
+        push_unique_path(&mut roots, project_root.join(".cowork").join("auth"));
     }
     roots
 }
@@ -511,12 +648,7 @@ impl SofficeRunner {
         req: SofficeConvertRequest,
     ) -> Result<SofficeConvertResult> {
         let soffice_bin = resolve_managed_soffice(&req.env)?;
-        if req.convert_to.trim().is_empty() || req.convert_to.starts_with('-') {
-            return Err(EnvError::SofficeForbiddenFlag(format!(
-                "Invalid --convert-to format {:?}",
-                req.convert_to
-            )));
-        }
+        validate_convert_to_value(&req.convert_to)?;
 
         let canonical_input = canonicalize_sync(&req.input_path);
         if !canonical_input.is_file() {
@@ -588,11 +720,13 @@ impl SofficeRunner {
         sreq.yolo = false;
         sreq.require_backend = true;
         sreq.timeout = Some(timeout);
+        let read_denied_roots =
+            soffice_read_denied_roots_with_env(&self.homedir, &req.cwd, &req.env);
         sreq.env_source = Some(req.env);
         sreq.child_env_source = Some(child_env.clone());
         sreq.extra_env = child_env;
         sreq.read_allowed_roots = vec![canonical_input.clone()];
-        sreq.read_denied_roots = soffice_read_denied_roots(&self.homedir, &req.cwd);
+        sreq.read_denied_roots = read_denied_roots;
 
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -650,7 +784,17 @@ impl SofficeRunner {
             .and_then(|s| s.to_str())
             .unwrap_or("output");
         let expected_out = canonical_outdir.join(format!("{stem}.{target_ext}"));
-        if !expected_out.is_file() {
+        if expected_out.parent() != Some(canonical_outdir.as_path())
+            || !cowork_config::is_inside(&canonical_outdir, &expected_out)
+        {
+            return Err(EnvError::SofficeForbiddenFlag(format!(
+                "Converted output path escapes output directory: {}",
+                expected_out.display()
+            )));
+        }
+        let is_regular_out = std::fs::symlink_metadata(&expected_out)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+        if !is_regular_out {
             return Err(EnvError::SofficeFailed(format!(
                 "LibreOffice completed with exit 0 but did not produce {}",
                 expected_out.display()
@@ -713,11 +857,13 @@ impl SofficeRunner {
         sreq.yolo = false;
         sreq.require_backend = true;
         sreq.timeout = Some(timeout);
+        let read_denied_roots =
+            soffice_read_denied_roots_with_env(&self.homedir, &req.cwd, &req.env);
         sreq.env_source = Some(req.env);
         sreq.child_env_source = Some(child_env.clone());
         sreq.extra_env = child_env;
         sreq.read_allowed_roots = vec![canonical_pdf.clone()];
-        sreq.read_denied_roots = soffice_read_denied_roots(&self.homedir, &req.cwd);
+        sreq.read_denied_roots = read_denied_roots;
 
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -956,7 +1102,7 @@ impl SofficeRunner {
         req.env_source = Some(env.clone());
         req.child_env_source = Some(child_env.clone());
         req.extra_env = child_env;
-        req.read_denied_roots = soffice_read_denied_roots(&self.homedir, cwd);
+        req.read_denied_roots = soffice_read_denied_roots_with_env(&self.homedir, cwd, env);
 
         // `require_backend = false`: this fixed `--headless --version` probe (TS runs it
         // unsandboxed) may fall back to running unsandboxed on hosts without an enforcing OS

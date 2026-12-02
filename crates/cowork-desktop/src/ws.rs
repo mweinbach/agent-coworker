@@ -289,6 +289,7 @@ async fn ws_manager_loop(
     wake: EventWake,
 ) {
     let mut actors: HashMap<String, mpsc::UnboundedSender<WorkspaceActorMsg>> = HashMap::new();
+    let mut next_epoch: u64 = 1;
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -300,12 +301,15 @@ async fn ws_manager_loop(
                 if let Some(prev) = actors.remove(&workspace_id) {
                     let _ = prev.send(WorkspaceActorMsg::Disconnect);
                 }
+                let epoch = next_epoch;
+                next_epoch = next_epoch.saturating_add(1);
                 let (actor_tx, actor_rx) = mpsc::unbounded_channel();
                 actors.insert(workspace_id.clone(), actor_tx);
                 let tx = event_tx.clone();
                 let wk = wake.clone();
                 tokio::spawn(workspace_connection_actor(
                     workspace_id,
+                    epoch,
                     ws_url,
                     browser_access_token,
                     actor_rx,
@@ -317,11 +321,14 @@ async fn ws_manager_loop(
                 if let Some(prev) = actors.remove(&workspace_id) {
                     let _ = prev.send(WorkspaceActorMsg::Disconnect);
                 } else {
+                    let epoch = next_epoch;
+                    next_epoch = next_epoch.saturating_add(1);
                     emit_event(
                         &event_tx,
                         &wake,
                         StoreEvent::WsStateChanged {
                             workspace_id,
+                            epoch,
                             state: WsConnectionState::Disconnected,
                         },
                     );
@@ -461,6 +468,7 @@ fn id_key(id: &JsonRpcLiteId) -> String {
 
 async fn workspace_connection_actor(
     workspace_id: String,
+    epoch: u64,
     ws_url: String,
     browser_access_token: Option<String>,
     mut msg_rx: mpsc::UnboundedReceiver<WorkspaceActorMsg>,
@@ -484,6 +492,7 @@ async fn workspace_connection_actor(
                     &waker,
                     StoreEvent::WsStateChanged {
                         workspace_id: workspace_id.clone(),
+                        epoch,
                         state: WsConnectionState::Failed { reason },
                     },
                 );
@@ -497,32 +506,39 @@ async fn workspace_connection_actor(
             &waker,
             StoreEvent::WsStateChanged {
                 workspace_id: workspace_id.clone(),
+                epoch,
                 state: WsConnectionState::Connecting,
             },
         );
 
-        let connect_res = tokio::select! {
-            biased;
-            msg = msg_rx.recv() => {
-                match msg {
-                    Some(WorkspaceActorMsg::Disconnect) | None => {
-                        stopped_intentionally = true;
-                        break;
-                    }
-                    Some(other) => {
-                        handle_offline_msg(other, &mut queued, &event_tx, &waker, &workspace_id);
-                        continue;
+        let connect_fut = timeout(OPEN_TIMEOUT, connect_async(request));
+        tokio::pin!(connect_fut);
+        let connect_res = loop {
+            tokio::select! {
+                biased;
+                msg = msg_rx.recv() => {
+                    match msg {
+                        Some(WorkspaceActorMsg::Disconnect) | None => {
+                            stopped_intentionally = true;
+                            break None;
+                        }
+                        Some(other) => {
+                            handle_offline_msg(other, &mut queued, &event_tx, &waker, &workspace_id);
+                        }
                     }
                 }
+                res = &mut connect_fut => break Some(res),
             }
-            res = timeout(OPEN_TIMEOUT, connect_async(request)) => res,
+        };
+        let Some(connect_res) = connect_res else {
+            break;
         };
 
         let mut ws_stream = match connect_res {
             Ok(Ok((stream, _resp))) => stream,
             Ok(Err(err)) => {
                 let reason = format!("WebSocket connection failed: {err}");
-                if should_stop_on_reconnect(
+                match wait_for_reconnect(
                     &mut reconnect_attempt,
                     reason,
                     &mut queued,
@@ -530,16 +546,21 @@ async fn workspace_connection_actor(
                     &event_tx,
                     &waker,
                     &workspace_id,
+                    epoch,
                 )
                 .await
                 {
-                    break;
+                    ReconnectWaitOutcome::Retry => continue,
+                    ReconnectWaitOutcome::Exhausted => break,
+                    ReconnectWaitOutcome::DisconnectedByClient => {
+                        stopped_intentionally = true;
+                        break;
+                    }
                 }
-                continue;
             }
             Err(_) => {
                 let reason = "WebSocket open timed out".to_string();
-                if should_stop_on_reconnect(
+                match wait_for_reconnect(
                     &mut reconnect_attempt,
                     reason,
                     &mut queued,
@@ -547,12 +568,17 @@ async fn workspace_connection_actor(
                     &event_tx,
                     &waker,
                     &workspace_id,
+                    epoch,
                 )
                 .await
                 {
-                    break;
+                    ReconnectWaitOutcome::Retry => continue,
+                    ReconnectWaitOutcome::Exhausted => break,
+                    ReconnectWaitOutcome::DisconnectedByClient => {
+                        stopped_intentionally = true;
+                        break;
+                    }
                 }
-                continue;
             }
         };
 
@@ -561,6 +587,7 @@ async fn workspace_connection_actor(
             &waker,
             StoreEvent::WsStateChanged {
                 workspace_id: workspace_id.clone(),
+                epoch,
                 state: WsConnectionState::Handshaking,
             },
         );
@@ -584,7 +611,7 @@ async fn workspace_connection_actor(
             }
             HandshakeOutcome::Failed(reason) => {
                 let _ = ws_stream.close(None).await;
-                if should_stop_on_reconnect(
+                match wait_for_reconnect(
                     &mut reconnect_attempt,
                     reason,
                     &mut queued,
@@ -592,12 +619,17 @@ async fn workspace_connection_actor(
                     &event_tx,
                     &waker,
                     &workspace_id,
+                    epoch,
                 )
                 .await
                 {
-                    break;
+                    ReconnectWaitOutcome::Retry => continue,
+                    ReconnectWaitOutcome::Exhausted => break,
+                    ReconnectWaitOutcome::DisconnectedByClient => {
+                        stopped_intentionally = true;
+                        break;
+                    }
                 }
-                continue;
             }
         };
 
@@ -607,6 +639,7 @@ async fn workspace_connection_actor(
             &waker,
             StoreEvent::WsStateChanged {
                 workspace_id: workspace_id.clone(),
+                epoch,
                 state: WsConnectionState::Connected,
             },
         );
@@ -615,6 +648,7 @@ async fn workspace_connection_actor(
             &waker,
             StoreEvent::WsInitialized {
                 workspace_id: workspace_id.clone(),
+                epoch,
                 result: Box::new(init_result),
             },
         );
@@ -635,7 +669,7 @@ async fn workspace_connection_actor(
                 break;
             }
             SessionEnd::TransportLost(reason) => {
-                if should_stop_on_reconnect(
+                match wait_for_reconnect(
                     &mut reconnect_attempt,
                     reason,
                     &mut queued,
@@ -643,10 +677,16 @@ async fn workspace_connection_actor(
                     &event_tx,
                     &waker,
                     &workspace_id,
+                    epoch,
                 )
                 .await
                 {
-                    break;
+                    ReconnectWaitOutcome::Retry => continue,
+                    ReconnectWaitOutcome::Exhausted => break,
+                    ReconnectWaitOutcome::DisconnectedByClient => {
+                        stopped_intentionally = true;
+                        break;
+                    }
                 }
             }
         }
@@ -665,6 +705,7 @@ async fn workspace_connection_actor(
             &waker,
             StoreEvent::WsStateChanged {
                 workspace_id,
+                epoch,
                 state: WsConnectionState::Disconnected,
             },
         );
@@ -1301,7 +1342,14 @@ fn drain_queued_errors(
     }
 }
 
-async fn should_stop_on_reconnect(
+enum ReconnectWaitOutcome {
+    Retry,
+    Exhausted,
+    DisconnectedByClient,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_reconnect(
     reconnect_attempt: &mut u32,
     reason: String,
     queued: &mut VecDeque<QueuedRequest>,
@@ -1309,7 +1357,8 @@ async fn should_stop_on_reconnect(
     event_tx: &mpsc::UnboundedSender<StoreEvent>,
     waker: &EventWake,
     workspace_id: &str,
-) -> bool {
+    epoch: u64,
+) -> ReconnectWaitOutcome {
     *reconnect_attempt = reconnect_attempt.saturating_add(1);
     if *reconnect_attempt > MAX_RECONNECT_ATTEMPTS {
         emit_event(
@@ -1317,6 +1366,7 @@ async fn should_stop_on_reconnect(
             waker,
             StoreEvent::WsStateChanged {
                 workspace_id: workspace_id.to_string(),
+                epoch,
                 state: WsConnectionState::Exhausted { reason },
             },
         );
@@ -1327,7 +1377,7 @@ async fn should_stop_on_reconnect(
             workspace_id,
             "WebSocket reconnect limit reached",
         );
-        return true;
+        return ReconnectWaitOutcome::Exhausted;
     }
 
     let delay_ms = reconnect_delay_ms(*reconnect_attempt);
@@ -1336,6 +1386,7 @@ async fn should_stop_on_reconnect(
         waker,
         StoreEvent::WsStateChanged {
             workspace_id: workspace_id.to_string(),
+            epoch,
             state: WsConnectionState::Reconnecting {
                 attempt: *reconnect_attempt,
                 max_attempts: MAX_RECONNECT_ATTEMPTS,
@@ -1352,11 +1403,13 @@ async fn should_stop_on_reconnect(
             biased;
             msg = msg_rx.recv() => {
                 match msg {
-                    Some(WorkspaceActorMsg::Disconnect) | None => return true,
+                    Some(WorkspaceActorMsg::Disconnect) | None => {
+                        return ReconnectWaitOutcome::DisconnectedByClient;
+                    }
                     Some(other) => handle_offline_msg(other, queued, event_tx, waker, workspace_id),
                 }
             }
-            _ = &mut sleep_fut => return false,
+            _ = &mut sleep_fut => return ReconnectWaitOutcome::Retry,
         }
     }
 }
@@ -1557,5 +1610,208 @@ mod tests {
     fn backoff_is_bounded_at_30s() {
         assert!(reconnect_delay_ms(1) >= 500 && reconnect_delay_ms(1) < 700);
         assert!(reconnect_delay_ms(20) <= MAX_RECONNECT_DELAY_MS);
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn outbound_messages_during_connecting_do_not_restart_handshake() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ws_url = format!("ws://127.0.0.1:{}/ws", addr.port());
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_server = Arc::clone(&accepts);
+
+            let server = tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    accepts_server.fetch_add(1, Ordering::SeqCst);
+                    // Hold TCP open briefly before WebSocket upgrade so outbound requests arrive
+                    // strictly while the client actor is in `WsConnectionState::Connecting`.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let mut ws = accept_hdr_async(stream, |req: &Request, mut resp: Response| {
+                        if let Some(proto) = req.headers().get("sec-websocket-protocol")
+                            && proto == SUBPROTOCOL
+                        {
+                            resp.headers_mut().insert(
+                                "Sec-WebSocket-Protocol",
+                                HeaderValue::from_static(SUBPROTOCOL),
+                            );
+                        }
+                        Ok(resp)
+                    })
+                    .await
+                    .unwrap();
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let v: Value = serde_json::from_str(&text).unwrap();
+                        let method = v.get("method").and_then(Value::as_str).unwrap_or_default();
+                        let id = v.get("id").cloned();
+                        if method == "initialize"
+                            && let Some(id) = id
+                        {
+                            let init_res = InitializeResult {
+                                protocol_version: "1.0".to_string(),
+                                server_info: ServerInfo {
+                                    name: "cowork-server".to_string(),
+                                    subprotocol: Some(SUBPROTOCOL.to_string()),
+                                },
+                                capabilities: NegotiatedServerCapabilities {
+                                    experimental_api: true,
+                                    tool_retry_lineage: Some(true),
+                                },
+                                transport: TransportDescriptor {
+                                    transport_type: "websocket".to_string(),
+                                    protocol_mode: "jsonrpc".to_string(),
+                                },
+                            };
+                            let resp = json!({ "id": id, "result": init_res });
+                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                        } else if method == "thread/list"
+                            && let Some(id) = id
+                        {
+                            let resp = json!({ "id": id, "result": { "data": [] } });
+                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let cmd_tx = spawn_ws_manager(event_tx, None);
+
+            cmd_tx
+                .send(WsCommand::ConnectWorkspace {
+                    workspace_id: "ws-connect".to_string(),
+                    ws_url,
+                    browser_access_token: None,
+                })
+                .unwrap();
+
+            // Wait until the actor enters `Connecting`.
+            let first = timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                first,
+                StoreEvent::WsStateChanged {
+                    state: WsConnectionState::Connecting,
+                    ..
+                }
+            ));
+
+            // Send multiple outbound messages while `connect_async` is still pending.
+            for req_id in [101_u64, 102, 103] {
+                cmd_tx
+                    .send(WsCommand::SendRequest {
+                        workspace_id: "ws-connect".to_string(),
+                        request_id: req_id,
+                        method: "thread/list".to_string(),
+                        params: json!({}),
+                        timeout_ms: Some(5000),
+                        retry_on_disconnect: true,
+                    })
+                    .unwrap();
+            }
+
+            let mut extra_connecting = 0usize;
+            let mut saw_response = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && !saw_response {
+                if let Ok(Some(ev)) = timeout(Duration::from_secs(2), event_rx.recv()).await {
+                    match ev {
+                        StoreEvent::WsStateChanged {
+                            state: WsConnectionState::Connecting,
+                            ..
+                        } => extra_connecting += 1,
+                        StoreEvent::WsResponse {
+                            request_id: 101,
+                            result: Ok(_),
+                            ..
+                        } => saw_response = true,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(saw_response, "queued request must complete after connect");
+            assert_eq!(
+                extra_connecting, 0,
+                "outbound requests during Connecting must not restart connect_async"
+            );
+            assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+            cmd_tx.send(WsCommand::Shutdown).unwrap();
+            let _ = server.await;
+        });
+    }
+
+    #[test]
+    fn disconnect_during_reconnect_backoff_transitions_to_disconnected() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Bind and immediately drop a TCP listener so connecting fails fast into Reconnecting.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let cmd_tx = spawn_ws_manager(event_tx, None);
+
+            cmd_tx
+                .send(WsCommand::ConnectWorkspace {
+                    workspace_id: "ws-backoff".to_string(),
+                    ws_url: format!("ws://127.0.0.1:{port}/ws"),
+                    browser_access_token: None,
+                })
+                .unwrap();
+
+            let mut saw_reconnecting = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && !saw_reconnecting {
+                if let Ok(Some(StoreEvent::WsStateChanged {
+                    state: WsConnectionState::Reconnecting { .. },
+                    ..
+                })) = timeout(Duration::from_secs(2), event_rx.recv()).await
+                {
+                    saw_reconnecting = true;
+                }
+            }
+            assert!(saw_reconnecting, "expected actor to enter Reconnecting");
+
+            cmd_tx
+                .send(WsCommand::DisconnectWorkspace {
+                    workspace_id: "ws-backoff".to_string(),
+                })
+                .unwrap();
+
+            let mut saw_disconnected = false;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && !saw_disconnected {
+                if let Ok(Some(StoreEvent::WsStateChanged {
+                    state: WsConnectionState::Disconnected,
+                    ..
+                })) = timeout(Duration::from_millis(500), event_rx.recv()).await
+                {
+                    saw_disconnected = true;
+                }
+            }
+            assert!(
+                saw_disconnected,
+                "DisconnectWorkspace during reconnect backoff must emit Disconnected"
+            );
+
+            cmd_tx.send(WsCommand::Shutdown).unwrap();
+        });
     }
 }

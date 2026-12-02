@@ -845,10 +845,12 @@ pub enum StoreEvent {
     },
     WsStateChanged {
         workspace_id: String,
+        epoch: u64,
         state: WsConnectionState,
     },
     WsInitialized {
         workspace_id: String,
+        epoch: u64,
         result: Box<InitializeResult>,
     },
     WsNotification {

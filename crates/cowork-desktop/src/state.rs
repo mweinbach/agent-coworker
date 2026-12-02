@@ -788,6 +788,10 @@ pub struct ThreadRuntime {
     pub last_error: Option<String>,
     #[serde(default)]
     pub last_event_seq: u64,
+    #[serde(skip)]
+    pub snapshot_required: bool,
+    #[serde(skip)]
+    pub stale_snapshot_retries: u8,
 }
 
 impl PartialEq for ThreadRuntime {
@@ -1963,6 +1967,7 @@ pub struct AppState {
     pub landing_workspace_id: Option<String>,
     pub workspace_runtime_by_id: HashMap<String, WorkspaceRuntime>,
     pub workspace_socket_by_id: HashMap<String, WsConnectionState>,
+    pub workspace_ws_epoch_by_id: HashMap<String, u64>,
     pub workspace_creation_preflight: Option<CreationPreflightResult>,
     pub threads: Vec<ThreadRecord>,
     pub thread_sections: Vec<ThreadSection>,
@@ -2147,6 +2152,7 @@ impl Default for AppState {
             landing_workspace_id: None,
             workspace_runtime_by_id: HashMap::new(),
             workspace_socket_by_id: HashMap::new(),
+            workspace_ws_epoch_by_id: HashMap::new(),
             workspace_creation_preflight: None,
             threads: Vec::new(),
             thread_sections: Vec::new(),
@@ -3670,6 +3676,7 @@ impl AppState {
             rt.last_turn_usage = None;
             rt.streaming = false;
             rt.active_turn_id = None;
+            rt.last_event_seq = 0;
             rt.hydrated = true;
             rt.hydrating = false;
             rt.transcript_only = true;
@@ -4831,8 +4838,19 @@ impl AppState {
             }
             StoreEvent::WsStateChanged {
                 workspace_id,
+                epoch,
                 state,
             } => {
+                let current_epoch = self
+                    .workspace_ws_epoch_by_id
+                    .get(&workspace_id)
+                    .copied()
+                    .unwrap_or(0);
+                if epoch < current_epoch {
+                    return false;
+                }
+                self.workspace_ws_epoch_by_id
+                    .insert(workspace_id.clone(), epoch);
                 if !matches!(state, WsConnectionState::Connected) {
                     self.subscribed_threads_by_workspace.remove(&workspace_id);
                     let stale_resume_ids: Vec<u64> = self
@@ -4888,8 +4906,19 @@ impl AppState {
             }
             StoreEvent::WsInitialized {
                 workspace_id,
+                epoch,
                 result,
             } => {
+                let current_epoch = self
+                    .workspace_ws_epoch_by_id
+                    .get(&workspace_id)
+                    .copied()
+                    .unwrap_or(0);
+                if epoch < current_epoch {
+                    return false;
+                }
+                self.workspace_ws_epoch_by_id
+                    .insert(workspace_id.clone(), epoch);
                 self.apply_ws_initialized(&workspace_id, *result);
             }
             StoreEvent::WsNotification {
@@ -4905,6 +4934,7 @@ impl AppState {
                     .and_then(Value::as_str)
                     .is_some_and(|tid| {
                         self.nav.current().active_thread_id.as_deref() != Some(tid)
+                            && self.thread_window_target.as_deref() != Some(tid)
                             && self.agent_viewer.as_ref().is_none_or(|v| v.agent_id != tid)
                             && self
                                 .thread_runtime_by_id
@@ -5887,25 +5917,39 @@ impl AppState {
     /// Pins this popout window to its target chat without changing Main's navigation.
     pub fn bind_thread_window_if_needed(&mut self) -> bool {
         let Some(thread_id) = self.thread_window_target.clone() else {
-            return false;
+            let had_binding = self.thread_window_bound_thread_id.is_some()
+                || self.thread_window_bind_pending
+                || self.nav.current().active_thread_id.is_some();
+            if had_binding {
+                self.thread_window_bound_thread_id = None;
+                self.thread_window_bind_pending = false;
+                self.nav = NavigationHistory::new(NavigationSnapshot::default());
+                self.chat_ui.cancel_subagents_open = false;
+                self.chat_ui.cancel_subagents_thread_id = None;
+            }
+            return had_binding;
+        };
+        let Some(thread) = self.threads.iter().find(|thread| thread.id == thread_id) else {
+            self.thread_window_target = None;
+            self.thread_window_bound_thread_id = None;
+            self.thread_window_bind_pending = false;
+            self.nav = NavigationHistory::new(NavigationSnapshot::default());
+            self.chat_ui.cancel_subagents_open = false;
+            self.chat_ui.cancel_subagents_thread_id = None;
+            return true;
         };
         if self.thread_window_bound_thread_id.as_deref() == Some(thread_id.as_str())
+            && self.nav.current().active_thread_id.as_deref() == Some(thread_id.as_str())
             && !self.thread_window_bind_pending
         {
             return false;
         }
-        let Some(thread) = self.threads.iter().find(|thread| thread.id == thread_id) else {
-            self.thread_window_bound_thread_id = Some(thread_id);
-            self.thread_window_bind_pending = false;
-            return true;
-        };
         let snapshot = NavigationSnapshot {
             view: ViewId::Chat,
             active_thread_id: Some(thread_id.clone()),
             ..NavigationSnapshot::default()
         };
         self.nav = NavigationHistory::new(snapshot);
-        self.active_workspace_id = Some(thread.effective_project_id().to_string());
         // A retargeted window must not carry the previous chat's text into this chat's composer.
         let draft_text = self
             .composer_drafts
@@ -6003,6 +6047,23 @@ impl AppState {
     pub fn begin_window_turn(&mut self) -> bool {
         let rekeyed = self.reconcile_rekeyed_thread_ids();
         self.adopt_composer_draft_from_other_window();
+        if self.chat_ui.cancel_subagents_open {
+            let target_exists = self
+                .chat_ui
+                .cancel_subagents_thread_id
+                .as_deref()
+                .is_some_and(|tid| {
+                    self.threads.iter().any(|t| t.id == tid)
+                        || self
+                            .pending_draft_threads_by_rpc_id
+                            .values()
+                            .any(|id| id == tid)
+                });
+            if !target_exists {
+                self.chat_ui.cancel_subagents_open = false;
+                self.chat_ui.cancel_subagents_thread_id = None;
+            }
+        }
         rekeyed
     }
 
@@ -9551,6 +9612,13 @@ impl AppState {
                     self.chat_ui.cancel_subagents_open = false;
                 }
                 if self
+                    .thread_window_target
+                    .as_deref()
+                    .is_some_and(|tid| removed_thread_ids.iter().any(|id| id == tid))
+                {
+                    self.thread_window_target = None;
+                }
+                if self
                     .shell_ui
                     .pending_delete_thread_id
                     .as_deref()
@@ -9861,29 +9929,38 @@ impl AppState {
         );
         self.bootstrap_tool_access_catalogs(workspace_id);
 
-        let mut active_handled_tid: Option<String> = None;
-        if let Some(active_tid) = self.nav.current().active_thread_id.clone()
-            && self.workspace_for_thread(&active_tid).as_deref() == Some(workspace_id)
-            && self
-                .threads
-                .iter()
-                .find(|t| t.id == active_tid)
-                .is_none_or(|t| !t.draft)
+        let mut handled_tids: HashSet<String> = HashSet::new();
+        for candidate_tid in [
+            self.nav.current().active_thread_id.clone(),
+            self.thread_window_target.clone(),
+        ]
+        .into_iter()
+        .flatten()
         {
-            active_handled_tid = Some(active_tid.clone());
-            let (needs_hydrate, is_hydrating) = self
-                .thread_runtime_by_id
-                .get(&active_tid)
-                .map(|rt| (!rt.hydrated || rt.transcript_only, rt.hydrating))
-                .unwrap_or((true, false));
-            if needs_hydrate && !is_hydrating {
-                self.dispatch(Action::Chat(ChatAction::HydrateThread(active_tid)));
-            } else if !needs_hydrate {
-                self.resume_thread_on_ws(workspace_id, &active_tid);
-                let cmd_params = CommandListParams {
-                    thread_id: active_tid,
-                };
-                let _ = self.send_ws_typed(workspace_id, "command/list", &cmd_params, true);
+            if !handled_tids.insert(candidate_tid.clone()) {
+                continue;
+            }
+            if self.workspace_for_thread(&candidate_tid).as_deref() == Some(workspace_id)
+                && self
+                    .threads
+                    .iter()
+                    .find(|t| t.id == candidate_tid)
+                    .is_none_or(|t| !t.draft)
+            {
+                let (needs_hydrate, is_hydrating) = self
+                    .thread_runtime_by_id
+                    .get(&candidate_tid)
+                    .map(|rt| (!rt.hydrated || rt.transcript_only, rt.hydrating))
+                    .unwrap_or((true, false));
+                if needs_hydrate && !is_hydrating {
+                    self.dispatch(Action::Chat(ChatAction::HydrateThread(candidate_tid)));
+                } else if !needs_hydrate {
+                    self.resume_thread_on_ws(workspace_id, &candidate_tid);
+                    let cmd_params = CommandListParams {
+                        thread_id: candidate_tid,
+                    };
+                    let _ = self.send_ws_typed(workspace_id, "command/list", &cmd_params, true);
+                }
             }
         }
 
@@ -9891,7 +9968,7 @@ impl AppState {
             .threads
             .iter()
             .filter(|t| t.workspace_id == workspace_id && !t.draft)
-            .filter(|t| active_handled_tid.as_deref() != Some(t.id.as_str()))
+            .filter(|t| !handled_tids.contains(t.id.as_str()))
             .filter(|t| {
                 self.thread_runtime_by_id.get(&t.id).is_some_and(|rt| {
                     rt.hydrated
@@ -9938,22 +10015,24 @@ impl AppState {
         now_ms: i64,
         record_transcript: bool,
     ) {
-        if record_transcript {
-            self.emit_server_transcript_notification(method, &params);
-        }
         if let Some(seq) = params.get("seq").and_then(Value::as_u64)
+            && seq > 0
             && let Some(tid) = params.get("threadId").and_then(Value::as_str)
         {
             let rt = self
                 .thread_runtime_by_id
                 .entry(tid.to_string())
                 .or_default();
-            if seq > rt.last_event_seq {
-                rt.last_event_seq = seq;
+            if seq <= rt.last_event_seq {
+                return;
             }
-            if record_transcript && seq > 0 {
+            rt.last_event_seq = seq;
+            if record_transcript {
                 rt.transcript_only = false;
             }
+        }
+        if record_transcript {
+            self.emit_server_transcript_notification(method, &params);
         }
 
         match method {
@@ -10173,6 +10252,33 @@ impl AppState {
             rt.unread = true;
         }
         self.flush_next_pending_message(workspace_id, &tid);
+        let needs_rehydrate = self
+            .thread_runtime_by_id
+            .get(&tid)
+            .is_some_and(|rt| rt.snapshot_required && !rt.hydrating)
+            && self.is_workspace_ws_connected(workspace_id)
+            && !self
+                .pending_hydrate_threads_by_rpc_id
+                .values()
+                .any(|pending| pending == &tid);
+        if needs_rehydrate {
+            if let Some(rt) = self.thread_runtime_by_id.get_mut(&tid) {
+                rt.stale_snapshot_retries = 0;
+                rt.hydrating = true;
+            }
+            let hydrate_params = ThreadHydrateParams {
+                thread_id: tid.clone(),
+                after_seq: None,
+                include_turns: Some(true),
+            };
+            if let Some(req_id) =
+                self.send_ws_typed(workspace_id, "thread/hydrate", &hydrate_params, true)
+            {
+                self.pending_hydrate_threads_by_rpc_id.insert(req_id, tid);
+            } else if let Some(rt) = self.thread_runtime_by_id.get_mut(&tid) {
+                rt.hydrating = false;
+            }
+        }
     }
 
     fn reduce_item_started(&mut self, params: &Value, now_ms: i64) {
@@ -11419,10 +11525,11 @@ impl AppState {
                     if payload.get("coworkSnapshot").is_some() {
                         self.apply_thread_snapshot_response(workspace_id, &payload);
                     } else if needs_snapshot {
-                        if let Some(rt) = self.thread_runtime_by_id.get_mut(&tid) {
-                            rt.last_event_seq = 0;
-                            rt.hydrating = true;
-                        }
+                        let rt = self.thread_runtime_by_id.entry(tid.clone()).or_default();
+                        rt.last_event_seq = 0;
+                        rt.hydrating = true;
+                        rt.snapshot_required = true;
+                        rt.stale_snapshot_retries = 0;
                         let params = ThreadHydrateParams {
                             thread_id: tid.clone(),
                             after_seq: None,
@@ -12424,6 +12531,26 @@ impl AppState {
             }
         }
 
+        if let Some(cancel_tid) = self.chat_ui.cancel_subagents_thread_id.clone()
+            && !self.threads.iter().any(|t| t.id == cancel_tid)
+            && !self
+                .pending_draft_threads_by_rpc_id
+                .values()
+                .any(|id| id == &cancel_tid)
+        {
+            self.chat_ui.cancel_subagents_thread_id = None;
+            self.chat_ui.cancel_subagents_open = false;
+        }
+        if let Some(target_tid) = self.thread_window_target.clone()
+            && !self.threads.iter().any(|t| t.id == target_tid)
+            && !self
+                .pending_draft_threads_by_rpc_id
+                .values()
+                .any(|id| id == &target_tid)
+        {
+            self.thread_window_target = None;
+        }
+
         if !self.scene_mode {
             self.persist_state();
         }
@@ -12771,15 +12898,35 @@ impl AppState {
             .thread_runtime_by_id
             .entry(session_id.clone())
             .or_default();
-        rt.hydrating = false;
-        rt.hydrated = true;
-        rt.transcript_only = false;
+        let was_hydrated = rt.hydrated;
+        let was_snapshot_required = rt.snapshot_required;
+        // Guard against out-of-order stale snapshots when live events already advanced `last_event_seq`.
+        let stale_snapshot = snap_seq > 0 && rt.last_event_seq > snap_seq;
+        let schedule_stale_rehydrate = if stale_snapshot {
+            if was_snapshot_required || !was_hydrated {
+                rt.snapshot_required = true;
+                if rt.stale_snapshot_retries < 5 {
+                    rt.stale_snapshot_retries = rt.stale_snapshot_retries.saturating_add(1);
+                    true
+                } else {
+                    rt.hydrating = false;
+                    false
+                }
+            } else {
+                rt.hydrating = false;
+                false
+            }
+        } else {
+            rt.hydrating = false;
+            rt.hydrated = true;
+            rt.snapshot_required = false;
+            rt.stale_snapshot_retries = 0;
+            rt.transcript_only = false;
+            false
+        };
         if is_agent_session {
             rt.child_session = true;
         }
-
-        // Guard against out-of-order stale snapshots when live events already advanced `last_event_seq`.
-        let stale_snapshot = snap_seq > 0 && rt.last_event_seq > snap_seq;
         if !stale_snapshot {
             rt.last_event_seq = rt.last_event_seq.max(snap_seq);
             reconcile_thread_running_status(rt, payload);
@@ -12929,9 +13076,38 @@ impl AppState {
                 );
             }
         }
+        if schedule_stale_rehydrate
+            && self.is_workspace_ws_connected(workspace_id)
+            && !self
+                .pending_hydrate_threads_by_rpc_id
+                .values()
+                .any(|pending| pending == &session_id)
+        {
+            if let Some(rt) = self.thread_runtime_by_id.get_mut(&session_id) {
+                rt.hydrating = true;
+            }
+            let hydrate_params = ThreadHydrateParams {
+                thread_id: session_id.clone(),
+                after_seq: None,
+                include_turns: Some(true),
+            };
+            if let Some(req_id) =
+                self.send_ws_typed(workspace_id, "thread/hydrate", &hydrate_params, true)
+            {
+                self.pending_hydrate_threads_by_rpc_id
+                    .insert(req_id, session_id.clone());
+            } else if let Some(rt) = self.thread_runtime_by_id.get_mut(&session_id) {
+                rt.hydrating = false;
+            }
+        } else if schedule_stale_rehydrate
+            && let Some(rt) = self.thread_runtime_by_id.get_mut(&session_id)
+        {
+            rt.hydrating = false;
+        }
         if self.is_workspace_ws_connected(workspace_id)
             && !self.is_thread_subscribed(workspace_id, &session_id)
             && (self.nav.current().active_thread_id.as_deref() == Some(session_id.as_str())
+                || self.thread_window_target.as_deref() == Some(session_id.as_str())
                 || self
                     .agent_viewer
                     .as_ref()
@@ -14278,6 +14454,13 @@ impl AppState {
         {
             self.chat_ui.cancel_subagents_thread_id = None;
             self.chat_ui.cancel_subagents_open = false;
+        }
+        if self
+            .thread_window_target
+            .as_deref()
+            .is_some_and(|tid| removed_ids.iter().any(|id| id == tid))
+        {
+            self.thread_window_target = None;
         }
         if self
             .shell_ui
@@ -19707,6 +19890,7 @@ mod tests {
         .unwrap();
         state.apply_store_event(StoreEvent::WsInitialized {
             workspace_id: "ws-1".to_string(),
+            epoch: 0,
             result: Box::new(init_res),
         });
         let init_methods: Vec<String> = state.services.emitted_ws_commands[before_init..]
@@ -20263,6 +20447,7 @@ mod tests {
         // Socket drops and reconnects during an active turn.
         state.apply_store_event(StoreEvent::WsStateChanged {
             workspace_id: "ws-1".to_string(),
+            epoch: 0,
             state: WsConnectionState::Reconnecting {
                 attempt: 1,
                 max_attempts: 5,
@@ -20274,6 +20459,7 @@ mod tests {
 
         state.apply_store_event(StoreEvent::WsStateChanged {
             workspace_id: "ws-1".to_string(),
+            epoch: 0,
             state: WsConnectionState::Connected,
         });
         let init_res: InitializeResult = serde_json::from_value(json!({
@@ -20286,6 +20472,7 @@ mod tests {
         state.services.emitted_ws_commands.clear();
         state.apply_store_event(StoreEvent::WsInitialized {
             workspace_id: "ws-1".to_string(),
+            epoch: 0,
             result: Box::new(init_res),
         });
 
@@ -21989,6 +22176,7 @@ mod tests {
         .unwrap();
         state.apply_store_event(StoreEvent::WsInitialized {
             workspace_id: "ws-1".to_string(),
+            epoch: 0,
             result: Box::new(init_res),
         });
         assert!(
@@ -24167,6 +24355,7 @@ mod tests {
         .unwrap();
         state.apply_store_event(StoreEvent::WsInitialized {
             workspace_id: "ws-b".to_string(),
+            epoch: 0,
             result: Box::new(init_res),
         });
 
@@ -26495,6 +26684,7 @@ mod tests {
         state.services.emitted_ws_commands.clear();
         state.apply_store_event(StoreEvent::WsStateChanged {
             workspace_id: "ws-b".to_string(),
+            epoch: 0,
             state: WsConnectionState::Connected,
         });
         let init_res: InitializeResult = serde_json::from_value(json!({
@@ -26506,6 +26696,7 @@ mod tests {
         .unwrap();
         state.apply_store_event(StoreEvent::WsInitialized {
             workspace_id: "ws-b".to_string(),
+            epoch: 0,
             result: Box::new(init_res),
         });
         let (rpc_id, params) = state
@@ -26721,6 +26912,7 @@ mod tests {
         state.active_workspace_id = Some("ws-1".to_string());
         state.apply_store_event(StoreEvent::WsStateChanged {
             workspace_id: "ws-1".to_string(),
+            epoch: 0,
             state: WsConnectionState::Connected,
         });
         state.services.emitted_ws_commands.clear();
@@ -27070,6 +27262,7 @@ mod tests {
         state.services.emitted_ws_commands.clear();
         state.apply_store_event(StoreEvent::WsStateChanged {
             workspace_id: new_id.clone(),
+            epoch: 0,
             state: WsConnectionState::Connected,
         });
         let init_res: InitializeResult = serde_json::from_value(json!({
@@ -27081,6 +27274,7 @@ mod tests {
         .unwrap();
         state.apply_store_event(StoreEvent::WsInitialized {
             workspace_id: new_id.clone(),
+            epoch: 0,
             result: Box::new(init_res),
         });
         let applied = state
@@ -27430,12 +27624,17 @@ mod tests {
                 ..Default::default()
             },
         );
+        state.active_workspace_id = Some("ws-main".into());
         state.thread_window_target = Some("th-window".into());
         state.thread_window_bind_pending = true;
 
         assert!(state.bind_thread_window_if_needed());
         assert_eq!(state.route().active_thread_id.as_deref(), Some("th-window"));
-        assert_eq!(state.active_workspace_id.as_deref(), Some("ws-project"));
+        assert_eq!(
+            state.active_workspace_id.as_deref(),
+            Some("ws-main"),
+            "binding a popped-out thread window must not clobber Main's shared active_workspace_id"
+        );
         assert_eq!(state.composer_edit.text, "draft in shared core");
         assert_eq!(
             state.thread_window_bound_thread_id.as_deref(),
@@ -28176,5 +28375,298 @@ mod tests {
 
         assert_eq!(state.threads[0].reasoning_effort.as_deref(), Some("low"));
         assert_eq!(draft_effort(&state), Some(ReasoningEffortValue::Low));
+    }
+
+    #[test]
+    fn superseded_ws_actor_epoch_cannot_clobber_connected_state_or_subscriptions() {
+        let mut state = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "App", "/tmp/app", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".into(),
+            workspace_id: "ws-1".into(),
+            title: "Active".into(),
+            ..Default::default()
+        });
+
+        // Replacement actor (epoch 2) connects and subscribes th-1.
+        assert!(state.apply_store_event_tracked(StoreEvent::WsStateChanged {
+            workspace_id: "ws-1".into(),
+            epoch: 2,
+            state: WsConnectionState::Connected,
+        }));
+        state
+            .subscribed_threads_by_workspace
+            .entry("ws-1".into())
+            .or_default()
+            .insert("th-1".into());
+
+        // Late Disconnected event from superseded actor (epoch 1) must be ignored.
+        assert!(
+            !state.apply_store_event_tracked(StoreEvent::WsStateChanged {
+                workspace_id: "ws-1".into(),
+                epoch: 1,
+                state: WsConnectionState::Disconnected,
+            })
+        );
+        assert!(state.is_workspace_ws_connected("ws-1"));
+        assert!(state.is_thread_subscribed("ws-1", "th-1"));
+    }
+
+    #[test]
+    fn ws_notification_deduplicates_replayed_seq_and_stale_snapshot_rehydrates() {
+        let mut state = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "App", "/tmp/app", 1));
+        state
+            .workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
+        state.threads.push(ThreadRecord {
+            id: "th-1".into(),
+            workspace_id: "ws-1".into(),
+            title: "Stream".into(),
+            session_id: Some("th-1".into()),
+            ..Default::default()
+        });
+
+        // Witness B: snapshot includes delta seq 55 ("hello"); late duplicate delta seq 55 must drop.
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".into(),
+            request_id: 1,
+            method: "thread/hydrate".into(),
+            result: Ok(json!({
+                "thread": { "id": "th-1", "lastEventSeq": 55, "status": { "type": "running" } },
+                "coworkSnapshot": {
+                    "sessionId": "th-1",
+                    "lastEventSeq": 55,
+                    "feed": [
+                        { "id": "msg-1", "kind": "assistant", "content": "hello", "streaming": true }
+                    ]
+                }
+            })),
+        });
+        state.apply_store_event(StoreEvent::WsNotification {
+            workspace_id: "ws-1".into(),
+            method: "item/agentMessage/delta".into(),
+            params: json!({
+                "threadId": "th-1",
+                "itemId": "msg-1",
+                "delta": "hello",
+                "seq": 55
+            }),
+        });
+        let rt = state.thread_runtime_by_id.get("th-1").unwrap();
+        assert!(matches!(
+            rt.feed.first(),
+            Some(FeedItem::Message { content, .. }) if content == "hello"
+        ));
+
+        // Witness A: reconnect resume requires snapshot, live seq 56 arrives before snap seq 54 ->
+        // client must trigger a fresh re-hydrate instead of permanently dropping the gap.
+        state
+            .pending_resume_threads_by_rpc_id
+            .insert(2, "th-1".into());
+        state.services.emitted_ws_commands.clear();
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".into(),
+            request_id: 2,
+            method: "thread/resume".into(),
+            result: Ok(json!({
+                "thread": { "id": "th-1" },
+                "replayHealth": { "trusted": false, "snapshotRequired": true }
+            })),
+        });
+        let first_hydrate_id = *state
+            .pending_hydrate_threads_by_rpc_id
+            .keys()
+            .next()
+            .expect("expected initial thread/hydrate");
+        state.apply_store_event(StoreEvent::WsNotification {
+            workspace_id: "ws-1".into(),
+            method: "item/agentMessage/delta".into(),
+            params: json!({
+                "threadId": "th-1",
+                "itemId": "msg-1",
+                "delta": " world",
+                "seq": 56
+            }),
+        });
+        state.services.emitted_ws_commands.clear();
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".into(),
+            request_id: first_hydrate_id,
+            method: "thread/hydrate".into(),
+            result: Ok(json!({
+                "thread": { "id": "th-1", "lastEventSeq": 54 },
+                "coworkSnapshot": {
+                    "sessionId": "th-1",
+                    "lastEventSeq": 54,
+                    "feed": [{ "id": "msg-gap", "kind": "assistant", "content": "gap" }]
+                }
+            })),
+        });
+        assert!(
+            state
+                .thread_runtime_by_id
+                .get("th-1")
+                .unwrap()
+                .snapshot_required,
+            "stale snapshot during required recovery must keep snapshot_required=true"
+        );
+        assert!(
+            state
+                .services
+                .emitted_ws_commands
+                .iter()
+                .any(|cmd| matches!(
+                    cmd,
+                    WsCommand::SendRequest { method, params, .. }
+                        if method == "thread/hydrate" && params["threadId"] == "th-1"
+                )),
+            "stale snapshot during required recovery must trigger a fresh thread/hydrate"
+        );
+    }
+
+    #[test]
+    fn thread_window_target_repaints_on_delta_clears_on_delete_and_resubscribes_on_reconnect() {
+        let mut state = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "App", "/tmp/app", 1));
+        state
+            .workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
+        state.threads.push(ThreadRecord {
+            id: "th-main".into(),
+            workspace_id: "ws-1".into(),
+            title: "Main".into(),
+            ..Default::default()
+        });
+        state.threads.push(ThreadRecord {
+            id: "th-pop".into(),
+            workspace_id: "ws-1".into(),
+            title: "Popout".into(),
+            ..Default::default()
+        });
+        state.dispatch(Action::Navigate(NavAction::OpenThread("th-main".into())));
+        state.thread_window_target = Some("th-pop".into());
+        {
+            let rt = state
+                .thread_runtime_by_id
+                .entry("th-pop".into())
+                .or_default();
+            rt.hydrated = true;
+            rt.streaming = true;
+        }
+
+        // CLI-05: streaming delta for thread_window_target must NOT suppress repaint.
+        assert!(state.apply_store_event_tracked(StoreEvent::WsNotification {
+            workspace_id: "ws-1".into(),
+            method: "item/agentMessage/delta".into(),
+            params: json!({
+                "threadId": "th-pop",
+                "itemId": "m-1",
+                "delta": "chunk",
+                "seq": 1
+            }),
+        }));
+
+        // CLI-06: idle thread_window_target must be re-subscribed on WS reconnect.
+        state
+            .thread_runtime_by_id
+            .get_mut("th-pop")
+            .unwrap()
+            .streaming = false;
+        state.subscribed_threads_by_workspace.clear();
+        state.services.emitted_ws_commands.clear();
+        let init_res: InitializeResult = serde_json::from_value(json!({
+            "protocolVersion": "1",
+            "serverInfo": { "name": "cowork-server" },
+            "capabilities": { "experimentalApi": true },
+            "transport": { "type": "websocket", "protocolMode": "jsonrpc-lite" }
+        }))
+        .unwrap();
+        state.apply_store_event(StoreEvent::WsInitialized {
+            workspace_id: "ws-1".into(),
+            epoch: 1,
+            result: Box::new(init_res),
+        });
+        assert!(
+            state
+                .services
+                .emitted_ws_commands
+                .iter()
+                .any(|cmd| matches!(
+                    cmd,
+                    WsCommand::SendRequest { method, params, .. }
+                        if method == "thread/resume" && params["threadId"] == "th-pop"
+                )),
+            "reconnect must re-subscribe idle thread_window_target"
+        );
+
+        // CLI-06: deleting th-pop clears thread_window_target, and Thread window clears per-window nav.
+        let mut pop_window = AppState {
+            scene_mode: true,
+            window_mode: WindowMode::Thread,
+            ..Default::default()
+        };
+        pop_window.threads = state.threads.clone();
+        pop_window.thread_window_target = Some("th-pop".into());
+        assert!(pop_window.bind_thread_window_if_needed());
+        assert_eq!(
+            pop_window.route().active_thread_id.as_deref(),
+            Some("th-pop")
+        );
+
+        state.reconcile_deleted_thread("ws-1", "th-pop");
+        assert!(state.thread_window_target.is_none());
+
+        pop_window.threads = state.threads.clone();
+        pop_window.thread_window_target = state.thread_window_target.clone();
+        assert!(pop_window.bind_thread_window_if_needed());
+        assert!(pop_window.route().active_thread_id.is_none());
+        assert!(pop_window.thread_window_bound_thread_id.is_none());
+    }
+
+    #[test]
+    fn cancel_subagents_modal_clears_on_external_list_deletion_and_window_turn() {
+        let mut state = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "App", "/tmp/app", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-a".into(),
+            workspace_id: "ws-1".into(),
+            title: "A".into(),
+            ..Default::default()
+        });
+        state.chat_ui.cancel_subagents_open = true;
+        state.chat_ui.cancel_subagents_thread_id = Some("th-a".into());
+
+        // External deletion via thread/list omits th-a -> modal clears.
+        state.apply_thread_list_response("ws-1", &json!({ "threads": [] }));
+        assert!(!state.chat_ui.cancel_subagents_open);
+        assert!(state.chat_ui.cancel_subagents_thread_id.is_none());
+
+        // Secondary window per-window chat_ui clears stale cancel_subagents on begin_window_turn.
+        state.chat_ui.cancel_subagents_open = true;
+        state.chat_ui.cancel_subagents_thread_id = Some("th-gone".into());
+        state.begin_window_turn();
+        assert!(!state.chat_ui.cancel_subagents_open);
+        assert!(state.chat_ui.cancel_subagents_thread_id.is_none());
     }
 }

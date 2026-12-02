@@ -1488,6 +1488,36 @@ fn summarize_ask_or_generic_output(lower_name: &str, out: &Value) -> Option<Stri
     None
 }
 
+/// Stable content fingerprint of every field `extract_tool_diff` inspects, so cached interactive
+/// `DiffState` instances invalidate whenever a live tool update or rehydration changes the diff.
+pub fn tool_diff_fingerprint(
+    tool_name: &str,
+    input: &Value,
+    output: Option<&Value>,
+    raw_diff: Option<&str>,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    tool_name.hash(&mut h);
+    raw_diff.hash(&mut h);
+    output
+        .and_then(|v| json_str(v, &["diff", "patch", "unifiedDiff"]))
+        .hash(&mut h);
+    json_str(input, &["patch", "diff"]).hash(&mut h);
+    json_str(input, &["file_path", "path", "filePath"]).hash(&mut h);
+    input
+        .get("old_string")
+        .or_else(|| input.get("oldString"))
+        .and_then(Value::as_str)
+        .hash(&mut h);
+    input
+        .get("new_string")
+        .or_else(|| input.get("newString"))
+        .and_then(Value::as_str)
+        .hash(&mut h);
+    input.get("content").and_then(Value::as_str).hash(&mut h);
+    h.finish()
+}
+
 /// Builds parsed `FileDiff` objects for `rune_kit::diff::DiffView` when a tool has a patch
 /// or old/new file edit inputs.
 pub fn extract_tool_diff(

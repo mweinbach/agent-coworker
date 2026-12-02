@@ -31,7 +31,7 @@ use super::model::{
     ActivityGroup, ActivityNode, StepKind, active_child_agent_labels, command_line,
     extract_tool_diff, format_duration_compact, format_tool_card, group_line_stats,
     image_read_path, item_is_streaming, middle_truncate_path, step_kind, step_object, step_verb,
-    tool_file_path, tool_line_stats, tool_text_output, truncate_text,
+    tool_diff_fingerprint, tool_file_path, tool_line_stats, tool_text_output, truncate_text,
 };
 use super::row_version::{
     hash_feed_item_or_rev, node_agents_signature, node_copied_key, node_has_active_diff_state,
@@ -674,12 +674,15 @@ fn build_step_body(
         body = body.child(text("Output truncated").font(t.ui_small).color(t.warning));
     }
 
-    if s.chat_ui.tool_diff_states.contains_key(id) {
+    let current_fp = tool_diff_fingerprint(tool_name, input, output.as_ref(), diff.as_deref());
+    let cached_diff_fresh = s.chat_ui.tool_diff_states.contains_key(id)
+        && s.chat_ui.tool_diff_fingerprints.get(id).copied() == Some(current_fp);
+    if cached_diff_fresh {
         body = body.child(build_diff_section_interactive(s, k, t, id));
     } else if let Some(files) =
         extract_tool_diff(tool_name, input, output.as_ref(), diff.as_deref())
     {
-        body = body.child(build_diff_section_preview(k, t, id, &files));
+        body = body.child(build_diff_section_preview(k, t, id, current_fp, &files));
     }
 
     body.child(build_raw_io_section(
@@ -823,25 +826,45 @@ fn find_tool_item_in_state<'a>(
 }
 
 fn ensure_tool_diff_state_loaded(s: &mut AppState, thread_id: &str, tool_id: &str) {
-    if s.chat_ui.tool_diff_states.contains_key(tool_id) {
-        return;
-    }
-    let extracted = find_tool_item_in_state(s, thread_id, tool_id).and_then(|item| match item {
+    let inspected = find_tool_item_in_state(s, thread_id, tool_id).and_then(|item| match item {
         FeedItem::Tool {
             tool_name,
             input,
             output,
             diff,
             ..
-        } => extract_tool_diff(tool_name, input, output.as_ref(), diff.as_deref()),
+        } => Some((
+            tool_diff_fingerprint(tool_name, input, output.as_ref(), diff.as_deref()),
+            extract_tool_diff(tool_name, input, output.as_ref(), diff.as_deref()),
+        )),
         _ => None,
     });
+    let Some((fp, extracted)) = inspected else {
+        return;
+    };
+    if s.chat_ui.tool_diff_states.contains_key(tool_id)
+        && s.chat_ui.tool_diff_fingerprints.get(tool_id).copied() == Some(fp)
+    {
+        return;
+    }
     if let Some(files) = extracted {
         let meta = diff_meta_counts(&files);
+        let prev_mode = s.chat_ui.tool_diff_states.get(tool_id).map(DiffState::mode);
+        let mut next_state = DiffState::new(files);
+        if let Some(mode) = prev_mode {
+            next_state.set_mode(mode);
+        }
         s.chat_ui
             .tool_diff_states
-            .insert(tool_id.to_string(), DiffState::new(files));
+            .insert(tool_id.to_string(), next_state);
         s.chat_ui.tool_diff_meta.insert(tool_id.to_string(), meta);
+        s.chat_ui
+            .tool_diff_fingerprints
+            .insert(tool_id.to_string(), fp);
+        s.chat_ui.bump_tool_diff_rev(tool_id);
+    } else if s.chat_ui.tool_diff_states.remove(tool_id).is_some() {
+        s.chat_ui.tool_diff_meta.remove(tool_id);
+        s.chat_ui.tool_diff_fingerprints.remove(tool_id);
         s.chat_ui.bump_tool_diff_rev(tool_id);
     }
 }
@@ -945,7 +968,13 @@ fn build_diff_section_interactive(s: &AppState, k: &Kit, t: &ThemeTokens, tool_i
 /// Corner radius of the diff box, matching the trace's command block.
 const COMMAND_LIKE_RADIUS: f32 = 10.0;
 
-fn build_diff_section_preview(k: &Kit, t: &ThemeTokens, tool_id: &str, files: &[FileDiff]) -> El {
+fn build_diff_section_preview(
+    k: &Kit,
+    t: &ThemeTokens,
+    tool_id: &str,
+    fingerprint: u64,
+    files: &[FileDiff],
+) -> El {
     let meta = diff_meta_counts(files);
     // Fallback compact static preview when pre-expanded before first user click.
     let init_id = tool_id.to_string();
@@ -968,10 +997,22 @@ fn build_diff_section_preview(k: &Kit, t: &ThemeTokens, tool_id: &str, files: &[
                     secondary_button("Interactive diff")
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
+                            let prev_mode = s
+                                .chat_ui
+                                .tool_diff_states
+                                .get(&init_id)
+                                .map(DiffState::mode);
+                            let mut next_state = DiffState::new(init_files.clone());
+                            if let Some(mode) = prev_mode {
+                                next_state.set_mode(mode);
+                            }
                             s.chat_ui
                                 .tool_diff_states
-                                .insert(init_id.clone(), DiffState::new(init_files.clone()));
+                                .insert(init_id.clone(), next_state);
                             s.chat_ui.tool_diff_meta.insert(init_id.clone(), meta);
+                            s.chat_ui
+                                .tool_diff_fingerprints
+                                .insert(init_id.clone(), fingerprint);
                             s.chat_ui.bump_tool_diff_rev(&init_id);
                         })
                         .build(k)
@@ -1190,5 +1231,61 @@ mod tests {
             "Evaluating the patch The button still uses it."
         );
         assert_eq!(reasoning_first_line("## Plan\nstep"), "Plan");
+    }
+
+    #[test]
+    fn ensure_tool_diff_state_loaded_invalidates_when_tool_diff_updates() {
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        let rt = s.thread_runtime_by_id.entry("th-1".into()).or_default();
+        rt.push_feed_item(FeedItem::Tool {
+            id: "call-1".into(),
+            tool_name: "edit".into(),
+            title: None,
+            call_id: None,
+            status: ToolRunStatus::Running,
+            input: json!({
+                "file_path": "src/a.rs",
+                "old_string": "old_v1",
+                "new_string": "new_v1"
+            }),
+            output: None,
+            error: None,
+            diff: Some(
+                "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-old_v1\n+new_v1\n".into(),
+            ),
+            streaming: true,
+            timestamp_ms: 1,
+            completed_at_ms: None,
+            output_truncated: false,
+        });
+
+        ensure_tool_diff_state_loaded(&mut s, "th-1", "call-1");
+        let rev_1 = s.chat_ui.tool_diff_rev.get("call-1").copied().unwrap_or(0);
+        let fp_1 = s.chat_ui.tool_diff_fingerprints.get("call-1").copied();
+        assert!(fp_1.is_some());
+
+        // Calling again without changes must be a no-op (preserve rev).
+        ensure_tool_diff_state_loaded(&mut s, "th-1", "call-1");
+        assert_eq!(s.chat_ui.tool_diff_rev.get("call-1").copied(), Some(rev_1));
+
+        // Update tool diff live and verify DiffState refreshes with a new fingerprint and rev.
+        if let Some(FeedItem::Tool { diff, .. }) = s
+            .thread_runtime_by_id
+            .get_mut("th-1")
+            .and_then(|r| r.feed.get_mut(0))
+        {
+            *diff = Some(
+                "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,2 @@\n-old_v1\n+new_v2\n+extra_line\n"
+                    .into(),
+            );
+        }
+        ensure_tool_diff_state_loaded(&mut s, "th-1", "call-1");
+        let rev_2 = s.chat_ui.tool_diff_rev.get("call-1").copied().unwrap_or(0);
+        let fp_2 = s.chat_ui.tool_diff_fingerprints.get("call-1").copied();
+        assert!(rev_2 > rev_1, "updated diff must bump tool_diff_rev");
+        assert_ne!(fp_1, fp_2, "updated diff must update fingerprint");
     }
 }

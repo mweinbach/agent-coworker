@@ -696,13 +696,15 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     let est_row_height = estimate_virtual_row_height(&render_items, &s.chat_ui);
 
     let mut prev_bucket: Option<(i32, u32)> = None;
+    let mut day_bucket_occurrences: HashMap<(i32, u32), usize> = HashMap::new();
     for node in &render_items {
         if let Some(ts) = render_item_timestamp(node)
             && let Some(bucket) = day_bucket_key(ts)
         {
             if prev_bucket.is_some() && prev_bucket != Some(bucket) {
+                let key = next_day_separator_key(bucket, &mut day_bucket_occurrences);
                 rows.push(RowSpec::Ready {
-                    key: format!("day:{}:{}", bucket.0, bucket.1),
+                    key,
                     el: row().w_full().max_w(768.0).child(day_separator_row(
                         k,
                         t,
@@ -881,6 +883,20 @@ fn feed_index(feed: &[FeedItem], item: &FeedItem) -> usize {
     offset / std::mem::size_of::<FeedItem>().max(1)
 }
 
+fn next_day_separator_key(
+    bucket: (i32, u32),
+    occurrences: &mut HashMap<(i32, u32), usize>,
+) -> String {
+    let occ = occurrences.entry(bucket).or_insert(0);
+    let key = if *occ == 0 {
+        format!("day:{}:{}", bucket.0, bucket.1)
+    } else {
+        format!("day:{}:{}:{}", bucket.0, bucket.1, *occ)
+    };
+    *occ += 1;
+    key
+}
+
 fn render_item_timestamp(item: &ChatRenderItem<'_>) -> Option<i64> {
     let raw = match item {
         ChatRenderItem::Row(feed_item) => feed_item,
@@ -908,5 +924,23 @@ mod tests {
         assert_eq!(hidden, 80);
         assert_eq!(tail.first().copied(), Some(80));
         assert_eq!(tail.last().copied(), Some(119));
+    }
+
+    #[test]
+    fn non_monotonic_day_buckets_produce_unique_separator_keys() {
+        let mut occ = HashMap::new();
+        let keys = [
+            next_day_separator_key((2026, 336), &mut occ),
+            next_day_separator_key((2026, 335), &mut occ),
+            next_day_separator_key((2026, 336), &mut occ),
+        ];
+        assert_eq!(
+            keys,
+            [
+                "day:2026:336".to_string(),
+                "day:2026:335".to_string(),
+                "day:2026:336:1".to_string(),
+            ]
+        );
     }
 }

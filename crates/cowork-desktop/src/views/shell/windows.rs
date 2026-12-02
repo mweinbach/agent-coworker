@@ -33,8 +33,8 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
     let active_ws = s
         .active_workspace_id
         .as_deref()
-        .and_then(|id| s.workspaces.iter().find(|w| w.id == id))
-        .or_else(|| s.workspaces.first());
+        .and_then(|id| s.workspaces.iter().find(|w| w.id == id && !w.one_off_chat))
+        .or_else(|| s.workspaces.iter().find(|w| !w.one_off_chat));
 
     let recent_threads: Vec<_> = s
         .threads

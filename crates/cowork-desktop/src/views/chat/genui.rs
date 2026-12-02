@@ -29,6 +29,10 @@ use crate::views::base;
 use super::attachments::decode_image_from_uri;
 use super::icons;
 
+/// Maximum mutual recursion depth between Markdown rendering and nested GenUI `card`/`callout`
+/// blocks, preventing pathological or stack-overflowing payloads.
+pub const MAX_GENUI_RECURSION_DEPTH: usize = 4;
+
 /// One top-level segment of chat Markdown after extracting `ui` fenced blocks.
 pub enum UiSegment {
     /// Ordinary Markdown, rendered by the normal pipeline.

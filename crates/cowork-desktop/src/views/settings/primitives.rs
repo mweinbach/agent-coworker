@@ -9,8 +9,8 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -508,6 +508,78 @@ pub struct ManagementTarget {
     pub is_chats: bool,
 }
 
+/// Disambiguates duplicate workspace/target picker labels so every target in a `Select` control
+/// has a strictly unique label (handling duplicate folder basenames as well as a project named
+/// `"Chats"` colliding with the standalone `"Chats"` target).
+pub(crate) fn disambiguate_target_labels(targets: &mut [ManagementTarget]) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for target in targets.iter() {
+        *counts.entry(target.label.clone()).or_insert(0) += 1;
+    }
+    if counts.values().all(|&c| c <= 1) {
+        return;
+    }
+
+    // First pass: qualify colliding entries with parent directory (or "Standalone" for Chats).
+    let mut qualified: Vec<String> = Vec::with_capacity(targets.len());
+    for target in targets.iter() {
+        if counts.get(&target.label).copied().unwrap_or(0) <= 1 {
+            qualified.push(target.label.clone());
+            continue;
+        }
+        if target.is_chats {
+            qualified.push("Chats (Standalone)".to_string());
+        } else {
+            let parent = std::path::Path::new(&target.path)
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(parent_name) = parent {
+                qualified.push(format!("{} ({parent_name})", target.label));
+            } else if !target.path.trim().is_empty() {
+                qualified.push(format!("{} ({})", target.label, target.path.trim()));
+            } else {
+                qualified.push(target.label.clone());
+            }
+        }
+    }
+
+    // Second pass: if parent-qualified labels still collide, fall back to full path.
+    let mut qualified_counts: HashMap<String, usize> = HashMap::new();
+    for q in &qualified {
+        *qualified_counts.entry(q.clone()).or_insert(0) += 1;
+    }
+    for (idx, target) in targets.iter().enumerate() {
+        if qualified_counts.get(&qualified[idx]).copied().unwrap_or(0) > 1
+            && !target.is_chats
+            && !target.path.trim().is_empty()
+        {
+            qualified[idx] = format!("{} ({})", target.label, target.path.trim());
+        }
+    }
+
+    // Final uniqueness pass: guarantee zero duplicate labels even if paths match identically.
+    let mut seen: HashSet<String> = HashSet::with_capacity(targets.len());
+    for (idx, target) in targets.iter_mut().enumerate() {
+        let base = qualified[idx].clone();
+        if seen.insert(base.clone()) {
+            target.label = base;
+        } else {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{base} ({n})");
+                if seen.insert(candidate.clone()) {
+                    target.label = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+    }
+}
+
 /// Returns active management targets sorted with non-archived folders, collapsing
 /// all non-archived `one_off_chat` workspaces into a single `"Chats"` target.
 pub fn management_targets(s: &AppState) -> Vec<ManagementTarget> {
@@ -544,6 +616,7 @@ pub fn management_targets(s: &AppState) -> Vec<ManagementTarget> {
     if let Some(chats) = chats_target {
         targets.push(chats);
     }
+    disambiguate_target_labels(&mut targets);
     targets
 }
 

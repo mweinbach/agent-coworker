@@ -786,7 +786,42 @@ pub fn desktop_markdown(
     external_cache: Option<Arc<ImageCache>>,
     hooks: MarkdownHooks,
 ) -> El {
-    if src.contains("```ui") || src.contains("~~~ui") {
+    desktop_markdown_with_depth(
+        k,
+        t,
+        src,
+        key_prefix,
+        compact,
+        streaming,
+        reduce_motion,
+        workspace_id,
+        workspace_path,
+        citations,
+        external_cache,
+        hooks,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn desktop_markdown_with_depth(
+    k: &Kit,
+    t: &ThemeTokens,
+    src: &str,
+    key_prefix: &str,
+    compact: bool,
+    streaming: bool,
+    reduce_motion: bool,
+    workspace_id: Option<&str>,
+    workspace_path: Option<&str>,
+    citations: &[CitationSource],
+    external_cache: Option<Arc<ImageCache>>,
+    hooks: MarkdownHooks,
+    genui_depth: usize,
+) -> El {
+    if genui_depth < genui::MAX_GENUI_RECURSION_DEPTH
+        && (src.contains("```ui") || src.contains("~~~ui"))
+    {
         let segments = genui::split_ui_blocks(src, streaming);
         if segments
             .iter()
@@ -801,7 +836,7 @@ pub fn desktop_markdown(
                 let seg_key = format!("{key_prefix}:ui:{idx}");
                 match seg {
                     UiSegment::Markdown(md) => {
-                        stack = stack.child(desktop_markdown(
+                        stack = stack.child(desktop_markdown_with_depth(
                             k,
                             t,
                             &md,
@@ -814,6 +849,7 @@ pub fn desktop_markdown(
                             citations,
                             external_cache.clone(),
                             hooks.clone(),
+                            genui::MAX_GENUI_RECURSION_DEPTH,
                         ));
                     }
                     UiSegment::Block { body, complete } => {
@@ -824,8 +860,9 @@ pub fn desktop_markdown(
                                 Ok(spec) => {
                                     let hooks_inner = hooks.clone();
                                     let cache_inner = external_cache.clone();
+                                    let next_depth = genui_depth.saturating_add(1);
                                     let render_md = |body_md: &str, inner_key: &str| {
-                                        desktop_markdown(
+                                        desktop_markdown_with_depth(
                                             k,
                                             t,
                                             body_md,
@@ -838,6 +875,7 @@ pub fn desktop_markdown(
                                             citations,
                                             cache_inner.clone(),
                                             hooks_inner.clone(),
+                                            next_depth,
                                         )
                                     };
                                     genui::render_ui_spec(
@@ -1822,5 +1860,33 @@ mod tests {
 
         let list_ref = "- item\n\n    [r]: https://example.com\n\nSee [docs][r].\n";
         assert_eq!(split_streaming_markdown_blocks(list_ref), vec![list_ref]);
+    }
+
+    #[test]
+    fn desktop_markdown_caps_mutual_genui_card_recursion_depth() {
+        let mut inner = "leaf".to_string();
+        for depth in 0..12 {
+            let spec = serde_json::json!({
+                "type": "card",
+                "title": format!("Level {depth}"),
+                "body": inner,
+            });
+            inner = format!("```ui\n{spec}\n```");
+        }
+        let (kit, tokens) = crate::theme::build_kit(false, false, false);
+        let _el = desktop_markdown(
+            &kit,
+            &tokens,
+            &inner,
+            "deep-genui",
+            false,
+            false,
+            true,
+            None,
+            None,
+            &[],
+            None,
+            MarkdownHooks::default(),
+        );
     }
 }

@@ -546,7 +546,10 @@ pub fn item_has_images(item: &FeedItem) -> bool {
 }
 
 fn markdown_has_images(content: &str) -> bool {
-    content.contains("![") || content.contains(super::visualization::MARKER)
+    content.contains("![")
+        || content.contains(super::visualization::MARKER)
+        || content.contains("```ui")
+        || content.contains("~~~ui")
 }
 
 pub fn group_has_math(group: &ActivityGroup<'_>) -> bool {
@@ -914,5 +917,42 @@ mod tests {
         }
         let sig_b = feed_fast_signature(&feed_a, 0, &[]);
         assert_ne!(sig_a, sig_b);
+    }
+
+    #[test]
+    fn item_has_images_detects_genui_image_and_gallery_blocks() {
+        let ui_img = FeedItem::Message {
+            id: "m1".into(),
+            role: crate::state::FeedMessageRole::Assistant,
+            content: "```ui\n{\"type\":\"image\",\"src\":\"./diagram.png\",\"alt\":\"Arch\"}\n```"
+                .into(),
+            client_message_id: None,
+            attachments: Vec::new(),
+            references: Vec::new(),
+            citations: Vec::new(),
+            streaming: false,
+            timestamp_ms: 1,
+        };
+        let ui_gallery = FeedItem::Reasoning {
+            id: "r1".into(),
+            content: "~~~ui\n{\"type\":\"gallery\",\"images\":[{\"src\":\"./a.png\"}]}\n~~~".into(),
+            mode: "full".into(),
+            streaming: false,
+            timestamp_ms: 2,
+        };
+        let plain = FeedItem::Message {
+            id: "m2".into(),
+            role: crate::state::FeedMessageRole::Assistant,
+            content: "Plain text without images".into(),
+            client_message_id: None,
+            attachments: Vec::new(),
+            references: Vec::new(),
+            citations: Vec::new(),
+            streaming: false,
+            timestamp_ms: 3,
+        };
+        assert!(item_has_images(&ui_img));
+        assert!(item_has_images(&ui_gallery));
+        assert!(!item_has_images(&plain));
     }
 }

@@ -26,8 +26,8 @@ use crate::views::base::{
 };
 use crate::views::settings::icons;
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, EntityIconSize, Section, cmp_ascii_ci, confirm_dialog, contains_ascii_ci,
-    entity_icon, settings_page,
+    ConfirmDialogSpec, EntityIconSize, ManagementTarget, Section, cmp_ascii_ci, confirm_dialog,
+    contains_ascii_ci, disambiguate_target_labels, entity_icon, settings_page,
 };
 use crate::views::settings::providers::is_provider_connected;
 use crate::views::settings::providers_utils::{model_display_name, sort_and_filter_provider_refs};
@@ -123,7 +123,12 @@ pub fn subagent_workspace_choices(s: &AppState) -> Vec<&WorkspaceRecord> {
     if !projects.is_empty() {
         return projects;
     }
-    s.workspaces.iter().filter(|w| !w.archived).collect()
+    // Collapse multiple non-archived `one_off_chat` workspaces into a single `"Chats"` target.
+    s.workspaces
+        .iter()
+        .find(|w| !w.archived && w.one_off_chat)
+        .into_iter()
+        .collect()
 }
 
 /// Resolves the active workspace for subagent profile operations.
@@ -592,12 +597,27 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let choices = subagent_workspace_choices(s);
     if current_scope == "workspace" {
         let picker_control = if choices.len() > 1 {
-            let labels: Vec<String> = choices.iter().map(|w| workspace_display_name(w)).collect();
-            let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            let pairs: Vec<(String, String)> = choices
+            let mut choice_targets: Vec<ManagementTarget> = choices
                 .iter()
-                .map(|w| (workspace_display_name(w), w.id.clone()))
+                .map(|w| ManagementTarget {
+                    id: w.id.clone(),
+                    label: workspace_display_name(w),
+                    path: w.path.clone(),
+                    is_chats: w.one_off_chat,
+                })
                 .collect();
+            disambiguate_target_labels(&mut choice_targets);
+            let labels: Vec<String> = choice_targets.iter().map(|t| t.label.clone()).collect();
+            let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let pairs: Vec<(String, String)> = choice_targets
+                .iter()
+                .map(|t| (t.label.clone(), t.id.clone()))
+                .collect();
+            let current_choice_label = pairs
+                .iter()
+                .find(|(_, id)| id == &ws_id)
+                .map(|(lbl, _)| lbl.as_str())
+                .unwrap_or(ws_name.as_str());
             let open =
                 s.settings_ui.open_select_key.as_deref() == Some("subagent-workspace-select");
             Some(filled_select(
@@ -605,7 +625,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 Select::new("subagent-workspace-select", &label_refs)
                     .label("Profile workspace")
                     .width(220.0)
-                    .current(Some(ws_name.as_str()))
+                    .current(Some(current_choice_label))
                     .open(open)
                     .on_toggle(|s: &mut AppState| {
                         let open = s.settings_ui.open_select_key.as_deref()

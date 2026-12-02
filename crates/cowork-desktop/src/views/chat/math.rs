@@ -1008,10 +1008,22 @@ pub fn parse_inline_markdown_spans(raw: &str, streaming: bool) -> Vec<MathInline
     parse_inline_markdown_spans_from_parts(split_inline_math(raw, streaming), raw.len())
 }
 
+fn choose_non_colliding_math_sentinel(parts: &[InlineMathPart]) -> String {
+    let mut open = String::from("\u{E000}");
+    while parts
+        .iter()
+        .any(|p| matches!(p, InlineMathPart::Text(t) if t.contains(&open)))
+    {
+        open.push('\u{E002}');
+    }
+    open
+}
+
 fn parse_inline_markdown_spans_from_parts(
     parts: Vec<InlineMathPart>,
     raw_len: usize,
 ) -> Vec<MathInlineSpan> {
+    let sentinel_open = choose_non_colliding_math_sentinel(&parts);
     let mut math_payloads: Vec<(bool, String)> = Vec::new();
     let mut combined = String::with_capacity(raw_len);
 
@@ -1021,14 +1033,14 @@ fn parse_inline_markdown_spans_from_parts(
             InlineMathPart::Math(tex) => {
                 let idx = math_payloads.len();
                 math_payloads.push((false, tex));
-                combined.push('\u{E000}');
+                combined.push_str(&sentinel_open);
                 combined.push_str(&idx.to_string());
                 combined.push('\u{E001}');
             }
             InlineMathPart::StreamingMath(tex) => {
                 let idx = math_payloads.len();
                 math_payloads.push((true, tex));
-                combined.push('\u{E000}');
+                combined.push_str(&sentinel_open);
                 combined.push_str(&idx.to_string());
                 combined.push('\u{E001}');
             }
@@ -1036,7 +1048,14 @@ fn parse_inline_markdown_spans_from_parts(
     }
 
     let mut out = Vec::new();
-    parse_inline_range(&combined, false, false, &math_payloads, &mut out);
+    parse_inline_range(
+        &combined,
+        false,
+        false,
+        &sentinel_open,
+        &math_payloads,
+        &mut out,
+    );
     out
 }
 
@@ -1154,6 +1173,7 @@ fn parse_inline_range(
     s: &str,
     bold: bool,
     italic: bool,
+    sentinel_open: &str,
     math_payloads: &[(bool, String)],
     out: &mut Vec<MathInlineSpan>,
 ) {
@@ -1161,11 +1181,11 @@ fn parse_inline_range(
     let mut i = 0;
 
     while i < bytes.len() {
-        // Private-use sentinel wrapping one Math / StreamingMath token.
-        if s[i..].starts_with('\u{E000}')
-            && let Some(end_rel) = s[i + '\u{E000}'.len_utf8()..].find('\u{E001}')
+        // Non-colliding private-use sentinel wrapping one Math / StreamingMath token.
+        if s[i..].starts_with(sentinel_open)
+            && let Some(end_rel) = s[i + sentinel_open.len()..].find('\u{E001}')
         {
-            let num_start = i + '\u{E000}'.len_utf8();
+            let num_start = i + sentinel_open.len();
             let num_end = num_start + end_rel;
             if let Ok(idx) = s[num_start..num_end].parse::<usize>()
                 && let Some((is_streaming, tex)) = math_payloads.get(idx)
@@ -1220,7 +1240,7 @@ fn parse_inline_range(
         {
             let label = &s[i + 1..close_bracket];
             let url = s[url_start..url_end].trim().to_string();
-            if !label.contains('\u{E000}') {
+            if !label.contains(sentinel_open) {
                 out.push(MathInlineSpan::Link {
                     label: label.to_string(),
                     url,
@@ -1236,7 +1256,14 @@ fn parse_inline_range(
             && let Some(close) = find_emph_closer(s, i + 2, &bytes[i..i + 2])
             && close > i + 2
         {
-            parse_inline_range(&s[i + 2..close], true, italic, math_payloads, out);
+            parse_inline_range(
+                &s[i + 2..close],
+                true,
+                italic,
+                sentinel_open,
+                math_payloads,
+                out,
+            );
             i = close + 2;
             continue;
         }
@@ -1248,7 +1275,14 @@ fn parse_inline_range(
             && let Some(close) = find_emph_closer(s, i + 1, &bytes[i..i + 1])
             && close > i + 1
         {
-            parse_inline_range(&s[i + 1..close], bold, true, math_payloads, out);
+            parse_inline_range(
+                &s[i + 1..close],
+                bold,
+                true,
+                sentinel_open,
+                math_payloads,
+                out,
+            );
             i = close + 1;
             continue;
         }
@@ -2575,5 +2609,21 @@ Result is **$$E = mc^2$$** in `foo_bar` ([spec](cit://1)), price \\$5.
             }
             _ => panic!("expected synchronous Ready outcomes for both scales"),
         }
+    }
+
+    #[test]
+    fn literal_pua_sentinels_in_prose_do_not_collide_with_inline_math() {
+        let spans = parse_inline_markdown_spans("Marker \u{E000}0\u{E001} and $$x^2$$", false);
+        assert_eq!(
+            spans,
+            vec![
+                MathInlineSpan::Text {
+                    text: "Marker \u{E000}0\u{E001} and ".to_string(),
+                    bold: false,
+                    italic: false,
+                },
+                MathInlineSpan::Math("x^2".to_string()),
+            ]
+        );
     }
 }

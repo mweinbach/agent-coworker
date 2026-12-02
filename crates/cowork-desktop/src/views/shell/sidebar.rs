@@ -508,6 +508,7 @@ fn build_pinned_section(
                     active_thread_id == Some(tr.id.as_str()),
                     ThreadIndent::TopLevel,
                     allow_spinners,
+                    "pinned-",
                 )
             })
             .collect()
@@ -608,6 +609,7 @@ fn build_chats_section(
                     active_thread_id == Some(tr.id.as_str()),
                     ThreadIndent::TopLevel,
                     allow_spinners,
+                    "",
                 ));
             }
 
@@ -882,6 +884,7 @@ fn build_workspaces_section(
                     active_thread_id == Some(tr.id.as_str()),
                     ThreadIndent::UnderProject,
                     allow_spinners,
+                    "",
                 ));
             }
             if !search_active && unsectioned.len() > MAX_THREADS_PER_WORKSPACE {
@@ -980,6 +983,7 @@ fn build_thread_section(
                     active_thread_id == Some(thread.id.as_str()),
                     indent,
                     allow_spinners,
+                    "",
                 )
             })
             .collect();
@@ -1087,6 +1091,7 @@ fn push_thread_menu(
 
     let close = |s: &mut AppState| {
         s.shell_ui.context_menu_thread_id = None;
+        s.shell_ui.context_menu_anchor_key = None;
         s.shell_ui.context_menu_point = None;
         s.shell_ui.thread_menu_panel = super::state::ThreadMenuPanel::Main;
     };
@@ -1161,11 +1166,16 @@ fn push_thread_menu(
             .build(k, t),
     ];
     let key = format!("thread-ctx-{}", tr.id);
+    let anchor_key = s
+        .shell_ui
+        .context_menu_anchor_key
+        .clone()
+        .unwrap_or_else(|| format!("thread-actions-{}", tr.id));
     let menu = match point {
         Some((x, y)) => context_menu_at(key, x, y, rows, close, k, t),
         None => anchored_menu(
             key,
-            format!("thread-actions-{}", tr.id),
+            anchor_key,
             Side::Bottom,
             Align::End,
             layout::SPACE_XS,
@@ -1305,6 +1315,7 @@ fn thread_status_mark(
 
 /// One chat (built with the sidebar's [`nav_kit`] as `k`): its title, plus a status mark only while it is working, waiting on the user or
 /// unread. The selected row shows an archive X at rest; the pointer reveals the overflow menu.
+#[allow(clippy::too_many_arguments)]
 fn build_thread_row(
     s: &AppState,
     k: &Kit,
@@ -1313,16 +1324,21 @@ fn build_thread_row(
     selected: bool,
     indent: ThreadIndent,
     allow_spinners: bool,
+    key_prefix: &str,
 ) -> El {
     let title = if tr.title.trim().is_empty() {
         "Untitled chat".to_string()
     } else {
         tr.title.clone()
     };
+    let row_key = format!("{key_prefix}thread-{}", tr.id);
+    let actions_key = format!("{key_prefix}thread-actions-{}", tr.id);
+    let close_key = format!("{key_prefix}thread-close-{}", tr.id);
     let tid_select = tr.id.clone();
     let tid_archive = tr.id.clone();
     let tid_ctx = tr.id.clone();
     let tid_menu = tr.id.clone();
+    let actions_key_press = actions_key.clone();
 
     let mut r = SidebarRow::new(title)
         .height(ROW_H)
@@ -1365,14 +1381,15 @@ fn build_thread_row(
         .help("Chat actions")
         .on_press_tx(move |s: &mut AppState, _| {
             s.shell_ui.context_menu_thread_id = Some(tid_menu.clone());
+            s.shell_ui.context_menu_anchor_key = Some(actions_key_press.clone());
             s.shell_ui.context_menu_point = None;
             s.shell_ui.thread_menu_panel = super::state::ThreadMenuPanel::Main;
         })
         .build(k)
-        .key(format!("thread-actions-{}", tr.id))
+        .key(actions_key)
         .absolute(0.0, 0.0)
         .group_opacity(0.0, 1.0)
-        .group_focus_within(format!("thread-{}", tr.id));
+        .group_focus_within(row_key.clone());
     let mut trailing = row()
         .key("thread-trailing")
         .size(20.0, 20.0)
@@ -1390,7 +1407,7 @@ fn build_thread_row(
                 s.dispatch(Action::Chat(ChatAction::ArchiveThread(tid_archive.clone())));
             })
             .build(k)
-            .key(format!("thread-close-{}", tr.id))
+            .key(close_key)
             .absolute(0.0, 0.0)
             .group_opacity(1.0, 0.0)
             .focusable(false);
@@ -1405,9 +1422,10 @@ fn build_thread_row(
         ThreadIndent::UnderProject => built.pl(NESTED_LABEL_X),
     };
     built
-        .key(format!("thread-{}", tr.id))
+        .key(row_key)
         .on_secondary_press(move |s: &mut AppState, pt, _| {
             s.shell_ui.context_menu_thread_id = Some(tid_ctx.clone());
+            s.shell_ui.context_menu_anchor_key = None;
             s.shell_ui.context_menu_point = Some(pt);
             s.shell_ui.thread_menu_panel = super::state::ThreadMenuPanel::Main;
         })
@@ -1443,5 +1461,63 @@ mod tests {
 
         let next = reorder_project_workspaces(&s, 0, 1);
         assert_eq!(next, vec!["ws-b", "ws-a", "oneoff"]);
+    }
+
+    #[test]
+    fn pinned_and_standard_thread_rows_use_distinct_rune_keys() {
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        s.workspaces.push(WorkspaceRecord {
+            id: "ws-a".into(),
+            name: "Alpha".into(),
+            path: "/tmp/a".into(),
+            ..Default::default()
+        });
+        s.threads.push(ThreadRecord {
+            id: "th-42".into(),
+            workspace_id: "ws-a".into(),
+            title: "Pinned chat".into(),
+            pinned: true,
+            ..Default::default()
+        });
+        let mut rt = rune::Runtime::new(
+            s,
+            |state: &AppState, _cx: &mut rune::Cx<AppState>| {
+                let (kit, tokens) = crate::theme::build_kit(false, false, false);
+                let tr = &state.threads[0];
+                col()
+                    .w_full()
+                    .h_full()
+                    .child(build_thread_row(
+                        state,
+                        &kit,
+                        &tokens,
+                        tr,
+                        true,
+                        ThreadIndent::TopLevel,
+                        false,
+                        "pinned-",
+                    ))
+                    .child(build_thread_row(
+                        state,
+                        &kit,
+                        &tokens,
+                        tr,
+                        true,
+                        ThreadIndent::UnderProject,
+                        false,
+                        "",
+                    ))
+            },
+            (320.0, 240.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.presented("pinned-thread-th-42").is_some());
+        assert!(rt.presented("pinned-thread-actions-th-42").is_some());
+        assert!(rt.presented("thread-th-42").is_some());
+        assert!(rt.presented("thread-actions-th-42").is_some());
     }
 }

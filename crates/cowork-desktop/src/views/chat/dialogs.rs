@@ -21,7 +21,6 @@ pub fn build_cancel_subagents_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<E
         .cancel_subagents_thread_id
         .as_deref()
         .and_then(|id| s.threads.iter().find(|t| t.id == id))
-        .or_else(|| s.active_thread())
     else {
         return;
     };
@@ -191,4 +190,36 @@ pub fn build_transcript_recovery_banner(
         .px(20.0)
         .pt(6.0)
         .child(base::popover_surface(k, t, card).radius(layout::RADIUS_LG))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::{Action, NavAction};
+    use crate::state::ThreadRecord;
+
+    #[test]
+    fn stale_cancel_subagents_modal_never_falls_back_to_unrelated_active_thread() {
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        s.threads.push(ThreadRecord {
+            id: "th-b".into(),
+            workspace_id: "ws-1".into(),
+            title: "Unrelated active thread".into(),
+            ..Default::default()
+        });
+        s.dispatch(Action::Navigate(NavAction::OpenThread("th-b".into())));
+        s.chat_ui.cancel_subagents_open = true;
+        s.chat_ui.cancel_subagents_thread_id = Some("th-deleted-a".into());
+
+        let (kit, _) = crate::theme::build_kit(false, false, false);
+        let mut overlays = Vec::new();
+        build_cancel_subagents_dialog(&s, &kit, &mut overlays);
+        assert!(
+            overlays.is_empty(),
+            "stale cancel_subagents modal for deleted thread must not rebind to active thread"
+        );
+    }
 }

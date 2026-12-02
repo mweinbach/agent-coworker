@@ -307,6 +307,18 @@ pub fn build_mcp_server_config_with_extras(
         _ => "stdio",
     };
 
+    let base_transport_obj = base_config
+        .and_then(|b| b.get("transport"))
+        .and_then(Value::as_object);
+    let base_transport_kind = base_transport_obj
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "http" | "streamable-http" | "streamable_http" => "http",
+            "sse" => "sse",
+            _ => "stdio",
+        });
+
     let transport = if kind == "stdio" {
         let command = draft.command.trim().to_string();
         if command.is_empty() {
@@ -317,18 +329,31 @@ pub fn build_mcp_server_config_with_extras(
         }
         let args = parse_args_line(&draft.args)?;
         let env = parse_env_lines(&draft.env_lines)?;
-        let mut obj = Map::new();
+        let mut obj = if base_transport_kind == Some("stdio") {
+            base_transport_obj.cloned().unwrap_or_default()
+        } else {
+            Map::new()
+        };
+        obj.remove("auth");
+        obj.remove("url");
+        obj.remove("headers");
         obj.insert("type".to_string(), json!("stdio"));
         obj.insert("command".to_string(), json!(command));
         if !args.is_empty() {
             obj.insert("args".to_string(), json!(args));
+        } else {
+            obj.remove("args");
         }
         let cwd = extras.cwd.trim();
         if !cwd.is_empty() {
             obj.insert("cwd".to_string(), json!(cwd));
+        } else {
+            obj.remove("cwd");
         }
         if !env.is_empty() {
             obj.insert("env".to_string(), json!(env));
+        } else {
+            obj.remove("env");
         }
         Value::Object(obj)
     } else {
@@ -346,28 +371,48 @@ pub fn build_mcp_server_config_with_extras(
             });
         }
         let headers = parse_header_lines(&draft.header_lines)?;
-        let mut obj = Map::new();
+        let mut obj = if base_transport_kind == Some(kind) {
+            base_transport_obj.cloned().unwrap_or_default()
+        } else {
+            Map::new()
+        };
+        obj.remove("auth");
+        obj.remove("command");
+        obj.remove("args");
+        obj.remove("cwd");
+        obj.remove("env");
         obj.insert("type".to_string(), json!(kind));
         obj.insert("url".to_string(), json!(url_raw));
         if !headers.is_empty() {
             obj.insert("headers".to_string(), json!(headers));
+        } else {
+            obj.remove("headers");
         }
         Value::Object(obj)
     };
 
-    let mut cfg = Map::new();
+    let mut cfg = base_config
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     cfg.insert("name".to_string(), json!(name));
     cfg.insert("transport".to_string(), transport);
     cfg.insert("enabled".to_string(), json!(draft.enabled));
     if extras.required {
         cfg.insert("required".to_string(), json!(true));
+    } else {
+        cfg.remove("required");
     }
     if let Some(r) = retries {
         cfg.insert("retries".to_string(), json!(r));
+    } else {
+        cfg.remove("retries");
     }
     let icon = extras.icon.trim();
     if !icon.is_empty() {
         cfg.insert("icon".to_string(), json!(icon));
+    } else {
+        cfg.remove("icon");
     }
 
     let auth_kind = extras.auth_type.trim().to_ascii_lowercase();
@@ -377,27 +422,50 @@ pub fn build_mcp_server_config_with_extras(
 
     let auth_value: Option<Value> = match auth_kind.as_str() {
         "api_key" => {
-            let mut auth = Map::new();
+            let mut auth = existing_auth
+                .and_then(Value::as_object)
+                .filter(|obj| obj.get("type").and_then(Value::as_str) == Some("api_key"))
+                .cloned()
+                .unwrap_or_default();
             auth.insert("type".to_string(), json!("api_key"));
             if !extras.header_name.trim().is_empty() {
                 auth.insert("headerName".to_string(), json!(extras.header_name.trim()));
+            } else {
+                auth.remove("headerName");
             }
             if !extras.prefix.trim().is_empty() {
                 auth.insert("prefix".to_string(), json!(extras.prefix.trim()));
+            } else {
+                auth.remove("prefix");
             }
             if !extras.key_id.trim().is_empty() {
                 auth.insert("keyId".to_string(), json!(extras.key_id.trim()));
+            } else {
+                auth.remove("keyId");
             }
             Some(Value::Object(auth))
         }
         "oauth" => {
-            let mut auth = Map::new();
+            let mut auth = existing_auth
+                .and_then(Value::as_object)
+                .filter(|obj| {
+                    matches!(
+                        obj.get("type").and_then(Value::as_str),
+                        Some("oauth" | "oauth_pending")
+                    )
+                })
+                .cloned()
+                .unwrap_or_default();
             auth.insert("type".to_string(), json!("oauth"));
             if !extras.oauth_scope.trim().is_empty() {
                 auth.insert("scope".to_string(), json!(extras.oauth_scope.trim()));
+            } else {
+                auth.remove("scope");
             }
             if !extras.oauth_resource.trim().is_empty() {
                 auth.insert("resource".to_string(), json!(extras.oauth_resource.trim()));
+            } else {
+                auth.remove("resource");
             }
             let mode = if extras.oauth_mode.trim().eq_ignore_ascii_case("code") {
                 "code"
@@ -419,6 +487,8 @@ pub fn build_mcp_server_config_with_extras(
     };
     if let Some(auth) = auth_value {
         cfg.insert("auth".to_string(), auth);
+    } else {
+        cfg.remove("auth");
     }
 
     Ok((name, Value::Object(cfg)))

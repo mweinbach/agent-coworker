@@ -11,7 +11,7 @@ use rune_kit::{ControlSize, Dialog, Kit, TextInput, Toast, ToastRegion};
 use crate::actions::{Action, ChatAction, NativeAction, NavAction, ShellAction};
 use crate::router::SettingsPageId;
 use crate::state::{
-    AppState, ConfirmDialogRequest, NotificationTone, WorkflowRunView, dismiss_toast,
+    AppState, ConfirmDialogRequest, NotificationTone, WindowMode, WorkflowRunView, dismiss_toast,
 };
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
@@ -55,12 +55,14 @@ pub fn build_overlays(
 ) -> Vec<El> {
     let scene = scene_shell_overlay(s);
     let scene = scene.as_deref();
-    if let Some(pal) = palette::build_command_palette(s, k, t, scene == Some("palette")) {
-        subview_overlays.push(pal);
-    }
+    if s.window_mode == WindowMode::Main {
+        if let Some(pal) = palette::build_command_palette(s, k, t, scene == Some("palette")) {
+            subview_overlays.push(pal);
+        }
 
-    if let Some(search) = build_sidebar_search_overlay(s, k, t, scene == Some("search")) {
-        subview_overlays.push(search);
+        if let Some(search) = build_sidebar_search_overlay(s, k, t, scene == Some("search")) {
+            subview_overlays.push(search);
+        }
     }
     match scene {
         Some("confirm") => push_external_url_dialog(
@@ -73,7 +75,9 @@ pub fn build_overlays(
         _ => {}
     }
 
-    onboarding::push_onboarding_overlays(s, k, t, &mut subview_overlays);
+    if s.window_mode == WindowMode::Main {
+        onboarding::push_onboarding_overlays(s, k, t, &mut subview_overlays);
+    }
 
     push_lmstudio_start_modal(s, k, t, &mut subview_overlays);
     push_external_url_dialog(
@@ -424,10 +428,11 @@ pub(crate) fn collect_search_overlay_items(s: &AppState) -> Vec<SearchOverlayIte
     let ws_filter = s.shell_ui.search_workspace_filter.as_deref();
     let mut items = Vec::new();
 
-    // Index workspace names once (O(W)) instead of O(T * W) linear scans per thread/task.
+    // Index user-visible project names once (O(W)); one-off chat workspaces label as "Chat".
     let ws_names: HashMap<&str, &str> = s
         .workspaces
         .iter()
+        .filter(|w| !w.one_off_chat)
         .map(|w| (w.id.as_str(), w.name.as_str()))
         .collect();
 
@@ -436,13 +441,13 @@ pub(crate) fn collect_search_overlay_items(s: &AppState) -> Vec<SearchOverlayIte
         .threads
         .iter()
         .filter(|th| th.is_standard_chat())
-        .filter(|th| ws_filter.is_none_or(|wid| th.workspace_id == wid))
+        .filter(|th| ws_filter.is_none_or(|wid| th.effective_project_id() == wid))
         .filter(|th| {
             if query.is_empty() {
                 return true;
             }
             let ws_name = ws_names
-                .get(th.workspace_id.as_str())
+                .get(th.effective_project_id())
                 .copied()
                 .unwrap_or("Chat");
             let title = if th.title.trim().is_empty() {
@@ -467,7 +472,7 @@ pub(crate) fn collect_search_overlay_items(s: &AppState) -> Vec<SearchOverlayIte
 
     for th in matching_threads {
         let ws_name = ws_names
-            .get(th.workspace_id.as_str())
+            .get(th.effective_project_id())
             .copied()
             .unwrap_or("Chat");
         let title = if th.title.trim().is_empty() {
@@ -495,6 +500,7 @@ pub(crate) fn collect_search_overlay_items(s: &AppState) -> Vec<SearchOverlayIte
     for ws in s
         .workspaces
         .iter()
+        .filter(|w| !w.one_off_chat)
         .filter(|w| ws_filter.is_none_or(|wid| wid == w.id))
         .filter(|w| {
             query.is_empty()
@@ -626,7 +632,7 @@ fn build_sidebar_search_overlay(
             .build(k),
         );
 
-    for ws in s.workspaces.iter().take(5) {
+    for ws in s.workspaces.iter().filter(|w| !w.one_off_chat).take(5) {
         let wid = ws.id.clone();
         let active = s.shell_ui.search_workspace_filter.as_deref() == Some(ws.id.as_str());
         chips = chips.child(

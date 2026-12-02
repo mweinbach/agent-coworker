@@ -57,6 +57,8 @@ pub struct ChatUiState {
     pub tool_diff_states: HashMap<String, DiffState>,
     /// Cached `(file_count, total_lines)` per interactive diff tool ID so expanded cards don't re-run `extract_tool_diff`.
     pub tool_diff_meta: HashMap<String, (usize, usize)>,
+    /// Content fingerprint (`tool_diff_fingerprint`) corresponding to each cached `tool_diff_states` entry.
+    pub tool_diff_fingerprints: HashMap<String, u64>,
     /// Per-tool revision counter bumped when `tool_diff_states` is created or switched between Unified/Split.
     pub tool_diff_rev: HashMap<String, u64>,
     /// Immutable empty fallback used by `DiffView` closures if a state entry is cleared mid-frame.
@@ -141,6 +143,7 @@ impl Default for ChatUiState {
             expanded_raw_io: HashSet::new(),
             tool_diff_states: HashMap::new(),
             tool_diff_meta: HashMap::new(),
+            tool_diff_fingerprints: HashMap::new(),
             tool_diff_rev: HashMap::new(),
             empty_diff_state: DiffState::new(Vec::new()),
             expanded_errors: HashSet::new(),

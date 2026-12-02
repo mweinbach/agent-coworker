@@ -405,6 +405,7 @@ pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteIte
     let ws_names: HashMap<&str, &str> = s
         .workspaces
         .iter()
+        .filter(|w| !w.one_off_chat)
         .map(|w| (w.id.as_str(), w.name.as_str()))
         .collect();
 
@@ -414,9 +415,9 @@ pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteIte
             break;
         }
         let ws_name = ws_names
-            .get(th.workspace_id.as_str())
+            .get(th.effective_project_id())
             .copied()
-            .unwrap_or("Workspace");
+            .unwrap_or("Chat");
         if matches_query(query, &th.title, ws_name) {
             out.push(PaletteItem {
                 key: format!("pal-th-{}", th.id),

@@ -2034,3 +2034,131 @@ fn scoped_memory_dialog_uses_create_only_mode_for_new_facts_and_upsert_for_edits
         "expected new remembered fact to dispatch mode=\"create\" over WS"
     );
 }
+
+#[test]
+fn shared_workspace_defaults_patch_preserves_three_tier_inheritance() {
+    use crate::state::WorkspaceRuntime;
+    use crate::views::settings::workspaces::build_shared_workspace_defaults_patch;
+    use serde_json::{Value, json};
+
+    let src = WorkspaceRecord::new("ws-src", "App", "/tmp/app", 1);
+    let rt = WorkspaceRuntime {
+        control_session_config: Some(json!({
+            "memoryGenerationModel": "openai:gpt-4o-mini",
+            "workflowMaxConcurrentAgents": 4,
+            "advancedMemory": true,
+            "enableMemory": true,
+            "memoryRequireApproval": true,
+            "observabilityEnabled": true,
+        })),
+        ..Default::default()
+    };
+
+    let patch = build_shared_workspace_defaults_patch(&src, Some(&rt));
+    let obj = patch.as_object().expect("patch object");
+    assert_eq!(
+        obj.get("clearDefaultMemoryGenerationModel"),
+        Some(&json!(true))
+    );
+    assert!(!obj.contains_key("defaultMemoryGenerationModel"));
+    assert_eq!(
+        obj.get("defaultWorkflowMaxConcurrentAgents"),
+        Some(&Value::Null)
+    );
+    assert_eq!(obj.get("defaultAdvancedMemory"), Some(&Value::Null));
+    assert!(!obj.contains_key("enableMemory"));
+    assert!(!obj.contains_key("memoryRequireApproval"));
+    assert!(!obj.contains_key("observabilityEnabled"));
+}
+
+#[test]
+fn management_targets_disambiguate_duplicate_names_and_chats_collision() {
+    let mut s = AppState::default();
+    s.workspaces
+        .push(WorkspaceRecord::new("ws-1", "api", "/work/api", 1));
+    s.workspaces
+        .push(WorkspaceRecord::new("ws-2", "api", "/personal/api", 2));
+    s.workspaces
+        .push(WorkspaceRecord::new("ws-3", "Chats", "/Users/me/Chats", 3));
+    let mut one_off = WorkspaceRecord::new("ws-chat", "Chats", "/Users/me/.cowork/chats/c1", 4);
+    one_off.one_off_chat = true;
+    s.workspaces.push(one_off);
+
+    let targets = management_targets(&s);
+    assert_eq!(targets.len(), 4);
+    let unique_labels: std::collections::HashSet<&str> =
+        targets.iter().map(|t| t.label.as_str()).collect();
+    assert_eq!(
+        unique_labels.len(),
+        targets.len(),
+        "every settings target must have a unique Select label: {:?}",
+        targets.iter().map(|t| &t.label).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn subagent_workspace_choices_collapses_multiple_one_off_chats_without_projects() {
+    use crate::views::settings::subagents::subagent_workspace_choices;
+
+    let mut s = AppState::default();
+    let mut c1 = WorkspaceRecord::new("ws-c1", "Chats", "/tmp/c1", 1);
+    c1.one_off_chat = true;
+    let mut c2 = WorkspaceRecord::new("ws-c2", "Chats", "/tmp/c2", 2);
+    c2.one_off_chat = true;
+    s.workspaces.push(c1);
+    s.workspaces.push(c2);
+
+    let choices = subagent_workspace_choices(&s);
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].id, "ws-c1");
+}
+
+#[test]
+fn mcp_server_config_edit_preserves_non_editor_base_fields() {
+    use crate::views::settings::mcp_server_draft::{
+        McpDraftInput, McpServerDraftExtras, build_mcp_server_config_with_extras,
+    };
+    use serde_json::json;
+
+    let base = json!({
+        "name": "github",
+        "enabled": true,
+        "timeoutMs": 60000,
+        "toolTimeoutMs": 120000,
+        "transport": {
+            "type": "http",
+            "url": "https://mcp.example.com",
+            "customFlag": true
+        },
+        "auth": {
+            "type": "oauth",
+            "clientId": "cid-123",
+            "scope": "repo"
+        }
+    });
+    let draft = McpDraftInput {
+        name: "github".into(),
+        transport: "http".into(),
+        enabled: false,
+        url: "https://mcp.example.com/v2".into(),
+        ..Default::default()
+    };
+    let extras = McpServerDraftExtras {
+        auth_type: "oauth".into(),
+        oauth_scope: "repo read:org".into(),
+        ..Default::default()
+    };
+
+    let (_, built) = build_mcp_server_config_with_extras(&draft, &extras, Some(&base))
+        .expect("valid edited config");
+    assert_eq!(built["enabled"], json!(false));
+    assert_eq!(built["timeoutMs"], json!(60000));
+    assert_eq!(built["toolTimeoutMs"], json!(120000));
+    assert_eq!(
+        built["transport"]["url"],
+        json!("https://mcp.example.com/v2")
+    );
+    assert_eq!(built["transport"]["customFlag"], json!(true));
+    assert_eq!(built["auth"]["clientId"], json!("cid-123"));
+    assert_eq!(built["auth"]["scope"], json!("repo read:org"));
+}

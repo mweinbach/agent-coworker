@@ -1081,7 +1081,14 @@ fn dispatch_ask_submit(
             .map(|e| e.text.trim().to_string())
             .filter(|v| !v.is_empty())
         {
-            vals.push(typed);
+            if q.multi_select {
+                if !vals.iter().any(|x| x == &typed) {
+                    vals.push(typed);
+                }
+            } else {
+                vals.clear();
+                vals.push(typed);
+            }
         }
         if vals.is_empty() {
             vals.push(ASK_SKIP_TOKEN.to_string());
@@ -1272,5 +1279,73 @@ mod tests {
         assert_eq!(heading, "Run potentially dangerous command?");
         assert_eq!(badge, "High risk");
         assert!(matches!(tone, Tone::Danger));
+    }
+
+    #[test]
+    fn multi_question_single_select_custom_text_replaces_selected_option() {
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        s.workspace_socket_by_id
+            .insert("ws-1".into(), crate::ws::WsConnectionState::Connected);
+        let spec = parse_ask_prompt_spec(&json!({
+            "questions": [
+                {
+                    "id": "q0",
+                    "question": "Pick one",
+                    "multiSelect": false,
+                    "options": ["Option A", "Option B"]
+                },
+                {
+                    "id": "q1",
+                    "question": "Pick many",
+                    "multiSelect": true,
+                    "options": ["X", "Y"]
+                }
+            ]
+        }));
+        let id = cowork_protocol::JsonRpcLiteId::Number(7);
+        let req_key = request_id_key(&id);
+        s.thread_runtime_by_id
+            .entry("th-1".into())
+            .or_default()
+            .pending_interactions
+            .push(ChatInteraction::UserInput {
+                request_id: id.clone(),
+                item_id: "ask-1".into(),
+                questions: json!([]),
+            });
+        s.chat_ui
+            .ask_selected_options
+            .insert(format!("{req_key}:q0"), vec!["Option A".to_string()]);
+        s.chat_ui
+            .ask_text_edits
+            .insert(format!("{req_key}:q0"), TextEdit::new("custom answer"));
+        s.chat_ui
+            .ask_selected_options
+            .insert(format!("{req_key}:q1"), vec!["X".to_string()]);
+        s.chat_ui
+            .ask_text_edits
+            .insert(format!("{req_key}:q1"), TextEdit::new("extra"));
+
+        assert!(dispatch_ask_submit(
+            &mut s, &req_key, &spec, "ws-1", "th-1", &id
+        ));
+        let sent = s
+            .services
+            .emitted_ws_commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                crate::ws::WsCommand::SendServerResponse { result, .. } => Some(result.clone()),
+                _ => None,
+            })
+            .expect("expected SendServerResponse for multi-question ask");
+        assert_eq!(
+            sent["answers"]["q0"]["answers"],
+            json!(["custom answer"]),
+            "single-select question must not submit both selected option and custom text"
+        );
+        assert_eq!(sent["answers"]["q1"]["answers"], json!(["X", "extra"]));
     }
 }

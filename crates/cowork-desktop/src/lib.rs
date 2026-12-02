@@ -1437,7 +1437,7 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn handle_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if rune_kit::shell::is_sidebar_toggle(ev) {
+    if state.window_mode == WindowMode::Main && rune_kit::shell::is_sidebar_toggle(ev) {
         state.dispatch(Action::Shell(ShellAction::ToggleSidebar));
         return true;
     }
@@ -1458,7 +1458,12 @@ pub fn handle_global_menu_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut
         || state.lmstudio_start_modal.is_some()
         || state.agent_viewer.is_some();
 
-    if !overlay_open && ev.is_command('k') && ev.mods.shift && !ev.mods.alt {
+    if state.window_mode == WindowMode::Main
+        && !overlay_open
+        && ev.is_command('k')
+        && ev.mods.shift
+        && !ev.mods.alt
+    {
         return native::menu::dispatch_menu_command_with_tx(state, tx, "file.open_skills");
     }
 

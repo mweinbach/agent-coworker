@@ -126,29 +126,16 @@ fn build_tool_calling_patch(tc: &WorkspaceToolCalling) -> Value {
 
 pub(crate) fn build_shared_workspace_defaults_patch(
     src: &WorkspaceRecord,
-    src_runtime: Option<&WorkspaceRuntime>,
+    _src_runtime: Option<&WorkspaceRuntime>,
 ) -> Value {
     let mut patch = serde_json::Map::new();
     let src_defaults = src.defaults.as_object();
-    let src_cfg = src_runtime
-        .and_then(|rt| rt.control_session_config.as_ref())
-        .and_then(Value::as_object);
     let pick_default = |keys: &[&str]| -> Option<Value> {
         keys.iter().find_map(|k| {
             src_defaults
                 .and_then(|d| d.get(*k))
                 .filter(|v| !v.is_null())
                 .cloned()
-        })
-    };
-    let pick_effective = |default_keys: &[&str], cfg_keys: &[&str]| -> Option<Value> {
-        pick_default(default_keys).or_else(|| {
-            cfg_keys.iter().find_map(|k| {
-                src_cfg
-                    .and_then(|c| c.get(*k))
-                    .filter(|v| !v.is_null())
-                    .cloned()
-            })
         })
     };
 
@@ -262,17 +249,16 @@ pub(crate) fn build_shared_workspace_defaults_patch(
         );
     }
 
-    // Clearable override 3: memory generation model.
-    if let Some(mem_model) = pick_effective(
-        &["defaultMemoryGenerationModel", "memoryGenerationModel"],
-        &["memoryGenerationModel"],
-    )
-    .and_then(|v| {
-        v.as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    }) {
+    // Clearable override 3: memory generation model (only propagate explicit persisted overrides,
+    // never materialize inherited runtime config values back as workspace overrides).
+    if let Some(mem_model) =
+        pick_default(&["defaultMemoryGenerationModel", "memoryGenerationModel"]).and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    {
         patch.insert(
             "defaultMemoryGenerationModel".to_string(),
             Value::String(mem_model),
@@ -284,14 +270,11 @@ pub(crate) fn build_shared_workspace_defaults_patch(
         );
     }
 
-    // Workflow concurrency.
-    if let Some(concurrency) = pick_effective(
-        &[
-            "defaultWorkflowMaxConcurrentAgents",
-            "workflowMaxConcurrentAgents",
-        ],
-        &["workflowMaxConcurrentAgents"],
-    ) {
+    // Workflow concurrency (clear to inherit when unset in `src.defaults`).
+    if let Some(concurrency) = pick_default(&[
+        "defaultWorkflowMaxConcurrentAgents",
+        "workflowMaxConcurrentAgents",
+    ]) {
         patch.insert(
             "defaultWorkflowMaxConcurrentAgents".to_string(),
             concurrency,
@@ -303,39 +286,25 @@ pub(crate) fn build_shared_workspace_defaults_patch(
         );
     }
 
-    // Memory settings.
-    for (patch_key, default_keys, cfg_keys, fallback) in [
-        (
-            "defaultAdvancedMemory",
-            &[
-                "defaultAdvancedMemory",
-                "advancedMemory",
-                "advancedMemoryEnabled",
-            ][..],
-            &["advancedMemory"][..],
-            Some(Value::Bool(false)),
-        ),
-        (
-            "enableMemory",
-            &["enableMemory"][..],
-            &["enableMemory"][..],
-            None,
-        ),
-        (
-            "memoryRequireApproval",
-            &["memoryRequireApproval"][..],
-            &["memoryRequireApproval"][..],
-            None,
-        ),
-        (
-            "observabilityEnabled",
-            &["observabilityEnabled"][..],
-            &["observabilityEnabled"][..],
-            None,
-        ),
+    // Advanced memory override (clear to inherit when unset in `src.defaults`).
+    if let Some(val) = pick_default(&[
+        "defaultAdvancedMemory",
+        "advancedMemory",
+        "advancedMemoryEnabled",
+    ]) {
+        patch.insert("defaultAdvancedMemory".to_string(), val);
+    } else {
+        patch.insert("defaultAdvancedMemory".to_string(), Value::Null);
+    }
+
+    // Optional explicit workspace overrides (only propagate when explicitly overridden on `src`).
+    for key in [
+        "enableMemory",
+        "memoryRequireApproval",
+        "observabilityEnabled",
     ] {
-        if let Some(val) = pick_effective(default_keys, cfg_keys).or(fallback) {
-            patch.insert(patch_key.to_string(), val);
+        if let Some(val) = pick_default(&[key]) {
+            patch.insert(key.to_string(), val);
         }
     }
 

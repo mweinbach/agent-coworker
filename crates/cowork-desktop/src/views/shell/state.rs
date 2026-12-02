@@ -150,6 +150,7 @@ pub struct ShellUiState {
     pub renaming_thread_id: Option<String>,
     pub rename_edit: TextEdit,
     pub context_menu_thread_id: Option<String>,
+    pub context_menu_anchor_key: Option<String>,
     pub context_menu_point: Option<PointerPress>,
     pub thread_menu_panel: ThreadMenuPanel,
     pub new_thread_section_thread_id: Option<String>,
@@ -219,6 +220,7 @@ impl Default for ShellUiState {
             renaming_thread_id: None,
             rename_edit: TextEdit::new(""),
             context_menu_thread_id: None,
+            context_menu_anchor_key: None,
             context_menu_point: None,
             thread_menu_panel: ThreadMenuPanel::Main,
             new_thread_section_thread_id: None,
@@ -321,7 +323,11 @@ pub(crate) fn any_non_menu_overlay_open(s: &AppState) -> bool {
         || s.shell_ui.usage_popover_open
         || s.shell_ui.onboarding_confirm_discard
         || s.agent_viewer.is_some()
-        || s.chat_ui.cancel_subagents_open
+        || (s.chat_ui.cancel_subagents_open
+            && s.chat_ui
+                .cancel_subagents_thread_id
+                .as_deref()
+                .is_some_and(|id| s.threads.iter().any(|t| t.id == id)))
 }
 
 /// Starts inline renaming for a chat and seeds the editor with its current title.
@@ -375,6 +381,7 @@ fn handle_thread_menu_shortcut(s: &mut AppState, ev: &KeyEvent) -> bool {
         "a" => Some(Action::Chat(ChatAction::ArchiveThread(thread_id))),
         "d" => {
             s.shell_ui.context_menu_thread_id = None;
+            s.shell_ui.context_menu_anchor_key = None;
             s.shell_ui.context_menu_point = None;
             s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
             s.shell_ui.pending_delete_thread_id = Some(thread_id);
@@ -382,6 +389,7 @@ fn handle_thread_menu_shortcut(s: &mut AppState, ev: &KeyEvent) -> bool {
         }
         "r" => {
             s.shell_ui.context_menu_thread_id = None;
+            s.shell_ui.context_menu_anchor_key = None;
             s.shell_ui.context_menu_point = None;
             s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
             begin_thread_rename(s, thread_id);
@@ -392,6 +400,7 @@ fn handle_thread_menu_shortcut(s: &mut AppState, ev: &KeyEvent) -> bool {
         return false;
     };
     s.shell_ui.context_menu_thread_id = None;
+    s.shell_ui.context_menu_anchor_key = None;
     s.shell_ui.context_menu_point = None;
     s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
     s.dispatch(action);
@@ -402,8 +411,9 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if handle_thread_menu_shortcut(s, ev) {
         return true;
     }
-    if rune_kit::shell::is_sidebar_toggle(ev)
-        || (ev.is_command('b') && !ev.mods.shift && !ev.mods.alt)
+    if s.window_mode == WindowMode::Main
+        && (rune_kit::shell::is_sidebar_toggle(ev)
+            || (ev.is_command('b') && !ev.mods.shift && !ev.mods.alt))
     {
         if s.shell_ui.menu_bar.is_active() || s.shell_ui.menu_bar.temp_revealed {
             super::menu_bar::dismiss_menu_bar(s, tx, false);
@@ -426,7 +436,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if ev.is_command('k') && !ev.mods.alt && !ev.mods.shift {
+    if s.window_mode == WindowMode::Main && ev.is_command('k') && !ev.mods.alt && !ev.mods.shift {
         if s.shell_ui.menu_bar.is_active() || s.shell_ui.menu_bar.temp_revealed {
             super::menu_bar::dismiss_menu_bar(s, tx, false);
         }
@@ -434,7 +444,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if ev.is_command('f') && ev.mods.shift && !ev.mods.alt {
+    if s.window_mode == WindowMode::Main && ev.is_command('f') && ev.mods.shift && !ev.mods.alt {
         if s.shell_ui.menu_bar.is_active() || s.shell_ui.menu_bar.temp_revealed {
             super::menu_bar::dismiss_menu_bar(s, tx, false);
         }
@@ -445,7 +455,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if s.command_palette_open {
+    if s.window_mode == WindowMode::Main && s.command_palette_open {
         match ev.key {
             Key::Up => {
                 s.shell_ui.command_palette_selected =
@@ -477,7 +487,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    if s.shell_ui.search_overlay_open {
+    if s.window_mode == WindowMode::Main && s.shell_ui.search_overlay_open {
         let quick_slot = if !ev.mods.alt && !ev.mods.shift {
             ['1', '2', '3', '4', '5', '6', '7', '8', '9']
                 .into_iter()
@@ -521,7 +531,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    if ev.is_command('i') && ev.mods.alt {
+    if s.window_mode == WindowMode::Main && ev.is_command('i') && ev.mods.alt {
         toggle_right_inspector(s);
         return true;
     }
@@ -541,7 +551,11 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if ev.is_command('n') && !ev.mods.shift && !ev.mods.alt {
+    if matches!(s.window_mode, WindowMode::Main | WindowMode::QuickChat)
+        && ev.is_command('n')
+        && !ev.mods.shift
+        && !ev.mods.alt
+    {
         let ws = s.active_workspace_id.clone();
         s.dispatch(Action::Navigate(NavAction::OpenNewChat {
             workspace_id: ws,
@@ -549,7 +563,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if ev.is_command(',') && !ev.mods.shift {
+    if s.window_mode == WindowMode::Main && ev.is_command(',') && !ev.mods.shift {
         s.dispatch(Action::Navigate(NavAction::OpenSettings(None)));
         return true;
     }
@@ -612,7 +626,11 @@ fn has_blocking_overlay_or_focused_input(s: &AppState) -> bool {
         || s.shell_ui.right_overlay_open
         || s.shell_ui.onboarding_confirm_discard
         || s.agent_viewer.is_some()
-        || s.chat_ui.cancel_subagents_open
+        || (s.chat_ui.cancel_subagents_open
+            && s.chat_ui
+                .cancel_subagents_thread_id
+                .as_deref()
+                .is_some_and(|id| s.threads.iter().any(|t| t.id == id)))
         || s.chat_ui.reasoning_open
         || s.chat_ui.landing_target_open
         || s.chat_ui.model_combobox.is_open()
@@ -688,7 +706,7 @@ pub fn handle_escape(s: &mut AppState) -> bool {
         super::palette::close_command_palette(s);
         return true;
     }
-    if s.shell_ui.search_overlay_open {
+    if s.window_mode == WindowMode::Main && s.shell_ui.search_overlay_open {
         s.shell_ui.search_overlay_open = false;
         s.shell_ui.search_selected = 0;
         return true;
@@ -710,6 +728,7 @@ pub fn handle_escape(s: &mut AppState) -> bool {
             s.shell_ui.thread_menu_panel = ThreadMenuPanel::Main;
         } else {
             s.shell_ui.context_menu_thread_id = None;
+            s.shell_ui.context_menu_anchor_key = None;
             s.shell_ui.context_menu_point = None;
         }
         return true;
@@ -769,6 +788,19 @@ pub fn handle_escape(s: &mut AppState) -> bool {
         s.shell_ui.right_overlay_open = false;
         return true;
     }
+    if s.chat_ui.cancel_subagents_open {
+        s.chat_ui.cancel_subagents_open = false;
+        s.chat_ui.cancel_subagents_thread_id = None;
+        return true;
+    }
+    if s.chat_ui.active_citation_popover.is_some() {
+        s.chat_ui.active_citation_popover = None;
+        return true;
+    }
+    if s.chat_ui.active_mention_popover.is_some() {
+        s.chat_ui.active_mention_popover = None;
+        return true;
+    }
     if s.active_file_preview.is_some() {
         s.shell_ui.preview_maximized = false;
         s.dispatch(Action::Shell(ShellAction::CloseFilePreview));
@@ -776,6 +808,10 @@ pub fn handle_escape(s: &mut AppState) -> bool {
     }
     if s.chat_ui.comparison.is_some() {
         crate::views::chat::comparison::ComparisonView::close(s);
+        return true;
+    }
+    if s.agent_viewer.is_some() {
+        s.dispatch(Action::Chat(ChatAction::CloseAgentViewer));
         return true;
     }
     if s.route().view == ViewId::Settings {
@@ -793,7 +829,7 @@ pub fn handle_escape(s: &mut AppState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{ConfirmDialogRequest, ThreadRecord};
+    use crate::state::{ConfirmDialogRequest, ThreadRecord, WorkspaceRecord};
 
     #[test]
     fn escape_dismisses_highest_priority_overlay_first() {
@@ -1103,5 +1139,127 @@ mod tests {
         assert!(handle_key(&mut s, &pin, &mut tx));
         assert!(s.threads[0].pinned);
         assert!(s.shell_ui.context_menu_thread_id.is_none());
+    }
+
+    #[test]
+    fn thread_window_ignores_main_shell_navigation_shortcuts_and_escape_closes_agent_viewer() {
+        let mut s = AppState {
+            scene_mode: true,
+            window_mode: WindowMode::Thread,
+            ..Default::default()
+        };
+        s.workspaces
+            .push(WorkspaceRecord::new("ws-1", "App", "/tmp/app", 1));
+        s.threads.push(ThreadRecord {
+            id: "th-1".into(),
+            workspace_id: "ws-1".into(),
+            title: "Pinned window".into(),
+            ..Default::default()
+        });
+        s.thread_window_target = Some("th-1".into());
+        assert!(s.bind_thread_window_if_needed());
+
+        let mut tx = Tx::default();
+        let cmd_mods = rune::Mods {
+            cmd: true,
+            ..Default::default()
+        };
+        let cmd_shift_mods = rune::Mods {
+            cmd: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // CLI-51: Cmd+N, Cmd+,, Cmd+K, Cmd+Shift+F must NOT unbind or navigate WindowMode::Thread.
+        for ev in [
+            KeyEvent {
+                key: Key::Command('n'),
+                mods: cmd_mods,
+            },
+            KeyEvent {
+                key: Key::Command(','),
+                mods: cmd_mods,
+            },
+            KeyEvent {
+                key: Key::Command('k'),
+                mods: cmd_mods,
+            },
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_shift_mods,
+            },
+        ] {
+            assert!(!handle_key(&mut s, &ev, &mut tx));
+            assert_eq!(s.route().active_thread_id.as_deref(), Some("th-1"));
+            assert_eq!(s.route().view, ViewId::Chat);
+            assert!(!s.command_palette_open);
+            assert!(!s.shell_ui.search_overlay_open);
+        }
+
+        // CLI-53: Escape dismisses inline AgentRunViewer instead of falling through to close_window.
+        s.agent_viewer = Some(crate::state::AgentViewerState {
+            thread_id: "th-1".into(),
+            agent_id: "sub-1".into(),
+            title: "Explorer".into(),
+        });
+        assert!(handle_escape(&mut s));
+        assert!(s.agent_viewer.is_none());
+    }
+
+    #[test]
+    fn search_overlay_and_palette_hide_one_off_workspaces_and_follow_project_moves() {
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        s.workspaces.push(WorkspaceRecord {
+            id: "ws-oneoff".into(),
+            name: "one-off-chats".into(),
+            path: "/tmp/.cowork/chats".into(),
+            one_off_chat: true,
+            ..Default::default()
+        });
+        s.workspaces.push(WorkspaceRecord {
+            id: "ws-proj".into(),
+            name: "App".into(),
+            path: "/tmp/app".into(),
+            ..Default::default()
+        });
+        s.threads.push(ThreadRecord {
+            id: "th-moved".into(),
+            workspace_id: "ws-oneoff".into(),
+            project_id: Some("ws-proj".into()),
+            title: "Moved chat".into(),
+            updated_at: 100,
+            ..Default::default()
+        });
+
+        // CLI-52: oneOffChat must not appear under Projects in Search Overlay.
+        let all_items = super::super::overlays::collect_search_overlay_items(&s);
+        assert!(
+            all_items.iter().all(|item| item.key != "sr-ws-ws-oneoff"),
+            "hidden oneOffChat workspace must not appear as a Project in Search Overlay"
+        );
+
+        // Filtering Search Overlay by ws-proj must include th-moved via effective_project_id().
+        s.shell_ui.search_workspace_filter = Some("ws-proj".into());
+        let filtered = super::super::overlays::collect_search_overlay_items(&s);
+        let moved_item = filtered
+            .iter()
+            .find(|item| item.key == "sr-th-th-moved")
+            .expect("project-moved chat must match its destination project filter");
+        assert!(
+            moved_item.subtitle.starts_with("App"),
+            "moved chat subtitle must reflect effective project name, got {:?}",
+            moved_item.subtitle
+        );
+
+        // Command palette must also label moved chat using effective_project_id().
+        let palette_items = super::super::palette::collect_palette_items(&s, "moved");
+        let pal_moved = palette_items
+            .iter()
+            .find(|item| item.key == "pal-th-th-moved")
+            .expect("moved chat should appear in palette");
+        assert_eq!(pal_moved.subtitle, "App");
     }
 }

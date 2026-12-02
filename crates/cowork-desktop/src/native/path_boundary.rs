@@ -72,6 +72,26 @@ pub fn is_path_equal_or_inside(root_path: &Path, target_path: &Path) -> bool {
     is_path_equal_or_inside_for_platform(root_path, target_path, host_platform())
 }
 
+/// Checks whether two paths refer to the same location on `platform` (ASCII case-insensitive
+/// on Windows, case-sensitive elsewhere).
+pub fn is_same_path_for_platform(a: &Path, b: &Path, platform: &str) -> bool {
+    let norm_a = normalize_for_boundary_check(a);
+    let norm_b = normalize_for_boundary_check(b);
+    let case_insensitive = platform == "win32";
+    let comps_a: Vec<Component<'_>> = norm_a.components().collect();
+    let comps_b: Vec<Component<'_>> = norm_b.components().collect();
+    comps_a.len() == comps_b.len()
+        && comps_a
+            .iter()
+            .zip(comps_b.iter())
+            .all(|(&ca, &cb)| components_match(ca, cb, case_insensitive))
+}
+
+/// Checks whether two paths refer to the same location on the host platform.
+pub fn is_same_path(a: &Path, b: &Path) -> bool {
+    is_same_path_for_platform(a, b, host_platform())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +139,22 @@ mod tests {
         assert!(!is_path_equal_or_inside_for_platform(
             Path::new("/home/alice/Workspace"),
             Path::new("/home/alice/workspace/File.md"),
+            "linux",
+        ));
+
+        assert!(is_same_path_for_platform(
+            Path::new("/Users/Alice/Workspace"),
+            Path::new("/Users/Alice/workspace"),
+            "win32",
+        ));
+        assert!(!is_same_path_for_platform(
+            Path::new("/Users/Alice/Workspace"),
+            Path::new("/Users/Alice/workspace/sub"),
+            "win32",
+        ));
+        assert!(!is_same_path_for_platform(
+            Path::new("/home/alice/Workspace"),
+            Path::new("/home/alice/workspace"),
             "linux",
         ));
     }

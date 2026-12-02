@@ -91,10 +91,15 @@ impl Drop for OffThreadWatchHandle {
     }
 }
 
+struct WatcherState {
+    stopped: bool,
+    scopes: HashMap<WatchScope, ActiveScope>,
+}
+
 /// Manages debounced recursive filesystem watchers keyed by `(workspace_id, root_path)`.
 #[derive(Clone)]
 pub struct WorkspaceDirectoryWatcher {
-    scopes: Arc<Mutex<HashMap<WatchScope, ActiveScope>>>,
+    state: Arc<Mutex<WatcherState>>,
     config: WatcherConfig,
 }
 
@@ -111,18 +116,26 @@ impl WorkspaceDirectoryWatcher {
 
     fn with_config(config: WatcherConfig) -> Self {
         Self {
-            scopes: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(WatcherState {
+                stopped: false,
+                scopes: HashMap::new(),
+            })),
             config,
         }
     }
 
-    /// Starts watching `root_path` for `workspace_id`, replacing any prior watch for the same scope.
+    /// Starts watching `root_path` for `workspace_id`, replacing any prior watch for the same
+    /// workspace. Returns `Ok(())` without registering a watcher if `unwatch_all` has already run.
     pub async fn watch(
         &self,
         workspace_id: impl Into<String>,
         root_path: impl AsRef<Path>,
         callback: WatchCallback,
     ) -> Result<()> {
+        if self.state.lock().await.stopped {
+            return Ok(());
+        }
+
         let scope = WatchScope {
             workspace_id: workspace_id.into(),
             root_path: canonicalize_sync(root_path.as_ref()),
@@ -131,18 +144,38 @@ impl WorkspaceDirectoryWatcher {
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let task =
             spawn_scope_watcher(scope.clone(), callback, stop_rx, self.config.clone()).await?;
-
-        let prev = {
-            let mut map = self.scopes.lock().await;
-            map.insert(
-                scope,
-                ActiveScope {
-                    task,
-                    stop_tx: Some(stop_tx),
-                },
-            )
+        let active = ActiveScope {
+            task,
+            stop_tx: Some(stop_tx),
         };
-        if let Some(prev) = prev {
+
+        let (rejected_on_shutdown, replaced) = {
+            let mut state = self.state.lock().await;
+            if state.stopped {
+                (Some(active), Vec::new())
+            } else {
+                let stale_keys: Vec<WatchScope> = state
+                    .scopes
+                    .keys()
+                    .filter(|existing| existing.workspace_id == scope.workspace_id)
+                    .cloned()
+                    .collect();
+                let mut prev = Vec::with_capacity(stale_keys.len());
+                for key in stale_keys {
+                    if let Some(old) = state.scopes.remove(&key) {
+                        prev.push(old);
+                    }
+                }
+                state.scopes.insert(scope, active);
+                (None, prev)
+            }
+        };
+
+        if let Some(rejected) = rejected_on_shutdown {
+            stop_scope_task(rejected).await;
+            return Ok(());
+        }
+        for prev in replaced {
             stop_scope_task(prev).await;
         }
         Ok(())
@@ -155,19 +188,41 @@ impl WorkspaceDirectoryWatcher {
             root_path: canonicalize_sync(root_path),
         };
         let prev = {
-            let mut map = self.scopes.lock().await;
-            map.remove(&scope)
+            let mut state = self.state.lock().await;
+            state.scopes.remove(&scope)
         };
         if let Some(prev) = prev {
             stop_scope_task(prev).await;
         }
     }
 
-    /// Stops all active watchers for shutdown cleanup.
+    /// Stops all active watchers registered for `workspace_id`, even if the workspace root has
+    /// already been removed from `WorkspaceRootsController`.
+    pub async fn unwatch_workspace(&self, workspace_id: &str) {
+        let removed: Vec<ActiveScope> = {
+            let mut state = self.state.lock().await;
+            let keys: Vec<WatchScope> = state
+                .scopes
+                .keys()
+                .filter(|scope| scope.workspace_id == workspace_id)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| state.scopes.remove(&key))
+                .collect()
+        };
+        for scope in removed {
+            stop_scope_task(scope).await;
+        }
+    }
+
+    /// Stops all active watchers for shutdown cleanup and prevents subsequent `watch()` calls
+    /// from registering leaked scopes.
     pub async fn unwatch_all(&self) {
         let drained: Vec<ActiveScope> = {
-            let mut map = self.scopes.lock().await;
-            map.drain().map(|(_, scope)| scope).collect()
+            let mut state = self.state.lock().await;
+            state.stopped = true;
+            state.scopes.drain().map(|(_, scope)| scope).collect()
         };
         for scope in drained {
             stop_scope_task(scope).await;
@@ -555,5 +610,102 @@ mod tests {
         )
         .await
         .expect("unwatch should cancel backoff sleep immediately");
+    }
+
+    #[tokio::test]
+    async fn unwatch_workspace_removes_scope_without_root_path() {
+        let ws = tempdir().unwrap();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let factory_dropped = Arc::clone(&dropped);
+        let watcher = WorkspaceDirectoryWatcher::with_config(WatcherConfig {
+            debounce: Duration::from_millis(10),
+            restart_delays: vec![],
+            healthy_reset: Duration::from_secs(60),
+            factory: Arc::new(move |_root, _tx| {
+                Ok(Box::new(DropCounter(Arc::clone(&factory_dropped))))
+            }),
+        });
+
+        watcher
+            .watch("ws-removed", ws.path(), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(watcher.state.lock().await.scopes.len(), 1);
+
+        watcher.unwatch_workspace("ws-removed").await;
+        assert!(watcher.state.lock().await.scopes.is_empty());
+
+        for _ in 0..50 {
+            if dropped.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn watch_racing_with_unwatch_all_stops_immediately_and_leaves_scopes_empty() {
+        let ws = tempdir().unwrap();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let factory_dropped = Arc::clone(&dropped);
+
+        let watcher = WorkspaceDirectoryWatcher::with_config(WatcherConfig {
+            debounce: Duration::from_millis(10),
+            restart_delays: vec![],
+            healthy_reset: Duration::from_secs(60),
+            factory: Arc::new(move |_root, _tx| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                Ok(Box::new(DropCounter(Arc::clone(&factory_dropped))))
+            }),
+        });
+
+        let watcher_for_task = watcher.clone();
+        let ws_path = ws.path().to_path_buf();
+        let watch_task = tokio::spawn(async move {
+            watcher_for_task
+                .watch("ws-race", &ws_path, Arc::new(|_| {}))
+                .await
+        });
+
+        // Wait until spawn_scope_watcher has entered the blocking factory.
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("factory entered");
+
+        // Shutdown completes while `watch()` is mid-flight.
+        watcher.unwatch_all().await;
+        // Release the blocking factory; `watch()` must notice `stopped == true`, refuse to
+        // register the scope, and immediately stop & drop the created handle.
+        let _ = release_tx.send(());
+        watch_task.await.unwrap().unwrap();
+
+        assert!(watcher.state.lock().await.scopes.is_empty());
+        assert!(watcher.state.lock().await.stopped);
+
+        for _ in 0..50 {
+            if dropped.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+        // Subsequent watch() calls after unwatch_all() are ignored.
+        watcher
+            .watch("ws-after", ws.path(), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert!(watcher.state.lock().await.scopes.is_empty());
     }
 }

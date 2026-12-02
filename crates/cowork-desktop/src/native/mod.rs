@@ -117,9 +117,35 @@ static SHUTDOWN_LATCH: OnceLock<Mutex<Option<ShutdownLatch>>> = OnceLock::new();
 static WINDOW_STATE_STORE: OnceLock<WindowStateStore> = OnceLock::new();
 static WINDOW_CLOSE_COORDINATOR: OnceLock<WindowCloseCoordinator> = OnceLock::new();
 static SHARED_ANALYTICS: OnceLock<Mutex<Option<ProductAnalyticsService>>> = OnceLock::new();
+static SHARED_UPDATER: OnceLock<Mutex<Option<DesktopUpdaterService>>> = OnceLock::new();
 
 fn shared_analytics_slot() -> &'static Mutex<Option<ProductAnalyticsService>> {
     SHARED_ANALYTICS.get_or_init(|| Mutex::new(None))
+}
+
+fn shared_updater_slot() -> &'static Mutex<Option<DesktopUpdaterService>> {
+    SHARED_UPDATER.get_or_init(|| Mutex::new(None))
+}
+
+fn set_shared_updater(updater: Option<DesktopUpdaterService>) {
+    let mut guard = shared_updater_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = updater;
+}
+
+fn current_shared_updater() -> Option<DesktopUpdaterService> {
+    shared_updater_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn cancel_pending_update_install_quit() {
+    PENDING_UPDATE_INSTALL_QUIT.store(false, Ordering::Release);
+    if let Some(updater) = current_shared_updater() {
+        updater.cancel_pending_quit_and_install();
+    }
 }
 
 fn set_shared_analytics(service: Option<ProductAnalyticsService>) {
@@ -310,6 +336,9 @@ pub fn request_app_quit(state: &mut AppState, tx: &mut rune::Tx) {
 
 /// Completes a pending close confirmation dialog after user confirmation or cancellation.
 pub fn resolve_window_close_dialog(window_key: &str, request_id: &str, confirmed: bool) {
+    if !confirmed {
+        cancel_pending_update_install_quit();
+    }
     let Some(handle) = current_app_handle() else {
         return;
     };
@@ -460,7 +489,10 @@ pub(crate) fn spawn_native_worker_with_wake_gate(
                 let handle_notify = app_handle_notify();
                 let mut handle_synced = false;
                 loop {
-                    if !handle_synced && let Some(app_handle) = current_app_handle() {
+                    if !handle_synced
+                        && !rune::quitting()
+                        && let Some(app_handle) = current_app_handle()
+                    {
                         runtime_ctx
                             .tray
                             .sync_with_handle_if_needed(Some(&app_handle));
@@ -498,6 +530,7 @@ pub(crate) fn spawn_native_worker_with_wake_gate(
 /// because Rune runs `fast_exit` immediately after `App::on_quit` returns.
 async fn run_native_shutdown(runtime_ctx: &NativeWorkerContext, coordinator: &ShutdownCoordinator) {
     set_shared_analytics(None);
+    set_shared_updater(None);
     runtime_ctx.updater.dispose();
     let _ = runtime_ctx.transcript_buffer.flush();
     runtime_ctx.tray.teardown_for_shutdown();
@@ -737,6 +770,7 @@ impl NativeWorkerContext {
             TranscriptWriteBuffer::new(persistence.clone(), Some(logger.clone()));
         if register_globals {
             set_shared_analytics(Some(product_analytics.clone()));
+            set_shared_updater(Some(updater.clone()));
         }
 
         Self {
@@ -1242,19 +1276,12 @@ impl NativeWorkerContext {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&workspace_id);
-                let root = {
-                    let guard = self.roots.lock().unwrap_or_else(|e| e.into_inner());
-                    guard
-                        .resolve_authorized_workspace_root(&workspace_id, None)
-                        .ok()
-                };
-                if let Some(root) = root {
-                    self.watcher.unwatch(&workspace_id, &root).await;
-                }
-                if let Err(err) = self
-                    .server_manager
-                    .stop_workspace_server(&workspace_id)
-                    .await
+                self.watcher.unwatch_workspace(&workspace_id).await;
+                if !rune::quitting()
+                    && let Err(err) = self
+                        .server_manager
+                        .stop_workspace_server(&workspace_id)
+                        .await
                 {
                     let meta = json!({
                         "workspaceId": workspace_id,
@@ -1282,13 +1309,14 @@ impl NativeWorkerContext {
                 if roots_changed {
                     self.last_applied_workspace_roots = next_roots;
                 }
+                let app_handle = (!rune::quitting()).then(current_app_handle).flatten();
                 apply_desktop_state_with_env(
                     &runtime_snapshot,
                     &self.roots,
                     &self.logger,
                     &self.appearance,
                     &self.tray,
-                    current_app_handle().as_ref(),
+                    app_handle.as_ref(),
                     roots_changed,
                     self.is_packaged,
                     &env,
@@ -1961,19 +1989,17 @@ impl NativeWorkerContext {
             }
             NativeCommand::DeleteLocalTranscripts { thread_ids } => {
                 self.transcript_buffer.discard_threads(&thread_ids);
-                let persistence = self.persistence.clone();
+                let buffer = self.transcript_buffer.clone();
                 let logger = self.logger.clone();
                 tokio::spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || {
-                        for tid in thread_ids {
-                            if let Err(err) = persistence.delete_transcript(&tid) {
-                                let meta = json!({ "threadId": tid, "error": err.to_string() });
-                                logger.warn(
-                                    "persistence",
-                                    "failed to delete local transcript",
-                                    Some(&meta),
-                                );
-                            }
+                        for (tid, err) in buffer.delete_threads_on_disk(&thread_ids) {
+                            let meta = json!({ "threadId": tid, "error": err.to_string() });
+                            logger.warn(
+                                "persistence",
+                                "failed to delete local transcript",
+                                Some(&meta),
+                            );
                         }
                     })
                     .await;

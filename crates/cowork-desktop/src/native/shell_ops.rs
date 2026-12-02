@@ -19,6 +19,7 @@ use url::Host;
 
 use super::launchable_files::is_launchable_file;
 use super::path_boundary::is_path_equal_or_inside;
+use super::path_boundary::is_same_path;
 use super::security::assert_allowed_external_url;
 use super::validation::{assert_directory_entry_within_roots, assert_path_within_roots};
 
@@ -235,7 +236,7 @@ pub fn trash_workspace_entry(workspace_roots: &[PathBuf], requested_path: &Path)
     let safe_path = assert_directory_entry_within_roots(workspace_roots, requested_path, "path")?;
     let is_root = workspace_roots
         .iter()
-        .any(|root| canonicalize_sync(root) == safe_path);
+        .any(|root| is_same_path(&canonicalize_sync(root), &safe_path));
     if is_root {
         bail!("Cannot move an approved workspace root to Trash.");
     }
@@ -478,6 +479,8 @@ pub async fn fetch_image_bytes(
     let mut resp = loop {
         let pinned = validate_public_http_image_url(&current_url).await?;
         let mut builder = reqwest::Client::builder()
+            // A proxy would resolve the hostname itself, bypassing our validated pinned address.
+            .no_proxy()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none());
         if let Some((domain, addr)) = pinned {
@@ -565,6 +568,10 @@ fn is_publicly_routable_ipv4(v4: Ipv4Addr) -> bool {
         return false;
     }
     let [a, b, c, _d] = v4.octets();
+    // "This network" (0.0.0.0/8)
+    if a == 0 {
+        return false;
+    }
     // Shared address space / CGNAT (100.64.0.0/10)
     if a == 100 && (64..=127).contains(&b) {
         return false;
@@ -610,6 +617,10 @@ fn is_publicly_routable_ip(ip: IpAddr) -> bool {
             }
             // Documentation prefix (2001:db8::/32)
             if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+                return false;
+            }
+            // NAT64 well-known and local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
                 return false;
             }
             true
@@ -753,10 +764,22 @@ mod tests {
             "2606:4700:4700::1111".parse().unwrap()
         )));
 
+        assert!(!is_publicly_routable_ip(IpAddr::V4(Ipv4Addr::new(
+            0, 0, 0, 1
+        ))));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "64:ff9b::127.0.0.1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "64:ff9b:1::10.0.0.1".parse().unwrap()
+        )));
+
         for blocked in [
             "http://127.0.0.1:8080/a.png",
+            "http://0.0.0.1/a.png",
             "http://169.254.169.254/latest/meta-data/",
             "http://[::1]:8080/a.png",
+            "http://[64:ff9b::127.0.0.1]/a.png",
             "http://localhost:7337/a.png",
             "https://user:pass@8.8.8.8/a.png",
             "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",

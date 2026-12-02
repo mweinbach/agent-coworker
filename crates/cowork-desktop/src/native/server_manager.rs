@@ -37,7 +37,7 @@ pub const DEFAULT_SERVER_STARTUP_TIMEOUT_MS: u64 = 120_000;
 pub const PACKAGED_SERVER_STARTUP_TIMEOUT_MS: u64 = 300_000;
 pub const MIN_SERVER_STARTUP_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_SERVER_STARTUP_TIMEOUT_MS: u64 = 300_000;
-pub const GRACEFUL_SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(12);
+pub const GRACEFUL_SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 pub const FORCED_SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 pub const SERVER_HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
 const STDERR_TAIL_LIMIT_BYTES: usize = 16_384;
@@ -335,9 +335,11 @@ pub fn build_server_env_with_analytics(
     product_analytics_state: Option<&PersistedProductAnalyticsState>,
 ) -> HashMap<String, String> {
     let mut telemetry_consent_env = parent_env.clone();
-    for key in TELEMETRY_CONSENT_ENV_KEYS {
-        telemetry_consent_env.remove(*key);
-    }
+    telemetry_consent_env.retain(|key, _| {
+        !TELEMETRY_CONSENT_ENV_KEYS
+            .iter()
+            .any(|consent_key| key.eq_ignore_ascii_case(consent_key))
+    });
 
     let default_privacy = PrivacyTelemetrySettings::default();
     let base_privacy = privacy.unwrap_or(&default_privacy);
@@ -357,33 +359,34 @@ pub fn build_server_env_with_analytics(
     let allow_ai_payloads = consent.ai_trace_payloads_enabled;
 
     for (key, value) in parent_env {
-        if TELEMETRY_CONSENT_ENV_KEYS.contains(&key.as_str()) {
+        let upper = key.to_ascii_uppercase();
+        if TELEMETRY_CONSENT_ENV_KEYS.contains(&upper.as_str()) {
             continue;
         }
         if !allow_ai_trace
             && OBSERVABILITY_ENV_PREFIXES
                 .iter()
-                .any(|prefix| key.starts_with(prefix))
+                .any(|prefix| upper.starts_with(prefix))
         {
             continue;
         }
-        if key == "COWORK_CRASH_REPORTS_ENABLED"
+        if upper == "COWORK_CRASH_REPORTS_ENABLED"
             || CRASH_REPORTING_ENV_PREFIXES
                 .iter()
-                .any(|prefix| key.starts_with(prefix))
+                .any(|prefix| upper.starts_with(prefix))
         {
             continue;
         }
-        if key == "COWORK_PRODUCT_ANALYTICS_ENABLED"
-            || key == "COWORK_PRODUCT_ANALYTICS_INSTALLATION_ID"
+        if upper == "COWORK_PRODUCT_ANALYTICS_ENABLED"
+            || upper == "COWORK_PRODUCT_ANALYTICS_INSTALLATION_ID"
             || PRODUCT_ANALYTICS_ENV_PREFIXES
                 .iter()
-                .any(|prefix| key.starts_with(prefix))
+                .any(|prefix| upper.starts_with(prefix))
         {
             continue;
         }
         if matches!(
-            key.as_str(),
+            upper.as_str(),
             "COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP"
                 | "COWORK_ENABLE_TASKS"
                 | "COWORK_ENABLE_WORKFLOWS"
@@ -470,17 +473,28 @@ pub fn build_server_env_with_analytics(
 }
 
 /// Determines whether an already-live server handle can be reused for `opts`.
+#[allow(clippy::too_many_arguments)]
 pub fn should_reuse_existing_workspace_server(
     force_restart: bool,
+    requested_workspace_path: &Path,
     requested_yolo: bool,
     requested_flags: &WorkspaceServerFeatureFlags,
+    requested_privacy: &PrivacyTelemetrySettings,
+    existing_workspace_path: &Path,
     existing_yolo: bool,
     existing_fingerprint: &str,
+    existing_privacy: &PrivacyTelemetrySettings,
 ) -> bool {
     if force_restart {
         return false;
     }
+    if requested_workspace_path != existing_workspace_path {
+        return false;
+    }
     if requested_yolo != existing_yolo {
+        return false;
+    }
+    if requested_privacy != existing_privacy {
         return false;
     }
     requested_flags.fingerprint() == existing_fingerprint
@@ -493,8 +507,10 @@ struct RunningServerHandle {
     ws_url: String,
     port: u16,
     browser_access_token: Option<String>,
+    workspace_path: PathBuf,
     yolo: bool,
     feature_flag_fingerprint: String,
+    privacy_telemetry: PrivacyTelemetrySettings,
     suppressed_exit: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     exited_notify: Arc<Notify>,
@@ -649,6 +665,7 @@ impl ServerManager {
 
         assert_workspace_directory(&opts.workspace_path).map_err(|e| e.to_string())?;
         let workspace_path = cowork_config::canonicalize_sync(&opts.workspace_path);
+        let requested_privacy = opts.privacy_telemetry.clone().unwrap_or_default();
 
         // Check existing handle for reuse or replacement.
         let existing_opt = {
@@ -660,10 +677,14 @@ impl ServerManager {
             if !existing.exited.load(Ordering::Acquire) {
                 if should_reuse_existing_workspace_server(
                     opts.force_restart,
+                    &workspace_path,
                     opts.yolo,
                     &opts.feature_flags,
+                    &requested_privacy,
+                    &existing.workspace_path,
                     existing.yolo,
                     &existing.feature_flag_fingerprint,
+                    &existing.privacy_telemetry,
                 ) {
                     return Ok(StartedWorkspaceServer {
                         workspace_id: opts.workspace_id.clone(),
@@ -791,7 +812,6 @@ impl ServerManager {
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("Failed to spawn cowork-server: {err}"))?;
-        let pid = child.id();
 
         let stdin = child.stdin.take();
         let stdout = child
@@ -860,7 +880,7 @@ impl ServerManager {
             Ok(ready) => ready,
             Err(err_msg) => {
                 drop(stdin);
-                Self::kill_unregistered_child(&mut child, pid).await;
+                Self::kill_unregistered_child(&mut child).await;
                 let tail = stderr_tail
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -888,9 +908,18 @@ impl ServerManager {
         let authed_ws_url = append_browser_access_token(&listening_url, token.as_deref());
         let instance_id = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let id = state.next_instance_id;
-            state.next_instance_id += 1;
-            id
+            if state.stopped || cancel_flag.load(Ordering::Acquire) {
+                None
+            } else {
+                let id = state.next_instance_id;
+                state.next_instance_id += 1;
+                Some(id)
+            }
+        };
+        let Some(instance_id) = instance_id else {
+            drop(stdin);
+            Self::kill_unregistered_child(&mut child).await;
+            return Err("Workspace server startup was cancelled.".into());
         };
 
         let (kill_tx, kill_rx) = tokio::sync::oneshot::channel();
@@ -901,18 +930,34 @@ impl ServerManager {
             ws_url: authed_ws_url.clone(),
             port,
             browser_access_token: token.clone(),
+            workspace_path: workspace_path.clone(),
             yolo: opts.yolo,
             feature_flag_fingerprint: opts.feature_flags.fingerprint(),
+            privacy_telemetry: requested_privacy,
             suppressed_exit: Arc::new(AtomicBool::new(false)),
             exited: Arc::new(AtomicBool::new(false)),
             exited_notify: Arc::new(Notify::new()),
         });
 
-        {
+        let registered = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .servers
-                .insert(opts.workspace_id.clone(), handle.clone());
+            if state.stopped || cancel_flag.load(Ordering::Acquire) {
+                false
+            } else {
+                state
+                    .servers
+                    .insert(opts.workspace_id.clone(), handle.clone());
+                true
+            }
+        };
+        if !registered {
+            let _ = handle
+                .stdin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            Self::kill_unregistered_child(&mut child).await;
+            return Err("Workspace server startup was cancelled.".into());
         }
 
         self.log_info(
@@ -931,7 +976,7 @@ impl ServerManager {
             browser_access_token: token.clone(),
         });
 
-        self.spawn_exit_watcher(opts.workspace_id.clone(), child, pid, kill_rx, handle);
+        self.spawn_exit_watcher(opts.workspace_id.clone(), child, kill_rx, handle);
 
         Ok(StartedWorkspaceServer {
             workspace_id: opts.workspace_id.clone(),
@@ -1061,7 +1106,6 @@ impl ServerManager {
         &self,
         workspace_id: String,
         mut child: Child,
-        pid: Option<u32>,
         kill_rx: tokio::sync::oneshot::Receiver<()>,
         handle: Arc<RunningServerHandle>,
     ) {
@@ -1073,13 +1117,18 @@ impl ServerManager {
             let status = tokio::select! {
                 res = child.wait() => Some(res),
                 _ = kill_rx => {
-                    if let Some(p) = pid {
-                        let _ = terminate_process_tree(p).await;
+                    match child.try_wait() {
+                        Ok(Some(exit)) => Some(Ok(exit)),
+                        _ => {
+                            if let Some(p) = child.id() {
+                                let _ = terminate_process_tree(p).await;
+                            }
+                            let _ = child.start_kill();
+                            tokio::time::timeout(FORCED_SERVER_SHUTDOWN_TIMEOUT, child.wait())
+                                .await
+                                .ok()
+                        }
                     }
-                    let _ = child.start_kill();
-                    tokio::time::timeout(FORCED_SERVER_SHUTDOWN_TIMEOUT, child.wait())
-                        .await
-                        .ok()
                 }
             };
             handle.exited.store(true, Ordering::Release);
@@ -1179,7 +1228,10 @@ impl ServerManager {
 
     /// Stops all active and pending workspace servers during application shutdown.
     pub async fn stop_all(&self) {
-        let locks: Vec<Arc<tokio::sync::Mutex<()>>> = {
+        let (locks, initial_handles): (
+            Vec<Arc<tokio::sync::Mutex<()>>>,
+            Vec<Arc<RunningServerHandle>>,
+        ) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.stopped = true;
             for flags in state.pending_cancels.values() {
@@ -1187,21 +1239,30 @@ impl ServerManager {
                     flag.store(true, Ordering::Release);
                 }
             }
-            state.workspace_locks.values().cloned().collect()
+            let locks = state.workspace_locks.values().cloned().collect();
+            let handles = state.servers.drain().map(|(_, h)| h).collect();
+            (locks, handles)
         };
         self.stop_notify.notify_waiters();
 
-        // Wait for any in-flight start/stop workspace operation to finish cancelling first.
-        for lock in locks {
+        // Stop already-running sidecars and wait for in-flight start/stop workspace operations
+        // concurrently so shutdown stays strictly bounded within `QUIT_SHUTDOWN_WAIT_TIMEOUT`.
+        let kill_initial =
+            futures_util::future::join_all(initial_handles.into_iter().map(|h| async move {
+                h.suppressed_exit.store(true, Ordering::Release);
+                Self::graceful_kill_handle(&h).await;
+            }));
+        let wait_locks = futures_util::future::join_all(locks.into_iter().map(|lock| async move {
             let _ = lock.lock().await;
-        }
+        }));
+        tokio::join!(kill_initial, wait_locks);
 
-        let handles: Vec<Arc<RunningServerHandle>> = {
+        let remaining_handles: Vec<Arc<RunningServerHandle>> = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.servers.drain().map(|(_, h)| h).collect()
         };
 
-        let futs = handles.into_iter().map(|h| async move {
+        let futs = remaining_handles.into_iter().map(|h| async move {
             h.suppressed_exit.store(true, Ordering::Release);
             Self::graceful_kill_handle(&h).await;
         });
@@ -1274,7 +1335,7 @@ impl ServerManager {
                 running: false,
                 url: Some(strip_url_secrets(&handle.ws_url)),
                 reason: ServerStatusReason::HealthFailed,
-                error: Some(err.to_string()),
+                error: Some(redact_health_request_error(&err)),
             }),
         }
     }
@@ -1367,26 +1428,82 @@ impl ServerManager {
         }
     }
 
-    async fn kill_unregistered_child(child: &mut Child, pid: Option<u32>) {
-        // Ask gracefully first via POSIX SIGTERM if available, wait 12s, then SIGKILL process tree.
+    async fn kill_unregistered_child(child: &mut Child) {
+        Self::kill_unregistered_child_with_timeouts(
+            child,
+            GRACEFUL_SERVER_SHUTDOWN_TIMEOUT,
+            FORCED_SERVER_SHUTDOWN_TIMEOUT,
+        )
+        .await;
+    }
+
+    async fn kill_unregistered_child_with_timeouts(
+        child: &mut Child,
+        graceful_timeout: Duration,
+        forced_timeout: Duration,
+    ) {
+        // Never signal a child that has already been reaped (`child.id().is_none()`) or has
+        // already exited (`try_wait` reaps it immediately), preventing SIGTERM to a recycled PID.
+        if child.id().is_none() || matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // Ask gracefully first via POSIX SIGTERM if available, wait for graceful timeout, then
+        // force-kill the process tree using the live un-reaped PID.
         #[cfg(unix)]
-        if let Some(p) = pid {
+        if let Some(p) = child.id() {
             unsafe {
                 libc::kill(p as libc::pid_t, libc::SIGTERM);
             }
         }
-        if tokio::time::timeout(GRACEFUL_SERVER_SHUTDOWN_TIMEOUT, child.wait())
+        if tokio::time::timeout(graceful_timeout, child.wait())
             .await
             .is_ok()
         {
             return;
         }
-        if let Some(p) = pid {
+        if let Some(p) = child.id() {
             let _ = terminate_process_tree(p).await;
         }
         let _ = child.start_kill();
-        let _ = tokio::time::timeout(FORCED_SERVER_SHUTDOWN_TIMEOUT, child.wait()).await;
+        let _ = tokio::time::timeout(forced_timeout, child.wait()).await;
     }
+}
+
+fn redact_health_request_error(err: &reqwest::Error) -> String {
+    redact_browser_token_query(&err.clone_without_url_text())
+}
+
+trait ReqwestErrorWithoutUrl {
+    fn clone_without_url_text(&self) -> String;
+}
+
+impl ReqwestErrorWithoutUrl for reqwest::Error {
+    fn clone_without_url_text(&self) -> String {
+        let mut msg = self.to_string();
+        if let Some(url) = self.url() {
+            let full = url.as_str();
+            let redacted = strip_url_secrets(full);
+            msg = msg.replace(full, &redacted);
+        }
+        msg
+    }
+}
+
+fn redact_browser_token_query(raw: &str) -> String {
+    const NEEDLE: &str = "coworkBrowserToken=";
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find(NEEDLE) {
+        out.push_str(&rest[..idx + NEEDLE.len()]);
+        out.push_str("[REDACTED]");
+        let after = &rest[idx + NEEDLE.len()..];
+        let end = after
+            .find(['&', '#', ')', '"', '\'', ' ', '\t', '\n', '\r'])
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn with_recent_output(message: String, recent_lines: &[String]) -> String {
@@ -1507,27 +1624,146 @@ mod tests {
     }
 
     #[test]
-    fn reuse_policy_checks_flags_yolo_and_force_restart() {
+    fn server_env_scrubs_unconsented_telemetry_keys_case_insensitively() {
+        let mut parent = HashMap::new();
+        parent.insert("PATH".into(), "/usr/bin".into());
+        parent.insert(
+            "cowork_sentry_dsn".into(),
+            "https://pub@sentry.example/1".into(),
+        );
+        parent.insert("langfuse_secret_key".into(), "sk-lf-123".into());
+        parent.insert("posthog_key".into(), "phc_123".into());
+        parent.insert("Cowork_Enable_Workflows".into(), "1".into());
+        parent.insert("cowork_crash_reports_enabled".into(), "true".into());
+        parent.insert(
+            "Cowork_Experimental_Openai_Native_Connectors".into(),
+            "1".into(),
+        );
+
+        let built = build_server_env(
+            &parent,
+            Path::new("/tmp/userData"),
+            None,
+            false,
+            &WorkspaceServerFeatureFlags::default(),
+            None,
+        );
+
+        assert_eq!(built.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert!(
+            !built
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("COWORK_SENTRY_DSN"))
+        );
+        assert!(
+            !built
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("LANGFUSE_SECRET_KEY"))
+        );
+        assert!(!built.keys().any(|k| k.eq_ignore_ascii_case("POSTHOG_KEY")));
+        assert!(
+            !built
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("COWORK_ENABLE_WORKFLOWS"))
+        );
+        assert!(
+            !built
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("COWORK_EXPERIMENTAL_OPENAI_NATIVE_CONNECTORS"))
+        );
+        assert_eq!(
+            built
+                .get("COWORK_CRASH_REPORTS_ENABLED")
+                .map(String::as_str),
+            Some("false")
+        );
+        assert!(!built.contains_key("cowork_crash_reports_enabled"));
+    }
+
+    #[test]
+    fn reuse_policy_checks_path_privacy_flags_yolo_and_force_restart() {
         let f1 = WorkspaceServerFeatureFlags {
             open_ai_native_connectors: false,
             workflows: false,
         };
         let fp = f1.fingerprint();
+        let path_a = Path::new("/tmp/ws-a");
+        let path_b = Path::new("/tmp/ws-b");
+        let privacy_off = PrivacyTelemetrySettings::default();
+        let privacy_on = PrivacyTelemetrySettings {
+            crash_reports_enabled: true,
+            ..Default::default()
+        };
+
         assert!(should_reuse_existing_workspace_server(
-            false, false, &f1, false, &fp
+            false,
+            path_a,
+            false,
+            &f1,
+            &privacy_off,
+            path_a,
+            false,
+            &fp,
+            &privacy_off,
         ));
         assert!(!should_reuse_existing_workspace_server(
-            true, false, &f1, false, &fp
+            true,
+            path_a,
+            false,
+            &f1,
+            &privacy_off,
+            path_a,
+            false,
+            &fp,
+            &privacy_off,
         ));
         assert!(!should_reuse_existing_workspace_server(
-            false, true, &f1, false, &fp
+            false,
+            path_b,
+            false,
+            &f1,
+            &privacy_off,
+            path_a,
+            false,
+            &fp,
+            &privacy_off,
+        ));
+        assert!(!should_reuse_existing_workspace_server(
+            false,
+            path_a,
+            true,
+            &f1,
+            &privacy_off,
+            path_a,
+            false,
+            &fp,
+            &privacy_off,
+        ));
+        assert!(!should_reuse_existing_workspace_server(
+            false,
+            path_a,
+            false,
+            &f1,
+            &privacy_off,
+            path_a,
+            false,
+            &fp,
+            &privacy_on,
         ));
         let f2 = WorkspaceServerFeatureFlags {
             workflows: true,
             ..f1
         };
         assert!(!should_reuse_existing_workspace_server(
-            false, false, &f2, false, &fp
+            false,
+            path_a,
+            false,
+            &f2,
+            &privacy_off,
+            path_a,
+            false,
+            &fp,
+            &privacy_off,
         ));
     }
 
@@ -1793,5 +2029,105 @@ mod tests {
             .expect("B's startup ends")
             .expect_err("B's startup is cancelled");
         assert!(err_b.contains("cancelled"), "{err_b}");
+    }
+
+    #[tokio::test]
+    async fn health_status_error_redacts_browser_access_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = startup_test_manager(tmp.path());
+        // Bind then drop an ephemeral port so the health HTTP request fails with connection refused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let secret = "super-secret-browser-token-xyz";
+        let ws_url =
+            append_browser_access_token(&format!("ws://127.0.0.1:{port}/ws"), Some(secret));
+        let (kill_tx, _kill_rx) = tokio::sync::oneshot::channel();
+        let handle = Arc::new(RunningServerHandle {
+            instance_id: 1,
+            stdin: Mutex::new(None),
+            kill_tx: Mutex::new(Some(kill_tx)),
+            ws_url,
+            port,
+            browser_access_token: Some(secret.to_string()),
+            workspace_path: tmp.path().to_path_buf(),
+            yolo: false,
+            feature_flag_fingerprint: WorkspaceServerFeatureFlags::default().fingerprint(),
+            privacy_telemetry: PrivacyTelemetrySettings::default(),
+            suppressed_exit: Arc::new(AtomicBool::new(false)),
+            exited: Arc::new(AtomicBool::new(false)),
+            exited_notify: Arc::new(Notify::new()),
+        });
+        manager
+            .state
+            .lock()
+            .unwrap()
+            .servers
+            .insert("ws-health".to_string(), handle);
+
+        let status = manager
+            .get_workspace_server_status("ws-health")
+            .await
+            .expect("status result");
+        assert_eq!(status.reason, ServerStatusReason::HealthFailed);
+        assert!(
+            !status.url.as_deref().unwrap_or("").contains(secret),
+            "url leaked token: {:?}",
+            status.url
+        );
+        let err = status.error.expect("health failure must set error");
+        assert!(
+            !err.contains(secret) && !err.contains("coworkBrowserToken=super-secret"),
+            "error leaked browser access token: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_unregistered_child_returns_immediately_for_reaped_child() {
+        let mut child = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn true");
+        let _ = child.wait().await.expect("reap true");
+        assert!(child.id().is_none(), "reaped child must have id() == None");
+
+        let started = Instant::now();
+        ServerManager::kill_unregistered_child(&mut child).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "reaped child cleanup should be immediate"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_all_awaits_workspace_locks_in_parallel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = startup_test_manager(tmp.path());
+        let lock_a = manager.workspace_lock("ws-a");
+        let lock_b = manager.workspace_lock("ws-b");
+        let guard_a = lock_a.lock_owned().await;
+        let guard_b = lock_b.lock_owned().await;
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(guard_a);
+        });
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(guard_b);
+        });
+
+        let started = Instant::now();
+        manager.stop_all().await;
+        // Both 120ms locks run concurrently; sequential would take >= 240ms.
+        assert!(
+            started.elapsed() < Duration::from_millis(220),
+            "stop_all awaited workspace locks sequentially: {:?}",
+            started.elapsed()
+        );
     }
 }

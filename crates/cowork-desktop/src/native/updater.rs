@@ -563,18 +563,24 @@ impl DesktopUpdaterService {
                     }
                 };
 
+                let format = asset
+                    .format
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| default_format_for_os(&cfg.target.os).to_string());
+                if let Err(err) = validate_format_for_target(&format, &cfg.target) {
+                    self.track_checked(false, "error");
+                    return self.set_error_state(&cfg, err.to_string(), Some("manifest_invalid"));
+                }
+
                 let pending = PendingDownload {
                     version: remote_ver_str.clone(),
                     notes: sanitize_release_notes(manifest.notes.clone()),
                     url: asset_url,
                     signature: asset.signature.clone(),
-                    format: asset
-                        .format
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_ascii_lowercase())
-                        .unwrap_or_else(|| default_format_for_os(&cfg.target.os).to_string()),
+                    format,
                 };
                 {
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -624,8 +630,21 @@ impl DesktopUpdaterService {
             inner.pending_download.clone()
         };
 
-        if let Some(pending) = maybe_pending {
+        if maybe_pending.is_some() {
             let _op = self.operation_lock.lock().await;
+            if self.is_disposed() {
+                return self.get_state();
+            }
+            let pending = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.state.status == "downloaded" && inner.prepared_install.is_some() {
+                    return inner.state.clone();
+                }
+                inner.pending_download.clone()
+            };
+            let Some(pending) = pending else {
+                return self.get_state();
+            };
             let cfg = self
                 .config
                 .lock()
@@ -649,6 +668,13 @@ impl DesktopUpdaterService {
         } else {
             self.check_for_updates_async().await
         }
+    }
+
+    /// Resets `quit_requested` when a dirty-quit confirmation dialog is cancelled ("Keep Open")
+    /// so the user can retry "Restart to Update" later and a future ordinary quit will not
+    /// unexpectedly install the staged update.
+    pub fn cancel_pending_quit_and_install(&self) {
+        self.quit_requested.store(false, Ordering::Release);
     }
 
     /// Requests clean application shutdown so the staged verified update installs on exit.
@@ -922,8 +948,18 @@ impl DesktopUpdaterService {
         let verify_part = part_path.clone();
         let verify_pk = pubkey.clone();
         let verify_sig = sig;
+        let expected_version = pending.version.clone();
+        let expected_format = pending.format.clone();
+        let expected_target = cfg.target.clone();
         let verify_res = tokio::task::spawn_blocking(move || {
-            verify_file_minisign(&verify_part, &verify_pk, &verify_sig)
+            verify_update_artifact_minisign(
+                &verify_part,
+                &verify_pk,
+                &verify_sig,
+                &expected_version,
+                &expected_target,
+                &expected_format,
+            )
         })
         .await;
 
@@ -971,6 +1007,15 @@ impl DesktopUpdaterService {
 
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.disposed {
+                drop(inner);
+                if staged_path.is_dir() {
+                    let _ = fs::remove_dir_all(&staged_path);
+                } else {
+                    let _ = fs::remove_file(&staged_path);
+                }
+                return self.get_state();
+            }
             inner.prepared_install = Some(PreparedInstall {
                 version: pending.version.clone(),
                 format: pending.format.clone(),
@@ -1296,6 +1341,22 @@ fn default_format_for_os(os: &str) -> &'static str {
     }
 }
 
+fn validate_format_for_target(format: &str, target: &UpdaterTarget) -> Result<()> {
+    let expected = match target.os.as_str() {
+        "macos" | "darwin" => "app",
+        "windows" | "win32" => "nsis",
+        "linux" => "appimage",
+        other => bail!("Unsupported updater target OS `{other}`"),
+    };
+    if format != expected {
+        bail!(
+            "Update package format `{format}` does not match target OS `{}` (expected `{expected}`)",
+            target.os
+        );
+    }
+    Ok(())
+}
+
 fn select_platform_asset<'a>(
     manifest: &'a ReleaseManifest,
     target: &UpdaterTarget,
@@ -1468,6 +1529,168 @@ fn verify_file_minisign(path: &Path, pk: &PublicKey, sig: &Signature) -> Result<
     }
 }
 
+/// Verifies both the Minisign cryptographic signature over `path` and that the signed
+/// `trusted_comment` binds the artifact to `expected_version`, `target`, and `expected_format`
+/// (preventing rollback and cross-platform mix-and-match attacks via unsigned `latest.json`).
+fn verify_update_artifact_minisign(
+    path: &Path,
+    pk: &PublicKey,
+    sig: &Signature,
+    expected_version: &str,
+    target: &UpdaterTarget,
+    expected_format: &str,
+) -> Result<()> {
+    verify_file_minisign(path, pk, sig)?;
+    verify_minisign_trusted_comment(
+        sig.trusted_comment(),
+        expected_version,
+        target,
+        expected_format,
+    )
+}
+
+fn verify_minisign_trusted_comment(
+    trusted_comment: &str,
+    expected_version: &str,
+    target: &UpdaterTarget,
+    expected_format: &str,
+) -> Result<()> {
+    validate_format_for_target(expected_format, target)?;
+    let expected_ver = normalize_version_string(expected_version)
+        .ok_or_else(|| anyhow!("Expected update version is empty"))?;
+
+    let mut file_field: Option<&str> = None;
+    let mut version_field: Option<&str> = None;
+    let mut target_field: Option<&str> = None;
+
+    for token in trusted_comment.split(['\t', ' ']).map(str::trim) {
+        if let Some(v) = token.strip_prefix("file:")
+            && !v.is_empty()
+        {
+            file_field = Some(v);
+        } else if let Some(v) = token.strip_prefix("version:")
+            && !v.is_empty()
+        {
+            version_field = Some(v);
+        } else if let Some(v) = token.strip_prefix("target:")
+            && !v.is_empty()
+        {
+            target_field = Some(v);
+        }
+    }
+
+    // 1. Version binding: explicit `version:` field or delimited version in signed `file:` name.
+    let version_matches = if let Some(signed_ver) = version_field {
+        normalize_version_string(signed_ver).as_deref() == Some(expected_ver.as_str())
+    } else if let Some(signed_file) = file_field {
+        filename_contains_exact_version(signed_file, &expected_ver)
+    } else {
+        false
+    };
+    if !version_matches {
+        bail!(
+            "Signed trusted comment does not bind update version `{expected_ver}` (trusted comment: `{trusted_comment}`)"
+        );
+    }
+
+    // 2. Target/artifact format & architecture binding.
+    let identity = file_field
+        .or(target_field)
+        .ok_or_else(|| anyhow!("Signed trusted comment is missing `file:`/`target:` identity"))?;
+    let identity_lower = identity.to_ascii_lowercase();
+
+    if let Some(file_name) = file_field {
+        let lower_file = file_name.to_ascii_lowercase();
+        let format_matches = match expected_format {
+            "app" => lower_file.ends_with(".app.tar.gz") || lower_file.ends_with(".tar.gz"),
+            "nsis" => lower_file.ends_with(".exe"),
+            "appimage" => lower_file.ends_with(".appimage"),
+            _ => false,
+        };
+        if !format_matches {
+            bail!(
+                "Signed artifact `{file_name}` does not match expected format `{expected_format}`"
+            );
+        }
+    } else if let Some(t) = target_field {
+        let lower_t = t.to_ascii_lowercase();
+        let os_matches = match target.os.as_str() {
+            "macos" | "darwin" => lower_t.contains("macos") || lower_t.contains("darwin"),
+            "windows" | "win32" => lower_t.contains("windows") || lower_t.contains("win32"),
+            "linux" => lower_t.contains("linux"),
+            _ => false,
+        };
+        if !os_matches {
+            bail!("Signed target `{t}` does not match host OS `{}`", target.os);
+        }
+    }
+
+    let arch_lower = target.arch.to_ascii_lowercase();
+    let arch_matches = match arch_lower.as_str() {
+        "aarch64" | "arm64" => {
+            identity_lower.contains("aarch64")
+                || identity_lower.contains("arm64")
+                || (matches!(target.os.as_str(), "macos" | "darwin")
+                    && identity_lower.contains("universal"))
+        }
+        "x86_64" | "x64" => {
+            identity_lower.contains("x86_64")
+                || identity_lower.contains("x64")
+                || (matches!(target.os.as_str(), "macos" | "darwin")
+                    && identity_lower.contains("universal"))
+        }
+        other => identity_lower.contains(other),
+    };
+    if !arch_matches {
+        bail!(
+            "Signed artifact `{identity}` does not match target architecture `{}`",
+            target.arch
+        );
+    }
+
+    Ok(())
+}
+
+fn filename_contains_exact_version(filename: &str, expected_ver: &str) -> bool {
+    if expected_ver.is_empty() {
+        return false;
+    }
+    let bytes = filename.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = filename[search_from..].find(expected_ver) {
+        let start = search_from + rel_idx;
+        let end = start + expected_ver.len();
+        let left_ok = if start == 0 {
+            true
+        } else {
+            let prev = bytes[start - 1];
+            matches!(prev, b'_' | b'/' | b'\\' | b'v' | b'V')
+                || (prev == b'-' && (start < 2 || !bytes[start - 2].is_ascii_digit()))
+        };
+        let right_ok = if end == bytes.len() {
+            true
+        } else {
+            let next = bytes[end];
+            next == b'_'
+                || (next == b'.' && bytes.get(end + 1).is_none_or(|b| !b.is_ascii_digit()))
+                || (next == b'-' && {
+                    let rest = filename[end + 1..].to_ascii_lowercase();
+                    rest.starts_with("aarch64")
+                        || rest.starts_with("arm64")
+                        || rest.starts_with("x64")
+                        || rest.starts_with("x86_64")
+                        || rest.starts_with("universal")
+                        || rest.starts_with("setup")
+                })
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = start + 1;
+    }
+    false
+}
+
 async fn stage_verified_artifact(
     staging_root: &Path,
     verified_file: &Path,
@@ -1536,12 +1759,16 @@ fn cleanup_old_staging_entries(staging_root: &Path, keep: &Path) {
 
 /// Safely extracts a verified `.app.tar.gz` update bundle and returns the extracted `<Name>.app` path.
 pub(crate) fn extract_macos_app_tar_gz(tar_gz_path: &Path, dest_dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(dest_dir)?;
+    let canonical_dest = cowork_config::canonicalize_sync(dest_dir);
+
     let file = File::open(tar_gz_path)?;
     let gz = GzDecoder::new(file);
     let mut archive = Archive::new(gz);
     let mut top_bundle_name: Option<String> = None;
     let mut total_bytes: u64 = 0;
     let mut has_contents_macos = false;
+    let mut extracted_symlinks: Vec<(Vec<String>, PathBuf)> = Vec::new();
 
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
@@ -1569,30 +1796,41 @@ pub(crate) fn extract_macos_app_tar_gz(tar_gz_path: &Path, dest_dir: &Path) -> R
             has_contents_macos = true;
         }
 
-        let mut target_path = dest_dir.to_path_buf();
-        for comp in &rel_components {
+        let bundle_root =
+            ensure_real_directory_no_symlinks(&canonical_dest, std::slice::from_ref(top))?;
+        let inner_components = &rel_components[1..];
+        let mut target_path = bundle_root.clone();
+        for comp in inner_components {
             target_path.push(comp);
         }
-        let bundle_root = dest_dir.join(top);
 
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
-            fs::create_dir_all(&target_path)?;
+            ensure_real_directory_no_symlinks(&bundle_root, inner_components)?;
             continue;
         }
         if entry_type.is_symlink() {
+            if inner_components.is_empty() {
+                bail!("Refusing top-level bundle symlink `{top}` in update archive.");
+            }
+            let parent_components = &inner_components[..inner_components.len() - 1];
+            ensure_real_directory_no_symlinks(&bundle_root, parent_components)?;
             let link_target = entry
                 .link_name()?
                 .ok_or_else(|| anyhow!("Archive symlink missing target"))?
                 .into_owned();
             validate_relative_symlink_within(&bundle_root, &target_path, &link_target)?;
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if target_path.exists() || target_path.symlink_metadata().is_ok() {
-                let _ = fs::remove_file(&target_path);
+            if let Ok(meta) = fs::symlink_metadata(&target_path) {
+                if meta.is_dir() {
+                    bail!(
+                        "Refusing to replace directory `{}` with symlink in update archive.",
+                        target_path.display()
+                    );
+                }
+                fs::remove_file(&target_path)?;
             }
             create_symlink(&link_target, &target_path)?;
+            extracted_symlinks.push((inner_components.to_vec(), link_target));
             continue;
         }
         if !entry_type.is_file() {
@@ -1600,6 +1838,9 @@ pub(crate) fn extract_macos_app_tar_gz(tar_gz_path: &Path, dest_dir: &Path) -> R
                 "Refusing unsupported archive entry type for `{}`",
                 raw_path.display()
             );
+        }
+        if inner_components.is_empty() {
+            bail!("Refusing regular file at bundle root `{top}` in update archive.");
         }
 
         let entry_size = entry.header().size()?;
@@ -1610,10 +1851,27 @@ pub(crate) fn extract_macos_app_tar_gz(tar_gz_path: &Path, dest_dir: &Path) -> R
             bail!("Extracted macOS bundle exceeded maximum allowed size.");
         }
 
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
+        let parent_components = &inner_components[..inner_components.len() - 1];
+        ensure_real_directory_no_symlinks(&bundle_root, parent_components)?;
+
+        if let Ok(meta) = fs::symlink_metadata(&target_path) {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                bail!(
+                    "Refusing to overwrite symlink or directory `{}` with regular file.",
+                    target_path.display()
+                );
+            }
+            fs::remove_file(&target_path)?;
         }
-        let mut out = File::create(&target_path)?;
+
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut out = open_opts.open(&target_path)?;
         let copied = std::io::copy(&mut entry, &mut out)?;
         if copied != entry_size {
             bail!(
@@ -1627,7 +1885,7 @@ pub(crate) fn extract_macos_app_tar_gz(tar_gz_path: &Path, dest_dir: &Path) -> R
             use std::os::unix::fs::PermissionsExt;
             let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
             if mode != 0 {
-                let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(mode));
+                let _ = out.set_permissions(fs::Permissions::from_mode(mode));
             }
         }
     }
@@ -1638,7 +1896,112 @@ pub(crate) fn extract_macos_app_tar_gz(tar_gz_path: &Path, dest_dir: &Path) -> R
     if !has_contents_macos {
         bail!("Extracted bundle `{bundle_name}` is missing `Contents/MacOS`.");
     }
+    let bundle_root = canonical_dest.join(&bundle_name);
+    verify_extracted_symlink_chains_within(&bundle_root, &extracted_symlinks)?;
     Ok(dest_dir.join(bundle_name))
+}
+
+fn ensure_real_directory_no_symlinks(base: &Path, components: &[String]) -> Result<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for comp in components {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to traverse symlink ancestor `{}` while extracting update archive.",
+                        cur.display()
+                    );
+                }
+                if !meta.is_dir() {
+                    bail!(
+                        "Expected directory at `{}` while extracting update archive.",
+                        cur.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(cur)
+}
+
+fn verify_extracted_symlink_chains_within(
+    bundle_root: &Path,
+    extracted_symlinks: &[(Vec<String>, PathBuf)],
+) -> Result<()> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let symlink_map: std::collections::HashMap<Vec<String>, PathBuf> =
+        extracted_symlinks.iter().cloned().collect();
+
+    for (link_rel, link_target) in extracted_symlinks {
+        let mut stack: Vec<String> = link_rel[..link_rel.len().saturating_sub(1)].to_vec();
+        let mut pending: std::collections::VecDeque<String> =
+            path_to_rel_tokens(link_target, bundle_root)?;
+        let mut hops = 0usize;
+
+        while let Some(tok) = pending.pop_front() {
+            if tok == "." || tok.is_empty() {
+                continue;
+            }
+            if tok == ".." {
+                if stack.pop().is_none() {
+                    bail!(
+                        "Symlink chain for `{}` escapes bundle root `{}`.",
+                        link_rel.join("/"),
+                        bundle_root.display()
+                    );
+                }
+                continue;
+            }
+            stack.push(tok);
+            if let Some(next_target) = symlink_map.get(&stack) {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    bail!(
+                        "Symlink loop detected in update archive at `{}`.",
+                        link_rel.join("/")
+                    );
+                }
+                stack.pop();
+                let next_tokens = path_to_rel_tokens(next_target, bundle_root)?;
+                for next_tok in next_tokens.into_iter().rev() {
+                    pending.push_front(next_tok);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn path_to_rel_tokens(
+    target: &Path,
+    bundle_root: &Path,
+) -> Result<std::collections::VecDeque<String>> {
+    let mut tokens = std::collections::VecDeque::new();
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => tokens.push_back("..".to_string()),
+            Component::Normal(part) => {
+                let s = part
+                    .to_str()
+                    .ok_or_else(|| anyhow!("Non-UTF-8 symlink target in update archive"))?;
+                tokens.push_back(s.to_string());
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "Symlink target `{}` escapes bundle root `{}`.",
+                    target.display(),
+                    bundle_root.display()
+                );
+            }
+        }
+    }
+    Ok(tokens)
 }
 
 fn validate_archive_rel_components(raw_path: &Path) -> Result<Vec<String>> {
@@ -1724,6 +2087,7 @@ fn create_symlink(_target: &Path, _link_path: &Path) -> Result<()> {
 }
 
 fn execute_platform_install(prepared: &PreparedInstall, relaunch: bool) -> Result<()> {
+    validate_format_for_target(&prepared.format, &prepared.target)?;
     match prepared.format.as_str() {
         "app" => {
             let target_app = resolve_macos_target_app_bundle(&prepared.target)?;
@@ -1961,12 +2325,25 @@ fn install_macos_app_privileged(new_app: &Path, target_app: &Path, backup: &Path
     Ok(())
 }
 
+/// Escapes every single-quote delimiter recognized by Windows PowerShell's lexer (`IsSingleQuote`):
+/// ASCII `'` (`U+0027`) as well as Unicode smart single quotes `U+2018`–`U+201B`.
+fn escape_powershell_single_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Builds a detached PowerShell command that waits for `pid` to exit before running NSIS `/P /R`.
 pub(crate) fn build_windows_relaunch_installer_command(
     installer_exe: &Path,
     pid: u32,
 ) -> (String, Vec<String>) {
-    let escaped = installer_exe.to_string_lossy().replace('\'', "''");
+    let escaped = escape_powershell_single_quoted(&installer_exe.to_string_lossy());
     let script = format!(
         "Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue; \
          Start-Process -FilePath '{escaped}' -ArgumentList '/P','/R'"
@@ -2589,6 +2966,16 @@ mod tests {
             payload: &[u8],
             prehashed: bool,
         ) -> String {
+            minisign_sign_payload_b64_for_file(seed, key_id, payload, prehashed, "update.bin")
+        }
+
+        pub fn minisign_sign_payload_b64_for_file(
+            seed: &[u8; 32],
+            key_id: [u8; 8],
+            payload: &[u8],
+            prehashed: bool,
+            filename: &str,
+        ) -> String {
             let (alg, signed_bytes) = if prehashed {
                 (*b"ED", blake2b512(payload).to_vec())
             } else {
@@ -2600,7 +2987,7 @@ mod tests {
             line1_raw.extend_from_slice(&key_id);
             line1_raw.extend_from_slice(&sig);
 
-            let trusted_body = "timestamp:1763222400\tfile:update.bin\thashed";
+            let trusted_body = format!("timestamp:1763222400\tfile:{filename}\thashed");
             let mut global_msg = Vec::with_capacity(64 + trusted_body.len());
             global_msg.extend_from_slice(&sig);
             global_msg.extend_from_slice(trusted_body.as_bytes());
@@ -2888,7 +3275,13 @@ mod tests {
         let key_id = [9, 8, 7, 6, 5, 4, 3, 2];
         let pk_b64 = test_minisign::minisign_pubkey_box_b64(&seed, key_id);
         let tar_gz = build_test_macos_app_tar_gz("Cowork.app", b"new-v2-binary");
-        let sig_b64 = test_minisign::minisign_sign_payload_b64(&seed, key_id, &tar_gz, true);
+        let sig_b64 = test_minisign::minisign_sign_payload_b64_for_file(
+            &seed,
+            key_id,
+            &tar_gz,
+            true,
+            "Cowork_2.0.0_aarch64.app.tar.gz",
+        );
 
         let manifest = serde_json::to_vec(&json!({
             "version": "v2.0.0",
@@ -3003,10 +3396,21 @@ mod tests {
         let trusted_pk_b64 = test_minisign::minisign_pubkey_box_b64(&seed, key_id);
 
         let good_tar = build_test_macos_app_tar_gz("Cowork.app", b"legit");
-        let sig_for_good = test_minisign::minisign_sign_payload_b64(&seed, key_id, &good_tar, true);
+        let sig_for_good = test_minisign::minisign_sign_payload_b64_for_file(
+            &seed,
+            key_id,
+            &good_tar,
+            true,
+            "Cowork_2.0.0_aarch64.app.tar.gz",
+        );
         let tampered_tar = build_test_macos_app_tar_gz("Cowork.app", b"tampered-evil");
-        let wrong_key_sig =
-            test_minisign::minisign_sign_payload_b64(&other_seed, key_id, &good_tar, true);
+        let wrong_key_sig = test_minisign::minisign_sign_payload_b64_for_file(
+            &other_seed,
+            key_id,
+            &good_tar,
+            true,
+            "Cowork_2.0.0_aarch64.app.tar.gz",
+        );
 
         let manifest_tampered = serde_json::to_vec(&json!({
             "version": "2.0.0",
@@ -3150,7 +3554,13 @@ mod tests {
         let key_id = [5, 5, 5, 5, 5, 5, 5, 5];
         let pk_b64 = test_minisign::minisign_pubkey_box_b64(&seed, key_id);
         let new_appimage = b"new-appimage-v2.1.0";
-        let sig_b64 = test_minisign::minisign_sign_payload_b64(&seed, key_id, new_appimage, true);
+        let sig_b64 = test_minisign::minisign_sign_payload_b64_for_file(
+            &seed,
+            key_id,
+            new_appimage,
+            true,
+            "Cowork_2.1.0_x86_64.AppImage",
+        );
 
         let manifest = serde_json::to_vec(&json!({
             "version": "2.1.0",
@@ -3339,7 +3749,13 @@ mod tests {
         let key_id = [6, 6, 6, 6, 6, 6, 6, 6];
         let pk_b64 = test_minisign::minisign_pubkey_box_b64(&seed, key_id);
         let tar_gz = build_test_macos_app_tar_gz("Cowork.app", b"v2-offline-safe");
-        let sig_b64 = test_minisign::minisign_sign_payload_b64(&seed, key_id, &tar_gz, true);
+        let sig_b64 = test_minisign::minisign_sign_payload_b64_for_file(
+            &seed,
+            key_id,
+            &tar_gz,
+            true,
+            "Cowork_2.0.0_aarch64.app.tar.gz",
+        );
 
         let manifest = serde_json::to_vec(&json!({
             "version": "2.0.0",
@@ -3542,5 +3958,371 @@ mod tests {
         assert!(!backup.exists());
         assert!(!stage.exists());
         assert!(!new_app.exists());
+    }
+
+    #[tokio::test]
+    async fn updater_rejects_rollback_signature_and_mismatched_platform_format() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_app = tmp.path().join("Cowork.app");
+        fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
+        fs::write(target_app.join("Contents/MacOS/cowork-desktop"), b"v1.0.0").unwrap();
+
+        let seed = [61u8; 32];
+        let key_id = [8; 8];
+        let pk_b64 = test_minisign::minisign_pubkey_box_b64(&seed, key_id);
+        let old_tar = build_test_macos_app_tar_gz("Cowork.app", b"vulnerable-v0.1.0");
+        // Legitimate signature for OLD v0.1.0 artifact replayed under forged manifest version 99.0.0.
+        let rollback_sig = test_minisign::minisign_sign_payload_b64_for_file(
+            &seed,
+            key_id,
+            &old_tar,
+            true,
+            "Cowork_0.1.0_aarch64.app.tar.gz",
+        );
+        // Legitimate signature for wrong arch (x64 on aarch64).
+        let wrong_arch_sig = test_minisign::minisign_sign_payload_b64_for_file(
+            &seed,
+            key_id,
+            &old_tar,
+            true,
+            "Cowork_99.0.0_x64.app.tar.gz",
+        );
+
+        let rollback_manifest = serde_json::to_vec(&json!({
+            "version": "99.0.0",
+            "platforms": {
+                "macos-aarch64": { "url": "/old.tar.gz", "signature": rollback_sig, "format": "app" }
+            }
+        }))
+        .unwrap();
+        let wrong_arch_manifest = serde_json::to_vec(&json!({
+            "version": "99.0.0",
+            "platforms": {
+                "macos-aarch64": { "url": "/old.tar.gz", "signature": wrong_arch_sig, "format": "app" }
+            }
+        }))
+        .unwrap();
+        let wrong_format_manifest = serde_json::to_vec(&json!({
+            "version": "99.0.0",
+            "platforms": {
+                "macos-aarch64": { "url": "/old.tar.gz", "signature": rollback_sig, "format": "appimage" }
+            }
+        }))
+        .unwrap();
+
+        let base = spawn_mock_feed_server(BTreeMap::from([
+            (
+                "/rollback/latest.json".into(),
+                (200, "application/json".into(), rollback_manifest),
+            ),
+            (
+                "/wrong-arch/latest.json".into(),
+                (200, "application/json".into(), wrong_arch_manifest),
+            ),
+            (
+                "/wrong-format/latest.json".into(),
+                (200, "application/json".into(), wrong_format_manifest),
+            ),
+            (
+                "/old.tar.gz".into(),
+                (200, "application/gzip".into(), old_tar),
+            ),
+        ]))
+        .await;
+
+        for (feed, expected_substr) in [
+            ("/rollback/latest.json", "does not bind update version"),
+            (
+                "/wrong-arch/latest.json",
+                "does not match target architecture",
+            ),
+            ("/wrong-format/latest.json", "does not match target OS"),
+        ] {
+            let svc = DesktopUpdaterService::with_config(
+                UpdaterConfig {
+                    is_packaged: true,
+                    current_version: "1.0.0".into(),
+                    feed_url: format!("{base}{feed}"),
+                    pubkey: Some(pk_b64.clone()),
+                    staging_dir: Some(tmp.path().join("staging")),
+                    target: UpdaterTarget {
+                        os: "macos".into(),
+                        arch: "aarch64".into(),
+                        appimage_path: None,
+                        current_exe: None,
+                        install_root_override: Some(target_app.clone()),
+                    },
+                    relaunch_after_install: false,
+                    ..UpdaterConfig::default()
+                },
+                None,
+                Arc::new(|_| {}),
+            );
+            let res = svc.check_for_updates_async().await;
+            assert_eq!(res.status, "error", "expected error for {feed}");
+            assert!(
+                res.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains(expected_substr)),
+                "unexpected error for {feed}: {:?}",
+                res.error
+            );
+        }
+
+        // execute_platform_install also enforces format vs target.os directly.
+        let mismatched = PreparedInstall {
+            version: "2.0.0".into(),
+            format: "appimage".into(),
+            staged_path: tmp.path().join("fake.AppImage"),
+            target: UpdaterTarget {
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                appimage_path: None,
+                current_exe: None,
+                install_root_override: Some(target_app),
+            },
+        };
+        let err = execute_platform_install(&mismatched, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("does not match target OS"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_macos_tar_rejects_symlink_chained_zip_slip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let extract_dir = tmp.path().join("staging").join("extract");
+        fs::create_dir_all(&extract_dir).unwrap();
+        let outside_pwned = tmp.path().join("pwned");
+
+        // Witness 1: 3-entry symlink-chained Zip-Slip via ancestor symlink traversal.
+        let zip_slip_tar = tmp.path().join("chained.tar.gz");
+        {
+            let f = File::create(&zip_slip_tar).unwrap();
+            let gz = GzEncoder::new(f, Compression::default());
+            let mut builder = tar::Builder::new(gz);
+
+            let mut s1 = tar::Header::new_gnu();
+            s1.set_entry_type(tar::EntryType::Symlink);
+            s1.set_size(0);
+            s1.set_mode(0o777);
+            builder
+                .append_link(&mut s1, "Cowork.app/a/b/up", "../..")
+                .unwrap();
+
+            let mut s2 = tar::Header::new_gnu();
+            s2.set_entry_type(tar::EntryType::Symlink);
+            s2.set_size(0);
+            s2.set_mode(0o777);
+            builder
+                .append_link(&mut s2, "Cowork.app/a/b/up/escape", "../../..")
+                .unwrap();
+
+            let payload = b"escaped";
+            let mut f3 = tar::Header::new_gnu();
+            f3.set_size(payload.len() as u64);
+            f3.set_mode(0o755);
+            f3.set_cksum();
+            builder
+                .append_data(&mut f3, "Cowork.app/escape/pwned", &payload[..])
+                .unwrap();
+
+            let bin = b"bin";
+            let mut f4 = tar::Header::new_gnu();
+            f4.set_size(bin.len() as u64);
+            f4.set_mode(0o755);
+            f4.set_cksum();
+            builder
+                .append_data(&mut f4, "Cowork.app/Contents/MacOS/Cowork", &bin[..])
+                .unwrap();
+
+            builder.finish().unwrap();
+        }
+        let err = extract_macos_app_tar_gz(&zip_slip_tar, &extract_dir)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("symlink ancestor"),
+            "expected symlink ancestor rejection, got: {err}"
+        );
+        assert!(
+            !outside_pwned.exists(),
+            "zip-slip wrote file outside dest_dir!"
+        );
+
+        // Witness 2: indirect multi-hop symlink chain escaping bundle root without ancestor traversal.
+        let indirect_tar = tmp.path().join("indirect.tar.gz");
+        {
+            let f = File::create(&indirect_tar).unwrap();
+            let gz = GzEncoder::new(f, Compression::default());
+            let mut builder = tar::Builder::new(gz);
+
+            let mut s1 = tar::Header::new_gnu();
+            s1.set_entry_type(tar::EntryType::Symlink);
+            s1.set_size(0);
+            s1.set_mode(0o777);
+            builder
+                .append_link(&mut s1, "Cowork.app/a/b/up", "../..")
+                .unwrap();
+
+            let mut s2 = tar::Header::new_gnu();
+            s2.set_entry_type(tar::EntryType::Symlink);
+            s2.set_size(0);
+            s2.set_mode(0o777);
+            builder
+                .append_link(&mut s2, "Cowork.app/c/d/chain", "../../a/b/up/..")
+                .unwrap();
+
+            let bin = b"bin";
+            let mut f3 = tar::Header::new_gnu();
+            f3.set_size(bin.len() as u64);
+            f3.set_mode(0o755);
+            f3.set_cksum();
+            builder
+                .append_data(&mut f3, "Cowork.app/Contents/MacOS/Cowork", &bin[..])
+                .unwrap();
+
+            builder.finish().unwrap();
+        }
+        let err2 = extract_macos_app_tar_gz(&indirect_tar, &tmp.path().join("extract2"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err2.contains("escapes bundle root"),
+            "expected indirect symlink chain escape rejection, got: {err2}"
+        );
+    }
+
+    #[test]
+    fn windows_relaunch_command_escapes_unicode_smart_single_quotes() {
+        let injected = Path::new(
+            "C:\\Users\\O\u{2019}Connor\\\u{2018}a\u{201A}b\u{201B} ; calc ; \u{2019}\\setup.exe",
+        );
+        let (prog, args) = build_windows_relaunch_installer_command(injected, 4242);
+        assert_eq!(prog, "powershell.exe");
+        let script = args.last().unwrap();
+        assert!(script.contains("O\u{2019}\u{2019}Connor"));
+        assert!(script.contains("\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}"));
+        assert!(script.contains(" ; calc ; \u{2019}\u{2019}\\setup.exe'"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_quit_resets_quit_requested_and_disposed_download_stops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_app = tmp.path().join("Cowork.app");
+        fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
+        fs::write(target_app.join("Contents/MacOS/cowork-desktop"), b"v1").unwrap();
+
+        let seed = [71u8; 32];
+        let key_id = [9; 8];
+        let pk_b64 = test_minisign::minisign_pubkey_box_b64(&seed, key_id);
+        let tar_gz = build_test_macos_app_tar_gz("Cowork.app", b"v2");
+        let sig_b64 = test_minisign::minisign_sign_payload_b64_for_file(
+            &seed,
+            key_id,
+            &tar_gz,
+            true,
+            "Cowork_2.0.0_aarch64.app.tar.gz",
+        );
+        let manifest = serde_json::to_vec(&json!({
+            "version": "2.0.0",
+            "platforms": {
+                "macos-aarch64": { "url": "/v2.tar.gz", "signature": sig_b64, "format": "app" }
+            }
+        }))
+        .unwrap();
+        let base = spawn_mock_feed_server(BTreeMap::from([
+            (
+                "/latest.json".into(),
+                (200, "application/json".into(), manifest),
+            ),
+            (
+                "/v2.tar.gz".into(),
+                (200, "application/gzip".into(), tar_gz),
+            ),
+        ]))
+        .await;
+
+        let quit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let quit_count_cb = quit_count.clone();
+        let svc = DesktopUpdaterService::with_config(
+            UpdaterConfig {
+                is_packaged: true,
+                current_version: "1.0.0".into(),
+                feed_url: format!("{base}/latest.json"),
+                pubkey: Some(pk_b64.clone()),
+                staging_dir: Some(tmp.path().join("staging")),
+                target: UpdaterTarget {
+                    os: "macos".into(),
+                    arch: "aarch64".into(),
+                    appimage_path: None,
+                    current_exe: None,
+                    install_root_override: Some(target_app.clone()),
+                },
+                request_quit: Some(Arc::new(move || {
+                    quit_count_cb.fetch_add(1, Ordering::AcqRel);
+                })),
+                relaunch_after_install: false,
+                ..UpdaterConfig::default()
+            },
+            None,
+            Arc::new(|_| {}),
+        );
+
+        assert_eq!(svc.check_for_updates_async().await.status, "downloaded");
+        svc.quit_and_install();
+        assert_eq!(quit_count.load(Ordering::Acquire), 1);
+
+        // User cancels dirty-quit dialog ("Keep Open").
+        svc.cancel_pending_quit_and_install();
+        // A normal shutdown now does NOT install the staged update.
+        svc.execute_pending_install_on_shutdown().unwrap();
+        assert_eq!(
+            fs::read(target_app.join("Contents/MacOS/cowork-desktop")).unwrap(),
+            b"v1"
+        );
+        // Clicking "Restart to Update" again succeeds rather than staying permanently wedged.
+        svc.quit_and_install();
+        assert_eq!(quit_count.load(Ordering::Acquire), 2);
+
+        // Verify download_update_async refuses to download after dispose().
+        let svc2 = DesktopUpdaterService::with_config(
+            UpdaterConfig {
+                is_packaged: true,
+                current_version: "1.0.0".into(),
+                feed_url: "http://127.0.0.1:1/latest.json".into(),
+                pubkey: Some(pk_b64),
+                staging_dir: Some(tmp.path().join("staging-disposed")),
+                target: UpdaterTarget {
+                    os: "macos".into(),
+                    arch: "aarch64".into(),
+                    appimage_path: None,
+                    current_exe: None,
+                    install_root_override: Some(target_app),
+                },
+                relaunch_after_install: false,
+                ..UpdaterConfig::default()
+            },
+            None,
+            Arc::new(|_| {}),
+        );
+        {
+            let mut inner = svc2.inner.lock().unwrap();
+            inner.pending_download = Some(PendingDownload {
+                version: "2.0.0".into(),
+                notes: None,
+                url: "http://127.0.0.1:1/v2.tar.gz".into(),
+                signature: sig_b64,
+                format: "app".into(),
+            });
+        }
+        svc2.dispose();
+        let after_dispose = svc2.download_update_async().await;
+        assert_ne!(after_dispose.status, "downloading");
+        assert_ne!(after_dispose.status, "error");
     }
 }

@@ -12,6 +12,7 @@ use cowork_config::canonicalize_sync;
 
 use super::file_entry_rename::FileEntryRenamer;
 use super::path_boundary::is_path_equal_or_inside;
+use super::path_boundary::is_same_path;
 use super::security::{AuthorizedUploadRegistry, MAX_ATTACHMENT_UPLOAD_BYTE_SIZE};
 use super::validation::{assert_directory_entry_within_roots, assert_path_within_roots};
 use crate::state::WorkspaceFileEntry;
@@ -122,7 +123,7 @@ pub async fn rename_workspace_entry(
 
     let is_root_itself = workspace_roots
         .iter()
-        .any(|root| canonicalize_sync(root) == safe_source);
+        .any(|root| is_same_path(&canonicalize_sync(root), &safe_source));
     if is_root_itself {
         bail!("Cannot rename an approved workspace root.");
     }

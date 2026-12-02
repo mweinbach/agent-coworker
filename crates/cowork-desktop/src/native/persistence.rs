@@ -167,15 +167,22 @@ pub struct PersistenceService {
     one_off_chats_root: Option<PathBuf>,
     logger: Option<std::sync::Arc<LocalLogger>>,
     lock: Mutex<()>,
+    transcript_io_lock: Mutex<()>,
     migrated: Mutex<bool>,
 }
 
 pub const TRANSCRIPT_BATCH_DEBOUNCE: Duration = Duration::from_millis(200);
 
+struct QueuedTranscriptEvent {
+    generation: u64,
+    event: TranscriptEvent,
+}
+
 #[derive(Default)]
 struct TranscriptWriteBufferInner {
-    pending: Vec<TranscriptEvent>,
+    pending: Vec<QueuedTranscriptEvent>,
     flush_scheduled: bool,
+    discard_generations: HashMap<String, u64>,
 }
 
 /// Debounced 200ms batch writer for local JSONL compatibility transcripts.
@@ -184,6 +191,7 @@ pub struct TranscriptWriteBuffer {
     persistence: Arc<PersistenceService>,
     logger: Option<Arc<LocalLogger>>,
     inner: Arc<Mutex<TranscriptWriteBufferInner>>,
+    io_lock: Arc<Mutex<()>>,
 }
 
 impl TranscriptWriteBuffer {
@@ -192,6 +200,7 @@ impl TranscriptWriteBuffer {
             persistence,
             logger,
             inner: Arc::new(Mutex::new(TranscriptWriteBufferInner::default())),
+            io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -201,12 +210,19 @@ impl TranscriptWriteBuffer {
     pub fn enqueue(&self, event: TranscriptEvent) {
         let should_schedule = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let coalesced = guard
-                .pending
-                .last_mut()
-                .is_some_and(|prev| try_coalesce_transcript_delta(prev, &event));
+            let generation = guard
+                .discard_generations
+                .get(&event.thread_id)
+                .copied()
+                .unwrap_or(0);
+            let coalesced = guard.pending.last_mut().is_some_and(|prev| {
+                prev.generation == generation
+                    && try_coalesce_transcript_delta(&mut prev.event, &event)
+            });
             if !coalesced {
-                guard.pending.push(event);
+                guard
+                    .pending
+                    .push(QueuedTranscriptEvent { generation, event });
             }
             if guard.flush_scheduled {
                 false
@@ -238,24 +254,54 @@ impl TranscriptWriteBuffer {
             .len()
     }
 
-    /// Drops any queued (unflushed) transcript events belonging to `thread_ids` so a pending
-    /// debounced flush cannot recreate a transcript file after deletion.
+    /// Drops any queued (unflushed) transcript events belonging to `thread_ids` and advances
+    /// their discard generations so an in-flight debounced flush cannot recreate deleted files.
     pub fn discard_threads(&self, thread_ids: &[String]) {
         if thread_ids.is_empty() {
             return;
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for id in thread_ids {
+            let entry = guard.discard_generations.entry(id.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
         guard
             .pending
-            .retain(|ev| !thread_ids.iter().any(|id| id == &ev.thread_id));
+            .retain(|queued| !thread_ids.iter().any(|id| id == &queued.event.thread_id));
+    }
+
+    /// Serializes on-disk deletion of `thread_ids` against any in-flight `flush()` so a
+    /// previously queued flush can never resurrect a deleted `<threadId>.jsonl` file.
+    pub fn delete_threads_on_disk(&self, thread_ids: &[String]) -> Vec<(String, PersistenceError)> {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut errors = Vec::new();
+        for tid in thread_ids {
+            if let Err(err) = self.persistence.delete_transcript(tid) {
+                errors.push((tid.clone(), err));
+            }
+        }
+        errors
     }
 
     /// Flushes all currently queued transcript events to `<userData>/transcripts/<threadId>.jsonl`.
     pub fn flush(&self) -> Result<usize, PersistenceError> {
-        let batch = {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let batch: Vec<TranscriptEvent> = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.flush_scheduled = false;
-            std::mem::take(&mut guard.pending)
+            let taken = std::mem::take(&mut guard.pending);
+            taken
+                .into_iter()
+                .filter(|queued| {
+                    let current_gen = guard
+                        .discard_generations
+                        .get(&queued.event.thread_id)
+                        .copied()
+                        .unwrap_or(0);
+                    queued.generation >= current_gen
+                })
+                .map(|queued| queued.event)
+                .collect()
         };
         let count = batch.len();
         if count == 0 {
@@ -344,6 +390,7 @@ impl PersistenceService {
             one_off_chats_root: None,
             logger,
             lock: Mutex::new(()),
+            transcript_io_lock: Mutex::new(()),
             migrated: Mutex::new(false),
         }
     }
@@ -510,6 +557,10 @@ impl PersistenceService {
             grouped.entry(event.thread_id).or_default().push(serialized);
         }
 
+        let _io_guard = self
+            .transcript_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for (thread_id, lines) in grouped {
             let file_path = self.transcript_file_path(&thread_id)?;
             let mut payload = lines.join("\n");
@@ -588,6 +639,10 @@ impl PersistenceService {
     /// Deletes `<userData>/transcripts/<threadId>.jsonl`, ignoring missing files.
     pub fn delete_transcript(&self, thread_id: &str) -> Result<(), PersistenceError> {
         self.ensure_storage_ready_only()?;
+        let _io_guard = self
+            .transcript_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let file = self.transcript_file_path(thread_id)?;
         match fs::remove_file(&file) {
             Ok(()) => Ok(()),
@@ -1900,13 +1955,46 @@ fn sync_composer_drafts_into_document(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let valid_threads: HashSet<&str> = snapshot.threads.iter().map(|t| t.id.as_str()).collect();
-    let valid_project_workspaces: HashSet<&str> = snapshot
+    let snapshot_thread_ids: HashSet<&str> =
+        snapshot.threads.iter().map(|t| t.id.as_str()).collect();
+    let snapshot_workspace_ids: HashSet<&str> =
+        snapshot.workspaces.iter().map(|w| w.id.as_str()).collect();
+
+    let doc_thread_ids: HashSet<String> = doc
+        .get("threads")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| safe_id_from_value(item.get("id")))
+        .collect();
+    let doc_project_workspace_ids: HashSet<String> = doc
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let map = item.as_object()?;
+            let id = safe_id_from_value(map.get("id"))?;
+            let is_one_off = map.get("workspaceKind").and_then(Value::as_str) == Some("oneOffChat")
+                || map.get("oneOffChat").and_then(Value::as_bool) == Some(true);
+            let is_archived = map
+                .get("archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (!is_one_off && !is_archived).then_some(id)
+        })
+        .collect();
+
+    let mut valid_threads: HashSet<&str> = snapshot_thread_ids.clone();
+    valid_threads.extend(doc_thread_ids.iter().map(String::as_str));
+
+    let mut valid_project_workspaces: HashSet<&str> = snapshot
         .workspaces
         .iter()
         .filter(|w| !w.one_off_chat && !w.archived)
         .map(|w| w.id.as_str())
         .collect();
+    valid_project_workspaces.extend(doc_project_workspace_ids.iter().map(String::as_str));
 
     let mut next_map = Map::new();
     for (key, draft) in &snapshot.composer_drafts {
@@ -1942,6 +2030,31 @@ fn sync_composer_drafts_into_document(
                 existing_map.get(&doc_key).or_else(|| existing_map.get(key)),
             );
             next_map.insert(doc_key, serialized);
+        }
+    }
+
+    // Preserve on-disk composer drafts belonging to preserved unlisted workspaces or preserved
+    // task/unlisted-workspace threads that the incoming core snapshot does not own.
+    for (existing_key, existing_val) in &existing_map {
+        if next_map.contains_key(existing_key) {
+            continue;
+        }
+        if let Some(ws_id) = existing_key.strip_prefix("new:project:") {
+            if doc_project_workspace_ids.contains(ws_id) && !snapshot_workspace_ids.contains(ws_id)
+            {
+                next_map.insert(existing_key.clone(), existing_val.clone());
+            }
+        } else if let Some(tid) = existing_key.strip_prefix("thread:") {
+            if doc_thread_ids.contains(tid) && !snapshot_thread_ids.contains(tid) {
+                next_map.insert(existing_key.clone(), existing_val.clone());
+            }
+        } else if doc_thread_ids.contains(existing_key.as_str())
+            && !snapshot_thread_ids.contains(existing_key.as_str())
+        {
+            let doc_key = format!("thread:{existing_key}");
+            next_map
+                .entry(doc_key)
+                .or_insert_with(|| existing_val.clone());
         }
     }
 
@@ -2033,8 +2146,8 @@ fn migrate_legacy_user_data_if_needed(
 }
 
 fn migrate_entry(from: &Path, to: &Path) -> Result<(), PersistenceError> {
-    match fs::metadata(from) {
-        Ok(_) => {}
+    let meta = match fs::symlink_metadata(from) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(source) => {
             return Err(PersistenceError::Io {
@@ -2042,9 +2155,12 @@ fn migrate_entry(from: &Path, to: &Path) -> Result<(), PersistenceError> {
                 source,
             });
         }
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(());
     }
 
-    if fs::metadata(to).is_ok() {
+    if fs::symlink_metadata(to).is_ok() {
         return Ok(());
     }
 
@@ -2065,10 +2181,14 @@ fn migrate_entry(from: &Path, to: &Path) -> Result<(), PersistenceError> {
 }
 
 fn copy_legacy_entry(from: &Path, to: &Path) -> Result<(), PersistenceError> {
-    let meta = fs::metadata(from).map_err(|source| PersistenceError::Io {
+    let meta = fs::symlink_metadata(from).map_err(|source| PersistenceError::Io {
         context: "stat legacy entry for copy",
         source,
     })?;
+    // Never follow symlinks during legacy migration: avoids symlink cycles and out-of-root copies.
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
     if meta.is_dir() {
         cowork_config::ensure_private_dir_sync(to).map_err(|source| PersistenceError::Config {
             context: "create directory during legacy migration copy",
@@ -2086,6 +2206,9 @@ fn copy_legacy_entry(from: &Path, to: &Path) -> Result<(), PersistenceError> {
         }
         return Ok(());
     }
+    if !meta.is_file() {
+        return Ok(());
+    }
 
     if let Some(parent) = to.parent() {
         cowork_config::ensure_private_dir_sync(parent).map_err(|source| {
@@ -2101,6 +2224,20 @@ fn copy_legacy_entry(from: &Path, to: &Path) -> Result<(), PersistenceError> {
     })?;
     cowork_config::harden_private_file_sync(to);
     Ok(())
+}
+
+fn sanitize_workflow_concurrency_key(map: &mut Map<String, Value>, key: &str) {
+    if let Some(conc) = map.get(key).and_then(Value::as_i64) {
+        map.insert(
+            key.to_string(),
+            json!(conc.clamp(
+                DEFAULT_WORKFLOW_CONCURRENCY_MIN,
+                DEFAULT_WORKFLOW_CONCURRENCY_MAX
+            )),
+        );
+    } else if map.contains_key(key) {
+        map.remove(key);
+    }
 }
 
 fn sanitize_workspaces(raw: Option<&Vec<Value>>, one_off_root: &Path) -> Vec<Value> {
@@ -2175,19 +2312,11 @@ fn sanitize_workspaces(raw: Option<&Vec<Value>>, one_off_root: &Path) -> Vec<Val
         );
         map.insert("wsProtocol".to_string(), json!("jsonrpc"));
 
-        if let Some(conc) = map
-            .get("defaultWorkflowMaxConcurrentAgents")
-            .and_then(Value::as_i64)
-        {
-            map.insert(
-                "defaultWorkflowMaxConcurrentAgents".to_string(),
-                json!(conc.clamp(
-                    DEFAULT_WORKFLOW_CONCURRENCY_MIN,
-                    DEFAULT_WORKFLOW_CONCURRENCY_MAX
-                )),
-            );
-        } else if map.contains_key("defaultWorkflowMaxConcurrentAgents") {
-            map.remove("defaultWorkflowMaxConcurrentAgents");
+        sanitize_workflow_concurrency_key(&mut map, "defaultWorkflowMaxConcurrentAgents");
+        sanitize_workflow_concurrency_key(&mut map, "workflowMaxConcurrentAgents");
+        if let Some(defaults) = map.get_mut("defaults").and_then(Value::as_object_mut) {
+            sanitize_workflow_concurrency_key(defaults, "defaultWorkflowMaxConcurrentAgents");
+            sanitize_workflow_concurrency_key(defaults, "workflowMaxConcurrentAgents");
         }
 
         if let Some(enable_mcp) = map.get("defaultEnableMcp").and_then(Value::as_bool) {
@@ -5132,5 +5261,173 @@ mod tests {
             fresh_service.load_core_state().unwrap().settings.theme,
             ThemePreference::Dark
         );
+    }
+
+    #[test]
+    fn clamps_nested_defaults_workflow_concurrency_and_preserves_unlisted_drafts() {
+        let tmp = tempdir().unwrap();
+        let ws_primary = tmp.path().join("ws-primary");
+        let ws_unlisted = tmp.path().join("ws-unlisted");
+        fs::create_dir_all(&ws_primary).unwrap();
+        fs::create_dir_all(&ws_unlisted).unwrap();
+
+        let service = PersistenceService::new(tmp.path().join("Cowork"), None, true, None);
+        let initial_doc = json!({
+            "version": 2,
+            "workspaces": [
+                {
+                    "id": "ws-primary",
+                    "name": "Primary",
+                    "path": ws_primary.to_string_lossy(),
+                    "workspaceKind": "project",
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "lastOpenedAt": "2026-01-01T00:00:00.000Z",
+                    "defaultWorkflowMaxConcurrentAgents": 999,
+                    "defaults": {
+                        "defaultWorkflowMaxConcurrentAgents": 999,
+                        "workflowMaxConcurrentAgents": 0
+                    }
+                },
+                {
+                    "id": "ws-unlisted",
+                    "name": "Server Forked",
+                    "path": ws_unlisted.to_string_lossy(),
+                    "workspaceKind": "project",
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "lastOpenedAt": "2026-01-01T00:00:00.000Z"
+                }
+            ],
+            "threads": [
+                {
+                    "id": "th-task",
+                    "workspaceId": "ws-primary",
+                    "taskId": "task-1",
+                    "title": "Task Thread",
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "lastMessageAt": "2026-01-01T00:00:00.000Z"
+                },
+                {
+                    "id": "th-unlisted",
+                    "workspaceId": "ws-unlisted",
+                    "title": "Unlisted Thread",
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "lastMessageAt": "2026-01-01T00:00:00.000Z"
+                }
+            ],
+            "composerDrafts": {
+                "new:project:ws-unlisted": { "text": "unsent project draft", "revision": 1 },
+                "thread:th-task": { "text": "unsent task draft", "revision": 1 },
+                "thread:th-unlisted": { "text": "unsent unlisted thread draft", "revision": 1 }
+            }
+        });
+        service.save_state_value(initial_doc).unwrap();
+
+        let loaded = service.load_core_state().unwrap();
+        let primary = loaded
+            .workspaces
+            .iter()
+            .find(|w| w.id == "ws-primary")
+            .expect("ws-primary");
+        assert_eq!(
+            primary.defaults["defaultWorkflowMaxConcurrentAgents"].as_i64(),
+            Some(DEFAULT_WORKFLOW_CONCURRENCY_MAX)
+        );
+        assert_eq!(
+            primary.defaults["workflowMaxConcurrentAgents"].as_i64(),
+            Some(DEFAULT_WORKFLOW_CONCURRENCY_MIN)
+        );
+
+        // Save a partial snapshot that only knows about ws-primary, with preserve_unlisted_workspaces=true.
+        let partial = PersistedDesktopState {
+            preserve_unlisted_workspaces: true,
+            workspaces: vec![primary.clone()],
+            ..PersistedDesktopState::default()
+        };
+        service.merge_and_save_core_snapshot(&partial).unwrap();
+
+        let after_doc = service.load_state_value().unwrap();
+        let drafts = after_doc["composerDrafts"]
+            .as_object()
+            .expect("composerDrafts should be preserved");
+        assert_eq!(
+            drafts["new:project:ws-unlisted"]["text"].as_str(),
+            Some("unsent project draft")
+        );
+        assert_eq!(
+            drafts["thread:th-task"]["text"].as_str(),
+            Some("unsent task draft")
+        );
+        assert_eq!(
+            drafts["thread:th-unlisted"]["text"].as_str(),
+            Some("unsent unlisted thread draft")
+        );
+    }
+
+    #[test]
+    fn transcript_delete_serialized_against_flush_never_resurrects_deleted_file() {
+        let tmp = tempdir().unwrap();
+        let service = Arc::new(PersistenceService::new(
+            tmp.path().join("Cowork"),
+            None,
+            true,
+            None,
+        ));
+        let buffer = TranscriptWriteBuffer::new(Arc::clone(&service), None);
+
+        // Enqueue an event, then race flush() against discard_threads + delete_threads_on_disk.
+        for round in 0..25 {
+            let tid = format!("th-race-{round}");
+            buffer.enqueue(TranscriptEvent {
+                ts: "2026-01-01T00:00:01.000Z".into(),
+                thread_id: tid.clone(),
+                direction: TranscriptDirection::Server,
+                payload: json!({ "round": round }),
+                extra: Map::new(),
+            });
+
+            let flush_buf = buffer.clone();
+            let flush_thread = std::thread::spawn(move || {
+                let _ = flush_buf.flush();
+            });
+
+            buffer.discard_threads(std::slice::from_ref(&tid));
+            let errs = buffer.delete_threads_on_disk(std::slice::from_ref(&tid));
+            assert!(errs.is_empty(), "unexpected delete errors: {errs:?}");
+            flush_thread.join().unwrap();
+
+            let file_path = service.transcript_file_path(&tid).unwrap();
+            assert!(
+                !file_path.exists(),
+                "deleted transcript {} was resurrected on round {}",
+                file_path.display(),
+                round
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_legacy_entry_skips_symlink_cycles_and_external_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let outside = tmp.path().join("outside-secret.txt");
+        fs::write(&outside, "secret-data").unwrap();
+
+        let src = tmp.path().join("legacy-transcripts");
+        let dst = tmp.path().join("new-transcripts");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("valid.jsonl"), "{\"ok\":true}\n").unwrap();
+        symlink(".", src.join("loop")).unwrap();
+        symlink(&outside, src.join("ext.jsonl")).unwrap();
+
+        copy_legacy_entry(&src, &dst).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dst.join("valid.jsonl")).unwrap(),
+            "{\"ok\":true}\n"
+        );
+        assert!(!dst.join("loop").exists());
+        assert!(!dst.join("ext.jsonl").exists());
     }
 }

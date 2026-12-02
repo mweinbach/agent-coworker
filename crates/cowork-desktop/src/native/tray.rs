@@ -369,6 +369,9 @@ impl QuickChatTrayController {
 
     /// Re-runs tray and shortcut synchronization once `AppHandle` becomes available after startup.
     pub fn sync_with_handle_if_needed(&self, app_handle: Option<&AppHandle<AppState>>) {
+        if rune::quitting() {
+            return;
+        }
         let Some(handle) = app_handle else {
             return;
         };
@@ -438,6 +441,9 @@ impl QuickChatTrayController {
         guard: &mut TrayControllerInner,
         app_handle: Option<&AppHandle<AppState>>,
     ) {
+        if rune::quitting() {
+            return;
+        }
         let should_show = guard.menu_bar_enabled && guard.quick_chat_icon_enabled;
 
         #[cfg(target_os = "macos")]
@@ -540,6 +546,21 @@ impl QuickChatTrayController {
         guard: &mut TrayControllerInner,
         app_handle: Option<&AppHandle<AppState>>,
     ) -> Option<Option<String>> {
+        self.sync_shortcut_locked_inner(guard, app_handle, rune::quitting())
+    }
+
+    fn sync_shortcut_locked_inner(
+        &self,
+        guard: &mut TrayControllerInner,
+        app_handle: Option<&AppHandle<AppState>>,
+        quitting: bool,
+    ) -> Option<Option<String>> {
+        // Never invoke `AppHandle::register_shortcut` / `unregister_shortcut` while Rune is
+        // quitting: on macOS/Windows those calls block on `Guard::drain` via the main UI thread,
+        // which is already blocked in `on_shutdown` -> `ShutdownCoordinator::wait_until_done`.
+        if quitting {
+            return None;
+        }
         let handle = app_handle?;
 
         let desired = desired_quick_chat_accelerator(
@@ -728,5 +749,23 @@ mod tests {
         assert!(guard.shortcut_id.is_none());
         assert!(guard.registered_accelerator.is_none());
         assert!(guard.last_shortcut_error.is_none());
+    }
+
+    #[test]
+    fn sync_shortcut_skips_ui_thread_calls_when_quitting() {
+        let controller = QuickChatTrayController::new(None);
+        let mut guard = controller.inner.lock().unwrap();
+        guard.quick_chat_shortcut_enabled = true;
+        guard.quick_chat_accelerator = "Alt+Space".to_string();
+        guard.registered_accelerator = Some("CmdOrCtrl+Shift+Space".to_string());
+
+        // With quitting=true, sync_shortcut_locked_inner must return early without touching
+        // registered state or attempting to call into the main UI thread.
+        let status = controller.sync_shortcut_locked_inner(&mut guard, None, true);
+        assert_eq!(status, None);
+        assert_eq!(
+            guard.registered_accelerator.as_deref(),
+            Some("CmdOrCtrl+Shift+Space")
+        );
     }
 }

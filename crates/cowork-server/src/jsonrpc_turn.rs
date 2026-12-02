@@ -589,12 +589,8 @@ const RETIRED_INTERACTION_MANAGER_TTL: std::time::Duration = std::time::Duration
 /// Replaced interaction managers kept per thread (oldest dropped first).
 const MAX_RETIRED_INTERACTION_MANAGERS_PER_THREAD: usize = 8;
 
-/// Canonical context key for `turn/start` idempotency covering `references` and `retry`
-/// (`XCORE-01`), ready to be wired into `TurnIdempotencyLedger::check_or_record_turn_with_journal_and_context`.
-pub(crate) fn turn_start_references_and_retry_key(
-    references: Option<&[Value]>,
-    retry: Option<&TurnRetrySpec>,
-) -> Option<String> {
+/// Canonical `references` key for `turn/start` idempotency (`XCORE-01`).
+pub(crate) fn turn_start_references_key(references: Option<&[Value]>) -> Option<String> {
     let refs: Vec<String> = references
         .unwrap_or(&[])
         .iter()
@@ -607,6 +603,14 @@ pub(crate) fn turn_start_references_and_retry_key(
             }
         })
         .collect();
+    if refs.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&refs).ok()
+}
+
+/// Canonical `retry` key for `turn/start` idempotency (`XCORE-01`).
+pub(crate) fn turn_start_retry_key(retry: Option<&TurnRetrySpec>) -> Option<String> {
     let retry_ids: Vec<&str> = retry
         .map(|spec| {
             spec.tool_item_ids
@@ -617,14 +621,10 @@ pub(crate) fn turn_start_references_and_retry_key(
                 .collect()
         })
         .unwrap_or_default();
-    if refs.is_empty() && retry_ids.is_empty() {
+    if retry_ids.is_empty() {
         return None;
     }
-    serde_json::to_string(&json!({
-        "references": refs,
-        "retryToolItemIds": retry_ids,
-    }))
-    .ok()
+    serde_json::to_string(&retry_ids).ok()
 }
 
 /// Releases a thread's `busy` reservation (taken atomically with the busy check in
@@ -1646,16 +1646,16 @@ impl ServerRuntimeState {
         };
 
         let ledger = self.ensure_thread_idempotency_ledger(&params.thread_id);
-        let _references_and_retry_key = turn_start_references_and_retry_key(
-            params.references.as_deref(),
-            params.retry.as_ref(),
-        );
+        let references_key = turn_start_references_key(params.references.as_deref());
+        let retry_key = turn_start_retry_key(params.retry.as_ref());
         if let Some(cid) = params.client_message_id.as_deref()
-            && let Some(dup) = ledger.lookup_existing_turn_with_journal(
+            && let Some(dup) = ledger.lookup_existing_turn_with_journal_and_context(
                 cid,
                 &extracted.text,
                 &extracted.attachments,
                 params.tools,
+                references_key.as_deref(),
+                retry_key.as_deref(),
                 |cid| self.load_user_message_receipt(&params.thread_id, cid),
             )?
         {
@@ -2350,12 +2350,14 @@ impl ServerRuntimeState {
                     format!("Unknown thread: {}", params.thread_id),
                 ));
             }
-            let idem_outcome = match ledger.check_or_record_turn_with_journal(
+            let idem_outcome = match ledger.check_or_record_turn_with_journal_and_context(
                 params.client_message_id.as_deref().unwrap_or(""),
                 &turn_id,
                 &extracted.text,
                 &extracted.attachments,
                 params.tools,
+                references_key.as_deref(),
+                retry_key.as_deref(),
                 |cid| self.load_user_message_receipt(&params.thread_id, cid),
             ) {
                 Ok(o) => o,
@@ -3646,25 +3648,22 @@ mod tests {
     }
 
     #[test]
-    fn turn_start_references_and_retry_key_distinguishes_references_and_retry() {
-        assert_eq!(turn_start_references_and_retry_key(None, None), None);
-        let k_a = turn_start_references_and_retry_key(
-            Some(&[json!({ "kind": "skill", "name": "a" })]),
-            None,
-        );
-        let k_b = turn_start_references_and_retry_key(
-            Some(&[json!({ "kind": "skill", "name": "b" })]),
-            None,
-        );
-        let k_retry = turn_start_references_and_retry_key(
-            None,
-            Some(&TurnRetrySpec {
-                tool_item_ids: vec!["call-1".to_owned()],
-            }),
-        );
+    fn turn_start_references_and_retry_keys_distinguish_references_and_retry() {
+        assert_eq!(turn_start_references_key(None), None);
+        assert_eq!(turn_start_references_key(Some(&[])), None);
+        assert_eq!(turn_start_retry_key(None), None);
+        let k_a = turn_start_references_key(Some(&[json!({ "kind": "skill", "name": "a" })]));
+        let k_b = turn_start_references_key(Some(&[json!({ "kind": "skill", "name": "b" })]));
+        let k_retry_1 = turn_start_retry_key(Some(&TurnRetrySpec {
+            tool_item_ids: vec!["call-1".to_owned()],
+        }));
+        let k_retry_2 = turn_start_retry_key(Some(&TurnRetrySpec {
+            tool_item_ids: vec!["call-2".to_owned()],
+        }));
         assert!(k_a.is_some());
         assert_ne!(k_a, k_b);
-        assert_ne!(k_a, k_retry);
+        assert!(k_retry_1.is_some());
+        assert_ne!(k_retry_1, k_retry_2);
     }
 
     #[tokio::test]

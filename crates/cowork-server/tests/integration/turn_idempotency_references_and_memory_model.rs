@@ -549,3 +549,161 @@ async fn provider_qualified_memory_generation_model_uses_that_providers_connecti
     );
     server.shutdown().await;
 }
+
+/// XCORE-01: `turn/start` idempotency fingerprint must bind `references` and `retry`, so reusing
+/// the same `clientMessageId` with different `references` or `retry` returns `-32600`
+/// (`INVALID_REQUEST`) while identical retries still replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xcore01_turn_start_idempotency_binds_references_and_retry() {
+    let env = Env::new(Vec::new()).await;
+    write_documents_skill(&env.workspace);
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread(&mut ws, &env.workspace).await;
+
+    let mut notifs = Vec::new();
+    let first = start_turn(
+        &mut ws,
+        "xcore01-first",
+        json!({
+            "threadId": thread_id,
+            "clientMessageId": "cmsg-xcore01",
+            "input": "Write the memo",
+            "references": [{ "kind": "skill", "name": "documents" }]
+        }),
+        &mut notifs,
+    )
+    .await;
+    let first_turn_id = first["result"]["turn"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("first turn/start failed: {first}"))
+        .to_owned();
+    await_turn_completed(&mut ws, &first_turn_id, &mut notifs).await;
+    assert_eq!(env.bodies().len(), 1);
+
+    // Identical retry replays the original turn without hitting the provider.
+    let identical_replay = call(
+        &mut ws,
+        "xcore01-replay",
+        "turn/start",
+        json!({
+            "threadId": thread_id,
+            "clientMessageId": "cmsg-xcore01",
+            "input": "Write the memo",
+            "references": [{ "kind": "skill", "name": "documents" }]
+        }),
+    )
+    .await;
+    assert_eq!(
+        identical_replay["result"]["replayed"],
+        json!(true),
+        "{identical_replay}"
+    );
+    assert_eq!(
+        identical_replay["result"]["turn"]["id"],
+        json!(first_turn_id)
+    );
+
+    // Same clientMessageId + input with different references returns -32600.
+    let diff_refs = call(
+        &mut ws,
+        "xcore01-diff-refs",
+        "turn/start",
+        json!({
+            "threadId": thread_id,
+            "clientMessageId": "cmsg-xcore01",
+            "input": "Write the memo",
+            "references": [{ "kind": "skill", "name": "other-skill" }]
+        }),
+    )
+    .await;
+    assert_eq!(
+        diff_refs["error"]["code"],
+        json!(-32600),
+        "different references must reject with -32600: {diff_refs}"
+    );
+
+    // Same clientMessageId + input with omitted references returns -32600.
+    let omitted_refs = call(
+        &mut ws,
+        "xcore01-no-refs",
+        "turn/start",
+        json!({
+            "threadId": thread_id,
+            "clientMessageId": "cmsg-xcore01",
+            "input": "Write the memo"
+        }),
+    )
+    .await;
+    assert_eq!(
+        omitted_refs["error"]["code"],
+        json!(-32600),
+        "omitted references must reject with -32600: {omitted_refs}"
+    );
+
+    // Same clientMessageId + input + references with added retry returns -32600.
+    let added_retry = call(
+        &mut ws,
+        "xcore01-retry",
+        "turn/start",
+        json!({
+            "threadId": thread_id,
+            "clientMessageId": "cmsg-xcore01",
+            "input": "Write the memo",
+            "references": [{ "kind": "skill", "name": "documents" }],
+            "retry": { "toolItemIds": ["call-1"] }
+        }),
+    )
+    .await;
+    assert_eq!(
+        added_retry["error"]["code"],
+        json!(-32600),
+        "different retry spec must reject with -32600: {added_retry}"
+    );
+
+    // Also verify persistence across server restart (journal hydration).
+    drop(ws);
+    server.shutdown().await;
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let restarted_diff_refs = call(
+        &mut ws,
+        "xcore01-restarted-diff-refs",
+        "turn/start",
+        json!({
+            "threadId": thread_id,
+            "clientMessageId": "cmsg-xcore01",
+            "input": "Write the memo",
+            "references": [{ "kind": "skill", "name": "other-skill" }]
+        }),
+    )
+    .await;
+    assert_eq!(
+        restarted_diff_refs["error"]["code"],
+        json!(-32600),
+        "different references after restart must reject with -32600: {restarted_diff_refs}"
+    );
+    let restarted_replay = call(
+        &mut ws,
+        "xcore01-restarted-replay",
+        "turn/start",
+        json!({
+            "threadId": thread_id,
+            "clientMessageId": "cmsg-xcore01",
+            "input": "Write the memo",
+            "references": [{ "kind": "skill", "name": "documents" }]
+        }),
+    )
+    .await;
+    assert_eq!(
+        restarted_replay["result"]["replayed"],
+        json!(true),
+        "{restarted_replay}"
+    );
+    assert_eq!(
+        env.bodies().len(),
+        1,
+        "replays/conflicts must not hit provider"
+    );
+    server.shutdown().await;
+}

@@ -151,7 +151,10 @@ impl CodexAppServerClient {
         env: &HashMap<String, String>,
         tool_handler: Option<Arc<dyn DynamicToolHandler>>,
     ) -> Result<Arc<Self>, ProviderTransportError> {
-        let spawn_env = build_codex_spawn_env(cowork_home, env);
+        let spawn_env = crate::managed_runtime::spawn_env_without_code_paths_inside(
+            &build_codex_spawn_env(cowork_home, env),
+            cwd,
+        );
 
         let mut cmd = Command::new(command);
         cmd.args(args)

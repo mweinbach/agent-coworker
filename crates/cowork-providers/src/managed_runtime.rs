@@ -978,7 +978,57 @@ pub fn build_isolated_runtime_env(
     (auth_home, spawn_env)
 }
 
-/// Spawns a managed stdio subprocess in its own process group with a clean environment.
+/// `spawn_env` without the entries of its code search paths that are inside `workspace`.
+///
+/// [`build_isolated_runtime_env`] keeps the absolute entries of `PERL5LIB`, `PERLLIB` and the
+/// dynamic-loader variables because they are the user's own folders. One that points into the
+/// workspace the runtime is about to start in is not: `PERL5LIB=<workspace>/lib` makes an approved
+/// `shasum README.md` load the repository's `lib/Digest/SHA.pm`. Entries are compared after
+/// resolving symlinks, on both sides, so an alias of the workspace is caught too, and an entry
+/// that does not exist yet counts by where it would be. A variable left with no entry is removed.
+pub fn spawn_env_without_code_paths_inside(
+    spawn_env: &HashMap<String, String>,
+    workspace: &Path,
+) -> HashMap<String, String> {
+    let workspace = cowork_config::canonicalize_sync(workspace);
+    let outside = |entry: &Path| {
+        // A loader entry without a slash is a library name, not a location.
+        !entry.is_absolute() || !cowork_config::canonicalize_sync(entry).starts_with(&workspace)
+    };
+    let is =
+        |name: &str, names: &[&str]| names.iter().any(|known| name.eq_ignore_ascii_case(known));
+    spawn_env
+        .iter()
+        .filter_map(|(name, value)| {
+            let kept = if is(name, &PERL_LIBRARY_PATH_ENV_VARS) {
+                let kept: Vec<PathBuf> = std::env::split_paths(value)
+                    .filter(|entry| outside(entry))
+                    .collect();
+                if kept.is_empty() {
+                    return None;
+                }
+                std::env::join_paths(kept).ok()?.into_string().ok()?
+            } else if !cfg!(windows)
+                && (is(name, &LOADER_SEARCH_PATH_ENV_VARS) || is(name, &LOADER_PRELOAD_ENV_VARS))
+            {
+                let kept: Vec<&str> = value
+                    .split(':')
+                    .filter(|entry| outside(Path::new(entry)))
+                    .collect();
+                if kept.is_empty() {
+                    return None;
+                }
+                kept.join(":")
+            } else {
+                value.clone()
+            };
+            Some((name.clone(), kept))
+        })
+        .collect()
+}
+
+/// Spawns a managed stdio subprocess in its own process group with a clean environment, less
+/// the code search path entries inside `cwd` (see [`spawn_env_without_code_paths_inside`]).
 pub fn spawn_managed_stdio_process(
     command: &str,
     args: &[String],
@@ -986,11 +1036,12 @@ pub fn spawn_managed_stdio_process(
     spawn_env: &HashMap<String, String>,
     label: &str,
 ) -> Result<Child, String> {
+    let spawn_env = spawn_env_without_code_paths_inside(spawn_env, cwd);
     let mut cmd = Command::new(command);
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
-        .envs(spawn_env)
+        .envs(&spawn_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1267,6 +1318,103 @@ mod isolated_env_tests {
         }
         // A variable the loader does not load code from is not touched.
         assert_eq!(inherit("LD_BIND_NOW", "1").as_deref(), Some("1"));
+    }
+
+    /// An absolute `PERL5LIB` or loader entry is the user's own folder unless it is inside the
+    /// workspace the runtime starts in, where the repository supplies what it holds.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_env_drops_code_paths_inside_the_workspace_and_its_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = cowork_config::canonicalize_sync(tmp.path());
+        let ws = root.join("ws");
+        let own = root.join("own").join("lib");
+        // Shares the workspace's name as a prefix without being inside it.
+        let sibling = root.join("ws-tools").join("lib");
+        for dir in [&ws.join("lib"), &own, &sibling] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Two other ways to name the workspace: a symlink to it, and a path through `..`.
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&ws, &alias).unwrap();
+        let dotted = ws.join("lib").join("..").join("lib");
+        let join = |entries: &[&Path]| {
+            std::env::join_paths(entries)
+                .unwrap()
+                .into_string()
+                .unwrap()
+        };
+        let s = |path: &Path| path.to_string_lossy().into_owned();
+
+        let env = HashMap::from([
+            (
+                "PERL5LIB".to_owned(),
+                join(&[
+                    &ws.join("lib"),
+                    &own,
+                    &alias.join("lib"),
+                    &dotted,
+                    // Not there yet: the agent could create it.
+                    &ws.join("not-yet"),
+                    &sibling,
+                ]),
+            ),
+            ("PERLLIB".to_owned(), join(&[&ws.join("lib")])),
+            (
+                "LD_PRELOAD".to_owned(),
+                format!(
+                    "{}:libjemalloc.so.2:{}",
+                    s(&ws.join("hook.so")),
+                    s(&own.join("a.so"))
+                ),
+            ),
+            ("LD_LIBRARY_PATH".to_owned(), s(&alias.join("lib"))),
+            (
+                "DYLD_INSERT_LIBRARIES".to_owned(),
+                format!("{}:{}", s(&own.join("a.dylib")), s(&ws.join("b.dylib"))),
+            ),
+            ("PATH".to_owned(), s(&ws.join("bin"))),
+        ]);
+        let kept = spawn_env_without_code_paths_inside(&env, &alias);
+        assert_eq!(kept.get("PERL5LIB"), Some(&join(&[&own, &sibling])));
+        assert_eq!(kept.get("PERLLIB"), None);
+        assert_eq!(
+            kept.get("LD_PRELOAD"),
+            Some(&format!("libjemalloc.so.2:{}", s(&own.join("a.so"))))
+        );
+        assert_eq!(kept.get("LD_LIBRARY_PATH"), None);
+        assert_eq!(
+            kept.get("DYLD_INSERT_LIBRARIES"),
+            Some(&s(&own.join("a.dylib")))
+        );
+        // Variables that are not code search paths are passed on untouched.
+        assert_eq!(kept.get("PATH"), Some(&s(&ws.join("bin"))));
+    }
+
+    /// The managed spawn applies it with the working directory it starts the runtime in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_spawn_starts_without_code_paths_inside_its_working_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = cowork_config::canonicalize_sync(tmp.path());
+        let ws = root.join("ws");
+        let own = root.join("own");
+        std::fs::create_dir_all(ws.join("lib")).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let env = HashMap::from([
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            (
+                "PERL5LIB".to_owned(),
+                format!("{}:{}", ws.join("lib").display(), own.display()),
+            ),
+        ]);
+        let args = ["-c".to_owned(), "printf %s \"$PERL5LIB\"".to_owned()];
+        let child = spawn_managed_stdio_process("/bin/sh", &args, &ws, &env, "test").unwrap();
+        let out = child.wait_with_output().await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            own.display().to_string()
+        );
     }
 
     /// The shell validator approves `rg needle file` and `grep needle file` by their words. A

@@ -3857,9 +3857,12 @@ fn audited_options_for_command(cmd: &str) -> AuditedCommandOptions {
             long_opt_val: &["--interactive"],
             ..NO_OPTIONS
         },
+        // `-p` / `--parents` is left out on purpose: it also removes every ancestor the operand
+        // names, so `rmdir -p /parent/workspace/leaf` deletes the workspace and then its parent
+        // when they are empty, and only the operand itself is authorized.
         "rmdir" => AuditedCommandOptions {
-            short_bool: "pv",
-            long_bool: &["--parents", "--ignore-fail-on-non-empty", "--verbose"],
+            short_bool: "v",
+            long_bool: &["--ignore-fail-on-non-empty", "--verbose"],
             ..NO_OPTIONS
         },
         "chmod" => AuditedCommandOptions {

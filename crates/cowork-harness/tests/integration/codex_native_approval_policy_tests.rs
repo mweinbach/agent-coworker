@@ -2216,6 +2216,73 @@ async fn unsandboxed_native_shell_refuses_deleting_or_moving_protected_descendan
     }
 }
 
+/// `rmdir -p DIR` removes DIR and then every ancestor its path names, as long as each is empty.
+/// Only DIR is an operand, so with an absolute path the workspace itself and the folders above
+/// it would go without being authorized.
+#[tokio::test]
+async fn unsandboxed_native_shell_refuses_rmdir_parent_mode() {
+    for yolo in [true, false] {
+        let h = Harness::new(Turn {
+            yolo,
+            mode: Some(SandboxMode::DangerFullAccess),
+            network: Some(true),
+            ..Turn::default()
+        });
+        let ws = &h.ws;
+        std::fs::create_dir_all(ws.join("empty/leaf")).unwrap();
+        std::fs::create_dir_all(ws.join("plain")).unwrap();
+
+        let mut allowed = Vec::new();
+        for cmd in [
+            format!("rmdir -p {}", ws.join("empty/leaf").display()),
+            format!("rmdir --parents {}", ws.join("empty/leaf").display()),
+            "rmdir -p empty/leaf".to_owned(),
+            "rmdir -pv empty/leaf".to_owned(),
+            "rmdir -vp empty/leaf".to_owned(),
+            "rmdir -v -p empty/leaf".to_owned(),
+            // Options after the operand, as GNU utilities read them.
+            "rmdir empty/leaf -p".to_owned(),
+            "rmdir --ignore-fail-on-non-empty --parents empty/leaf".to_owned(),
+        ] {
+            if h.decide_silently(CLAUDE_TOOL, claude_tool("Bash", json!({ "command": cmd })))
+                .await
+            {
+                allowed.push(format!("Bash {cmd:?}"));
+            }
+            let acp = json!({
+                "toolCall": { "title": "run_cmd", "kind": "execute", "rawInput": { "command": cmd } }
+            });
+            if h.decide_silently(ACP_PERMISSION, acp).await {
+                allowed.push(format!("ACP {cmd:?}"));
+            }
+        }
+        assert!(
+            allowed.is_empty(),
+            "yolo={yolo}: rmdir must not remove ancestors nobody authorized: {allowed:#?}"
+        );
+
+        // Removing only the directory that is named stays available.
+        for ok_cmd in [
+            "rmdir plain",
+            "rmdir -v empty/leaf",
+            "rmdir --ignore-fail-on-non-empty empty/leaf",
+        ] {
+            let req = claude_tool("Bash", json!({ "command": ok_cmd }));
+            if yolo {
+                assert!(
+                    h.decide_silently(CLAUDE_TOOL, req).await,
+                    "removing one named directory must pass under YOLO: {ok_cmd:?}"
+                );
+            } else {
+                assert!(
+                    h.decide_interactively(CLAUDE_TOOL, req, true).await,
+                    "removing one named directory must remain approvable: {ok_cmd:?}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn unsandboxed_native_shell_denies_implicit_patch_git_and_archive_writes() {
     for yolo in [true, false] {

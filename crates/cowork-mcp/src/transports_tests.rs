@@ -628,6 +628,14 @@ async fn stdio_transport_with_closed_stdout_is_unhealthy_and_fails_fast() {
 /// Legacy Streamable HTTP server whose POSTs work (and open a session) while its GET server
 /// stream answers `get_status`, counting the attempts.
 fn server_stream_app(get_status: StatusCode, gets: Arc<std::sync::atomic::AtomicU32>) -> Router {
+    server_stream_app_with(gets, move |_| get_status.into_response())
+}
+
+/// As [`server_stream_app`], with GET attempt `n` (from 1) answered by `get_response(n)`.
+fn server_stream_app_with(
+    gets: Arc<std::sync::atomic::AtomicU32>,
+    get_response: impl Fn(u32) -> Response + Clone + Send + Sync + 'static,
+) -> Router {
     Router::new().route(
         "/mcp",
         post(|body: String| async move {
@@ -644,10 +652,8 @@ fn server_stream_app(get_status: StatusCode, gets: Arc<std::sync::atomic::Atomic
         })
         .get(move || {
             let gets = Arc::clone(&gets);
-            async move {
-                gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                get_status.into_response()
-            }
+            let get_response = get_response.clone();
+            async move { get_response(gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1) }
         }),
     )
 }
@@ -696,7 +702,12 @@ async fn streamable_http_is_unhealthy_once_its_server_stream_is_given_up_on() {
 /// A server that has no GET stream at all is not a failure: the connection stays healthy.
 #[tokio::test]
 async fn streamable_http_stays_healthy_when_the_server_has_no_server_stream() {
-    for status in [StatusCode::METHOD_NOT_ALLOWED, StatusCode::NOT_IMPLEMENTED] {
+    for status in [
+        StatusCode::METHOD_NOT_ALLOWED,
+        StatusCode::NOT_IMPLEMENTED,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+    ] {
         let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (addr, server) = serve(server_stream_app(status, Arc::clone(&gets))).await;
         let transport = StreamableHttpTransport::new(
@@ -725,6 +736,59 @@ async fn streamable_http_stays_healthy_when_the_server_has_no_server_stream() {
             1,
             "{status}: no retry"
         );
+        server.abort();
+    }
+}
+
+/// A server stream that was open and is then refused with `401`/`403` on reopening (its OAuth
+/// token expired) is lost for good. Requests still refresh their token and work, so only health
+/// can get the connection replaced; unlike a refusal on the first attempt, this is not "the
+/// server has no stream".
+#[tokio::test]
+async fn streamable_http_is_unhealthy_when_its_server_stream_is_refused_on_reopening() {
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        let gets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        // The first GET opens a stream that ends at once; every later one is refused.
+        let app = server_stream_app_with(Arc::clone(&gets), move |attempt| {
+            if attempt == 1 {
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            } else {
+                status.into_response()
+            }
+        });
+        let (addr, server) = serve(app).await;
+        let transport = StreamableHttpTransport::new(
+            &format!("http://{addr}/mcp"),
+            None,
+            None,
+            TransportTimeouts::default(),
+        )
+        .unwrap();
+        transport
+            .server_stream_retry_base_ms
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        transport.request("initialize", None).await.unwrap();
+        Arc::clone(&transport).open_server_stream().await;
+        tokio::time::timeout(SAFETY_BOUND, async {
+            while transport.is_healthy() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{status}: a server stream refused on reopening must make the transport unhealthy"
+            )
+        });
+        assert_eq!(
+            gets.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "{status}: given up on at the first refusal, not retried"
+        );
+        transport.request("tools/list", None).await.unwrap();
         server.abort();
     }
 }

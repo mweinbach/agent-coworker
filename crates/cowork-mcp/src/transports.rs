@@ -1112,6 +1112,10 @@ impl Drop for StreamableHttpTransport {
 enum ServerStreamEnd {
     /// The server has no GET stream (`405`, or any other refusal): stop trying.
     Unsupported,
+    /// `401`/`403`. On the first attempt the server simply does not offer us the stream; after
+    /// the stream has been open, the credentials it was opened with (an expired OAuth token,
+    /// say) stopped working.
+    Unauthorized,
     /// `404` for our session: the session is gone.
     SessionExpired,
     /// The stream ended or broke after opening: reconnect (resuming with `Last-Event-ID`).
@@ -1353,9 +1357,10 @@ impl StreamableHttpTransport {
             StatusCode::METHOD_NOT_ALLOWED
             | StatusCode::NOT_IMPLEMENTED
             | StatusCode::BAD_REQUEST
-            | StatusCode::NOT_ACCEPTABLE
-            | StatusCode::UNAUTHORIZED
-            | StatusCode::FORBIDDEN => return ServerStreamEnd::Unsupported,
+            | StatusCode::NOT_ACCEPTABLE => return ServerStreamEnd::Unsupported,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return ServerStreamEnd::Unauthorized;
+            }
             _ => return ServerStreamEnd::Failed,
         }
         let mut stream = resp.bytes_stream().eventsource();
@@ -1475,14 +1480,29 @@ impl RpcTransport for StreamableHttpTransport {
         let task = tokio::spawn(async move {
             let mut last_event_id = None;
             let mut failures = 0u32;
+            let mut opened = false;
             loop {
                 match Self::server_stream_once(&weak, &mut last_event_id).await {
                     ServerStreamEnd::Unsupported => break,
+                    ServerStreamEnd::Unauthorized => {
+                        // Refused from the start: the server does not offer us the stream, and
+                        // the connection is fine without it. Refused only on reopening: the
+                        // credentials expired, and notifications stop for good. Replacing the
+                        // connection refreshes them through the handshake's POSTs, and a server
+                        // that keeps refusing then lands in the first case, so this cannot loop.
+                        if opened {
+                            stream_lost.store(true, Ordering::SeqCst);
+                        }
+                        break;
+                    }
                     ServerStreamEnd::SessionExpired => {
                         session_lost.store(true, Ordering::SeqCst);
                         break;
                     }
-                    ServerStreamEnd::Ended => failures = 0,
+                    ServerStreamEnd::Ended => {
+                        opened = true;
+                        failures = 0;
+                    }
                     ServerStreamEnd::Failed => {
                         failures += 1;
                         if failures > MAX_SERVER_STREAM_FAILURES {

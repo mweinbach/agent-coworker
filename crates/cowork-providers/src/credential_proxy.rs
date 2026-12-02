@@ -277,28 +277,98 @@ fn is_hop_by_hop_or_blocked_response_header(name: &str) -> bool {
     )
 }
 
+fn percent_decode_once(input: &str) -> Result<String, &'static str> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Invalid percent-encoding in proxy request path.");
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or("Invalid percent-encoding in proxy request path.")?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or("Invalid percent-encoding in proxy request path.")?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "Non-UTF-8 percent-encoded proxy request path.")
+}
+
+fn validate_and_normalize_proxy_path(req_path: &str) -> Result<String, &'static str> {
+    if !req_path.starts_with('/')
+        || req_path.starts_with("//")
+        || req_path.contains('\\')
+        || req_path.contains('\0')
+    {
+        return Err("Invalid proxy request path.");
+    }
+
+    let mut normalized_segments: Vec<&str> = Vec::new();
+    for raw_seg in req_path.split('/').skip(1) {
+        // Iteratively percent-decode (up to 4 passes) to catch single- and double-encoded
+        // dot segments (`%2e%2e`, `%252e%252e`), encoded slashes (`%2f`, `%5c`), and NULs.
+        let mut decoded = raw_seg.to_owned();
+        for _ in 0..4 {
+            let next = percent_decode_once(&decoded)?;
+            if next == decoded {
+                break;
+            }
+            decoded = next;
+        }
+        if decoded.contains('/')
+            || decoded.contains('\\')
+            || decoded.contains('\0')
+            || decoded == ".."
+            || decoded == "."
+        {
+            return Err("Invalid proxy request path.");
+        }
+        normalized_segments.push(raw_seg);
+    }
+
+    if normalized_segments.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", normalized_segments.join("/")))
+    }
+}
+
 fn build_upstream_url(
     upstream_base: &Url,
     req_path: &str,
     req_query: Option<&str>,
     strip_query_key: bool,
 ) -> Result<Url, &'static str> {
-    if !req_path.starts_with('/')
-        || req_path.starts_with("//")
-        || req_path.contains('\\')
-        || req_path.split('/').any(|seg| seg == "..")
-    {
-        return Err("Invalid proxy request path.");
-    }
+    let safe_req_path = validate_and_normalize_proxy_path(req_path)?;
 
     let mut url = upstream_base.clone();
-    let base_path = url.path().trim_end_matches('/');
+    let base_path = url.path().trim_end_matches('/').to_owned();
     let combined_path = if base_path.is_empty() {
-        req_path.to_owned()
+        safe_req_path
     } else {
-        format!("{base_path}{req_path}")
+        format!("{base_path}{safe_req_path}")
     };
     url.set_path(&combined_path);
+
+    // Final lexical containment check: the resulting URL path must remain strictly within
+    // `upstream_base`'s path prefix.
+    let final_path = url.path();
+    if !base_path.is_empty()
+        && final_path != base_path.as_str()
+        && !final_path
+            .strip_prefix(base_path.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return Err("Proxy request path escaped upstream base prefix.");
+    }
 
     if let Some(q) = req_query {
         if strip_query_key {
@@ -405,4 +475,39 @@ async fn handle_proxy_request(
     builder
         .body(Body::from_stream(upstream_resp.bytes_stream()))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_upstream_url_blocks_raw_and_percent_encoded_path_traversal() {
+        let base = Url::parse("https://gateway.corp/v1/anthropic").unwrap();
+
+        let ok = build_upstream_url(&base, "/v1/messages", Some("beta=true"), false).unwrap();
+        assert_eq!(
+            ok.as_str(),
+            "https://gateway.corp/v1/anthropic/v1/messages?beta=true"
+        );
+
+        for bad in [
+            "/../admin/keys",
+            "/%2e%2e/admin/keys",
+            "/%2E%2E/admin/keys",
+            "/.%2e/admin/keys",
+            "/%252e%252e/admin/keys",
+            "/v1/%2e/messages",
+            "/v1/messages%2f..%2fadmin",
+            "/v1/messages%5c..%5cadmin",
+            "/v1/messages%00",
+            "//evil.example/v1/messages",
+            "relative/path",
+        ] {
+            assert!(
+                build_upstream_url(&base, bad, None, false).is_err(),
+                "path should have been rejected: {bad:?}"
+            );
+        }
+    }
 }

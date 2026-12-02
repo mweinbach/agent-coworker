@@ -30,7 +30,8 @@ use crate::transport::{
 
 pub use auth::{
     BedrockAuthConfig, BedrockAuthMethod, bedrock_region_from_endpoint, is_aws_owned_endpoint_host,
-    mask_bedrock_field_values, percent_encode_bedrock_model_id, resolve_bedrock_auth_config,
+    is_valid_bedrock_bearer_endpoint_url, mask_bedrock_field_values,
+    percent_encode_bedrock_model_id, resolve_bedrock_auth_config,
     should_use_explicit_bedrock_endpoint, sign_bedrock_request, try_resolve_bedrock_auth_config,
     try_resolve_bedrock_auth_config_with_profile,
 };
@@ -1230,7 +1231,38 @@ impl ProviderTransport for BedrockConverseTransport {
         budget: &StepBudget,
         on_event: &mut StreamEventCallback<'_>,
     ) -> Result<ProviderStepResult, ProviderTransportError> {
-        let mut auth_cfg = self.resolve_auth(&request)?;
+        let auth_transport = Self {
+            client: self.client.clone(),
+            explicit_auth: self.explicit_auth.clone(),
+            isolated_context: self.isolated_context.clone(),
+        };
+        let auth_request = ProviderStepRequest {
+            model_id: request.model_id.clone(),
+            base_url: request.base_url.clone(),
+            api_key: request.api_key.clone(),
+            extra_headers: HashMap::new(),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            authorized_tool_names: None,
+            provider_options: request.provider_options.clone(),
+            continuation: None,
+            policy: request.policy,
+            turn_id: request.turn_id.clone(),
+        };
+        // Keep synchronous AWS credential_process / SSO / STS / IMDS resolution off the Tokio
+        // worker pool and bounded by the step budget & cancellation token.
+        let mut auth_cfg = budget
+            .run(async move {
+                tokio::task::spawn_blocking(move || auth_transport.resolve_auth(&auth_request))
+                    .await
+                    .map_err(|err| {
+                        ProviderTransportError::protocol(format!(
+                            "Bedrock credential resolution task failed: {err}"
+                        ))
+                    })?
+            })
+            .await?;
         let explicit_endpoint = request.base_url.as_deref().filter(|u| {
             should_use_explicit_bedrock_endpoint(
                 u,
@@ -1240,18 +1272,13 @@ impl ProviderTransport for BedrockConverseTransport {
                 auth_cfg.has_configured_profile,
             )
         });
-        // An API key is a bearer credential sent verbatim. Only hand it to an AWS-owned host:
-        // workspace-controlled providerOptions can otherwise point the endpoint anywhere.
+        // An API key is a bearer credential sent verbatim. Only hand it over HTTPS to an
+        // AWS-owned host: workspace-controlled providerOptions can otherwise point anywhere.
         if matches!(&auth_cfg.auth, BedrockAuthMethod::BearerToken { .. })
-            && explicit_endpoint.is_some_and(|u| {
-                url::Url::parse(u.trim())
-                    .ok()
-                    .and_then(|parsed| parsed.host_str().map(str::to_owned))
-                    .is_none_or(|host| !is_aws_owned_endpoint_host(&host))
-            })
+            && explicit_endpoint.is_some_and(|u| !is_valid_bedrock_bearer_endpoint_url(u))
         {
             return Err(ProviderTransportError::protocol(
-                "Bedrock API-key authentication is only sent to amazonaws.com endpoints; configure AWS SigV4 credentials to use a custom Bedrock endpoint.",
+                "Bedrock API-key authentication is only sent over HTTPS to amazonaws.com endpoints; configure AWS SigV4 credentials to use a custom Bedrock endpoint.",
             ));
         }
         // With no configured region, SigV4 must use the region of an explicit regional runtime

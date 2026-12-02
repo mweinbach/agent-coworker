@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -9,7 +9,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use cowork_config::{ensure_private_dir_sync, harden_private_file_sync, write_text_file_atomic};
 use cowork_inference::ProviderTransportError;
 use data_encoding::BASE64URL_NOPAD;
@@ -25,6 +25,34 @@ use crate::sse::{MAX_ERROR_BODY_BYTES, build_http_client, read_body_capped};
 
 const CALLBACK_WAIT_TIMEOUT_SECS: u64 = 180;
 const TOKEN_HTTP_TIMEOUT_SECS: u64 = 30;
+const MAX_OAUTH_EXPIRES_IN_SECS: i64 = 10 * 365 * 24 * 60 * 60;
+const REFRESH_FRESHNESS_SKEW_SECS: i64 = 60;
+
+fn oauth_refresh_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    Arc::clone(
+        guard
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+fn read_oauth_credentials(path: &Path) -> Option<PersistedOAuthCredentials> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn credentials_are_fresh(creds: &PersistedOAuthCredentials) -> bool {
+    let Some(expires_at) = creds.expires_at.as_deref() else {
+        return true;
+    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(expires_at) else {
+        return false;
+    };
+    parsed.with_timezone(&Utc) > Utc::now() + ChronoDuration::seconds(REFRESH_FRESHNESS_SKEW_SECS)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -387,6 +415,12 @@ impl PkceOAuthManager {
         config: PkceOAuthConfig,
         ttl: Duration,
     ) -> Result<OAuthPkceChallenge, ProviderTransportError> {
+        // Validate `authorize_url` BEFORE binding loopback listeners or spawning Axum servers so
+        // an invalid configuration never leaks bound ports or detached server tasks.
+        let mut auth_url = url::Url::parse(&config.authorize_url).map_err(|err| {
+            ProviderTransportError::protocol(format!("Invalid OAuth authorize_url: {err}"))
+        })?;
+
         let (code_verifier, code_challenge) = generate_pkce_s256_pair();
         let state = generate_oauth_state();
         let challenge_id = Uuid::new_v4().to_string();
@@ -448,9 +482,6 @@ impl PkceOAuthManager {
             ),
         };
 
-        let mut auth_url = url::Url::parse(&config.authorize_url).map_err(|err| {
-            ProviderTransportError::protocol(format!("Invalid OAuth authorize_url: {err}"))
-        })?;
         {
             let mut qp = auth_url.query_pairs_mut();
             qp.append_pair("response_type", "code");
@@ -575,13 +606,42 @@ impl PkceOAuthManager {
         refresh_token: &str,
         credentials_file: Option<&Path>,
     ) -> Result<PersistedOAuthCredentials, ProviderTransportError> {
+        let lock_key = match credentials_file {
+            Some(path) => {
+                let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                format!("file:{}", canon.display())
+            }
+            None => format!("token:{token_url}\0client:{client_id}"),
+        };
+        let prior_on_disk = credentials_file.and_then(read_oauth_credentials);
+        let lock = oauth_refresh_lock(&lock_key);
+        let _guard = lock.lock().await;
+
+        let mut effective_refresh_token = refresh_token.to_owned();
+        if let Some(current) = credentials_file.and_then(read_oauth_credentials) {
+            let rotated = current
+                .refresh_token
+                .as_deref()
+                .is_some_and(|stored| !stored.is_empty() && stored != refresh_token);
+            let updated_while_waiting = prior_on_disk.as_ref().is_some_and(|prior| {
+                prior.access_token != current.access_token || prior.updated_at != current.updated_at
+            });
+            if (rotated || updated_while_waiting) && credentials_are_fresh(&current) {
+                return Ok(current);
+            }
+            if rotated && let Some(latest_rt) = current.refresh_token {
+                effective_refresh_token = latest_rt;
+            }
+        }
+
         let form_body: String = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("grant_type", "refresh_token")
             .append_pair("client_id", client_id)
-            .append_pair("refresh_token", refresh_token)
+            .append_pair("refresh_token", &effective_refresh_token)
             .finish();
 
-        let creds = exchange_oauth_token(token_url, form_body, Some(refresh_token)).await?;
+        let creds =
+            exchange_oauth_token(token_url, form_body, Some(&effective_refresh_token)).await?;
         if let Some(file) = credentials_file {
             persist_oauth_credentials(file, &creds)?;
         }
@@ -629,7 +689,10 @@ async fn exchange_oauth_token(
     let expires_at = parsed
         .expires_in
         .filter(|secs| *secs > 0)
-        .map(|secs| (now + ChronoDuration::seconds(secs)).to_rfc3339());
+        .map(|secs| secs.min(MAX_OAUTH_EXPIRES_IN_SECS))
+        .and_then(ChronoDuration::try_seconds)
+        .and_then(|dur| now.checked_add_signed(dur))
+        .map(|dt| dt.to_rfc3339());
 
     Ok(PersistedOAuthCredentials {
         access_token: parsed.access_token,
@@ -783,5 +846,100 @@ mod tests {
         let (_, ipv6) = result.expect("127.0.0.1 redirect never needs [::1]");
         assert!(!ipv6);
         assert_eq!(ports.len(), DUAL_STACK_BIND_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn invalid_authorize_url_fails_before_binding_loopback_listeners() {
+        let mgr = PkceOAuthManager::new();
+        let err = mgr
+            .start_challenge(PkceOAuthConfig {
+                client_id: "cid".into(),
+                authorize_url: "not a valid url".into(),
+                token_url: "https://example.com/token".into(),
+                scopes: vec![],
+                advertised_redirect_host: "127.0.0.1".into(),
+                callback_path: "/cb".into(),
+                mode: OAuthMode::Auto,
+                resource: None,
+            })
+            .await
+            .expect_err("invalid authorize_url must fail");
+        assert!(err.message.contains("Invalid OAuth authorize_url"));
+        assert!(mgr.challenges.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn extreme_expires_in_clamps_safely_and_concurrent_refresh_is_single_flight() {
+        use axum::routing::post;
+
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let hits_state = Arc::clone(&refresh_hits);
+
+        let app = Router::new().route(
+            "/token",
+            post(move |body: String| {
+                let hits = Arc::clone(&hits_state);
+                async move {
+                    let count = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Simulate rotating single-use refresh token: only the first request with
+                    // `rt_1` succeeds; a duplicate concurrent exchange with `rt_1` fails 400.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if body.contains("refresh_token=rt_1") && count == 1 {
+                        let payload = serde_json::json!({
+                            "access_token": "at_2",
+                            "refresh_token": "rt_2",
+                            "expires_in": i64::MAX,
+                            "token_type": "Bearer"
+                        })
+                        .to_string();
+                        (
+                            StatusCode::OK,
+                            [("content-type", "application/json")],
+                            payload,
+                        )
+                            .into_response()
+                    } else {
+                        (StatusCode::BAD_REQUEST, "invalid_grant").into_response()
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let creds_path = dir.path().join("oauth.json");
+        persist_oauth_credentials(
+            &creds_path,
+            &PersistedOAuthCredentials {
+                access_token: "at_1".into(),
+                refresh_token: Some("rt_1".into()),
+                expires_at: Some((Utc::now() - ChronoDuration::seconds(60)).to_rfc3339()),
+                token_type: Some("Bearer".into()),
+                scope: None,
+                updated_at: Utc::now().to_rfc3339(),
+            },
+        )
+        .unwrap();
+
+        let mgr = PkceOAuthManager::new();
+        let url = format!("http://{addr}/token");
+        let (r1, r2) = tokio::join!(
+            mgr.refresh_tokens(&url, "client-1", "rt_1", Some(&creds_path)),
+            mgr.refresh_tokens(&url, "client-1", "rt_1", Some(&creds_path)),
+        );
+        server.abort();
+
+        let c1 = r1.expect("first refresh succeeds");
+        let c2 = r2.expect("second concurrent refresh reuses rotated credentials");
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(c1.access_token, "at_2");
+        assert_eq!(c2.access_token, "at_2");
+        assert_eq!(c1.refresh_token.as_deref(), Some("rt_2"));
+        assert_eq!(c2.refresh_token.as_deref(), Some("rt_2"));
+        assert!(c1.expires_at.is_some());
     }
 }

@@ -648,8 +648,8 @@ impl LmStudioLocalService {
         let mut cmd = tokio::process::Command::new(&cli_path);
         cmd.args(["server", "start", "--port", &port]);
         cmd.stdin(std::process::Stdio::null());
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
         cmd.env_remove(cowork_sandbox::PARENT_MANAGED_ENV_VAR);
 
         let mut child_opt = cmd.spawn().ok();
@@ -658,6 +658,12 @@ impl LmStudioLocalService {
             tokio::time::sleep(Duration::from_millis(START_POLL_INTERVAL_MS)).await;
             let (running, _) = self.probe_running(&opts).await;
             if running {
+                // Reap the launcher child in the background once it exits so it never leaks as a zombie.
+                if let Some(mut child) = child_opt.take() {
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                }
                 return Ok(LmStudioLocalStartResult {
                     ok: true,
                     installed: true,

@@ -40,15 +40,29 @@ pub enum ModelsDevRefreshOutcome {
     Failed(String),
 }
 
+fn is_allowed_catalog_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 fn catalog_url(env: &HashMap<String, String>) -> String {
     env.get(MODELS_DEV_URL_ENV)
         .map(|u| u.trim().to_owned())
-        .filter(|u| {
-            u.starts_with("https://")
-                || u.starts_with("http://127.0.0.1")
-                || u.starts_with("http://localhost")
-                || u.starts_with("http://[::1]")
-        })
+        .filter(|u| is_allowed_catalog_url(u))
         .unwrap_or_else(|| MODELS_DEV_API_URL.to_owned())
 }
 
@@ -122,9 +136,13 @@ async fn fetch(
         .get(ETAG)
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
-    let body = resp.bytes().await.map_err(|e| e.to_string())?;
-    if body.len() > MAX_PAYLOAD_BYTES {
-        return Err("models.dev catalog is too large".into());
+    let mut resp = resp;
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len().saturating_add(chunk.len()) > MAX_PAYLOAD_BYTES {
+            return Err("models.dev catalog is too large".into());
+        }
+        body.extend_from_slice(&chunk);
     }
     let raw = String::from_utf8_lossy(&body).into_owned();
     let snapshot = tokio::task::spawn_blocking(move || parse_models_dev_api(&raw, now, etag))
@@ -168,6 +186,27 @@ mod tests {
             "http://127.0.0.1:9/api.json".into(),
         );
         assert_eq!(catalog_url(&env), "http://127.0.0.1:9/api.json");
+
+        for spoofed in [
+            "http://localhost.attacker.example/api.json",
+            "http://127.0.0.1@attacker.example/api.json",
+            "http://127.0.0.1.attacker.example/api.json",
+            "http://[::1]@attacker.example/api.json",
+            "https://user:pass@models.dev/api.json",
+        ] {
+            env.insert(MODELS_DEV_URL_ENV.into(), spoofed.into());
+            assert_eq!(
+                catalog_url(&env),
+                MODELS_DEV_API_URL,
+                "spoofed URL should be rejected: {spoofed}"
+            );
+        }
+
+        env.insert(
+            MODELS_DEV_URL_ENV.into(),
+            "http://[::1]:8080/api.json".into(),
+        );
+        assert_eq!(catalog_url(&env), "http://[::1]:8080/api.json");
     }
 
     #[tokio::test]

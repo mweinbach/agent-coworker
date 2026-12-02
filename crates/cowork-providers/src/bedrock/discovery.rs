@@ -7,7 +7,10 @@ use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::bedrock::auth::{BedrockAuthConfig, BedrockAuthMethod, sign_bedrock_request};
+use crate::bedrock::auth::{
+    BedrockAuthConfig, BedrockAuthMethod, is_valid_bedrock_bearer_endpoint_url,
+    sign_bedrock_request,
+};
 
 const DISCOVERY_TIMEOUT_SECS: u64 = 10;
 
@@ -223,7 +226,16 @@ pub async fn discover_bedrock_models(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_end_matches('/').to_string())
-        .map(Ok)
+        .map(|override_url| {
+            if matches!(&auth.auth, BedrockAuthMethod::BearerToken { .. })
+                && !is_valid_bedrock_bearer_endpoint_url(&override_url)
+            {
+                return Err(ProviderTransportError::protocol(
+                    "Bedrock API-key authentication is only sent over HTTPS to amazonaws.com endpoints; configure AWS SigV4 credentials to use a custom Bedrock endpoint.",
+                ));
+            }
+            Ok(override_url)
+        })
         .unwrap_or_else(|| {
             crate::bedrock::bedrock_host_region(&auth.region)
                 .map(|region| format!("https://bedrock.{region}.amazonaws.com"))

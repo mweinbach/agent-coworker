@@ -1216,10 +1216,16 @@ pub fn mask_bedrock_field_values(values: &HashMap<String, String>) -> HashMap<St
                 }
             }
             _ => {
-                if trimmed.chars().count() <= 8 {
-                    "••••••••".to_string()
-                } else {
+                // Align secret redaction floor with `catalog::mask_api_key`:
+                // 20+ chars -> first4...last4, 12-19 chars -> ••••...last2, <12 -> fully redacted.
+                let chars: Vec<char> = trimmed.chars().collect();
+                if chars.len() >= 20 {
                     first_last_four(trimmed)
+                } else if chars.len() >= 12 {
+                    let tail: String = chars[chars.len() - 2..].iter().collect();
+                    format!("••••...{tail}")
+                } else {
+                    "••••••••".to_string()
                 }
             }
         };
@@ -1312,6 +1318,19 @@ pub fn should_use_explicit_bedrock_endpoint(
     true
 }
 
+/// Returns `true` only when `raw_url` uses HTTPS, has no embedded userinfo, and targets an
+/// AWS-owned endpoint host (`is_aws_owned_endpoint_host`). Required before sending raw Bedrock
+/// Bearer tokens anywhere.
+pub fn is_valid_bedrock_bearer_endpoint_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    parsed.scheme().eq_ignore_ascii_case("https")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.host_str().is_some_and(is_aws_owned_endpoint_host)
+}
+
 pub fn sign_bedrock_request(
     method: &str,
     url: &str,
@@ -1321,6 +1340,11 @@ pub fn sign_bedrock_request(
 ) -> Result<(), ProviderTransportError> {
     match &auth_cfg.auth {
         BedrockAuthMethod::BearerToken { token } => {
+            if !is_valid_bedrock_bearer_endpoint_url(url) {
+                return Err(ProviderTransportError::protocol(
+                    "Bedrock API-key authentication is only sent over HTTPS to amazonaws.com endpoints; configure AWS SigV4 credentials to use a custom Bedrock endpoint.",
+                ));
+            }
             let hv = HeaderValue::from_str(&format!("Bearer {}", token.trim())).map_err(|err| {
                 ProviderTransportError::protocol(format!("Invalid Bedrock bearer token: {err}"))
             })?;
@@ -1486,5 +1510,53 @@ mod tests {
         assert!(!cache.contains_key("k0"));
         assert!(cache.contains_key("k1"));
         assert!(cache.contains_key("overflow"));
+    }
+
+    #[test]
+    fn bedrock_bearer_endpoint_requires_https_and_aws_host_and_secret_masking_matches_floor() {
+        assert!(is_valid_bedrock_bearer_endpoint_url(
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+        ));
+        assert!(!is_valid_bedrock_bearer_endpoint_url(
+            "http://bedrock-runtime.us-east-1.amazonaws.com"
+        ));
+        assert!(!is_valid_bedrock_bearer_endpoint_url(
+            "https://proxy.example.com"
+        ));
+        assert!(!is_valid_bedrock_bearer_endpoint_url(
+            "https://user:pass@bedrock-runtime.us-east-1.amazonaws.com"
+        ));
+
+        let bearer_auth = BedrockAuthConfig {
+            method_id: "api_key".into(),
+            source: "test".into(),
+            region: "us-east-1".into(),
+            has_configured_region: true,
+            has_configured_profile: false,
+            auth: BedrockAuthMethod::BearerToken {
+                token: "ABSK-secret".into(),
+            },
+        };
+        let mut headers = HeaderMap::new();
+        assert!(
+            sign_bedrock_request(
+                "GET",
+                "http://bedrock.us-east-1.amazonaws.com/foundation-models",
+                &mut headers,
+                &[],
+                &bearer_auth,
+            )
+            .is_err()
+        );
+        assert!(headers.get(AUTHORIZATION).is_none());
+
+        let mut raw = HashMap::new();
+        raw.insert("secretAccessKey".into(), "abcdefghi".into()); // 9 chars
+        raw.insert("apiKey".into(), "123456789012".into()); // 12 chars
+        raw.insert("sessionToken".into(), "0123456789abcdefghij".into()); // 20 chars
+        let masked = mask_bedrock_field_values(&raw);
+        assert_eq!(masked["secretAccessKey"], "••••••••");
+        assert_eq!(masked["apiKey"], "••••...12");
+        assert_eq!(masked["sessionToken"], "0123...ghij");
     }
 }

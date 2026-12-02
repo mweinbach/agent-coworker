@@ -20,6 +20,38 @@ use crate::{DEFAULT_ISOLATE_HEAP_LIMIT_BYTES, DEFAULT_ISOLATE_MAX_STACK_BYTES};
 
 pub const DEFAULT_INSPECTION_TIMEOUT_MS: u64 = 2_000;
 pub const WORKFLOW_MAX_AGENTS_PER_RUN: usize = 1_000;
+const WORKFLOW_BRIDGE_CHANNEL_CAPACITY: usize = 1_024;
+const MAX_WORKFLOW_LOG_CHARS: usize = 2_000;
+const MAX_WORKFLOW_LOG_BYTES: usize = 8 * 1024;
+const MAX_WORKFLOW_PHASE_CHARS: usize = 200;
+const MAX_WORKFLOW_PHASE_BYTES: usize = 1024;
+const MAX_WORKFLOW_LOG_EVENTS: usize = 500;
+const MAX_WORKFLOW_PHASE_EVENTS: usize = 500;
+const MAX_WORKFLOW_EVENT_TOTAL_BYTES: usize = 1024 * 1024;
+
+fn clip_event_string(raw: &str, max_chars: usize, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars().take(max_chars) {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn try_reserve_budget(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        let Some(next) = current.checked_add(amount).filter(|&n| n <= limit) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowMeta {
@@ -372,7 +404,8 @@ pub async fn execute_workflow_module(
         .as_ref()
         .map_or_else(CancellationToken::new, CancellationToken::child_token);
 
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkflowBridgeCommand>();
+    let (cmd_tx, mut cmd_rx) =
+        mpsc::channel::<WorkflowBridgeCommand>(WORKFLOW_BRIDGE_CHANNEL_CAPACITY);
     let fatal_host_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let fatal_for_host = Arc::clone(&fatal_host_error);
     let cancel_for_host = run_cancel.clone();
@@ -484,6 +517,7 @@ pub async fn execute_workflow_module(
                                     meta_json,
                                     reply: reply_tx,
                                 })
+                                .await
                                 .is_err()
                             {
                                 return "{\"ok\":false,\"message\":\"workflow host bridge closed\"}".to_owned();
@@ -499,16 +533,40 @@ pub async fn execute_workflow_module(
                 .catch(&ctx)
                 .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
 
+                let event_total_bytes = Arc::new(AtomicUsize::new(0));
+
                 let tx_phase = cmd_tx.clone();
+                let phase_count = Arc::new(AtomicUsize::new(0));
+                let phase_bytes = Arc::clone(&event_total_bytes);
                 let phase_fn = Function::new(ctx.clone(), move |title: String| {
-                    let _ = tx_phase.send(WorkflowBridgeCommand::Phase { title });
+                    let clipped =
+                        clip_event_string(&title, MAX_WORKFLOW_PHASE_CHARS, MAX_WORKFLOW_PHASE_BYTES);
+                    let byte_cost = clipped.len().max(1);
+                    if !try_reserve_budget(&phase_count, 1, MAX_WORKFLOW_PHASE_EVENTS) {
+                        return;
+                    }
+                    if !try_reserve_budget(&phase_bytes, byte_cost, MAX_WORKFLOW_EVENT_TOTAL_BYTES) {
+                        return;
+                    }
+                    let _ = tx_phase.try_send(WorkflowBridgeCommand::Phase { title: clipped });
                 })
                 .catch(&ctx)
                 .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
 
                 let tx_log = cmd_tx.clone();
+                let log_count = Arc::new(AtomicUsize::new(0));
+                let log_bytes = Arc::clone(&event_total_bytes);
                 let log_fn = Function::new(ctx.clone(), move |message: String| {
-                    let _ = tx_log.send(WorkflowBridgeCommand::Log { message });
+                    let clipped =
+                        clip_event_string(&message, MAX_WORKFLOW_LOG_CHARS, MAX_WORKFLOW_LOG_BYTES);
+                    let byte_cost = clipped.len().max(1);
+                    if !try_reserve_budget(&log_count, 1, MAX_WORKFLOW_LOG_EVENTS) {
+                        return;
+                    }
+                    if !try_reserve_budget(&log_bytes, byte_cost, MAX_WORKFLOW_EVENT_TOTAL_BYTES) {
+                        return;
+                    }
+                    let _ = tx_log.try_send(WorkflowBridgeCommand::Log { message: clipped });
                 })
                 .catch(&ctx)
                 .map_err(|e| extract_caught_error(e, limits_ref(&isolate_limits), &prepared.interrupt_cause))?;
@@ -547,13 +605,27 @@ pub async fn execute_workflow_module(
                                 .to_string();
                             }
                             let (reply_tx, reply_rx) = oneshot::channel();
-                            if tx_agent
-                                .send(WorkflowBridgeCommand::Agent {
+                            let send_res = tokio::select! {
+                                res = tx_agent.send(WorkflowBridgeCommand::Agent {
                                     payload,
                                     reply: reply_tx,
-                                })
-                                .is_err()
-                            {
+                                }) => res,
+                                _ = tok.cancelled() => {
+                                    let mut g = cause.lock();
+                                    if g.is_none() {
+                                        *g = Some(InterruptCause::Cancelled);
+                                    }
+                                    return "{\"ok\":false,\"value\":null,\"message\":\"workflow cancelled\",\"spent_usd\":0.0,\"fatal\":true}".to_owned();
+                                }
+                                _ = tokio::time::sleep_until(deadline_tokio) => {
+                                    let mut g = cause.lock();
+                                    if g.is_none() {
+                                        *g = Some(InterruptCause::TimedOut);
+                                    }
+                                    return "{\"ok\":false,\"value\":null,\"message\":\"workflow timed out\",\"spent_usd\":0.0,\"fatal\":true}".to_owned();
+                                }
+                            };
+                            if send_res.is_err() {
                                 return "{\"ok\":false,\"value\":null,\"message\":\"workflow host bridge closed\",\"spent_usd\":0.0,\"fatal\":true}".to_owned();
                             }
                             let out = tokio::select! {
@@ -613,6 +685,7 @@ pub async fn execute_workflow_module(
                       const parse = JSON.parse;
                       const freeze = Object.freeze;
                       const defineProperty = Object.defineProperty;
+                      const sliceString = Function.prototype.call.bind(String.prototype.slice);
                       const RealmError = Error;
                       const then = Function.prototype.call.bind(Promise.prototype.then);
                       const activeRpcs = new Set();
@@ -724,7 +797,7 @@ pub async fn execute_workflow_module(
 
                       const invokePhase = (label) => {{
                         const title = String(label);
-                        rawPhase(title);
+                        rawPhase(title.length > 200 ? sliceString(title, 0, 200) : title);
                         if (!declaredPhases.includes(title)) {{
                           const decl = declaredPhases.length ? declaredPhases.join(", ") : "(none)";
                           throw new RealmError('unknown phase "' + title + '"; meta.phases declares: ' + decl);
@@ -763,7 +836,10 @@ pub async fn execute_workflow_module(
                             judge,
                             workflow,
                             phase: (title) => invokePhase(title),
-                            log: (message) => rawLog(String(message)),
+                            log: (message) => {{
+                              const text = String(message);
+                              rawLog(text.length > 2000 ? sliceString(text, 0, 2000) : text);
+                            }},
                             args: freeze(parse({args_json_escaped})),
                             budget: freeze({{
                               total: budgetTotal,

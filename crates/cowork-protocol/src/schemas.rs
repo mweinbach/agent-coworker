@@ -227,6 +227,7 @@ pub struct ThreadResumeParams {
 pub struct ThreadListParams {
     pub cwd: Option<String>,
     pub project_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_positive_usize")]
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -296,6 +297,7 @@ pub struct ThreadSectionUpsertParams {
     pub project_id: String,
     pub section_id: String,
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_optional_safe_position")]
     pub position: Option<u64>,
 }
 
@@ -357,6 +359,37 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Rejects `limit: 0` to match `ws_jsonrpc_schema.json`'s `exclusiveMinimum: 0`.
+fn deserialize_optional_positive_usize<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<usize>::deserialize(deserializer)?;
+    if val == Some(0) {
+        return Err(serde::de::Error::custom("limit must be greater than 0"));
+    }
+    Ok(val)
+}
+
+pub const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
+
+/// Rejects `position > MAX_SAFE_INTEGER_U64` (and thus any `u64 > i64::MAX as u64`) so casting to
+/// SQLite `i64` can never wrap negative.
+fn deserialize_optional_safe_position<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<u64>::deserialize(deserializer)?;
+    if let Some(pos) = val
+        && pos > MAX_SAFE_INTEGER_U64
+    {
+        return Err(serde::de::Error::custom(format!(
+            "position must be <= {MAX_SAFE_INTEGER_U64}"
+        )));
+    }
+    Ok(val)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

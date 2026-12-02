@@ -23,7 +23,7 @@ pub use envelope::{
     EnvelopeParseError, JsonRpcLiteClientMessage, JsonRpcLiteClientResponse, JsonRpcLiteError,
     JsonRpcLiteId, JsonRpcLiteNotification, JsonRpcLiteOutbound, JsonRpcLiteRequest,
     JsonRpcLiteResponse, decode_client_message_bytes, is_evictable_stream_delta,
-    parse_client_message,
+    parse_client_message, parse_client_message_value,
 };
 pub use methods::{
     NOTIFICATION_METHODS, REQUEST_METHODS, RESULT_METHODS, SERVER_REQUEST_METHODS,

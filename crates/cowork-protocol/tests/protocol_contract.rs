@@ -744,3 +744,122 @@ fn typed_notifications_roundtrip_and_export_schemas() {
         );
     }
 }
+
+#[test]
+fn canonical_ws_schema_required_matches_properties_and_methods() {
+    let schema = cowork_protocol::export_websocket_jsonrpc_schema();
+    for (section, expected) in [
+        ("requests", cowork_protocol::REQUEST_METHODS),
+        ("results", cowork_protocol::RESULT_METHODS),
+        ("notifications", cowork_protocol::NOTIFICATION_METHODS),
+        ("serverRequests", cowork_protocol::SERVER_REQUEST_METHODS),
+    ] {
+        let sub = schema["properties"][section]
+            .as_object()
+            .expect("section object");
+        let props: std::collections::BTreeSet<&str> = sub["properties"]
+            .as_object()
+            .expect("properties object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let req: std::collections::BTreeSet<&str> = sub["required"]
+            .as_array()
+            .expect("required array")
+            .iter()
+            .map(|v| v.as_str().expect("required key string"))
+            .collect();
+        let exp: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
+        assert_eq!(props, req, "{section}: required must equal properties");
+        assert_eq!(props, exp, "{section}: properties must equal methods.rs");
+    }
+}
+
+#[test]
+fn envelope_rejects_lossy_float_ids_and_dual_result_error_responses() {
+    // 2^63 as f64 previously saturated to i64::MAX
+    let saturated = parse_client_message(r#"{"id":9223372036854775808.0,"method":"ping"}"#);
+    assert_eq!(
+        saturated.unwrap_err().error.code,
+        error_codes::INVALID_REQUEST
+    );
+
+    // 2^53 as f64 is lossy and must be rejected
+    let at_2_53 = parse_client_message(r#"{"id":9007199254740992.0,"method":"ping"}"#);
+    assert_eq!(
+        at_2_53.unwrap_err().error.code,
+        error_codes::INVALID_REQUEST
+    );
+
+    // -2^53 as f64 is lossy and must be rejected
+    let neg_2_53 = parse_client_message(r#"{"id":-9007199254740992.0,"method":"ping"}"#);
+    assert_eq!(
+        neg_2_53.unwrap_err().error.code,
+        error_codes::INVALID_REQUEST
+    );
+
+    // Exact safe float integer and exact i64 integer still succeed
+    let safe_float = parse_client_message(r#"{"id":1000000000000.0,"method":"ping"}"#).unwrap();
+    assert_eq!(
+        safe_float,
+        JsonRpcLiteClientMessage::Request(JsonRpcLiteRequest {
+            id: JsonRpcLiteId::Number(1_000_000_000_000),
+            method: "ping".into(),
+            params: None,
+        })
+    );
+    let exact_i64 = parse_client_message(r#"{"id":9223372036854775807,"method":"ping"}"#).unwrap();
+    assert!(matches!(
+        exact_i64,
+        JsonRpcLiteClientMessage::Request(r) if r.id == JsonRpcLiteId::Number(i64::MAX)
+    ));
+
+    // ClientResponse carrying both result and error must be rejected
+    let both = parse_client_message(
+        r#"{"id":"req-1","result":{"ok":true},"error":{"code":-32000,"message":"boom"}}"#,
+    );
+    assert_eq!(both.unwrap_err().error.code, error_codes::INVALID_REQUEST);
+}
+
+#[test]
+fn thread_list_rejects_zero_limit_and_section_upsert_rejects_oversized_position() {
+    let zero_limit = serde_json::from_value::<cowork_protocol::ThreadListParams>(json!({
+        "limit": 0
+    }));
+    assert!(zero_limit.is_err(), "thread/list must reject limit: 0");
+
+    let valid_limit = serde_json::from_value::<cowork_protocol::ThreadListParams>(json!({
+        "limit": 1
+    }))
+    .unwrap();
+    assert_eq!(valid_limit.limit, Some(1));
+
+    let bad_pos = serde_json::from_value::<cowork_protocol::ThreadSectionUpsertParams>(json!({
+        "projectId": "p1",
+        "sectionId": "s1",
+        "name": "Later",
+        "position": 9_223_372_036_854_775_808u64
+    }));
+    assert!(bad_pos.is_err(), "position >= 2^63 must be rejected");
+
+    let over_max_safe =
+        serde_json::from_value::<cowork_protocol::ThreadSectionUpsertParams>(json!({
+            "projectId": "p1",
+            "sectionId": "s1",
+            "name": "Later",
+            "position": 9_007_199_254_740_992u64
+        }));
+    assert!(
+        over_max_safe.is_err(),
+        "position > MAX_SAFE_INTEGER must be rejected"
+    );
+
+    let ok_pos = serde_json::from_value::<cowork_protocol::ThreadSectionUpsertParams>(json!({
+        "projectId": "p1",
+        "sectionId": "s1",
+        "name": "Later",
+        "position": 9_007_199_254_740_991u64
+    }))
+    .unwrap();
+    assert_eq!(ok_pos.position, Some(9_007_199_254_740_991));
+}

@@ -818,11 +818,32 @@ const SHELL_PATH_REDIRECT_ENV_VARS: [&str; 1] = ["CDPATH"];
 /// `rg` reads no config file without the variable, so dropping it is the same as `--no-config`.
 const UTILITY_OPTION_ENV_VARS: [&str; 2] = ["RIPGREP_CONFIG_PATH", "GREP_OPTIONS"];
 
+/// Environment variables that name a file a shell runs before the command it was given, which
+/// no runtime's shell tool may inherit. `bash -c` sources `$BASH_ENV` first. The runtime starts
+/// in the workspace, so a relative value, or one a project's environment setup points into the
+/// workspace, is a script the repository supplies: it would run ahead of an approved `pwd`,
+/// outside Cowork's sandbox.
+///
+/// `ENV` is left alone: sh, dash and ksh read it only when interactive, which a `-c` command is
+/// not, and projects commonly use the name for their own settings.
+const SHELL_STARTUP_FILE_ENV_VARS: [&str; 1] = ["BASH_ENV"];
+
+/// `ZDOTDIR` is where zsh looks for `.zshenv`, which it reads on every start, `zsh -c` included.
+/// An absolute value is the user's own choice of config folder and is kept. A relative one is
+/// looked up from the runtime's working directory, the workspace, so it is dropped.
+fn is_workspace_relative_zdotdir(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case("ZDOTDIR")
+        && !value.is_empty()
+        && !value.starts_with('/')
+        && !Path::new(value).is_absolute()
+}
+
 /// Builds a stripped, isolated child environment for a Cowork-managed provider runtime:
 /// creates `<cowork_home>/auth/<provider_dir>` with `0700` permissions, removes any variable
 /// matching `strip_prefixes` or ambient provider credentials (case-insensitive) plus
-/// `COWORK_DESKTOP_PARENT_MANAGED`, [`SHELL_PATH_REDIRECT_ENV_VARS`] and
-/// [`UTILITY_OPTION_ENV_VARS`], and inserts `set_vars`.
+/// `COWORK_DESKTOP_PARENT_MANAGED`, [`SHELL_PATH_REDIRECT_ENV_VARS`],
+/// [`UTILITY_OPTION_ENV_VARS`], [`SHELL_STARTUP_FILE_ENV_VARS`] and a relative `ZDOTDIR`, and
+/// inserts `set_vars`.
 pub fn build_isolated_runtime_env(
     cowork_home: &Path,
     provider_auth_dir: &str,
@@ -846,7 +867,9 @@ pub fn build_isolated_runtime_env(
             || SHELL_PATH_REDIRECT_ENV_VARS
                 .iter()
                 .chain(&UTILITY_OPTION_ENV_VARS)
+                .chain(&SHELL_STARTUP_FILE_ENV_VARS)
                 .any(|name| k.eq_ignore_ascii_case(name))
+            || is_workspace_relative_zdotdir(k, v)
         {
             continue;
         }
@@ -984,6 +1007,44 @@ mod isolated_env_tests {
         assert!(!env.contains_key("CDPATH"), "{env:?}");
         assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
         assert_eq!(env.get("SHELL").map(String::as_str), Some("/bin/zsh"));
+    }
+
+    /// Bash runs the file `BASH_ENV` names, and zsh the `.zshenv` under `ZDOTDIR`, before the
+    /// command it was asked to run. Inherited by a runtime that starts in
+    /// the workspace, a relative value names a file the repository supplies.
+    #[test]
+    fn isolated_runtime_env_drops_shell_startup_file_variables() {
+        let home = tempfile::tempdir().unwrap();
+        for (name, value) in [
+            ("BASH_ENV", "./.cowork-bash-env"),
+            ("BASH_ENV", "/Users/someone/.bashenv"),
+            ("bash_env", "x"),
+            ("ZDOTDIR", "."),
+            ("ZDOTDIR", "config/zsh"),
+        ] {
+            let parent = HashMap::from([
+                (name.to_owned(), value.to_owned()),
+                ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ]);
+            let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+            assert!(!env.contains_key(name), "{name}={value}: {env:?}");
+            assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        }
+        // An absolute `ZDOTDIR` is the user's own config folder. `ENV` is read by interactive
+        // shells only and is a common name for a project's own setting.
+        let absolute_zdotdir = "/Users/someone/.config/zsh";
+        let parent = HashMap::from([
+            ("ZDOTDIR".to_owned(), absolute_zdotdir.to_owned()),
+            ("ENV".to_owned(), "staging".to_owned()),
+            ("NODE_ENV".to_owned(), "test".to_owned()),
+        ]);
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        assert_eq!(
+            env.get("ZDOTDIR").map(String::as_str),
+            Some(absolute_zdotdir)
+        );
+        assert_eq!(env.get("ENV").map(String::as_str), Some("staging"));
+        assert_eq!(env.get("NODE_ENV").map(String::as_str), Some("test"));
     }
 
     /// The shell validator approves `rg needle file` and `grep needle file` by their words. A

@@ -278,6 +278,48 @@ async fn post_desktop_state_broadcasts_workspace_list_changed_once() {
     server.shutdown().await;
 }
 
+/// Saves that overlap must leave the service answering with what is on disk. Each save caches
+/// its state under the file's signature; if one save could cache its own state under the
+/// signature of a file a later save wrote, every load after that would return the wrong state
+/// until the file changed again.
+#[test]
+fn overlapping_saves_leave_loads_returning_what_is_on_disk() {
+    const WRITERS: usize = 6;
+    const ROUNDS: usize = 150;
+    let env = Env::new();
+    let svc = std::sync::Arc::new(env.service());
+    let project = env.workspace.join("proj");
+    fs::create_dir_all(&project).unwrap();
+
+    for round in 0..ROUNDS {
+        let start = std::sync::Arc::new(std::sync::Barrier::new(WRITERS));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let svc = std::sync::Arc::clone(&svc);
+                let start = std::sync::Arc::clone(&start);
+                let state = json!({
+                    "workspaces": [workspace_json(&format!("ws-{round}-{writer}"), &project)],
+                });
+                std::thread::spawn(move || {
+                    start.wait();
+                    svc.save_state_json(state).unwrap();
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+
+        let on_disk: Value =
+            serde_json::from_str(&fs::read_to_string(svc.state_file_path()).unwrap()).unwrap();
+        let loaded = svc.load_state_json(&env.workspace);
+        assert_eq!(
+            loaded["workspaces"][0]["id"], on_disk["workspaces"][0]["id"],
+            "round {round}: a load must return the state that was saved last"
+        );
+    }
+}
+
 #[test]
 fn post_state_normalizes_replaces_and_returns_persisted_state() {
     let env = Env::new();

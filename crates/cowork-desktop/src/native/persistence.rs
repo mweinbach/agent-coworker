@@ -3448,6 +3448,75 @@ mod tests {
         assert_eq!(reloaded.task_creation_draft.title, "Dependency audit");
     }
 
+    /// Loads `state.json` into an `AppState` the way startup does, makes an unrelated change
+    /// that saves, and writes that save through the native worker's merge.
+    fn save_through_app_state_after_unrelated_change(
+        service: &PersistenceService,
+    ) -> (Value, PersistedDesktopState) {
+        use crate::actions::{Action, NativeCommand, ShellAction, SidebarSectionKey, StoreEvent};
+        use crate::state::AppState;
+
+        let loaded = service.load_core_state().unwrap();
+        let mut state = AppState::default();
+        state.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(loaded),
+            is_packaged: false,
+            system_dark: None,
+        });
+        state.dispatch(Action::Shell(ShellAction::ToggleSidebarSectionCollapsed(
+            SidebarSectionKey::Chats,
+        )));
+        let snapshot = state
+            .services
+            .emitted_native_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                NativeCommand::SavePersistedState(snap) => Some(snap.as_ref().clone()),
+                _ => None,
+            })
+            .expect("the unrelated change saves state");
+        let saved = service.merge_and_save_core_snapshot(&snapshot).unwrap();
+        (saved, service.load_core_state().unwrap())
+    }
+
+    #[test]
+    fn legacy_task_draft_survives_an_unrelated_save_through_app_state() {
+        let (_tmp, service) = task_draft_test_service("ws-a", legacy_full_task_draft("ws-a"));
+        let expected = TaskCreationDraftState {
+            workspace_id: "ws-a".to_string(),
+            title: "Dependency audit".to_string(),
+            objective: LEGACY_FULL_TASK_OBJECTIVE.to_string(),
+            idempotency_key: "legacy-key".to_string(),
+        };
+
+        let (saved, reloaded) = save_through_app_state_after_unrelated_change(&service);
+        assert_eq!(
+            saved["creationDrafts"]["task"]["objective"],
+            LEGACY_FULL_TASK_OBJECTIVE
+        );
+        assert_no_legacy_task_draft_keys(&saved);
+        assert!(
+            reloaded
+                .collapsed_sidebar_sections
+                .contains(&crate::actions::SidebarSectionKey::Chats),
+            "the unrelated change itself was saved"
+        );
+        assert_eq!(reloaded.task_creation_draft, expected);
+
+        // A second ordinary save keeps it too.
+        let (_, reloaded_again) = save_through_app_state_after_unrelated_change(&service);
+        assert_eq!(reloaded_again.task_creation_draft, expected);
+    }
+
+    #[test]
+    fn app_state_save_without_a_task_draft_stays_empty() {
+        let (_tmp, service) = task_draft_test_service("ws-a", json!({}));
+        let (saved, reloaded) = save_through_app_state_after_unrelated_change(&service);
+        assert!(reloaded.task_creation_draft.is_empty());
+        assert_eq!(saved["creationDrafts"]["task"]["objective"], "");
+    }
+
     #[test]
     fn discarded_legacy_task_draft_clears_its_old_sections_too() {
         let (_tmp, service) = task_draft_test_service("ws-a", legacy_full_task_draft("ws-a"));

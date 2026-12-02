@@ -291,6 +291,121 @@ async fn probe_first_launch_failure(
             res.stderr
         );
     }
+
+    // Every probe above runs in this process, which CI starts from another drive than the
+    // temporary folder. These repeat one launch from a fresh process, moving one thing at a
+    // time off that drive: the working directory, the environment, then the program file.
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(scratch) = cwd.parent() else {
+        return;
+    };
+    let probe_ws = scratch.join("probe-ws");
+    let _ = std::fs::create_dir_all(&probe_ws);
+    let copied_exe = scratch.join("windows_mxc_live_probe.exe");
+    let copied = std::fs::copy(&exe, &copied_exe);
+    let home_drive = scratch
+        .to_string_lossy()
+        .chars()
+        .next()
+        .unwrap_or('C')
+        .to_ascii_uppercase();
+    let on_home_drive = |value: &str| {
+        let bytes = value.as_bytes();
+        !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            || bytes[0].to_ascii_uppercase() as char == home_drive
+    };
+    let home_drive_env: HashMap<String, String> = env
+        .iter()
+        .filter_map(|(key, value)| {
+            if key.eq_ignore_ascii_case("PATH") {
+                let kept: Vec<&str> = value
+                    .split(';')
+                    .filter(|entry| !entry.is_empty() && on_home_drive(entry))
+                    .collect();
+                Some((key.clone(), kept.join(";")))
+            } else {
+                on_home_drive(value).then(|| (key.clone(), value.clone()))
+            }
+        })
+        .collect();
+    let mut child_probes: Vec<(&str, &Path, &HashMap<String, String>)> = vec![
+        ("fresh process, working directory moved", &exe, env),
+        (
+            "fresh process, working directory and environment moved",
+            &exe,
+            &home_drive_env,
+        ),
+    ];
+    match &copied {
+        Ok(_) => child_probes.push((
+            "fresh process, program file moved as well",
+            &copied_exe,
+            &home_drive_env,
+        )),
+        Err(err) => eprintln!("{tag} could not copy {exe:?} to {copied_exe:?}: {err}"),
+    }
+    for (name, program, child_env) in child_probes {
+        let out = std::process::Command::new(program)
+            .args(["--ignored", "--exact", CHILD_PROBE_TEST, "--nocapture"])
+            .current_dir(scratch)
+            .env_clear()
+            .envs(child_env)
+            .env(CHILD_PROBE_WS_ENV, &probe_ws)
+            .output();
+        match out {
+            Ok(out) => {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let lines: Vec<&str> = text
+                    .lines()
+                    .filter(|line| line.contains(CHILD_PROBE_TAG))
+                    .collect();
+                eprintln!("{tag} probe {name:?} ({program:?}): {lines:?}");
+            }
+            Err(err) => eprintln!("{tag} probe {name:?} ({program:?}) did not start: {err}"),
+        }
+    }
+}
+
+const CHILD_PROBE_TEST: &str = "child_probe_single_launch";
+const CHILD_PROBE_WS_ENV: &str = "COWORK_MXC_LIVE_PROBE_WS";
+const CHILD_PROBE_TAG: &str = "[windows_mxc_live] child probe:";
+
+/// One sandbox launch in the workspace `COWORK_MXC_LIVE_PROBE_WS` names, printing its outcome.
+/// [`probe_first_launch_failure`] runs it in a fresh process; it is ignored otherwise and never
+/// fails.
+#[tokio::test]
+#[ignore = "run by probe_first_launch_failure in a child process"]
+async fn child_probe_single_launch() {
+    let Some(ws) = std::env::var_os(CHILD_PROBE_WS_ENV).map(std::path::PathBuf::from) else {
+        return;
+    };
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let res = run_req(new_req(
+        "Write-Output 'probe-launch'",
+        SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![ws.clone()],
+            writable_root_kinds: HashMap::new(),
+            network: false,
+        },
+        &ws,
+        &env,
+    ))
+    .await;
+    println!(
+        "{CHILD_PROBE_TAG} current_exe={:?} current_dir={:?} exit_code={} error_code={:?} stdout={:?} stderr={:?}",
+        std::env::current_exe(),
+        std::env::current_dir(),
+        res.exit_code,
+        res.error_code,
+        res.stdout.trim(),
+        res.stderr
+    );
 }
 
 #[tokio::test]

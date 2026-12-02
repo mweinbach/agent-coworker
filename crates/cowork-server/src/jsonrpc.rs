@@ -236,7 +236,7 @@ pub async fn dispatch_client_message(
 }
 
 fn dispatch_notification(
-    _runtime: &Arc<ServerRuntimeState>,
+    runtime: &Arc<ServerRuntimeState>,
     conn: &ConnectionRpcState,
     notif: JsonRpcLiteNotification,
 ) -> Option<JsonRpcLiteResponse> {
@@ -262,6 +262,8 @@ fn dispatch_notification(
             ));
         }
         flags.initialized_received = true;
+        drop(flags);
+        runtime.mark_connection_ready(&conn.connection_id);
         return None;
     }
 
@@ -356,6 +358,8 @@ async fn dispatch_request(
             );
         }
         flags.initialized_received = true;
+        drop(flags);
+        runtime.mark_connection_ready(&conn.connection_id);
         return JsonRpcLiteResponse::success(req.id, json!({}));
     }
 
@@ -461,6 +465,12 @@ async fn route_ready_request(
 
         "thread/list" => {
             let p: ThreadListParams = parse_params_optional(method, req.params.as_ref())?;
+            if p.limit == Some(0) {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    "thread/list limit must be greater than 0",
+                ));
+            }
             let mut cwd = runtime
                 .resolve_workspace_path(p.cwd.as_deref(), method)
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
@@ -661,13 +671,28 @@ async fn route_ready_request(
                         format!("Unknown project: {}", p.project_id),
                     )
                 })?;
+            let position = match p.position {
+                Some(pos) => {
+                    if pos > cowork_protocol::schemas::MAX_SAFE_INTEGER_U64 {
+                        return Err(JsonRpcLiteError::new(
+                            error_codes::INVALID_PARAMS,
+                            format!(
+                                "position must be <= {}",
+                                cowork_protocol::schemas::MAX_SAFE_INTEGER_U64
+                            ),
+                        ));
+                    }
+                    Some(i64::try_from(pos).map_err(|_| {
+                        JsonRpcLiteError::new(
+                            error_codes::INVALID_PARAMS,
+                            "position exceeds i64::MAX",
+                        )
+                    })?)
+                }
+                None => None,
+            };
             let section = runtime
-                .upsert_thread_section(
-                    p.section_id,
-                    project.path.clone(),
-                    p.name,
-                    p.position.map(|position| position as i64),
-                )
+                .upsert_thread_section(p.section_id, project.path.clone(), p.name, position)
                 .await
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             runtime.broadcast_workspace_list_changed();
@@ -731,6 +756,9 @@ async fn route_ready_request(
 
         "cowork/session/model/set" => {
             let p: SessionModelSetParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             let event = runtime
                 .set_session_model(&p.thread_id, p.provider.as_deref(), &p.model)
                 .await
@@ -750,6 +778,9 @@ async fn route_ready_request(
 
         "cowork/session/config/set" => {
             let p: SessionConfigSetParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             let event = runtime
                 .set_session_config(&p.thread_id, p.config)
                 .await

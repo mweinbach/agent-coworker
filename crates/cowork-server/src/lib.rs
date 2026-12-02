@@ -55,7 +55,7 @@ pub use registry::{
     DEFAULT_IDLE_EVICTION_SWEEP_INTERVAL, DEFAULT_SESSION_IDLE_TIMEOUT, LiveSession,
     ServerRuntimeState,
 };
-pub use send_queue::{SendQueueStats, SendSinkOutcome, SocketSendQueue};
+pub use send_queue::{SendEnqueueOutcome, SendQueueStats, SendSinkOutcome, SocketSendQueue};
 pub use startup::{
     RuntimeBootstrapProgress, ServerListeningEvent, ShutdownCoordinator, StartupProgressEvent,
     resolve_listening_hints,

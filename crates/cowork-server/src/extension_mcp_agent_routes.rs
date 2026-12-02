@@ -766,11 +766,18 @@ impl ServerRuntimeState {
     }
 
     pub(crate) fn subscribe_workspace_control(self: &Arc<Self>, connection_id: &str, cwd: &Path) {
-        let key = cwd.to_string_lossy().into_owned();
-        self.workspace_subscribers
-            .entry(key)
-            .or_default()
-            .insert(connection_id.to_owned());
+        if !self.is_connection_closed(connection_id) {
+            let key = cwd.to_string_lossy().into_owned();
+            self.workspace_subscribers
+                .entry(key.clone())
+                .or_default()
+                .insert(connection_id.to_owned());
+            if self.is_connection_closed(connection_id)
+                && let Some(mut subs) = self.workspace_subscribers.get_mut(&key)
+            {
+                subs.remove(connection_id);
+            }
+        }
         if let Some(bus) = self.ensure_skill_mutation_bus() {
             bus.watch_workspace(cwd);
         }
@@ -781,11 +788,18 @@ impl ServerRuntimeState {
         connection_id: &str,
         cwd: &Path,
     ) {
-        let key = cwd.to_string_lossy().into_owned();
-        self.workspace_subscribers
-            .entry(key)
-            .or_default()
-            .insert(connection_id.to_owned());
+        if !self.is_connection_closed(connection_id) {
+            let key = cwd.to_string_lossy().into_owned();
+            self.workspace_subscribers
+                .entry(key.clone())
+                .or_default()
+                .insert(connection_id.to_owned());
+            if self.is_connection_closed(connection_id)
+                && let Some(mut subs) = self.workspace_subscribers.get_mut(&key)
+            {
+                subs.remove(connection_id);
+            }
+        }
         if let Some(ref existing) = *self.skill_mutation_bus.lock() {
             let bus = Arc::clone(existing);
             let cwd_owned = cwd.to_path_buf();
@@ -1124,6 +1138,7 @@ impl ServerRuntimeState {
         raw_params: Option<&Value>,
     ) -> Result<Value, JsonRpcLiteError> {
         let params_obj = parse_optional_obj(method, raw_params)?;
+        validate_strict_extension_route_keys(method, &params_obj)?;
         let cwd_raw = opt_str(&params_obj, "cwd");
         let cwd = self
             .resolve_workspace_path(cwd_raw.as_deref(), method)
@@ -1369,6 +1384,7 @@ impl ServerRuntimeState {
         raw_params: Option<&Value>,
     ) -> Result<Value, JsonRpcLiteError> {
         let params_obj = parse_optional_obj(method, raw_params)?;
+        validate_strict_extension_route_keys(method, &params_obj)?;
         let cwd_raw = opt_str(&params_obj, "cwd");
         let cwd = self
             .resolve_workspace_path(cwd_raw.as_deref(), method)
@@ -1563,6 +1579,7 @@ impl ServerRuntimeState {
         raw_params: Option<&Value>,
     ) -> Result<Value, JsonRpcLiteError> {
         let params_obj = parse_optional_obj(method, raw_params)?;
+        validate_strict_extension_route_keys(method, &params_obj)?;
         let cwd_raw = opt_str(&params_obj, "cwd");
         let cwd = self
             .resolve_workspace_path(cwd_raw.as_deref(), method)
@@ -1658,6 +1675,7 @@ impl ServerRuntimeState {
         raw_params: Option<&Value>,
     ) -> Result<Value, JsonRpcLiteError> {
         let params_obj = parse_optional_obj(method, raw_params)?;
+        validate_strict_extension_route_keys(method, &params_obj)?;
         let cwd_raw = opt_str(&params_obj, "cwd");
         let cwd = self
             .resolve_workspace_path(cwd_raw.as_deref(), method)
@@ -1709,10 +1727,7 @@ impl ServerRuntimeState {
                     serde_json::from_value(srv_val.clone()).map_err(|e| {
                         JsonRpcLiteError::new(error_codes::INVALID_PARAMS, format!("{method}: {e}"))
                     })?;
-                let source = match opt_str(&params_obj, "source").as_deref() {
-                    Some("user") => McpConfigSource::User,
-                    _ => McpConfigSource::Workspace,
-                };
+                let source = parse_mcp_writable_source(method, &params_obj)?;
                 let previous_name = opt_str(&params_obj, "previousName");
                 let snap = upsert_mcp_server(&cfg, source, srv, previous_name.as_deref())
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
@@ -1729,10 +1744,7 @@ impl ServerRuntimeState {
             }
             "cowork/mcp/server/delete" => {
                 let name = req_str(method, &params_obj, "name")?;
-                let source = match opt_str(&params_obj, "source").as_deref() {
-                    Some("user") => McpConfigSource::User,
-                    _ => McpConfigSource::Workspace,
-                };
+                let source = parse_mcp_writable_source(method, &params_obj)?;
                 let snap = delete_mcp_server(&cfg, source, &name)
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
                 if source == McpConfigSource::User {
@@ -2053,7 +2065,18 @@ impl ServerRuntimeState {
         raw_params: Option<&Value>,
     ) -> Result<Value, JsonRpcLiteError> {
         let params_obj = parse_required_obj(method, raw_params)?;
+        validate_strict_extension_route_keys(method, &params_obj)?;
         let thread_id = req_str(method, &params_obj, "threadId")?;
+        if matches!(
+            method,
+            "cowork/session/agent/spawn"
+                | "cowork/session/agent/input/send"
+                | "cowork/session/agent/resume"
+                | "cowork/session/agent/close"
+        ) {
+            self.ensure_thread_execution_workspace(&thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+        }
         let Some(live_arc) = self.subscribe(connection_id, &thread_id) else {
             return Err(JsonRpcLiteError::new(
                 error_codes::INVALID_PARAMS,
@@ -2554,6 +2577,125 @@ fn ensure_allowed_keys(
                 format!("{method}: unknown field '{key}'"),
             ));
         }
+    }
+    Ok(())
+}
+
+fn parse_mcp_writable_source(
+    method: &str,
+    obj: &Map<String, Value>,
+) -> Result<McpConfigSource, JsonRpcLiteError> {
+    match obj.get("source") {
+        None | Some(Value::Null) => Ok(McpConfigSource::Workspace),
+        Some(Value::String(s)) => match s.trim() {
+            "user" => Ok(McpConfigSource::User),
+            "workspace" => Ok(McpConfigSource::Workspace),
+            other => Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                format!("{method}: invalid source '{other}' (expected 'workspace' or 'user')"),
+            )),
+        },
+        Some(_) => Err(JsonRpcLiteError::new(
+            error_codes::INVALID_PARAMS,
+            format!("{method}: source must be 'workspace' or 'user'"),
+        )),
+    }
+}
+
+/// Enforces `additionalProperties: false` for all strict routes in `extension_mcp_agent_routes.rs`
+/// matching `crates/cowork-protocol/src/ws_jsonrpc_schema.json` (`SRV-08`).
+fn validate_strict_extension_route_keys(
+    method: &str,
+    obj: &Map<String, Value>,
+) -> Result<(), JsonRpcLiteError> {
+    let allowed: Option<&[&str]> = match method {
+        "cowork/skills/catalog/read" | "cowork/skills/list" => Some(&["cwd"]),
+        "cowork/skills/read"
+        | "cowork/skills/disable"
+        | "cowork/skills/enable"
+        | "cowork/skills/delete" => Some(&["cwd", "skillName"]),
+        "cowork/skills/install/preview" => Some(&["cwd", "sourceInput", "targetScope"]),
+        "cowork/skills/install" => Some(&[
+            "cwd",
+            "sourceInput",
+            "targetScope",
+            "selectedSkillNames",
+            "overwrite",
+        ]),
+        "cowork/skills/installation/read"
+        | "cowork/skills/installation/enable"
+        | "cowork/skills/installation/disable"
+        | "cowork/skills/installation/delete"
+        | "cowork/skills/installation/update"
+        | "cowork/skills/installation/checkUpdate" => Some(&["cwd", "installationId"]),
+        "cowork/skills/installation/copy" => Some(&["cwd", "installationId", "targetScope"]),
+        "cowork/plugins/catalog/read" => Some(&["cwd"]),
+        "cowork/plugins/read"
+        | "cowork/plugins/enable"
+        | "cowork/plugins/disable"
+        | "cowork/plugins/delete"
+        | "cowork/plugins/checkUpdate"
+        | "cowork/plugins/update" => Some(&["cwd", "pluginId", "scope"]),
+        "cowork/plugins/install/preview" | "cowork/plugins/install" => {
+            Some(&["cwd", "sourceInput", "targetScope"])
+        }
+        "cowork/marketplaces/read" => Some(&["cwd"]),
+        "cowork/marketplaces/detail" | "cowork/marketplaces/remove" => Some(&["cwd", "id"]),
+        "cowork/marketplaces/add" => Some(&["cwd", "sourceInput", "ref", "marketplacePath"]),
+        "cowork/mcp/list" | "cowork/mcp/servers/read" => Some(&["cwd"]),
+        "cowork/mcp/server/upsert" => Some(&["cwd", "server", "source", "previousName"]),
+        "cowork/mcp/server/delete" => Some(&["cwd", "name", "source"]),
+        "cowork/mcp/server/setEnabled" => Some(&[
+            "cwd",
+            "name",
+            "source",
+            "enabled",
+            "pluginId",
+            "pluginScope",
+        ]),
+        "cowork/mcp/server/validate" | "cowork/mcp/server/auth/authorize" => {
+            Some(&["cwd", "name", "source", "pluginId", "pluginScope"])
+        }
+        "cowork/mcp/server/auth/callback" => {
+            Some(&["cwd", "name", "source", "code", "pluginId", "pluginScope"])
+        }
+        "cowork/mcp/server/auth/setApiKey" => {
+            Some(&["cwd", "name", "source", "apiKey", "pluginId", "pluginScope"])
+        }
+        "cowork/session/agent/list" => Some(&["threadId"]),
+        "cowork/session/agent/inspect"
+        | "cowork/session/agent/resume"
+        | "cowork/session/agent/close" => Some(&["threadId", "agentId"]),
+        "cowork/session/agent/input/send" => Some(&["threadId", "agentId", "message", "interrupt"]),
+        "cowork/session/agent/wait" => Some(&[
+            "threadId",
+            "agentIds",
+            "timeoutMs",
+            "mode",
+            "includeFinalMessage",
+            "includeReport",
+        ]),
+        "cowork/session/agent/spawn" => Some(&[
+            "threadId",
+            "message",
+            "role",
+            "profileRef",
+            "model",
+            "reasoningEffort",
+            "nickname",
+            "taskType",
+            "contextMode",
+            "briefing",
+            "forkContext",
+            "targetPaths",
+            "includeParentTodos",
+            "includeHarnessContext",
+            "systemPromptSuffix",
+        ]),
+        _ => None,
+    };
+    if let Some(keys) = allowed {
+        ensure_allowed_keys(method, obj, keys)?;
     }
     Ok(())
 }

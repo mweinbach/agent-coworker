@@ -31,6 +31,7 @@ mod http_fs_case_only_rename;
 mod http_fs_concurrent_rename;
 mod http_fs_open_directory_links;
 mod http_fs_open_streaming;
+mod invariant_regressions;
 mod keyed_thread_creation_shared_db;
 mod legacy_child_sandbox_chain;
 mod list_threads_archive_pagination;

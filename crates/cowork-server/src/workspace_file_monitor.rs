@@ -199,11 +199,7 @@ pub fn broadcast_workspace_file_changed(
     let Ok(payload) = serde_json::to_value(&outbound) else {
         return;
     };
-    let recipients: Vec<String> = runtime
-        .ws_sinks
-        .iter()
-        .map(|entry| entry.key().clone())
-        .collect();
+    let recipients: Vec<String> = runtime.ready_ws_connection_ids();
     for cid in recipients {
         runtime.send_value_to_connection(&cid, &payload);
     }

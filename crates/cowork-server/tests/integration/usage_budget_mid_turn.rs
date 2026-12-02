@@ -653,7 +653,14 @@ async fn stale_root_metadata_and_overlapping_turns_keep_the_committed_history() 
     assert_eq!(live.lock().messages, winner.messages);
     assert_eq!(live.lock().provider_state, winner.provider_state);
     let terminal = rt_a.journal.list_by_type(&tid, "turn/completed").unwrap();
-    assert_eq!(terminal.last().unwrap().payload, ended["params"]);
+    // On `StorageError::Conflict`, the losing process must NOT append a conflicting
+    // `turn/completed` journal entry that deepens split-brain (`XCORE-06`); the winning turn's
+    // `completed` event remains the terminal journal entry.
+    assert_eq!(
+        terminal.last().unwrap().payload["turn"]["status"],
+        "completed"
+    );
+    assert_ne!(terminal.last().unwrap().payload, ended["params"]);
     a.shutdown().await;
     b.shutdown().await;
 }

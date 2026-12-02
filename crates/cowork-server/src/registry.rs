@@ -35,7 +35,7 @@ use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 use crate::http_desktop::WebDesktopService;
-use crate::send_queue::{SendSinkOutcome, SocketSendQueue};
+use crate::send_queue::{SendEnqueueOutcome, SendSinkOutcome, SocketSendQueue};
 
 pub const DEFAULT_IDLE_EVICTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 pub const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -649,6 +649,16 @@ fn adopt_stored_child_agent_state(
     Some(usage)
 }
 
+#[derive(Clone)]
+pub(crate) struct WsSinkEntry {
+    pub(crate) tx: mpsc::Sender<String>,
+    pub(crate) ready: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) overflow_cancel: tokio_util::sync::CancellationToken,
+}
+
+const CLOSED_CONNECTION_TOMBSTONE_TTL: Duration = Duration::from_secs(10 * 60);
+const CLOSED_CONNECTION_TOMBSTONE_PRUNE_THRESHOLD: usize = 2048;
+
 pub struct ServerRuntimeState {
     pub working_directory: PathBuf,
     pub homedir: PathBuf,
@@ -715,7 +725,8 @@ pub struct ServerRuntimeState {
     pub(crate) idempotency_ledgers: DashMap<String, Arc<cowork_harness::TurnIdempotencyLedger>>,
     pub(crate) sessions: DashMap<String, Arc<Mutex<LiveSession>>>,
     pub(crate) creation_keys: DashMap<String, String>,
-    pub(crate) ws_sinks: DashMap<String, mpsc::Sender<String>>,
+    pub(crate) ws_sinks: DashMap<String, WsSinkEntry>,
+    pub(crate) closed_connections: DashMap<String, Instant>,
     pub(crate) workspace_state_ids: DashMap<String, String>,
     pub(crate) workspace_subscribers: DashMap<String, HashSet<String>>,
     /// Short-TTL cache for per-workspace `PromptProviderCatalog` snapshots built at turn start.
@@ -852,6 +863,7 @@ impl ServerRuntimeState {
             sessions: DashMap::new(),
             creation_keys: DashMap::new(),
             ws_sinks: DashMap::new(),
+            closed_connections: DashMap::new(),
             workspace_state_ids: DashMap::new(),
             workspace_subscribers: DashMap::new(),
             prompt_provider_catalog_cache: DashMap::new(),
@@ -909,17 +921,66 @@ impl ServerRuntimeState {
         })?)
     }
 
-    pub fn register_ws_sink(&self, connection_id: &str, tx: mpsc::Sender<String>) {
-        self.ws_sinks.insert(connection_id.to_owned(), tx);
+    pub fn register_ws_sink(
+        &self,
+        connection_id: &str,
+        tx: mpsc::Sender<String>,
+    ) -> tokio_util::sync::CancellationToken {
+        let overflow_cancel = tokio_util::sync::CancellationToken::new();
+        self.closed_connections.remove(connection_id);
+        self.ws_sinks.insert(
+            connection_id.to_owned(),
+            WsSinkEntry {
+                tx,
+                ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                overflow_cancel: overflow_cancel.clone(),
+            },
+        );
+        overflow_cancel
+    }
+
+    pub fn mark_connection_ready(&self, connection_id: &str) {
+        if let Some(entry) = self.ws_sinks.get(connection_id) {
+            entry
+                .ready
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn ready_ws_connection_ids(&self) -> Vec<String> {
+        self.ws_sinks
+            .iter()
+            .filter(|entry| {
+                entry
+                    .value()
+                    .ready
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    pub fn is_connection_closed(&self, connection_id: &str) -> bool {
+        self.closed_connections.contains_key(connection_id)
     }
 
     pub fn remove_connection(&self, connection_id: &str) {
-        self.ws_sinks.remove(connection_id);
+        // Tombstone FIRST before sweeping subscribers so any concurrent `subscribe` /
+        // `subscribe_workspace_control` racing disconnect cannot re-insert a zombie id (`SRV-16`).
+        let now = Instant::now();
+        self.closed_connections
+            .insert(connection_id.to_owned(), now);
+        if self.closed_connections.len() > CLOSED_CONNECTION_TOMBSTONE_PRUNE_THRESHOLD {
+            self.closed_connections
+                .retain(|_, ts| ts.elapsed() < CLOSED_CONNECTION_TOMBSTONE_TTL);
+        }
+        if let Some((_, sink)) = self.ws_sinks.remove(connection_id) {
+            sink.overflow_cancel.cancel();
+        }
         self.send_queue.remove_connection(connection_id);
         for mut entry in self.workspace_subscribers.iter_mut() {
             entry.value_mut().remove(connection_id);
         }
-        let now = Instant::now();
         for entry in self.sessions.iter() {
             let mut live = entry.value().lock();
             if live.subscribers.remove(connection_id) && live.subscribers.is_empty() {
@@ -960,7 +1021,7 @@ impl ServerRuntimeState {
     }
 
     pub fn broadcast_to_all(&self, outbound: &JsonRpcLiteOutbound) {
-        let cids: Vec<String> = self.ws_sinks.iter().map(|r| r.key().clone()).collect();
+        let cids = self.ready_ws_connection_ids();
         if cids.is_empty() {
             return;
         }
@@ -976,11 +1037,13 @@ impl ServerRuntimeState {
             return;
         }
         let mut prepared = crate::send_queue::PreparedBroadcastFrame::new(payload);
+        let mut overflowed_cids = Vec::new();
         for cid in cids {
-            let Some(tx) = self.ws_sinks.get(cid).map(|r| r.value().clone()) else {
+            let Some(tx) = self.ws_sinks.get(cid).map(|r| r.value().tx.clone()) else {
                 continue;
             };
-            self.send_queue
+            let outcome = self
+                .send_queue
                 .send_prepared(cid, &mut prepared, |serialized| {
                     match tx.try_send(serialized.to_owned()) {
                         Ok(()) => SendSinkOutcome::Accepted,
@@ -988,7 +1051,21 @@ impl ServerRuntimeState {
                         Err(mpsc::error::TrySendError::Closed(_)) => SendSinkOutcome::Closed,
                     }
                 });
+            if outcome == SendEnqueueOutcome::Overflowed {
+                overflowed_cids.push(cid.clone());
+            }
         }
+        for cid in overflowed_cids {
+            self.disconnect_overflowed_connection(&cid);
+        }
+    }
+
+    fn disconnect_overflowed_connection(&self, connection_id: &str) {
+        tracing::warn!(
+            connection_id = %connection_id,
+            "disconnecting slow WebSocket consumer after non-delta send queue overflow"
+        );
+        self.remove_connection(connection_id);
     }
 
     pub fn broadcast_workspace_list_changed(&self) {
@@ -1021,20 +1098,31 @@ impl ServerRuntimeState {
     }
 
     pub fn send_value_to_connection(&self, connection_id: &str, payload: &Value) {
-        let Some(tx) = self.ws_sinks.get(connection_id).map(|r| r.value().clone()) else {
+        let Some(tx) = self
+            .ws_sinks
+            .get(connection_id)
+            .map(|r| r.value().tx.clone())
+        else {
             return;
         };
-        self.send_queue.send(connection_id, payload, |serialized| {
+        let outcome = self.send_queue.send(connection_id, payload, |serialized| {
             match tx.try_send(serialized.to_owned()) {
                 Ok(()) => SendSinkOutcome::Accepted,
                 Err(mpsc::error::TrySendError::Full(_)) => SendSinkOutcome::Backpressured,
                 Err(mpsc::error::TrySendError::Closed(_)) => SendSinkOutcome::Closed,
             }
         });
+        if outcome == SendEnqueueOutcome::Overflowed {
+            self.disconnect_overflowed_connection(connection_id);
+        }
     }
 
     pub fn flush_connection_queue(&self, connection_id: &str) {
-        let Some(tx) = self.ws_sinks.get(connection_id).map(|r| r.value().clone()) else {
+        let Some(tx) = self
+            .ws_sinks
+            .get(connection_id)
+            .map(|r| r.value().tx.clone())
+        else {
             self.send_queue.remove_connection(connection_id);
             return;
         };
@@ -2008,7 +2096,16 @@ impl ServerRuntimeState {
                     .bind_thread_creation_key_with_session(key, initial)
                     .await
                     .map_err(|e| format!("Failed to bind thread creation key: {e}"))?;
+                // If the bound session was deleted concurrently before we cached it, do not
+                // re-install it in `creation_keys` or `sessions` (`SRV-19`).
+                if self.is_session_deleted(&bound) {
+                    return Err(format!("Unknown thread: {bound}"));
+                }
                 self.creation_keys.insert(key.clone(), bound.clone());
+                if self.is_session_deleted(&bound) {
+                    self.creation_keys.retain(|_, v| v != &bound);
+                    return Err(format!("Unknown thread: {bound}"));
+                }
                 let Some(seq) = created_seq else {
                     let existing = self
                         .subscribe(connection_id, &bound)
@@ -2021,6 +2118,12 @@ impl ServerRuntimeState {
             None => None,
         };
 
+        // Check tombstone before inserting into `self.sessions` (`SRV-19`).
+        if self.is_session_deleted(&winning_id) {
+            self.creation_keys.retain(|_, v| v != &winning_id);
+            return Err(format!("Unknown thread: {winning_id}"));
+        }
+
         // Once the keyed row is committed, a concurrent joiner may hydrate it before this
         // creator installs its instance; keep whichever was installed first so every caller
         // shares one subscriber set and one `busy` reservation.
@@ -2031,6 +2134,12 @@ impl ServerRuntimeState {
             .or_insert_with(|| Arc::clone(&created))
             .value()
             .clone();
+        if self.is_session_deleted(&winning_id) {
+            self.sessions
+                .remove_if(&winning_id, |_, v| Arc::ptr_eq(v, &created));
+            self.creation_keys.retain(|_, v| v != &winning_id);
+            return Err(format!("Unknown thread: {winning_id}"));
+        }
         let live_arc = if Arc::ptr_eq(&installed, &created) {
             installed
         } else {
@@ -2042,6 +2151,13 @@ impl ServerRuntimeState {
             Some(seq) => self.persist_created_session_snapshot(&live_arc, seq).await,
         }
         .map_err(|e| format!("Failed to persist thread: {e}"))?;
+
+        if self.is_session_deleted(&winning_id) {
+            self.sessions
+                .remove_if(&winning_id, |_, v| Arc::ptr_eq(v, &live_arc));
+            self.creation_keys.retain(|_, v| v != &winning_id);
+            return Err(format!("Unknown thread: {winning_id}"));
+        }
 
         let thread = self.build_thread_from_live(&live_arc.lock());
         let _ = self
@@ -2209,10 +2325,16 @@ impl ServerRuntimeState {
         connection_id: &str,
         thread_id: &str,
     ) -> Option<Arc<Mutex<LiveSession>>> {
+        if self.is_connection_closed(connection_id) {
+            return None;
+        }
         loop {
             let live_arc = self.load_thread(thread_id)?;
             {
                 let mut live = live_arc.lock();
+                if self.is_connection_closed(connection_id) {
+                    return None;
+                }
                 live.subscribers.insert(connection_id.to_owned());
                 live.idle_since = None;
             }
@@ -2267,6 +2389,7 @@ impl ServerRuntimeState {
             let live = entry.value().lock();
             if live.subscribers.is_empty()
                 && !live.busy
+                && !self.active_turns.contains_key(id)
                 && live
                     .idle_since
                     .is_some_and(|since| since.elapsed() >= max_idle)
@@ -2283,11 +2406,12 @@ impl ServerRuntimeState {
             // Check and remove under the map's shard lock so a concurrent `subscribe` either
             // registers first (and keeps the session) or observes the eviction and rehydrates.
             if !has_running_children
+                && !self.active_turns.contains_key(&id)
                 && self
                     .sessions
                     .remove_if(&id, |_, v| {
                         let l = v.lock();
-                        l.subscribers.is_empty() && !l.busy
+                        l.subscribers.is_empty() && !l.busy && !self.active_turns.contains_key(&id)
                     })
                     .is_some()
             {
@@ -2347,9 +2471,24 @@ impl ServerRuntimeState {
             // locking could miss an event broadcast in between, absent from both the journal slice
             // and the live stream.
             let emitted = gate.lock();
-            let settled = gate.all_persisted() || tokio::time::Instant::now() >= settle_deadline;
-            if settled {
-                let replay_health = self.build_replay_health(thread_id, after_seq);
+            let all_persisted = gate.all_persisted();
+            let timed_out = !all_persisted && tokio::time::Instant::now() >= settle_deadline;
+            if all_persisted || timed_out {
+                let mut replay_health = self.build_replay_health(thread_id, after_seq);
+                if timed_out {
+                    let (tail_seq, failed_write_count, dropped_event_count) = replay_health
+                        .as_ref()
+                        .map(|h| (h.tail_seq, h.failed_write_count, h.dropped_event_count))
+                        .unwrap_or_else(|| (self.journal_tail_seq(thread_id), 0, 0));
+                    replay_health = Some(ReplayHealth {
+                        trusted: false,
+                        snapshot_required: true,
+                        reason: "journal_settle_timeout".to_owned(),
+                        tail_seq,
+                        failed_write_count,
+                        dropped_event_count,
+                    });
+                }
                 let mut replayed_request_ids = HashSet::new();
                 if after_seq > 0
                     && replay_health.as_ref().is_none_or(|h| h.trusted)
@@ -2445,7 +2584,29 @@ impl ServerRuntimeState {
         after_seq: u64,
         include_turns: bool,
     ) -> Result<Value, String> {
-        self.journal.wait_for_idle(thread_id).await;
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
+        // Coordinate all 4 reads (`thread`, `coworkSnapshot`, `turns`, `replayHealth`) under
+        // `ThreadEmitGate` after draining pending journal writes so a single `thread/read`
+        // response reflects one consistent logical cursor (`SRV-14`).
+        let gate = self.thread_emit_gate(thread_id);
+        let settle_deadline = tokio::time::Instant::now() + RESUME_JOURNAL_SETTLE_TIMEOUT;
+        let (_emitted_guard, timed_out) = loop {
+            self.journal.wait_for_idle(thread_id).await;
+            let persisted = gate.persisted.notified();
+            tokio::pin!(persisted);
+            persisted.as_mut().enable();
+            let emitted = gate.lock();
+            let all_persisted = gate.all_persisted();
+            let timed_out = !all_persisted && tokio::time::Instant::now() >= settle_deadline;
+            if all_persisted || timed_out {
+                break (emitted, timed_out);
+            }
+            drop(emitted);
+            let _ = tokio::time::timeout_at(settle_deadline, persisted).await;
+        };
+
         let live_opt = self.get_live_thread(thread_id);
         let record_opt = if live_opt.is_some() {
             None
@@ -2563,7 +2724,21 @@ impl ServerRuntimeState {
             thread.turns = Some(turns);
         }
 
-        let replay_health = self.build_replay_health(thread_id, journal_tail_seq);
+        let mut replay_health = self.build_replay_health(thread_id, journal_tail_seq);
+        if timed_out {
+            let (tail_seq, failed_write_count, dropped_event_count) = replay_health
+                .as_ref()
+                .map(|h| (h.tail_seq, h.failed_write_count, h.dropped_event_count))
+                .unwrap_or_else(|| (journal_tail_seq.max(self.journal_tail_seq(thread_id)), 0, 0));
+            replay_health = Some(ReplayHealth {
+                trusted: false,
+                snapshot_required: true,
+                reason: "journal_settle_timeout".to_owned(),
+                tail_seq,
+                failed_write_count,
+                dropped_event_count,
+            });
+        }
         let mut resp = Map::new();
         resp.insert(
             "thread".to_owned(),
@@ -2772,7 +2947,14 @@ impl ServerRuntimeState {
         thread_id: &str,
     ) -> Result<JsonRpcThread, String> {
         if let Some(live_arc) = self.try_load_thread(thread_id)? {
-            return Ok(self.build_thread_from_live(&live_arc.lock()));
+            let live = live_arc.lock();
+            if live.session_kind != SessionKind::Root
+                || live.parent_session_id.is_some()
+                || live.role.is_some()
+            {
+                return Err("Only root chats can be organized".to_owned());
+            }
+            return Ok(self.build_thread_from_live(&live));
         }
         let record = self
             .session_db
@@ -2924,6 +3106,7 @@ impl ServerRuntimeState {
         provider_raw: Option<&str>,
         model: &str,
     ) -> Result<Value, String> {
+        self.ensure_thread_execution_workspace(thread_id)?;
         let Some(live_arc) = self.load_thread(thread_id) else {
             return Err("cowork/session/model/set requires threadId and model".to_owned());
         };
@@ -2936,7 +3119,7 @@ impl ServerRuntimeState {
             let mut live = live_arc.lock();
             // `ProviderAuthManager.setModel` rejected a switch while the agent was running: the
             // turn writes its provider continuation state back to the session when it settles.
-            if live.busy {
+            if live.busy || self.active_turns.contains_key(thread_id) {
                 return Err("Agent is busy".to_owned());
             }
             let prev_provider = live.provider;
@@ -3319,6 +3502,7 @@ impl ServerRuntimeState {
         thread_id: &str,
         patch: Map<String, Value>,
     ) -> Result<Value, String> {
+        self.ensure_thread_execution_workspace(thread_id)?;
         let Some(live_arc) = self.load_thread(thread_id) else {
             return Err("cowork/session/config/set requires threadId and config".to_owned());
         };
@@ -3532,7 +3716,7 @@ impl ServerRuntimeState {
     fn check_session_defaults_target(
         &self,
         cwd: &Path,
-        _thread_id: &str,
+        thread_id: &str,
         live_arc: &Arc<Mutex<LiveSession>>,
     ) -> Result<(), String> {
         {
@@ -3540,7 +3724,7 @@ impl ServerRuntimeState {
             if !same_workspace_path(&cwd.to_string_lossy(), &live.cwd) {
                 return Err("Target session is outside the active workspace".to_owned());
             }
-            if live.busy {
+            if live.busy || self.active_turns.contains_key(thread_id) {
                 return Err("Agent is busy".to_owned());
             }
         }
@@ -3620,13 +3804,29 @@ impl ServerRuntimeState {
             set_child_routing_patch(&mut proj_patch, routed);
         }
 
-        // Fail before writing project config when the targeted session is already running; the
-        // post-persist check below narrows the remaining race but must not be the only guard.
-        if let Some((_, live_arc)) = &target
-            && live_arc.lock().busy
-        {
-            return Err("Agent is busy".to_owned());
+        // Hold an RAII busy reservation on the targeted thread BEFORE mutating
+        // `.cowork/config.json` on disk so a concurrent `turn/start` cannot race the write and
+        // leave `.cowork/config.json` mutated after returning `Err("Agent is busy")` (`SRV-18`).
+        struct BusyClaimGuard {
+            live: Arc<Mutex<LiveSession>>,
         }
+        impl Drop for BusyClaimGuard {
+            fn drop(&mut self) {
+                self.live.lock().busy = false;
+            }
+        }
+        let busy_guard = if let Some((tid, live_arc)) = &target {
+            let mut live = live_arc.lock();
+            if live.busy || self.active_turns.contains_key(*tid) {
+                return Err("Agent is busy".to_owned());
+            }
+            live.busy = true;
+            Some(BusyClaimGuard {
+                live: Arc::clone(live_arc),
+            })
+        } else {
+            None
+        };
 
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
         let project_cowork_dir = cwd.join(".cowork");
@@ -3643,10 +3843,6 @@ impl ServerRuntimeState {
         if let Some((tid, live_arc)) = target {
             let (event, notifications) = {
                 let mut live = live_arc.lock();
-                // A turn that started after the validation above owns the session now.
-                if live.busy {
-                    return Err("Agent is busy".to_owned());
-                }
                 let config_before = config_patch.as_ref().map(|_| {
                     self.build_session_config_event(
                         &live.id,
@@ -3723,6 +3919,7 @@ impl ServerRuntimeState {
                 }
                 (event, notifications)
             };
+            drop(busy_guard);
             self.persist_live_session(&live_arc, "session_config")
                 .await
                 .map_err(|e| e.to_string())?;
@@ -3946,10 +4143,17 @@ impl ServerRuntimeState {
                 sub.value_mut().remove(connection_id);
             }
         }
-        self.workspace_subscribers
-            .entry(key)
-            .or_default()
-            .insert(connection_id.to_owned());
+        if !self.is_connection_closed(connection_id) {
+            self.workspace_subscribers
+                .entry(key.clone())
+                .or_default()
+                .insert(connection_id.to_owned());
+            if self.is_connection_closed(connection_id)
+                && let Some(mut subs) = self.workspace_subscribers.get_mut(&key)
+            {
+                subs.remove(connection_id);
+            }
+        }
 
         let cfg = self.load_workspace_config(cwd).map_err(|e| e.to_string())?;
         let session_id = self.get_or_create_workspace_state_id(cwd);
@@ -4100,7 +4304,7 @@ impl ServerRuntimeState {
 
         self.handle_turn_start_with_display(
             connection_id,
-            false,
+            true,
             &TurnStartParams {
                 thread_id: thread_id.to_owned(),
                 client_message_id: client_message_id.map(str::to_owned),

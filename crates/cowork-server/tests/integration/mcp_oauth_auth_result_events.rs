@@ -562,17 +562,19 @@ async fn authorize_and_manual_callback_report_ts_auth_result_outcomes() {
     }
 
     // Non-OAuth server -> `missing` outcome on both routes.
-    for (id, method) in [
-        ("plain-auth", "cowork/mcp/server/auth/authorize"),
-        ("plain-cb", "cowork/mcp/server/auth/callback"),
-    ] {
-        let res = ws_call(
-            &mut ws,
-            id,
-            method,
+    for (id, method, params) in [
+        (
+            "plain-auth",
+            "cowork/mcp/server/auth/authorize",
+            json!({ "name": "plain_http", "source": "user" }),
+        ),
+        (
+            "plain-cb",
+            "cowork/mcp/server/auth/callback",
             json!({ "name": "plain_http", "source": "user", "code": "abc" }),
-        )
-        .await;
+        ),
+    ] {
+        let res = ws_call(&mut ws, id, method, params).await;
         let evt = &res["result"]["event"];
         assert_auth_result(evt, "plain_http", false, "missing");
         assert_eq!(

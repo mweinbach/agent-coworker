@@ -202,54 +202,95 @@ impl ServerHarnessEventSink {
     }
 
     /// Do not advertise a successful turn, including on replay, until its transcript commits.
-    async fn journal_turn_completed(&self, persist_error: Option<&str>) {
+    ///
+    /// Routes `turn/completed` through `ThreadEmitGate` atomically with releasing `active_turns`
+    /// and `live.busy` so `thread/resume` never delivers `turn/completed` twice (`SRV-13`) and no
+    /// mutator/evictor sees `live.busy == false` before settlement (`SRV-18`). When `skip_journal`
+    /// is true (e.g. `StorageError::Conflict` or deleted session, `XCORE-06`), broadcasts the
+    /// failure to live subscribers without appending a conflicting journal entry.
+    async fn finalize_and_emit_turn_completed(
+        &self,
+        live_session: &Arc<Mutex<LiveSession>>,
+        persist_error: Option<&str>,
+        skip_journal: bool,
+    ) {
         if let Some(error) = persist_error {
-            self.send_notification(
-                "error",
-                SessionErrorNotification::new(self.thread_id.clone(), error)
-                    .with_code("internal_error")
-                    .with_source("session")
-                    .to_json_value(),
-            );
+            let err_payload = SessionErrorNotification::new(self.thread_id.clone(), error)
+                .with_code("internal_error")
+                .with_source("session")
+                .to_json_value();
+            if skip_journal {
+                let fallback = self.fallback_conn_id.lock().clone();
+                let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
+                    method: "error".to_owned(),
+                    params: Some(err_payload),
+                });
+                self.runtime
+                    .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+            } else {
+                self.send_notification("error", err_payload);
+            }
         }
         let params = {
             let mut deferred = self.deferred_turn_completed.lock();
-            let Some(params) = deferred.as_mut() else {
-                return;
-            };
-            if persist_error.is_some() {
-                params["turn"]["status"] = json!("failed");
-            }
-            params.clone()
-        };
-        let _ = self
-            .runtime
-            .journal
-            .enqueue(ThreadJournalEventInput {
-                thread_id: self.thread_id.clone(),
-                ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                event_type: "turn/completed".to_owned(),
-                turn_id: params
-                    .pointer("/turn/id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                item_id: None,
-                request_id: None,
-                payload: params,
+            deferred.take().map(|mut params| {
+                if persist_error.is_some() {
+                    params["turn"]["status"] = json!("failed");
+                }
+                params
             })
-            .await;
-    }
+        };
+        let (done_rx, _emitted) = {
+            let _gate = self.emit_gate.lock();
+            let done_rx = if !skip_journal && let Some(ref params) = params {
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                self.emit_gate.begin_journal_write();
+                let journal = Arc::clone(&self.runtime.journal);
+                let gate = Arc::clone(&self.emit_gate);
+                let entry = ThreadJournalEventInput {
+                    thread_id: self.thread_id.clone(),
+                    ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    event_type: "turn/completed".to_owned(),
+                    turn_id: params
+                        .pointer("/turn/id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    item_id: None,
+                    request_id: None,
+                    payload: params.clone(),
+                };
+                tokio::spawn(async move {
+                    let _ = journal.enqueue(entry).await;
+                    gate.finish_journal_writes(1);
+                    let _ = done_tx.send(());
+                });
+                Some(done_rx)
+            } else {
+                None
+            };
 
-    fn flush_deferred_turn_completed(&self) {
-        if let Some(params) = self.deferred_turn_completed.lock().take() {
-            let fallback = self.fallback_conn_id.lock().clone();
-            let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
-                method: "turn/completed".to_owned(),
-                params: Some(params),
-            });
-            self.runtime
-                .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+            // Release `active_turns` and `live.busy` right before broadcasting `turn/completed`
+            // (lock order: `emit_gate` -> `live_session`, matching `resume_thread`) so a client
+            // reacting immediately to `turn/completed` never hits a stale busy error, while no
+            // concurrent mutator/evictor could see `busy == false` before DB persistence.
+            self.runtime.active_turns.remove(&self.thread_id);
+            live_session.lock().busy = false;
+
+            if let Some(params) = params {
+                let fallback = self.fallback_conn_id.lock().clone();
+                let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
+                    method: "turn/completed".to_owned(),
+                    params: Some(params),
+                });
+                self.runtime
+                    .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+            }
+            (done_rx, ())
+        };
+        if let Some(done_rx) = done_rx {
+            let _ = done_rx.await;
         }
+        self.runtime.turn_settled_notify.notify_waiters();
     }
 
     /// Queues `entry` for the journal; called under the emit gate. The turn's journal writer
@@ -547,6 +588,44 @@ pub(crate) fn parse_stored_history(
 const RETIRED_INTERACTION_MANAGER_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 /// Replaced interaction managers kept per thread (oldest dropped first).
 const MAX_RETIRED_INTERACTION_MANAGERS_PER_THREAD: usize = 8;
+
+/// Canonical context key for `turn/start` idempotency covering `references` and `retry`
+/// (`XCORE-01`), ready to be wired into `TurnIdempotencyLedger::check_or_record_turn_with_journal_and_context`.
+pub(crate) fn turn_start_references_and_retry_key(
+    references: Option<&[Value]>,
+    retry: Option<&TurnRetrySpec>,
+) -> Option<String> {
+    let refs: Vec<String> = references
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|v| {
+            let kind = v.get("kind").and_then(Value::as_str).map(str::trim);
+            let name = v.get("name").and_then(Value::as_str).map(str::trim);
+            match (kind, name) {
+                (Some(k), Some(n)) if !k.is_empty() && !n.is_empty() => Some(format!("{k}:{n}")),
+                _ => serde_json::to_string(v).ok(),
+            }
+        })
+        .collect();
+    let retry_ids: Vec<&str> = retry
+        .map(|spec| {
+            spec.tool_item_ids
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if refs.is_empty() && retry_ids.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&json!({
+        "references": refs,
+        "retryToolItemIds": retry_ids,
+    }))
+    .ok()
+}
 
 /// Releases a thread's `busy` reservation (taken atomically with the busy check in
 /// `turn/start`) unless the turn was committed to `active_turns`.
@@ -1394,9 +1473,11 @@ impl ServerRuntimeState {
         };
 
         let mut owner: Option<Arc<InteractionManager>> = None;
+        let mut is_active_owner = false;
         for entry in self.interaction_managers.iter() {
             if entry.value().owns_request_id(&req_id_str) {
                 owner = Some(Arc::clone(entry.value()));
+                is_active_owner = true;
                 break;
             }
         }
@@ -1424,10 +1505,35 @@ impl ServerRuntimeState {
         };
 
         let thread_id = mgr.thread_id().to_owned();
-        let result_val = resp.result.as_ref().unwrap_or(&Value::Null);
+        // When the client replies with a JSON-RPC `error` frame (e.g. -32601 unsupported method or
+        // user dismissed dialog), resolve the pending prompt cleanly (deny approval / skip user
+        // input) rather than collapsing `error` to `Value::Null` which would stall approvals or
+        // trigger infinite `requestUserInput` re-emission (`SRV-17`).
+        let synthetic_error_cancel;
+        let result_val = if let Some(ref client_err) = resp.error {
+            tracing::warn!(
+                thread_id = %thread_id,
+                request_id = %req_id_str,
+                code = client_err.code,
+                message = %client_err.message,
+                "client returned JSON-RPC error for server interaction request; denying/skipping prompt"
+            );
+            synthetic_error_cancel = json!({ "approved": false, "skipped": true });
+            &synthetic_error_cancel
+        } else {
+            resp.result.as_ref().unwrap_or(&Value::Null)
+        };
         match mgr.resolve_client_response(&req_id_str, result_val) {
             Ok(val) => {
-                if let Some(live_arc) = self.get_live_thread(&thread_id) {
+                // Only sync pending approval/ask flags from the currently active InteractionManager
+                // — never allow a retired manager's duplicate receipt to clobber a newer turn's
+                // active pending prompt flags (`XCORE-05`).
+                let still_active_owner = is_active_owner
+                    && self
+                        .interaction_managers
+                        .get(&thread_id)
+                        .is_some_and(|cur| Arc::ptr_eq(cur.value(), &mgr));
+                if still_active_owner && let Some(live_arc) = self.get_live_thread(&thread_id) {
                     let mut live = live_arc.lock();
                     live.has_pending_approval = mgr.has_pending_approval();
                     live.has_pending_ask = mgr.has_pending_ask();
@@ -1524,19 +1630,26 @@ impl ServerRuntimeState {
             );
         }
 
-        let live_arc = if connection_id == "internal" || connection_id.is_empty() {
-            self.load_thread(&params.thread_id)
-        } else {
-            self.subscribe(connection_id, &params.thread_id)
-        };
-        let Some(live_arc) = live_arc else {
-            return Err(JsonRpcLiteError::new(
-                error_codes::INVALID_PARAMS,
-                format!("Unknown thread: {}", params.thread_id),
-            ));
+        let mut live_arc = {
+            let loaded = if connection_id == "internal" || connection_id.is_empty() {
+                self.load_thread(&params.thread_id)
+            } else {
+                self.subscribe(connection_id, &params.thread_id)
+            };
+            let Some(live_arc) = loaded else {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("Unknown thread: {}", params.thread_id),
+                ));
+            };
+            live_arc
         };
 
         let ledger = self.ensure_thread_idempotency_ledger(&params.thread_id);
+        let _references_and_retry_key = turn_start_references_and_retry_key(
+            params.references.as_deref(),
+            params.retry.as_ref(),
+        );
         if let Some(cid) = params.client_message_id.as_deref()
             && let Some(dup) = ledger.lookup_existing_turn_with_journal(
                 cid,
@@ -1562,24 +1675,6 @@ impl ServerRuntimeState {
             None => Vec::new(),
         };
 
-        self.refresh_idle_root(&live_arc).await.map_err(|e| {
-            JsonRpcLiteError::new(
-                error_codes::INTERNAL_ERROR,
-                format!("Cannot refresh session: {e}"),
-            )
-        })?;
-
-        // A child agent's row may be newer than this cache (see `refresh_child_run_state`);
-        // read it before taking the session lock.
-        let stored_child_row = (live_arc.lock().session_kind != cowork_storage::SessionKind::Root)
-            .then(|| {
-                self.session_db
-                    .get_session_record(&params.thread_id)
-                    .ok()
-                    .flatten()
-            })
-            .flatten();
-
         let setup_interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (
             provider,
@@ -1596,50 +1691,110 @@ impl ServerRuntimeState {
             session_yolo_override,
             prev_idle_since,
         ) = {
-            let _admission = self.turn_admission_guard(&params.thread_id)?;
-            let mut live = live_arc.lock();
-            if live.busy || self.active_turns.contains_key(&params.thread_id) {
-                return Err(JsonRpcLiteError::new(
-                    error_codes::INVALID_REQUEST,
-                    "A turn is already in progress on this thread.",
-                ));
-            }
-            // Reserve the thread in the same critical section as the check so concurrent
-            // `turn/start` requests cannot both pass it while this one awaits setup.
-            live.busy = true;
-            // Published with the reservation so a `turn/interrupt` during setup is not lost.
-            self.turn_setup_interrupts
-                .insert(params.thread_id.clone(), Arc::clone(&setup_interrupt));
-            // The parent's `AgentControl` may have run a follow-up on this child since this
-            // cache last saw its row; start from the stored transcript then.
-            if let Some(stored) = &stored_child_row {
-                live.refresh_child_run_state(stored);
-            }
-            // A direct user turn reopens a closed session (`runUserMessageTurn.ts` parity);
-            // closing and resuming otherwise go through the parent's `AgentControl`.
-            if live.persistence_status == cowork_storage::SessionPersistenceStatus::Closed {
-                live.persistence_status = cowork_storage::SessionPersistenceStatus::Active;
-                if live.execution_state == Some(cowork_storage::AgentExecutionState::Closed) {
-                    live.execution_state = Some(cowork_storage::AgentExecutionState::Completed);
+            let mut attempts = 0usize;
+            loop {
+                attempts += 1;
+                self.refresh_idle_root(&live_arc).await.map_err(|e| {
+                    JsonRpcLiteError::new(
+                        error_codes::INTERNAL_ERROR,
+                        format!("Cannot refresh session: {e}"),
+                    )
+                })?;
+
+                // A child agent's row may be newer than this cache (see `refresh_child_run_state`);
+                // read it before taking the session lock.
+                let stored_child_row = (live_arc.lock().session_kind
+                    != cowork_storage::SessionKind::Root)
+                    .then(|| {
+                        self.session_db
+                            .get_session_record(&params.thread_id)
+                            .ok()
+                            .flatten()
+                    })
+                    .flatten();
+
+                let reserved = {
+                    let _admission = self.turn_admission_guard(&params.thread_id)?;
+                    let mut live = live_arc.lock();
+                    if live.busy || self.active_turns.contains_key(&params.thread_id) {
+                        return Err(JsonRpcLiteError::new(
+                            error_codes::INVALID_REQUEST,
+                            "A turn is already in progress on this thread.",
+                        ));
+                    }
+                    // Reserve the thread in the same critical section as the check so concurrent
+                    // `turn/start` requests cannot both pass it while this one awaits setup.
+                    live.busy = true;
+                    live.idle_since.take()
+                };
+                // Verify `live_arc` is still the live Arc registered in `self.sessions` AFTER
+                // dropping `live_arc.lock()` (preserving DashMap-shard -> live lock order) so an
+                // idle eviction racing our reservation cannot allow two turns on the same thread
+                // (`SRV-15`).
+                if !self
+                    .get_live_thread(&params.thread_id)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
+                {
+                    {
+                        let mut stale = live_arc.lock();
+                        stale.busy = false;
+                        stale.idle_since = reserved;
+                    }
+                    if attempts >= 4 {
+                        return Err(JsonRpcLiteError::new(
+                            error_codes::INVALID_REQUEST,
+                            "Thread was evicted while starting turn; please retry.",
+                        ));
+                    }
+                    let reloaded = if connection_id == "internal" || connection_id.is_empty() {
+                        self.load_thread(&params.thread_id)
+                    } else {
+                        self.subscribe(connection_id, &params.thread_id)
+                    };
+                    let Some(next_arc) = reloaded else {
+                        return Err(JsonRpcLiteError::new(
+                            error_codes::INVALID_PARAMS,
+                            format!("Unknown thread: {}", params.thread_id),
+                        ));
+                    };
+                    live_arc = next_arc;
+                    continue;
                 }
+
+                // Published only after confirming `live_arc` is the active live session.
+                self.turn_setup_interrupts
+                    .insert(params.thread_id.clone(), Arc::clone(&setup_interrupt));
+                let mut live = live_arc.lock();
+                // The parent's `AgentControl` may have run a follow-up on this child since this
+                // cache last saw its row; start from the stored transcript then.
+                if let Some(stored) = &stored_child_row {
+                    live.refresh_child_run_state(stored);
+                }
+                // A direct user turn reopens a closed session (`runUserMessageTurn.ts` parity);
+                // closing and resuming otherwise go through the parent's `AgentControl`.
+                if live.persistence_status == cowork_storage::SessionPersistenceStatus::Closed {
+                    live.persistence_status = cowork_storage::SessionPersistenceStatus::Active;
+                    if live.execution_state == Some(cowork_storage::AgentExecutionState::Closed) {
+                        live.execution_state = Some(cowork_storage::AgentExecutionState::Completed);
+                    }
+                }
+                break (
+                    live.provider,
+                    live.model.clone(),
+                    PathBuf::from(&live.cwd),
+                    // SECURITY BOUNDARY: endpoint/header/credential overrides are stripped here.
+                    live.provider_options_override(),
+                    live.session_kind,
+                    live.provider_state.clone(),
+                    live.harness_context.clone(),
+                    live.title_source,
+                    live.title.clone(),
+                    live.requested_reasoning_effort.clone(),
+                    live.enable_mcp,
+                    live.config_overrides.get("yolo").and_then(Value::as_bool),
+                    reserved,
+                );
             }
-            let prev_idle_since = live.idle_since.take();
-            (
-                live.provider,
-                live.model.clone(),
-                PathBuf::from(&live.cwd),
-                // SECURITY BOUNDARY: endpoint/header/credential overrides are stripped here.
-                live.provider_options_override(),
-                live.session_kind,
-                live.provider_state.clone(),
-                live.harness_context.clone(),
-                live.title_source,
-                live.title.clone(),
-                live.requested_reasoning_effort.clone(),
-                live.enable_mcp,
-                live.config_overrides.get("yolo").and_then(Value::as_bool),
-                prev_idle_since,
-            )
         };
         // Session `cowork/session/config/set { maxSteps }` override (legacy `state.maxSteps`).
         let max_steps = live_arc
@@ -1855,59 +2010,9 @@ impl ServerRuntimeState {
         // Imported / pre-journal threads: record the stored prefix before this turn journals.
         self.ensure_journal_seed_marker(&live_arc).await;
 
-        let proposed_turn_id = Uuid::new_v4().to_string();
-        let idem_outcome = match ledger.check_or_record_turn_with_journal(
-            params.client_message_id.as_deref().unwrap_or(""),
-            &proposed_turn_id,
-            &extracted.text,
-            &extracted.attachments,
-            params.tools,
-            |cid| self.load_user_message_receipt(&params.thread_id, cid),
-        ) {
-            Ok(o) => o,
-            Err(err) => {
-                materialized.rollback();
-                return Err(err);
-            }
-        };
-        if idem_outcome.was_duplicate {
-            materialized.rollback();
-            return Ok(json!({
-                "turn": {
-                    "id": idem_outcome.turn_id,
-                    "threadId": params.thread_id,
-                    "status": "inProgress",
-                    "items": [],
-                },
-                "replayed": true,
-            }));
-        }
-        let turn_id = idem_outcome.turn_id;
-
-        if let Some(cid) = params
-            .client_message_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let accepted_payload = TurnIdempotencyLedger::build_journal_payload(
-                cid,
-                &turn_id,
-                &idem_outcome.payload_fingerprint,
-            );
-            let _ = self
-                .journal
-                .enqueue(ThreadJournalEventInput {
-                    thread_id: params.thread_id.clone(),
-                    ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    event_type: USER_MESSAGE_ACCEPTED_EVENT.to_owned(),
-                    turn_id: Some(turn_id.clone()),
-                    item_id: None,
-                    request_id: None,
-                    payload: accepted_payload,
-                })
-                .await;
-        }
+        // Defer durable idempotency recording and `internal/userMessageAccepted` journaling until
+        // after async setup completes and `turn_admission_guard` succeeds at activation (`XCORE-01`).
+        let turn_id = Uuid::new_v4().to_string();
 
         let api_key = resolve_provider_api_key(provider, conn_store.as_ref(), &self.env);
         let bedrock_auth = resolve_provider_bedrock_auth(
@@ -2212,7 +2317,10 @@ impl ServerRuntimeState {
             max_steps,
             step_timeout_ms: STEP_TIMEOUT_MS,
             overflow_threshold_chars: overflow_threshold,
-            tool_retry_lineage,
+            // Always project canonical tool retry lineage (`inputDigest` / `retryOf`) into
+            // `thread_journal_events`; `SocketSendQueue` performs per-recipient compatibility
+            // stripping for clients that negotiated `toolRetryLineage: false` (`XCORE-03`).
+            tool_retry_lineage: true,
             initial_user_message: Some((
                 effective_display_text.clone(),
                 params.client_message_id.clone(),
@@ -2224,26 +2332,102 @@ impl ServerRuntimeState {
         .with_tool_calling(effective_tool_calling);
         let cancel_handle = runner.cancellation_handle();
 
-        {
+        // Run final admission, idempotency commit, and atomic `active_turns` insertion together
+        // after all async setup awaits succeed so rejected/deleted turns never commit durable
+        // `internal/userMessageAccepted` receipts (`XCORE-01`) and never overwrite an existing
+        // active turn handle (`SRV-15`).
+        let accepted_journal_payload = {
             let _activation = self
                 .turn_admission_guard(&params.thread_id)
                 .inspect_err(|_| materialized.rollback())?;
-            if let Some(previous) = self
-                .interaction_managers
-                .insert(params.thread_id.clone(), Arc::clone(&interactions))
+            if !self
+                .get_live_thread(&params.thread_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
             {
-                self.retire_interaction_manager(&params.thread_id, previous);
+                materialized.rollback();
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("Unknown thread: {}", params.thread_id),
+                ));
             }
-            self.active_turns.insert(
-                params.thread_id.clone(),
-                ActiveTurnControl {
-                    turn_id: turn_id.clone(),
-                    cancel: cancel_handle,
-                    steer: Arc::clone(&steer),
-                    interactions: Arc::clone(&interactions),
-                    mention_context,
-                },
-            );
+            let idem_outcome = match ledger.check_or_record_turn_with_journal(
+                params.client_message_id.as_deref().unwrap_or(""),
+                &turn_id,
+                &extracted.text,
+                &extracted.attachments,
+                params.tools,
+                |cid| self.load_user_message_receipt(&params.thread_id, cid),
+            ) {
+                Ok(o) => o,
+                Err(err) => {
+                    materialized.rollback();
+                    return Err(err);
+                }
+            };
+            if idem_outcome.was_duplicate {
+                materialized.rollback();
+                return Ok(json!({
+                    "turn": {
+                        "id": idem_outcome.turn_id,
+                        "threadId": params.thread_id,
+                        "status": "inProgress",
+                        "items": [],
+                    },
+                    "replayed": true,
+                }));
+            }
+            match self.active_turns.entry(params.thread_id.clone()) {
+                dashmap::mapref::entry::Entry::Occupied(_) => {
+                    materialized.rollback();
+                    return Err(JsonRpcLiteError::new(
+                        error_codes::INVALID_REQUEST,
+                        "A turn is already in progress on this thread.",
+                    ));
+                }
+                dashmap::mapref::entry::Entry::Vacant(slot) => {
+                    if let Some(previous) = self
+                        .interaction_managers
+                        .insert(params.thread_id.clone(), Arc::clone(&interactions))
+                    {
+                        self.retire_interaction_manager(&params.thread_id, previous);
+                    }
+                    slot.insert(ActiveTurnControl {
+                        turn_id: turn_id.clone(),
+                        cancel: cancel_handle,
+                        steer: Arc::clone(&steer),
+                        interactions: Arc::clone(&interactions),
+                        mention_context,
+                    });
+                }
+            }
+            params
+                .client_message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|cid| {
+                    TurnIdempotencyLedger::build_journal_payload(
+                        cid,
+                        &turn_id,
+                        &idem_outcome.payload_fingerprint,
+                    )
+                })
+        };
+        if let Some(accepted_payload) = accepted_journal_payload
+            && !self.is_session_deleted(&params.thread_id)
+        {
+            let _ = self
+                .journal
+                .enqueue(ThreadJournalEventInput {
+                    thread_id: params.thread_id.clone(),
+                    ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    event_type: USER_MESSAGE_ACCEPTED_EVENT.to_owned(),
+                    turn_id: Some(turn_id.clone()),
+                    item_id: None,
+                    request_id: None,
+                    payload: accepted_payload,
+                })
+                .await;
         }
         if reservation.commit() {
             // Interrupted during setup: the runner sees the cancellation before its first step,
@@ -2624,7 +2808,8 @@ impl ServerRuntimeState {
 
                     {
                         let mut live = live_for_task.lock();
-                        live.busy = false;
+                        // Keep `live.busy = true` until journal settlement, DB persistence,
+                        // and `active_turns.remove` complete (`SRV-18`).
                         live.has_pending_approval = false;
                         live.has_pending_ask = false;
                         live.updated_at = now;
@@ -2635,20 +2820,29 @@ impl ServerRuntimeState {
                     }
                     sink_impl.clear_turn_journal_tx();
                     let _ = journal_writer.await;
-                    let persist_error = runtime
+                    let persist_res = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
-                        .await
+                        .await;
+                    let is_conflict = persist_res.as_ref().is_err_and(|e| {
+                        matches!(
+                            e.downcast_ref::<cowork_storage::StorageError>(),
+                            Some(cowork_storage::StorageError::Conflict(_))
+                        )
+                    });
+                    let persist_error = persist_res
                         .err()
                         .map(|e| format!("Failed to save this turn: {e}"));
                     if persist_error.is_some() {
                         outcome.status = "failed".to_owned();
                     }
+                    let skip_journal = is_conflict || runtime.is_session_deleted(&thread_id);
                     sink_impl
-                        .journal_turn_completed(persist_error.as_deref())
+                        .finalize_and_emit_turn_completed(
+                            &live_for_task,
+                            persist_error.as_deref(),
+                            skip_journal,
+                        )
                         .await;
-                    runtime.active_turns.remove(&thread_id);
-                    runtime.turn_settled_notify.notify_waiters();
-                    sink_impl.flush_deferred_turn_completed();
 
                     let turn_duration_ms = turn_started_instant.elapsed().as_millis() as u64;
                     runtime.observability.record_server_event(
@@ -2929,26 +3123,35 @@ impl ServerRuntimeState {
                     );
                     {
                         let mut live = live_for_task.lock();
-                        live.busy = false;
+                        // Keep `live.busy = true` until journal settlement, DB persistence,
+                        // and `active_turns.remove` complete (`SRV-18`).
+                        live.has_pending_approval = false;
+                        live.has_pending_ask = false;
                         live.updated_at =
                             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                     }
                     sink_impl.clear_turn_journal_tx();
                     let _ = journal_writer.await;
-                    let persist_error = runtime
+                    let persist_res = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
-                        .await
+                        .await;
+                    let is_conflict = persist_res.as_ref().is_err_and(|e| {
+                        matches!(
+                            e.downcast_ref::<cowork_storage::StorageError>(),
+                            Some(cowork_storage::StorageError::Conflict(_))
+                        )
+                    });
+                    let persist_error = persist_res
                         .err()
                         .map(|e| format!("Failed to save this turn: {e}"));
+                    let skip_journal = is_conflict || runtime.is_session_deleted(&thread_id);
                     sink_impl
-                        .journal_turn_completed(persist_error.as_deref())
+                        .finalize_and_emit_turn_completed(
+                            &live_for_task,
+                            persist_error.as_deref(),
+                            skip_journal,
+                        )
                         .await;
-                    // Release the turn only once its history is persisted: a parent-driven
-                    // child run (`reserve_child_thread`) and settle waiters key off
-                    // `active_turns`, so none of them can read the stored row before it lands.
-                    runtime.active_turns.remove(&thread_id);
-                    runtime.turn_settled_notify.notify_waiters();
-                    sink_impl.flush_deferred_turn_completed();
                     let turn_duration_ms = turn_started_instant.elapsed().as_millis() as u64;
                     runtime.observability.record_server_event(
                         "error",
@@ -3075,15 +3278,17 @@ impl ServerRuntimeState {
         });
 
         if extracted.attachments.is_empty() {
-            let Some(reference_block) = reference_context else {
-                return ctrl
-                    .steer
-                    .enqueue_steer(extracted.text, params.client_message_id.clone());
-            };
+            // Always preserve `references_key` in the steer dedupe fingerprint even when
+            // `injected_skill_blocks` is empty (e.g. plugin or unresolved references, `XCORE-01`).
             let dedupe_key = references_key
                 .as_ref()
                 .and_then(|refs| serde_json::to_string(&(extracted.text.trim(), refs)).ok());
-            let content = vec![reference_block, new_text_block(extracted.text.trim())];
+            let content = match reference_context {
+                Some(reference_block) => {
+                    vec![reference_block, new_text_block(extracted.text.trim())]
+                }
+                None => Vec::new(),
+            };
             return ctrl.steer.enqueue_steer_with_content(
                 extracted.text,
                 content,
@@ -3437,6 +3642,140 @@ mod tests {
                 .as_object()
                 .is_none_or(|tc| !tc.contains_key("thinkingLevel")),
             "{merged:?}"
+        );
+    }
+
+    #[test]
+    fn turn_start_references_and_retry_key_distinguishes_references_and_retry() {
+        assert_eq!(turn_start_references_and_retry_key(None, None), None);
+        let k_a = turn_start_references_and_retry_key(
+            Some(&[json!({ "kind": "skill", "name": "a" })]),
+            None,
+        );
+        let k_b = turn_start_references_and_retry_key(
+            Some(&[json!({ "kind": "skill", "name": "b" })]),
+            None,
+        );
+        let k_retry = turn_start_references_and_retry_key(
+            None,
+            Some(&TurnRetrySpec {
+                tool_item_ids: vec!["call-1".to_owned()],
+            }),
+        );
+        assert!(k_a.is_some());
+        assert_ne!(k_a, k_b);
+        assert_ne!(k_a, k_retry);
+    }
+
+    #[tokio::test]
+    async fn srv17_and_xcore05_client_error_settles_prompt_and_retired_reply_preserves_flags() {
+        use cowork_tools::ApprovalHandler;
+
+        struct CapturingSink {
+            requests: parking_lot::Mutex<Vec<String>>,
+        }
+        impl HarnessEventSink for CapturingSink {
+            fn send_notification(&self, _method: &str, _params: Value) {}
+            fn send_server_request(&self, request_id: &str, _method: &str, _params: Value) {
+                self.requests.lock().push(request_id.to_owned());
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".into(),
+            home.join(".cowork").to_string_lossy().into_owned(),
+        );
+        let cowork_root = home.join(".cowork");
+        let db = Arc::new(
+            cowork_storage::SessionDb::open(cowork_storage::SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(cowork_storage::ThreadJournal::new(Arc::clone(&db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws.clone(),
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            false,
+            db,
+            journal,
+            None,
+            None,
+            false,
+            64,
+        ));
+        let (thread, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let tid = thread.id;
+        let live_arc = runtime.subscribe("conn-1", &tid).unwrap();
+
+        let sink1 = Arc::new(CapturingSink {
+            requests: parking_lot::Mutex::new(Vec::new()),
+        });
+        let im1 = Arc::new(InteractionManager::new(&tid, sink1.clone()));
+        runtime
+            .interaction_managers
+            .insert(tid.clone(), Arc::clone(&im1));
+        let im1_ask = Arc::clone(&im1);
+        let ask_task = tokio::spawn(async move { im1_ask.ask_user("Need input?", None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(im1.has_pending_ask());
+        let ask_req_id = sink1.requests.lock()[0].clone();
+
+        let err_reply = JsonRpcLiteClientResponse {
+            id: JsonRpcLiteId::String(ask_req_id),
+            result: None,
+            error: Some(JsonRpcLiteError::new(
+                error_codes::METHOD_NOT_FOUND,
+                "Client cannot render prompt",
+            )),
+        };
+        let resp = runtime.resolve_client_interaction_response("conn-1", &err_reply);
+        assert!(resp.is_none(), "client error must settle prompt cleanly");
+        let ask_result = tokio::time::timeout(std::time::Duration::from_secs(2), ask_task)
+            .await
+            .expect("ask_user must unblock on client error")
+            .unwrap();
+        assert!(ask_result.is_ok(), "ask skipped cleanly: {ask_result:?}");
+        assert!(!im1.has_pending_ask());
+        assert_eq!(
+            sink1.requests.lock().len(),
+            1,
+            "client error must NOT trigger requestUserInput re-emission"
+        );
+
+        // Retire im1 and install Turn 2 im2 with an active pending approval (XCORE-05).
+        let sink2 = Arc::new(CapturingSink {
+            requests: parking_lot::Mutex::new(Vec::new()),
+        });
+        let im2 = Arc::new(InteractionManager::new(&tid, sink2));
+        let prev = runtime
+            .interaction_managers
+            .insert(tid.clone(), Arc::clone(&im2))
+            .unwrap();
+        runtime.retire_interaction_manager(&tid, prev);
+        live_arc.lock().has_pending_approval = true;
+
+        let dup_reply = runtime.resolve_client_interaction_response("conn-1", &err_reply);
+        assert!(dup_reply.is_none());
+        assert!(
+            live_arc.lock().has_pending_approval,
+            "retired InteractionManager reply must not clear active turn's has_pending_approval"
         );
     }
 }

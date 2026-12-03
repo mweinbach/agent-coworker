@@ -43,17 +43,33 @@ pub(crate) fn is_valid_github_segment(segment: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
+/// Accepts a branch, tag or commit name, including `/`-separated ones such as
+/// `release/stable`. Every component must be a real name and `..` is refused anywhere, so a ref
+/// can never climb out of the repository it is resolved in. Write it into a URL with
+/// [`git_ref_url_segment`].
 pub(crate) fn validate_git_ref(git_ref: &str) -> Result<(), String> {
-    if git_ref.is_empty()
-        || git_ref == "."
-        || git_ref == ".."
-        || git_ref.contains("..")
-        || git_ref.contains(['/', '\\', '?', '#', '%', '\0'])
+    if git_ref.contains("..")
+        || git_ref.contains(['\\', '?', '#', '%', '\0'])
         || git_ref.chars().any(|c| c.is_whitespace() || c.is_control())
+        || git_ref
+            .split('/')
+            .any(|part| part.is_empty() || part == ".")
     {
         return Err(format!("Invalid Git ref '{git_ref}'."));
     }
     Ok(())
+}
+
+/// A validated ref as a single URL path segment. GitHub's API, raw host and web pages all
+/// accept `%2F` for the slashes in a ref, and one segment keeps the ref apart from the path
+/// that follows it.
+pub(crate) fn git_ref_url_segment(git_ref: &str) -> String {
+    git_ref.replace('/', "%2F")
+}
+
+/// Inverse of [`git_ref_url_segment`] for a ref read out of a URL path segment.
+fn git_ref_from_url_segment(segment: &str) -> String {
+    segment.replace("%2F", "/").replace("%2f", "/")
 }
 
 pub(crate) fn validate_relative_repo_path(label: &str, rel_path: &str) -> Result<String, String> {
@@ -192,7 +208,7 @@ fn parse_remote_source_url(
         }
         let mode = segments[2];
         if (mode == "tree" || mode == "blob") && segments.len() >= 4 {
-            let git_ref = segments[3].to_owned();
+            let git_ref = git_ref_from_url_segment(segments[3]);
             validate_git_ref(&git_ref)?;
             let rest = &segments[4..];
             let subdir = if mode == "blob" {
@@ -224,7 +240,7 @@ fn parse_remote_source_url(
     if host == "raw.githubusercontent.com" && segments.len() >= 4 {
         let owner = segments[0].to_owned();
         let repo = segments[1].to_owned();
-        let git_ref = segments[2].to_owned();
+        let git_ref = git_ref_from_url_segment(segments[2]);
         if !is_valid_github_segment(&owner) || !is_valid_github_segment(&repo) {
             return Err(format!("Invalid GitHub repository in URL: {trimmed}"));
         }
@@ -438,7 +454,10 @@ pub async fn fetch_github_raw_text(
         .build()
         .map_err(|e| e.to_string())?;
     let raw_base = github_raw_base(env);
-    let url = format!("{raw_base}/{owner}/{repo}/{git_ref}/{clean_rel}");
+    let url = format!(
+        "{raw_base}/{owner}/{repo}/{}/{clean_rel}",
+        git_ref_url_segment(git_ref)
+    );
     let resp = client
         .get(&url)
         .send()
@@ -532,7 +551,10 @@ pub async fn materialize_source(
             };
             validate_git_ref(&requested_ref)?;
 
-            let commit_url = format!("{api_base}/repos/{owner}/{repo}/commits/{requested_ref}");
+            let commit_url = format!(
+                "{api_base}/repos/{owner}/{repo}/commits/{}",
+                git_ref_url_segment(&requested_ref)
+            );
             let commit_resp: GitHubCommitResp = client
                 .get(&commit_url)
                 .send()
@@ -691,7 +713,10 @@ fn portable_relative_blob_path(rel: &str) -> Option<std::path::PathBuf> {
 mod source_url_normalization_tests {
     use std::path::Path;
 
-    use super::{ParsedExtensionSource, git_ref_from_source_url, parse_extension_source};
+    use super::{
+        ParsedExtensionSource, git_ref_from_source_url, git_ref_url_segment,
+        parse_extension_source, validate_git_ref,
+    };
 
     fn parsed_ref_and_subdir(raw: &str) -> (Option<String>, Option<String>) {
         let missing = Path::new("/nonexistent-cowork-source-test");
@@ -768,6 +793,54 @@ mod source_url_normalization_tests {
             None
         );
         assert_eq!(git_ref_from_source_url("acme/ext"), None);
+    }
+
+    #[test]
+    fn refs_with_slashes_are_valid_and_stay_one_url_segment() {
+        for good in ["main", "v1.2.3", "release/stable", "feature/team/topic"] {
+            assert!(validate_git_ref(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "/main",
+            "main/",
+            "release//stable",
+            "release/./stable",
+            "release/../stable",
+            "../../attacker/repo/main",
+            "release\\stable",
+            "release%2Fstable",
+            "release stable",
+            "main?x",
+            "main#x",
+        ] {
+            assert!(validate_git_ref(bad).is_err(), "{bad:?}");
+        }
+
+        assert_eq!(git_ref_url_segment("release/stable"), "release%2Fstable");
+        assert_eq!(
+            parsed_ref_and_subdir("acme/ext/skills/a#release/stable"),
+            (
+                Some("release/stable".to_owned()),
+                Some("skills/a".to_owned())
+            )
+        );
+        // The encoded segment is how a slash ref is told apart from the path after it.
+        for raw in [
+            "https://github.com/acme/ext/tree/release%2Fstable/skills/a",
+            "https://raw.githubusercontent.com/acme/ext/release%2Fstable/skills/a/SKILL.md",
+        ] {
+            assert_eq!(
+                parsed_ref_and_subdir(raw),
+                (
+                    Some("release/stable".to_owned()),
+                    Some("skills/a".to_owned())
+                ),
+                "{raw}"
+            );
+        }
     }
 }
 

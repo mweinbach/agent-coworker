@@ -302,6 +302,46 @@ async fn add_preserves_legacy_entries_and_uses_ts_lowercase_ids() {
 }
 
 #[tokio::test]
+async fn marketplaces_on_a_branch_with_slashes_are_kept_and_can_be_added() {
+    let fx = fixture(loopback_github().await);
+    let path = registry_path(&fx.cfg);
+    fs::write(
+        &path,
+        r#"{"version":1,"marketplaces":[{"repo":"acme/skills","ref":"release/stable","marketplacePath":".agents/plugins/marketplace.json","addedAt":"2026-03-01T10:00:00.000Z"}]}"#,
+    )
+    .unwrap();
+    let ext = ExtensionManager::new(fx.env.clone());
+
+    let list = ext.read_marketplaces(&fx.cfg).await.unwrap();
+    let stored = list
+        .iter()
+        .find(|m| m.id == "acme/skills")
+        .expect("a stored marketplace on a slash branch must still be listed");
+    assert_eq!(stored.git_ref, "release/stable");
+    assert_eq!(stored.fetch_error, None);
+
+    let list = ext
+        .add_marketplace(
+            &fx.cfg,
+            MarketplaceSourceInput {
+                source: "zeta/tools".to_owned(),
+                git_ref: Some("feature/next".to_owned()),
+                marketplace_path: None,
+            },
+        )
+        .await
+        .unwrap();
+    let added = list.iter().find(|m| m.id == "zeta/tools").unwrap();
+    assert_eq!(added.git_ref, "feature/next");
+    assert_eq!(added.fetch_error, None);
+    let refs: Vec<String> = ts_view(&read_json(&path))
+        .into_iter()
+        .map(|entry| entry.2)
+        .collect();
+    assert_eq!(refs, vec!["release/stable", "feature/next"]);
+}
+
+#[tokio::test]
 async fn remove_preserves_other_legacy_entries() {
     let fx = fixture(HashMap::new());
     let path = registry_path(&fx.cfg);

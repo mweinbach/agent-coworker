@@ -2884,7 +2884,9 @@ fn reconstruct_origin_source(origin: &SkillOriginMetadata) -> Option<String> {
     }
     if let Some(ref repo) = origin.repo {
         // No recorded ref means the repository's default branch.
-        let git_ref = requested_origin_ref(origin).unwrap_or_else(|| "HEAD".to_owned());
+        let git_ref = remote_source::git_ref_url_segment(
+            &requested_origin_ref(origin).unwrap_or_else(|| "HEAD".to_owned()),
+        );
         return Some(match origin.subdir {
             Some(ref sub) => format!("https://github.com/{repo}/tree/{git_ref}/{sub}"),
             None => format!("https://github.com/{repo}/tree/{git_ref}"),
@@ -2958,6 +2960,7 @@ fn resolve_marketplace_item_install_source(
     source_val: Option<&Value>,
     default_subdir: &str,
 ) -> String {
+    let git_ref = remote_source::git_ref_url_segment(git_ref);
     if let Some(Value::String(s)) = source_val {
         let clean = s.trim_start_matches("./").trim_matches('/');
         if s.starts_with("http://") || s.starts_with("https://") {

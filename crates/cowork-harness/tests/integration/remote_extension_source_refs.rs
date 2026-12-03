@@ -466,6 +466,89 @@ async fn moving_sources_record_the_requested_ref_and_updates_follow_upstream() {
 }
 
 #[tokio::test]
+async fn branch_names_with_slashes_install_and_update() {
+    let fx = fixture("slash-refs").await;
+    let v1 = snapshot(&fx, "v1", "v1");
+    let (skills_a, ext_a) = (sha('a'), sha('b'));
+    {
+        let mut gh = fx.gh.lock();
+        gh.push(
+            "acme/skills",
+            "release/stable",
+            &["release/stable"],
+            &skills_a,
+            &v1,
+        );
+        gh.push("acme/ext", "main", &["main", "feature/next"], &ext_a, &v1);
+    }
+
+    // The repository's own default branch is the ref that gets recorded.
+    fx.ext
+        .install_skill(&fx.cfg, "acme/skills", "project")
+        .await
+        .unwrap();
+    let origin = read_json(&skill_manifest_path(&fx))["origin"].clone();
+    assert_eq!(origin["ref"], "release/stable");
+    assert_eq!(origin["commitSha"], skills_a.as_str());
+
+    fx.ext
+        .install_plugin(
+            &fx.cfg,
+            "acme/ext/plugins/acme-suite#feature/next",
+            "workspace",
+        )
+        .await
+        .unwrap();
+    let source = read_json(&plugin_install_path(&fx, "acme-suite"))["source"].clone();
+    assert_eq!(source["ref"], "feature/next");
+    assert_eq!(source["subdir"], "plugins/acme-suite");
+    assert_eq!(source["commitSha"], ext_a.as_str());
+
+    let v2 = snapshot(&fx, "v2", "v2");
+    let (skills_b, ext_b) = (sha('c'), sha('d'));
+    {
+        let mut gh = fx.gh.lock();
+        gh.push(
+            "acme/skills",
+            "release/stable",
+            &["release/stable"],
+            &skills_b,
+            &v2,
+        );
+        gh.push("acme/ext", "main", &["feature/next"], &ext_b, &v2);
+    }
+
+    let skill_id = skill_installation_id(&fx).await;
+    fx.ext
+        .update_skill_installation(&fx.cfg, &skill_id)
+        .await
+        .unwrap();
+    let body = fs::read_to_string(fx.ws.join(".cowork/skills/sql-helper/SKILL.md")).unwrap();
+    assert!(body.contains("Body v2."), "{body}");
+    let origin = read_json(&skill_manifest_path(&fx))["origin"].clone();
+    assert_eq!(origin["ref"], "release/stable");
+    assert_eq!(origin["subdir"], "skills/sql-helper");
+    assert_eq!(origin["commitSha"], skills_b.as_str());
+
+    fx.ext
+        .update_plugin(&fx.cfg, "acme-suite", Some("workspace"))
+        .await
+        .unwrap();
+    let source = read_json(&plugin_install_path(&fx, "acme-suite"))["source"].clone();
+    assert_eq!(source["ref"], "feature/next");
+    assert_eq!(source["subdir"], "plugins/acme-suite");
+    assert_eq!(source["commitSha"], ext_b.as_str());
+
+    let lookups = fx.gh.lock().commit_lookups.clone();
+    assert!(
+        lookups
+            .iter()
+            .all(|l| l.ends_with("@release/stable") || l.ends_with("@feature/next")),
+        "{lookups:?}"
+    );
+}
+
+#[tokio::test]
 async fn explicit_commit_sha_installs_stay_pinned() {
     let fx = fixture("pinned").await;
     let v1 = snapshot(&fx, "v1", "v1");

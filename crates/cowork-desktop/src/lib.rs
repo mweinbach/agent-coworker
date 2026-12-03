@@ -2767,3 +2767,90 @@ mod motion_and_theme_runtime_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod paint_keep_scroll_tests {
+    use super::*;
+    use rune::{Env, Runtime};
+    use serde_json::json;
+
+    /// `chat-demo` plus turns whose failed commands open with an error row (alert icon and
+    /// wrapped text), the shape that put resting icons off the scroll's pixel phase.
+    fn failed_turns_state() -> AppState {
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        s.onboarding.completed = true;
+        s.shell_ui.viewport_width = 1100.0;
+        s.desktop_settings.reduce_motion = false;
+        scene_chat_demo(&mut s);
+        let rt = s.thread_runtime_by_id.get_mut("th-demo").unwrap();
+        for turn in 0..3 {
+            let base = 1_700_000_100_000 + turn as i64 * 100_000;
+            rt.feed.push(demo_text(
+                &format!("u-{turn}"),
+                state::FeedMessageRole::User,
+                "Run the checks and fix what fails.",
+                base,
+            ));
+            rt.feed.push(demo_reasoning(
+                &format!("r-{turn}"),
+                "Running the suite first, then reading the failure output to find the broken module.",
+                base + 1_000,
+            ));
+            for c in 0..3 {
+                let mut tool = demo_tool(
+                    &format!("tool-{turn}-{c}"),
+                    "bash",
+                    state::ToolRunStatus::Failed,
+                    json!({ "command": format!("cargo test -p crate{c} --lib") }),
+                    Some(json!({ "exitCode": 101, "stdout": "test a ... FAILED" })),
+                    base + 2_000 + c as i64 * 1_000,
+                );
+                if let state::FeedItem::Tool { error, .. } = &mut tool {
+                    *error = Some(format!(
+                        "Command failed with exit code 101: thread 'main' panicked at src/lib.rs:{c}2:5: assertion failed, left and right differ in turn {turn}"
+                    ));
+                }
+                rt.feed.push(tool);
+            }
+            rt.feed.push(demo_text(
+                &format!("a-{turn}"),
+                state::FeedMessageRole::Assistant,
+                "Fixed the parser; the suite passes now. This reply runs long enough to wrap across lines in the feed.",
+                base + 20_000,
+            ));
+        }
+        rt.sync_item_revs();
+        s
+    }
+
+    /// Wheel-scrolling the feed by amounts off the device-pixel grid must not let Rune's
+    /// scroll-shifted paint reuse copy anything a fresh paint would draw differently (debug
+    /// builds log each case as `rune: paint keep (scroll): … would have copied what differs`).
+    #[test]
+    fn fractional_feed_scroll_copies_match_fresh_paint() {
+        for (scale, step) in [(1.0f32, 0.7f32), (2.0, 13.3)] {
+            let mut rt = Runtime::new(
+                failed_turns_state(),
+                root_view,
+                (1100.0, 700.0),
+                Env::new(true, scale),
+            );
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+            for i in 0..200 {
+                let dy = if i < 100 { step } else { -step };
+                rt.wheel(700.0, 350.0, dy);
+                rt.frame(1.0 / 60.0);
+            }
+            assert_eq!(
+                rt.paint_keep_mismatches(),
+                0,
+                "scale {scale}, wheel step {step}"
+            );
+        }
+    }
+}

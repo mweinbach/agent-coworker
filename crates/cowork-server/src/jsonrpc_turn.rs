@@ -2415,22 +2415,10 @@ impl ServerRuntimeState {
                     )
                 })
         };
-        if let Some(accepted_payload) = accepted_journal_payload
-            && !self.is_session_deleted(&params.thread_id)
-        {
-            let _ = self
-                .journal
-                .enqueue(ThreadJournalEventInput {
-                    thread_id: params.thread_id.clone(),
-                    ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    event_type: USER_MESSAGE_ACCEPTED_EVENT.to_owned(),
-                    turn_id: Some(turn_id.clone()),
-                    item_id: None,
-                    request_id: None,
-                    payload: accepted_payload,
-                })
-                .await;
-        }
+        // The turn now owns the thread. Nothing from here to the runner spawn below may await:
+        // this request is dropped when its connection goes away, and an `active_turns` entry
+        // left without a runner would keep the thread busy until the server restarts. The
+        // runner task therefore writes the acceptance receipt itself.
         if reservation.commit() {
             // Interrupted during setup: the runner sees the cancellation before its first step,
             // so the turn ends `interrupted` without dispatching to the provider.
@@ -2504,7 +2492,28 @@ impl ServerRuntimeState {
                 .capture_product_event("turn_started", &analytics_props);
         }
 
+        // Handshake with this request: the runner reports the receipt written, then holds its
+        // first event until the request has returned its answer or been dropped.
+        let (receipt_written_tx, mut receipt_written_rx) = mpsc::channel::<()>(1);
         tokio::spawn(async move {
+            if let Some(accepted_payload) = accepted_journal_payload
+                && !runtime.is_session_deleted(&thread_id)
+            {
+                let _ = runtime
+                    .journal
+                    .enqueue(ThreadJournalEventInput {
+                        thread_id: thread_id.clone(),
+                        ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        event_type: USER_MESSAGE_ACCEPTED_EVENT.to_owned(),
+                        turn_id: Some(turn_id.clone()),
+                        item_id: None,
+                        request_id: None,
+                        payload: accepted_payload,
+                    })
+                    .await;
+            }
+            let _ = receipt_written_tx.send(()).await;
+            receipt_written_tx.closed().await;
             let turn_started_instant = std::time::Instant::now();
             let (journal_tx, mut journal_rx) = mpsc::unbounded_channel::<ThreadJournalEventInput>();
             let journal_for_writer = Arc::clone(&runtime.journal);
@@ -3204,6 +3213,7 @@ impl ServerRuntimeState {
                 }
             }
         });
+        let _ = receipt_written_rx.recv().await;
 
         Ok(json!({
             "turn": {
@@ -3776,5 +3786,145 @@ mod tests {
             live_arc.lock().has_pending_approval,
             "retired InteractionManager reply must not clear active turn's has_pending_approval"
         );
+    }
+    /// A `turn/start` request is dropped when its connection goes away. One dropped right
+    /// after the turn claimed the thread must leave a turn that still runs and settles.
+    #[tokio::test]
+    async fn turn_start_dropped_after_acceptance_still_runs_and_frees_the_thread() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        let prompts: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+        let prompts_route = Arc::clone(&prompts);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let prompts = Arc::clone(&prompts_route);
+                async move {
+                    prompts
+                        .lock()
+                        .push(String::from_utf8_lossy(&body).into_owned());
+                    let sse = concat!(
+                        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"}}]}\n\n",
+                        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    ([("content-type", "text/event-stream")], sse)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = base.join("ws");
+        let home = base.join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cowork_root = home.join(".cowork");
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".into(),
+            cowork_root.to_string_lossy().into_owned(),
+        );
+        env.insert("COWORK_DISABLE_RUNTIME".into(), "1".into());
+        env.insert("COWORK_RUNTIME_ALLOW_NETWORK".into(), "0".into());
+        env.insert("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into());
+        env.insert(
+            "NVIDIA_BASE_URL".into(),
+            format!("http://127.0.0.1:{port}/v1"),
+        );
+        env.insert("NVIDIA_API_KEY".into(), "nvapi-mock-test".into());
+        let db = Arc::new(
+            cowork_storage::SessionDb::open(cowork_storage::SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(cowork_storage::ThreadJournal::new(Arc::clone(&db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws.clone(),
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            true,
+            db,
+            journal,
+            None,
+            None,
+            false,
+            64,
+        ));
+        let (thread, _) = runtime
+            .start_or_get_thread(
+                &ws,
+                None,
+                Some("nvidia"),
+                Some("moonshotai/kimi-k2-instruct"),
+                "conn-1",
+            )
+            .await
+            .unwrap();
+        let tid = thread.id;
+        let live = runtime.subscribe("conn-1", &tid).unwrap();
+        let start_params = |cid: &str, text: &str| -> TurnStartParams {
+            serde_json::from_value(json!({
+                "threadId": tid,
+                "clientMessageId": cid,
+                "input": text,
+            }))
+            .unwrap()
+        };
+
+        // Drive the request by hand and drop it at the first pause after the turn owns the thread.
+        let first = start_params("cid-dropped", "first message");
+        {
+            let mut request = Box::pin(runtime.handle_turn_start("conn-1", false, &first));
+            let mut cx = Context::from_waker(Waker::noop());
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Poll::Ready(done) = request.as_mut().poll(&mut cx) {
+                    panic!("turn/start finished before it could be dropped: {done:?}");
+                }
+                if runtime.active_turns.contains_key(&tid) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "turn/start never claimed the thread"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while runtime.active_turns.contains_key(&tid) || live.lock().busy {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the accepted turn never settled after its request was dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            prompts
+                .lock()
+                .iter()
+                .any(|body| body.contains("first message")),
+            "the accepted message never reached the model"
+        );
+
+        let second = start_params("cid-next", "second message");
+        let next = runtime.handle_turn_start("conn-1", false, &second).await;
+        assert!(next.is_ok(), "the thread must accept a new turn: {next:?}");
     }
 }

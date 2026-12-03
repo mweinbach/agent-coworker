@@ -294,32 +294,34 @@ jobs:
           COWORK_APP_VERSION: ${{ needs.validate.outputs.version }}
           COWORK_UPDATER_PUBKEY: ${{ vars.COWORK_UPDATER_PUBKEY }}
           CARGO_PACKAGER_SIGN_PUBLIC_KEY: ${{ vars.COWORK_UPDATER_PUBKEY }}
-          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
-          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+          # Signing keys reach this step only on a signed run. An unsigned run packages whatever
+          # ref was dispatched and never needs them.
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ needs.validate.outputs.sign_release == 'true' && secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY || '' }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ needs.validate.outputs.sign_release == 'true' && secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD || '' }}
           COWORK_SENTRY_DSN: ${{ vars.COWORK_SENTRY_DSN }}
           COWORK_SENTRY_ENVIRONMENT: ${{ vars.COWORK_SENTRY_ENVIRONMENT }}
           COWORK_POSTHOG_KEY: ${{ vars.COWORK_POSTHOG_KEY }}
           COWORK_POSTHOG_HOST: ${{ vars.COWORK_POSTHOG_HOST }}
           COWORK_POSTHOG_ENVIRONMENT: ${{ vars.COWORK_POSTHOG_ENVIRONMENT }}
           # macOS codesigning + Apple notarization secrets (either APPLE_* or CSC_* / APPLE_ID aliases)
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_KEY_ISSUER: ${{ secrets.APPLE_API_KEY_ISSUER }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ needs.validate.outputs.sign_release == 'true' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ needs.validate.outputs.sign_release == 'true' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ needs.validate.outputs.sign_release == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_API_KEY: ${{ needs.validate.outputs.sign_release == 'true' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_KEY_ID: ${{ needs.validate.outputs.sign_release == 'true' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_KEY_ISSUER: ${{ needs.validate.outputs.sign_release == 'true' && secrets.APPLE_API_KEY_ISSUER || '' }}
+          APPLE_API_ISSUER: ${{ needs.validate.outputs.sign_release == 'true' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_ID: ${{ needs.validate.outputs.sign_release == 'true' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ needs.validate.outputs.sign_release == 'true' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ needs.validate.outputs.sign_release == 'true' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ needs.validate.outputs.sign_release == 'true' && secrets.APPLE_TEAM_ID || '' }}
+          CSC_LINK: ${{ needs.validate.outputs.sign_release == 'true' && secrets.CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ needs.validate.outputs.sign_release == 'true' && secrets.CSC_KEY_PASSWORD || '' }}
           # Windows Authenticode signing secrets
-          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
-          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
-          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ secrets.WINDOWS_CERTIFICATE_THUMBPRINT }}
-          WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+          WIN_CSC_LINK: ${{ needs.validate.outputs.sign_release == 'true' && secrets.WIN_CSC_LINK || '' }}
+          WIN_CSC_KEY_PASSWORD: ${{ needs.validate.outputs.sign_release == 'true' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
+          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ needs.validate.outputs.sign_release == 'true' && secrets.WINDOWS_CERTIFICATE_THUMBPRINT || '' }}
+          WINDOWS_SIGN_COMMAND: ${{ needs.validate.outputs.sign_release == 'true' && secrets.WINDOWS_SIGN_COMMAND || '' }}
           WINDOWS_SIGN_PUBLISHER: ${{ vars.WINDOWS_SIGN_PUBLISHER }}
           # Required for running appimagetool inside containers without FUSE
           APPIMAGE_EXTRACT_AND_RUN: "1"

@@ -1034,10 +1034,13 @@ mod tests {
         );
         let _ = svc.sync_persisted_state(&persisted, None, &env);
 
-        tokio::time::timeout(Duration::from_secs(2), async {
+        // The server records a request before it answers, so the second request arriving does
+        // not mean the client has seen its answer yet: wait for the status that answer produces.
+        let status = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if received.lock().unwrap().len() >= 2 {
-                    break;
+                let status = svc.status_for_env(&persisted.settings.privacy_telemetry, None, &env);
+                if received.lock().unwrap().len() >= 2 && status.status == "connected" {
+                    break status;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1045,7 +1048,6 @@ mod tests {
         .await
         .expect("failed cloud-sync patch should be retried without another save");
 
-        let status = svc.status_for_env(&persisted.settings.privacy_telemetry, None, &env);
         assert_eq!(status.status, "connected");
         assert_eq!(status.queued, 0);
         assert!(status.message.is_none());

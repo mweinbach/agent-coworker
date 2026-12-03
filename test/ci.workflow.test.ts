@@ -75,9 +75,7 @@ describe("main CI workflow", () => {
       readFileSync(new URL("../packages/harness/package.json", import.meta.url), "utf8"),
     );
     expect(rootPackage.scripts?.typecheck).toBe("bunx tsc --noEmit");
-    expect(rootPackage.scripts?.start).toBe(
-      "cargo build --quiet -p cowork-server --bin cowork-server && cargo run --quiet -p cowork-desktop --bin cowork-desktop --",
-    );
+    expect(rootPackage.scripts?.start).toBe("bun scripts/start_desktop.ts");
     expect(rootPackage.scripts?.["harness:run"]).toBe(
       "bun packages/harness/src/run_raw_agent_loops.ts",
     );

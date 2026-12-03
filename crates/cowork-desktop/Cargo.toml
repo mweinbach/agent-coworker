@@ -3,6 +3,8 @@ name = "cowork-desktop"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
+# A bare `cargo run` at the workspace root launches the desktop app.
+default-run = "cowork-desktop"
 
 [[bin]]
 name = "cowork-desktop"

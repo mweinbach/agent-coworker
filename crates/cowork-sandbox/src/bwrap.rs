@@ -374,9 +374,9 @@ fn materialize_confined_target_path(cwd: &Path, target: &Path, kind: WritableRoo
             }
             Err(_) => return,
         }
-        if let Ok(step_canon) = std::fs::canonicalize(&current)
-            && !step_canon.starts_with(&cwd_canon)
-        {
+        // Resolved the same way as `cwd_canon`: on Windows `std::fs::canonicalize` returns a
+        // `\\?\` path, which never starts with the plain form `canonicalize_sync` gives.
+        if !canonicalize_sync(&current).starts_with(&cwd_canon) {
             return;
         }
     }

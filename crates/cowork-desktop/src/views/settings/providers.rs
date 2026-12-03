@@ -1261,8 +1261,6 @@ fn provider_card(
     col()
         .key(format!("provider-card-{}", summary.id))
         .w_full()
-        .radius(layout::RADIUS_MD)
-        .fill(t.fill_soft)
         .child(build_header_row())
         .child(expanded_provider_body(s, summary, status, active_ws, k, t))
 }

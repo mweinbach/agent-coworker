@@ -16825,13 +16825,12 @@ fn parse_provider_summary(v: &Value, connected: &HashSet<&str>) -> Option<Provid
         .and_then(Value::as_str)
         .unwrap_or(&id)
         .to_string();
+    // `state: "ready"` only means the model list loaded; public catalogs (OpenCode Go/Zen)
+    // report it without credentials, so connection comes from the server's `connected` list.
     let configured = v
         .get("configured")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| {
-            connected.contains(id.as_str())
-                || v.get("state").and_then(Value::as_str) == Some("ready")
-        });
+        .unwrap_or_else(|| connected.contains(id.as_str()));
     let models = v
         .get("models")
         .and_then(Value::as_array)
@@ -20090,6 +20089,30 @@ mod tests {
         );
         assert_eq!(statuses[1].provider, "google");
         assert!(statuses[1].saved_api_key_mask.is_none());
+    }
+
+    #[test]
+    fn public_catalog_ready_state_without_credentials_is_not_configured() {
+        let mut state = AppState::default();
+        state.apply_ws_response(
+            "ws-1",
+            1,
+            "cowork/provider/catalog/read",
+            Ok(json!({
+                "event": {
+                    "type": "provider_catalog",
+                    "sessionId": "s-1",
+                    "all": [
+                        { "id": "opencode-go", "name": "OpenCode Go", "defaultModel": "m", "state": "ready", "models": [] },
+                        { "id": "google", "name": "Google", "defaultModel": "g", "state": "ready", "models": [] }
+                    ],
+                    "default": {},
+                    "connected": ["google"]
+                }
+            })),
+        );
+        assert!(!state.provider_catalog[0].configured);
+        assert!(state.provider_catalog[1].configured);
     }
 
     #[test]

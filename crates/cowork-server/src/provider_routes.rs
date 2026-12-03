@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use cowork_config::{
-    ConnectionMode, FileLockOptions, ModelPreferenceUpdate, ProviderName, StoredConnection,
-    ToolApiKeys, ToolCallingStrategy, delete_custom_model, file_lock_root_for_cowork_home,
-    get_ai_coworker_paths, read_connection_store, read_connection_store_for_update_sync,
-    remove_provider_connection, reset_model_preferences, save_provider_connection,
-    set_model_preferences, upsert_custom_model, with_file_lock, write_connection_store,
+    AiCoworkerPaths, ConnectionMode, FileLockOptions, ModelPreferenceUpdate, ProviderName,
+    StoredConnection, ToolApiKeys, ToolCallingStrategy, clear_model_discovery_cache,
+    delete_custom_model, file_lock_root_for_cowork_home, get_ai_coworker_paths,
+    purge_provider_config_refs, read_connection_store, read_connection_store_for_update_sync,
+    remove_provider_connection, remove_provider_custom_models, reset_model_preferences,
+    save_provider_connection, set_model_preferences, upsert_custom_model, with_file_lock,
+    workspace_config_path_is_confined, write_connection_store,
 };
 use cowork_protocol::{
     ConnectorsOpenAiNativeSetEnabledParams, JsonRpcLiteError, ProviderAuthAuthorizeParams,
@@ -1092,6 +1094,8 @@ impl ServerRuntimeState {
                 .await
                 .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
         }
+        self.purge_disconnected_provider_state(provider, &paths, &cwd)
+            .await;
 
         if provider == ProviderName::CodexCli {
             self.pending_codex_logins.retain(|(p, _), _| *p != provider);
@@ -1121,6 +1125,112 @@ impl ServerRuntimeState {
                 "message": format!("Disconnected {}.", cowork_providers::provider_display_label(provider)),
             }
         }))
+    }
+
+    /// Drops every provider-scoped trace of a just-disconnected provider so nothing keeps
+    /// selecting its models: saved model preferences, custom model ids, cached discovery results,
+    /// OAuth credentials and pending challenges, and `provider`/`model`/`provider:model` refs in
+    /// the user and workspace config tiers. Best effort: a store that cannot be rewritten is
+    /// logged and left alone rather than failing the disconnect the user asked for.
+    async fn purge_disconnected_provider_state(
+        &self,
+        provider: ProviderName,
+        paths: &AiCoworkerPaths,
+        cwd: &std::path::Path,
+    ) {
+        let provider_id = provider.as_str();
+
+        if provider.supports_model_preferences()
+            && let Err(err) = reset_model_preferences(paths, provider).await
+        {
+            tracing::warn!(
+                provider = provider_id,
+                error = %err,
+                "failed to clear model preferences for disconnected provider"
+            );
+        }
+
+        if provider.supports_custom_model_ids()
+            && let Err(err) = remove_provider_custom_models(paths, provider).await
+        {
+            tracing::warn!(
+                provider = provider_id,
+                error = %err,
+                "failed to clear custom models for disconnected provider"
+            );
+        }
+
+        if let Err(err) = clear_model_discovery_cache(paths, provider) {
+            tracing::warn!(
+                provider = provider_id,
+                error = %err,
+                "failed to clear discovery cache for disconnected provider"
+            );
+        }
+
+        // OAuth tokens live in their own file beside connections.json; leaving one behind would
+        // keep the provider refreshable after the user disconnected it.
+        let oauth_file = paths.auth_dir.join(format!("oauth-{provider_id}.json"));
+        if oauth_file.exists() {
+            let _ = std::fs::remove_file(&oauth_file);
+        }
+        let stale_challenges: Vec<String> = self
+            .oauth_challenges_by_provider
+            .iter()
+            .filter(|entry| entry.key().0 == provider)
+            .map(|entry| entry.value().clone())
+            .collect();
+        self.oauth_challenges_by_provider
+            .retain(|(p, _), _| *p != provider);
+        for challenge_id in stale_challenges {
+            self.oauth_manager.cancel_challenge(&challenge_id);
+        }
+
+        let lock_root = Some(file_lock_root_for_cowork_home(&paths.root_dir));
+        if let Err(err) =
+            purge_provider_config_refs(&paths.config_dir, provider, lock_root.clone(), true).await
+        {
+            tracing::warn!(
+                provider = provider_id,
+                error = %err,
+                "failed to purge disconnected provider from the user config tier"
+            );
+        }
+
+        for workspace in self.known_workspace_dirs(cwd) {
+            let project_cowork_dir = workspace.join(".cowork");
+            if !project_cowork_dir.join("config.json").is_file()
+                || !workspace_config_path_is_confined(&project_cowork_dir, Some(&paths.root_dir))
+            {
+                continue;
+            }
+            if let Err(err) =
+                purge_provider_config_refs(&project_cowork_dir, provider, lock_root.clone(), false)
+                    .await
+            {
+                tracing::warn!(
+                    provider = provider_id,
+                    workspace = %workspace.display(),
+                    error = %err,
+                    "failed to purge disconnected provider from a workspace config"
+                );
+            }
+        }
+    }
+
+    /// Every workspace directory this server may hold config for: the request's workspace, the
+    /// server's own, each live session's, and each directory that has a persisted thread.
+    fn known_workspace_dirs(&self, cwd: &std::path::Path) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf(), self.working_directory.clone()];
+        for entry in self.sessions.iter() {
+            dirs.push(PathBuf::from(entry.value().lock().cwd.as_str()));
+        }
+        if let Ok(persisted) = self.session_db.list_workspace_directories() {
+            dirs.extend(persisted.into_iter().map(PathBuf::from));
+        }
+        let mut seen = HashSet::new();
+        dirs.retain(|dir| !dir.as_os_str().is_empty() && seen.insert(dir.clone()));
+        dirs
     }
 
     pub async fn handle_provider_auth_set_api_key(

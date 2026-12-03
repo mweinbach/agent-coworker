@@ -2356,6 +2356,49 @@ impl AppState {
         self.threads_rev = self.threads_rev.wrapping_add(1);
     }
 
+    /// Clears every stored selection that names `provider` after it was disconnected: composer
+    /// drafts, workspace defaults (typed fields and the `defaults` mirror), unsent thread stubs and
+    /// the in-memory per-provider default model. Sent threads keep their model: they are history
+    /// bound to the provider the user removed, and reopening one should say so rather than
+    /// silently switch models. Returns whether anything changed.
+    fn purge_provider_references(&mut self, provider: &str) -> bool {
+        let provider = provider.trim();
+        if provider.is_empty() {
+            return false;
+        }
+        let ref_prefix = format!("{provider}:");
+        let names_provider = |value: &str| {
+            let value = value.trim();
+            value == provider || value.starts_with(ref_prefix.as_str())
+        };
+        let mut changed = false;
+
+        for draft in self.composer_drafts.values_mut() {
+            if draft.provider.as_deref().is_some_and(names_provider) {
+                draft.provider = None;
+                draft.model = None;
+                changed = true;
+            }
+        }
+
+        for ws in self.workspaces.iter_mut() {
+            changed |= purge_workspace_provider_refs(ws, provider, &ref_prefix);
+        }
+
+        for thread in self.threads.iter_mut() {
+            if thread.draft && thread.provider.as_deref().is_some_and(names_provider) {
+                thread.provider = None;
+                thread.model = None;
+                changed = true;
+            }
+        }
+
+        if self.default_model_by_provider.remove(provider).is_some() {
+            changed = true;
+        }
+        changed
+    }
+
     fn bump_workspaces_rev(&mut self) {
         self.workspaces_rev = self.workspaces_rev.wrapping_add(1);
         self.refresh_workspace_canonical_roots();
@@ -7436,7 +7479,21 @@ impl AppState {
         let settings_ws = self.resolve_provider_settings_workspace(ws);
         let lmstudio_allowed = self.is_lmstudio_allowed_for_workspace(settings_ws);
         let allow_provider = |pid: &str, from_existing_thread: bool| {
-            from_existing_thread || !(pid.eq_ignore_ascii_case("lmstudio") && !lmstudio_allowed)
+            if from_existing_thread {
+                return true;
+            }
+            if pid.eq_ignore_ascii_case("lmstudio") && !lmstudio_allowed {
+                return false;
+            }
+            // A stored draft or workspace default naming a provider the catalog reports as
+            // unusable (disconnected, credentials removed) must not win: it would aim the
+            // creation preflight at a provider that cannot start a chat, so fall through to the
+            // catalog-backed fallback below. A provider the catalog does not list at all (or a
+            // catalog that has not loaded yet) is left alone, so an explicit pick still stands.
+            match self.provider_catalog.iter().find(|p| p.id == pid) {
+                None => true,
+                Some(provider) => Self::is_provider_enabled_for_workspace(provider, settings_ws),
+            }
         };
 
         let draft_disallowed = draft
@@ -11679,6 +11736,14 @@ impl AppState {
                         self.settings_mutation_error = Some(msg.to_string());
                     }
                 } else {
+                    // The server dropped the provider's models and config refs; drop the ones this
+                    // client owns too, so no draft or default keeps aiming new chats at it.
+                    if let Some(provider) = evt.get("provider").and_then(Value::as_str)
+                        && self.purge_provider_references(provider)
+                    {
+                        self.bump_workspaces_rev();
+                        self.persist_state();
+                    }
                     self.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
                         workspace_id: workspace_id.to_string(),
                     }));
@@ -15038,6 +15103,120 @@ pub(crate) fn is_model_hidden_from_picker(
             && user_hidden.iter().any(|hidden| hidden == model_id))
 }
 
+/// Removes `provider` and its `provider:model` refs from one workspace record: the default
+/// pair, child-model routing refs, its `providerOptions` section and the `defaults` mirror the
+/// settings views read. Returns whether anything changed.
+fn purge_workspace_provider_refs(
+    ws: &mut WorkspaceRecord,
+    provider: &str,
+    ref_prefix: &str,
+) -> bool {
+    let mut changed = false;
+    let names_provider = |value: &str| {
+        let value = value.trim();
+        value == provider || value.starts_with(ref_prefix)
+    };
+    let option_names_provider =
+        |value: &Option<String>| value.as_deref().is_some_and(names_provider);
+
+    if option_names_provider(&ws.default_provider) {
+        ws.default_provider = None;
+        ws.default_model = None;
+        changed = true;
+    }
+    if option_names_provider(&ws.default_preferred_child_model_ref) {
+        ws.default_preferred_child_model_ref = None;
+        ws.default_preferred_child_model = None;
+        changed = true;
+    }
+    let allowed_before = ws.default_allowed_child_model_refs.len();
+    ws.default_allowed_child_model_refs
+        .retain(|entry| !names_provider(entry));
+    changed |= ws.default_allowed_child_model_refs.len() != allowed_before;
+
+    if let Some(sections) = ws.provider_options.as_mut().and_then(Value::as_object_mut)
+        && sections.remove(provider).is_some()
+    {
+        changed = true;
+    }
+
+    if let Some(defaults) = ws.defaults.as_object_mut() {
+        for key in ["provider", "defaultProvider"] {
+            if defaults
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(names_provider)
+            {
+                for drop_key in ["provider", "defaultProvider", "model", "defaultModel"] {
+                    defaults.remove(drop_key);
+                }
+                changed = true;
+                break;
+            }
+        }
+        for key in ["preferredChildModelRef", "defaultPreferredChildModelRef"] {
+            if defaults
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(names_provider)
+            {
+                for drop_key in [
+                    "preferredChildModelRef",
+                    "defaultPreferredChildModelRef",
+                    "preferredChildModel",
+                    "defaultPreferredChildModel",
+                ] {
+                    defaults.remove(drop_key);
+                }
+                changed = true;
+                break;
+            }
+        }
+        for key in ["allowedChildModelRefs", "defaultAllowedChildModelRefs"] {
+            let Some(Value::Array(refs)) = defaults.get(key).cloned() else {
+                continue;
+            };
+            let total = refs.len();
+            let kept: Vec<Value> = refs
+                .into_iter()
+                .filter(|entry| !entry.as_str().is_some_and(names_provider))
+                .collect();
+            if kept.len() == total {
+                continue;
+            }
+            if kept.is_empty() {
+                defaults.remove(key);
+            } else {
+                defaults.insert(key.to_string(), Value::Array(kept));
+            }
+            changed = true;
+        }
+        for key in [
+            "memoryGenerationModel",
+            "defaultMemoryGenerationModel",
+            "skillImprovementModel",
+            "defaultSkillImprovementModel",
+        ] {
+            if defaults
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(names_provider)
+            {
+                defaults.remove(key);
+                changed = true;
+            }
+        }
+        if let Some(sections) = defaults
+            .get_mut("providerOptions")
+            .and_then(Value::as_object_mut)
+            && sections.remove(provider).is_some()
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn inject_cwd(params: &mut Value, cwd: Option<String>) {
     if let (Some(c), Some(obj)) = (cwd, params.as_object_mut()) {
         obj.entry("cwd".to_string()).or_insert(Value::String(c));
@@ -17726,6 +17905,183 @@ pub(crate) fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_provider_summary(id: &str, configured: bool, model_id: &str) -> ProviderSummary {
+        ProviderSummary {
+            id: id.to_string(),
+            name: id.to_string(),
+            configured,
+            models: vec![ProviderModelSummary {
+                id: model_id.to_string(),
+                name: model_id.to_string(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A stored pick naming a provider the catalog reports as unusable (disconnected, credentials
+    /// removed) must not win, or the creation preflight aims at a provider that cannot start a
+    /// chat. While the catalog has not loaded there is nothing to check against, so the pick
+    /// stands; a sent thread always keeps the model that produced its history.
+    #[test]
+    fn a_draft_naming_a_disconnected_provider_falls_back_to_a_connected_one() {
+        let mut state = AppState::default();
+        let draft = ComposerDraft {
+            provider: Some("opencode-go".to_string()),
+            model: Some("glm-5.1".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            state.resolve_submission_model(None, Some(&draft), None),
+            Some(("opencode-go".to_string(), "glm-5.1".to_string()))
+        );
+
+        state.provider_catalog = vec![
+            test_provider_summary("opencode-go", false, "glm-5.1"),
+            test_provider_summary("google", true, "gemini-4-neon"),
+        ];
+        assert_eq!(
+            state.resolve_submission_model(None, Some(&draft), None),
+            Some(("google".to_string(), "gemini-4-neon".to_string()))
+        );
+
+        let sent_thread = ThreadRecord {
+            id: "t1".to_string(),
+            workspace_id: "w1".to_string(),
+            provider: Some("opencode-go".to_string()),
+            model: Some("glm-5.1".to_string()),
+            draft: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            state.resolve_submission_model(Some(&sent_thread), None, None),
+            Some(("opencode-go".to_string(), "glm-5.1".to_string()))
+        );
+    }
+
+    #[test]
+    fn purging_a_disconnected_provider_clears_drafts_defaults_and_unsent_threads() {
+        let mut state = AppState::default();
+        state.composer_drafts.insert(
+            "new:oneOff".to_string(),
+            ComposerDraft {
+                text: "keep me".to_string(),
+                provider: Some("opencode-go".to_string()),
+                model: Some("glm-5.1".to_string()),
+                ..Default::default()
+            },
+        );
+        state.composer_drafts.insert(
+            "thread:t1".to_string(),
+            ComposerDraft {
+                provider: Some("google".to_string()),
+                model: Some("gemini-4-neon".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let mut ws = WorkspaceRecord::new("w1", "Workspace", "/tmp/w1", 0);
+        ws.default_provider = Some("opencode-go".to_string());
+        ws.default_model = Some("glm-5.1".to_string());
+        ws.default_preferred_child_model = Some("glm-5.1".to_string());
+        ws.default_preferred_child_model_ref = Some("opencode-go:glm-5.1".to_string());
+        ws.default_allowed_child_model_refs = vec![
+            "opencode-go:glm-5.1".to_string(),
+            "google:gemini-4-neon".to_string(),
+        ];
+        ws.provider_options = Some(json!({
+            "opencode-go": { "reasoningEffort": "high" },
+            "google": { "thinkingConfig": { "thinkingLevel": "medium" } }
+        }));
+        ws.defaults = json!({
+            "provider": "opencode-go",
+            "model": "glm-5.1",
+            "memoryGenerationModel": "opencode-go:glm-5.1",
+            "skillImprovementModel": "google:gemini-4-neon",
+            "allowedChildModelRefs": ["opencode-go:glm-5.1", "google:gemini-4-neon"],
+            "providerOptions": { "opencode-go": { "reasoningEffort": "high" } }
+        });
+        state.workspaces.push(ws);
+
+        state.threads.push(ThreadRecord {
+            id: "draft-thread".to_string(),
+            workspace_id: "w1".to_string(),
+            draft: true,
+            provider: Some("opencode-go".to_string()),
+            model: Some("glm-5.1".to_string()),
+            ..Default::default()
+        });
+        state.threads.push(ThreadRecord {
+            id: "sent-thread".to_string(),
+            workspace_id: "w1".to_string(),
+            provider: Some("opencode-go".to_string()),
+            model: Some("glm-5.1".to_string()),
+            ..Default::default()
+        });
+        state
+            .default_model_by_provider
+            .insert("opencode-go".to_string(), "glm-5.1".to_string());
+
+        assert!(state.purge_provider_references("opencode-go"));
+
+        let landing = &state.composer_drafts["new:oneOff"];
+        assert_eq!(landing.text, "keep me");
+        assert!(landing.provider.is_none());
+        assert!(landing.model.is_none());
+        assert_eq!(
+            state.composer_drafts["thread:t1"].provider.as_deref(),
+            Some("google")
+        );
+
+        let ws = &state.workspaces[0];
+        assert!(ws.default_provider.is_none());
+        assert!(ws.default_model.is_none());
+        assert!(ws.default_preferred_child_model.is_none());
+        assert!(ws.default_preferred_child_model_ref.is_none());
+        assert_eq!(
+            ws.default_allowed_child_model_refs,
+            vec!["google:gemini-4-neon".to_string()]
+        );
+        assert!(
+            ws.provider_options
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|sections| !sections.contains_key("opencode-go"))
+        );
+        let defaults = ws.defaults.as_object().expect("defaults object");
+        assert!(!defaults.contains_key("provider"));
+        assert!(!defaults.contains_key("model"));
+        assert!(!defaults.contains_key("memoryGenerationModel"));
+        assert_eq!(
+            defaults["skillImprovementModel"],
+            json!("google:gemini-4-neon")
+        );
+        assert_eq!(
+            defaults["allowedChildModelRefs"],
+            json!(["google:gemini-4-neon"])
+        );
+        assert!(defaults["providerOptions"].get("opencode-go").is_none());
+
+        let draft_thread = state
+            .threads
+            .iter()
+            .find(|t| t.id == "draft-thread")
+            .expect("draft thread");
+        assert!(draft_thread.provider.is_none());
+        assert!(draft_thread.model.is_none());
+        let sent_thread = state
+            .threads
+            .iter()
+            .find(|t| t.id == "sent-thread")
+            .expect("sent thread");
+        assert_eq!(sent_thread.provider.as_deref(), Some("opencode-go"));
+
+        assert!(!state.default_model_by_provider.contains_key("opencode-go"));
+        assert!(!state.purge_provider_references("opencode-go"));
+    }
 
     #[test]
     fn opening_models_settings_without_workspaces_provisions_quick_chat_workspace() {

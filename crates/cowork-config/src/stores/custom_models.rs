@@ -259,6 +259,34 @@ pub async fn upsert_custom_model(
     .await
 }
 
+/// Drops every custom model saved for `provider`, so a disconnected provider's model ids
+/// cannot reappear in the catalog. Returns whether anything was removed.
+pub async fn remove_provider_custom_models(
+    paths: &AiCoworkerPaths,
+    provider: ProviderName,
+) -> Result<bool> {
+    let file_path = custom_model_store_path(paths);
+    let lock_root = file_lock_root_for_cowork_home(&paths.root_dir);
+
+    with_file_lock(
+        &file_path,
+        || async {
+            let mut store = read_custom_model_store_for_update_sync(paths)?;
+            if store.providers.remove(&provider).is_none() {
+                return Ok(false);
+            }
+            store.updated_at = Utc::now().to_rfc3339();
+            write_custom_model_store_sync(paths, &store)?;
+            Ok(true)
+        },
+        FileLockOptions {
+            lock_root: Some(lock_root),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 pub async fn delete_custom_model(
     paths: &AiCoworkerPaths,
     provider: ProviderName,

@@ -542,6 +542,122 @@ pub async fn persist_project_config_patch(
     Ok(())
 }
 
+/// Whether `<project_cowork_dir>/config.json` may be written as workspace-tier config: the
+/// same link/containment guard `persist_project_config_patch` applies, exposed for writers that
+/// rewrite the file outside the patch flow.
+pub fn workspace_config_path_is_confined(
+    project_cowork_dir: &Path,
+    user_cowork_dir: Option<&Path>,
+) -> bool {
+    is_workspace_cowork_path_confined(
+        project_cowork_dir,
+        &project_cowork_dir.join("config.json"),
+        user_cowork_dir,
+    )
+}
+
+/// Removes every reference to `provider` from the `config.json` in `config_dir`, so a
+/// disconnected provider cannot keep steering defaults: its `providerOptions` section, the
+/// default `provider`/`model` pair when it names the provider, and `provider:model` refs
+/// (`preferredChildModel(Ref)`, `allowedChildModelRefs`, `memoryGenerationModel`,
+/// `skillImprovementModel`). Keys are removed rather than blanked so the tier falls back to its
+/// parent. Returns whether the file changed.
+pub async fn purge_provider_config_refs(
+    config_dir: &Path,
+    provider: ProviderName,
+    lock_root: Option<PathBuf>,
+    private_mode: bool,
+) -> Result<bool> {
+    let config_path = config_dir.join("config.json");
+    let provider_id = provider.as_str();
+    let ref_prefix = format!("{provider_id}:");
+
+    with_file_lock(
+        &config_path,
+        || async {
+            let current = load_json_object_safe(&config_path)?;
+            let mut next = current.clone();
+
+            if next.get("provider").and_then(Value::as_str) == Some(provider_id) {
+                next.remove("provider");
+                next.remove("model");
+            }
+
+            let names_provider: Vec<&str> = [
+                "preferredChildModelRef",
+                "memoryGenerationModel",
+                "skillImprovementModel",
+            ]
+            .into_iter()
+            .filter(|key| {
+                next.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value.starts_with(ref_prefix.as_str()))
+            })
+            .collect();
+
+            if names_provider.contains(&"preferredChildModelRef") {
+                next.remove("preferredChildModelRef");
+                next.remove("preferredChildModel");
+            }
+            if let Some(Value::Array(refs)) = next.get("allowedChildModelRefs").cloned() {
+                let kept: Vec<Value> = refs
+                    .into_iter()
+                    .filter(|entry| {
+                        !entry
+                            .as_str()
+                            .is_some_and(|value| value.starts_with(ref_prefix.as_str()))
+                    })
+                    .collect();
+                if kept.is_empty() {
+                    next.remove("allowedChildModelRefs");
+                } else {
+                    next.insert("allowedChildModelRefs".to_string(), Value::Array(kept));
+                }
+            }
+            for key in ["memoryGenerationModel", "skillImprovementModel"] {
+                if names_provider.contains(&key) {
+                    next.remove(key);
+                }
+            }
+
+            let provider_options_emptied = match next.get_mut("providerOptions") {
+                Some(Value::Object(sections)) => {
+                    sections.remove(provider_id);
+                    sections.is_empty()
+                }
+                _ => false,
+            };
+            if provider_options_emptied {
+                next.remove("providerOptions");
+            }
+
+            if next == current {
+                return Ok(false);
+            }
+
+            let payload = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&Value::Object(next))
+                    .map_err(|e| ConfigError::Validation(e.to_string()))?
+            );
+            if private_mode {
+                ensure_private_dir_sync(config_dir)?;
+                write_text_file_atomic(&config_path, &payload, Some(0o600))?;
+                harden_private_file_sync(&config_path);
+            } else {
+                write_text_file_atomic(&config_path, &payload, None)?;
+            }
+            Ok(true)
+        },
+        FileLockOptions {
+            lock_root,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// Applies `patch` in-memory to an existing `AgentConfig` (`mergeConfigPatch` parity).
 pub fn merge_config_patch(config: &AgentConfig, patch: &ProjectConfigPatch) -> AgentConfig {
     let mut next = config.clone();

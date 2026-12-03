@@ -332,6 +332,44 @@ fn normalize_models(models: &[CachedModelDiscoveryModel]) -> Vec<CachedModelDisc
     out
 }
 
+/// Deletes every cached discovery result for `provider`: the unscoped file plus each scoped
+/// `<provider>-<sha256(scope)>.json` variant. Returns how many files were removed. A missing
+/// cache directory is not an error.
+pub fn clear_model_discovery_cache(
+    paths: &AiCoworkerPaths,
+    provider: ProviderName,
+) -> Result<usize> {
+    let dir = cache_dir(paths);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(0);
+    };
+    let exact = format!("{}.json", provider.as_str());
+    let scoped_prefix = format!("{}-", provider.as_str());
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let is_scoped = name
+            .strip_prefix(scoped_prefix.as_str())
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .is_some_and(|scope_hash| {
+                scope_hash.len() == 64
+                    && scope_hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+        if name != exact && !is_scoped {
+            continue;
+        }
+        if fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 pub fn read_model_discovery_cache_sync(
     paths: &AiCoworkerPaths,
     provider: ProviderName,

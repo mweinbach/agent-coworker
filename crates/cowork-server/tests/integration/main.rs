@@ -39,6 +39,7 @@ mod mcp_oauth_auth_result_events;
 mod memory_scopes_and_fork_guards;
 mod openai_continuation_rejection_e2e;
 mod persisted_sandbox_and_memory_gate;
+mod provider_logout_purges_state;
 mod provider_rpc_and_lmstudio;
 mod provider_set_config_method_guards;
 mod root_model_selection_workspace_persistence;

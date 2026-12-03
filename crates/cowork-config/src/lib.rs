@@ -66,7 +66,8 @@ pub use models::{
 };
 pub use patch_store::{
     EDITABLE_PROVIDER_OPTION_SECTIONS, ProjectConfigPatch, ToolCallingPatch, UserProfilePatch,
-    merge_config_patch, persist_project_config_patch,
+    merge_config_patch, persist_project_config_patch, purge_provider_config_refs,
+    workspace_config_path_is_confined,
 };
 pub use paths::{
     AiCoworkerPaths, CaseSensitivity, MEMORY_DB_FILE_NAME, PROTECTED_METADATA_DIR_NAMES,
@@ -92,14 +93,14 @@ pub use stores::{
     CustomModelEntry, CustomModelStore, DEFAULT_MODEL_DISCOVERY_CACHE_TTL_MS,
     ModelDiscoveryCacheFile, ModelDiscoveryResult, ModelDiscoverySource, ModelPreferenceEntry,
     ModelPreferenceUpdate, ModelPreferencesStore, StoredConnection, ToolApiKeys,
-    delete_custom_model, get_saved_provider_api_key, is_model_discovery_cache_fresh,
-    model_discovery_cache_path, normalize_custom_model_id, parse_connection_store_json,
-    read_connection_store, read_connection_store_for_update_sync, read_connection_store_sync,
-    read_custom_model_store, read_custom_model_store_sync, read_model_discovery_cache,
-    read_model_discovery_cache_sync, read_model_preferences_store,
-    read_model_preferences_store_sync, remove_provider_connection, reset_model_preferences,
-    save_provider_connection, set_model_preferences, upsert_custom_model, write_connection_store,
-    write_model_discovery_cache, write_model_preferences_store,
+    clear_model_discovery_cache, delete_custom_model, get_saved_provider_api_key,
+    is_model_discovery_cache_fresh, model_discovery_cache_path, normalize_custom_model_id,
+    parse_connection_store_json, read_connection_store, read_connection_store_for_update_sync,
+    read_connection_store_sync, read_custom_model_store, read_custom_model_store_sync,
+    read_model_discovery_cache, read_model_discovery_cache_sync, read_model_preferences_store,
+    read_model_preferences_store_sync, remove_provider_connection, remove_provider_custom_models,
+    reset_model_preferences, save_provider_connection, set_model_preferences, upsert_custom_model,
+    write_connection_store, write_model_discovery_cache, write_model_preferences_store,
 };
 
 /// Environment variable overriding the canonical `~/.cowork` home directory.

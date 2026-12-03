@@ -643,6 +643,22 @@ impl SessionDb {
         })
     }
 
+    /// Every distinct workspace directory that has at least one persisted thread, so a
+    /// workspace-wide change (such as disconnecting a provider) can reach each workspace's
+    /// `.cowork/config.json` even when that workspace has no live session.
+    pub fn list_workspace_directories(&self) -> Result<Vec<String>> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT working_directory FROM sessions
+                 WHERE working_directory IS NOT NULL AND working_directory != ''",
+            )?;
+            let dirs = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(dirs)
+        })
+    }
+
     pub fn get_session_working_directory(&self, session_id: &str) -> Result<Option<String>> {
         self.with_read_conn(|conn| {
             Ok(conn

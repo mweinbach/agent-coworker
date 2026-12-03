@@ -1533,7 +1533,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 open: true,
                 title: "Disconnect provider?",
                 description: format!(
-                    "Removes stored authentication credentials for {logout_id} in this workspace."
+                    "Removes the stored credentials for {logout_id}, along with its saved models and any workspace defaults that use it. Existing chats keep their history."
                 ),
                 confirm_label: "Disconnect",
                 danger: true,

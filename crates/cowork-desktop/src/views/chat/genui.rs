@@ -447,8 +447,10 @@ pub fn render_ui_spec(
             let mut content = col().w_full().gap(4.0).shrink();
             if let Some(title) = title {
                 content = content.child(
+                    // Same type as a card title: at least the body's size, so the heading does
+                    // not read smaller than the text under it.
                     text(title.to_string())
-                        .font(t.label)
+                        .font(t.title_sm)
                         .color(t.text_base)
                         .wrap(),
                 );

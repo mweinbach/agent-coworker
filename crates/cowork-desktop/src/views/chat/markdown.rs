@@ -827,30 +827,31 @@ fn desktop_markdown_with_depth(
             .iter()
             .any(|seg| matches!(seg, UiSegment::Block { .. }))
         {
-            let mut stack = col()
-                .key(format!("{key_prefix}:ui-root"))
-                .w_full()
-                .gap(if compact { 6.0 } else { 10.0 });
+            let mut stack = col().key(format!("{key_prefix}:ui-root")).w_full();
             let count = segments.len();
             for (idx, seg) in segments.into_iter().enumerate() {
                 let seg_key = format!("{key_prefix}:ui:{idx}");
                 match seg {
                     UiSegment::Markdown(md) => {
-                        stack = stack.child(desktop_markdown_with_depth(
-                            k,
-                            t,
-                            &md,
-                            &seg_key,
-                            compact,
-                            streaming && idx + 1 == count,
-                            reduce_motion,
-                            workspace_id,
-                            workspace_path,
-                            citations,
-                            external_cache.clone(),
-                            hooks.clone(),
-                            genui::MAX_GENUI_RECURSION_DEPTH,
-                        ));
+                        let gap = segment_gap(idx, Some(&md), compact);
+                        stack = stack.child(
+                            desktop_markdown_with_depth(
+                                k,
+                                t,
+                                &md,
+                                &seg_key,
+                                compact,
+                                streaming && idx + 1 == count,
+                                reduce_motion,
+                                workspace_id,
+                                workspace_path,
+                                citations,
+                                external_cache.clone(),
+                                hooks.clone(),
+                                genui::MAX_GENUI_RECURSION_DEPTH,
+                            )
+                            .mt(gap),
+                        );
                     }
                     UiSegment::Block { body, complete } => {
                         let el = if !complete {
@@ -898,7 +899,7 @@ fn desktop_markdown_with_depth(
                                 ),
                             }
                         };
-                        stack = stack.child(el);
+                        stack = stack.child(el.mt(segment_gap(idx, None, compact)));
                     }
                 }
             }
@@ -922,10 +923,7 @@ fn desktop_markdown_with_depth(
         )
     };
     if let Some(segments) = visualization::split(src, streaming) {
-        let mut stack = col()
-            .key(format!("{key_prefix}:visualizations"))
-            .w_full()
-            .gap(if compact { 6.0 } else { 10.0 });
+        let mut stack = col().key(format!("{key_prefix}:visualizations")).w_full();
         let count = segments.len();
         for (idx, segment) in segments.into_iter().enumerate() {
             let key = format!("{key_prefix}:viz:{idx}");
@@ -935,7 +933,8 @@ fn desktop_markdown_with_depth(
                     &key,
                     streaming && idx + 1 == count,
                     external_cache.clone(),
-                ),
+                )
+                .mt(segment_gap(idx, Some(md), compact)),
                 Segment::Reference(id) => visualization::embed_with_cache(
                     k,
                     t,
@@ -944,12 +943,44 @@ fn desktop_markdown_with_depth(
                     workspace_path,
                     external_cache.as_deref(),
                 )
-                .key(key),
+                .key(key)
+                .mt(segment_gap(idx, None, compact)),
             });
         }
         return stack;
     }
     render_body(src, key_prefix, streaming, external_cache)
+}
+
+/// Space above segment `idx` of a Markdown answer split around GenUI blocks or visualization
+/// embeds. Each Markdown segment renders as its own document, which drops a leading heading's top
+/// margin; without restoring it, a heading after a card sits as close to the card as to its own
+/// content. Values match rune-kit's default heading margins (28 / 24 / 20 above H1 / H2 / H3+).
+fn segment_gap(idx: usize, md: Option<&str>, compact: bool) -> f32 {
+    if idx == 0 {
+        return 0.0;
+    }
+    match md.and_then(leading_heading_level) {
+        Some(1) => 28.0,
+        Some(2) => 24.0,
+        Some(_) => 20.0,
+        None if compact => 6.0,
+        None => 10.0,
+    }
+}
+
+/// The level of an ATX heading (`# ` to `###### `) on the first non-blank line, if any.
+fn leading_heading_level(md: &str) -> Option<u8> {
+    let line = md.lines().find(|l| !l.trim().is_empty())?;
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let level = rest.bytes().take_while(|&b| b == b'#').count();
+    let after = &rest[level..];
+    ((1..=6).contains(&level) && (after.is_empty() || after.starts_with([' ', '\t'])))
+        .then_some(level as u8)
 }
 
 #[allow(clippy::too_many_arguments)]

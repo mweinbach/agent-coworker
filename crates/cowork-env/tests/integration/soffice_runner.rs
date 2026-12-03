@@ -1,7 +1,8 @@
 // The sandboxed runner tests drive `#!/bin/bash` soffice/pdftoppm fixtures and POSIX process
 // groups, so they are Unix-only; argument validation is portable and runs everywhere.
+use std::collections::HashMap;
 #[cfg(unix)]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]

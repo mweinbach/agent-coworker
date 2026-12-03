@@ -8,10 +8,13 @@ use std::time::Duration;
 use cowork_config::canonicalize_sync;
 #[cfg(unix)]
 use cowork_env::{
-    PreparedRuntime, RuntimePaths, ShellEnvOptions, ShellExecutionOptions, UvEnvironmentPaths,
-    build_canonical_shell_env, execute_non_login_shell,
+    PreparedRuntime, RuntimePaths, ShellExecutionOptions, UvEnvironmentPaths,
+    execute_non_login_shell,
 };
-use cowork_env::{build_non_login_shell_plan, redact_env_for_diagnostics, redact_secrets};
+use cowork_env::{
+    ShellEnvOptions, build_canonical_shell_env, build_non_login_shell_plan,
+    redact_env_for_diagnostics, redact_secrets,
+};
 #[cfg(unix)]
 use cowork_sandbox::{SandboxPolicy, SandboxRunner, scratch_roots, with_tmp_scratch};
 #[cfg(unix)]

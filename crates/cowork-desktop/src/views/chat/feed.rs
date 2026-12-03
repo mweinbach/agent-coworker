@@ -597,9 +597,7 @@ fn estimate_virtual_row_height(
                 _ => 56.0,
             },
             ChatRenderItem::ActivityGroup(group) => {
-                let default_open =
-                    group.is_live || group.has_pending_approval || group.error_count > 0;
-                if ui.is_activity_expanded(&group.id, default_open) {
+                if ui.is_activity_expanded(&group.id, group.default_open()) {
                     (64.0 + (group.nodes.len() as f32) * 38.0).clamp(96.0, 360.0)
                 } else {
                     36.0

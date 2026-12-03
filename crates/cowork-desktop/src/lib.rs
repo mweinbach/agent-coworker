@@ -1058,6 +1058,12 @@ fn start_demo_live_turn(state: &mut AppState, open_agent: bool) {
     }
     rt.streaming = true;
     rt.sync_item_revs();
+    // A live group starts shut, so open this one by hand to keep the snapshot showing the
+    // running card rather than its summary line.
+    state
+        .chat_ui
+        .expanded_activity_groups
+        .insert("activity-tool-agent-live-0".to_string(), true);
     if open_agent {
         state.dispatch(Action::Chat(actions::ChatAction::OpenAgentViewer {
             agent_id: "sub-shell-1".to_string(),

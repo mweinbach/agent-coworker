@@ -107,8 +107,9 @@ fn node_memo_version(
 }
 
 /// Renders one activity group: its summary line and, while open, the trace card of its notes
-/// and steps. A live group leads with the working dots and opens by default, as do groups
-/// with a pending approval or a failed step.
+/// and steps. Every group starts shut, including a live one leading with the working dots, so a
+/// turn that is searching or thinking reads as one quiet line until it is opened by hand; only
+/// groups with a pending approval or a failed step open on their own.
 pub fn build_activity_group_card(
     s: &AppState,
     k: &Kit,
@@ -116,8 +117,9 @@ pub fn build_activity_group_card(
     group: &ActivityGroup<'_>,
     ctx: &ActivityCardContext<'_>,
 ) -> El {
-    let default_open = group.is_live || group.has_pending_approval || group.error_count > 0;
-    let expanded = s.chat_ui.is_activity_expanded(&group.id, default_open);
+    let expanded = s
+        .chat_ui
+        .is_activity_expanded(&group.id, group.default_open());
 
     let mut card = col()
         .key(format!("group:{}", group.id))

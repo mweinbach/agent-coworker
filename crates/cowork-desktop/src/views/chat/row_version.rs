@@ -399,8 +399,7 @@ pub fn group_has_active_diff_state(
     if ui.tool_diff_states.is_empty() {
         return false;
     }
-    let default_open = group.is_live || group.has_pending_approval || group.error_count > 0;
-    if !ui.is_activity_expanded(&group.id, default_open) {
+    if !ui.is_activity_expanded(&group.id, group.default_open()) {
         return false;
     }
     group

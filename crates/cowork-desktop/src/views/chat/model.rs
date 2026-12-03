@@ -284,6 +284,15 @@ pub struct ActivityGroup<'a> {
     pub summary_label: String,
 }
 
+impl ActivityGroup<'_> {
+    /// Whether the group's card opens without an explicit user toggle. A live group — the turn
+    /// still searching, thinking or running tools — stays shut so a working turn reads as one
+    /// quiet line; only a group that needs attention opens on its own.
+    pub fn default_open(&self) -> bool {
+        self.has_pending_approval || self.error_count > 0
+    }
+}
+
 fn is_activity_core_item(item: &FeedItem) -> bool {
     matches!(item, FeedItem::Reasoning { .. } | FeedItem::Tool { .. })
 }

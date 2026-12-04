@@ -2162,3 +2162,74 @@ fn mcp_server_config_edit_preserves_non_editor_base_fields() {
     assert_eq!(built["auth"]["clientId"], json!("cid-123"));
     assert_eq!(built["auth"]["scope"], json!("repo read:org"));
 }
+
+#[test]
+fn desktop_settings_switches_toggle_and_rerender_on_click() {
+    fn render_desktop_settings(s: &AppState, cx: &mut rune::Cx<AppState>) -> rune::El {
+        let (kit, _) = crate::theme::build_kit_with_accent(
+            false,
+            false,
+            false,
+            s.desktop_settings.accent_palette,
+        );
+        crate::views::settings::view(s, cx, &kit).content
+    }
+
+    let mut state = AppState {
+        scene_mode: true,
+        ..Default::default()
+    };
+    state.desktop_settings.reduce_motion = true;
+    state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+        SettingsPageId::Desktop,
+    ))));
+
+    let mut rt = rune::Runtime::new(
+        state,
+        render_desktop_settings,
+        (1280.0, 1600.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let switches: Vec<(String, [f32; 4])> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.role == "switch")
+        .map(|e| {
+            let label = e.label.unwrap_or_default();
+            assert!(
+                !label.trim().is_empty(),
+                "every Desktop settings switch must expose a non-empty a11y label"
+            );
+            (label, e.rect)
+        })
+        .collect();
+    assert!(
+        !switches.is_empty(),
+        "Settings -> Desktop must render at least one interactive switch"
+    );
+
+    for (label, rect) in switches {
+        let before: Vec<([f32; 4], [f32; 4])> =
+            rt.instances.iter().map(|i| (i.rect, i.fill)).collect();
+        let cx = rect[0] + rect[2] * 0.5;
+        let cy = rect[1] + rect[3] * 0.5;
+
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        let after_first: Vec<([f32; 4], [f32; 4])> =
+            rt.instances.iter().map(|i| (i.rect, i.fill)).collect();
+        assert_ne!(
+            before, after_first,
+            "clicking Desktop settings switch `{label}` must update rendered output (check action wiring and memo hash)"
+        );
+
+        // Restore original state so subsequent switches click at their expected positions.
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+    }
+}

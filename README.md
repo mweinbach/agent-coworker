@@ -96,13 +96,13 @@ External services are contacted only through the providers, tools, MCP servers, 
 Prerequisites:
 
 - [Rust](https://rustup.rs) (`rustc` / `cargo`, edition 2024) — sufficient to build and launch the native desktop app, CLI REPL, and `cowork-server` with no JavaScript install
-- [Bun](https://bun.sh) — optional for native startup; required for Expo mobile, packaging scripts, protocol/docs checks, and TypeScript client/black-box tests
+- [Bun](https://bun.sh) — optional for native startup; required for packaging scripts, protocol/docs checks, and TypeScript client/black-box tests
 
 ```bash
 git clone https://github.com/mweinbach/agent-coworker
 cd agent-coworker
 
-# Optional (mobile, packaging scripts, TS tests, docs checks):
+# Optional (packaging scripts, TS tests, docs checks):
 bun install
 ```
 

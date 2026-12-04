@@ -13,7 +13,7 @@ Packaged releases must be safe by default. A public build may contain public pro
 
 ## Build And Runtime Environment
 
-Safe public values may be supplied at build time for Electron main/preload:
+Safe public values may be supplied at build time for the packaged native desktop binary:
 
 | Variable | Safe for public build? | Notes |
 | --- | --- | --- |

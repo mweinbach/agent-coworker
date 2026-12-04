@@ -2,6 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  jsonRpcControlRequestSchemas,
+  jsonRpcControlResultSchemas,
+} from "../src/shared/jsonrpcControlSchemas";
 
 /**
  * Executable architecture, config, and dependency invariants that replace prose rules
@@ -220,5 +224,54 @@ describe("repository architecture and config invariants", () => {
     ]) {
       expect(biomeRaw).not.toContain(deadRule);
     }
+  });
+
+  test("TS control request and result schemas match canonical additionalProperties: false strictness", () => {
+    const reqKeys = Object.keys(jsonRpcControlRequestSchemas).sort();
+    const resKeys = Object.keys(jsonRpcControlResultSchemas).sort();
+    expect(reqKeys).toEqual(resKeys);
+
+    const canonical = JSON.parse(
+      fs.readFileSync(
+        path.join(REPO_ROOT, "crates/cowork-protocol/src/ws_jsonrpc_schema.json"),
+        "utf8",
+      ),
+    ) as {
+      properties: {
+        requests: { properties: Record<string, { additionalProperties?: unknown }> };
+      };
+    };
+
+    const nonStrict: string[] = [];
+    for (const [method, schema] of Object.entries(jsonRpcControlRequestSchemas)) {
+      const canonicalReq = canonical.properties.requests.properties[method];
+      if (canonicalReq?.additionalProperties === false) {
+        const parsed = schema.safeParse({ __repoInvariantUnknownField: true });
+        if (parsed.success) {
+          nonStrict.push(method);
+        }
+      }
+    }
+    expect(nonStrict).toEqual([]);
+  });
+
+  test("pruned unstructured agent prose and dead skill trees stay removed", () => {
+    for (const removedPath of [
+      "agent_docs",
+      ".agents/skills",
+      ".claude/skills",
+      "skills-lock.json",
+      ".opencode",
+      "docs/ui-foundation-plan.md",
+      "docs/desktop-design-system.md",
+      "docs/harness/slo.md",
+      "prompts/system-models/.research",
+    ]) {
+      expect(fs.existsSync(path.join(REPO_ROOT, removedPath))).toBe(false);
+    }
+    const portPlans = trackedFilesUnder(["crates"]).filter(
+      (f) => path.basename(f) === "PORT_PLAN.md",
+    );
+    expect(portPlans).toEqual([]);
   });
 });

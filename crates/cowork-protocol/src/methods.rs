@@ -11,7 +11,7 @@ use serde_json::Value;
 /// Canonical minified JSON Schema bundle for the Cowork WebSocket JSON-RPC-lite wire protocol.
 const CANONICAL_WS_JSONRPC_SCHEMA_JSON: &str = include_str!("ws_jsonrpc_schema.json");
 
-/// All 121 client-to-server JSON-RPC-lite request/handshake methods across the 17 protocol namespaces.
+/// Client-to-server JSON-RPC-lite request/handshake methods across the protocol namespaces.
 pub const REQUEST_METHODS: &[&str] = &[
     "initialize",
     "initialized",
@@ -136,7 +136,7 @@ pub const REQUEST_METHODS: &[&str] = &[
     "cowork/workspace/bootstrap",
 ];
 
-/// All 120 server-to-client JSON-RPC-lite result schemas (every request method except `initialized`).
+/// Server-to-client JSON-RPC-lite result schemas (every request method except `initialized`).
 pub const RESULT_METHODS: &[&str] = &[
     "initialize",
     "ping",
@@ -260,7 +260,7 @@ pub const RESULT_METHODS: &[&str] = &[
     "cowork/workspace/bootstrap",
 ];
 
-/// All 30 server-to-client JSON-RPC-lite notification methods.
+/// Server-to-client JSON-RPC-lite notification methods.
 pub const NOTIFICATION_METHODS: &[&str] = &[
     "thread/started",
     "thread/closed",
@@ -294,7 +294,7 @@ pub const NOTIFICATION_METHODS: &[&str] = &[
     "cowork/workspace/fileChanged",
 ];
 
-/// All 2 server-to-client interactive JSON-RPC-lite request methods (`id` + `method`).
+/// Server-to-client interactive JSON-RPC-lite request methods (`id` + `method`).
 pub const SERVER_REQUEST_METHODS: &[&str] = &[
     "item/tool/requestUserInput",
     "item/commandExecution/requestApproval",

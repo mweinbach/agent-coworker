@@ -863,3 +863,60 @@ fn thread_list_rejects_zero_limit_and_section_upsert_rejects_oversized_position(
     .unwrap();
     assert_eq!(ok_pos.position, Some(9_007_199_254_740_991));
 }
+
+#[test]
+fn methods_registry_doc_comments_do_not_hardcode_counts() {
+    let methods_rs = include_str!("../src/methods.rs");
+    for (idx, line) in methods_rs.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("/// All ") {
+            let starts_with_digit = rest.chars().next().is_some_and(|c| c.is_ascii_digit());
+            assert!(
+                !starts_with_digit,
+                "methods.rs:{} hardcodes a method count (`{trimmed}`), which rots whenever methods change",
+                idx + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn schemars_min_length_fields_have_serde_deserializer() {
+    let schemas_rs = include_str!("../src/schemas.rs");
+    let lines: Vec<&str> = schemas_rs.lines().collect();
+    let mut violations = Vec::new();
+    let mut attr_start: Option<usize> = None;
+    let mut paren_depth: i32 = 0;
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if paren_depth > 0 || trimmed.starts_with("#[") {
+            if attr_start.is_none() {
+                attr_start = Some(idx);
+            }
+            for ch in trimmed.chars() {
+                match ch {
+                    '(' | '[' => paren_depth += 1,
+                    ')' | ']' => paren_depth = (paren_depth - 1).max(0),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with("pub ")
+            && let Some(start) = attr_start
+        {
+            let attrs = lines[start..idx].join("\n");
+            if attrs.contains("length(min =") && !attrs.contains("deserialize_with") {
+                violations.push(format!("schemas.rs:{}: {}", idx + 1, trimmed));
+            }
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with("//") {
+            attr_start = None;
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "schemars `length(min = ...)` only affects JSON Schema; add `#[serde(deserialize_with = ...)]` so Rust enforces non-empty strings too:\n{}",
+        violations.join("\n")
+    );
+}

@@ -37,7 +37,7 @@ Compile the server to a standalone binary and ship it alongside your app. This i
 ```bash
 bun run build:server-binary
 # Output: dist/cowork-server (or dist/cowork-server.exe on Windows)
-# Also copies: dist/prompts/, dist/config/, dist/docs/
+# Also copies: dist/prompts/, dist/config/, dist/skills/, dist/workflows/
 
 # Cross-compile a native Windows ARM64 executable from another supported host:
 bun run build:server-binary -- \
@@ -46,7 +46,7 @@ bun run build:server-binary -- \
   --outfile dist/cowork-server-windows-arm64/cowork-server.exe
 ```
 
-The build script (`scripts/build_cowork_server_binary.ts`) compiles the native Rust `cowork-server` release binary via `cargo build --release --locked -p cowork-server` across macOS, Windows, and Linux x64/ARM64 targets and copies the required resource directories (`prompts/`, `config/`, `docs/`, `skills/`) next to the binary. Every target, including Windows ARM64, receives a native Rust executable; no Bun or Node runtime is needed on target machines. Use `--platform` / `--arch` or `COWORK_BUILD_PLATFORM` / `COWORK_BUILD_ARCH` to select a target triple.
+The build script (`scripts/build_cowork_server_binary.ts`) compiles the native Rust `cowork-server` release binary via `cargo build --release --locked -p cowork-server` across macOS, Windows, and Linux x64/ARM64 targets and copies the required resource directories (`prompts/`, `config/`, `skills/`, `workflows/`) next to the binary. Every target, including Windows ARM64, receives a native Rust executable; no Bun or Node runtime is needed on target machines. Use `--platform` / `--arch` or `COWORK_BUILD_PLATFORM` / `COWORK_BUILD_ARCH` to select a target triple.
 
 **Spawn as a subprocess:**
 

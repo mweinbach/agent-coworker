@@ -87,8 +87,6 @@ src/
   session/              # Client usage/pricing helpers
   shared/               # Shared client/UI schemas and stream projection
   utils/                # Shared path and type utilities
-apps/
-  mobile/               # Optional Expo mobile app (React Native)
 packages/
   harness/              # Developer harness, docs checks and provider spec generation
 config/
@@ -98,7 +96,7 @@ skills/                 # Built-in skills (memories, task, workflow)
 prompts/                # System prompts, sub-agent prompts, command templates
 scripts/                # Runtime packaging, bridge upgrade, and release build helpers
 docs/                   # Architecture docs, protocol spec, harness docs
-test/                   # TypeScript client, mobile, packaging, and black-box server tests (*.test.ts)
+test/                   # TypeScript client, packaging, and black-box server tests (*.test.ts)
 ```
 
 ## Configuration
@@ -193,9 +191,7 @@ Credentials are stored separately from server configs:
 
 ## Testing
 
-Rust crate unit and integration tests (including the native Rune desktop app in `crates/cowork-desktop/`) run via **Cargo**, while TypeScript client, mobile, packaging, and black-box server integration tests use **Bun's test runner** (`test/`).
-
-The full TypeScript suite exercises the installed Expo Router and native UI modules. Install both root and mobile dependencies using the Getting Started commands before running it.
+Rust crate unit and integration tests (including the native Rune desktop app in `crates/cowork-desktop/`) run via **Cargo**, while TypeScript client, packaging, and black-box server integration tests use **Bun's test runner** (`test/`).
 
 ```bash
 cargo test --workspace          # Run all Rust workspace tests (including cowork-desktop)
@@ -203,10 +199,7 @@ bun run test                    # Run all TypeScript + black-box integration tes
 bun run test -- test/rust-server.http-and-rpc.integration.test.ts # Run a specific test file
 ```
 
-The full runner keeps each test file in a fresh process. Backend tests skip the
-React/jsdom bootstrap; mobile UI tests keep it. Root tests that exercise
-UI code must include `mobile` or `desktop` in their path or use `.test.tsx`.
-Ad hoc runs with paths or filters retain the complete bootstrap.
+The project runner (`bun run test`) executes each test file in a fresh process.
 
 Key testing patterns:
 - **Deterministic local mocks** -- Rust provider/harness/server tests use local mock HTTP/SSE/stdio servers; black-box TypeScript integration tests spawn isolated `cowork-server` instances via `test/helpers/rustServerHarness.ts`.

@@ -237,4 +237,4 @@ with the runtime condition it misses; do not add generic comments merely to sile
 - [`docs/harness/index.md`](docs/harness/index.md) -- Harness docs map
 - [`docs/session-storage-architecture.md`](docs/session-storage-architecture.md) -- Session persistence design
 - [`crates/cowork-desktop/README.md`](crates/cowork-desktop/README.md) -- Native Rune desktop app quickstart, headless scenes, and module ownership
-- [`AGENTS.md`](AGENTS.md) -- Agent onboarding doc; index of `agent_docs/` task-specific guides
+- [`AGENTS.md`](AGENTS.md) -- Repository build and verification commands

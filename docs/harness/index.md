@@ -19,7 +19,6 @@ Project Task mode is also distinct from the legacy per-session harness context. 
 - `reliability.md`: product reliability guarantees, failure boundaries, recovery invariants, and regression coverage.
 - `ux-reliability-map.md`: bidirectional user-journey ownership, client-visible truth, and regression responsibilities.
 - `context.md`: harness context schema and WebSocket interaction flow.
-- `slo.md`: historical SLO doc status (query/SLO protocol paths are removed).
 - `runbook.md`: operator guide for running harness scenarios and viewing artifacts.
 - `tool-calling.md`: native Rust provider transports, Codex hybrid ownership, cross-platform `cowork-js-vm` (psychoscript + `oxc`) `codeMode`, and `deferredToolSearch`.
 

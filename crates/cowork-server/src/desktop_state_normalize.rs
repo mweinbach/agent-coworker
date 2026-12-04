@@ -688,4 +688,93 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn normalize_state_preserves_desktop_settings_and_workspace_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("project");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let raw = json!({
+            "version": 2,
+            "developerMode": true,
+            "showHiddenFiles": true,
+            "perWorkspaceSettings": true,
+            "desktopSettings": {
+                "theme": "dark",
+                "accentPalette": "ochre-amber",
+                "motionStyle": "standard",
+                "reducedTransparency": true,
+                "highContrast": true,
+                "reduceMotion": true,
+                "injectContext": false,
+                "showMenuBar": false,
+                "quickChat": {
+                    "iconEnabled": false,
+                    "shortcutEnabled": true,
+                    "shortcutAccelerator": "Ctrl+Shift+K"
+                },
+                "archivedChatsAutoDeleteDays": 30,
+                "sidebarSectionOrder": ["workspaces", "pinned", "chats"]
+            },
+            "privacyTelemetrySettings": {
+                "crashReportsEnabled": true,
+                "productAnalyticsEnabled": false
+            },
+            "providerUiState": {
+                "lmstudio": { "hiddenModels": ["qwen/qwen3-8b"] }
+            },
+            "workspaces": [
+                {
+                    "id": "ws-1",
+                    "name": "Proj",
+                    "path": ws_dir.to_string_lossy(),
+                    "workspaceKind": "project",
+                    "archived": true,
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "lastOpenedAt": "2026-01-02T00:00:00.000Z",
+                    "yolo": true,
+                    "defaultEnableMcp": false,
+                    "defaultProvider": "anthropic",
+                    "defaultModel": "claude-sonnet-4-6",
+                    "defaultPreferredChildModel": "claude-haiku-4-5",
+                    "defaultChildModelRoutingMode": "cross-provider-allowlist",
+                    "defaultPreferredChildModelRef": "anthropic:claude-haiku-4-5",
+                    "defaultAllowedChildModelRefs": ["anthropic:claude-haiku-4-5"],
+                    "providerOptions": { "openai": { "serviceTier": "priority" } },
+                    "userName": "Tester",
+                    "userProfile": { "work": "Systems" }
+                }
+            ],
+            "threads": []
+        });
+        let normalized = normalize_state(&raw, tmp.path());
+        assert_eq!(normalized["desktopSettings"]["theme"], "dark");
+        assert_eq!(
+            normalized["desktopSettings"]["accentPalette"],
+            "ochre-amber"
+        );
+        assert_eq!(normalized["desktopSettings"]["motionStyle"], "standard");
+        assert_eq!(normalized["desktopSettings"]["showMenuBar"], false);
+        assert_eq!(
+            normalized["desktopSettings"]["quickChat"]["shortcutAccelerator"],
+            "Ctrl+Shift+K"
+        );
+        assert_eq!(
+            normalized["privacyTelemetrySettings"]["crashReportsEnabled"],
+            true
+        );
+        assert_eq!(
+            normalized["providerUiState"]["lmstudio"]["hiddenModels"],
+            json!(["qwen/qwen3-8b"])
+        );
+        let ws = &normalized["workspaces"][0];
+        assert_eq!(ws["archived"], true);
+        assert_eq!(ws["yolo"], true);
+        assert_eq!(ws["defaultEnableMcp"], false);
+        assert_eq!(ws["defaultProvider"], "anthropic");
+        assert_eq!(ws["defaultModel"], "claude-sonnet-4-6");
+        assert_eq!(ws["defaultPreferredChildModel"], "claude-haiku-4-5");
+        assert_eq!(ws["userName"], "Tester");
+        assert_eq!(ws["userProfile"]["work"], "Systems");
+    }
 }

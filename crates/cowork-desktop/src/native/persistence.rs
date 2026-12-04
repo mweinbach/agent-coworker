@@ -5430,4 +5430,149 @@ mod tests {
         assert!(!dst.join("loop").exists());
         assert!(!dst.join("ext.jsonl").exists());
     }
+
+    /// Compile-time exhaustive round-trip guard for `DesktopSettings` and `WorkspaceRecord`.
+    ///
+    /// Both structs are constructed WITHOUT `..Default::default()` and with non-default values
+    /// for every field so adding a new field fails compilation until wired here and fails at
+    /// runtime if persistence sanitization drops it on save/load.
+    #[test]
+    fn exhaustive_desktop_settings_and_workspace_record_roundtrip() {
+        let tmp = tempdir().unwrap();
+        let workspace_dir = tmp.path().join("exhaustive-proj");
+        fs::create_dir_all(&workspace_dir).unwrap();
+        let service = PersistenceService::new(tmp.path().join("Cowork"), None, true, None);
+
+        let settings = DesktopSettings {
+            theme: ThemePreference::Dark,
+            accent_palette: AccentPalette::OchreAmber,
+            motion_style: MotionStyle::Standard,
+            reduced_transparency: true,
+            high_contrast: true,
+            reduce_motion: true,
+            inject_context: false,
+            developer_mode: true,
+            show_hidden_files: true,
+            per_workspace_settings: true,
+            quick_chat_icon_enabled: false,
+            quick_chat_shortcut_enabled: false,
+            quick_chat_shortcut: "Ctrl+Shift+K".to_string(),
+            show_menu_bar: false,
+            archived_chats_auto_delete_days: 30,
+            sidebar_section_order: vec![
+                SidebarSectionKey::Workspaces,
+                SidebarSectionKey::Pinned,
+                SidebarSectionKey::Chats,
+            ],
+            privacy_telemetry: PrivacyTelemetrySettings {
+                crash_reports_enabled: true,
+                product_analytics_enabled: true,
+                ai_trace_telemetry_enabled: true,
+                ai_trace_payloads_enabled: true,
+                diagnostics_upload_enabled: true,
+                cloud_sync_enabled: true,
+            },
+            lmstudio_hidden_models: vec!["qwen/qwen3-8b".to_string(), "llama-3".to_string()],
+        };
+        assert_ne!(settings, DesktopSettings::default());
+
+        let ws = WorkspaceRecord {
+            id: "ws-exhaustive".to_string(),
+            name: "Exhaustive Workspace".to_string(),
+            path: workspace_dir.to_string_lossy().into_owned(),
+            one_off_chat: false,
+            archived: true,
+            created_at: 1_700_000_000_000,
+            last_opened_at: 1_700_000_123_000,
+            yolo: true,
+            default_provider: Some("anthropic".to_string()),
+            default_model: Some("claude-sonnet-4-6".to_string()),
+            default_preferred_child_model: Some("claude-haiku-4-5".to_string()),
+            default_child_model_routing_mode: Some("cross-provider-allowlist".to_string()),
+            default_preferred_child_model_ref: Some("anthropic:claude-haiku-4-5".to_string()),
+            default_allowed_child_model_refs: vec![
+                "anthropic:claude-haiku-4-5".to_string(),
+                "openai:gpt-5.4-mini".to_string(),
+            ],
+            default_enable_mcp: false,
+            provider_options: Some(json!({
+                "openai": { "serviceTier": "priority" },
+            })),
+            user_name: Some("Roundtrip Tester".to_string()),
+            user_profile: Some(json!({
+                "work": "Compiler engineering",
+                "instructions": "Be terse",
+                "details": "Rust workspace",
+            })),
+            defaults: json!({
+                "defaultAdvancedMemory": true,
+                "defaultToolOutputOverflowChars": 40960,
+                "defaultWorkflowMaxConcurrentAgents": 6,
+                "lmStudioEnabled": true,
+                "reasoningEffort": "high",
+            }),
+        };
+
+        let snapshot = PersistedDesktopState {
+            settings: settings.clone(),
+            workspaces: vec![ws.clone()],
+            ..PersistedDesktopState::default()
+        };
+
+        service.merge_and_save_core_snapshot(&snapshot).unwrap();
+        let reloaded = service.load_core_state().unwrap();
+
+        assert_eq!(reloaded.settings, settings);
+        assert_eq!(reloaded.workspaces.len(), 1);
+        let reloaded_ws = &reloaded.workspaces[0];
+        assert_eq!(reloaded_ws.id, ws.id);
+        assert_eq!(reloaded_ws.name, ws.name);
+        assert_eq!(reloaded_ws.one_off_chat, ws.one_off_chat);
+        assert_eq!(reloaded_ws.archived, ws.archived);
+        assert_eq!(reloaded_ws.created_at, ws.created_at);
+        assert_eq!(reloaded_ws.last_opened_at, ws.last_opened_at);
+        assert_eq!(reloaded_ws.yolo, ws.yolo);
+        assert_eq!(reloaded_ws.default_provider, ws.default_provider);
+        assert_eq!(reloaded_ws.default_model, ws.default_model);
+        assert_eq!(
+            reloaded_ws.default_preferred_child_model,
+            ws.default_preferred_child_model
+        );
+        assert_eq!(
+            reloaded_ws.default_child_model_routing_mode,
+            ws.default_child_model_routing_mode
+        );
+        assert_eq!(
+            reloaded_ws.default_preferred_child_model_ref,
+            ws.default_preferred_child_model_ref
+        );
+        assert_eq!(
+            reloaded_ws.default_allowed_child_model_refs,
+            ws.default_allowed_child_model_refs
+        );
+        assert_eq!(reloaded_ws.default_enable_mcp, ws.default_enable_mcp);
+        assert_eq!(reloaded_ws.provider_options, ws.provider_options);
+        assert_eq!(reloaded_ws.user_name, ws.user_name);
+        assert_eq!(reloaded_ws.user_profile, ws.user_profile);
+        assert_eq!(
+            reloaded_ws.defaults["defaultAdvancedMemory"],
+            ws.defaults["defaultAdvancedMemory"]
+        );
+        assert_eq!(
+            reloaded_ws.defaults["defaultToolOutputOverflowChars"],
+            ws.defaults["defaultToolOutputOverflowChars"]
+        );
+        assert_eq!(
+            reloaded_ws.defaults["defaultWorkflowMaxConcurrentAgents"],
+            ws.defaults["defaultWorkflowMaxConcurrentAgents"]
+        );
+        assert_eq!(
+            reloaded_ws.defaults["lmStudioEnabled"],
+            ws.defaults["lmStudioEnabled"]
+        );
+        assert_eq!(
+            reloaded_ws.defaults["reasoningEffort"],
+            ws.defaults["reasoningEffort"]
+        );
+    }
 }

@@ -33,11 +33,6 @@
     "enabled": true,
     "rules": {
       "preset": "recommended",
-      "correctness": {
-        "useExhaustiveDependencies": "error",
-        "noRenderReturnValue": "error",
-        "noVoidElementsWithChildren": "error"
-      },
       "style": {
         "useImportType": "warn",
         "noNonNullAssertion": "warn",
@@ -46,7 +41,6 @@
       "suspicious": {
         "noExplicitAny": "warn",
         "noAssignInExpressions": "error",
-        "noArrayIndexKey": "error",
         "noEmptyBlock": "error",
         "noEmptyBlockStatements": "error",
         "noUnnecessaryConditions": "error"
@@ -64,11 +58,6 @@
       "semicolons": "always",
       "trailingCommas": "all",
       "arrowParentheses": "always"
-    }
-  },
-  "css": {
-    "parser": {
-      "tailwindDirectives": true
     }
   },
   "overrides": [

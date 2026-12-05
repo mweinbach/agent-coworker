@@ -626,7 +626,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     /// A network or device target must be refused from its text alone: canonicalizing it is
     /// what contacts the server. The platform is passed in so the Windows rule runs everywhere.
     #[test]
@@ -681,6 +680,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_safe_local_path_blocks_symlink_escape_and_non_image_target() {
         let dir = tempfile::tempdir().expect("tempdir");

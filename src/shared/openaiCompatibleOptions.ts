@@ -4,15 +4,20 @@ import {
   isGoogleThinkingLevel,
 } from "./googleThinking";
 
-export { GOOGLE_THINKING_LEVEL_VALUES } from "./googleThinking";
-
-export const OPENAI_COMPATIBLE_PROVIDER_NAMES = ["openai", "codex-cli"] as const;
-export type OpenAiCompatibleProviderName = (typeof OPENAI_COMPATIBLE_PROVIDER_NAMES)[number];
 const EDITABLE_PROVIDER_OPTIONS_PROVIDER_NAMES = [
   "openai",
   "codex-cli",
   "google",
+  "anthropic",
+  "bedrock",
   "lmstudio",
+  "together",
+  "fireworks",
+  "firepass",
+  "opencode-go",
+  "opencode-zen",
+  "claude-sdk",
+  "antigravity-acp",
 ] as const;
 
 // Canonical effort ladder shared by OpenAI-compatible providers and Codex.
@@ -31,20 +36,6 @@ export const OPENAI_REASONING_EFFORT_VALUES = [
 ] as const;
 export type OpenAiReasoningEffort = (typeof OPENAI_REASONING_EFFORT_VALUES)[number];
 
-/**
- * Effort values every OpenAI-compatible model is assumed to accept when it
- * does not declare `supportedReasoningEfforts`. "light" and "max" are opt-in:
- * a model (or live discovery) must advertise them explicitly.
- */
-export const DEFAULT_OPENAI_REASONING_EFFORT_VALUES = [
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-] as const satisfies readonly OpenAiReasoningEffort[];
-
 export const CATALOG_REASONING_EFFORT_VALUES = [
   "none",
   GOOGLE_DYNAMIC_REASONING_EFFORT,
@@ -56,16 +47,15 @@ export const CATALOG_REASONING_EFFORT_VALUES = [
   "xhigh",
   "max",
 ] as const;
-export type CatalogReasoningEffort = (typeof CATALOG_REASONING_EFFORT_VALUES)[number];
 
 export const OPENAI_REASONING_SUMMARY_VALUES = ["auto", "concise", "detailed"] as const;
-export type OpenAiReasoningSummary = (typeof OPENAI_REASONING_SUMMARY_VALUES)[number];
+type OpenAiReasoningSummary = (typeof OPENAI_REASONING_SUMMARY_VALUES)[number];
 
 export const OPENAI_TEXT_VERBOSITY_VALUES = ["low", "medium", "high"] as const;
-export type OpenAiTextVerbosity = (typeof OPENAI_TEXT_VERBOSITY_VALUES)[number];
+type OpenAiTextVerbosity = (typeof OPENAI_TEXT_VERBOSITY_VALUES)[number];
 
 export const CODEX_WEB_SEARCH_MODE_VALUES = ["disabled", "cached", "live"] as const;
-export type CodexWebSearchMode = (typeof CODEX_WEB_SEARCH_MODE_VALUES)[number];
+type CodexWebSearchMode = (typeof CODEX_WEB_SEARCH_MODE_VALUES)[number];
 
 export const LOCAL_WEB_SEARCH_PROVIDER_VALUES = ["exa", "parallel"] as const;
 export type LocalWebSearchProvider = (typeof LOCAL_WEB_SEARCH_PROVIDER_VALUES)[number];
@@ -92,7 +82,7 @@ type CodexWebSearchOptions = {
   location?: CodexWebSearchLocation;
 };
 
-export type OpenAiCompatibleProviderOptions = {
+type OpenAiCompatibleProviderOptions = {
   reasoningEffort?: OpenAiReasoningEffort;
   reasoningSummary?: OpenAiReasoningSummary;
   textVerbosity?: OpenAiTextVerbosity;
@@ -100,7 +90,7 @@ export type OpenAiCompatibleProviderOptions = {
 
 type OpenAiProviderOptions = OpenAiCompatibleProviderOptions;
 
-export type CodexCliProviderOptions = OpenAiCompatibleProviderOptions & {
+type CodexCliProviderOptions = OpenAiCompatibleProviderOptions & {
   webSearchBackend?: CodexWebSearchBackend;
   webSearchFallbackBackend?: LocalWebSearchProvider;
   webSearchMode?: CodexWebSearchMode;
@@ -112,14 +102,54 @@ type LmStudioProviderOptions = {
   contextLength?: number;
   autoLoad?: boolean;
   reloadOnContextMismatch?: boolean;
+  reasoningEffort?: OpenAiReasoningEffort;
+};
+
+type AnthropicThinkingOptions = {
+  type?: "adaptive" | "enabled" | "disabled";
+  budgetTokens?: number;
+};
+
+type AnthropicProviderOptions = {
+  effort?: OpenAiReasoningEffort;
+  reasoningEffort?: OpenAiReasoningEffort;
+  thinking?: AnthropicThinkingOptions;
+};
+
+type ReasoningEffortProviderOptions = {
+  reasoningEffort?: OpenAiReasoningEffort;
+  effort?: OpenAiReasoningEffort;
 };
 
 type GoogleThinkingConfig = {
   thinkingLevel?: GoogleThinkingLevel;
 };
 
-export type GoogleProviderOptions = {
+type GoogleNativeFileSearchOptions = {
+  enabled?: boolean;
+  storeNames?: string[];
+  fileSearchStoreNames?: string[];
+  topK?: number;
+  metadataFilter?: string;
+};
+
+type GoogleNativeMapsOptions = {
+  enabled?: boolean;
+  enableWidget?: boolean;
+  latitude?: number;
+  longitude?: number;
+};
+
+// The editable, client-visible Google options. Remote MCP servers (`nativeMcpServer(s)`) are not
+// part of it: they carry an endpoint, headers and a credential, so the server honors them only
+// from the user config or built-in defaults and never reports them.
+type GoogleProviderOptions = {
   nativeWebSearch?: boolean;
+  nativeImageSearch?: boolean;
+  nativeWebSearchTypes?: Array<"web_search" | "image_search">;
+  nativeUrlContext?: boolean;
+  nativeFileSearch?: GoogleNativeFileSearchOptions | string[];
+  nativeGoogleMaps?: boolean | GoogleNativeMapsOptions;
   thinkingConfig?: GoogleThinkingConfig;
   responseFormat?: unknown;
   responseMimeType?: string;
@@ -129,31 +159,26 @@ export type OpenAiCompatibleProviderOptionsByProvider = Partial<{
   openai: OpenAiProviderOptions;
   "codex-cli": CodexCliProviderOptions;
   google: GoogleProviderOptions;
+  anthropic: AnthropicProviderOptions;
+  bedrock: ReasoningEffortProviderOptions;
   lmstudio: LmStudioProviderOptions;
+  together: ReasoningEffortProviderOptions;
+  fireworks: ReasoningEffortProviderOptions;
+  firepass: ReasoningEffortProviderOptions;
+  "opencode-go": ReasoningEffortProviderOptions;
+  "opencode-zen": ReasoningEffortProviderOptions;
+  "claude-sdk": ReasoningEffortProviderOptions;
+  "antigravity-acp": ReasoningEffortProviderOptions;
 }>;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isOpenAiCompatibleProviderName(value: unknown): value is OpenAiCompatibleProviderName {
-  return (
-    typeof value === "string" &&
-    (OPENAI_COMPATIBLE_PROVIDER_NAMES as readonly string[]).includes(value)
-  );
-}
-
-export function isOpenAiReasoningEffort(value: unknown): value is OpenAiReasoningEffort {
+function isOpenAiReasoningEffort(value: unknown): value is OpenAiReasoningEffort {
   return (
     typeof value === "string" &&
     (OPENAI_REASONING_EFFORT_VALUES as readonly string[]).includes(value)
-  );
-}
-
-function isCatalogReasoningEffort(value: unknown): value is CatalogReasoningEffort {
-  return (
-    typeof value === "string" &&
-    (CATALOG_REASONING_EFFORT_VALUES as readonly string[]).includes(value)
   );
 }
 
@@ -329,12 +354,64 @@ function pickLmStudioProviderOptionsSection(value: unknown): LmStudioProviderOpt
   if (reloadOnContextMismatch !== undefined) {
     next.reloadOnContextMismatch = reloadOnContextMismatch;
   }
+  if (isOpenAiReasoningEffort(value.reasoningEffort)) {
+    next.reasoningEffort = value.reasoningEffort;
+  }
 
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function pickAnthropicProviderOptionsSection(value: unknown): AnthropicProviderOptions | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const next: AnthropicProviderOptions = {};
+  if (isOpenAiReasoningEffort(value.effort)) {
+    next.effort = value.effort;
+  }
+  if (isOpenAiReasoningEffort(value.reasoningEffort)) {
+    next.reasoningEffort = value.reasoningEffort;
+  }
+  if (isPlainObject(value.thinking)) {
+    const t: AnthropicThinkingOptions = {};
+    if (
+      value.thinking.type === "adaptive" ||
+      value.thinking.type === "enabled" ||
+      value.thinking.type === "disabled"
+    ) {
+      t.type = value.thinking.type;
+    }
+    const budget = pickPositiveInteger(value.thinking.budgetTokens);
+    if (budget !== undefined) {
+      t.budgetTokens = budget;
+    }
+    if (Object.keys(t).length > 0) {
+      next.thinking = t;
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function pickReasoningEffortProviderOptionsSection(
+  value: unknown,
+): ReasoningEffortProviderOptions | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const next: ReasoningEffortProviderOptions = {};
+  if (isOpenAiReasoningEffort(value.reasoningEffort)) {
+    next.reasoningEffort = value.reasoningEffort;
+  }
+  if (isOpenAiReasoningEffort(value.effort)) {
+    next.effort = value.effort;
+  }
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
 function pickGoogleThinkingConfig(value: unknown): GoogleThinkingConfig | undefined {
   if (!isPlainObject(value)) return undefined;
+  if (
+    typeof value.thinkingLevel === "string" &&
+    value.thinkingLevel.trim().toLowerCase() === GOOGLE_DYNAMIC_REASONING_EFFORT
+  ) {
+    return {};
+  }
 
   const next: GoogleThinkingConfig = {};
   if (isGoogleThinkingLevel(value.thinkingLevel)) {
@@ -348,6 +425,48 @@ function pickGoogleThinkingConfig(value: unknown): GoogleThinkingConfig | undefi
   return Object.keys(value).length === 0 ? {} : undefined;
 }
 
+function pickNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function pickGoogleNativeFileSearch(
+  value: unknown,
+): GoogleNativeFileSearchOptions | string[] | undefined {
+  if (Array.isArray(value)) {
+    const stores = pickStringArray(value);
+    return stores && stores.length > 0 ? stores : undefined;
+  }
+  if (!isPlainObject(value)) return undefined;
+  const next: GoogleNativeFileSearchOptions = {};
+  const enabled = pickBoolean(value.enabled);
+  if (enabled !== undefined) next.enabled = enabled;
+  const storeNames = pickStringArray(value.storeNames);
+  if (storeNames && storeNames.length > 0) next.storeNames = storeNames;
+  const wireStoreNames = pickStringArray(value.fileSearchStoreNames);
+  if (wireStoreNames && wireStoreNames.length > 0) next.fileSearchStoreNames = wireStoreNames;
+  const topK = pickPositiveInteger(value.topK);
+  if (topK !== undefined) next.topK = topK;
+  const metadataFilter = pickTrimmedString(value.metadataFilter);
+  if (metadataFilter) next.metadataFilter = metadataFilter;
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function pickGoogleNativeMaps(value: unknown): boolean | GoogleNativeMapsOptions | undefined {
+  const enabled = pickBoolean(value);
+  if (enabled !== undefined) return enabled;
+  if (!isPlainObject(value)) return undefined;
+  const next: GoogleNativeMapsOptions = {};
+  const objectEnabled = pickBoolean(value.enabled);
+  if (objectEnabled !== undefined) next.enabled = objectEnabled;
+  const enableWidget = pickBoolean(value.enableWidget);
+  if (enableWidget !== undefined) next.enableWidget = enableWidget;
+  const latitude = pickNumber(value.latitude);
+  if (latitude !== undefined) next.latitude = latitude;
+  const longitude = pickNumber(value.longitude);
+  if (longitude !== undefined) next.longitude = longitude;
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
 function pickGoogleProviderOptionsSection(value: unknown): GoogleProviderOptions | undefined {
   if (!isPlainObject(value)) return undefined;
 
@@ -355,6 +474,31 @@ function pickGoogleProviderOptionsSection(value: unknown): GoogleProviderOptions
   const nativeWebSearch = pickBoolean(value.nativeWebSearch);
   if (nativeWebSearch !== undefined) {
     next.nativeWebSearch = nativeWebSearch;
+  }
+  const nativeImageSearch = pickBoolean(value.nativeImageSearch);
+  if (nativeImageSearch !== undefined) {
+    next.nativeImageSearch = nativeImageSearch;
+  }
+  if (Array.isArray(value.nativeWebSearchTypes)) {
+    const types = value.nativeWebSearchTypes.filter(
+      (entry): entry is "web_search" | "image_search" =>
+        entry === "web_search" || entry === "image_search",
+    );
+    if (types.length > 0) {
+      next.nativeWebSearchTypes = types;
+    }
+  }
+  const nativeUrlContext = pickBoolean(value.nativeUrlContext);
+  if (nativeUrlContext !== undefined) {
+    next.nativeUrlContext = nativeUrlContext;
+  }
+  const nativeFileSearch = pickGoogleNativeFileSearch(value.nativeFileSearch);
+  if (nativeFileSearch !== undefined) {
+    next.nativeFileSearch = nativeFileSearch;
+  }
+  const nativeGoogleMaps = pickGoogleNativeMaps(value.nativeGoogleMaps);
+  if (nativeGoogleMaps !== undefined) {
+    next.nativeGoogleMaps = nativeGoogleMaps;
   }
   const thinkingConfig = pickGoogleThinkingConfig(value.thinkingConfig);
   if (thinkingConfig) {
@@ -389,9 +533,28 @@ export function pickEditableOpenAiCompatibleProviderOptions(
   if (google) {
     out.google = google;
   }
+  const anthropic = pickAnthropicProviderOptionsSection(providerOptions.anthropic);
+  if (anthropic) {
+    out.anthropic = anthropic;
+  }
   const lmstudio = pickLmStudioProviderOptionsSection(providerOptions.lmstudio);
   if (lmstudio) {
     out.lmstudio = lmstudio;
+  }
+  for (const provider of [
+    "bedrock",
+    "together",
+    "fireworks",
+    "firepass",
+    "opencode-go",
+    "opencode-zen",
+    "claude-sdk",
+    "antigravity-acp",
+  ] as const) {
+    const picked = pickReasoningEffortProviderOptionsSection(providerOptions[provider]);
+    if (picked) {
+      out[provider] = picked;
+    }
   }
 
   return Object.keys(out).length > 0 ? out : undefined;
@@ -460,7 +623,11 @@ export function mergeEditableOpenAiCompatibleProviderOptions(
           ? pickOpenAiCompatibleProviderOptionsSection(sectionPatch)
           : provider === "google"
             ? pickGoogleProviderOptionsSection(sectionPatch)
-            : pickLmStudioProviderOptionsSection(sectionPatch);
+            : provider === "anthropic"
+              ? pickAnthropicProviderOptionsSection(sectionPatch)
+              : provider === "lmstudio"
+                ? pickLmStudioProviderOptionsSection(sectionPatch)
+                : pickReasoningEffortProviderOptionsSection(sectionPatch);
     if (!cleanedPatch) continue;
 
     const currentSection = isPlainObject(current[provider]) ? { ...current[provider] } : {};

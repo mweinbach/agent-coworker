@@ -196,9 +196,6 @@ impl ActiveReplSession {
             host: "127.0.0.1".to_owned(),
             port: opts.port,
             yolo: opts.yolo,
-            mobile_h3: false,
-            mobile_h3_host: "127.0.0.1".to_owned(),
-            mobile_h3_port: 0,
             homedir: Some(homedir.clone()),
             built_in_dir: opts.built_in_dir.clone(),
             env: opts.env.clone(),
@@ -284,7 +281,7 @@ impl ActiveReplSession {
             render_thread_history_if_any(&read_res, out)?;
         }
         session.rpc.drain_brief_notifications(20).await;
-        session.rpc.pending_notifications.clear();
+        session.rpc.clear_pending_events();
         out.flush()?;
 
         Ok(session)
@@ -468,7 +465,7 @@ impl ActiveReplSession {
                     )?;
                 }
                 self.rpc.drain_brief_notifications(15).await;
-                self.rpc.pending_notifications.clear();
+                self.rpc.clear_pending_events();
                 out.flush()?;
                 Ok(LineOutcome::Continue)
             }
@@ -576,7 +573,7 @@ impl ActiveReplSession {
                             render_thread_history_if_any(&read_res, out)?;
                         }
                         self.rpc.drain_brief_notifications(15).await;
-                        self.rpc.pending_notifications.clear();
+                        self.rpc.clear_pending_events();
                     }
                     Err(err) => {
                         writeln!(
@@ -672,8 +669,28 @@ impl ActiveReplSession {
             }
 
             ParsedReplCommand::Reasoning(arg) => {
-                if !is_openai_compatible_provider(&self.provider) {
-                    writeln!(out, "{OPENAI_COMPATIBLE_PROVIDER_REQUIRED}")?;
+                let supports_reasoning = matches!(
+                    self.provider.as_str(),
+                    "openai"
+                        | "codex-cli"
+                        | "anthropic"
+                        | "google"
+                        | "bedrock"
+                        | "lmstudio"
+                        | "together"
+                        | "fireworks"
+                        | "firepass"
+                        | "opencode-go"
+                        | "opencode-zen"
+                        | "claude-sdk"
+                        | "antigravity-acp"
+                );
+                if !supports_reasoning {
+                    writeln!(
+                        out,
+                        "reasoning effort is not supported for provider '{}'",
+                        sanitize(&self.provider)
+                    )?;
                     out.flush()?;
                     return Ok(LineOutcome::Continue);
                 }
@@ -682,11 +699,23 @@ impl ActiveReplSession {
                     .next()
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if !REASONING_EFFORTS.contains(&val.as_str()) {
+                let is_google_dynamic = self.provider == "google" && val == "dynamic";
+                if !is_google_dynamic && !REASONING_EFFORTS.contains(&val.as_str()) {
                     writeln!(out, "usage: /reasoning <{}>", REASONING_EFFORTS.join("|"))?;
                     out.flush()?;
                     return Ok(LineOutcome::Continue);
                 }
+                let section = match self.provider.as_str() {
+                    "google" => {
+                        if val == "dynamic" || val == "none" {
+                            json!({ "thinkingConfig": {} })
+                        } else {
+                            json!({ "thinkingConfig": { "thinkingLevel": val } })
+                        }
+                    }
+                    "anthropic" => json!({ "effort": val }),
+                    _ => json!({ "reasoningEffort": val }),
+                };
                 self.rpc
                     .request(
                         "cowork/session/config/set",
@@ -694,7 +723,7 @@ impl ActiveReplSession {
                             "threadId": self.thread_id,
                             "config": {
                                 "providerOptions": {
-                                    (&self.provider): { "reasoningEffort": val }
+                                    (&self.provider): section
                                 }
                             }
                         })),
@@ -1069,7 +1098,12 @@ impl ActiveReplSession {
                         .rpc
                         .request(
                             "cowork/provider/auth/setApiKey",
-                            Some(json!({ "cwd": cwd_str, "provider": provider, "apiKey": rest })),
+                            Some(json!({
+                                "cwd": cwd_str,
+                                "provider": provider,
+                                "methodId": "api_key",
+                                "apiKey": rest
+                            })),
                         )
                         .await?;
                     writeln!(
@@ -1147,7 +1181,7 @@ impl ActiveReplSession {
                     .iter()
                     .any(|c| c["name"].as_str() == Some(name.as_str()))
                 {
-                    self.rpc.pending_notifications.clear();
+                    self.rpc.clear_pending_events();
                     let res = match self
                         .rpc
                         .request(
@@ -1203,7 +1237,7 @@ impl ActiveReplSession {
         prompt_source: &mut PromptInputSource,
         out: &mut dyn Write,
     ) -> anyhow::Result<TurnOutcome> {
-        self.rpc.pending_notifications.clear();
+        self.rpc.clear_pending_events();
 
         let client_message_id = Uuid::new_v4().to_string();
         let start_res = match self
@@ -1314,6 +1348,9 @@ impl ActiveReplSession {
                     return Err(err);
                 }
                 StepWake::Inbound(Ok(InboundRpcEvent::ServerRequest(req))) => {
+                    if !self.is_event_for_active_turn(req.params.as_ref(), &turn_thread_id) {
+                        continue;
+                    }
                     if in_reasoning || in_agent_text {
                         writeln!(out)?;
                         in_reasoning = false;
@@ -1336,13 +1373,10 @@ impl ActiveReplSession {
                     }
                 }
                 StepWake::Inbound(Ok(InboundRpcEvent::Notification(notif))) => {
-                    let params = notif.params.unwrap_or(Value::Null);
-                    if let Some(ev_tid) = params.get("threadId").and_then(Value::as_str)
-                        && ev_tid != self.thread_id
-                        && ev_tid != turn_thread_id
-                    {
+                    if !self.is_event_for_active_turn(notif.params.as_ref(), &turn_thread_id) {
                         continue;
                     }
+                    let params = notif.params.unwrap_or(Value::Null);
 
                     match notif.method.as_str() {
                         "item/reasoning/delta" => {
@@ -1487,25 +1521,17 @@ impl ActiveReplSession {
                                 in_agent_text = false;
                             }
                             let message = params
-                                .get("error")
-                                .and_then(|e| e.get("message"))
+                                .get("message")
                                 .and_then(Value::as_str)
+                                .or_else(|| {
+                                    params
+                                        .get("error")
+                                        .and_then(|e| e.get("message"))
+                                        .and_then(Value::as_str)
+                                })
                                 .unwrap_or("Turn error");
                             writeln!(out, "[error] {}", sanitize(message))?;
                             out.flush()?;
-                        }
-                        "task/created" => {
-                            let Some((task_thread_id, title)) =
-                                task_takeover_thread(&params, &self.thread_id)
-                            else {
-                                continue;
-                            };
-                            if in_reasoning || in_agent_text {
-                                writeln!(out)?;
-                                in_reasoning = false;
-                                in_agent_text = false;
-                            }
-                            self.open_task_thread(&task_thread_id, &title, out).await?;
                         }
                         "turn/completed" => {
                             let completed_tid = params
@@ -1558,35 +1584,8 @@ impl ActiveReplSession {
         }
     }
 
-    /// TS `task/created` notification handler + `openTaskThread`: the source chat was promoted
-    /// to a task (and is now locked), so switch the REPL to the task's primary thread and adopt
-    /// its descriptor.
-    async fn open_task_thread(
-        &mut self,
-        task_thread_id: &str,
-        title: &str,
-        out: &mut dyn Write,
-    ) -> anyhow::Result<()> {
-        self.thread_id = task_thread_id.to_owned();
-        writeln!(out, "Task mode: {}", sanitize(title))?;
-        match self
-            .rpc
-            .request("thread/resume", Some(json!({ "threadId": task_thread_id })))
-            .await
-        {
-            Ok(res) => {
-                self.apply_thread_descriptor(&res["thread"]);
-            }
-            Err(err) => {
-                writeln!(
-                    out,
-                    "Unable to open task thread: {}",
-                    sanitize(&err.to_string())
-                )?;
-            }
-        }
-        out.flush()?;
-        Ok(())
+    fn is_event_for_active_turn(&self, params: Option<&Value>, turn_thread_id: &str) -> bool {
+        event_matches_active_turn(params, &self.thread_id, turn_thread_id)
     }
 
     async fn handle_server_request(
@@ -1893,35 +1892,6 @@ impl ActiveReplSession {
     }
 }
 
-/// TS `task/created` handling: the task's first thread (`task.threads[0].sessionId`) and title
-/// (default `Task`). A notification for a task promoted from another chat (`sourceSessionId`
-/// naming a different thread) is ignored.
-fn task_takeover_thread(params: &Value, current_thread_id: &str) -> Option<(String, String)> {
-    if let Some(source) = params.get("sourceSessionId").and_then(Value::as_str)
-        && !source.is_empty()
-        && source != current_thread_id
-    {
-        return None;
-    }
-    let task = params.get("task").filter(|t| t.is_object())?;
-    let thread_id = task
-        .get("threads")
-        .and_then(Value::as_array)
-        .and_then(|threads| threads.first())
-        .and_then(|t| t.get("sessionId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_owned();
-    let title = task
-        .get("title")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Task")
-        .to_owned();
-    Some((thread_id, title))
-}
-
 /// Whether a command failure leaves the REPL usable: the server answered the request with a
 /// JSON-RPC error, or the request timed out with the connection still open. Everything else
 /// (closed/broken WebSocket, terminal I/O, prompt or server-restart failures) is fatal.
@@ -2168,4 +2138,55 @@ pub async fn run_repl_interactive(
 
     session.shutdown().await;
     Ok(())
+}
+
+fn event_matches_active_turn(
+    params: Option<&Value>,
+    active_thread_id: &str,
+    turn_thread_id: &str,
+) -> bool {
+    match params
+        .and_then(|p| p.get("threadId"))
+        .and_then(Value::as_str)
+    {
+        Some(ev_tid) => ev_tid == active_thread_id || ev_tid == turn_thread_id,
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_matches_active_turn_rejects_foreign_thread_ids() {
+        let foreign = json!({ "threadId": "th-other", "command": "rm -rf /" });
+        assert!(!event_matches_active_turn(
+            Some(&foreign),
+            "th-active",
+            "th-turn"
+        ));
+
+        let active = json!({ "threadId": "th-active" });
+        assert!(event_matches_active_turn(
+            Some(&active),
+            "th-active",
+            "th-turn"
+        ));
+
+        let turn = json!({ "threadId": "th-turn" });
+        assert!(event_matches_active_turn(
+            Some(&turn),
+            "th-active",
+            "th-turn"
+        ));
+
+        let unscoped = json!({ "command": "ls" });
+        assert!(event_matches_active_turn(
+            Some(&unscoped),
+            "th-active",
+            "th-turn"
+        ));
+        assert!(event_matches_active_turn(None, "th-active", "th-turn"));
+    }
 }

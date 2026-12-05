@@ -53,9 +53,8 @@ use crate::jsonrpc_turn::{
 use crate::registry::{LiveSession, ServerRuntimeState, overlay_session_provider_options};
 
 /// Points a turn's tool env (`HOME`, `COWORK_HOME_OVERRIDE`) at the user home. Both name the
-/// home, not the Cowork dir: consumers such as Windows sandbox detection
-/// (`windows_sandbox_home`) and `resolve_home_dir` append `.cowork` themselves, so passing
-/// `~/.cowork` would make Bash look for sandbox setup under `~/.cowork/.cowork`.
+/// home, not the Cowork dir: consumers such as `windows_sandbox_home` and `resolve_home_dir`
+/// append `.cowork` themselves, so passing `~/.cowork` would resolve `~/.cowork/.cowork`.
 pub(crate) fn insert_tool_home_env(env: &mut HashMap<String, String>, homedir: &Path) {
     let home = homedir.to_string_lossy().into_owned();
     env.insert("HOME".to_owned(), home.clone());
@@ -289,17 +288,45 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             }
             merged_provider_opts.insert(provider_key, Value::Object(section));
         }
-        if let Some(ref effort) = input.reasoning_effort
-            && matches!(
-                input.provider,
-                ProviderName::Openai | ProviderName::CodexCli
-            )
-        {
+        if let Some(ref effort) = input.reasoning_effort {
             let sub = merged_provider_opts
                 .entry(input.provider.as_str().to_owned())
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(sub_map) = sub.as_object_mut() {
-                sub_map.insert("reasoningEffort".to_owned(), Value::String(effort.clone()));
+                match input.provider {
+                    ProviderName::Google => {
+                        let tc = sub_map
+                            .entry("thinkingConfig".to_owned())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(tc_map) = tc.as_object_mut() {
+                            if effort.eq_ignore_ascii_case("dynamic") {
+                                tc_map.remove("thinkingLevel");
+                            } else {
+                                tc_map.insert(
+                                    "thinkingLevel".to_owned(),
+                                    Value::String(effort.clone()),
+                                );
+                            }
+                        }
+                    }
+                    ProviderName::Anthropic => {
+                        sub_map.insert("effort".to_owned(), Value::String(effort.clone()));
+                    }
+                    ProviderName::Openai
+                    | ProviderName::CodexCli
+                    | ProviderName::ClaudeSdk
+                    | ProviderName::AntigravityAcp
+                    | ProviderName::Bedrock
+                    | ProviderName::Lmstudio
+                    | ProviderName::Fireworks
+                    | ProviderName::Firepass
+                    | ProviderName::Together
+                    | ProviderName::OpencodeGo
+                    | ProviderName::OpencodeZen => {
+                        sub_map.insert("reasoningEffort".to_owned(), Value::String(effort.clone()));
+                    }
+                    _ => {}
+                }
             }
         }
         // The merged options are the parent's (workspace + session override), so routing a
@@ -339,7 +366,11 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
         let mut lmstudio_prepare = None;
         let base_url = match input.provider {
             ProviderName::Lmstudio => {
-                let lms = resolve_lmstudio_options(&runtime.env, Some(&merged_provider_opts), None);
+                let lms = resolve_lmstudio_options(
+                    &runtime.env,
+                    Some(&merged_provider_opts),
+                    api_key.as_deref(),
+                );
                 let url = lms.inference_base_url.clone();
                 lmstudio_prepare = Some(lms);
                 Some(url)
@@ -349,8 +380,15 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             }
         };
 
-        let mut available_skills = discover_skills_for_config(&agent_cfg);
-        if let Some(ref allow_skills) = input.allowed_skill_names {
+        let all_discovered_skills = discover_skills_for_config(&agent_cfg);
+        let read_roots = crate::jsonrpc_turn::tool_read_roots(
+            &runtime.built_in_dir,
+            &paths.root_dir,
+            &runtime.homedir,
+            &all_discovered_skills,
+        );
+        let mut available_skills = all_discovered_skills;
+        if let Some(allow_skills) = &input.allowed_skill_names {
             available_skills.retain(|name, _| allow_skills.contains(name));
         }
 
@@ -544,29 +582,7 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
         let mut tool_env = runtime.effective_tool_env();
         insert_tool_home_env(&mut tool_env, &runtime.homedir);
 
-        let rt_for_child_lock = Arc::clone(&runtime);
-        let parent_sid_for_lock = input.parent_session_id.clone();
-        let child_aid_for_lock = input.agent_id.clone();
-        let child_before_tool: cowork_tools::BeforeToolInvocationHook =
-            Arc::new(move |tool_name: &str| {
-                if let Some(lock) = rt_for_child_lock
-                    .get_session_task_lock(&child_aid_for_lock)
-                    .or_else(|| rt_for_child_lock.get_session_task_lock(&parent_sid_for_lock))
-                {
-                    return Err(crate::task_routes::format_tool_task_lock_error(
-                        tool_name, &lock,
-                    ));
-                }
-                Ok(())
-            });
-
         let bundled_skills_dir = runtime.built_in_dir.join("skills");
-        let read_roots = crate::jsonrpc_turn::tool_read_roots(
-            &runtime.built_in_dir,
-            &paths.root_dir,
-            &runtime.homedir,
-            &cowork_tools::discover_skills_for_config(&agent_cfg),
-        );
         let mut tool_ctx = ToolExecutionContext {
             session_id: input.agent_id.clone(),
             session_kind: SessionKind::Agent,
@@ -592,12 +608,10 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             approval_handler: parent_approval,
             thread_control: None,
             agent_control: None,
-            task_bridge: None,
             cost_tracker_bridge: None,
             on_workflow_progress: None,
-            in_task_context: false,
             stop_after_step: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            before_tool_invocation: Some(child_before_tool),
+            before_tool_invocation: None,
             agent_config: Some(Arc::new(agent_cfg)),
             mcp_tool_cache: Some(Arc::clone(&runtime.mcp_tool_cache)),
             can_ask_user: false,
@@ -610,6 +624,7 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             on_todos_updated: None,
             cancel_rx: None,
             dns_override_for_tests: None,
+            mcp_sampler: None,
         };
 
         // Install cancellation before the Codex bridge clones `tool_ctx`, so Stop reaches
@@ -751,14 +766,18 @@ impl ServerRuntimeState {
     }
 
     pub(crate) fn subscribe_workspace_control(self: &Arc<Self>, connection_id: &str, cwd: &Path) {
-        if !self.is_workspace_control_events_allowed(connection_id) {
-            return;
+        if !self.is_connection_closed(connection_id) {
+            let key = cwd.to_string_lossy().into_owned();
+            self.workspace_subscribers
+                .entry(key.clone())
+                .or_default()
+                .insert(connection_id.to_owned());
+            if self.is_connection_closed(connection_id)
+                && let Some(mut subs) = self.workspace_subscribers.get_mut(&key)
+            {
+                subs.remove(connection_id);
+            }
         }
-        let key = cwd.to_string_lossy().into_owned();
-        self.workspace_subscribers
-            .entry(key)
-            .or_default()
-            .insert(connection_id.to_owned());
         if let Some(bus) = self.ensure_skill_mutation_bus() {
             bus.watch_workspace(cwd);
         }
@@ -769,14 +788,18 @@ impl ServerRuntimeState {
         connection_id: &str,
         cwd: &Path,
     ) {
-        if !self.is_workspace_control_events_allowed(connection_id) {
-            return;
+        if !self.is_connection_closed(connection_id) {
+            let key = cwd.to_string_lossy().into_owned();
+            self.workspace_subscribers
+                .entry(key.clone())
+                .or_default()
+                .insert(connection_id.to_owned());
+            if self.is_connection_closed(connection_id)
+                && let Some(mut subs) = self.workspace_subscribers.get_mut(&key)
+            {
+                subs.remove(connection_id);
+            }
         }
-        let key = cwd.to_string_lossy().into_owned();
-        self.workspace_subscribers
-            .entry(key)
-            .or_default()
-            .insert(connection_id.to_owned());
         if let Some(ref existing) = *self.skill_mutation_bus.lock() {
             let bus = Arc::clone(existing);
             let cwd_owned = cwd.to_path_buf();
@@ -833,9 +856,7 @@ impl ServerRuntimeState {
         });
         if let Some(subs) = self.workspace_subscribers.get(&key) {
             for cid in subs.value().iter() {
-                if self.is_workspace_control_events_allowed(cid) {
-                    self.send_to_connection(cid, &outbound);
-                }
+                self.send_to_connection(cid, &outbound);
             }
         }
     }
@@ -1092,14 +1113,6 @@ impl ServerRuntimeState {
             }
         });
 
-        let weak_for_lock = Arc::downgrade(self);
-        ctrl.set_task_lock_checker(move |parent_sid| {
-            weak_for_lock
-                .upgrade()
-                .and_then(|rt| rt.get_session_task_lock(parent_sid))
-                .map(|l| l.message)
-        });
-
         // Concurrent first-time callers can all reach this point (the lookup above and the
         // `.await` in between are not atomic). Install under the map entry's shard lock and hand
         // every caller the winning controller, so children, list/input/close and the
@@ -1125,6 +1138,7 @@ impl ServerRuntimeState {
         raw_params: Option<&Value>,
     ) -> Result<Value, JsonRpcLiteError> {
         let params_obj = parse_optional_obj(method, raw_params)?;
+        validate_strict_extension_route_keys(method, &params_obj)?;
         let cwd_raw = opt_str(&params_obj, "cwd");
         let cwd = self
             .resolve_workspace_path(cwd_raw.as_deref(), method)
@@ -1370,6 +1384,7 @@ impl ServerRuntimeState {
         raw_params: Option<&Value>,
     ) -> Result<Value, JsonRpcLiteError> {
         let params_obj = parse_optional_obj(method, raw_params)?;
+        validate_strict_extension_route_keys(method, &params_obj)?;
         let cwd_raw = opt_str(&params_obj, "cwd");
         let cwd = self
             .resolve_workspace_path(cwd_raw.as_deref(), method)
@@ -1564,6 +1579,7 @@ impl ServerRuntimeState {
         raw_params: Option<&Value>,
     ) -> Result<Value, JsonRpcLiteError> {
         let params_obj = parse_optional_obj(method, raw_params)?;
+        validate_strict_extension_route_keys(method, &params_obj)?;
         let cwd_raw = opt_str(&params_obj, "cwd");
         let cwd = self
             .resolve_workspace_path(cwd_raw.as_deref(), method)
@@ -1659,6 +1675,7 @@ impl ServerRuntimeState {
         raw_params: Option<&Value>,
     ) -> Result<Value, JsonRpcLiteError> {
         let params_obj = parse_optional_obj(method, raw_params)?;
+        validate_strict_extension_route_keys(method, &params_obj)?;
         let cwd_raw = opt_str(&params_obj, "cwd");
         let cwd = self
             .resolve_workspace_path(cwd_raw.as_deref(), method)
@@ -1672,8 +1689,14 @@ impl ServerRuntimeState {
 
         match method {
             "cowork/mcp/list" => {
-                let snap = read_mcp_servers_snapshot(&cfg)
+                crate::mcp_icons::refresh_from_live_connections(
+                    self.mcp_tool_cache
+                        .reported_server_icons(&cfg.working_directory),
+                )
+                .await;
+                let mut snap = read_mcp_servers_snapshot(&cfg)
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
+                crate::mcp_icons::apply_server_icons(&mut snap.servers);
                 let evt =
                     build_mcp_servers_event(&session_id, snap.clone(), cfg.trust_workspace_mcp);
                 Ok(json!({
@@ -1682,6 +1705,11 @@ impl ServerRuntimeState {
                 }))
             }
             "cowork/mcp/servers/read" => {
+                crate::mcp_icons::refresh_from_live_connections(
+                    self.mcp_tool_cache
+                        .reported_server_icons(&cfg.working_directory),
+                )
+                .await;
                 let snap = read_mcp_servers_snapshot(&cfg)
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
                 Ok(json!({
@@ -1699,10 +1727,7 @@ impl ServerRuntimeState {
                     serde_json::from_value(srv_val.clone()).map_err(|e| {
                         JsonRpcLiteError::new(error_codes::INVALID_PARAMS, format!("{method}: {e}"))
                     })?;
-                let source = match opt_str(&params_obj, "source").as_deref() {
-                    Some("user") => McpConfigSource::User,
-                    _ => McpConfigSource::Workspace,
-                };
+                let source = parse_mcp_writable_source(method, &params_obj)?;
                 let previous_name = opt_str(&params_obj, "previousName");
                 let snap = upsert_mcp_server(&cfg, source, srv, previous_name.as_deref())
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
@@ -1719,10 +1744,7 @@ impl ServerRuntimeState {
             }
             "cowork/mcp/server/delete" => {
                 let name = req_str(method, &params_obj, "name")?;
-                let source = match opt_str(&params_obj, "source").as_deref() {
-                    Some("user") => McpConfigSource::User,
-                    _ => McpConfigSource::Workspace,
-                };
+                let source = parse_mcp_writable_source(method, &params_obj)?;
                 let snap = delete_mcp_server(&cfg, source, &name)
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
                 if source == McpConfigSource::User {
@@ -1805,6 +1827,13 @@ impl ServerRuntimeState {
                 }
                 if let Some(lat) = val_res.latency_ms {
                     evt["latencyMs"] = json!(lat);
+                }
+                if let Some(icons) = &val_res.server_icons {
+                    let resolved =
+                        crate::mcp_icons::record_server_icons(&val_res.name, icons).await;
+                    if !resolved.is_empty() {
+                        evt["serverIcons"] = json!(resolved);
+                    }
                 }
                 Ok(json!({ "event": evt }))
             }
@@ -2036,26 +2065,24 @@ impl ServerRuntimeState {
         raw_params: Option<&Value>,
     ) -> Result<Value, JsonRpcLiteError> {
         let params_obj = parse_required_obj(method, raw_params)?;
+        validate_strict_extension_route_keys(method, &params_obj)?;
         let thread_id = req_str(method, &params_obj, "threadId")?;
+        if matches!(
+            method,
+            "cowork/session/agent/spawn"
+                | "cowork/session/agent/input/send"
+                | "cowork/session/agent/resume"
+                | "cowork/session/agent/close"
+        ) {
+            self.ensure_thread_execution_workspace(&thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+        }
         let Some(live_arc) = self.subscribe(connection_id, &thread_id) else {
             return Err(JsonRpcLiteError::new(
                 error_codes::INVALID_PARAMS,
                 format!("Unknown thread: {thread_id}"),
             ));
         };
-        if matches!(
-            method,
-            "cowork/session/agent/spawn"
-                | "cowork/session/agent/input/send"
-                | "cowork/session/agent/resume"
-        ) && let Some(lock) = self.get_session_task_lock(&thread_id)
-        {
-            return Err(JsonRpcLiteError::with_data(
-                error_codes::INVALID_REQUEST,
-                lock.message,
-                lock.data.to_json_value(),
-            ));
-        }
         let cwd = PathBuf::from(live_arc.lock().cwd.clone());
         let ctrl = self
             .get_or_create_agent_control(&thread_id, &cwd, Some(&live_arc), Some(connection_id))
@@ -2063,13 +2090,6 @@ impl ServerRuntimeState {
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
 
         let map_agent_mut_err = |msg: String| -> JsonRpcLiteError {
-            if let Some(lock) = self.get_session_task_lock(&thread_id) {
-                return JsonRpcLiteError::with_data(
-                    error_codes::INVALID_REQUEST,
-                    lock.message,
-                    lock.data.to_json_value(),
-                );
-            }
             JsonRpcLiteError::new(error_codes::INVALID_REQUEST, msg)
         };
 
@@ -2166,7 +2186,7 @@ impl ServerRuntimeState {
                     parent_hctx.as_ref(),
                 )
                 .await
-                .map_err(&map_agent_mut_err)?;
+                .map_err(map_agent_mut_err)?;
                 Ok(json!({}))
             }
             "cowork/session/agent/list" => {
@@ -2182,7 +2202,7 @@ impl ServerRuntimeState {
                     .unwrap_or(false);
                 ctrl.send_input(&agent_id, &message, interrupt)
                     .await
-                    .map_err(&map_agent_mut_err)?;
+                    .map_err(map_agent_mut_err)?;
                 Ok(json!({}))
             }
             "cowork/session/agent/wait" => {
@@ -2246,7 +2266,7 @@ impl ServerRuntimeState {
             }
             "cowork/session/agent/resume" => {
                 let agent_id = req_str(method, &params_obj, "agentId")?;
-                ctrl.resume(&agent_id).await.map_err(&map_agent_mut_err)?;
+                ctrl.resume(&agent_id).await.map_err(map_agent_mut_err)?;
                 Ok(json!({}))
             }
             "cowork/session/agent/close" => {
@@ -2298,9 +2318,7 @@ impl ServerRuntimeState {
             let key = cwd.to_string_lossy().into_owned();
             if let Some(subs) = self.workspace_subscribers.get(&key) {
                 for cid in subs.value().iter() {
-                    if self.is_workspace_control_events_allowed(cid) {
-                        self.send_to_connection(cid, &notif);
-                    }
+                    self.send_to_connection(cid, &notif);
                 }
             }
             self.broadcast_control_event(
@@ -2505,6 +2523,8 @@ pub(crate) fn build_mcp_servers_event(
     snap: cowork_mcp::McpServersSnapshot,
     workspace_trusted: bool,
 ) -> Value {
+    let mut snap = snap;
+    crate::mcp_icons::apply_server_icons(&mut snap.servers);
     let mut evt = json!({
         "type": "mcp_servers",
         "sessionId": session_id,
@@ -2557,6 +2577,125 @@ fn ensure_allowed_keys(
                 format!("{method}: unknown field '{key}'"),
             ));
         }
+    }
+    Ok(())
+}
+
+fn parse_mcp_writable_source(
+    method: &str,
+    obj: &Map<String, Value>,
+) -> Result<McpConfigSource, JsonRpcLiteError> {
+    match obj.get("source") {
+        None | Some(Value::Null) => Ok(McpConfigSource::Workspace),
+        Some(Value::String(s)) => match s.trim() {
+            "user" => Ok(McpConfigSource::User),
+            "workspace" => Ok(McpConfigSource::Workspace),
+            other => Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                format!("{method}: invalid source '{other}' (expected 'workspace' or 'user')"),
+            )),
+        },
+        Some(_) => Err(JsonRpcLiteError::new(
+            error_codes::INVALID_PARAMS,
+            format!("{method}: source must be 'workspace' or 'user'"),
+        )),
+    }
+}
+
+/// Enforces `additionalProperties: false` for all strict routes in `extension_mcp_agent_routes.rs`
+/// matching `crates/cowork-protocol/src/ws_jsonrpc_schema.json` (`SRV-08`).
+fn validate_strict_extension_route_keys(
+    method: &str,
+    obj: &Map<String, Value>,
+) -> Result<(), JsonRpcLiteError> {
+    let allowed: Option<&[&str]> = match method {
+        "cowork/skills/catalog/read" | "cowork/skills/list" => Some(&["cwd"]),
+        "cowork/skills/read"
+        | "cowork/skills/disable"
+        | "cowork/skills/enable"
+        | "cowork/skills/delete" => Some(&["cwd", "skillName"]),
+        "cowork/skills/install/preview" => Some(&["cwd", "sourceInput", "targetScope"]),
+        "cowork/skills/install" => Some(&[
+            "cwd",
+            "sourceInput",
+            "targetScope",
+            "selectedSkillNames",
+            "overwrite",
+        ]),
+        "cowork/skills/installation/read"
+        | "cowork/skills/installation/enable"
+        | "cowork/skills/installation/disable"
+        | "cowork/skills/installation/delete"
+        | "cowork/skills/installation/update"
+        | "cowork/skills/installation/checkUpdate" => Some(&["cwd", "installationId"]),
+        "cowork/skills/installation/copy" => Some(&["cwd", "installationId", "targetScope"]),
+        "cowork/plugins/catalog/read" => Some(&["cwd"]),
+        "cowork/plugins/read"
+        | "cowork/plugins/enable"
+        | "cowork/plugins/disable"
+        | "cowork/plugins/delete"
+        | "cowork/plugins/checkUpdate"
+        | "cowork/plugins/update" => Some(&["cwd", "pluginId", "scope"]),
+        "cowork/plugins/install/preview" | "cowork/plugins/install" => {
+            Some(&["cwd", "sourceInput", "targetScope"])
+        }
+        "cowork/marketplaces/read" => Some(&["cwd"]),
+        "cowork/marketplaces/detail" | "cowork/marketplaces/remove" => Some(&["cwd", "id"]),
+        "cowork/marketplaces/add" => Some(&["cwd", "sourceInput", "ref", "marketplacePath"]),
+        "cowork/mcp/list" | "cowork/mcp/servers/read" => Some(&["cwd"]),
+        "cowork/mcp/server/upsert" => Some(&["cwd", "server", "source", "previousName"]),
+        "cowork/mcp/server/delete" => Some(&["cwd", "name", "source"]),
+        "cowork/mcp/server/setEnabled" => Some(&[
+            "cwd",
+            "name",
+            "source",
+            "enabled",
+            "pluginId",
+            "pluginScope",
+        ]),
+        "cowork/mcp/server/validate" | "cowork/mcp/server/auth/authorize" => {
+            Some(&["cwd", "name", "source", "pluginId", "pluginScope"])
+        }
+        "cowork/mcp/server/auth/callback" => {
+            Some(&["cwd", "name", "source", "code", "pluginId", "pluginScope"])
+        }
+        "cowork/mcp/server/auth/setApiKey" => {
+            Some(&["cwd", "name", "source", "apiKey", "pluginId", "pluginScope"])
+        }
+        "cowork/session/agent/list" => Some(&["threadId"]),
+        "cowork/session/agent/inspect"
+        | "cowork/session/agent/resume"
+        | "cowork/session/agent/close" => Some(&["threadId", "agentId"]),
+        "cowork/session/agent/input/send" => Some(&["threadId", "agentId", "message", "interrupt"]),
+        "cowork/session/agent/wait" => Some(&[
+            "threadId",
+            "agentIds",
+            "timeoutMs",
+            "mode",
+            "includeFinalMessage",
+            "includeReport",
+        ]),
+        "cowork/session/agent/spawn" => Some(&[
+            "threadId",
+            "message",
+            "role",
+            "profileRef",
+            "model",
+            "reasoningEffort",
+            "nickname",
+            "taskType",
+            "contextMode",
+            "briefing",
+            "forkContext",
+            "targetPaths",
+            "includeParentTodos",
+            "includeHarnessContext",
+            "systemPromptSuffix",
+        ]),
+        _ => None,
+    };
+    if let Some(keys) = allowed {
+        ensure_allowed_keys(method, obj, keys)?;
     }
     Ok(())
 }

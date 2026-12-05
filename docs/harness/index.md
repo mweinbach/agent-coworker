@@ -19,14 +19,13 @@ Project Task mode is also distinct from the legacy per-session harness context. 
 - `reliability.md`: product reliability guarantees, failure boundaries, recovery invariants, and regression coverage.
 - `ux-reliability-map.md`: bidirectional user-journey ownership, client-visible truth, and regression responsibilities.
 - `context.md`: harness context schema and WebSocket interaction flow.
-- `slo.md`: historical SLO doc status (query/SLO protocol paths are removed).
 - `runbook.md`: operator guide for running harness scenarios and viewing artifacts.
-- `tool-calling.md`: native Rust provider transports, Codex hybrid ownership, cross-platform `cowork-js-vm` (`rquickjs` + `oxc`) `codeMode`, and `deferredToolSearch`.
-- `office-conversion.md`: headless LibreOffice-WASM qualification evidence and blockers.
+- `tool-calling.md`: native Rust provider transports, Codex hybrid ownership, cross-platform `cowork-js-vm` (psychoscript + `oxc`) `codeMode`, and `deferredToolSearch`.
 
 See also:
 
 - `docs/sandbox.md` for the OS-level command sandbox (macOS/Linux/Windows) and escalate-on-failure.
 - `docs/websocket-protocol.md` for the wire-level protocol contract.
 - `docs/session-storage-architecture.md` for shared SQLite session and task persistence.
+- [`crates/cowork-desktop/README.md`](../../crates/cowork-desktop/README.md) for running the native Rune desktop app, headless scenes, and module ownership.
 - `packages/harness/src/run_raw_agent_loops.ts` for the harness runner implementation.

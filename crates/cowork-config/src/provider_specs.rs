@@ -24,6 +24,8 @@ pub enum ProviderWireProtocol {
     GeminiInteractions,
     BedrockConverse,
     CodexAppServer,
+    ClaudeSdk,
+    AntigravityAcp,
 }
 
 /// How a provider's model catalog is discovered (`discovery` in `config/providers.json`).
@@ -83,7 +85,21 @@ pub struct ProviderSpec {
     pub discovery_base_url: Option<String>,
     pub default_model: String,
     pub title_model: Option<String>,
+    /// models.dev provider that enriches this provider's models (`crate::models_dev`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_dev: Option<ModelsDevMapping>,
     pub auth_methods: Vec<ProviderAuthMethod>,
+}
+
+/// `modelsDev` in `config/providers.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelsDevMapping {
+    /// models.dev provider id (`anthropic`, `amazon-bedrock`, `opencode`, …).
+    pub provider: String,
+    /// Whether models.dev models without a local overlay join this provider's registry.
+    /// `false` only enriches the overlays (agent CLIs whose own discovery is authoritative).
+    pub list_models: bool,
 }
 
 impl ProviderSpec {
@@ -168,6 +184,8 @@ mod tests {
             "gemini-interactions",
             "bedrock-converse",
             "codex-app-server",
+            "claude-sdk",
+            "antigravity-acp",
         ];
         for entry in raw["providers"].as_array().unwrap() {
             let transport = entry["transport"].as_str().unwrap();

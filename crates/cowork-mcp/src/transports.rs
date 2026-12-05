@@ -17,11 +17,14 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 use url::Url;
 
+use crate::client::{ClientHandler, ConnectOptions, ListedTool, McpConnection};
 use crate::oauth::refresh_oauth_access_token;
+use crate::protocol::{METHOD_NOT_FOUND, RpcError};
 use crate::registry::resolve_target_mcp_server;
-use crate::schema::{build_mcp_tool_name, normalize_mcp_json_schema, truncate_mcp_description};
+use crate::schema::{normalize_mcp_json_schema, truncate_mcp_description};
+use crate::task_store::{TaskStore, server_identity};
 use crate::types::{
-    HydratedMcpServer, LoadedMcpTool, McpAuthMode, McpAuthScope, McpConfigSource,
+    HydratedMcpServer, LoadedMcpTool, McpAuthMode, McpAuthScope, McpConfigSource, McpIcon,
     McpOAuthRuntimeContext, McpServerAuthConfig, McpServerTransport, McpToolErrorEntry,
     McpToolInvoker, McpValidatedToolSummary, McpValidationResult,
 };
@@ -34,13 +37,6 @@ const STDERR_DRAIN_CHUNK_BYTES: usize = 8 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const VALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-    "2024-10-07",
-];
 
 const SAFE_ENV_PASSTHROUGH_KEYS: &[&str] = &[
     "HOME",
@@ -109,16 +105,171 @@ impl Default for TransportTimeouts {
     }
 }
 
+/// Why a JSON-RPC exchange failed, kept structured so the protocol layer can tell a modern
+/// server's error (era detection), an expired legacy HTTP session, and a timeout apart.
+#[derive(Debug, Clone)]
+pub(crate) enum TransportError {
+    /// The server answered with a JSON-RPC error.
+    Rpc(RpcError),
+    /// The HTTP endpoint answered with a non-success status.
+    Http {
+        status: u16,
+        body: String,
+    },
+    /// Legacy Streamable HTTP: the server no longer knows our `Mcp-Session-Id` (HTTP 404).
+    SessionExpired,
+    Timeout(String),
+    Other(String),
+}
+
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rpc(err) => f.write_str(&err.message),
+            Self::Http { status, body } => write!(f, "MCP HTTP POST returned {status}: {body}"),
+            Self::SessionExpired => f.write_str("MCP HTTP session expired"),
+            Self::Timeout(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for TransportError {
+    fn from(msg: String) -> Self {
+        Self::Other(msg)
+    }
+}
+
+/// How long one request may take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RequestTimeout {
+    /// The transport's [`TransportTimeouts::request`].
+    #[default]
+    Default,
+    /// No deadline: a long-lived request such as `subscriptions/listen`, or one whose caller
+    /// enforces its own (progress-extended) deadline.
+    Unbounded,
+    After(Duration),
+}
+
+/// Per-request options beyond method and params.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RequestOptions {
+    /// Extra HTTP headers (Streamable HTTP only), e.g. `Mcp-Param-*`.
+    pub headers: Vec<(String, String)>,
+    pub timeout: RequestTimeout,
+    /// Receives the JSON-RPC id the transport assigns, so a caller can send
+    /// `notifications/cancelled` for it.
+    pub id_slot: Option<Arc<AtomicU64>>,
+}
+
+type PendingMap = DashMap<u64, oneshot::Sender<Result<Value, TransportError>>>;
+
+/// Handles what a server sends that is not a response to us: its requests (`ping`,
+/// `roots/list`, `sampling/createMessage`, `elicitation/create`) and its notifications
+/// (progress, logging, list changes, task status).
 #[async_trait]
-trait RpcTransport: Send + Sync {
-    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, String>;
+pub(crate) trait ServerMessageSink: Send + Sync {
+    /// The result for a server request, or the JSON-RPC error object to answer with.
+    async fn handle_request(&self, method: &str, params: Value) -> Result<Value, Value>;
+    fn handle_notification(&self, method: &str, params: &Value);
+}
+
+/// Answers `ping` and refuses everything else; drops notifications. Used where no protocol
+/// client is attached (transport tests).
+#[cfg(test)]
+pub(crate) struct DefaultServerMessageSink;
+
+#[cfg(test)]
+#[async_trait]
+impl ServerMessageSink for DefaultServerMessageSink {
+    async fn handle_request(&self, method: &str, _params: Value) -> Result<Value, Value> {
+        default_request_result(method)
+    }
+    fn handle_notification(&self, _method: &str, _params: &Value) {}
+}
+
+pub(crate) fn default_request_result(method: &str) -> Result<Value, Value> {
+    if method == "ping" {
+        Ok(json!({}))
+    } else {
+        Err(json!({ "code": METHOD_NOT_FOUND, "message": format!("Method not found: {method}") }))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn default_sink() -> Arc<dyn ServerMessageSink> {
+    Arc::new(DefaultServerMessageSink)
+}
+
+/// A request the server sent us, waiting for its answer.
+pub(crate) struct IncomingRequest {
+    pub id: Value,
+    pub method: String,
+    pub params: Value,
+}
+
+/// Runs the sink for `req` and builds the JSON-RPC response frame to send back.
+async fn answer_server_request(sink: &dyn ServerMessageSink, req: IncomingRequest) -> Value {
+    match sink.handle_request(&req.method, req.params).await {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+        Err(error) => json!({ "jsonrpc": "2.0", "id": req.id, "error": error }),
+    }
+}
+
+#[async_trait]
+pub(crate) trait RpcTransport: Send + Sync {
+    async fn request_raw(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        opts: &RequestOptions,
+    ) -> Result<Value, TransportError>;
+    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
+        self.request_raw(method, params, &RequestOptions::default())
+            .await
+            .map_err(|e| e.to_string())
+    }
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), String>;
     fn set_negotiated_protocol_version(&self, _version: String) {}
+    /// Undoes an era probe's [`Self::set_modern`] and version before a legacy handshake.
+    fn clear_era(&self) {}
+    /// Switches the transport to the modern (2026-07-28) era: no sessions, no server stream,
+    /// and on HTTP the `Mcp-Method` / `Mcp-Name` headers on every request.
+    fn set_modern(&self) {}
+    /// Whether `notifications/cancelled` may be sent (modern HTTP cancels by closing the stream).
+    fn sends_cancel_notifications(&self) -> bool {
+        true
+    }
+    /// Legacy Streamable HTTP: opens the GET stream for server-initiated messages.
+    async fn open_server_stream(self: Arc<Self>) {}
     async fn close(&self);
     /// False once the connection can no longer deliver responses (see
     /// [`McpToolInvoker::is_healthy`]).
     fn is_healthy(&self) -> bool {
         true
+    }
+}
+
+/// The deadline a request runs under.
+fn deadline_for(opts: &RequestOptions, default: Duration) -> Option<Duration> {
+    match opts.timeout {
+        RequestTimeout::Default => Some(default),
+        RequestTimeout::Unbounded => None,
+        RequestTimeout::After(d) => Some(d),
+    }
+}
+
+/// Awaits `fut` under an optional deadline.
+async fn with_deadline<T>(
+    deadline: Option<Duration>,
+    fut: impl std::future::Future<Output = Result<T, TransportError>>,
+    what: impl FnOnce() -> String,
+) -> Result<T, TransportError> {
+    match deadline {
+        Some(d) => tokio::time::timeout(d, fut)
+            .await
+            .unwrap_or_else(|_| Err(TransportError::Timeout(what()))),
+        None => fut.await,
     }
 }
 
@@ -164,7 +315,7 @@ struct StdioTransport {
     stdin: SharedStdin,
     child: tokio::sync::Mutex<Option<Child>>,
     pid: Option<u32>,
-    pending: Arc<DashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    pending: Arc<PendingMap>,
     next_id: AtomicU64,
     closed: AtomicBool,
     /// Set by the stdout reader when it exits (EOF, read error, oversized frame): the server can
@@ -223,6 +374,7 @@ impl Drop for StdioTransport {
 }
 
 impl StdioTransport {
+    #[cfg(test)]
     async fn connect(
         command_bin: &str,
         args: &[String],
@@ -231,7 +383,7 @@ impl StdioTransport {
         explicit_env: Option<&HashMap<String, String>>,
         timeouts: TransportTimeouts,
     ) -> Result<Arc<Self>, String> {
-        Self::connect_with_line_limit(
+        Self::connect_with_sink(
             command_bin,
             args,
             cwd,
@@ -239,11 +391,13 @@ impl StdioTransport {
             explicit_env,
             timeouts,
             MAX_STDIO_LINE_BYTES,
+            default_sink(),
         )
         .await
     }
 
     /// [`Self::connect`] with an explicit stdout frame cap (tests use a small one).
+    #[cfg(test)]
     async fn connect_with_line_limit(
         command_bin: &str,
         args: &[String],
@@ -252,6 +406,32 @@ impl StdioTransport {
         explicit_env: Option<&HashMap<String, String>>,
         timeouts: TransportTimeouts,
         max_line_bytes: usize,
+    ) -> Result<Arc<Self>, String> {
+        Self::connect_with_sink(
+            command_bin,
+            args,
+            cwd,
+            base_env,
+            explicit_env,
+            timeouts,
+            max_line_bytes,
+            default_sink(),
+        )
+        .await
+    }
+
+    /// Spawns the server and starts its stdout reader, routing server requests and
+    /// notifications to `sink`.
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_with_sink(
+        command_bin: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        base_env: &HashMap<String, String>,
+        explicit_env: Option<&HashMap<String, String>>,
+        timeouts: TransportTimeouts,
+        max_line_bytes: usize,
+        sink: Arc<dyn ServerMessageSink>,
     ) -> Result<Arc<Self>, String> {
         let mut cmd = Command::new(command_bin);
         cmd.args(args)
@@ -285,8 +465,7 @@ impl StdioTransport {
             .ok_or_else(|| "Failed to open stdout pipe for MCP stdio child".to_owned())?;
         let stderr = child.stderr.take();
 
-        let pending: Arc<DashMap<u64, oneshot::Sender<Result<Value, String>>>> =
-            Arc::new(DashMap::new());
+        let pending: Arc<PendingMap> = Arc::new(DashMap::new());
         let pending_reader = Arc::clone(&pending);
         let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(Some(stdin)));
         let reply_stdin = Arc::clone(&stdin);
@@ -320,11 +499,13 @@ impl StdioTransport {
                     continue;
                 }
                 if let Ok(msg) = serde_json::from_str::<Value>(trimmed) {
-                    for reply in dispatch_jsonrpc_response(&pending_reader, msg) {
-                        // Off the reader task so a full stdin pipe can never stall response
-                        // dispatch.
+                    for req in dispatch_incoming(&pending_reader, &msg, sink.as_ref()) {
+                        // Off the reader task: answering may wait on the user (elicitation),
+                        // and a full stdin pipe must never stall response dispatch.
                         let stdin = Arc::clone(&reply_stdin);
+                        let sink = Arc::clone(&sink);
                         tokio::spawn(async move {
+                            let reply = answer_server_request(sink.as_ref(), req).await;
                             let _ = write_stdio_frame(&stdin, &reply).await;
                         });
                     }
@@ -336,7 +517,7 @@ impl StdioTransport {
             let keys: Vec<u64> = pending_reader.iter().map(|e| *e.key()).collect();
             for k in keys {
                 if let Some((_, tx)) = pending_reader.remove(&k) {
-                    let _ = tx.send(Err(exit_reason.clone()));
+                    let _ = tx.send(Err(TransportError::Other(exit_reason.clone())));
                 }
             }
         });
@@ -447,16 +628,24 @@ async fn write_stdio_frame(stdin: &SharedStdin, frame: &Value) -> Result<(), Str
 
 #[async_trait]
 impl RpcTransport for StdioTransport {
-    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
+    async fn request_raw(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        opts: &RequestOptions,
+    ) -> Result<Value, TransportError> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err("MCP stdio connection is closed".to_owned());
+            return Err("MCP stdio connection is closed".to_owned().into());
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if let Some(slot) = &opts.id_slot {
+            slot.store(id, Ordering::SeqCst);
+        }
         let (tx, rx) = oneshot::channel();
         self.pending.insert(id, tx);
         if self.reader_done.load(Ordering::SeqCst) {
             self.pending.remove(&id);
-            return Err("MCP stdio server closed stdout".to_owned());
+            return Err("MCP stdio server closed stdout".to_owned().into());
         }
 
         let mut payload = json!({
@@ -470,14 +659,19 @@ impl RpcTransport for StdioTransport {
 
         // The deadline covers the write too: a server that stops reading stdin fills the
         // pipe and would otherwise block the write forever.
-        let outcome = tokio::time::timeout(self.request_timeout, async {
-            self.write_frame(payload).await?;
-            rx.await
-                .unwrap_or_else(|_| Err(format!("MCP stdio request \"{method}\" canceled")))
-        })
+        let outcome = with_deadline(
+            deadline_for(opts, self.request_timeout),
+            async {
+                self.write_frame(payload).await?;
+                rx.await.unwrap_or_else(|_| {
+                    Err(format!("MCP stdio request \"{method}\" canceled").into())
+                })
+            },
+            || format!("MCP stdio request \"{method}\" timed out"),
+        )
         .await;
         self.pending.remove(&id);
-        outcome.unwrap_or_else(|_| Err(format!("MCP stdio request \"{method}\" timed out")))
+        outcome
     }
 
     fn is_healthy(&self) -> bool {
@@ -536,7 +730,7 @@ impl RpcTransport for StdioTransport {
         let keys: Vec<u64> = self.pending.iter().map(|e| *e.key()).collect();
         for k in keys {
             if let Some((_, tx)) = self.pending.remove(&k) {
-                let _ = tx.send(Err("MCP stdio connection is closed".to_owned()));
+                let _ = tx.send(Err("MCP stdio connection is closed".to_owned().into()));
             }
         }
     }
@@ -551,7 +745,8 @@ struct SseTransport {
     endpoint_url: Url,
     headers: Mutex<HashMap<String, String>>,
     oauth_ctx: Option<McpOAuthRuntimeContext>,
-    pending: Arc<DashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    pending: Arc<PendingMap>,
+    sink: Arc<dyn ServerMessageSink>,
     next_id: AtomicU64,
     request_timeout: Duration,
     /// Set by the event-stream task when the SSE stream ends or errors: responses can no longer
@@ -575,11 +770,29 @@ impl Drop for SseTransport {
 }
 
 impl SseTransport {
+    #[cfg(test)]
     async fn connect(
         sse_url_str: &str,
         initial_headers: Option<&HashMap<String, String>>,
         oauth_ctx: Option<McpOAuthRuntimeContext>,
         timeouts: TransportTimeouts,
+    ) -> Result<Arc<Self>, String> {
+        Self::connect_with_sink(
+            sse_url_str,
+            initial_headers,
+            oauth_ctx,
+            timeouts,
+            default_sink(),
+        )
+        .await
+    }
+
+    async fn connect_with_sink(
+        sse_url_str: &str,
+        initial_headers: Option<&HashMap<String, String>>,
+        oauth_ctx: Option<McpOAuthRuntimeContext>,
+        timeouts: TransportTimeouts,
+        sink: Arc<dyn ServerMessageSink>,
     ) -> Result<Arc<Self>, String> {
         let sse_url = Url::parse(sse_url_str).map_err(|e| format!("Invalid SSE URL: {e}"))?;
         let client = reqwest::Client::builder()
@@ -599,13 +812,13 @@ impl SseTransport {
 
         let (ep_tx, ep_rx) = oneshot::channel::<Result<Url, String>>();
         let mut ep_tx_opt = Some(ep_tx);
-        let pending: Arc<DashMap<u64, oneshot::Sender<Result<Value, String>>>> =
-            Arc::new(DashMap::new());
+        let pending: Arc<PendingMap> = Arc::new(DashMap::new());
         let pending_reader = Arc::clone(&pending);
+        let stream_sink = Arc::clone(&sink);
         let base_sse_url = sse_url.clone();
-        // Replies to server-initiated requests are POSTed by a responder task that owns the
+        // Server-initiated requests are answered and POSTed by a responder task that owns the
         // transport (headers/OAuth); the stream task only queues them.
-        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<IncomingRequest>();
         let stream_done = Arc::new(AtomicBool::new(false));
         let stream_done_flag = Arc::clone(&stream_done);
 
@@ -637,8 +850,8 @@ impl SseTransport {
                 } else if (ev.event.is_empty() || ev.event == "message")
                     && let Ok(msg) = serde_json::from_str::<Value>(ev.data.trim())
                 {
-                    for reply in dispatch_jsonrpc_response(&pending_reader, msg) {
-                        let _ = reply_tx.send(reply);
+                    for req in dispatch_incoming(&pending_reader, &msg, stream_sink.as_ref()) {
+                        let _ = reply_tx.send(req);
                     }
                 }
             }
@@ -652,7 +865,7 @@ impl SseTransport {
             let keys: Vec<u64> = pending_reader.iter().map(|e| *e.key()).collect();
             for k in keys {
                 if let Some((_, tx)) = pending_reader.remove(&k) {
-                    let _ = tx.send(Err("MCP SSE stream closed".to_owned()));
+                    let _ = tx.send(Err("MCP SSE stream closed".to_owned().into()));
                 }
             }
         })));
@@ -670,6 +883,7 @@ impl SseTransport {
             headers: Mutex::new(headers),
             oauth_ctx,
             pending,
+            sink,
             next_id: AtomicU64::new(1),
             request_timeout: timeouts.request,
             stream_done,
@@ -678,13 +892,20 @@ impl SseTransport {
         });
         let weak = Arc::downgrade(&transport);
         let reply_task = tokio::spawn(async move {
-            while let Some(reply) = reply_rx.recv().await {
+            while let Some(req) = reply_rx.recv().await {
                 let Some(transport) = weak.upgrade() else {
                     break;
                 };
-                let _ =
-                    tokio::time::timeout(transport.request_timeout, transport.post_json(&reply))
-                        .await;
+                // Answer each request on its own task: one waiting on the user must not hold
+                // up the others.
+                tokio::spawn(async move {
+                    let reply = answer_server_request(transport.sink.as_ref(), req).await;
+                    let _ = tokio::time::timeout(
+                        transport.request_timeout,
+                        transport.post_json(&reply),
+                    )
+                    .await;
+                });
             }
         });
         *transport.reply_task.lock() = Some(reply_task);
@@ -772,13 +993,21 @@ impl SseTransport {
 
 #[async_trait]
 impl RpcTransport for SseTransport {
-    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
+    async fn request_raw(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        opts: &RequestOptions,
+    ) -> Result<Value, TransportError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if let Some(slot) = &opts.id_slot {
+            slot.store(id, Ordering::SeqCst);
+        }
         let (tx, rx) = oneshot::channel();
         self.pending.insert(id, tx);
         if self.stream_done.load(Ordering::SeqCst) {
             self.pending.remove(&id);
-            return Err("MCP SSE stream closed".to_owned());
+            return Err("MCP SSE stream closed".to_owned().into());
         }
 
         let mut payload = json!({
@@ -793,18 +1022,24 @@ impl RpcTransport for SseTransport {
         // One deadline covers the POST (response headers and body) and the wait for the
         // response on the event stream: a server that accepts the POST but never answers it
         // must not stall the caller.
-        let outcome = tokio::time::timeout(self.request_timeout, async {
-            if let Some(direct_msg) = self.post_json(&payload).await? {
-                for reply in dispatch_jsonrpc_response(&self.pending, direct_msg) {
-                    let _ = self.post_json(&reply).await;
+        let outcome = with_deadline(
+            deadline_for(opts, self.request_timeout),
+            async {
+                if let Some(direct_msg) = self.post_json(&payload).await? {
+                    for req in dispatch_incoming(&self.pending, &direct_msg, self.sink.as_ref()) {
+                        let reply = answer_server_request(self.sink.as_ref(), req).await;
+                        let _ = self.post_json(&reply).await;
+                    }
                 }
-            }
-            rx.await
-                .unwrap_or_else(|_| Err(format!("MCP SSE request \"{method}\" canceled")))
-        })
+                rx.await.unwrap_or_else(|_| {
+                    Err(format!("MCP SSE request \"{method}\" canceled").into())
+                })
+            },
+            || format!("MCP SSE request \"{method}\" timed out"),
+        )
         .await;
         self.pending.remove(&id);
-        outcome.unwrap_or_else(|_| Err(format!("MCP SSE request \"{method}\" timed out")))
+        outcome
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), String> {
@@ -829,6 +1064,12 @@ impl RpcTransport for SseTransport {
         if let Some(handle) = self.reply_task.lock().take() {
             handle.abort();
         }
+        let keys: Vec<u64> = self.pending.iter().map(|e| *e.key()).collect();
+        for k in keys {
+            if let Some((_, tx)) = self.pending.remove(&k) {
+                let _ = tx.send(Err("MCP SSE transport closed".to_owned().into()));
+            }
+        }
     }
 
     fn is_healthy(&self) -> bool {
@@ -849,19 +1090,80 @@ struct StreamableHttpTransport {
     protocol_version: Mutex<Option<String>>,
     next_id: AtomicU64,
     closed: AtomicBool,
+    /// Modern (2026-07-28) era: no sessions or server stream, and `Mcp-Method` / `Mcp-Name` on
+    /// every request.
+    modern: AtomicBool,
+    /// The legacy server stream found the session gone: the cache reconnects.
+    session_lost: Arc<AtomicBool>,
+    /// The legacy server stream could not be reopened and was given up on. Requests may still
+    /// work, but server notifications (a changed tool list among them) no longer arrive, so the
+    /// connection is unhealthy and the cache replaces it.
+    server_stream_lost: Arc<AtomicBool>,
+    /// Base delay between attempts to reopen the legacy server stream, in milliseconds.
+    server_stream_retry_base_ms: AtomicU64,
     request_timeout: Duration,
+    sink: Arc<dyn ServerMessageSink>,
+    stream_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+impl Drop for StreamableHttpTransport {
+    fn drop(&mut self) {
+        if let Some(handle) = self.stream_task.get_mut().take() {
+            handle.abort();
+        }
+    }
+}
+
+/// How one attempt at the legacy GET server stream ended.
+enum ServerStreamEnd {
+    /// The server has no GET stream (`405`, or any other refusal): stop trying.
+    Unsupported,
+    /// `401`/`403`. On the first attempt the server simply does not offer us the stream; after
+    /// the stream has been open, the credentials it was opened with (an expired OAuth token,
+    /// say) stopped working.
+    Unauthorized,
+    /// `404` for our session: the session is gone.
+    SessionExpired,
+    /// The stream ended or broke after opening: reconnect (resuming with `Last-Event-ID`).
+    Ended,
+    /// The stream could not be opened: retry with backoff.
+    Failed,
+}
+
+/// Most consecutive failed attempts to (re)open the legacy GET server stream.
+const MAX_SERVER_STREAM_FAILURES: u32 = 5;
+/// Base delay between those attempts; it doubles per failure, up to sixteen times.
+const SERVER_STREAM_RETRY_BASE_MS: u64 = 500;
+
 impl StreamableHttpTransport {
+    #[cfg(test)]
     fn new(
         url_str: &str,
         initial_headers: Option<&HashMap<String, String>>,
         oauth_ctx: Option<McpOAuthRuntimeContext>,
         timeouts: TransportTimeouts,
     ) -> Result<Arc<Self>, String> {
+        Self::new_with_sink(
+            url_str,
+            initial_headers,
+            oauth_ctx,
+            timeouts,
+            default_sink(),
+        )
+    }
+
+    fn new_with_sink(
+        url_str: &str,
+        initial_headers: Option<&HashMap<String, String>>,
+        oauth_ctx: Option<McpOAuthRuntimeContext>,
+        timeouts: TransportTimeouts,
+        sink: Arc<dyn ServerMessageSink>,
+    ) -> Result<Arc<Self>, String> {
         let url = Url::parse(url_str).map_err(|e| format!("Invalid HTTP MCP URL: {e}"))?;
+        // No client-wide timeout: each request carries its own deadline, and long-lived
+        // streams (GET server stream, `subscriptions/listen`) must stay open.
         let client = reqwest::Client::builder()
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Arc::new(Self {
@@ -873,62 +1175,122 @@ impl StreamableHttpTransport {
             protocol_version: Mutex::new(None),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
+            modern: AtomicBool::new(false),
+            session_lost: Arc::new(AtomicBool::new(false)),
+            server_stream_lost: Arc::new(AtomicBool::new(false)),
+            server_stream_retry_base_ms: AtomicU64::new(SERVER_STREAM_RETRY_BASE_MS),
             request_timeout: timeouts.request,
+            sink,
+            stream_task: Mutex::new(None),
         }))
+    }
+
+    /// A POST of `payload` with every header the current era requires.
+    fn build_post(
+        &self,
+        payload: &Value,
+        extra: &[(String, String)],
+        session_id: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut req = self
+            .client
+            .post(self.url.clone())
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream");
+        for (k, v) in self.headers.lock().iter() {
+            req = req.header(k, v);
+        }
+        if let Some(proto_ver) = self.protocol_version.lock().clone() {
+            req = req.header("MCP-Protocol-Version", proto_ver);
+        }
+        if self.modern.load(Ordering::SeqCst) {
+            if let Some(method) = payload.get("method").and_then(Value::as_str) {
+                req = req.header("Mcp-Method", method);
+                if let Some(name) = crate::protocol::mcp_name_for(method, payload.get("params")) {
+                    req = req.header("Mcp-Name", crate::protocol::encode_header_value(&name));
+                }
+            }
+        } else if let Some(sid) = session_id {
+            req = req.header("mcp-session-id", sid);
+        }
+        for (k, v) in extra {
+            req = req.header(k, v);
+        }
+        req
+    }
+
+    fn current_auth_header(&self) -> Option<String> {
+        self.headers
+            .lock()
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.clone())
     }
 
     async fn send_rpc(
         &self,
         payload: &Value,
         expected_id: Option<u64>,
-    ) -> Result<Option<Value>, String> {
+        extra: &[(String, String)],
+    ) -> Result<Option<Value>, TransportError> {
         for attempt in 0..2 {
-            let hdrs = self.headers.lock().clone();
-            let sid = self.session_id.lock().clone();
-            let pv = self.protocol_version.lock().clone();
-
-            let mut req = self
-                .client
-                .post(self.url.clone())
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json, text/event-stream");
-            for (k, v) in &hdrs {
-                req = req.header(k, v);
-            }
-            if let Some(session_id) = sid {
-                req = req.header("mcp-session-id", session_id);
-            }
-            if let Some(proto_ver) = pv {
-                req = req.header("mcp-protocol-version", proto_ver);
-            }
-
-            let resp = req
+            let sent_auth = self.current_auth_header();
+            let sent_session_id = if self.modern.load(Ordering::SeqCst) {
+                None
+            } else {
+                self.session_id.lock().clone()
+            };
+            let resp = self
+                .build_post(payload, extra, sent_session_id.as_deref())
                 .json(payload)
                 .send()
                 .await
-                .map_err(|e| format!("MCP HTTP POST failed: {e}"))?;
+                .map_err(|e| TransportError::Other(format!("MCP HTTP POST failed: {e}")))?;
 
             if (resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN)
                 && attempt == 0
                 && let Some(ctx) = self.oauth_ctx.as_ref()
             {
+                // If a sibling concurrent request already rotated `Authorization` in-memory,
+                // retry immediately with the new bearer token rather than re-refreshing.
+                if self.current_auth_header() != sent_auth {
+                    continue;
+                }
                 let fresh = refresh_oauth_access_token(ctx).await?;
                 set_bearer_header(&mut self.headers.lock(), &fresh);
                 continue;
             }
 
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
-                return Err(format!("MCP HTTP POST returned {status}: {txt}"));
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND
+                && !self.modern.load(Ordering::SeqCst)
+                && let Some(ref sent_sid) = sent_session_id
+            {
+                // Compare-and-clear: only clear `self.session_id` if it still holds the expired
+                // session ID we sent, so a delayed 404 from an older session never wipes a newly
+                // re-initialized `sid2`. Still return `SessionExpired` so concurrent callers
+                // synchronize on `reinit_lock` and retry with `sid2`.
+                let mut guard = self.session_id.lock();
+                if guard.as_deref() == Some(sent_sid.as_str()) {
+                    *guard = None;
+                }
+                return Err(TransportError::SessionExpired);
+            }
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(TransportError::Http {
+                    status: status.as_u16(),
+                    body,
+                });
             }
 
-            if let Some(resp_sid) = resp
-                .headers()
-                .get("mcp-session-id")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            if !self.modern.load(Ordering::SeqCst)
+                && let Some(resp_sid) = resp
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
             {
                 *self.session_id.lock() = Some(resp_sid.to_owned());
             }
@@ -937,7 +1299,7 @@ impl StreamableHttpTransport {
                 return Ok(None);
             }
 
-            let want_id = expected_id.unwrap();
+            let want_id = expected_id.unwrap_or_default();
             let ct = resp
                 .headers()
                 .get("content-type")
@@ -948,45 +1310,142 @@ impl StreamableHttpTransport {
             if ct.contains("text/event-stream") {
                 let mut stream = resp.bytes_stream().eventsource();
                 while let Some(item) = stream.next().await {
-                    let ev = item.map_err(|e| format!("MCP StreamableHTTP SSE error: {e}"))?;
+                    let ev = item.map_err(|e| {
+                        TransportError::Other(format!("MCP StreamableHTTP SSE error: {e}"))
+                    })?;
                     if ev.data.trim().is_empty() {
                         continue;
                     }
                     let Ok(msg) = serde_json::from_str::<Value>(ev.data.trim()) else {
                         continue;
                     };
-                    // Answer server-initiated requests (e.g. `ping`) on the same session
-                    // before looking for our response; they may reuse our numeric id.
-                    for reply in server_request_replies(&msg) {
-                        let _ = Box::pin(self.send_rpc(&reply, None)).await;
+                    let (result, requests) = route_http_message(&msg, want_id, self.sink.as_ref());
+                    // Answer server-initiated requests (e.g. `ping`, an elicitation) on the same
+                    // session before looking for our response; they may reuse our numeric id.
+                    for req in requests {
+                        let reply = answer_server_request(self.sink.as_ref(), req).await;
+                        let _ = Box::pin(self.send_rpc(&reply, None, &[])).await;
                     }
-                    if let Some(res) = extract_matching_rpc_result(&msg, want_id) {
+                    if let Some(res) = result {
                         return res.map(Some);
                     }
                 }
-                return Err(
+                return Err(TransportError::Other(
                     "MCP StreamableHTTP event-stream ended without matching JSON-RPC response"
                         .to_owned(),
-                );
-            } else {
-                let msg: Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| format!("Invalid JSON from MCP StreamableHTTP server: {e}"))?;
-                if let Some(res) = extract_matching_rpc_result(&msg, want_id) {
-                    return res.map(Some);
-                }
-                return Err("MCP StreamableHTTP JSON response ID mismatch".to_owned());
+                ));
+            }
+            let msg: Value = resp.json().await.map_err(|e| {
+                TransportError::Other(format!("Invalid JSON from MCP StreamableHTTP server: {e}"))
+            })?;
+            let (result, requests) = route_http_message(&msg, want_id, self.sink.as_ref());
+            for req in requests {
+                let reply = answer_server_request(self.sink.as_ref(), req).await;
+                let _ = Box::pin(self.send_rpc(&reply, None, &[])).await;
+            }
+            return match result {
+                Some(res) => res.map(Some),
+                None => Err(TransportError::Other(
+                    "MCP StreamableHTTP JSON response ID mismatch".to_owned(),
+                )),
+            };
+        }
+        Err(TransportError::Other(
+            "MCP StreamableHTTP request failed after OAuth refresh".to_owned(),
+        ))
+    }
+
+    /// One attempt at the legacy GET stream that carries server-initiated requests and
+    /// notifications. Holds the transport only weakly while the stream is open, so dropping the
+    /// transport still ends it.
+    async fn server_stream_once(
+        weak: &std::sync::Weak<Self>,
+        last_event_id: &mut Option<String>,
+    ) -> ServerStreamEnd {
+        let (request, sink) = {
+            let Some(this) = weak.upgrade() else {
+                return ServerStreamEnd::Unsupported;
+            };
+            let Some(session_id) = this.session_id.lock().clone() else {
+                return ServerStreamEnd::Unsupported;
+            };
+            let mut req = this
+                .client
+                .get(this.url.clone())
+                .header("Accept", "text/event-stream")
+                .header("mcp-session-id", session_id);
+            for (k, v) in this.headers.lock().iter() {
+                req = req.header(k, v);
+            }
+            if let Some(proto_ver) = this.protocol_version.lock().clone() {
+                req = req.header("MCP-Protocol-Version", proto_ver);
+            }
+            if let Some(id) = last_event_id.as_deref() {
+                req = req.header("Last-Event-ID", id);
+            }
+            (req, Arc::clone(&this.sink))
+        };
+        let resp = match request.send().await {
+            Ok(resp) => resp,
+            Err(_) => return ServerStreamEnd::Failed,
+        };
+        match resp.status() {
+            s if s.is_success() => {}
+            StatusCode::NOT_FOUND => return ServerStreamEnd::SessionExpired,
+            StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED
+            | StatusCode::BAD_REQUEST
+            | StatusCode::NOT_ACCEPTABLE => return ServerStreamEnd::Unsupported,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return ServerStreamEnd::Unauthorized;
+            }
+            _ => return ServerStreamEnd::Failed,
+        }
+        let mut stream = resp.bytes_stream().eventsource();
+        while let Some(item) = stream.next().await {
+            let Ok(ev) = item else {
+                break;
+            };
+            if !ev.id.is_empty() {
+                *last_event_id = Some(ev.id.clone());
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(ev.data.trim()) else {
+                continue;
+            };
+            // Responses to our POSTs never travel here unless a POST stream broke, and those
+            // requests have already failed; only server requests and notifications matter.
+            let (_, requests) = route_http_message(&msg, 0, sink.as_ref());
+            for req in requests {
+                let weak = weak.clone();
+                let sink = Arc::clone(&sink);
+                tokio::spawn(async move {
+                    let reply = answer_server_request(sink.as_ref(), req).await;
+                    if let Some(this) = weak.upgrade() {
+                        let _ = tokio::time::timeout(
+                            this.request_timeout,
+                            this.send_rpc(&reply, None, &[]),
+                        )
+                        .await;
+                    }
+                });
             }
         }
-        Err("MCP StreamableHTTP request failed after OAuth refresh".to_owned())
+        ServerStreamEnd::Ended
     }
 }
 
 #[async_trait]
 impl RpcTransport for StreamableHttpTransport {
-    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
+    async fn request_raw(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        opts: &RequestOptions,
+    ) -> Result<Value, TransportError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if let Some(slot) = &opts.id_slot {
+            slot.store(id, Ordering::SeqCst);
+        }
         let mut payload = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -995,15 +1454,27 @@ impl RpcTransport for StreamableHttpTransport {
         if let Some(p) = params {
             payload["params"] = p;
         }
-        // The client's per-POST timeout restarts on an OAuth retry and for each nested reply;
-        // this deadline bounds the whole exchange.
-        tokio::time::timeout(self.request_timeout, self.send_rpc(&payload, Some(id)))
-            .await
-            .map_err(|_| format!("MCP HTTP request \"{method}\" timed out"))??
-            .ok_or_else(|| format!("MCP HTTP request \"{method}\" returned empty 202 response"))
+        // The per-POST work restarts on an OAuth retry and for each nested reply; this deadline
+        // bounds the whole exchange.
+        with_deadline(
+            deadline_for(opts, self.request_timeout),
+            self.send_rpc(&payload, Some(id), &opts.headers),
+            || format!("MCP HTTP request \"{method}\" timed out"),
+        )
+        .await?
+        .ok_or_else(|| {
+            TransportError::Other(format!(
+                "MCP HTTP request \"{method}\" returned empty 202 response"
+            ))
+        })
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), String> {
+        // Modern Streamable HTTP has no client notifications: closing a request's stream is its
+        // cancellation.
+        if self.modern.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let mut payload = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -1011,8 +1482,8 @@ impl RpcTransport for StreamableHttpTransport {
         if let Some(p) = params {
             payload["params"] = p;
         }
-        match tokio::time::timeout(self.request_timeout, self.send_rpc(&payload, None)).await {
-            Ok(res) => res.map(|_| ()),
+        match tokio::time::timeout(self.request_timeout, self.send_rpc(&payload, None, &[])).await {
+            Ok(res) => res.map(|_| ()).map_err(|e| e.to_string()),
             Err(_) => Err(format!("MCP HTTP notification \"{method}\" timed out")),
         }
     }
@@ -1021,9 +1492,83 @@ impl RpcTransport for StreamableHttpTransport {
         *self.protocol_version.lock() = Some(version);
     }
 
+    fn set_modern(&self) {
+        self.modern.store(true, Ordering::SeqCst);
+        *self.session_id.lock() = None;
+    }
+
+    fn clear_era(&self) {
+        self.modern.store(false, Ordering::SeqCst);
+        *self.protocol_version.lock() = None;
+        *self.session_id.lock() = None;
+    }
+
+    fn sends_cancel_notifications(&self) -> bool {
+        !self.modern.load(Ordering::SeqCst)
+    }
+
+    async fn open_server_stream(self: Arc<Self>) {
+        if self.modern.load(Ordering::SeqCst) || self.session_id.lock().is_none() {
+            return;
+        }
+        let weak = Arc::downgrade(&self);
+        let session_lost = Arc::clone(&self.session_lost);
+        let stream_lost = Arc::clone(&self.server_stream_lost);
+        let retry_base_ms = self.server_stream_retry_base_ms.load(Ordering::SeqCst);
+        let task = tokio::spawn(async move {
+            let mut last_event_id = None;
+            let mut failures = 0u32;
+            let mut opened = false;
+            loop {
+                match Self::server_stream_once(&weak, &mut last_event_id).await {
+                    ServerStreamEnd::Unsupported => break,
+                    ServerStreamEnd::Unauthorized => {
+                        // Refused from the start: the server does not offer us the stream, and
+                        // the connection is fine without it. Refused only on reopening: the
+                        // credentials expired, and notifications stop for good. Replacing the
+                        // connection refreshes them through the handshake's POSTs, and a server
+                        // that keeps refusing then lands in the first case, so this cannot loop.
+                        if opened {
+                            stream_lost.store(true, Ordering::SeqCst);
+                        }
+                        break;
+                    }
+                    ServerStreamEnd::SessionExpired => {
+                        session_lost.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    ServerStreamEnd::Ended => {
+                        opened = true;
+                        failures = 0;
+                    }
+                    ServerStreamEnd::Failed => {
+                        failures += 1;
+                        if failures > MAX_SERVER_STREAM_FAILURES {
+                            // Giving up silently would leave a connection that still answers
+                            // requests but never hears a notification again.
+                            stream_lost.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+                match weak.upgrade() {
+                    Some(this) if !this.closed.load(Ordering::SeqCst) => {}
+                    _ => break,
+                }
+                tokio::time::sleep(Duration::from_millis(retry_base_ms << failures.min(4))).await;
+            }
+        });
+        if let Some(prev) = self.stream_task.lock().replace(task) {
+            prev.abort();
+        }
+    }
+
     async fn close(&self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if let Some(handle) = self.stream_task.lock().take() {
+            handle.abort();
         }
         let sid = self.session_id.lock().take();
         if let Some(session_id) = sid {
@@ -1038,60 +1583,28 @@ impl RpcTransport for StreamableHttpTransport {
             let _ = tokio::time::timeout(Duration::from_secs(3), req.send()).await;
         }
     }
+
+    fn is_healthy(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst)
+            && !self.session_lost.load(Ordering::SeqCst)
+            && !self.server_stream_lost.load(Ordering::SeqCst)
+    }
 }
 
 // ============================================================================
 // Handshake, Tool Discovery & Connection Invoker
 // ============================================================================
 
-struct ConnectedMcpServer {
-    transport: Arc<dyn RpcTransport>,
-}
-
-#[async_trait]
-impl McpToolInvoker for ConnectedMcpServer {
-    async fn call_tool(&self, raw_tool_name: &str, arguments: Value) -> Result<Value, String> {
-        let res = self
-            .transport
-            .request(
-                "tools/call",
-                Some(json!({
-                    "name": raw_tool_name,
-                    "arguments": arguments,
-                })),
-            )
-            .await?;
-        if res.get("isError").and_then(Value::as_bool) == Some(true) {
-            let err_text = res
-                .get("content")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|item| item.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or("MCP tool returned isError: true");
-            return Err(err_text.to_owned());
-        }
-        Ok(res)
-    }
-
-    async fn close(&self) {
-        self.transport.close().await;
-    }
-
-    fn is_healthy(&self) -> bool {
-        self.transport.is_healthy()
-    }
-}
-
 pub(crate) struct ServerConnectionBundle {
     pub server_name: String,
     pub invoker: Arc<dyn McpToolInvoker>,
-    pub raw_tools: Vec<(String, String, Value)>,
+    pub raw_tools: Vec<ListedTool>,
 }
 
 pub(crate) async fn connect_single_server_with_retries(
     server: &HydratedMcpServer,
     base_env: &HashMap<String, String>,
+    opts: &ConnectOptions,
 ) -> Result<ServerConnectionBundle, String> {
     let retries = server.config.retries.unwrap_or(3).min(5);
     let mut last_err = String::new();
@@ -1099,7 +1612,7 @@ pub(crate) async fn connect_single_server_with_retries(
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(u64::from(attempt.min(3)))).await;
         }
-        match connect_and_list_once(server, base_env).await {
+        match connect_and_list_once(server, base_env, opts).await {
             Ok(bundle) => return Ok(bundle),
             Err(err) => {
                 last_err = err;
@@ -1109,135 +1622,88 @@ pub(crate) async fn connect_single_server_with_retries(
     Err(last_err)
 }
 
+/// Opens the transport, runs the protocol client's era detection and handshake, and lists the
+/// server's tools.
 async fn connect_and_list_once(
     server: &HydratedMcpServer,
     base_env: &HashMap<String, String>,
+    opts: &ConnectOptions,
 ) -> Result<ServerConnectionBundle, String> {
     let timeouts = TransportTimeouts::default();
-    let transport: Arc<dyn RpcTransport> = match &server.config.transport {
-        McpServerTransport::Stdio {
-            command,
-            args,
-            env,
-            cwd,
-        } => {
-            StdioTransport::connect(
+    let handler = ClientHandler::new(&server.config.name, opts);
+    let sink: Arc<dyn ServerMessageSink> = handler.clone();
+    let (transport, legacy_only, is_http): (Arc<dyn RpcTransport>, bool, bool) =
+        match &server.config.transport {
+            McpServerTransport::Stdio {
                 command,
-                args.as_deref().unwrap_or(&[]),
-                cwd.as_deref(),
-                base_env,
-                env.as_ref(),
-                timeouts,
-            )
-            .await?
-        }
-        McpServerTransport::Sse { url, headers } => {
-            SseTransport::connect(
-                url,
-                headers.as_ref(),
-                server.oauth_context.clone(),
-                timeouts,
-            )
-            .await?
-        }
-        McpServerTransport::Http { url, headers } => StreamableHttpTransport::new(
-            url,
-            headers.as_ref(),
-            server.oauth_context.clone(),
-            timeouts,
-        )?,
-    };
-
-    let init_res = match transport
-        .request(
-            "initialize",
-            Some(json!({
-                "protocolVersion": SUPPORTED_PROTOCOL_VERSIONS[0],
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "cowork",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            })),
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            transport.close().await;
-            return Err(e);
-        }
-    };
-
-    let negotiated_version = init_res
-        .get("protocolVersion")
-        .and_then(Value::as_str)
-        .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
-    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&negotiated_version) {
-        transport.close().await;
-        return Err(format!(
-            "Unsupported MCP protocolVersion \"{negotiated_version}\" from \"{}\"",
-            server.config.name
-        ));
-    }
-    transport.set_negotiated_protocol_version(negotiated_version.to_owned());
-
-    if let Err(e) = transport.notify("notifications/initialized", None).await {
-        transport.close().await;
-        return Err(e);
-    }
-
-    // Cursor-paginated `tools/list` with repeated-cursor loop guard
-    let mut raw_tools = Vec::new();
-    let mut cursor: Option<String> = None;
-    let mut seen_cursors = BTreeSet::new();
-    loop {
-        let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
-        let page = match transport.request("tools/list", params).await {
-            Ok(p) => p,
-            Err(e) => {
-                transport.close().await;
-                return Err(e);
+                args,
+                env,
+                cwd,
+            } => {
+                let transport = StdioTransport::connect_with_sink(
+                    command,
+                    args.as_deref().unwrap_or(&[]),
+                    cwd.as_deref(),
+                    base_env,
+                    env.as_ref(),
+                    timeouts,
+                    MAX_STDIO_LINE_BYTES,
+                    sink,
+                )
+                .await?;
+                (transport, false, false)
+            }
+            McpServerTransport::Sse { url, headers } => {
+                let transport = SseTransport::connect_with_sink(
+                    url,
+                    headers.as_ref(),
+                    server.oauth_context.clone(),
+                    timeouts,
+                    sink,
+                )
+                .await?;
+                (transport, true, false)
+            }
+            McpServerTransport::Http { url, headers } => {
+                let transport = StreamableHttpTransport::new_with_sink(
+                    url,
+                    headers.as_ref(),
+                    server.oauth_context.clone(),
+                    timeouts,
+                    sink,
+                )?;
+                (transport, false, true)
             }
         };
 
-        if let Some(arr) = page.get("tools").and_then(Value::as_array) {
-            for item in arr {
-                let Some(t_name) = item.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                let desc = item
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(truncate_mcp_description)
-                    .unwrap_or_default();
-                let raw_schema = item
-                    .get("inputSchema")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                let norm_schema = normalize_mcp_json_schema(&raw_schema, true);
-                raw_tools.push((t_name.to_owned(), desc, norm_schema));
-            }
-        }
-
-        let next = page
-            .get("nextCursor")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        match next {
-            Some(c) if seen_cursors.insert(c.clone()) => {
-                cursor = Some(c);
-            }
-            _ => break,
-        }
-    }
-
-    let invoker: Arc<dyn McpToolInvoker> = Arc::new(ConnectedMcpServer { transport });
+    // Task records are keyed by the server's name and transport, so a renamed or repointed
+    // server never resumes another's tasks, while the same server does after a restart.
+    let identity = server_identity(&server.config);
+    let task_store = opts
+        .task_store_path
+        .clone()
+        .map(|path| TaskStore::new(path, Arc::clone(&opts.task_claims)));
+    let (connection, listed) = McpConnection::connect(
+        &server.config.name,
+        identity,
+        transport,
+        handler,
+        legacy_only,
+        is_http,
+        task_store,
+    )
+    .await?;
+    let raw_tools = listed
+        .into_iter()
+        .map(|mut tool| {
+            tool.description = truncate_mcp_description(&tool.description);
+            tool.input_schema = normalize_mcp_json_schema(&tool.input_schema, true);
+            tool
+        })
+        .collect();
     Ok(ServerConnectionBundle {
         server_name: server.config.name.clone(),
-        invoker,
+        invoker: connection,
         raw_tools,
     })
 }
@@ -1245,11 +1711,24 @@ async fn connect_and_list_once(
 pub(crate) fn assign_collision_safe_tool_names(
     bundles: &[ServerConnectionBundle],
 ) -> Vec<LoadedMcpTool> {
+    // Assign a unique normalized server slug per bundle FIRST so colliding server names (e.g.
+    // `my.srv` and `my_srv`) disambiguate on the server segment (`mcp__my_srv_2__mcp_skill_load`)
+    // rather than mangling the tool segment (`mcp__my_srv__mcp_skill_load_2`), preserving
+    // overflow exemption for genuine skill tools while maintaining global injectivity.
+    let mut used_servers = BTreeSet::new();
     let mut used = BTreeSet::new();
     let mut out = Vec::new();
     for bundle in bundles {
-        for (raw_name, description, schema) in &bundle.raw_tools {
-            let base = build_mcp_tool_name(&bundle.server_name, raw_name);
+        let base_server = crate::schema::normalize_mcp_name(&bundle.server_name);
+        let mut server_slug = base_server.clone();
+        let mut server_suffix = 2usize;
+        while !used_servers.insert(server_slug.clone()) {
+            server_slug = format!("{base_server}_{server_suffix}");
+            server_suffix += 1;
+        }
+        for tool in &bundle.raw_tools {
+            let tool_slug = crate::schema::normalize_mcp_name(&tool.name);
+            let base = format!("mcp__{server_slug}__{tool_slug}");
             let mut candidate = base.clone();
             let mut suffix = 2usize;
             while !used.insert(candidate.clone()) {
@@ -1259,9 +1738,12 @@ pub(crate) fn assign_collision_safe_tool_names(
             out.push(LoadedMcpTool {
                 qualified_name: candidate,
                 server_name: bundle.server_name.clone(),
-                raw_tool_name: raw_name.clone(),
-                description: description.clone(),
-                input_schema: schema.clone(),
+                raw_tool_name: tool.name.clone(),
+                title: tool.title.clone(),
+                description: tool.description.clone(),
+                input_schema: tool.input_schema.clone(),
+                output_schema: tool.output_schema.clone(),
+                annotations: tool.annotations.clone(),
                 invoker: Arc::clone(&bundle.invoker),
             });
         }
@@ -1282,7 +1764,7 @@ where
     let mut errors: Vec<McpToolErrorEntry> = Vec::new();
 
     for srv in servers {
-        match connect_single_server_with_retries(srv, base_env).await {
+        match connect_single_server_with_retries(srv, base_env, &ConnectOptions::default()).await {
             Ok(bundle) => {
                 bundles.push(bundle);
             }
@@ -1351,6 +1833,7 @@ pub async fn validate_mcp_server_with_env(
             tool_count: None,
             tools: None,
             latency_ms: Some(0),
+            server_icons: None,
         });
     }
     // Validation should not spend 6s retrying inside a 10s check
@@ -1364,7 +1847,7 @@ pub async fn validate_mcp_server_with_env(
 
     match tokio::time::timeout(
         VALIDATION_TIMEOUT,
-        connect_single_server_with_retries(&target, base_env),
+        connect_single_server_with_retries(&target, base_env, &ConnectOptions::default()),
     )
     .await
     {
@@ -1373,16 +1856,17 @@ pub async fn validate_mcp_server_with_env(
             let tools: Vec<McpValidatedToolSummary> = bundle
                 .raw_tools
                 .iter()
-                .map(|(n, desc, _)| McpValidatedToolSummary {
-                    name: n.clone(),
-                    description: if desc.is_empty() {
+                .map(|tool| McpValidatedToolSummary {
+                    name: tool.name.clone(),
+                    description: if tool.description.is_empty() {
                         None
                     } else {
-                        Some(desc.clone())
+                        Some(tool.description.clone())
                     },
                 })
                 .collect();
             let count = tools.len();
+            let icons = McpIcon::list_from_server_info(&bundle.invoker.server_info());
             bundle.invoker.close().await;
             Ok(McpValidationResult {
                 name: target.config.name,
@@ -1392,6 +1876,7 @@ pub async fn validate_mcp_server_with_env(
                 tool_count: Some(count),
                 tools: Some(tools),
                 latency_ms: Some(latency_ms),
+                server_icons: (!icons.is_empty()).then_some(icons),
             })
         }
         Ok(Err(err)) => Ok(McpValidationResult {
@@ -1402,6 +1887,7 @@ pub async fn validate_mcp_server_with_env(
             tool_count: None,
             tools: None,
             latency_ms: Some(started.elapsed().as_millis() as u64),
+            server_icons: None,
         }),
         Err(_) => Ok(McpValidationResult {
             name: target.config.name,
@@ -1411,6 +1897,7 @@ pub async fn validate_mcp_server_with_env(
             tool_count: None,
             tools: None,
             latency_ms: Some(started.elapsed().as_millis() as u64),
+            server_icons: None,
         }),
     }
 }
@@ -1437,7 +1924,9 @@ enum IncomingFrame<'a> {
     Response(u64),
     /// A server-to-client request that must be answered.
     Request { id: &'a Value, method: &'a str },
-    /// A notification, or a frame we do not track; ignored.
+    /// A server-to-client notification.
+    Notification { method: &'a str },
+    /// A frame we do not track; ignored.
     Ignored,
 }
 
@@ -1445,7 +1934,7 @@ fn classify_frame(msg: &Value) -> IncomingFrame<'_> {
     if let Some(method) = msg.get("method").and_then(Value::as_str) {
         return match msg.get("id") {
             Some(id) if !id.is_null() => IncomingFrame::Request { id, method },
-            _ => IncomingFrame::Ignored,
+            _ => IncomingFrame::Notification { method },
         };
     }
     if msg.get("result").is_none() && msg.get("error").is_none() {
@@ -1457,17 +1946,13 @@ fn classify_frame(msg: &Value) -> IncomingFrame<'_> {
     }
 }
 
-/// The reply a client owes a server-initiated request: `ping` gets an empty result (MCP
-/// lifecycle spec); anything else is a capability we never advertised, so -32601.
+/// The reply a client owes a server-initiated request when no protocol client is attached:
+/// `ping` gets an empty result (MCP lifecycle spec); anything else is -32601.
+#[cfg(test)]
 fn server_request_reply(id: &Value, method: &str) -> Value {
-    if method == "ping" {
-        json!({ "jsonrpc": "2.0", "id": id, "result": {} })
-    } else {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {method}") },
-        })
+    match default_request_result(method) {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
     }
 }
 
@@ -1478,81 +1963,91 @@ fn frames(msg: &Value) -> &[Value] {
     }
 }
 
-/// Replies for every server-initiated request in `msg` (a single frame or a batch).
-fn server_request_replies(msg: &Value) -> Vec<Value> {
-    frames(msg)
-        .iter()
-        .filter_map(|item| match classify_frame(item) {
-            IncomingFrame::Request { id, method } => Some(server_request_reply(id, method)),
-            _ => None,
-        })
+/// The outcome a response frame carries.
+fn response_outcome(msg: &Value) -> Result<Value, TransportError> {
+    match msg.get("error") {
+        Some(err) => Err(TransportError::Rpc(RpcError::from_value(err))),
+        None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+    }
+}
+
+fn incoming_request(id: &Value, method: &str, frame: &Value) -> IncomingRequest {
+    IncomingRequest {
+        id: id.clone(),
+        method: method.to_owned(),
+        params: frame.get("params").cloned().unwrap_or(Value::Null),
+    }
+}
+
+/// Routes every frame of `msg` (one frame or a batch): responses resolve pending client
+/// requests, notifications go to `sink`, and server requests are returned for the caller to
+/// answer with [`answer_server_request`].
+fn dispatch_incoming(
+    pending: &PendingMap,
+    msg: &Value,
+    sink: &dyn ServerMessageSink,
+) -> Vec<IncomingRequest> {
+    let mut requests = Vec::new();
+    for frame in frames(msg) {
+        match classify_frame(frame) {
+            IncomingFrame::Response(id) => {
+                if let Some((_, tx)) = pending.remove(&id) {
+                    let _ = tx.send(response_outcome(frame));
+                }
+            }
+            IncomingFrame::Request { id, method } => {
+                requests.push(incoming_request(id, method, frame));
+            }
+            IncomingFrame::Notification { method } => {
+                sink.handle_notification(method, frame.get("params").unwrap_or(&Value::Null));
+            }
+            IncomingFrame::Ignored => {}
+        }
+    }
+    requests
+}
+
+/// [`dispatch_incoming`] for HTTP, which has no pending map: the outcome of response `want_id`
+/// if `msg` carries it, plus the server requests to answer.
+fn route_http_message(
+    msg: &Value,
+    want_id: u64,
+    sink: &dyn ServerMessageSink,
+) -> (Option<Result<Value, TransportError>>, Vec<IncomingRequest>) {
+    let mut result = None;
+    let mut requests = Vec::new();
+    for frame in frames(msg) {
+        match classify_frame(frame) {
+            IncomingFrame::Response(id) if id == want_id && result.is_none() => {
+                result = Some(response_outcome(frame));
+            }
+            IncomingFrame::Request { id, method } => {
+                requests.push(incoming_request(id, method, frame));
+            }
+            IncomingFrame::Notification { method } => {
+                sink.handle_notification(method, frame.get("params").unwrap_or(&Value::Null));
+            }
+            _ => {}
+        }
+    }
+    (result, requests)
+}
+
+/// Test shim over [`dispatch_incoming`] with the default sink: resolves responses and returns
+/// the replies owed to server requests.
+#[cfg(test)]
+fn dispatch_jsonrpc_response(pending: &PendingMap, msg: Value) -> Vec<Value> {
+    dispatch_incoming(pending, &msg, &DefaultServerMessageSink)
+        .into_iter()
+        .map(|req| server_request_reply(&req.id, &req.method))
         .collect()
 }
 
-/// Resolves pending client requests from responses in `msg` and returns the replies owed
-/// to any server-initiated requests it contained; the caller must send them back.
-#[must_use]
-fn dispatch_jsonrpc_response(
-    pending: &DashMap<u64, oneshot::Sender<Result<Value, String>>>,
-    msg: Value,
-) -> Vec<Value> {
-    for item in frames(&msg) {
-        dispatch_single_response(pending, item);
-    }
-    server_request_replies(&msg)
-}
-
-fn dispatch_single_response(
-    pending: &DashMap<u64, oneshot::Sender<Result<Value, String>>>,
-    msg: &Value,
-) {
-    let IncomingFrame::Response(id) = classify_frame(msg) else {
-        return;
-    };
-    let Some((_, tx)) = pending.remove(&id) else {
-        return;
-    };
-    if let Some(err) = msg.get("error") {
-        let message = err
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("MCP JSON-RPC error");
-        let _ = tx.send(Err(message.to_owned()));
-    } else {
-        let result = msg.get("result").cloned().unwrap_or(Value::Null);
-        let _ = tx.send(Ok(result));
-    }
-}
-
+#[cfg(test)]
 fn extract_matching_rpc_result(msg: &Value, want_id: u64) -> Option<Result<Value, String>> {
-    if let Some(arr) = msg.as_array() {
-        for item in arr {
-            if let Some(r) = extract_single_rpc_result(item, want_id) {
-                return Some(r);
-            }
-        }
-        None
-    } else {
-        extract_single_rpc_result(msg, want_id)
-    }
-}
-
-fn extract_single_rpc_result(msg: &Value, want_id: u64) -> Option<Result<Value, String>> {
-    let IncomingFrame::Response(id) = classify_frame(msg) else {
-        return None;
-    };
-    if id != want_id {
-        return None;
-    }
-    if let Some(err) = msg.get("error") {
-        let message = err
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("MCP JSON-RPC error");
-        Some(Err(message.to_owned()))
-    } else {
-        Some(Ok(msg.get("result").cloned().unwrap_or(Value::Null)))
-    }
+    route_http_message(msg, want_id, &DefaultServerMessageSink)
+        .0
+        .map(|r| r.map_err(|e| e.to_string()))
 }
 
 #[cfg(test)]

@@ -159,7 +159,7 @@ fn workflow_compiler_rejects_static_and_dynamic_imports_and_missing_exports() {
 }
 
 #[tokio::test]
-async fn quickjs_enforces_byte_heap_limit_without_crashing_process() {
+async fn code_mode_enforces_byte_heap_limit_without_crashing_process() {
     let opts = CodeModeOptions {
         limits: CodeModeLimits {
             max_memory_bytes: 4 * 1024 * 1024, // 4 MiB hard cap
@@ -174,14 +174,14 @@ async fn quickjs_enforces_byte_heap_limit_without_crashing_process() {
         r#"
         const chunks: string[] = [];
         while (true) {
-            chunks.push("x".repeat(256 * 1024));
+            chunks.push("x".repeat(256 * 1024) + chunks.length);
         }
         "#,
         Arc::new(EchoCatalog),
         opts,
     )
     .await
-    .expect_err("runaway heap allocation must fail under set_memory_limit");
+    .expect_err("runaway heap allocation must fail under max_heap_bytes");
 
     let msg = err.to_string().to_ascii_lowercase();
     assert!(
@@ -201,7 +201,7 @@ async fn quickjs_enforces_byte_heap_limit_without_crashing_process() {
 }
 
 #[tokio::test]
-async fn quickjs_interrupt_handler_terminates_infinite_loop_and_cancellation() {
+async fn code_mode_terminates_infinite_loop_and_cancellation() {
     let started = Instant::now();
     let err = execute_code_mode(
         "while (true) {}",
@@ -216,7 +216,7 @@ async fn quickjs_interrupt_handler_terminates_infinite_loop_and_cancellation() {
         },
     )
     .await
-    .expect_err("while(true){} must be terminated by wall-clock interrupt handler");
+    .expect_err("while(true){} must be terminated by the timeout");
 
     assert!(
         started.elapsed() < Duration::from_secs(3),
@@ -276,73 +276,54 @@ async fn quickjs_interrupt_handler_terminates_infinite_loop_and_cancellation() {
 }
 
 #[tokio::test]
-async fn realm_seals_globals_freezes_intrinsics_and_supports_deterministic_clock_rng() {
-    // 1. All 9 global constructor/prototype escape probes + ambient globals + frozen intrinsics
+async fn code_mode_has_no_ambient_globals_dynamic_code_or_cross_run_state() {
+    // 1. Function-constructor / eval escapes are refused, and no ambient host globals exist.
     let probe_res = execute_code_mode(
         r#"
         const body = "return [typeof process, typeof Bun, typeof fetch]";
-        const probes = [
-          () => (globalThis as any).constructor.constructor(body)(),
-          () => Reflect.get(globalThis, "constructor").constructor(body)(),
-          () => Object.getPrototypeOf(globalThis).constructor.constructor(body)(),
-          () => Reflect.getPrototypeOf(globalThis).constructor.constructor(body)(),
-          () => (globalThis as any).__proto__.constructor.constructor(body)(),
-          () => Function("return this")().constructor.constructor(body)(),
-          () => (globalThis as any).valueOf().constructor.constructor(body)(),
-          () => (globalThis as any).toString.constructor(body)(),
-          () => Object.getOwnPropertyDescriptor(globalThis, "constructor")!.value.constructor(body)(),
-        ].map(probe => {
-          try { return probe(); }
-          catch (error: any) { return error.constructor.constructor(body)(); }
-        });
-
-        let prototypeMutationBlocked = false;
-        try {
-          (Object.prototype as any).polluted = "bad";
-        } catch {
-          prototypeMutationBlocked = true;
-        }
-
-        const dynamicImports: Array<{ message: string; host: string[] }> = [];
-        for (const spec of ["node:fs", "bun", "https://example.invalid/mod.js"]) {
+        const attempt = (probe: () => unknown) => {
           try {
-            await import(spec);
-          } catch (err: any) {
-            dynamicImports.push({
-              message: String(err.message),
-              host: err.constructor.constructor(body)(),
-            });
+            const out = probe();
+            return Array.isArray(out) ? out : "returned";
+          } catch {
+            return "blocked";
           }
+        };
+        const probes = [
+          () => (Function as any)(body)(),
+          () => (() => {}).constructor(body)(),
+          () => (async () => {}).constructor(body)(),
+          () => (function* () {}).constructor(body)(),
+          () => Object.getPrototypeOf(tools).constructor.constructor(body)(),
+          () => (tools as any).__proto__.constructor.constructor(body)(),
+          () => (0, (Function as any)("return eval")())(body),
+          () => new Error("x").constructor.constructor(body)(),
+          () => (tools.call as any).constructor(body)(),
+        ].map(attempt);
+
+        let setPrototypeBlocked = false;
+        try {
+          Object.setPrototypeOf({}, null);
+        } catch {
+          setPrototypeBlocked = true;
         }
 
         return {
           probes,
-          prototypeMutationBlocked,
-          frozen: {
-            objectProto: Object.isFrozen(Object.prototype),
-            arrayProto: Object.isFrozen(Array.prototype),
-            functionProto: Object.isFrozen(Function.prototype),
-            promiseProto: Object.isFrozen(Promise.prototype),
-            json: Object.isFrozen(JSON),
-            math: Object.isFrozen(Math),
-            tools: Object.isFrozen(tools),
-            console: Object.isFrozen(console),
-          },
+          setPrototypeBlocked,
           ambient: [
-            typeof (globalThis as any).fetch,
-            typeof (globalThis as any).process,
-            typeof (globalThis as any).Bun,
-            typeof (globalThis as any).ShadowRealm,
-            typeof (globalThis as any).WebAssembly,
-            typeof (globalThis as any).Atomics,
-            typeof (globalThis as any).SharedArrayBuffer,
-            typeof (globalThis as any).WeakRef,
-            typeof (globalThis as any).FinalizationRegistry,
-            typeof (globalThis as any).Intl,
-            typeof (globalThis as any).eval,
+            typeof fetch,
+            typeof process,
+            typeof Bun,
+            typeof Intl,
+            typeof WebAssembly,
+            typeof SharedArrayBuffer,
+            typeof WeakRef,
+            typeof Proxy,
+            typeof Reflect,
+            typeof setTimeout,
+            typeof eval,
           ],
-          importMetaKeys: Object.getOwnPropertyNames(import.meta),
-          dynamicImports,
         };
         "#,
         Arc::new(EchoCatalog),
@@ -351,38 +332,58 @@ async fn realm_seals_globals_freezes_intrinsics_and_supports_deterministic_clock
     .await
     .expect("security probe script should succeed");
 
-    assert_eq!(
-        probe_res.value["probes"],
-        json!(vec![vec!["undefined", "undefined", "undefined"]; 9])
-    );
-    assert_eq!(probe_res.value["prototypeMutationBlocked"], json!(true));
-    assert_eq!(probe_res.value["frozen"]["objectProto"], json!(true));
-    assert_eq!(probe_res.value["frozen"]["arrayProto"], json!(true));
-    assert_eq!(probe_res.value["frozen"]["functionProto"], json!(true));
-    assert_eq!(probe_res.value["frozen"]["promiseProto"], json!(true));
-    assert_eq!(probe_res.value["frozen"]["json"], json!(true));
-    assert_eq!(probe_res.value["frozen"]["math"], json!(true));
-    assert_eq!(probe_res.value["frozen"]["tools"], json!(true));
-    assert_eq!(probe_res.value["frozen"]["console"], json!(true));
-    assert_eq!(probe_res.value["ambient"], json!(vec!["undefined"; 11]));
-    assert_eq!(probe_res.value["importMetaKeys"], json!([]));
-    assert_eq!(
-        probe_res.value["dynamicImports"].as_array().unwrap().len(),
-        3
-    );
-    for entry in probe_res.value["dynamicImports"].as_array().unwrap() {
+    for (index, probe) in probe_res.value["probes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
         assert!(
-            entry["message"]
-                .as_str()
-                .unwrap()
-                .contains("imports are not available in code mode")
+            probe == &json!("blocked") || probe == &json!(["undefined", "undefined", "undefined"]),
+            "escape probe {index} reached something: {probe}"
         );
-        assert_eq!(
-            entry["host"],
-            json!(["undefined", "undefined", "undefined"])
+    }
+    assert_eq!(probe_res.value["setPrototypeBlocked"], json!(true));
+    assert_eq!(probe_res.value["ambient"], json!(vec!["undefined"; 11]));
+
+    // 2. Static and dynamic imports never load anything.
+    for source in [
+        r#"import fs from "node:fs"; return 1;"#,
+        r#"const fs = await import("node:fs"); return typeof fs;"#,
+        r#"return Object.keys(import.meta);"#,
+        r#"return typeof require("node:fs");"#,
+    ] {
+        let err = execute_code_mode(source, Arc::new(EchoCatalog), CodeModeOptions::default())
+            .await
+            .expect_err("imports must not load modules");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("import") || msg.contains("syntax") || msg.contains("module"),
+            "unexpected import error for {source:?}: {msg}"
         );
     }
 
+    // 3. Each run gets a fresh VM: prototype pollution never leaks into the next run.
+    let polluted = execute_code_mode(
+        r#"(Object.prototype as any).polluted = "bad"; return ({} as any).polluted;"#,
+        Arc::new(EchoCatalog),
+        CodeModeOptions::default(),
+    )
+    .await
+    .expect("pollution run");
+    assert_eq!(polluted.value, json!("bad"));
+    let clean = execute_code_mode(
+        r#"return typeof ({} as any).polluted;"#,
+        Arc::new(EchoCatalog),
+        CodeModeOptions::default(),
+    )
+    .await
+    .expect("clean run");
+    assert_eq!(clean.value, json!("undefined"));
+}
+
+#[tokio::test]
+async fn realm_supports_workflow_determinism_traps_and_seeded_clock_rng() {
     // 2. Workflow determinism traps vs seeded clock/RNG
     let trap_check = eval_isolated_module(
         r#"
@@ -814,39 +815,128 @@ fn code_mode_options(timeout_ms: u64, cancel_token: Option<CancellationToken>) -
     }
 }
 
+/// A catalog whose tools never return until cancelled; records that cancellation reached them.
+/// A catalog whose calls hang until cancelled, then take a moment to wind down before recording
+/// that they saw the cancel: a run that returns without waiting for its calls to settle is caught.
+struct HungCatalog {
+    saw_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Signalled when a call starts, so a test can cancel a call that is really in flight
+    /// instead of guessing how long the VM takes to reach it.
+    entered: Arc<Notify>,
+}
+
+#[async_trait]
+impl CodeModeCatalog for HungCatalog {
+    async fn search(&self, _query: &str, cancel: CancellationToken) -> Result<Value, String> {
+        self.entered.notify_one();
+        cancel.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.saw_cancel.store(true, Ordering::SeqCst);
+        Err("cancelled".to_owned())
+    }
+
+    async fn call(
+        &self,
+        _name: &str,
+        _arguments: Value,
+        cancel: CancellationToken,
+    ) -> Result<Value, String> {
+        self.entered.notify_one();
+        cancel.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.saw_cancel.store(true, Ordering::SeqCst);
+        Err("cancelled".to_owned())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn code_mode_times_out_on_pending_await() {
+async fn code_mode_fails_fast_on_a_promise_that_can_never_settle() {
     let started = Instant::now();
     let res = tokio::time::timeout(
         PENDING_PROMISE_RETURN_BOUND,
         execute_code_mode(
             "await new Promise(() => {}); return 1;",
             Arc::new(EchoCatalog),
-            code_mode_options(300, None),
+            code_mode_options(30_000, None),
         ),
     )
     .await
-    .expect("code mode must honour its timeout on a pending await");
+    .expect("a deadlocked await must end the run");
 
+    match res {
+        Err(VmError::Execution(message)) => {
+            assert!(
+                message.contains("never settle"),
+                "unexpected error: {message}"
+            );
+        }
+        other => panic!("expected a never-settle error, got {other:?}"),
+    }
     assert!(
-        matches!(res, Err(VmError::TimedOut { timeout_ms: 300 })),
-        "expected TimedOut, got {res:?}"
-    );
-    assert!(
-        started.elapsed() >= Duration::from_millis(250),
-        "returned before the deadline: {:?}",
+        started.elapsed() < Duration::from_secs(5),
+        "deadlock detection should not wait for the timeout: {:?}",
         started.elapsed()
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn code_mode_cancellation_interrupts_pending_await() {
+async fn code_mode_times_out_on_a_hung_tool_and_cancels_it() {
+    let saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = Instant::now();
     let res = tokio::time::timeout(
         PENDING_PROMISE_RETURN_BOUND,
         execute_code_mode(
-            "await new Promise(() => {}); return 1;",
-            Arc::new(EchoCatalog),
-            code_mode_options(30_000, Some(cancel_after(Duration::from_millis(200)))),
+            r#"return await tools.call("hang", {});"#,
+            Arc::new(HungCatalog {
+                saw_cancel: Arc::clone(&saw_cancel),
+                entered: Arc::default(),
+            }),
+            // Long enough for a loaded machine's VM to reach the call before the deadline.
+            code_mode_options(1_500, None),
+        ),
+    )
+    .await
+    .expect("code mode must honour its timeout on a pending tool call");
+
+    assert!(
+        matches!(res, Err(VmError::TimedOut { timeout_ms: 1_500 })),
+        "expected TimedOut, got {res:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(1_400),
+        "returned before the deadline: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        saw_cancel.load(Ordering::SeqCst),
+        "the hung tool must observe cancellation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_cancellation_interrupts_a_hung_tool() {
+    let saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Cancel once the tool call is in flight. A fixed delay can fire before a slow machine's VM
+    // reaches the call, and a call that never started has nothing to observe.
+    let entered = Arc::new(Notify::new());
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+        let entered = Arc::clone(&entered);
+        let trigger = cancel.clone();
+        async move {
+            entered.notified().await;
+            trigger.cancel();
+        }
+    });
+    let res = tokio::time::timeout(
+        PENDING_PROMISE_RETURN_BOUND,
+        execute_code_mode(
+            r#"return await tools.search("anything");"#,
+            Arc::new(HungCatalog {
+                saw_cancel: Arc::clone(&saw_cancel),
+                entered,
+            }),
+            code_mode_options(30_000, Some(cancel)),
         ),
     )
     .await
@@ -855,5 +945,202 @@ async fn code_mode_cancellation_interrupts_pending_await() {
     assert!(
         matches!(res, Err(VmError::Cancelled)),
         "expected Cancelled, got {res:?}"
+    );
+    assert!(
+        saw_cancel.load(Ordering::SeqCst),
+        "the hung tool must observe cancellation"
+    );
+}
+
+/// psychoscript checks its clock only between VM steps; near the heap cap a loop of equal large
+/// strings spends its time in collections between those checks. The deadline must still return
+/// on time (the VM runs on its own thread).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_deadline_holds_when_the_vm_stalls_between_clock_checks() {
+    let started = Instant::now();
+    let res = tokio::time::timeout(
+        PENDING_PROMISE_RETURN_BOUND,
+        execute_code_mode(
+            r#"const chunks: string[] = []; while (true) { chunks.push("x".repeat(256 * 1024)); }"#,
+            Arc::new(EchoCatalog),
+            CodeModeOptions {
+                limits: CodeModeLimits {
+                    timeout_ms: 500,
+                    max_memory_bytes: 4 * 1024 * 1024,
+                    ..CodeModeLimits::default()
+                },
+                cancel_token: None,
+                on_call_event: None,
+            },
+        ),
+    )
+    .await
+    .expect("the deadline must return even while the VM is stalled");
+    assert!(
+        matches!(
+            res,
+            Err(VmError::TimedOut { .. }) | Err(VmError::OutOfMemory { .. })
+        ),
+        "expected TimedOut or OutOfMemory, got {res:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn code_mode_waits_for_unawaited_tool_calls_and_formats_console_like_json() {
+    struct CountingCatalog(AtomicUsize);
+
+    #[async_trait]
+    impl CodeModeCatalog for CountingCatalog {
+        async fn search(&self, _query: &str, _cancel: CancellationToken) -> Result<Value, String> {
+            Ok(json!([]))
+        }
+        async fn call(
+            &self,
+            _name: &str,
+            _arguments: Value,
+            _cancel: CancellationToken,
+        ) -> Result<Value, String> {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    let catalog = Arc::new(CountingCatalog(AtomicUsize::new(0)));
+    let res = execute_code_mode(
+        r#"
+        tools.call("write", { n: 1 });
+        tools.call("write", { n: 2 }).then(() => tools.call("write", { n: 3 }));
+        console.log("n", 1, 2.5, true, null, undefined, { a: [1, "b"] }, () => 1);
+        console.error(new TypeError("bad"));
+        return "started";
+        "#,
+        Arc::clone(&catalog) as Arc<dyn CodeModeCatalog>,
+        CodeModeOptions::default(),
+    )
+    .await
+    .expect("fire-and-forget run");
+    assert_eq!(res.value, json!("started"));
+    assert_eq!(
+        catalog.0.load(Ordering::SeqCst),
+        3,
+        "un-awaited tool calls (and calls they chain) must finish before the run returns"
+    );
+    assert_eq!(res.call_count, 3);
+    assert_eq!(
+        res.logs,
+        vec![
+            r#"n 1 2.5 true null undefined {"a":[1,"b"]} undefined"#.to_owned(),
+            "[error] TypeError: bad".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn code_mode_calls_listed_tools_directly_with_suggestions_and_string_shorthand() {
+    struct ListedCatalog;
+
+    #[async_trait]
+    impl CodeModeCatalog for ListedCatalog {
+        async fn search(&self, query: &str, _cancel: CancellationToken) -> Result<Value, String> {
+            Ok(json!({ "query": query }))
+        }
+        async fn call(
+            &self,
+            name: &str,
+            arguments: Value,
+            _cancel: CancellationToken,
+        ) -> Result<Value, String> {
+            if name == "fail" {
+                return Err("disk full".to_owned());
+            }
+            Ok(json!({ "tool": name, "args": arguments }))
+        }
+        fn tools(&self) -> Vec<cowork_js_vm::CodeModeToolInfo> {
+            let tool = |name: &str, schema: Value| cowork_js_vm::CodeModeToolInfo {
+                name: name.to_owned(),
+                description: format!("{name} tool"),
+                input_schema: schema,
+            };
+            vec![
+                tool(
+                    "read",
+                    json!({ "type": "object", "properties": { "filePath": { "type": "string" }, "limit": { "type": "integer" } }, "required": ["filePath"] }),
+                ),
+                tool(
+                    "bash",
+                    json!({ "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] }),
+                ),
+                tool("fail", json!({ "type": "object", "properties": {} })),
+                tool(
+                    "mcp-docs.lookup",
+                    json!({ "type": "object", "properties": {} }),
+                ),
+            ]
+        }
+    }
+
+    let res = execute_code_mode(
+        r#"
+        const [a, b, c, d] = await Promise.allSettled([
+          tools.read({ filePath: "a.txt", limit: 2 }),
+          tools.bash("ls -la"),
+          tools.fail(),
+          tools["mcp-docs.lookup"]({}),
+        ]);
+        let unknown = "";
+        try { await tools.readFile({ filePath: "x" }); } catch (e) { unknown = String(e.message); }
+        let badArgs = "";
+        try { await tools.read("a.txt", { limit: 1 }); } catch (e) { badArgs = String(e.message); }
+        let nested = "";
+        try { await tools.fs.read({}); } catch (e) { nested = String(e.message); }
+        const legacy = await tools.call("read", { filePath: "legacy.txt" });
+        return {
+          a: a.value, b: b.value, c: [c.status, String(c.reason.message)], d: d.value,
+          unknown, badArgs, nested, legacy, keys: Object.keys(tools),
+        };
+        "#,
+        Arc::new(ListedCatalog),
+        CodeModeOptions::default(),
+    )
+    .await
+    .expect("direct-call run");
+
+    let v = &res.value;
+    assert_eq!(
+        v["a"],
+        json!({ "tool": "read", "args": { "filePath": "a.txt", "limit": 2 } })
+    );
+    assert_eq!(
+        v["b"],
+        json!({ "tool": "bash", "args": { "command": "ls -la" } })
+    );
+    assert_eq!(v["c"], json!(["rejected", "disk full"]));
+    assert_eq!(v["d"], json!({ "tool": "mcp-docs.lookup", "args": {} }));
+    let unknown = v["unknown"].as_str().unwrap();
+    assert!(unknown.contains("Unknown tool 'readFile'"), "{unknown}");
+    assert!(unknown.contains("tools.read"), "{unknown}");
+    let bad_args = v["badArgs"].as_str().unwrap();
+    assert!(bad_args.contains("single input object"), "{bad_args}");
+    assert!(
+        v["nested"].as_str().unwrap().contains("not a tool"),
+        "{}",
+        v["nested"]
+    );
+    assert_eq!(v["legacy"]["args"], json!({ "filePath": "legacy.txt" }));
+    assert_eq!(
+        v["keys"],
+        json!(["call", "search", "bash", "fail", "mcp-docs.lookup", "read"])
+    );
+    assert_eq!(res.call_count, 5);
+
+    assert_eq!(
+        cowork_js_vm::code_mode_tool_expression("mcp-docs.lookup"),
+        r#"tools["mcp-docs.lookup"]"#
     );
 }

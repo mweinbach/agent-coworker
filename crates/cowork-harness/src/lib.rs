@@ -7,26 +7,17 @@
 //!   `InteractionManager` (`requestApproval`, `requestUserInput`).
 //! - **Collaborative subagents (`AgentControl`)**: Enforces `MAX_SUBAGENT_DEPTH = 1` and
 //!   `MAX_ACTIVE_SUBAGENTS = 16`, role floors, `targetPaths`, and cross-provider child routing.
-//! - **Durable Task mode (`TaskCoordinator`)**: Optimistic concurrency (`expectedRevision`), DAG
-//!   work-item claims, blocking questions auto-resume, `ArtifactVersionStore`, and minimum 3-round
-//!   independent reviewer verification.
 
 pub mod agents;
 pub mod attachments;
-pub mod backups;
-pub mod canvas;
 pub mod extensions;
 pub mod idempotency;
-pub mod importers;
 pub mod interactions;
 pub mod memory_generator;
-pub mod ooxml;
-pub mod presentation;
+mod native_tool_approval;
 mod prompt_template;
-pub mod skill_improvement;
 pub mod steer;
 pub mod system_prompt;
-pub mod tasks;
 pub mod title;
 pub mod turn_runner;
 
@@ -68,9 +59,6 @@ pub const MAX_SUBAGENT_DEPTH: u8 = 1;
 /// Maximum concurrent active child subagents per parent session.
 pub const MAX_ACTIVE_SUBAGENTS: usize = 16;
 
-/// Minimum independent reviewer verification rounds enforced by `reviewTask`.
-pub const MIN_TASK_REVIEW_ROUNDS: u32 = 3;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,8 +67,6 @@ mod tests {
     fn harness_orchestration_limits_match_architecture() {
         assert_eq!(MAX_SUBAGENT_DEPTH, 1);
         assert_eq!(MAX_ACTIVE_SUBAGENTS, 16);
-        assert_eq!(MIN_TASK_REVIEW_ROUNDS, 3);
-        assert_eq!(cowork_providers::registered_provider_ids().count(), 14);
-        assert_eq!(cowork_tools::CANONICAL_BUILTIN_TOOL_IDS.len(), 27);
+        assert_eq!(cowork_providers::registered_provider_ids().count(), 16);
     }
 }

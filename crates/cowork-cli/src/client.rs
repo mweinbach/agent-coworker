@@ -34,8 +34,7 @@ pub enum InboundRpcEvent {
 pub struct ReplRpcClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     next_id: i64,
-    pub pending_notifications: VecDeque<JsonRpcLiteNotification>,
-    pub pending_server_requests: VecDeque<JsonRpcLiteRequest>,
+    pub pending_events: VecDeque<InboundRpcEvent>,
 }
 
 impl ReplRpcClient {
@@ -49,8 +48,7 @@ impl ReplRpcClient {
         let mut client = Self {
             ws,
             next_id: 1,
-            pending_notifications: VecDeque::new(),
-            pending_server_requests: VecDeque::new(),
+            pending_events: VecDeque::new(),
         };
 
         let _ = client
@@ -98,6 +96,10 @@ impl ReplRpcClient {
         Ok(())
     }
 
+    pub fn clear_pending_events(&mut self) {
+        self.pending_events.clear();
+    }
+
     fn buffer_non_response_frame(&mut self, val: &Value) {
         let Some(m) = val.get("method").and_then(Value::as_str) else {
             return;
@@ -105,17 +107,18 @@ impl ReplRpcClient {
         if let Some(raw_id) = val.get("id")
             && let Ok(parsed_id) = serde_json::from_value::<JsonRpcLiteId>(raw_id.clone())
         {
-            self.pending_server_requests.push_back(JsonRpcLiteRequest {
-                id: parsed_id,
-                method: m.to_owned(),
-                params: val.get("params").cloned(),
-            });
-        } else {
-            self.pending_notifications
-                .push_back(JsonRpcLiteNotification {
+            self.pending_events
+                .push_back(InboundRpcEvent::ServerRequest(JsonRpcLiteRequest {
+                    id: parsed_id,
                     method: m.to_owned(),
                     params: val.get("params").cloned(),
-                });
+                }));
+        } else {
+            self.pending_events
+                .push_back(InboundRpcEvent::Notification(JsonRpcLiteNotification {
+                    method: m.to_owned(),
+                    params: val.get("params").cloned(),
+                }));
         }
     }
 
@@ -141,8 +144,9 @@ impl ReplRpcClient {
         let raw = serde_json::to_string(&req)?;
         self.ws.send(WsMessage::Text(raw.into())).await?;
 
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let next_msg = tokio::time::timeout(timeout, self.ws.next())
+            let next_msg = tokio::time::timeout_at(deadline, self.ws.next())
                 .await
                 .map_err(|_| RpcRequestError::TimedOut {
                     method: method.to_owned(),
@@ -178,11 +182,8 @@ impl ReplRpcClient {
     }
 
     pub async fn next_inbound_event(&mut self) -> anyhow::Result<InboundRpcEvent> {
-        if let Some(sr) = self.pending_server_requests.pop_front() {
-            return Ok(InboundRpcEvent::ServerRequest(sr));
-        }
-        if let Some(notif) = self.pending_notifications.pop_front() {
-            return Ok(InboundRpcEvent::Notification(notif));
+        if let Some(ev) = self.pending_events.pop_front() {
+            return Ok(ev);
         }
 
         loop {
@@ -234,5 +235,177 @@ impl ReplRpcClient {
 
     pub async fn close(mut self) {
         let _ = self.ws.close(None).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_hdr_async;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    #[allow(clippy::result_large_err)]
+    async fn spawn_mock_ws_server<F, Fut>(handler: F) -> String
+    where
+        F: FnOnce(tokio_tungstenite::WebSocketStream<TcpStream>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let ws = accept_hdr_async(stream, |_req: &Request, mut resp: Response| {
+                resp.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    HeaderValue::from_static(WEBSOCKET_SUBPROTOCOL),
+                );
+                Ok(resp)
+            })
+            .await
+            .expect("handshake");
+            handler(ws).await;
+        });
+        format!("ws://{addr}/ws")
+    }
+
+    async fn handle_initialize(ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>) {
+        // Expect initialize request (id: 1)
+        let msg = ws.next().await.expect("init req").expect("ok");
+        let val: Value = serde_json::from_str(msg.to_text().expect("text")).expect("json");
+        assert_eq!(val["method"], "initialize");
+        let resp = json!({ "id": val["id"], "result": {} });
+        ws.send(WsMessage::Text(resp.to_string().into()))
+            .await
+            .expect("send init resp");
+        // Expect initialized notification
+        let msg = ws.next().await.expect("initialized").expect("ok");
+        let val: Value = serde_json::from_str(msg.to_text().expect("text")).expect("json");
+        assert_eq!(val["method"], "initialized");
+    }
+
+    #[tokio::test]
+    async fn request_with_timeout_uses_fixed_total_deadline_under_continuous_frames() {
+        let url = spawn_mock_ws_server(|mut ws| async move {
+            handle_initialize(&mut ws).await;
+            let _req = ws.next().await;
+            // Emit notifications & pings every 25ms without ever answering the RPC.
+            for idx in 0..20 {
+                let _ = ws.send(WsMessage::Ping(vec![1, 2, 3].into())).await;
+                let notif = json!({
+                    "method": "item/agentMessage/delta",
+                    "params": { "threadId": "th-1", "delta": format!("chunk-{idx}") }
+                });
+                if ws
+                    .send(WsMessage::Text(notif.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+
+        let mut client = ReplRpcClient::connect_and_handshake(&url, "0.1.0-test")
+            .await
+            .expect("connect");
+
+        let started = std::time::Instant::now();
+        let err = client
+            .request_with_timeout("turn/interrupt", None, Duration::from_millis(120))
+            .await
+            .expect_err("must time out despite continuous frames");
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(
+                err.downcast_ref::<RpcRequestError>(),
+                Some(RpcRequestError::TimedOut { method }) if method == "turn/interrupt"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "request took too long ({elapsed:?}), deadline was reset on frames"
+        );
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn buffered_notifications_and_server_requests_preserve_fifo_and_clear_together() {
+        let url = spawn_mock_ws_server(|mut ws| async move {
+            handle_initialize(&mut ws).await;
+            let req_msg = ws.next().await.expect("rpc req").expect("ok");
+            let req_val: Value =
+                serde_json::from_str(req_msg.to_text().expect("text")).expect("json");
+            // Send Notification N1, then ServerRequest R2, then Notification N3, then RPC response.
+            let n1 = json!({
+                "method": "item/started",
+                "params": { "threadId": "th-1", "item": { "type": "toolCall", "toolName": "bash" } }
+            });
+            let r2 = json!({
+                "id": 99,
+                "method": "item/commandExecution/requestApproval",
+                "params": { "threadId": "th-1", "command": "echo hi" }
+            });
+            let n3 = json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "th-1", "delta": "after" }
+            });
+            let resp = json!({ "id": req_val["id"], "result": { "ok": true } });
+            for frame in [n1, r2, n3, resp] {
+                ws.send(WsMessage::Text(frame.to_string().into()))
+                    .await
+                    .expect("send frame");
+            }
+            // Keep socket open briefly for client reads.
+            let _ = ws.next().await;
+        })
+        .await;
+
+        let mut client = ReplRpcClient::connect_and_handshake(&url, "0.1.0-test")
+            .await
+            .expect("connect");
+
+        let res = client
+            .request("turn/start", Some(json!({ "threadId": "th-1" })))
+            .await
+            .expect("turn/start");
+        assert_eq!(res["ok"], true);
+
+        // Drain must preserve causal FIFO order: N1 -> R2 -> N3.
+        match client.next_inbound_event().await.expect("ev1") {
+            InboundRpcEvent::Notification(n) => assert_eq!(n.method, "item/started"),
+            other => panic!("expected Notification N1 first, got {other:?}"),
+        }
+        match client.next_inbound_event().await.expect("ev2") {
+            InboundRpcEvent::ServerRequest(r) => {
+                assert_eq!(r.method, "item/commandExecution/requestApproval");
+                assert_eq!(r.id, JsonRpcLiteId::Number(99));
+            }
+            other => panic!("expected ServerRequest R2 second, got {other:?}"),
+        }
+        match client.next_inbound_event().await.expect("ev3") {
+            InboundRpcEvent::Notification(n) => assert_eq!(n.method, "item/agentMessage/delta"),
+            other => panic!("expected Notification N3 third, got {other:?}"),
+        }
+
+        // Verify clear_pending_events removes both notifications and server requests.
+        client.buffer_non_response_frame(&json!({
+            "id": 100,
+            "method": "item/commandExecution/requestApproval",
+            "params": { "threadId": "th-old" }
+        }));
+        client.buffer_non_response_frame(&json!({
+            "method": "item/started",
+            "params": { "threadId": "th-old" }
+        }));
+        assert_eq!(client.pending_events.len(), 2);
+        client.clear_pending_events();
+        assert!(client.pending_events.is_empty());
+
+        client.close().await;
     }
 }

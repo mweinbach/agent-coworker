@@ -1,6 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { hostArch, hostPlatform } from "../src/platform/host";
+
 export type BuildTarget = {
   platform: NodeJS.Platform;
   arch: string;
@@ -13,17 +15,29 @@ export interface RmrfDeps {
   rmImpl?: (target: string, options: Parameters<typeof fs.rm>[1]) => Promise<void>;
 }
 
-function parseFlagValue(argv: string[], ...flagNames: string[]): string | null {
+export function parseFlagValue(argv: readonly string[], ...flagNames: string[]): string | null {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
-    if (!flagNames.includes(arg)) {
+    if (arg === undefined) {
       continue;
     }
-    const value = argv[index + 1];
-    if (!value || value.startsWith("--")) {
-      throw new Error(`Missing value for ${arg}`);
+    for (const flag of flagNames) {
+      if (arg === flag) {
+        const value = argv[index + 1];
+        if (!value || value.startsWith("--")) {
+          throw new Error(`Missing value for ${arg}`);
+        }
+        return value;
+      }
+      const prefix = `${flag}=`;
+      if (arg.startsWith(prefix)) {
+        const value = arg.slice(prefix.length);
+        if (!value) {
+          throw new Error(`Missing value for ${flag}`);
+        }
+        return value;
+      }
     }
-    return value;
   }
   return null;
 }
@@ -60,8 +74,10 @@ function normalizeBuildArch(arch: string): string {
 }
 
 export function resolveBuildTarget(
-  argv: string[],
+  argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
+  defaultPlatform: NodeJS.Platform = hostPlatform(),
+  defaultArch: string = hostArch(),
 ): BuildTarget {
   const envPlatform = env.COWORK_BUILD_PLATFORM?.trim() ? env.COWORK_BUILD_PLATFORM : undefined;
   const envArch = env.COWORK_BUILD_ARCH?.trim() ? env.COWORK_BUILD_ARCH : undefined;
@@ -76,8 +92,8 @@ export function resolveBuildTarget(
     (argv.includes("--x64") ? "x64" : null);
 
   return {
-    platform: normalizeBuildPlatform(explicitPlatform ?? envPlatform ?? process.platform),
-    arch: normalizeBuildArch(explicitArch ?? envArch ?? process.arch),
+    platform: normalizeBuildPlatform(explicitPlatform ?? envPlatform ?? defaultPlatform),
+    arch: normalizeBuildArch(explicitArch ?? envArch ?? defaultArch),
   };
 }
 
@@ -163,57 +179,4 @@ export async function runCommand(
   if (exitCode !== 0) {
     throw new Error(`Command failed (${exitCode}): ${command.join(" ")}`);
   }
-}
-
-function psQuoteSingle(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
-}
-
-export async function extractZipArchive(archivePath: string, destDir: string): Promise<void> {
-  if (process.platform === "win32") {
-    // Let Windows PowerShell rebuild its module path so it uses its own archive module.
-    const env = Object.fromEntries(
-      Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "psmodulepath"),
-    );
-    const command = `Expand-Archive -Path ${psQuoteSingle(archivePath)} -DestinationPath ${psQuoteSingle(destDir)} -Force`;
-    await runCommand(
-      [
-        "powershell.exe",
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        command,
-      ],
-      { cwd: path.dirname(destDir), env },
-    );
-    return;
-  }
-
-  await runCommand(["unzip", "-oq", archivePath, "-d", destDir], { cwd: path.dirname(destDir) });
-}
-
-export async function findFileRecursive(
-  dir: string,
-  wantedBasename: string,
-): Promise<string | null> {
-  const entries = await fs.readdir(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.isFile() && entry.name === wantedBasename) {
-      return path.join(dir, entry.name);
-    }
-  }
-
-  for (const entry of entries) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const found = await findFileRecursive(path.join(dir, entry.name), wantedBasename);
-    if (found) {
-      return found;
-    }
-  }
-
-  return null;
 }

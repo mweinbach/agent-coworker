@@ -5,12 +5,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    JSONRPC_PROTOCOL_VERSION, JsonRpcLiteError, WEBSOCKET_PROTOCOL_VERSION, WEBSOCKET_SUBPROTOCOL,
-    error_codes,
+    AlertCode, AlertSeverity, AlertSource, HarnessAlert, JSONRPC_PROTOCOL_VERSION,
+    JsonRpcLiteError, SessionBudgetEventType, SessionBudgetNotification, SessionErrorNotification,
+    SessionLogNotification, SessionSteerAcceptedNotification, SessionTodosNotification,
+    WEBSOCKET_PROTOCOL_VERSION, WEBSOCKET_SUBPROTOCOL, WorkspaceFileChangedNotification,
+    WorkspaceListChangedNotification, error_codes,
 };
 
-/// Canonical 21 JSON-RPC-lite schema namespaces (`src/server/jsonrpc/schema.ts` parity).
-pub const NAMESPACE_NAMES: [&str; 21] = [
+/// Canonical 17 JSON-RPC-lite schema namespaces.
+pub const NAMESPACE_NAMES: [&str; 17] = [
     "core",
     "threadTurn",
     "threadManagement",
@@ -25,13 +28,9 @@ pub const NAMESPACE_NAMES: [&str; 21] = [
     "plugins",
     "skills",
     "marketplaces",
-    "import",
     "memory",
-    "backups",
-    "skillImprovement",
     "commands",
     "workspace",
-    "tasks",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -185,6 +184,12 @@ pub struct JsonRpcThread {
     pub pinned_at: Option<String>,
     pub archived: bool,
     pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_id: Option<String>,
+    #[serde(default)]
+    pub unread: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turns: Option<Vec<crate::ProjectedTurn>>,
 }
@@ -221,6 +226,8 @@ pub struct ThreadResumeParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ThreadListParams {
     pub cwd: Option<String>,
+    pub project_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_positive_usize")]
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -258,6 +265,57 @@ pub struct ThreadPinnedSetParams {
 pub struct ThreadArchivedSetParams {
     pub thread_id: String,
     pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadProjectSetParams {
+    pub thread_id: String,
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadUnreadSetParams {
+    pub thread_id: String,
+    pub unread: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadSectionSetParams {
+    pub thread_id: String,
+    /// Omitted is invalid; null removes the chat from its section.
+    #[serde(deserialize_with = "deserialize_explicit_null")]
+    pub section_id: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadSectionUpsertParams {
+    pub cwd: Option<String>,
+    pub project_id: String,
+    pub section_id: String,
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_optional_safe_position")]
+    pub position: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadSectionDeleteParams {
+    pub cwd: Option<String>,
+    pub project_id: String,
+    pub section_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JsonRpcThreadSection {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub position: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -301,6 +359,37 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Rejects `limit: 0` to match `ws_jsonrpc_schema.json`'s `exclusiveMinimum: 0`.
+fn deserialize_optional_positive_usize<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<usize>::deserialize(deserializer)?;
+    if val == Some(0) {
+        return Err(serde::de::Error::custom("limit must be greater than 0"));
+    }
+    Ok(val)
+}
+
+pub const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
+
+/// Rejects `position > MAX_SAFE_INTEGER_U64` (and thus any `u64 > i64::MAX as u64`) so casting to
+/// SQLite `i64` can never wrap negative.
+fn deserialize_optional_safe_position<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<u64>::deserialize(deserializer)?;
+    if let Some(pos) = val
+        && pos > MAX_SAFE_INTEGER_U64
+    {
+        return Err(serde::de::Error::custom(format!(
+            "position must be <= {MAX_SAFE_INTEGER_U64}"
+        )));
+    }
+    Ok(val)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -397,6 +486,7 @@ pub struct WorkspaceSwitchParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkspaceBootstrapParams {
     pub cwd: Option<String>,
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -543,6 +633,22 @@ pub struct ProviderCodexAppServerUpdateParams {
     pub force: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderRuntimeStatusParams {
+    pub cwd: Option<String>,
+    pub provider: String,
+    pub check_latest: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderRuntimeUpdateParams {
+    pub cwd: Option<String>,
+    pub provider: String,
+    pub force: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderLmStudioLocalStatusParams {
@@ -587,8 +693,7 @@ pub struct ProviderAuthLogoutParams {
 pub struct ProviderAuthSetApiKeyParams {
     pub cwd: Option<String>,
     pub provider: String,
-    pub method_id: Option<String>,
-    #[serde(alias = "key")]
+    pub method_id: String,
     pub api_key: String,
 }
 
@@ -1168,6 +1273,12 @@ pub fn export_protocol_schema_manifest() -> Value {
     insert_schema!(ThreadUnsubscribeParams);
     insert_schema!(ThreadPinnedSetParams);
     insert_schema!(ThreadArchivedSetParams);
+    insert_schema!(ThreadProjectSetParams);
+    insert_schema!(ThreadUnreadSetParams);
+    insert_schema!(ThreadSectionSetParams);
+    insert_schema!(ThreadSectionUpsertParams);
+    insert_schema!(ThreadSectionDeleteParams);
+    insert_schema!(JsonRpcThreadSection);
     insert_schema!(TurnStartParams);
     insert_schema!(TurnToolsMode);
     insert_schema!(TurnSteerParams);
@@ -1216,6 +1327,8 @@ pub fn export_protocol_schema_manifest() -> Value {
     insert_schema!(ProviderCapabilitiesCheckParams);
     insert_schema!(ProviderCodexAppServerStatusParams);
     insert_schema!(ProviderCodexAppServerUpdateParams);
+    insert_schema!(ProviderRuntimeStatusParams);
+    insert_schema!(ProviderRuntimeUpdateParams);
     insert_schema!(ProviderLmStudioLocalStatusParams);
     insert_schema!(ProviderLmStudioLocalStartParams);
     insert_schema!(ProviderAuthAuthorizeParams);
@@ -1235,6 +1348,18 @@ pub fn export_protocol_schema_manifest() -> Value {
     insert_schema!(RuntimeLibreOfficeCheckResult);
     insert_schema!(RuntimeDiagnosticsReadParams);
     insert_schema!(RuntimeDiagnosticsReadResult);
+    insert_schema!(AlertSeverity);
+    insert_schema!(AlertCode);
+    insert_schema!(AlertSource);
+    insert_schema!(HarnessAlert);
+    insert_schema!(SessionBudgetEventType);
+    insert_schema!(SessionLogNotification);
+    insert_schema!(SessionBudgetNotification);
+    insert_schema!(SessionErrorNotification);
+    insert_schema!(SessionSteerAcceptedNotification);
+    insert_schema!(SessionTodosNotification);
+    insert_schema!(WorkspaceListChangedNotification);
+    insert_schema!(WorkspaceFileChangedNotification);
 
     json!({
         "protocolVersion": JSONRPC_PROTOCOL_VERSION,

@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use cowork_config::same_workspace_path;
 use cowork_protocol::{
     ClientInfo, CommandExecuteParams, CommandListParams, ConnectorsOpenAiNativeListParams,
     ConnectorsOpenAiNativeRefreshParams, ConnectorsOpenAiNativeSetEnabledParams,
     CreationPreflightParams, InitializeResult, JSONRPC_PROTOCOL_VERSION, JsonRpcLiteClientMessage,
     JsonRpcLiteError, JsonRpcLiteId, JsonRpcLiteNotification, JsonRpcLiteOutbound,
-    JsonRpcLiteRequest, JsonRpcLiteResponse, MemoryAdvancedDeleteParams,
+    JsonRpcLiteRequest, JsonRpcLiteResponse, JsonRpcThreadSection, MemoryAdvancedDeleteParams,
     MemoryAdvancedFolderDeleteParams, MemoryAdvancedFolderGenerateParams,
     MemoryAdvancedFolderListParams, MemoryAdvancedFolderUpsertParams, MemoryAdvancedGenerateParams,
     MemoryAdvancedListParams, MemoryAdvancedUpsertParams, MemoryDeleteParams, MemoryListParams,
@@ -18,16 +19,18 @@ use cowork_protocol::{
     ProviderCodexAppServerUpdateParams, ProviderCustomModelAddParams,
     ProviderCustomModelDeleteParams, ProviderLmStudioLocalStartParams,
     ProviderLmStudioLocalStatusParams, ProviderModelResetEnabledParams,
-    ProviderModelSetEnabledParams, ProviderStatusRefreshParams, RuntimeDiagnosticsReadParams,
-    RuntimeLibreOfficeCheckParams, ServerInfo, SessionConfigSetParams, SessionDefaultsApplyParams,
-    SessionDeleteParams, SessionFileUploadParams, SessionHarnessContextGetParams,
-    SessionHarnessContextSetParams, SessionModelSetParams, SessionStateReadParams,
-    SessionTitleSetParams, SessionUsageBudgetSetParams, ThreadArchivedSetParams, ThreadForkParams,
-    ThreadHydrateParams, ThreadListParams, ThreadPinnedSetParams, ThreadReadParams,
-    ThreadResumeParams, ThreadStartParams, ThreadUnsubscribeParams, TransportDescriptor,
-    TurnInterruptParams, TurnStartParams, TurnSteerParams, WorkspaceBootstrapParams,
-    WorkspaceListParams, WorkspaceSwitchParams, error_codes, parse_initialize_params,
-    parse_initialized_params,
+    ProviderModelSetEnabledParams, ProviderRuntimeStatusParams, ProviderRuntimeUpdateParams,
+    ProviderStatusRefreshParams, RuntimeDiagnosticsReadParams, RuntimeLibreOfficeCheckParams,
+    ServerInfo, SessionConfigSetParams, SessionDefaultsApplyParams, SessionDeleteParams,
+    SessionFileUploadParams, SessionHarnessContextGetParams, SessionHarnessContextSetParams,
+    SessionModelSetParams, SessionStateReadParams, SessionTitleSetParams,
+    SessionUsageBudgetSetParams, ThreadArchivedSetParams, ThreadForkParams, ThreadHydrateParams,
+    ThreadListParams, ThreadPinnedSetParams, ThreadProjectSetParams, ThreadReadParams,
+    ThreadResumeParams, ThreadSectionDeleteParams, ThreadSectionSetParams,
+    ThreadSectionUpsertParams, ThreadStartParams, ThreadUnreadSetParams, ThreadUnsubscribeParams,
+    TransportDescriptor, TurnInterruptParams, TurnStartParams, TurnSteerParams,
+    WorkspaceBootstrapParams, WorkspaceListParams, WorkspaceSwitchParams, error_codes,
+    parse_initialize_params, parse_initialized_params,
 };
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
@@ -35,6 +38,13 @@ use serde_json::{Map, Value, json};
 
 use crate::http_desktop::build_workspace_summaries;
 use crate::registry::ServerRuntimeState;
+
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug)]
 struct HandshakeFlags {
@@ -56,6 +66,8 @@ pub struct ConnectionRpcState {
     flags: Mutex<HandshakeFlags>,
     pending_requests: Arc<AtomicUsize>,
     deferred_broadcasts: Mutex<Vec<JsonRpcLiteNotification>>,
+    /// Last activity in epoch seconds, used to reclaim idle `/rpc` client state.
+    last_active: AtomicU64,
     /// A reply to a replayed request waits until resume installs the live subscription.
     pub(crate) replay_gate: tokio::sync::Mutex<()>,
 }
@@ -95,8 +107,20 @@ impl ConnectionRpcState {
             }),
             pending_requests: Arc::new(AtomicUsize::new(0)),
             deferred_broadcasts: Mutex::new(Vec::new()),
+            last_active: AtomicU64::new(epoch_secs()),
             replay_gate: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Records activity so the idle reaper does not reclaim a live `/rpc` client.
+    pub fn touch(&self) {
+        self.last_active.store(epoch_secs(), Ordering::Relaxed);
+    }
+
+    /// How long since this connection last handled a message.
+    pub fn idle_for(&self) -> std::time::Duration {
+        let last = self.last_active.load(Ordering::Relaxed);
+        std::time::Duration::from_secs(epoch_secs().saturating_sub(last))
     }
 
     pub fn defer_post_response_broadcast(&self, notif: JsonRpcLiteNotification) {
@@ -212,7 +236,7 @@ pub async fn dispatch_client_message(
 }
 
 fn dispatch_notification(
-    _runtime: &Arc<ServerRuntimeState>,
+    runtime: &Arc<ServerRuntimeState>,
     conn: &ConnectionRpcState,
     notif: JsonRpcLiteNotification,
 ) -> Option<JsonRpcLiteResponse> {
@@ -238,6 +262,8 @@ fn dispatch_notification(
             ));
         }
         flags.initialized_received = true;
+        drop(flags);
+        runtime.mark_connection_ready(&conn.connection_id);
         return None;
     }
 
@@ -332,6 +358,8 @@ async fn dispatch_request(
             );
         }
         flags.initialized_received = true;
+        drop(flags);
+        runtime.mark_connection_ready(&conn.connection_id);
         return JsonRpcLiteResponse::success(req.id, json!({}));
     }
 
@@ -437,13 +465,63 @@ async fn route_ready_request(
 
         "thread/list" => {
             let p: ThreadListParams = parse_params_optional(method, req.params.as_ref())?;
-            let cwd = runtime
+            if p.limit == Some(0) {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    "thread/list limit must be greater than 0",
+                ));
+            }
+            let mut cwd = runtime
                 .resolve_workspace_path(p.cwd.as_deref(), method)
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            if let Some(project_id) = p.project_id.as_deref() {
+                let (workspaces, _) = build_workspace_summaries(
+                    &runtime.working_directory,
+                    &runtime.homedir,
+                    runtime.desktop_service.as_deref(),
+                );
+                let project = workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == project_id)
+                    .ok_or_else(|| {
+                        JsonRpcLiteError::new(
+                            error_codes::INVALID_PARAMS,
+                            format!("Unknown project: {project_id}"),
+                        )
+                    })?;
+                cwd = std::path::PathBuf::from(&project.path);
+            }
             let (threads, total) = runtime.list_workspace_threads(&cwd, p.offset, p.limit);
+            let response_project_id = if let Some(project_id) = p.project_id.clone() {
+                Some(project_id)
+            } else {
+                let (workspaces, _) = build_workspace_summaries(
+                    &runtime.working_directory,
+                    &runtime.homedir,
+                    runtime.desktop_service.as_deref(),
+                );
+                workspaces
+                    .iter()
+                    .find(|workspace| same_workspace_path(&workspace.path, &cwd.to_string_lossy()))
+                    .map(|workspace| workspace.id.clone())
+            };
+            let sections: Vec<JsonRpcThreadSection> = runtime
+                .session_db
+                .list_thread_sections(&cwd.to_string_lossy())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|section| JsonRpcThreadSection {
+                    id: section.section_id,
+                    project_id: response_project_id.clone().unwrap_or_default(),
+                    name: section.name,
+                    position: section.position.max(0) as u64,
+                })
+                .collect();
             Ok(json!({
                 "threads": threads,
                 "total": total,
+                "projectId": response_project_id,
+                "sections": sections,
             }))
         }
 
@@ -485,6 +563,9 @@ async fn route_ready_request(
         "thread/fork" => {
             let p: ThreadForkParams = parse_params_required(method, req.params.as_ref())?;
             runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime
                 .handle_thread_fork(Some(&conn.connection_id), &p)
                 .await
         }
@@ -505,6 +586,151 @@ async fn route_ready_request(
                 .await
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             Ok(json!({ "thread": thread }))
+        }
+
+        "thread/project/set" => {
+            let p: ThreadProjectSetParams = parse_params_required(method, req.params.as_ref())?;
+            let thread = runtime
+                .manageable_thread_snapshot(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            let (workspaces, _) = build_workspace_summaries(
+                &runtime.working_directory,
+                &runtime.homedir,
+                runtime.desktop_service.as_deref(),
+            );
+            let project = workspaces
+                .iter()
+                .find(|workspace| workspace.id == p.project_id)
+                .ok_or_else(|| {
+                    JsonRpcLiteError::new(
+                        error_codes::INVALID_PARAMS,
+                        format!("Unknown project: {}", p.project_id),
+                    )
+                })?;
+            if project.workspace_kind != "project" {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    "Chats can only be moved into a project",
+                ));
+            }
+            let clear_override = same_workspace_path(&thread.cwd, &project.path);
+            let updated = runtime
+                .set_thread_project(
+                    &p.thread_id,
+                    (!clear_override).then(|| p.project_id.clone()),
+                    (!clear_override).then(|| project.path.clone()),
+                )
+                .await
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.broadcast_workspace_list_changed();
+            Ok(json!({
+                "thread": updated,
+                "previousProjectId": thread.project_id,
+            }))
+        }
+
+        "thread/unread/set" => {
+            let p: ThreadUnreadSetParams = parse_params_required(method, req.params.as_ref())?;
+            let thread = runtime
+                .set_thread_unread(&p.thread_id, p.unread)
+                .await
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.broadcast_workspace_list_changed();
+            Ok(json!({ "thread": thread }))
+        }
+
+        "thread/section/set" => {
+            let p: ThreadSectionSetParams = parse_params_required(method, req.params.as_ref())?;
+            let Some(section_id) = p.section_id else {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    "sectionId is required (use null to clear)",
+                ));
+            };
+            let thread = runtime
+                .set_thread_section(&p.thread_id, section_id)
+                .await
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.broadcast_workspace_list_changed();
+            Ok(json!({ "thread": thread }))
+        }
+
+        "thread/section/upsert" => {
+            let p: ThreadSectionUpsertParams = parse_params_required(method, req.params.as_ref())?;
+            let (workspaces, _) = build_workspace_summaries(
+                &runtime.working_directory,
+                &runtime.homedir,
+                runtime.desktop_service.as_deref(),
+            );
+            let project = workspaces
+                .iter()
+                .find(|workspace| workspace.id == p.project_id)
+                .ok_or_else(|| {
+                    JsonRpcLiteError::new(
+                        error_codes::INVALID_PARAMS,
+                        format!("Unknown project: {}", p.project_id),
+                    )
+                })?;
+            let position = match p.position {
+                Some(pos) => {
+                    if pos > cowork_protocol::schemas::MAX_SAFE_INTEGER_U64 {
+                        return Err(JsonRpcLiteError::new(
+                            error_codes::INVALID_PARAMS,
+                            format!(
+                                "position must be <= {}",
+                                cowork_protocol::schemas::MAX_SAFE_INTEGER_U64
+                            ),
+                        ));
+                    }
+                    Some(i64::try_from(pos).map_err(|_| {
+                        JsonRpcLiteError::new(
+                            error_codes::INVALID_PARAMS,
+                            "position exceeds i64::MAX",
+                        )
+                    })?)
+                }
+                None => None,
+            };
+            let section = runtime
+                .upsert_thread_section(p.section_id, project.path.clone(), p.name, position)
+                .await
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.broadcast_workspace_list_changed();
+            Ok(json!({
+                "section": JsonRpcThreadSection {
+                    id: section.section_id,
+                    project_id: p.project_id,
+                    name: section.name,
+                    position: section.position.max(0) as u64,
+                }
+            }))
+        }
+
+        "thread/section/delete" => {
+            let p: ThreadSectionDeleteParams = parse_params_required(method, req.params.as_ref())?;
+            let (workspaces, _) = build_workspace_summaries(
+                &runtime.working_directory,
+                &runtime.homedir,
+                runtime.desktop_service.as_deref(),
+            );
+            let project = workspaces
+                .iter()
+                .find(|workspace| workspace.id == p.project_id)
+                .ok_or_else(|| {
+                    JsonRpcLiteError::new(
+                        error_codes::INVALID_PARAMS,
+                        format!("Unknown project: {}", p.project_id),
+                    )
+                })?;
+            let deleted = runtime
+                .delete_thread_section(&project.path, &p.section_id)
+                .await
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.broadcast_workspace_list_changed();
+            Ok(json!({
+                "sectionId": p.section_id,
+                "deleted": deleted,
+            }))
         }
 
         "cowork/session/title/set" => {
@@ -530,6 +756,9 @@ async fn route_ready_request(
 
         "cowork/session/model/set" => {
             let p: SessionModelSetParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             let event = runtime
                 .set_session_model(&p.thread_id, p.provider.as_deref(), &p.model)
                 .await
@@ -549,6 +778,9 @@ async fn route_ready_request(
 
         "cowork/session/config/set" => {
             let p: SessionConfigSetParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             let event = runtime
                 .set_session_config(&p.thread_id, p.config)
                 .await
@@ -656,22 +888,69 @@ async fn route_ready_request(
 
         "cowork/workspace/bootstrap" => {
             let p: WorkspaceBootstrapParams = parse_params_optional(method, req.params.as_ref())?;
-            let cwd = runtime
+            let mut cwd = runtime
                 .resolve_workspace_path(p.cwd.as_deref(), method)
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            if let Some(project_id) = p.project_id.as_deref() {
+                let (workspaces, _) = build_workspace_summaries(
+                    &runtime.working_directory,
+                    &runtime.homedir,
+                    runtime.desktop_service.as_deref(),
+                );
+                let project = workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == project_id)
+                    .ok_or_else(|| {
+                        JsonRpcLiteError::new(
+                            error_codes::INVALID_PARAMS,
+                            format!("Unknown project: {project_id}"),
+                        )
+                    })?;
+                cwd = std::path::PathBuf::from(&project.path);
+            }
             runtime.subscribe_workspace_control_bg(&conn.connection_id, &cwd);
             let (threads, _) = runtime.list_workspace_threads(&cwd, None, None);
+            let response_project_id = if let Some(project_id) = p.project_id.clone() {
+                Some(project_id)
+            } else {
+                let (workspaces, _) = build_workspace_summaries(
+                    &runtime.working_directory,
+                    &runtime.homedir,
+                    runtime.desktop_service.as_deref(),
+                );
+                workspaces
+                    .iter()
+                    .find(|workspace| same_workspace_path(&workspace.path, &cwd.to_string_lossy()))
+                    .map(|workspace| workspace.id.clone())
+            };
+            let sections: Vec<JsonRpcThreadSection> = runtime
+                .session_db
+                .list_thread_sections(&cwd.to_string_lossy())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|section| JsonRpcThreadSection {
+                    id: section.section_id,
+                    project_id: response_project_id.clone().unwrap_or_default(),
+                    name: section.name,
+                    position: section.position.max(0) as u64,
+                })
+                .collect();
             let state = runtime
                 .read_workspace_state(&conn.connection_id, &cwd)
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             Ok(json!({
                 "threads": threads,
                 "state": state,
+                "projectId": response_project_id,
+                "sections": sections,
             }))
         }
 
         "command/list" => {
             let p: CommandListParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             let Some(live_arc) = runtime.load_thread(&p.thread_id) else {
                 return Err(JsonRpcLiteError::new(
                     error_codes::INVALID_PARAMS,
@@ -685,6 +964,9 @@ async fn route_ready_request(
 
         "command/execute" => {
             let p: CommandExecuteParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
             runtime
                 .execute_command_turn(
                     &conn.connection_id,
@@ -710,17 +992,28 @@ async fn route_ready_request(
         "turn/start" => {
             let p: TurnStartParams = parse_params_required(method, req.params.as_ref())?;
             runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime
                 .handle_turn_start(&conn.connection_id, conn.tool_retry_lineage(), &p)
                 .await
         }
 
         "turn/steer" => {
             let p: TurnSteerParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.ensure_thread_subscription(&conn.connection_id, &p.thread_id)?;
             runtime.handle_turn_steer(&p)
         }
 
         "turn/interrupt" => {
             let p: TurnInterruptParams = parse_params_required(method, req.params.as_ref())?;
+            runtime
+                .ensure_thread_execution_workspace(&p.thread_id)
+                .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            runtime.ensure_thread_subscription(&conn.connection_id, &p.thread_id)?;
             runtime.handle_turn_interrupt(&p)
         }
 
@@ -757,6 +1050,18 @@ async fn route_ready_request(
             let p: ProviderCodexAppServerUpdateParams =
                 parse_params_optional(method, req.params.as_ref())?;
             runtime.handle_codex_app_server_update(&p).await
+        }
+
+        "cowork/provider/runtime/status" => {
+            let p: ProviderRuntimeStatusParams =
+                parse_params_required(method, req.params.as_ref())?;
+            runtime.handle_provider_runtime_status(&p).await
+        }
+
+        "cowork/provider/runtime/update" => {
+            let p: ProviderRuntimeUpdateParams =
+                parse_params_required(method, req.params.as_ref())?;
+            runtime.handle_provider_runtime_update(&p).await
         }
 
         "cowork/provider/lmstudio/local/status" => {
@@ -1068,64 +1373,6 @@ async fn route_ready_request(
             serde_json::to_value(res).map_err(|e| {
                 JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, format!("{method}: {e}"))
             })
-        }
-
-        "cowork/workspace/document/open"
-        | "cowork/workspace/document/revision"
-        | "cowork/workspace/document/save"
-        | "cowork/workspace/document/saveAs"
-        | "cowork/workspace/document/close"
-        | "cowork/workspace/spreadsheet/workbook"
-        | "cowork/workspace/spreadsheet/version"
-        | "cowork/workspace/spreadsheet/patch"
-        | "cowork/workspace/presentation/preview" => {
-            runtime
-                .handle_office_workspace_rpc(conn, method, req.params.as_ref())
-                .await
-        }
-
-        "cowork/backups/workspace/read"
-        | "cowork/backups/workspace/delta/read"
-        | "cowork/backups/workspace/checkpoint"
-        | "cowork/backups/workspace/restore"
-        | "cowork/backups/workspace/deleteCheckpoint"
-        | "cowork/backups/workspace/deleteEntry" => {
-            runtime
-                .handle_workspace_backups_rpc(&conn.connection_id, method, req.params.as_ref())
-                .await
-        }
-
-        "cowork/import/list" | "cowork/import/plugin" | "cowork/import/skill" => {
-            runtime
-                .handle_external_extension_import_rpc(
-                    &conn.connection_id,
-                    method,
-                    req.params.as_ref(),
-                )
-                .await
-        }
-
-        "cowork/conversationImport/sources/list"
-        | "cowork/conversationImport/preview"
-        | "cowork/conversationImport/workspaceMappings/validate"
-        | "cowork/conversationImport/import" => {
-            runtime
-                .handle_conversation_import_rpc(method, req.params.as_ref())
-                .await
-        }
-
-        "cowork/skills/improvement/status"
-        | "cowork/skills/improvement/run"
-        | "cowork/skills/improvement/restore" => {
-            runtime
-                .handle_skill_improvement_rpc(&conn.connection_id, method, req.params.as_ref())
-                .await
-        }
-
-        m if m.starts_with("task/") => {
-            runtime
-                .handle_task_rpc(conn, method, req.params.as_ref())
-                .await
         }
 
         _ => Err(JsonRpcLiteError::new(

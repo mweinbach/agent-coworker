@@ -57,6 +57,12 @@ const providerSpecSchema = z
     discoveryBaseUrl: z.string().min(1).nullable(),
     defaultModel: z.string(),
     titleModel: z.string().min(1).nullable(),
+    // models.dev provider whose metadata enriches this provider's models
+    // (`crates/cowork-config/src/models_dev.rs`); `listModels` adds models.dev-only models.
+    modelsDev: z
+      .object({ provider: z.string().min(1), listModels: z.boolean() })
+      .strict()
+      .optional(),
     authMethods: z.array(authMethodSchema),
   })
   .strict();

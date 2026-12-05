@@ -1,27 +1,53 @@
+//! `codeMode` on [psychoscript](https://github.com/anomalyco/psychoscript): a confined, pure-Rust
+//! JavaScript bytecode VM with no ambient I/O, timers, `eval` or module loader. A program reaches
+//! the outside only through the host functions installed here:
+//!
+//! - `tools.call(name, arguments)` / `tools.search(query)`: bounded RPCs into a [`CodeModeCatalog`];
+//! - `console.{log,info,warn,error,debug}`: a bounded line buffer;
+//! - `__cowork_drain()`: waits for tool calls the body started but never awaited, so they finish
+//!   before the run returns (psychoscript would otherwise interrupt them).
+//!
+//! Every budget (calls, argument / output / transport bytes, concurrency) is enforced host-side, and
+//! each catalog call runs as its own Tokio task with a cancellation token, so a timeout, Stop or
+//! budget failure cancels nested tools instead of silently dropping them.
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use rquickjs::prelude::*;
-use rquickjs::{AsyncContext, Function, Module, Promise};
+use psychoscript::{
+    Diagnostic, DiagnosticKind, Failure, HostError, HostFunction, HostResult, HostString,
+    HostValue, Limits, MAX_VALUE_DEPTH_LIMIT, Namespace, ProgramOptions, Resolved, Runtime,
+    Translate, TranslateFunctions, TranslatePromises,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::realm::{
-    DEFAULT_MAX_CONSOLE_LINE_CHARS, DEFAULT_MAX_CONSOLE_LOGS, DEFAULT_WALL_CLOCK_TIMEOUT_MS,
-    DeterminismMode, InterruptCause, IsolateLimits, VmError, create_isolated_runtime,
-    extract_caught_error, install_realm_seal, race_isolate_deadline,
+    BoundedConsoleBuffer, DEFAULT_MAX_CONSOLE_LINE_CHARS, DEFAULT_MAX_CONSOLE_LOGS,
+    DEFAULT_WALL_CLOCK_TIMEOUT_MS, VmError,
 };
-use crate::transpile::compile_code_mode_module;
+use crate::transpile::{CODE_MODE_ENTRY_FUNCTION, compile_code_mode_function};
 use crate::{DEFAULT_ISOLATE_HEAP_LIMIT_BYTES, DEFAULT_ISOLATE_MAX_STACK_BYTES};
 
 pub const RESERVED_CODE_MODE_TOOL_NAMES: &[&str] =
     &["toolSearch", "toolCall", "codeMode", "prototype"];
+
+/// A tool a program can call directly as `tools.<name>(input)` (or `tools["odd-name"](input)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeModeToolInfo {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
 
 #[async_trait]
 pub trait CodeModeCatalog: Send + Sync {
@@ -32,6 +58,46 @@ pub trait CodeModeCatalog: Send + Sync {
         arguments: Value,
         cancel: CancellationToken,
     ) -> Result<Value, String>;
+
+    /// The tools programs may call directly. When empty, any `tools.<name>(input)` is forwarded
+    /// to [`CodeModeCatalog::call`] and the catalog decides; when listed, unknown names fail at the
+    /// call with a "did you mean" suggestion, and a tool whose input is one required string
+    /// property also accepts that string directly (`tools.bash("ls")`).
+    fn tools(&self) -> Vec<CodeModeToolInfo> {
+        Vec::new()
+    }
+}
+
+/// The call expression for a tool: `tools.read`, or `tools["mcp-server.tool"]` when the name is
+/// not a plain identifier.
+pub fn code_mode_tool_expression(name: &str) -> String {
+    let is_identifier = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if is_identifier {
+        format!("{TOOLS_GLOBAL}.{name}")
+    } else {
+        format!(
+            "{TOOLS_GLOBAL}[{}]",
+            serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""))
+        )
+    }
+}
+
+/// The one required string property of a tool's input, when that is its whole required input;
+/// such a tool also takes that string as its argument.
+pub fn code_mode_string_parameter(input_schema: &Value) -> Option<String> {
+    let required = input_schema.get("required")?.as_array()?;
+    let [only] = required.as_slice() else {
+        return None;
+    };
+    let name = only.as_str()?;
+    let property = input_schema.get("properties")?.get(name)?;
+    (property.get("type").and_then(Value::as_str) == Some("string")).then(|| name.to_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,13 +107,18 @@ pub struct CodeModeLimits {
     pub max_source_bytes: usize,
     pub max_argument_bytes: usize,
     pub max_output_bytes: usize,
+    /// Reachable-heap cap for the psychoscript run (its `max_heap_bytes`).
     pub max_memory_bytes: usize,
+    /// Kept for configuration compatibility; psychoscript bounds recursion with its own call-stack
+    /// limit (a `RangeError`), so this value is not used by code mode.
     pub max_stack_bytes: usize,
     pub max_transport_bytes: usize,
     pub max_calls: usize,
     pub max_concurrency: usize,
     pub max_console_logs: usize,
     pub max_console_line_chars: usize,
+    /// Kept for configuration compatibility; every code mode run gets a fresh psychoscript VM and
+    /// its host bridge lives in Rust, so there are no shared intrinsics to freeze.
     pub freeze_intrinsics: bool,
 }
 
@@ -156,25 +227,599 @@ pub struct CodeModeExecutionResult {
     pub call_count: usize,
 }
 
-struct BridgeRequest {
-    operation: String,
-    payload: String,
-    reply_tx: oneshot::Sender<String>,
+/// Host global holding `call` / `search`; the body also receives it as its `tools` parameter.
+const TOOLS_GLOBAL: &str = "tools";
+/// Host global the program epilogue loops on until no tool call is in flight.
+const DRAIN_GLOBAL: &str = "__cowork_drain";
+/// Bytes of `{"ok":true,"value":}` around a tool result, counted toward `maxTransportBytes` as the
+/// previous JSON-envelope bridge did.
+const RESULT_ENVELOPE_BYTES: usize = 20;
+/// Longest tool error message handed back to the program.
+const MAX_TOOL_ERROR_CHARS: usize = 4_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    Search,
+    Call,
 }
 
-/// Strips TypeScript via `oxc` (`SemanticBuilder` + `Transformer`), executes the `codeMode`
-/// async body in an isolated `rquickjs` runtime with byte heap caps, wall-clock interrupt
-/// enforcement, frozen intrinsics, and bounded `tools.search` / `tools.call` RPCs.
+impl Operation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Operation::Search => "search",
+            Operation::Call => "call",
+        }
+    }
+}
+
+/// What a catalog call task reports back to the program's pending host call.
+enum CallReply {
+    Value(Value),
+    Error(String),
+    /// A run-wide budget was exceeded: the whole run stops with this message.
+    Fatal(String),
+}
+
+/// Zero-allocation byte counter for measuring serialized JSON size.
+#[derive(Default)]
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_serialized_byte_len(value: &Value) -> usize {
+    let mut counter = JsonByteCounter::default();
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
+}
+
+/// State shared by one run's host functions.
+struct HostState {
+    catalog: Arc<dyn CodeModeCatalog>,
+    /// Tools callable as `tools.<name>(input)`, each with its single string parameter if any.
+    direct_tools: BTreeMap<String, Option<String>>,
+    limits: CodeModeLimits,
+    execution_id: String,
+    on_event: Option<CodeModeCallEventSink>,
+    /// Cancels every catalog call of the run (timeout, Stop, budget failure, run end).
+    cancel: CancellationToken,
+    /// Runtime the catalog call tasks are spawned on; host futures may be polled off-runtime.
+    tokio: tokio::runtime::Handle,
+    semaphore: Arc<Semaphore>,
+    call_count: AtomicUsize,
+    transport_bytes: AtomicUsize,
+    fatal: Mutex<Option<String>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    inflight: watch::Sender<usize>,
+    console: Mutex<BoundedConsoleBuffer>,
+}
+
+impl HostState {
+    fn emit(&self, event: CodeModeCallEvent) {
+        if let Some(sink) = &self.on_event {
+            sink(event);
+        }
+    }
+
+    /// Records a run-wide budget failure, cancels in-flight tools, and interrupts the run.
+    fn fail_run(&self, message: String) -> HostResult {
+        {
+            let mut slot = self.fatal.lock();
+            if slot.is_none() {
+                *slot = Some(message);
+            }
+        }
+        self.cancel.cancel();
+        Err(HostValue::Interrupt)
+    }
+
+    async fn dispatch(
+        self: Arc<Self>,
+        operation: Operation,
+        payload: Result<Value, String>,
+    ) -> HostResult {
+        if self.cancel.is_cancelled() {
+            return Err(program_error("code mode cancelled"));
+        }
+        let payload = payload.map_err(program_error)?;
+        let payload_len = json_serialized_byte_len(&payload);
+        if payload_len > self.limits.max_argument_bytes {
+            return Err(program_error(
+                "code mode tool input exceeds maxArgumentBytes",
+            ));
+        }
+        if self.call_count.fetch_add(1, Ordering::SeqCst) >= self.limits.max_calls {
+            return self.fail_run(format!(
+                "code mode exceeded maxCalls ({})",
+                self.limits.max_calls
+            ));
+        }
+        let transport_in = self
+            .transport_bytes
+            .fetch_add(payload_len, Ordering::SeqCst)
+            .saturating_add(payload_len);
+        if transport_in > self.limits.max_transport_bytes {
+            return self.fail_run("code mode exceeded maxTransportBytes".to_owned());
+        }
+
+        let _inflight = InflightGuard::enter(&self.inflight);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let task_state = Arc::clone(&self);
+        {
+            // Started and registered under the lock the end of the run drains with. A call is
+            // then either in the list the run waits on, or, once the run has ended, never
+            // started: none can be running unobserved when the run returns.
+            let mut tasks = self.tasks.lock();
+            if self.cancel.is_cancelled() {
+                return Err(program_error("code mode cancelled"));
+            }
+            let task = self.tokio.spawn(async move {
+                let reply = task_state.run_catalog_call(operation, payload).await;
+                let _ = reply_tx.send(reply);
+            });
+            tasks.push(task);
+        }
+
+        match reply_rx.await {
+            Ok(CallReply::Value(value)) => Ok(HostValue::from_json(&value)),
+            Ok(CallReply::Error(message)) => Err(program_error(message)),
+            Ok(CallReply::Fatal(message)) => self.fail_run(message),
+            Err(_) => Err(program_error("code mode host call cancelled")),
+        }
+    }
+
+    async fn run_catalog_call(&self, operation: Operation, payload: Value) -> CallReply {
+        let call_cancel = self.cancel.child_token();
+        let permit = tokio::select! {
+            permit = Arc::clone(&self.semaphore).acquire_owned() => permit.ok(),
+            () = call_cancel.cancelled() => None,
+        };
+        let Some(permit) = permit else {
+            return CallReply::Error("code mode cancelled".to_owned());
+        };
+
+        let observe = self.on_event.is_some();
+        let call_id = observe.then(|| Uuid::new_v4().to_string());
+        let name = match operation {
+            Operation::Search => "toolSearch".to_owned(),
+            Operation::Call => payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+        };
+        if let Some(cid) = &call_id {
+            self.emit(CodeModeCallEvent::Start {
+                execution_id: self.execution_id.clone(),
+                call_id: cid.clone(),
+                operation: operation.as_str().to_owned(),
+                name: name.clone(),
+                input: payload.clone(),
+            });
+        }
+
+        let started = observe.then(Instant::now);
+        let result = match operation {
+            Operation::Search => {
+                let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
+                self.catalog.search(query, call_cancel.clone()).await
+            }
+            Operation::Call => {
+                let arguments = match payload {
+                    Value::Object(mut map) => map.remove("arguments").unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
+                self.catalog
+                    .call(&name, arguments, call_cancel.clone())
+                    .await
+            }
+        };
+        drop(permit);
+        let duration_ms = started.map_or(0, |t| {
+            u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+
+        let end = |status: &str, output: Option<Value>, error: Option<String>| {
+            if let Some(cid) = &call_id {
+                self.emit(CodeModeCallEvent::End {
+                    execution_id: self.execution_id.clone(),
+                    call_id: cid.clone(),
+                    operation: operation.as_str().to_owned(),
+                    name: name.clone(),
+                    status: status.to_owned(),
+                    duration_ms,
+                    output,
+                    error,
+                });
+            }
+        };
+        let settled_status = if call_cancel.is_cancelled() {
+            "cancelled"
+        } else {
+            "succeeded"
+        };
+
+        match result {
+            Ok(value) => {
+                let value_len = json_serialized_byte_len(&value);
+                let envelope_len = value_len.saturating_add(RESULT_ENVELOPE_BYTES);
+                let transport_out = self
+                    .transport_bytes
+                    .fetch_add(envelope_len, Ordering::SeqCst)
+                    .saturating_add(envelope_len);
+                if transport_out > self.limits.max_transport_bytes {
+                    let message = "code mode exceeded maxTransportBytes".to_owned();
+                    if observe {
+                        end("failed", None, Some(message.clone()));
+                    }
+                    CallReply::Fatal(message)
+                } else if value_len > self.limits.max_output_bytes {
+                    let message = "code mode tool output exceeds maxOutputBytes".to_owned();
+                    if observe {
+                        end("failed", None, Some(message.clone()));
+                    }
+                    CallReply::Error(message)
+                } else {
+                    if observe {
+                        end(settled_status, Some(value.clone()), None);
+                    }
+                    CallReply::Value(value)
+                }
+            }
+            Err(message) => {
+                let clipped: String = message.chars().take(MAX_TOOL_ERROR_CHARS).collect();
+                if observe {
+                    let status = if call_cancel.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    end(status, None, Some(clipped.clone()));
+                }
+                CallReply::Error(clipped)
+            }
+        }
+    }
+}
+
+/// Counts a tool call as in flight from dispatch until the program receives its outcome.
+struct InflightGuard<'a>(&'a watch::Sender<usize>);
+
+impl<'a> InflightGuard<'a> {
+    fn enter(counter: &'a watch::Sender<usize>) -> Self {
+        counter.send_modify(|n| *n += 1);
+        Self(counter)
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// An `Error` the program can catch.
+fn program_error(message: impl Into<String>) -> HostValue {
+    HostValue::from(HostError::new(message.into()))
+}
+
+/// `tools.call(name, arguments)`: the name-and-arguments form, kept alongside direct calls.
+fn call_payload(args: &[HostValue]) -> Result<Value, String> {
+    let name = args
+        .first()
+        .and_then(HostValue::as_str)
+        .ok_or("tools.call requires a string tool name as its first argument")?;
+    let arguments = args
+        .get(1)
+        .and_then(HostValue::to_json)
+        .unwrap_or(Value::Null);
+    Ok(json!({ "name": name, "arguments": arguments }))
+}
+
+/// `tools.search(query)` or `tools.search({ query })`.
+fn search_payload(args: &[HostValue]) -> Result<Value, String> {
+    let query = match args.first() {
+        Some(value @ HostValue::String(_)) => value.as_str(),
+        Some(value @ HostValue::Object(_)) => value.get("query").and_then(HostValue::as_str),
+        _ => None,
+    }
+    .ok_or("tools.search requires a string query")?;
+    Ok(json!({ "query": query }))
+}
+
+/// `tools.<name>(input)`: one input object, or for a single-string tool that string.
+fn direct_payload(
+    name: &str,
+    string_parameter: Option<&str>,
+    args: &[HostValue],
+) -> Result<Value, String> {
+    let expression = code_mode_tool_expression(name);
+    if args.len() > 1 {
+        return Err(format!(
+            "{expression} takes a single input object, e.g. {expression}({{ ... }}); got {} arguments",
+            args.len()
+        ));
+    }
+    let arguments = match args.first() {
+        None | Some(HostValue::Undefined | HostValue::Null) => json!({}),
+        Some(value @ HostValue::String(_)) => match string_parameter {
+            Some(parameter) => json!({ parameter: value.to_json().unwrap_or(Value::Null) }),
+            None => {
+                return Err(format!(
+                    "{expression} takes an input object, e.g. {expression}({{ ... }}), not a string"
+                ));
+            }
+        },
+        Some(value) => match value.to_json() {
+            Some(json @ Value::Object(_)) => json,
+            _ => {
+                return Err(format!(
+                    "{expression} takes an input object, e.g. {expression}({{ ... }})"
+                ));
+            }
+        },
+    };
+    Ok(json!({ "name": name, "arguments": arguments }))
+}
+
+/// Levenshtein distance over lowercased characters, for "did you mean" suggestions.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.to_lowercase().chars().collect();
+    let b: Vec<char> = b.to_lowercase().chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut current = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(ca != cb);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        previous = current;
+    }
+    previous[b.len()]
+}
+
+/// The known tool closest to `name`: a case-insensitive or punctuation-insensitive match, a
+/// name containing it (or contained in it), or one a few edits away.
+fn closest_tool<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let squash = |s: &str| {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let wanted = squash(name);
+    known
+        .filter_map(|candidate| {
+            let have = squash(candidate);
+            let score = if have == wanted {
+                0
+            } else if !wanted.is_empty() && (have.contains(&wanted) || wanted.contains(&have)) {
+                1
+            } else {
+                let distance = edit_distance(name, candidate);
+                if distance > 3.max(name.len() / 3) {
+                    return None;
+                }
+                1 + distance
+            };
+            Some((score, candidate))
+        })
+        .min_by_key(|(score, candidate)| (*score, candidate.len()))
+        .map(|(_, candidate)| candidate)
+}
+
+/// What a direct call of an unknown tool throws: the closest name, and how to find the rest.
+fn unknown_tool_failure(name: &str, known: &BTreeMap<String, Option<String>>) -> Failure {
+    let mut message = format!("Unknown tool '{name}'.");
+    if let Some(closest) = closest_tool(name, known.keys().map(String::as_str)) {
+        message.push_str(&format!(
+            " Did you mean {}?",
+            code_mode_tool_expression(closest)
+        ));
+    }
+    Failure::new("UnknownTool", message)
+        .suggestions(["Use tools.search(query) to find available tools and their inputs."])
+}
+
+/// `console.log` argument formatting: strings as-is, errors as `Name: message`, everything else
+/// the way `JSON.stringify` writes it.
+fn format_console_arg(value: &HostValue) -> String {
+    match value {
+        HostValue::String(text) => text.to_string_lossy().into_owned(),
+        HostValue::Error(error) | HostValue::Located(error) => error.to_string(),
+        other => other
+            .to_json()
+            .and_then(|json| serde_json::to_string(&json).ok())
+            .unwrap_or_else(|| "undefined".to_owned()),
+    }
+}
+
+fn host_tool_function(
+    state: &Arc<HostState>,
+    operation: Operation,
+    name: &str,
+    payload: impl Fn(&[HostValue]) -> Result<Value, String> + Send + Sync + 'static,
+) -> HostFunction {
+    let state = Arc::clone(state);
+    HostFunction::new_async(move |args, _call| {
+        Arc::clone(&state).dispatch(operation, payload(&args))
+    })
+    .named(name)
+    .length(1)
+}
+
+/// The `tools` global: `tools.<name>(input)` for each catalog tool, plus `tools.call(name, input)`
+/// and `tools.search(query)`. A tool literally named `call` or `search` stays reachable through
+/// `tools.call("call", ...)`.
+fn tools_namespace(state: &Arc<HostState>) -> HostValue {
+    let call = host_tool_function(state, Operation::Call, "call", call_payload);
+    let search = host_tool_function(state, Operation::Search, "search", search_payload);
+    let keys_state = Arc::clone(state);
+    let resolve_state = Arc::clone(state);
+    HostValue::from(Namespace::new(
+        move |path| {
+            if path.is_empty() {
+                let mut keys: Vec<HostString> = vec!["call".into(), "search".into()];
+                keys.extend(
+                    keys_state
+                        .direct_tools
+                        .keys()
+                        .filter(|name| *name != "call" && *name != "search")
+                        .map(HostString::from),
+                );
+                Ok(keys)
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        move |path| -> Resolved {
+            let [segment] = path else {
+                let shown = path
+                    .iter()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                return Failure::new(
+                    "UnknownTool",
+                    format!(
+                        "tools.{shown} is not a tool: tools are called as tools.<name>(input)."
+                    ),
+                )
+                .suggestions(["Use tools.search(query) to find available tools and their inputs."])
+                .into();
+            };
+            let name = segment.to_string_lossy().into_owned();
+            match name.as_str() {
+                "call" => return call.clone().into(),
+                "search" => return search.clone().into(),
+                _ => {}
+            }
+            let known = &resolve_state.direct_tools;
+            let string_parameter = match known.get(&name) {
+                Some(parameter) => parameter.clone(),
+                None if known.is_empty() => None,
+                None => return unknown_tool_failure(&name, known).into(),
+            };
+            let tool_name = name.clone();
+            host_tool_function(&resolve_state, Operation::Call, &name, move |args| {
+                direct_payload(&tool_name, string_parameter.as_deref(), args)
+            })
+            .into()
+        },
+    ))
+}
+
+fn console_namespace(state: &Arc<HostState>) -> HostValue {
+    HostValue::object(["log", "info", "warn", "error", "debug"].map(|level| {
+        let state = Arc::clone(state);
+        let logger = HostFunction::new(move |args: Vec<HostValue>, _call: &psychoscript::Call| {
+            let line = args
+                .iter()
+                .map(format_console_arg)
+                .collect::<Vec<_>>()
+                .join(" ");
+            state.console.lock().push(level, &line);
+            HostValue::Undefined
+        })
+        .named(level);
+        (level, HostValue::from(logger))
+    }))
+}
+
+/// Resolves `true` after waiting for in-flight tool calls to settle, `false` when none were
+/// running; the epilogue loops until `false` so calls started by `.then` callbacks also finish.
+fn drain_function(state: &Arc<HostState>) -> HostValue {
+    let state = Arc::clone(state);
+    HostValue::from(HostFunction::new_async(move |_args, _call| {
+        let mut inflight = state.inflight.subscribe();
+        async move {
+            if *inflight.borrow_and_update() == 0 {
+                return Ok(HostValue::Bool(false));
+            }
+            let _ = inflight.wait_for(|n| *n == 0).await;
+            Ok(HostValue::Bool(true))
+        }
+    }))
+}
+
+fn map_diagnostic(diagnostic: &Diagnostic, limits: &CodeModeLimits) -> VmError {
+    let message = diagnostic.message_lossy();
+    match diagnostic.kind {
+        DiagnosticKind::TimeoutExceeded | DiagnosticKind::SliceExceeded => VmError::TimedOut {
+            timeout_ms: limits.timeout_ms,
+        },
+        DiagnosticKind::MemoryLimitExceeded => VmError::OutOfMemory {
+            limit_bytes: limits.max_memory_bytes,
+            detail: message,
+        },
+        DiagnosticKind::ParseError => {
+            VmError::Execution(format!("code mode syntax error: {message}"))
+        }
+        DiagnosticKind::UnsupportedSyntax => {
+            VmError::Execution(format!("code mode unsupported syntax: {message}"))
+        }
+        _ => VmError::Execution(message),
+    }
+}
+
+type RunResult = Result<psychoscript::Outcome, psychoscript::Interrupted>;
+
+enum RunEnd {
+    Finished(RunResult),
+    Failed(String),
+    Cancelled,
+    TimedOut,
+}
+
+/// One run's psychoscript runtime: `tools`, `console` and the drain as its only host globals.
+fn build_runtime(state: &Arc<HostState>, limits: &CodeModeLimits) -> Runtime {
+    let state = Arc::clone(state);
+    Runtime::make()
+        .globals(move |_run| {
+            [
+                (TOOLS_GLOBAL, tools_namespace(&state)),
+                ("console", console_namespace(&state)),
+                (DRAIN_GLOBAL, drain_function(&state)),
+            ]
+        })
+        .limits(Limits {
+            timeout_ms: Some(limits.timeout_ms),
+            max_heap_bytes: Some(limits.max_memory_bytes as u64),
+            max_value_depth: Some(MAX_VALUE_DEPTH_LIMIT),
+            ..Limits::default()
+        })
+        // Tool arguments cross like `JSON.stringify` input: functions vanish, promises settle first.
+        .translate(Translate {
+            functions: TranslateFunctions::Drop,
+            promises: TranslatePromises::Await,
+        })
+}
+
+/// Strips TypeScript via `oxc` (`SemanticBuilder` + `Transformer`), then runs the `codeMode` async
+/// body on a fresh psychoscript VM with heap, time and value-depth caps and bounded
+/// `tools.search` / `tools.call` RPCs.
 pub async fn execute_code_mode(
     code: &str,
     catalog: Arc<dyn CodeModeCatalog>,
     options: CodeModeOptions,
 ) -> Result<CodeModeExecutionResult, VmError> {
-    options.limits.validate()?;
+    let limits = options.limits;
+    limits.validate()?;
     if code.is_empty() {
         return Err(VmError::Execution("code must not be empty".to_owned()));
     }
-    if code.len() > options.limits.max_source_bytes {
+    if code.len() > limits.max_source_bytes {
         return Err(VmError::Execution(
             "code mode source exceeds maxSourceBytes".to_owned(),
         ));
@@ -187,533 +832,141 @@ pub async fn execute_code_mode(
         return Err(VmError::Cancelled);
     }
 
-    let compiled_js = compile_code_mode_module(code).map_err(VmError::Execution)?;
+    let entry_js = compile_code_mode_function(code).map_err(VmError::Execution)?;
+    // The body's own value is returned only after every tool call it started has settled.
+    let program = format!(
+        "{entry_js}\nconst __cowork_value = await {CODE_MODE_ENTRY_FUNCTION}({TOOLS_GLOBAL});\nwhile (await {DRAIN_GLOBAL}()) {{}}\nreturn __cowork_value;\n"
+    );
 
     let execution_id = Uuid::new_v4().to_string();
-    let run_cancel = CancellationToken::new();
-    if let Some(parent_cancel) = options.cancel_token.clone() {
-        let child_cancel = run_cancel.clone();
-        tokio::spawn(async move {
-            parent_cancel.cancelled().await;
-            child_cancel.cancel();
-        });
-    }
-
-    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<BridgeRequest>();
-    let semaphore = Arc::new(Semaphore::new(options.limits.max_concurrency));
-    let transport_bytes = Arc::new(AtomicUsize::new(0));
-    let budget_exceeded_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
-    // Host-side dispatcher running on the caller's Tokio runtime with bounded concurrency
-    let limits_for_host = options.limits.clone();
-    let cancel_for_host = run_cancel.clone();
-    let on_event = options.on_call_event.clone();
-    let transport_for_host = Arc::clone(&transport_bytes);
-    let budget_err_for_host = Arc::clone(&budget_exceeded_error);
-    let exec_id_for_host = execution_id.clone();
-
-    let dispatcher_handle = tokio::spawn(async move {
-        let mut inflight = Vec::new();
-        while let Some(req) = req_rx.recv().await {
-            let total_in = transport_for_host
-                .fetch_add(req.payload.len(), Ordering::SeqCst)
-                .saturating_add(req.payload.len());
-            if total_in > limits_for_host.max_transport_bytes {
-                let msg = "code mode exceeded maxTransportBytes".to_owned();
-                *budget_err_for_host.lock() = Some(msg.clone());
-                cancel_for_host.cancel();
-                let _ = req
-                    .reply_tx
-                    .send(json!({ "ok": false, "message": msg }).to_string());
-                continue;
-            }
-
-            let sem = Arc::clone(&semaphore);
-            let cat = Arc::clone(&catalog);
-            let call_cancel = cancel_for_host.child_token();
-            let event_sink = on_event.clone();
-            let limits = limits_for_host.clone();
-            let transport_acc = Arc::clone(&transport_for_host);
-            let budget_err = Arc::clone(&budget_err_for_host);
-            let parent_cancel = cancel_for_host.clone();
-            let exec_id = exec_id_for_host.clone();
-
-            let task = tokio::spawn(async move {
-                let permit = tokio::select! {
-                    p = sem.acquire_owned() => match p {
-                        Ok(p) => p,
-                        Err(_) => return,
-                    },
-                    _ = call_cancel.cancelled() => {
-                        let _ = req.reply_tx.send(
-                            json!({ "ok": false, "message": "code mode cancelled" }).to_string(),
-                        );
-                        return;
-                    }
-                };
-
-                let parsed_in: Value = match serde_json::from_str(&req.payload) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = req.reply_tx.send(
-                            json!({ "ok": false, "message": format!("invalid tool input JSON: {e}") })
-                                .to_string(),
-                        );
-                        drop(permit);
-                        return;
-                    }
-                };
-
-                let call_id = Uuid::new_v4().to_string();
-                let tool_name = if req.operation == "search" {
-                    "toolSearch".to_owned()
-                } else {
-                    parsed_in
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned()
-                };
-
-                if let Some(ref sink) = event_sink {
-                    sink(CodeModeCallEvent::Start {
-                        execution_id: exec_id.clone(),
-                        call_id: call_id.clone(),
-                        operation: req.operation.clone(),
-                        name: tool_name.clone(),
-                        input: parsed_in.clone(),
-                    });
-                }
-
-                let started = Instant::now();
-                let call_res = if req.operation == "search" {
-                    match parsed_in.get("query").and_then(Value::as_str) {
-                        Some(q) => cat.search(q, call_cancel.clone()).await,
-                        None => Err("tools.search requires a string query".to_owned()),
-                    }
-                } else if req.operation == "call" {
-                    match parsed_in.get("name").and_then(Value::as_str) {
-                        Some(name) if RESERVED_CODE_MODE_TOOL_NAMES.contains(&name) => {
-                            // Still forward to catalog in case custom catalog handles/logs it,
-                            // or reject directly if needed — let catalog decide or enforce if not overridden:
-                            cat.call(
-                                name,
-                                parsed_in.get("arguments").cloned().unwrap_or(Value::Null),
-                                call_cancel.clone(),
-                            )
-                            .await
-                        }
-                        Some(name) => {
-                            cat.call(
-                                name,
-                                parsed_in.get("arguments").cloned().unwrap_or(Value::Null),
-                                call_cancel.clone(),
-                            )
-                            .await
-                        }
-                        None => Err("tools.call requires a string tool name".to_owned()),
-                    }
-                } else {
-                    Err("invalid operation".to_owned())
-                };
-                drop(permit);
-
-                let duration_ms = started.elapsed().as_millis() as u64;
-                let response_str = match call_res {
-                    Ok(val) => {
-                        let ok_envelope = json!({ "ok": true, "value": val });
-                        let serialized = serde_json::to_string(&ok_envelope).unwrap_or_else(|_| {
-                            "{\"ok\":false,\"message\":\"tool output must be JSON\"}".to_owned()
-                        });
-                        // Check output size of value itself against maxOutputBytes / maxTransportBytes
-                        let val_bytes = serde_json::to_string(&val).map(|s| s.len()).unwrap_or(0);
-                        let total_after = transport_acc
-                            .fetch_add(serialized.len(), Ordering::SeqCst)
-                            .saturating_add(serialized.len());
-                        if total_after > limits.max_transport_bytes {
-                            let msg = "code mode exceeded maxTransportBytes".to_owned();
-                            *budget_err.lock() = Some(msg.clone());
-                            parent_cancel.cancel();
-                            if let Some(ref sink) = event_sink {
-                                sink(CodeModeCallEvent::End {
-                                    execution_id: exec_id,
-                                    call_id,
-                                    operation: req.operation,
-                                    name: tool_name,
-                                    status: "failed".to_owned(),
-                                    duration_ms,
-                                    output: None,
-                                    error: Some(msg.clone()),
-                                });
-                            }
-                            json!({ "ok": false, "message": msg }).to_string()
-                        } else if val_bytes > limits.max_output_bytes {
-                            let msg = "code mode tool output exceeds maxOutputBytes".to_owned();
-                            if let Some(ref sink) = event_sink {
-                                sink(CodeModeCallEvent::End {
-                                    execution_id: exec_id,
-                                    call_id,
-                                    operation: req.operation,
-                                    name: tool_name,
-                                    status: "failed".to_owned(),
-                                    duration_ms,
-                                    output: None,
-                                    error: Some(msg.clone()),
-                                });
-                            }
-                            json!({ "ok": false, "message": msg }).to_string()
-                        } else {
-                            if let Some(ref sink) = event_sink {
-                                sink(CodeModeCallEvent::End {
-                                    execution_id: exec_id,
-                                    call_id,
-                                    operation: req.operation,
-                                    name: tool_name,
-                                    status: if call_cancel.is_cancelled() {
-                                        "cancelled".to_owned()
-                                    } else {
-                                        "succeeded".to_owned()
-                                    },
-                                    duration_ms,
-                                    output: Some(val),
-                                    error: None,
-                                });
-                            }
-                            serialized
-                        }
-                    }
-                    Err(err_msg) => {
-                        let clipped: String = err_msg.chars().take(4_000).collect();
-                        if let Some(ref sink) = event_sink {
-                            sink(CodeModeCallEvent::End {
-                                execution_id: exec_id,
-                                call_id,
-                                operation: req.operation,
-                                name: tool_name,
-                                status: if call_cancel.is_cancelled() {
-                                    "cancelled".to_owned()
-                                } else {
-                                    "failed".to_owned()
-                                },
-                                duration_ms,
-                                output: None,
-                                error: Some(clipped.clone()),
-                            });
-                        }
-                        json!({ "ok": false, "message": clipped }).to_string()
-                    }
-                };
-
-                let _ = req.reply_tx.send(response_str);
-            });
-            inflight.push(task);
-        }
-
-        for task in inflight {
-            let _ = task.await;
-        }
+    let (inflight, _) = watch::channel(0usize);
+    let direct_tools = catalog
+        .tools()
+        .into_iter()
+        .map(|tool| {
+            let parameter = code_mode_string_parameter(&tool.input_schema);
+            (tool.name, parameter)
+        })
+        .collect();
+    let state = Arc::new(HostState {
+        catalog,
+        direct_tools,
+        limits: limits.clone(),
+        execution_id: execution_id.clone(),
+        on_event: options.on_call_event,
+        cancel: CancellationToken::new(),
+        tokio: tokio::runtime::Handle::current(),
+        semaphore: Arc::new(Semaphore::new(limits.max_concurrency)),
+        call_count: AtomicUsize::new(0),
+        transport_bytes: AtomicUsize::new(0),
+        fatal: Mutex::new(None),
+        tasks: Mutex::new(Vec::new()),
+        inflight,
+        console: Mutex::new(BoundedConsoleBuffer::new(
+            limits.max_console_logs,
+            limits.max_console_line_chars,
+        )),
     });
 
-    let isolate_limits = IsolateLimits {
-        max_memory_bytes: options.limits.max_memory_bytes,
-        max_stack_bytes: options.limits.max_stack_bytes,
-        wall_clock_timeout_ms: options.limits.timeout_ms,
-        max_console_logs: options.limits.max_console_logs,
-        max_console_line_chars: options.limits.max_console_line_chars,
-        freeze_intrinsics: options.limits.freeze_intrinsics,
+    // psychoscript checks its clock between VM steps, and a single poll can compute for a long time
+    // (e.g. repeated full collections near the heap cap), so the VM gets a thread of its own: the
+    // deadline and Stop below always return on time, and dropping `abort` ends the run at its next
+    // yield. Catalog calls still run on the caller's runtime (`HostState::tokio`).
+    // A detached `std::thread` rather than `spawn_blocking`, so an abandoned, still-computing VM
+    // never holds up the Tokio runtime's shutdown.
+    let (abort, aborted) = oneshot::channel::<()>();
+    let (finished_tx, finished_rx) = oneshot::channel::<Result<Option<RunResult>, String>>();
+    let vm_state = Arc::clone(&state);
+    let vm_limits = limits.clone();
+    let spawned = std::thread::Builder::new()
+        .name("cowork-code-mode".to_owned())
+        .spawn(move || {
+            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let local = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("failed building the codeMode runtime: {e}"))?;
+                local.block_on(async move {
+                    let runtime = build_runtime(&vm_state, &vm_limits);
+                    let program_options = ProgramOptions::new().run_id(execution_id);
+                    tokio::select! {
+                        outcome = runtime.execute_async(program.as_str(), &program_options) => Ok(Some(outcome)),
+                        _ = aborted => Ok(None),
+                    }
+                })
+            }))
+            .unwrap_or_else(|_| Err("codeMode VM thread panicked".to_owned()));
+            let _ = finished_tx.send(finished);
+        });
+    if let Err(e) = spawned {
+        return Err(VmError::Execution(format!(
+            "failed starting the codeMode VM thread: {e}"
+        )));
+    }
+
+    let parent_cancel = options.cancel_token;
+    let parent_cancelled = async {
+        match &parent_cancel {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending().await,
+        }
     };
-    let limits_for_vm = options.limits.clone();
-    let cancel_for_vm = run_cancel.clone();
-    let call_counter = Arc::new(AtomicUsize::new(0));
-    let call_counter_for_vm = Arc::clone(&call_counter);
-    let call_budget_fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let call_budget_fatal_for_vm = Arc::clone(&call_budget_fatal);
+    let ended = tokio::select! {
+        finished = finished_rx => match finished {
+            Ok(Ok(Some(outcome))) => RunEnd::Finished(outcome),
+            Ok(Ok(None)) => RunEnd::Cancelled,
+            Ok(Err(message)) => RunEnd::Failed(message),
+            Err(_) => RunEnd::Failed("codeMode VM thread ended without a result".to_owned()),
+        },
+        () = parent_cancelled => RunEnd::Cancelled,
+        () = tokio::time::sleep(Duration::from_millis(limits.timeout_ms)) => RunEnd::TimedOut,
+    };
+    drop(abort);
 
-    let vm_outcome = tokio::task::spawn_blocking(move || -> Result<(Value, Vec<String>, bool), VmError> {
-        let local_rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| VmError::Execution(format!("failed building codeMode isolate runtime: {e}")))?;
-
-        local_rt.block_on(async move {
-            let prepared = create_isolated_runtime(
-                &isolate_limits,
-                "imports are not available in code mode",
-                Some(&cancel_for_vm),
-            )
-            .await?;
-
-            let deadline_tokio = tokio::time::Instant::now()
-                + Duration::from_millis(limits_for_vm.timeout_ms);
-
-            let out_json: Result<String, VmError> = AsyncContext::async_with(&prepared.ctx, async |ctx| {
-                let req_tx_bridge = req_tx.clone();
-                let max_arg_bytes = limits_for_vm.max_argument_bytes;
-                let max_calls = limits_for_vm.max_calls;
-                let counter = Arc::clone(&call_counter_for_vm);
-                let fatal_slot = Arc::clone(&call_budget_fatal_for_vm);
-                let cancel_tok = cancel_for_vm.clone();
-                let cause_slot = Arc::clone(&prepared.interrupt_cause);
-
-                let host_bridge = Function::new(
-                    ctx.clone(),
-                    Async(move |operation: String, payload: String| {
-                        let req_tx_bridge = req_tx_bridge.clone();
-                        let counter = Arc::clone(&counter);
-                        let fatal_slot = Arc::clone(&fatal_slot);
-                        let tok = cancel_tok.clone();
-                        let cause = Arc::clone(&cause_slot);
-                        async move {
-                            if operation != "call" && operation != "search" {
-                                return "{\"ok\":false,\"message\":\"invalid operation\"}".to_owned();
-                            }
-                            if payload.len() > max_arg_bytes {
-                                return "{\"ok\":false,\"message\":\"code mode tool input exceeds maxArgumentBytes\"}".to_owned();
-                            }
-                            let current = counter.fetch_add(1, Ordering::SeqCst);
-                            if current >= max_calls {
-                                let msg = format!("code mode exceeded maxCalls ({max_calls})");
-                                *fatal_slot.lock() = Some(msg.clone());
-                                tok.cancel();
-                                return json!({ "ok": false, "message": msg }).to_string();
-                            }
-
-                            let (reply_tx, reply_rx) = oneshot::channel::<String>();
-                            if req_tx_bridge
-                                .send(BridgeRequest {
-                                    operation,
-                                    payload,
-                                    reply_tx,
-                                })
-                                .is_err()
-                            {
-                                return "{\"ok\":false,\"message\":\"code mode host bridge closed\"}".to_owned();
-                            }
-
-                            tokio::select! {
-                                res = reply_rx => match res {
-                                    Ok(s) => s,
-                                    Err(_) => "{\"ok\":false,\"message\":\"code mode host call cancelled\"}".to_owned(),
-                                },
-                                _ = tok.cancelled() => {
-                                    let mut g = cause.lock();
-                                    if g.is_none() {
-                                        *g = Some(InterruptCause::Cancelled);
-                                    }
-                                    "{\"ok\":false,\"message\":\"code mode cancelled\"}".to_owned()
-                                }
-                                _ = tokio::time::sleep_until(deadline_tokio) => {
-                                    {
-                                        let mut g = cause.lock();
-                                        if g.is_none() {
-                                            *g = Some(InterruptCause::TimedOut);
-                                        }
-                                    }
-                                    tok.cancel();
-                                    "{\"ok\":false,\"message\":\"code mode timed out\"}".to_owned()
-                                }
-                            }
-                        }
-                    }),
-                )
-                .catch(&ctx)
-                .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
-
-                ctx.globals()
-                    .set("__cowork_bridge", host_bridge)
-                    .catch(&ctx)
-                    .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
-
-                // Capture bridge & intrinsics BEFORE sealing and freezing so user mutations or
-                // frozen intrinsics never break the private JSON bridge.
-                let setup_src = format!(
-                    r#"
-                    (() => {{
-                      const rawBridge = globalThis.__cowork_bridge;
-                      delete globalThis.__cowork_bridge;
-                      const stringify = JSON.stringify;
-                      const parse = JSON.parse;
-                      const RealmError = Error;
-                      const then = Function.prototype.call.bind(Promise.prototype.then);
-                      const freeze = Object.freeze;
-                      const active = new Set();
-
-                      const invoke = (operation, input) => {{
-                        const promise = (async () => {{
-                          const payload = stringify(input);
-                          if (typeof payload !== "string") throw new RealmError("tool input must be JSON data");
-                          const rawReply = await rawBridge(operation, payload);
-                          const response = parse(rawReply);
-                          if (!response.ok) throw new RealmError(response.message);
-                          return response.value;
-                        }})();
-                        active.add(promise);
-                        then(promise, () => active.delete(promise), () => active.delete(promise));
-                        return promise;
-                      }};
-
-                      const tools = freeze({{
-                        call: (name, args) => invoke("call", {{ name, arguments: args }}),
-                        search: (query) => invoke(
-                          "search",
-                          typeof query === "object" && query !== null ? query : {{ query }}
-                        ),
-                      }});
-
-                      const drainActive = async () => {{
-                        while (active.size > 0) {{
-                          const snapshot = Array.from(active);
-                          await Promise.allSettled(snapshot);
-                          await Promise.resolve();
-                        }}
-                      }};
-
-                      const maxOut = {};
-                      globalThis.__cowork_run_codemode = async (runFn) => {{
-                        const value = await runFn(tools);
-                        await drainActive();
-                        const payload = stringify(value === undefined ? null : value);
-                        if (typeof payload !== "string") {{
-                          throw new RealmError("return value must be JSON data");
-                        }}
-                        return payload;
-                      }};
-                    }})();
-                    "#,
-                    limits_for_vm.max_output_bytes
-                );
-
-                ctx.eval::<(), _>(setup_src.as_bytes())
-                    .catch(&ctx)
-                    .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
-
-                let run_wrapper: Function<'_> = ctx
-                    .globals()
-                    .get("__cowork_run_codemode")
-                    .catch(&ctx)
-                    .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
-                let _ = ctx.globals().remove("__cowork_run_codemode");
-
-                install_realm_seal(
-                    &ctx,
-                    Arc::clone(&prepared.console),
-                    DeterminismMode::Live,
-                    isolate_limits.freeze_intrinsics,
-                    &[],
-                )
-                .catch(&ctx)
-                .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
-
-                let declared = Module::declare(ctx.clone(), "codemode.js", compiled_js)
-                    .catch(&ctx)
-                    .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
-                let (evaluated, eval_promise) = declared
-                    .eval()
-                    .catch(&ctx)
-                    .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
-                // The compiled module only declares the wrapper function, so evaluation settles
-                // immediately today; still bound it like every other isolate await so a pending
-                // promise can never outlive the deadline or Stop.
-                race_isolate_deadline(
-                    eval_promise.into_future::<()>(),
-                    deadline_tokio,
-                    limits_for_vm.timeout_ms,
-                    Some(&cancel_for_vm),
-                    &prepared.cancel_flag,
-                )
-                .await?
-                .catch(&ctx)
-                .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
-
-                let run_fn: Function<'_> = evaluated
-                    .get("default")
-                    .catch(&ctx)
-                    .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
-
-                let exec_promise: Promise<'_> = run_wrapper
-                    .call((run_fn,))
-                    .catch(&ctx)
-                    .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))?;
-
-                tokio::select! {
-                    res = exec_promise.into_future::<String>() => {
-                        res.catch(&ctx)
-                            .map_err(|e| extract_caught_error(e, &isolate_limits, &prepared.interrupt_cause))
-                    }
-                    _ = cancel_for_vm.cancelled() => {
-                        prepared.cancel_flag.store(true, Ordering::Relaxed);
-                        if *prepared.interrupt_cause.lock() == Some(InterruptCause::TimedOut) {
-                            Err(VmError::TimedOut { timeout_ms: limits_for_vm.timeout_ms })
-                        } else {
-                            Err(VmError::Cancelled)
-                        }
-                    }
-                    _ = tokio::time::sleep_until(deadline_tokio) => {
-                        {
-                            let mut g = prepared.interrupt_cause.lock();
-                            if g.is_none() {
-                                *g = Some(InterruptCause::TimedOut);
-                            }
-                        }
-                        prepared.cancel_flag.store(true, Ordering::Relaxed);
-                        cancel_for_vm.cancel();
-                        Err(VmError::TimedOut { timeout_ms: limits_for_vm.timeout_ms })
-                    }
-                }
-            })
-            .await;
-
-            // Drop req_tx so host dispatcher drains and exits; if VM errored, cancel any in-flight host calls
-            drop(req_tx);
-            if out_json.is_err() {
-                cancel_for_vm.cancel();
-            }
-
-            let json_payload = out_json?;
-            if json_payload.len() > limits_for_vm.max_output_bytes {
-                cancel_for_vm.cancel();
-                return Err(VmError::Execution(
-                    "code mode output exceeds maxOutputBytes".to_owned(),
-                ));
-            }
-            let parsed_val: Value = match serde_json::from_str(&json_payload) {
-                Ok(v) => v,
-                Err(e) => {
-                    cancel_for_vm.cancel();
-                    return Err(VmError::Execution(format!(
-                        "code mode returned invalid JSON: {e}"
-                    )));
-                }
-            };
-            let (logs, logs_truncated) = {
-                let g = prepared.console.lock();
-                (g.lines.clone(), g.truncated)
-            };
-            Ok((parsed_val, logs, logs_truncated))
-        })
-    })
-    .await
-    .map_err(|e| VmError::Execution(format!("codeMode isolate thread panicked: {e}")));
-
-    if !matches!(vm_outcome, Ok(Ok(_))) {
-        run_cancel.cancel();
+    // The run is over (or abandoned): cancel stragglers and let every catalog call task settle.
+    state.cancel.cancel();
+    let tasks = std::mem::take(&mut *state.tasks.lock());
+    for task in tasks {
+        let _ = task.await;
     }
 
-    // Ensure all dispatched host calls settle before returning
-    let _ = dispatcher_handle.await;
-
-    if let Some(fatal_msg) = call_budget_fatal.lock().clone() {
-        return Err(VmError::Execution(fatal_msg));
+    if let Some(fatal) = state.fatal.lock().clone() {
+        return Err(VmError::Execution(fatal));
     }
-    if let Some(budget_msg) = budget_exceeded_error.lock().clone() {
-        return Err(VmError::Execution(budget_msg));
+    let outcome = match ended {
+        RunEnd::Cancelled => return Err(VmError::Cancelled),
+        RunEnd::TimedOut => {
+            return Err(VmError::TimedOut {
+                timeout_ms: limits.timeout_ms,
+            });
+        }
+        RunEnd::Failed(message) => return Err(VmError::Execution(message)),
+        RunEnd::Finished(Err(_interrupted)) => {
+            return Err(VmError::Execution(
+                "code mode run was interrupted".to_owned(),
+            ));
+        }
+        RunEnd::Finished(Ok(outcome)) => outcome,
+    };
+
+    let value = outcome
+        .json()
+        .map_err(|diagnostic| map_diagnostic(&diagnostic, &limits))?;
+    let value_len = serde_json::to_string(&value).map_or(usize::MAX, |s| s.len());
+    if value_len > limits.max_output_bytes {
+        return Err(VmError::Execution(
+            "code mode output exceeds maxOutputBytes".to_owned(),
+        ));
     }
 
-    let (value, logs, logs_truncated) = vm_outcome??;
+    let (logs, logs_truncated) = {
+        let console = state.console.lock();
+        (console.lines.clone(), console.truncated)
+    };
     Ok(CodeModeExecutionResult {
         value,
         logs,
         logs_truncated,
-        call_count: call_counter.load(Ordering::SeqCst),
+        call_count: state.call_count.load(Ordering::SeqCst),
     })
 }

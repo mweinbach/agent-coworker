@@ -1,10 +1,5 @@
 {
   "id": "gpt-5.1-codex-mini",
   "provider": "opencode-zen",
-  "displayName": "GPT-5.1 Codex Mini",
-  "knowledgeCutoff": "Unknown",
-  "supportsImageInput": true,
-  "promptTemplate": "system.md",
-  "providerOptionsDefaults": {},
-  "isDefault": false
+  "promptTemplate": "system.md"
 }

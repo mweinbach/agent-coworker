@@ -98,10 +98,11 @@ fn usage_from_breakdown(usage: &Value) -> TurnUsage {
         first_number(usage, &["reasoningOutputTokens", "reasoning_output_tokens"])
             .or_else(|| first_number(output_details, &["reasoningTokens", "reasoning_tokens"]));
     let total_tokens = first_number(usage, &["totalTokens", "total_tokens"]).unwrap_or_else(|| {
-        prompt_tokens
-            + explicit_completion_tokens
+        prompt_tokens.saturating_add(
+            explicit_completion_tokens
                 .or(reasoning_output_tokens)
-                .unwrap_or(0)
+                .unwrap_or(0),
+        )
     });
     let completion_tokens = explicit_completion_tokens.unwrap_or_else(|| {
         if total_tokens >= prompt_tokens {
@@ -141,7 +142,7 @@ fn sub_option(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 fn add_option(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (None, None) => None,
-        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
     }
 }
 
@@ -162,9 +163,9 @@ fn usage_minus(a: &TurnUsage, b: &TurnUsage) -> TurnUsage {
 
 fn usage_plus(a: &TurnUsage, b: &TurnUsage) -> TurnUsage {
     TurnUsage {
-        prompt_tokens: a.prompt_tokens + b.prompt_tokens,
-        completion_tokens: a.completion_tokens + b.completion_tokens,
-        total_tokens: a.total_tokens + b.total_tokens,
+        prompt_tokens: a.prompt_tokens.saturating_add(b.prompt_tokens),
+        completion_tokens: a.completion_tokens.saturating_add(b.completion_tokens),
+        total_tokens: a.total_tokens.saturating_add(b.total_tokens),
         cached_prompt_tokens: add_option(a.cached_prompt_tokens, b.cached_prompt_tokens),
         cache_write_prompt_tokens: add_option(
             a.cache_write_prompt_tokens,
@@ -340,4 +341,28 @@ pub fn assistant_text_from_codex_turn(turn: &Value) -> String {
 /// The stream/persistence phase for a Codex `agentMessage` phase string.
 pub fn codex_text_phase(phase: Option<&str>) -> Option<TextPhase> {
     phase.and_then(TextPhase::from_wire)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn huge_float_token_counts_saturate_instead_of_overflowing() {
+        let payload = json!({
+            "last": {
+                "inputTokens": 1e20,
+                "outputTokens": 1e20,
+                "cachedInputTokens": 1e20
+            }
+        });
+        let usage = parse_codex_usage(&payload).expect("parsed usage");
+        assert_eq!(usage.prompt_tokens, u64::MAX);
+        assert_eq!(usage.completion_tokens, u64::MAX);
+        assert_eq!(usage.total_tokens, u64::MAX);
+        let doubled = usage_plus(&usage, &usage);
+        assert_eq!(doubled.total_tokens, u64::MAX);
+        assert_eq!(doubled.cached_prompt_tokens, Some(u64::MAX));
+    }
 }

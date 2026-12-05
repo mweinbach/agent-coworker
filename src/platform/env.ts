@@ -90,7 +90,7 @@ export function splitPathValue(
 }
 
 /** Join unquoted PATH directories, preserving Windows entries containing semicolons. */
-export function joinPathValue(
+function joinPathValue(
   dirs: readonly string[],
   platform: NodeJS.Platform = hostPlatform(),
 ): string {

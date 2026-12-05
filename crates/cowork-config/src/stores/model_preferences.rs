@@ -147,7 +147,6 @@ fn parse_model_preferences_store_json(
 }
 
 pub fn read_model_preferences_store_sync(paths: &AiCoworkerPaths) -> Result<ModelPreferencesStore> {
-    ensure_ai_coworker_home(paths)?;
     let file_path = model_preferences_store_path(paths);
     let raw = match fs::read_to_string(&file_path) {
         Ok(r) => r,
@@ -168,6 +167,27 @@ pub fn read_model_preferences_store_sync(paths: &AiCoworkerPaths) -> Result<Mode
         }
         Err(e) => Err(e),
     }
+}
+
+/// Strict read used before mutating `model-preferences.json`: fails closed on corrupt or
+/// unrecognized store versions instead of wiping the existing file.
+fn read_model_preferences_store_for_update_sync(
+    paths: &AiCoworkerPaths,
+) -> Result<ModelPreferencesStore> {
+    let file_path = model_preferences_store_path(paths);
+    let raw = match fs::read_to_string(&file_path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ModelPreferencesStore::empty());
+        }
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: file_path,
+                source,
+            });
+        }
+    };
+    parse_model_preferences_store_json(&raw, &file_path)
 }
 
 pub async fn read_model_preferences_store(
@@ -209,7 +229,7 @@ pub async fn set_model_preferences(
     with_file_lock(
         &file_path,
         || async {
-            let mut store = read_model_preferences_store_sync(paths)?;
+            let mut store = read_model_preferences_store_for_update_sync(paths)?;
             let now = Utc::now().to_rfc3339();
             let list = store.providers.entry(provider).or_default();
             let mut by_id: HashMap<String, ModelPreferenceEntry> =
@@ -255,7 +275,7 @@ pub async fn reset_model_preferences(
     with_file_lock(
         &file_path,
         || async {
-            let mut store = read_model_preferences_store_sync(paths)?;
+            let mut store = read_model_preferences_store_for_update_sync(paths)?;
             if store.providers.remove(&provider).is_none() {
                 return Ok(());
             }

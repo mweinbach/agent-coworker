@@ -36,12 +36,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cowork_config::canonicalize_sync;
-use cowork_harness::ooxml::{FileChangeVersion, file_change_version_from_metadata};
-use cowork_protocol::{JsonRpcLiteNotification, JsonRpcLiteOutbound};
+use cowork_protocol::{
+    JsonRpcLiteNotification, JsonRpcLiteOutbound, WorkspaceFileChangedNotification,
+};
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Condvar, Mutex};
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 
 use crate::registry::ServerRuntimeState;
 
@@ -57,6 +58,63 @@ pub const DEFAULT_WORKSPACE_FILE_CHANGE_DEBOUNCE: Duration = Duration::from_mill
 /// Top-level workspace entries whose subtrees never produce events.
 pub const IGNORED_WORKSPACE_DIRECTORIES: [&str; 4] =
     [".cowork", ".cowork-trash", ".git", "node_modules"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileChangeVersion {
+    pub modified_at_ms: f64,
+    pub change_time_ms: f64,
+    pub size: u64,
+    pub fingerprint: String,
+}
+
+pub fn file_change_version_from_metadata(meta: &std::fs::Metadata) -> FileChangeVersion {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let modified_at_ms =
+            (meta.mtime() as f64) * 1000.0 + (meta.mtime_nsec() as f64) / 1_000_000.0;
+        let change_time_ms =
+            (meta.ctime() as f64) * 1000.0 + (meta.ctime_nsec() as f64) / 1_000_000.0;
+        let size = meta.len();
+        let dev = meta.dev();
+        let ino = meta.ino();
+        let fingerprint = format!("{dev}:{ino}:{modified_at_ms}:{change_time_ms}:{size}");
+        FileChangeVersion {
+            modified_at_ms,
+            change_time_ms,
+            size,
+            fingerprint,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let modified_at_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        let size = meta.len();
+        let fingerprint = format!("{modified_at_ms}:{modified_at_ms}:{size}");
+        FileChangeVersion {
+            modified_at_ms,
+            change_time_ms: modified_at_ms,
+            size,
+            fingerprint,
+        }
+    }
+}
+
+pub fn read_file_change_version(path: &Path) -> Result<FileChangeVersion, std::io::Error> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Path is not a file",
+        ));
+    }
+    Ok(file_change_version_from_metadata(&meta))
+}
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const ROOT_RECURSIVE_MODE: RecursiveMode = RecursiveMode::NonRecursive;
@@ -108,14 +166,21 @@ impl WorkspaceFileChangeEvent {
 
     /// The `cowork/workspace/fileChanged` notification: `{ cwd, kind, path, version }`.
     pub fn to_notification(&self, cwd: &Path) -> JsonRpcLiteNotification {
+        let version = self
+            .version
+            .as_ref()
+            .and_then(|v| serde_json::to_value(v).ok());
         JsonRpcLiteNotification {
             method: WORKSPACE_FILE_CHANGED_METHOD.to_owned(),
-            params: Some(json!({
-                "cwd": cwd.to_string_lossy(),
-                "kind": self.kind.as_str(),
-                "path": self.path.to_string_lossy(),
-                "version": self.version,
-            })),
+            params: Some(
+                WorkspaceFileChangedNotification::new(
+                    cwd.to_string_lossy().into_owned(),
+                    self.kind.as_str(),
+                    self.path.to_string_lossy().into_owned(),
+                    version,
+                )
+                .to_json_value(),
+            ),
         }
     }
 }
@@ -134,20 +199,16 @@ pub fn broadcast_workspace_file_changed(
     let Ok(payload) = serde_json::to_value(&outbound) else {
         return;
     };
-    let recipients: Vec<String> = runtime
-        .ws_sinks
-        .iter()
-        .map(|entry| entry.key().clone())
-        .filter(|cid| runtime.is_workspace_control_events_allowed(cid))
-        .collect();
+    let recipients: Vec<String> = runtime.ready_ws_connection_ids();
     for cid in recipients {
         runtime.send_value_to_connection(&cid, &payload);
     }
 }
 
 /// Starts the runtime's workspace monitor on `runtime.working_directory`; events carry
-/// `reported_cwd` as their `cwd`. Failure is logged and leaves the server without a monitor, as
-/// `ServerRuntime.ts` does.
+/// `reported_cwd` as their `cwd`. The OS watch is armed in the background, so this never delays
+/// server startup. A watch that cannot be armed is logged and leaves the monitor stopped; the
+/// server runs without file-change events, as `ServerRuntime.ts` does.
 pub fn start_for_runtime(
     runtime: &Arc<ServerRuntimeState>,
     reported_cwd: &Path,
@@ -241,6 +302,12 @@ pub struct WorkspaceFileChangeMonitor {
 
 impl WorkspaceFileChangeMonitor {
     /// Starts watching `cwd` (canonicalized). `on_change` runs on the monitor's worker thread.
+    ///
+    /// Returns as soon as the worker thread exists. The OS watch is armed on that thread, because
+    /// registering it is a synchronous call into the platform's file-event service (`fseventsd`
+    /// on macOS) that can take many seconds when that service is busy, and the caller is server
+    /// startup. Use [`Self::wait_until_ready`] to wait for the watch. If it cannot be armed, the
+    /// failure is logged and the monitor ends up stopped ([`Self::is_stopped`]).
     pub fn start<F>(cwd: &Path, debounce: Duration, on_change: F) -> notify::Result<Self>
     where
         F: Fn(WorkspaceFileChangeEvent) + Send + 'static,
@@ -248,19 +315,10 @@ impl WorkspaceFileChangeMonitor {
         let cwd = canonicalize_sync(cwd);
         let (tx, rx) = mpsc::channel::<MonitorMessage>();
         let event_tx = tx.clone();
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Ok(event) = &res
-                && is_pure_access(&event.kind)
-            {
-                return;
-            }
-            let _ = event_tx.send(MonitorMessage::Event(res));
-        })?;
-        watcher.watch(&cwd, ROOT_RECURSIVE_MODE)?;
 
         let shared = Arc::new(MonitorShared {
             stopped: AtomicBool::new(false),
-            watcher: Mutex::new(Some(watcher)),
+            watcher: Mutex::new(None),
             ready: Mutex::new(false),
             ready_changed: Condvar::new(),
         });
@@ -275,7 +333,11 @@ impl WorkspaceFileChangeMonitor {
         };
         let handle = std::thread::Builder::new()
             .name("cowork-workspace-files".to_owned())
-            .spawn(move || worker.run(rx))
+            .spawn(move || {
+                if worker.arm(event_tx) {
+                    worker.run(rx);
+                }
+            })
             .map_err(notify::Error::io)?;
 
         Ok(Self {
@@ -315,10 +377,15 @@ impl WorkspaceFileChangeMonitor {
 
     /// Stops watching and discards pending (not yet published) changes. Idempotent.
     pub fn stop(&self) {
+        // A worker that is still arming the OS watch has delivered nothing and will not: it
+        // checks `stopped` when the registration returns and exits. Joining it would make
+        // shutdown wait on the same slow platform call that `start` avoids, so let it go.
+        let was_armed = *self.shared.ready.lock();
         self.shared.stop_watching();
         let _ = self.control.send(MonitorMessage::Stop);
         let handle = self.worker.lock().take();
         if let Some(handle) = handle
+            && was_armed
             && handle.thread().id() != std::thread::current().id()
         {
             let _ = handle.join();
@@ -352,6 +419,43 @@ impl<F> MonitorWorker<F>
 where
     F: Fn(WorkspaceFileChangeEvent),
 {
+    /// Creates the OS watcher and arms the root watch. Returns `false`, with the monitor stopped,
+    /// when the watch could not be armed or the monitor was stopped in the meantime.
+    fn arm(&self, event_tx: mpsc::Sender<MonitorMessage>) -> bool {
+        let armed = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if let Ok(event) = &res
+                && is_pure_access(&event.kind)
+            {
+                return;
+            }
+            let _ = event_tx.send(MonitorMessage::Event(res));
+        })
+        .and_then(|mut watcher| {
+            watcher.watch(&self.cwd, ROOT_RECURSIVE_MODE)?;
+            Ok(watcher)
+        });
+        let watcher = match armed {
+            Ok(watcher) => watcher,
+            Err(err) => {
+                if self.shared.stop_watching() {
+                    tracing::warn!(
+                        "[workspace-files] unable to monitor {}: {err}",
+                        self.cwd.display()
+                    );
+                }
+                return false;
+            }
+        };
+        // `stop_watching` sets `stopped` before it takes the watcher under this lock, so either
+        // it sees the watcher stored here and drops it, or this sees `stopped` and drops it.
+        let mut slot = self.shared.watcher.lock();
+        if self.shared.is_stopped() {
+            return false;
+        }
+        *slot = Some(watcher);
+        true
+    }
+
     fn run(mut self, rx: mpsc::Receiver<MonitorMessage>) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -517,6 +621,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn ignores_only_top_level_ignored_directories() {

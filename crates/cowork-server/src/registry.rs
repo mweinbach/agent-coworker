@@ -1,15 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64_helper::decode_base64_permissive;
 use cowork_config::{
-    AgentConfig, ChildModelRoutingMode, LoadConfigOptions, ModelRegistry, ProjectConfigPatch,
-    ProviderName, ToolCallingPatch, ToolCallingStrategy, canonicalize_sync, get_ai_coworker_paths,
-    get_one_off_chats_root, is_inside, legacy_model_alias, load_config,
-    normalize_child_routing_config, normalize_lexical_path, persist_project_config_patch,
-    reconcile_reasoning_provider_options, same_workspace_path,
+    AgentConfig, ChildModelRoutingMode, EDITABLE_PROVIDER_OPTION_SECTIONS, LoadConfigOptions,
+    ModelRegistry, ProjectConfigPatch, ProviderName, ToolCallingPatch, ToolCallingStrategy,
+    canonicalize_sync, get_ai_coworker_paths, get_one_off_chats_root, is_inside,
+    legacy_model_alias, load_config, normalize_child_routing_config, normalize_lexical_path,
+    persist_project_config_patch, reconcile_reasoning_provider_options, same_workspace_path,
 };
 use cowork_protocol::{
     CommandInfo, CreationPreflightParams, CreationPreflightResult, CreationReadinessCheck,
@@ -25,6 +25,7 @@ use cowork_storage::{
     PersistedSessionMutation, PersistedSessionRecord, PersistedSessionSnapshotData,
     PersistedThreadMetadata, PersistedThreadMetadataPatch, SessionDb, SessionKind,
     SessionPersistenceStatus, SessionTitleSource, ThreadJournal, ThreadJournalEventInput,
+    ThreadSection, UpsertThreadSectionInput,
 };
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
@@ -34,8 +35,7 @@ use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 use crate::http_desktop::WebDesktopService;
-use crate::send_queue::{SendSinkOutcome, SocketSendQueue};
-use crate::startup::MobileH3AdminState;
+use crate::send_queue::{SendEnqueueOutcome, SendSinkOutcome, SocketSendQueue};
 
 pub const DEFAULT_IDLE_EVICTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 pub const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -649,27 +649,15 @@ fn adopt_stored_child_agent_state(
     Some(usage)
 }
 
-pub(crate) type SkillImprovementHandle = (
-    Arc<cowork_harness::skill_improvement::SkillImprovementService>,
-    Option<tokio::task::JoinHandle<()>>,
-);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConnectionAccessFlags {
-    pub workspace_control_events_allowed: bool,
-    pub task_read_allowed: bool,
-    pub task_mutation_allowed: bool,
+#[derive(Clone)]
+pub(crate) struct WsSinkEntry {
+    pub(crate) tx: mpsc::Sender<String>,
+    pub(crate) ready: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) overflow_cancel: tokio_util::sync::CancellationToken,
 }
 
-impl Default for ConnectionAccessFlags {
-    fn default() -> Self {
-        Self {
-            workspace_control_events_allowed: true,
-            task_read_allowed: true,
-            task_mutation_allowed: true,
-        }
-    }
-}
+const CLOSED_CONNECTION_TOMBSTONE_TTL: Duration = Duration::from_secs(10 * 60);
+const CLOSED_CONNECTION_TOMBSTONE_PRUNE_THRESHOLD: usize = 2048;
 
 pub struct ServerRuntimeState {
     pub working_directory: PathBuf,
@@ -682,7 +670,6 @@ pub struct ServerRuntimeState {
     pub journal: Arc<ThreadJournal>,
     pub send_queue: Arc<SocketSendQueue>,
     pub desktop_service: Option<Arc<WebDesktopService>>,
-    pub mobile_h3: RwLock<Option<Arc<MobileH3AdminState>>>,
     pub browser_access_token: Option<String>,
     pub network_exposed_listener: bool,
     pub max_pending_requests: usize,
@@ -690,15 +677,8 @@ pub struct ServerRuntimeState {
     pub soffice_runner: Arc<cowork_env::SofficeRunner>,
     pub worktree_service: Arc<cowork_tools::WorktreeService>,
     pub mcp_tool_cache: Arc<cowork_mcp::WorkspaceMcpToolCache>,
-    pub artifact_store: Arc<cowork_storage::ArtifactVersionStore>,
-    pub task_coordinator: Arc<cowork_harness::tasks::TaskCoordinator>,
-    pub task_subscribers: Arc<crate::task_routes::WorkspaceTaskSubscribers>,
-    pub canvas_documents: Arc<cowork_harness::canvas::CanvasDocumentPersistenceService>,
-    pub backup_manager: Arc<cowork_harness::backups::WorkspaceBackupManager>,
     pub observability: Arc<crate::observability::ServerObservability>,
     pub(crate) workspace_list_revision: std::sync::atomic::AtomicU64,
-    pub(crate) skill_improvement: Mutex<Option<SkillImprovementHandle>>,
-    pub(crate) task_notif_runtime: Arc<Mutex<Option<Weak<ServerRuntimeState>>>>,
     pub(crate) turn_settled_notify: Arc<Notify>,
     pub(crate) skill_mutation_bus: Mutex<Option<Arc<cowork_harness::SkillMutationBus>>>,
     pub(crate) skill_watcher_seq: std::sync::atomic::AtomicU64,
@@ -745,11 +725,18 @@ pub struct ServerRuntimeState {
     pub(crate) idempotency_ledgers: DashMap<String, Arc<cowork_harness::TurnIdempotencyLedger>>,
     pub(crate) sessions: DashMap<String, Arc<Mutex<LiveSession>>>,
     pub(crate) creation_keys: DashMap<String, String>,
-    pub(crate) ws_sinks: DashMap<String, mpsc::Sender<String>>,
-    pub(crate) connection_access: DashMap<String, ConnectionAccessFlags>,
+    pub(crate) ws_sinks: DashMap<String, WsSinkEntry>,
+    pub(crate) closed_connections: DashMap<String, Instant>,
     pub(crate) workspace_state_ids: DashMap<String, String>,
     pub(crate) workspace_subscribers: DashMap<String, HashSet<String>>,
-    model_registry: OnceLock<ModelRegistry>,
+    /// Short-TTL cache for per-workspace `PromptProviderCatalog` snapshots built at turn start.
+    pub(crate) prompt_provider_catalog_cache: DashMap<
+        PathBuf,
+        (
+            Instant,
+            cowork_harness::system_prompt::PromptProviderCatalog,
+        ),
+    >,
 }
 
 impl ServerRuntimeState {
@@ -763,7 +750,6 @@ impl ServerRuntimeState {
         session_db: Arc<SessionDb>,
         journal: Arc<ThreadJournal>,
         desktop_service: Option<Arc<WebDesktopService>>,
-        mobile_h3: Option<Arc<MobileH3AdminState>>,
         browser_access_token: Option<String>,
         network_exposed_listener: bool,
         max_pending_requests: usize,
@@ -786,54 +772,10 @@ impl ServerRuntimeState {
             Some("1" | "true" | "yes" | "on")
         );
         let ai_paths = get_ai_coworker_paths(Some(&homedir), &env);
-        let artifact_store = Arc::new(cowork_storage::ArtifactVersionStore::new(
-            cowork_storage::ArtifactVersionStoreOptions {
-                root_dir: Some(ai_paths.root_dir.join("artifacts")),
-                homedir: Some(homedir.clone()),
-            },
-        ));
-        let task_subscribers = Arc::new(crate::task_routes::WorkspaceTaskSubscribers::new());
-        let task_notif_runtime: Arc<Mutex<Option<Weak<ServerRuntimeState>>>> =
-            Arc::new(Mutex::new(None));
-        let subs_for_sink = Arc::clone(&task_subscribers);
-        let rt_slot_for_sink = Arc::clone(&task_notif_runtime);
-        let task_notify: cowork_harness::tasks::TaskNotificationSink = Arc::new(move |notif| {
-            let weak_opt = rt_slot_for_sink.lock().clone();
-            if let Some(rt) = weak_opt.and_then(|w| w.upgrade()) {
-                subs_for_sink.notify(&rt, notif);
-            }
-        });
-        let task_coordinator = cowork_harness::tasks::TaskCoordinator::new(
-            cowork_harness::tasks::TaskCoordinatorOptions {
-                session_db: Arc::clone(&session_db),
-                notify: Some(task_notify),
-                artifact_store: Some(Arc::clone(&artifact_store)),
-                quiesce_task_threads: None,
-            },
-        )
-        .expect("TaskCoordinator::new is infallible with explicit artifact_store");
         let worktree_service = Arc::new(cowork_tools::WorktreeService::with_cowork_home(
             ai_paths.root_dir.clone(),
             env.clone(),
         ));
-        let canvas_documents = Arc::new(
-            cowork_harness::canvas::CanvasDocumentPersistenceService::new(
-                ai_paths.root_dir.clone(),
-            ),
-        );
-        let fallback_backup_tmp = env
-            .get("TMPDIR")
-            .or_else(|| env.get("TMP"))
-            .or_else(|| env.get("TEMP"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| ai_paths.root_dir.join("tmp"))
-            .join("cowork-session-backups");
-        let backup_manager = Arc::new(
-            cowork_harness::backups::WorkspaceBackupManager::with_fallback_root(
-                ai_paths.root_dir.clone(),
-                fallback_backup_tmp,
-            ),
-        );
         let initial_cfg = {
             let mut cfg_env = env.clone();
             cfg_env.insert(
@@ -881,7 +823,6 @@ impl ServerRuntimeState {
             journal,
             send_queue: Arc::new(SocketSendQueue::default()),
             desktop_service,
-            mobile_h3: RwLock::new(mobile_h3),
             browser_access_token,
             network_exposed_listener,
             max_pending_requests,
@@ -889,15 +830,8 @@ impl ServerRuntimeState {
             soffice_runner,
             worktree_service,
             mcp_tool_cache: Arc::new(cowork_mcp::WorkspaceMcpToolCache::new()),
-            artifact_store,
-            task_coordinator,
-            task_subscribers,
-            canvas_documents,
-            backup_manager,
             observability,
             workspace_list_revision: std::sync::atomic::AtomicU64::new(0),
-            skill_improvement: Mutex::new(None),
-            task_notif_runtime,
             turn_settled_notify: Arc::new(Notify::new()),
             skill_mutation_bus: Mutex::new(None),
             skill_watcher_seq: std::sync::atomic::AtomicU64::new(0),
@@ -929,10 +863,10 @@ impl ServerRuntimeState {
             sessions: DashMap::new(),
             creation_keys: DashMap::new(),
             ws_sinks: DashMap::new(),
-            connection_access: DashMap::new(),
+            closed_connections: DashMap::new(),
             workspace_state_ids: DashMap::new(),
             workspace_subscribers: DashMap::new(),
-            model_registry: OnceLock::new(),
+            prompt_provider_catalog_cache: DashMap::new(),
         }
     }
 
@@ -940,9 +874,37 @@ impl ServerRuntimeState {
         self.sessions.len()
     }
 
-    pub fn model_registry(&self) -> &ModelRegistry {
-        self.model_registry
-            .get_or_init(|| ModelRegistry::load_from_builtin_dir(&self.built_in_dir))
+    /// The model registry for this runtime's built-in dir. It follows the active models.dev
+    /// catalog, so a background catalog refresh reaches turn validation as well as the picker.
+    pub fn model_registry(&self) -> Arc<ModelRegistry> {
+        ModelRegistry::shared(&self.built_in_dir)
+    }
+
+    /// Returns a cached `PromptProviderCatalog` (10s TTL) for `cwd` so consecutive turns avoid
+    /// re-scanning all 16 provider stores and running Bedrock auth probes.
+    pub(crate) async fn cached_prompt_provider_catalog(
+        &self,
+        cwd: &Path,
+    ) -> cowork_harness::system_prompt::PromptProviderCatalog {
+        const TTL: Duration = Duration::from_secs(10);
+        if let Some(entry) = self.prompt_provider_catalog_cache.get(cwd)
+            && entry.0.elapsed() < TTL
+        {
+            return entry.1.clone();
+        }
+        let catalog = cowork_harness::system_prompt::PromptProviderCatalog::from_snapshot(
+            cowork_providers::read_provider_catalog_snapshot(
+                &self.catalog_build_options(cwd, false),
+            )
+            .await,
+        );
+        self.prompt_provider_catalog_cache
+            .insert(cwd.to_path_buf(), (Instant::now(), catalog.clone()));
+        catalog
+    }
+
+    pub(crate) fn invalidate_prompt_provider_catalog_cache(&self) {
+        self.prompt_provider_catalog_cache.clear();
     }
 
     pub fn load_workspace_config(&self, cwd: &Path) -> anyhow::Result<AgentConfig> {
@@ -959,51 +921,66 @@ impl ServerRuntimeState {
         })?)
     }
 
-    pub fn register_ws_sink(&self, connection_id: &str, tx: mpsc::Sender<String>) {
-        self.ws_sinks.insert(connection_id.to_owned(), tx);
+    pub fn register_ws_sink(
+        &self,
+        connection_id: &str,
+        tx: mpsc::Sender<String>,
+    ) -> tokio_util::sync::CancellationToken {
+        let overflow_cancel = tokio_util::sync::CancellationToken::new();
+        self.closed_connections.remove(connection_id);
+        self.ws_sinks.insert(
+            connection_id.to_owned(),
+            WsSinkEntry {
+                tx,
+                ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                overflow_cancel: overflow_cancel.clone(),
+            },
+        );
+        overflow_cancel
     }
 
-    pub fn set_mobile_h3(&self, mobile_h3: Option<Arc<MobileH3AdminState>>) {
-        *self.mobile_h3.write() = mobile_h3;
-    }
-
-    pub fn mobile_h3(&self) -> Option<Arc<MobileH3AdminState>> {
-        self.mobile_h3.read().clone()
-    }
-
-    pub fn set_connection_access(&self, connection_id: &str, flags: ConnectionAccessFlags) {
-        self.connection_access
-            .insert(connection_id.to_owned(), flags);
-        if !flags.workspace_control_events_allowed {
-            for mut entry in self.workspace_subscribers.iter_mut() {
-                entry.value_mut().remove(connection_id);
-            }
+    pub fn mark_connection_ready(&self, connection_id: &str) {
+        if let Some(entry) = self.ws_sinks.get(connection_id) {
+            entry
+                .ready
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
-    pub fn is_workspace_control_events_allowed(&self, connection_id: &str) -> bool {
-        self.connection_access
-            .get(connection_id)
-            .map(|r| r.value().workspace_control_events_allowed)
-            .unwrap_or(true)
+    pub fn ready_ws_connection_ids(&self) -> Vec<String> {
+        self.ws_sinks
+            .iter()
+            .filter(|entry| {
+                entry
+                    .value()
+                    .ready
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
+            .map(|entry| entry.key().clone())
+            .collect()
     }
 
-    pub fn is_task_read_allowed(&self, connection_id: &str) -> bool {
-        self.connection_access
-            .get(connection_id)
-            .map(|r| r.value().task_read_allowed)
-            .unwrap_or(true)
+    pub fn is_connection_closed(&self, connection_id: &str) -> bool {
+        self.closed_connections.contains_key(connection_id)
     }
 
     pub fn remove_connection(&self, connection_id: &str) {
-        self.ws_sinks.remove(connection_id);
-        self.connection_access.remove(connection_id);
+        // Tombstone FIRST before sweeping subscribers so any concurrent `subscribe` /
+        // `subscribe_workspace_control` racing disconnect cannot re-insert a zombie id (`SRV-16`).
+        let now = Instant::now();
+        self.closed_connections
+            .insert(connection_id.to_owned(), now);
+        if self.closed_connections.len() > CLOSED_CONNECTION_TOMBSTONE_PRUNE_THRESHOLD {
+            self.closed_connections
+                .retain(|_, ts| ts.elapsed() < CLOSED_CONNECTION_TOMBSTONE_TTL);
+        }
+        if let Some((_, sink)) = self.ws_sinks.remove(connection_id) {
+            sink.overflow_cancel.cancel();
+        }
         self.send_queue.remove_connection(connection_id);
-        self.task_subscribers.remove_connection(connection_id);
         for mut entry in self.workspace_subscribers.iter_mut() {
             entry.value_mut().remove(connection_id);
         }
-        let now = Instant::now();
         for entry in self.sessions.iter() {
             let mut live = entry.value().lock();
             if live.subscribers.remove(connection_id) && live.subscribers.is_empty() {
@@ -1025,9 +1002,6 @@ impl ServerRuntimeState {
         fallback_connection_id: Option<&str>,
         outbound: &JsonRpcLiteOutbound,
     ) {
-        let Ok(payload) = serde_json::to_value(outbound) else {
-            return;
-        };
         let mut recipients: Vec<String> = self
             .get_live_thread(thread_id)
             .map(|arc| arc.lock().subscribers.iter().cloned().collect())
@@ -1037,19 +1011,61 @@ impl ServerRuntimeState {
         {
             recipients.push(fb.to_owned());
         }
-        for cid in recipients {
-            self.send_value_to_connection(&cid, &payload);
+        if recipients.is_empty() {
+            return;
         }
-    }
-
-    pub fn broadcast_to_all(&self, outbound: &JsonRpcLiteOutbound) {
         let Ok(payload) = serde_json::to_value(outbound) else {
             return;
         };
-        let cids: Vec<String> = self.ws_sinks.iter().map(|r| r.key().clone()).collect();
-        for cid in cids {
-            self.send_value_to_connection(&cid, &payload);
+        self.broadcast_value_to_connections(&recipients, &payload);
+    }
+
+    pub fn broadcast_to_all(&self, outbound: &JsonRpcLiteOutbound) {
+        let cids = self.ready_ws_connection_ids();
+        if cids.is_empty() {
+            return;
         }
+        let Ok(payload) = serde_json::to_value(outbound) else {
+            return;
+        };
+        self.broadcast_value_to_connections(&cids, &payload);
+    }
+
+    fn broadcast_value_to_connections(&self, cids: &[String], payload: &Value) {
+        if cids.len() == 1 {
+            self.send_value_to_connection(&cids[0], payload);
+            return;
+        }
+        let mut prepared = crate::send_queue::PreparedBroadcastFrame::new(payload);
+        let mut overflowed_cids = Vec::new();
+        for cid in cids {
+            let Some(tx) = self.ws_sinks.get(cid).map(|r| r.value().tx.clone()) else {
+                continue;
+            };
+            let outcome = self
+                .send_queue
+                .send_prepared(cid, &mut prepared, |serialized| {
+                    match tx.try_send(serialized.to_owned()) {
+                        Ok(()) => SendSinkOutcome::Accepted,
+                        Err(mpsc::error::TrySendError::Full(_)) => SendSinkOutcome::Backpressured,
+                        Err(mpsc::error::TrySendError::Closed(_)) => SendSinkOutcome::Closed,
+                    }
+                });
+            if outcome == SendEnqueueOutcome::Overflowed {
+                overflowed_cids.push(cid.clone());
+            }
+        }
+        for cid in overflowed_cids {
+            self.disconnect_overflowed_connection(&cid);
+        }
+    }
+
+    fn disconnect_overflowed_connection(&self, connection_id: &str) {
+        tracing::warn!(
+            connection_id = %connection_id,
+            "disconnecting slow WebSocket consumer after non-delta send queue overflow"
+        );
+        self.remove_connection(connection_id);
     }
 
     pub fn broadcast_workspace_list_changed(&self) {
@@ -1059,48 +1075,54 @@ impl ServerRuntimeState {
             + 1;
         let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
             method: "workspace/listChanged".to_owned(),
-            params: Some(json!({ "revision": rev })),
+            params: Some(
+                cowork_protocol::WorkspaceListChangedNotification::new(rev).to_json_value(),
+            ),
         });
         self.broadcast_to_all(&outbound);
     }
 
-    pub(crate) fn emit_session_backup_state(
-        &self,
-        thread_id: &str,
-        fallback_conn_id: Option<&str>,
-        reason: &str,
-        backup: &cowork_harness::backups::SessionBackupPublicState,
-    ) {
-        let evt = cowork_harness::backups::SessionBackupStateEvent {
-            event_type: "session_backup_state".to_owned(),
-            session_id: thread_id.to_owned(),
-            reason: reason.to_owned(),
-            backup: backup.clone(),
-        };
-        if let Ok(val) = serde_json::to_value(&evt) {
-            let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
-                method: "cowork/session/backupState".to_owned(),
-                params: Some(val),
-            });
-            self.broadcast_to_thread(thread_id, fallback_conn_id, &outbound);
+    pub(crate) fn interrupt_session_for_quiesce(&self, session_id: &str, reason: &str) {
+        self.interrupt_turn_setup(session_id);
+        if let Some(ctrl) = self.active_turns.get(session_id) {
+            ctrl.cancel.interrupt(reason);
+            ctrl.steer.interrupt_codex_if_bound();
+            ctrl.interactions.cancel_all_pending(reason);
+        }
+        if let Some(live_arc) = self.get_live_thread(session_id) {
+            let mut live = live_arc.lock();
+            live.provider_state = None;
+            live.has_pending_approval = false;
+            live.has_pending_ask = false;
         }
     }
 
     pub fn send_value_to_connection(&self, connection_id: &str, payload: &Value) {
-        let Some(tx) = self.ws_sinks.get(connection_id).map(|r| r.value().clone()) else {
+        let Some(tx) = self
+            .ws_sinks
+            .get(connection_id)
+            .map(|r| r.value().tx.clone())
+        else {
             return;
         };
-        self.send_queue.send(connection_id, payload, |serialized| {
+        let outcome = self.send_queue.send(connection_id, payload, |serialized| {
             match tx.try_send(serialized.to_owned()) {
                 Ok(()) => SendSinkOutcome::Accepted,
                 Err(mpsc::error::TrySendError::Full(_)) => SendSinkOutcome::Backpressured,
                 Err(mpsc::error::TrySendError::Closed(_)) => SendSinkOutcome::Closed,
             }
         });
+        if outcome == SendEnqueueOutcome::Overflowed {
+            self.disconnect_overflowed_connection(connection_id);
+        }
     }
 
     pub fn flush_connection_queue(&self, connection_id: &str) {
-        let Some(tx) = self.ws_sinks.get(connection_id).map(|r| r.value().clone()) else {
+        let Some(tx) = self
+            .ws_sinks
+            .get(connection_id)
+            .map(|r| r.value().tx.clone())
+        else {
             self.send_queue.remove_connection(connection_id);
             return;
         };
@@ -1266,6 +1288,10 @@ impl ServerRuntimeState {
                 pinned_at: None,
                 archived: false,
                 archived_at: None,
+                project_id: None,
+                project_path: None,
+                section_id: None,
+                unread: false,
                 updated_at: String::new(),
             })
     }
@@ -1308,6 +1334,9 @@ impl ServerRuntimeState {
             pinned_at: meta.pinned_at,
             archived: meta.archived,
             archived_at: meta.archived_at,
+            project_id: meta.project_id,
+            section_id: meta.section_id,
+            unread: meta.unread,
             turns: None,
         }
     }
@@ -1337,6 +1366,9 @@ impl ServerRuntimeState {
             pinned_at: meta.pinned_at,
             archived: meta.archived,
             archived_at: meta.archived_at,
+            project_id: meta.project_id,
+            section_id: meta.section_id,
+            unread: meta.unread,
             turns: None,
         }
     }
@@ -2064,7 +2096,16 @@ impl ServerRuntimeState {
                     .bind_thread_creation_key_with_session(key, initial)
                     .await
                     .map_err(|e| format!("Failed to bind thread creation key: {e}"))?;
+                // If the bound session was deleted concurrently before we cached it, do not
+                // re-install it in `creation_keys` or `sessions` (`SRV-19`).
+                if self.is_session_deleted(&bound) {
+                    return Err(format!("Unknown thread: {bound}"));
+                }
                 self.creation_keys.insert(key.clone(), bound.clone());
+                if self.is_session_deleted(&bound) {
+                    self.creation_keys.retain(|_, v| v != &bound);
+                    return Err(format!("Unknown thread: {bound}"));
+                }
                 let Some(seq) = created_seq else {
                     let existing = self
                         .subscribe(connection_id, &bound)
@@ -2077,6 +2118,12 @@ impl ServerRuntimeState {
             None => None,
         };
 
+        // Check tombstone before inserting into `self.sessions` (`SRV-19`).
+        if self.is_session_deleted(&winning_id) {
+            self.creation_keys.retain(|_, v| v != &winning_id);
+            return Err(format!("Unknown thread: {winning_id}"));
+        }
+
         // Once the keyed row is committed, a concurrent joiner may hydrate it before this
         // creator installs its instance; keep whichever was installed first so every caller
         // shares one subscriber set and one `busy` reservation.
@@ -2087,6 +2134,12 @@ impl ServerRuntimeState {
             .or_insert_with(|| Arc::clone(&created))
             .value()
             .clone();
+        if self.is_session_deleted(&winning_id) {
+            self.sessions
+                .remove_if(&winning_id, |_, v| Arc::ptr_eq(v, &created));
+            self.creation_keys.retain(|_, v| v != &winning_id);
+            return Err(format!("Unknown thread: {winning_id}"));
+        }
         let live_arc = if Arc::ptr_eq(&installed, &created) {
             installed
         } else {
@@ -2098,6 +2151,13 @@ impl ServerRuntimeState {
             Some(seq) => self.persist_created_session_snapshot(&live_arc, seq).await,
         }
         .map_err(|e| format!("Failed to persist thread: {e}"))?;
+
+        if self.is_session_deleted(&winning_id) {
+            self.sessions
+                .remove_if(&winning_id, |_, v| Arc::ptr_eq(v, &live_arc));
+            self.creation_keys.retain(|_, v| v != &winning_id);
+            return Err(format!("Unknown thread: {winning_id}"));
+        }
 
         let thread = self.build_thread_from_live(&live_arc.lock());
         let _ = self
@@ -2226,6 +2286,26 @@ impl ServerRuntimeState {
         Ok(Some(installed))
     }
 
+    /// Validates that `thread_id` exists and registers `connection_id` as a subscriber, mirroring
+    /// `turn/start`. Used by thread-targeting methods that do not otherwise attach a live session.
+    pub fn ensure_thread_subscription(
+        &self,
+        connection_id: &str,
+        thread_id: &str,
+    ) -> Result<(), JsonRpcLiteError> {
+        let live = if connection_id == "internal" || connection_id.is_empty() {
+            self.load_thread(thread_id)
+        } else {
+            self.subscribe(connection_id, thread_id)
+        };
+        live.map(|_| ()).ok_or_else(|| {
+            JsonRpcLiteError::new(
+                cowork_protocol::error_codes::INVALID_PARAMS,
+                format!("Unknown thread: {thread_id}"),
+            )
+        })
+    }
+
     fn hydrate_session(&self, record: PersistedSessionRecord) -> LiveSession {
         let mut live = LiveSession::from_persisted(record);
         if let Some(snap) = self
@@ -2245,10 +2325,16 @@ impl ServerRuntimeState {
         connection_id: &str,
         thread_id: &str,
     ) -> Option<Arc<Mutex<LiveSession>>> {
+        if self.is_connection_closed(connection_id) {
+            return None;
+        }
         loop {
             let live_arc = self.load_thread(thread_id)?;
             {
                 let mut live = live_arc.lock();
+                if self.is_connection_closed(connection_id) {
+                    return None;
+                }
                 live.subscribers.insert(connection_id.to_owned());
                 live.idle_since = None;
             }
@@ -2303,6 +2389,7 @@ impl ServerRuntimeState {
             let live = entry.value().lock();
             if live.subscribers.is_empty()
                 && !live.busy
+                && !self.active_turns.contains_key(id)
                 && live
                     .idle_since
                     .is_some_and(|since| since.elapsed() >= max_idle)
@@ -2319,11 +2406,12 @@ impl ServerRuntimeState {
             // Check and remove under the map's shard lock so a concurrent `subscribe` either
             // registers first (and keeps the session) or observes the eviction and rehydrates.
             if !has_running_children
+                && !self.active_turns.contains_key(&id)
                 && self
                     .sessions
                     .remove_if(&id, |_, v| {
                         let l = v.lock();
-                        l.subscribers.is_empty() && !l.busy
+                        l.subscribers.is_empty() && !l.busy && !self.active_turns.contains_key(&id)
                     })
                     .is_some()
             {
@@ -2383,9 +2471,24 @@ impl ServerRuntimeState {
             // locking could miss an event broadcast in between, absent from both the journal slice
             // and the live stream.
             let emitted = gate.lock();
-            let settled = gate.all_persisted() || tokio::time::Instant::now() >= settle_deadline;
-            if settled {
-                let replay_health = self.build_replay_health(thread_id, after_seq);
+            let all_persisted = gate.all_persisted();
+            let timed_out = !all_persisted && tokio::time::Instant::now() >= settle_deadline;
+            if all_persisted || timed_out {
+                let mut replay_health = self.build_replay_health(thread_id, after_seq);
+                if timed_out {
+                    let (tail_seq, failed_write_count, dropped_event_count) = replay_health
+                        .as_ref()
+                        .map(|h| (h.tail_seq, h.failed_write_count, h.dropped_event_count))
+                        .unwrap_or_else(|| (self.journal_tail_seq(thread_id), 0, 0));
+                    replay_health = Some(ReplayHealth {
+                        trusted: false,
+                        snapshot_required: true,
+                        reason: "journal_settle_timeout".to_owned(),
+                        tail_seq,
+                        failed_write_count,
+                        dropped_event_count,
+                    });
+                }
                 let mut replayed_request_ids = HashSet::new();
                 if after_seq > 0
                     && replay_health.as_ref().is_none_or(|h| h.trusted)
@@ -2481,7 +2584,29 @@ impl ServerRuntimeState {
         after_seq: u64,
         include_turns: bool,
     ) -> Result<Value, String> {
-        self.journal.wait_for_idle(thread_id).await;
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
+        // Coordinate all 4 reads (`thread`, `coworkSnapshot`, `turns`, `replayHealth`) under
+        // `ThreadEmitGate` after draining pending journal writes so a single `thread/read`
+        // response reflects one consistent logical cursor (`SRV-14`).
+        let gate = self.thread_emit_gate(thread_id);
+        let settle_deadline = tokio::time::Instant::now() + RESUME_JOURNAL_SETTLE_TIMEOUT;
+        let (_emitted_guard, timed_out) = loop {
+            self.journal.wait_for_idle(thread_id).await;
+            let persisted = gate.persisted.notified();
+            tokio::pin!(persisted);
+            persisted.as_mut().enable();
+            let emitted = gate.lock();
+            let all_persisted = gate.all_persisted();
+            let timed_out = !all_persisted && tokio::time::Instant::now() >= settle_deadline;
+            if all_persisted || timed_out {
+                break (emitted, timed_out);
+            }
+            drop(emitted);
+            let _ = tokio::time::timeout_at(settle_deadline, persisted).await;
+        };
+
         let live_opt = self.get_live_thread(thread_id);
         let record_opt = if live_opt.is_some() {
             None
@@ -2599,7 +2724,21 @@ impl ServerRuntimeState {
             thread.turns = Some(turns);
         }
 
-        let replay_health = self.build_replay_health(thread_id, journal_tail_seq);
+        let mut replay_health = self.build_replay_health(thread_id, journal_tail_seq);
+        if timed_out {
+            let (tail_seq, failed_write_count, dropped_event_count) = replay_health
+                .as_ref()
+                .map(|h| (h.tail_seq, h.failed_write_count, h.dropped_event_count))
+                .unwrap_or_else(|| (journal_tail_seq.max(self.journal_tail_seq(thread_id)), 0, 0));
+            replay_health = Some(ReplayHealth {
+                trusted: false,
+                snapshot_required: true,
+                reason: "journal_settle_timeout".to_owned(),
+                tail_seq,
+                failed_write_count,
+                dropped_event_count,
+            });
+        }
         let mut resp = Map::new();
         resp.insert(
             "thread".to_owned(),
@@ -2642,18 +2781,18 @@ impl ServerRuntimeState {
     }
 
     pub(crate) fn list_root_threads(&self, cwd: Option<&str>) -> Vec<JsonRpcThread> {
-        let mut stored: HashMap<_, _> = self
+        let mut listing = self
             .session_db
             .list_root_thread_summaries(cwd)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut stored: HashMap<_, _> = std::mem::take(&mut listing.rows)
             .into_iter()
             .map(|row| (row.session.session_id.clone(), row))
             .collect();
         let mut threads = Vec::with_capacity(stored.len());
         for entry in self.sessions.iter() {
             let live = entry.value().lock();
-            if cwd.is_some_and(|cwd| live.cwd != cwd)
-                || live.session_kind != SessionKind::Root
+            if live.session_kind != SessionKind::Root
                 || live.parent_session_id.is_some()
                 || live.role.is_some()
             {
@@ -2667,13 +2806,15 @@ impl ServerRuntimeState {
             {
                 continue;
             }
+            // Project membership comes from storage, not `live.cwd`: moving a chat to another
+            // project keeps its execution cwd.
             if let Some(row) = stored.remove(&live.id) {
                 threads.push(Self::live_thread_summary(
                     &live,
                     row.metadata,
                     row.journal_tail_seq,
                 ));
-            } else if !self.task_coordinator.is_task_thread(&live.id) {
+            } else if listing.includes_live_without_row(&live.id, &live.cwd) {
                 // A live thread need not have had a durable session row at the time of the read.
                 threads.push(self.build_thread_from_live(&live));
             }
@@ -2710,6 +2851,9 @@ impl ServerRuntimeState {
                 pinned_at: row.metadata.pinned_at,
                 archived: row.metadata.archived,
                 archived_at: row.metadata.archived_at,
+                project_id: row.project_id,
+                section_id: row.section_id,
+                unread: row.unread,
                 turns: None,
             });
         }
@@ -2721,9 +2865,6 @@ impl ServerRuntimeState {
         thread_id: &str,
         pinned: bool,
     ) -> Result<JsonRpcThread, String> {
-        if self.task_coordinator.is_task_thread(thread_id) {
-            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
-        }
         if self.load_thread(thread_id).is_none() {
             return Err(format!("Unknown thread: {thread_id}"));
         }
@@ -2736,6 +2877,7 @@ impl ServerRuntimeState {
                 archived: None,
                 archived_at: None,
                 updated_at: Some(now),
+                ..Default::default()
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -2752,9 +2894,6 @@ impl ServerRuntimeState {
         thread_id: &str,
         archived: bool,
     ) -> Result<JsonRpcThread, String> {
-        if self.task_coordinator.is_task_thread(thread_id) {
-            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
-        }
         if self.load_thread(thread_id).is_none() {
             return Err(format!("Unknown thread: {thread_id}"));
         }
@@ -2767,6 +2906,7 @@ impl ServerRuntimeState {
                 archived: Some(archived),
                 archived_at: Some(archived.then(|| now.clone())),
                 updated_at: Some(now),
+                ..Default::default()
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -2776,6 +2916,127 @@ impl ServerRuntimeState {
         };
         let out = self.build_thread_from_live(&live_arc.lock());
         Ok(out)
+    }
+
+    pub(crate) fn ensure_thread_execution_workspace(&self, thread_id: &str) -> Result<(), String> {
+        let cwd = if let Some(live_arc) = self.try_load_thread(thread_id)? {
+            live_arc.lock().cwd.clone()
+        } else {
+            let record = self
+                .session_db
+                .get_session_record(thread_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
+            record.working_directory
+        };
+        if same_workspace_path(&cwd, &self.working_directory.to_string_lossy()) {
+            return Ok(());
+        }
+        let canonical = canonicalize_sync(Path::new(&cwd));
+        let one_off_root = canonicalize_sync(&get_one_off_chats_root(&self.homedir));
+        let worktree_root = canonicalize_sync(&self.worktree_service.worktrees_root());
+        if is_inside(&one_off_root, &canonical) || is_inside(&worktree_root, &canonical) {
+            Ok(())
+        } else {
+            Err("Chat content must be handled by its execution workspace".to_owned())
+        }
+    }
+
+    pub(crate) fn manageable_thread_snapshot(
+        &self,
+        thread_id: &str,
+    ) -> Result<JsonRpcThread, String> {
+        if let Some(live_arc) = self.try_load_thread(thread_id)? {
+            let live = live_arc.lock();
+            if live.session_kind != SessionKind::Root
+                || live.parent_session_id.is_some()
+                || live.role.is_some()
+            {
+                return Err("Only root chats can be organized".to_owned());
+            }
+            return Ok(self.build_thread_from_live(&live));
+        }
+        let record = self
+            .session_db
+            .get_session_record(thread_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
+        if record.session_kind != SessionKind::Root
+            || record.parent_session_id.is_some()
+            || record.role.is_some()
+        {
+            return Err("Only root chats can be organized".to_owned());
+        }
+        Ok(self.build_thread_from_record(&record))
+    }
+
+    pub async fn set_thread_project(
+        &self,
+        thread_id: &str,
+        project_id: Option<String>,
+        project_path: Option<String>,
+    ) -> Result<JsonRpcThread, String> {
+        self.manageable_thread_snapshot(thread_id)?;
+        self.session_db
+            .set_thread_project_override(thread_id, project_id, project_path)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.manageable_thread_snapshot(thread_id)
+    }
+
+    pub async fn set_thread_unread(
+        &self,
+        thread_id: &str,
+        unread: bool,
+    ) -> Result<JsonRpcThread, String> {
+        self.manageable_thread_snapshot(thread_id)?;
+        self.session_db
+            .set_thread_unread(thread_id, unread)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.manageable_thread_snapshot(thread_id)
+    }
+
+    pub async fn set_thread_section(
+        &self,
+        thread_id: &str,
+        section_id: Option<String>,
+    ) -> Result<JsonRpcThread, String> {
+        self.manageable_thread_snapshot(thread_id)?;
+        self.session_db
+            .set_thread_section(thread_id, section_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.manageable_thread_snapshot(thread_id)
+    }
+
+    pub async fn upsert_thread_section(
+        &self,
+        section_id: String,
+        project_path: String,
+        name: String,
+        position: Option<i64>,
+    ) -> Result<ThreadSection, String> {
+        self.session_db
+            .upsert_thread_section(UpsertThreadSectionInput {
+                section_id,
+                project_path,
+                name,
+                position,
+            })
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn delete_thread_section(
+        &self,
+        project_path: &str,
+        section_id: &str,
+    ) -> Result<bool, String> {
+        self.session_db
+            .delete_thread_section(project_path, section_id)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub async fn set_session_title(&self, thread_id: &str, title: &str) -> Result<Value, String> {
@@ -2845,6 +3106,7 @@ impl ServerRuntimeState {
         provider_raw: Option<&str>,
         model: &str,
     ) -> Result<Value, String> {
+        self.ensure_thread_execution_workspace(thread_id)?;
         let Some(live_arc) = self.load_thread(thread_id) else {
             return Err("cowork/session/model/set requires threadId and model".to_owned());
         };
@@ -2857,7 +3119,7 @@ impl ServerRuntimeState {
             let mut live = live_arc.lock();
             // `ProviderAuthManager.setModel` rejected a switch while the agent was running: the
             // turn writes its provider continuation state back to the session when it settles.
-            if live.busy {
+            if live.busy || self.active_turns.contains_key(thread_id) {
                 return Err("Agent is busy".to_owned());
             }
             let prev_provider = live.provider;
@@ -2981,7 +3243,7 @@ impl ServerRuntimeState {
 
     /// Provider-option defaults the selected model declares, used to gate model-specific
     /// reasoning keys. Shares `ModelRegistry::resolved_provider_option_defaults` with config
-    /// resolution (`getResolvedModelMetadataSync` in `src/models/metadata.ts`): static registry
+    /// resolution (`getResolvedModelMetadataSync` in `src/models/registry.ts`): static registry
     /// metadata, then the provider's discovery cache, then the custom-id placeholder heuristics.
     pub(crate) fn model_provider_option_defaults(
         &self,
@@ -3039,7 +3301,21 @@ impl ServerRuntimeState {
             ProviderName::Anthropic => {
                 defaults.contains_key("effort") || defaults.contains_key("thinking")
             }
-            ProviderName::CodexCli => true,
+            ProviderName::Bedrock => {
+                let lower = model.trim().to_ascii_lowercase();
+                lower.contains("claude")
+                    || defaults.contains_key("reasoningEffort")
+                    || defaults.contains_key("effort")
+            }
+            ProviderName::CodexCli
+            | ProviderName::ClaudeSdk
+            | ProviderName::AntigravityAcp
+            | ProviderName::Lmstudio
+            | ProviderName::Fireworks
+            | ProviderName::Firepass
+            | ProviderName::Together
+            | ProviderName::OpencodeGo
+            | ProviderName::OpencodeZen => true,
             _ => false,
         };
         if !declares_reasoning {
@@ -3175,7 +3451,7 @@ impl ServerRuntimeState {
         }
         let mut effective_tc = cfg.tool_calling.clone();
         if let Some(overrides) = overrides {
-            crate::turn_runner::apply_session_tool_calling_overrides(&mut effective_tc, overrides);
+            crate::jsonrpc_turn::apply_session_tool_calling_overrides(&mut effective_tc, overrides);
         }
         config_obj["toolCalling"] = json!(effective_tc);
         // The effective profile: the session's stored `userProfile` fields layered over the
@@ -3226,6 +3502,7 @@ impl ServerRuntimeState {
         thread_id: &str,
         patch: Map<String, Value>,
     ) -> Result<Value, String> {
+        self.ensure_thread_execution_workspace(thread_id)?;
         let Some(live_arc) = self.load_thread(thread_id) else {
             return Err("cowork/session/config/set requires threadId and config".to_owned());
         };
@@ -3257,11 +3534,10 @@ impl ServerRuntimeState {
                 .load_workspace_config(&cwd)
                 .map_err(|e| e.to_string())?;
         }
-        let backups_toggled = patch.get("backupsEnabled").and_then(Value::as_bool);
         let refreshes_prompt = SYSTEM_PROMPT_REFRESH_CONFIG_KEYS
             .iter()
             .any(|k| patch.contains_key(*k));
-        let (event, meta_for_backup, refreshed_child_prompt, config_changed) = {
+        let (event, refreshed_child_prompt, config_changed) = {
             let mut live = live_arc.lock();
             let before =
                 self.build_session_config_event(&live.id, &cfg, Some(&live.config_overrides));
@@ -3296,19 +3572,13 @@ impl ServerRuntimeState {
                     );
                     (live.parent_session_id.clone(), live.system_prompt.clone())
                 });
-            let meta = (
-                live.id.clone(),
-                live.title.clone(),
-                live.provider.as_str().to_owned(),
-                live.model.clone(),
-            );
             let config_changed = self.build_session_config_event(
                 &live.id,
                 &cfg_before,
                 Some(&prior_overrides),
             )["config"]
                 != evt["config"];
-            (evt, meta, refreshed_child_prompt, config_changed)
+            (evt, refreshed_child_prompt, config_changed)
         };
         // The parent's hydrated controller runs the child's executor turns and persists the
         // child with its own copy of the prompt; update it before persisting so neither path
@@ -3330,29 +3600,6 @@ impl ServerRuntimeState {
         // persisted; an update that leaves the effective config unchanged emitted nothing.
         if config_changed {
             self.broadcast_session_event(thread_id, "cowork/session/config", &event);
-        }
-        if let Some(enabled) = backups_toggled {
-            let state = if enabled {
-                self.backup_manager
-                    .ensure_initial_backup(
-                        &meta_for_backup.0,
-                        &cwd,
-                        Some(meta_for_backup.1),
-                        Some(meta_for_backup.2),
-                        Some(meta_for_backup.3),
-                    )
-                    .unwrap_or_else(|_| {
-                        self.backup_manager.read_session_backup_state(
-                            &meta_for_backup.0,
-                            &cwd,
-                            true,
-                        )
-                    })
-            } else {
-                self.backup_manager
-                    .read_session_backup_state(&meta_for_backup.0, &cwd, false)
-            };
-            self.emit_session_backup_state(&meta_for_backup.0, None, "requested", &state);
         }
         Ok(event)
     }
@@ -3477,16 +3724,9 @@ impl ServerRuntimeState {
             if !same_workspace_path(&cwd.to_string_lossy(), &live.cwd) {
                 return Err("Target session is outside the active workspace".to_owned());
             }
-            if live.busy {
+            if live.busy || self.active_turns.contains_key(thread_id) {
                 return Err("Agent is busy".to_owned());
             }
-        }
-        if let Some(active_task) = self
-            .session_db
-            .get_active_task_for_source_session(thread_id)
-            .map_err(|e| e.to_string())?
-        {
-            return Err(format!("Chat is locked by active task {}", active_task.id));
         }
         Ok(())
     }
@@ -3564,6 +3804,30 @@ impl ServerRuntimeState {
             set_child_routing_patch(&mut proj_patch, routed);
         }
 
+        // Hold an RAII busy reservation on the targeted thread BEFORE mutating
+        // `.cowork/config.json` on disk so a concurrent `turn/start` cannot race the write and
+        // leave `.cowork/config.json` mutated after returning `Err("Agent is busy")` (`SRV-18`).
+        struct BusyClaimGuard {
+            live: Arc<Mutex<LiveSession>>,
+        }
+        impl Drop for BusyClaimGuard {
+            fn drop(&mut self) {
+                self.live.lock().busy = false;
+            }
+        }
+        let busy_guard = if let Some((tid, live_arc)) = &target {
+            let mut live = live_arc.lock();
+            if live.busy || self.active_turns.contains_key(*tid) {
+                return Err("Agent is busy".to_owned());
+            }
+            live.busy = true;
+            Some(BusyClaimGuard {
+                live: Arc::clone(live_arc),
+            })
+        } else {
+            None
+        };
+
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
         let project_cowork_dir = cwd.join(".cowork");
         persist_project_config_patch(
@@ -3579,10 +3843,6 @@ impl ServerRuntimeState {
         if let Some((tid, live_arc)) = target {
             let (event, notifications) = {
                 let mut live = live_arc.lock();
-                // A turn that started after the validation above owns the session now.
-                if live.busy {
-                    return Err("Agent is busy".to_owned());
-                }
                 let config_before = config_patch.as_ref().map(|_| {
                     self.build_session_config_event(
                         &live.id,
@@ -3659,6 +3919,7 @@ impl ServerRuntimeState {
                 }
                 (event, notifications)
             };
+            drop(busy_guard);
             self.persist_live_session(&live_arc, "session_config")
                 .await
                 .map_err(|e| e.to_string())?;
@@ -3715,15 +3976,6 @@ impl ServerRuntimeState {
         target_session_id: &str,
         if_archived_at: Option<&str>,
     ) -> Result<Value, String> {
-        if self.task_coordinator.is_task_thread(target_session_id) {
-            return Err("Task threads must be managed through the task lifecycle".to_owned());
-        }
-        if let Ok(Some(active_task)) = self
-            .session_db
-            .get_active_task_for_source_session(target_session_id)
-        {
-            return Err(format!("Chat is locked by active task {}", active_task.id));
-        }
         // Workspace-scoped (SessionRegistry.ts `deleteSessionImpl`): a target whose live or
         // persisted working directory is another workspace is rejected before any side effect.
         let target_cwd = if let Some(live) = self.get_live_thread(target_session_id) {
@@ -3891,13 +4143,16 @@ impl ServerRuntimeState {
                 sub.value_mut().remove(connection_id);
             }
         }
-        if self.is_workspace_control_events_allowed(connection_id) {
+        if !self.is_connection_closed(connection_id) {
             self.workspace_subscribers
-                .entry(key)
+                .entry(key.clone())
                 .or_default()
                 .insert(connection_id.to_owned());
-        } else if let Some(mut sub) = self.workspace_subscribers.get_mut(&key) {
-            sub.value_mut().remove(connection_id);
+            if self.is_connection_closed(connection_id)
+                && let Some(mut subs) = self.workspace_subscribers.get_mut(&key)
+            {
+                subs.remove(connection_id);
+            }
         }
 
         let cfg = self.load_workspace_config(cwd).map_err(|e| e.to_string())?;
@@ -4049,7 +4304,7 @@ impl ServerRuntimeState {
 
         self.handle_turn_start_with_display(
             connection_id,
-            false,
+            true,
             &TurnStartParams {
                 thread_id: thread_id.to_owned(),
                 client_message_id: client_message_id.map(str::to_owned),
@@ -4513,10 +4768,6 @@ impl ServerRuntimeState {
     }
 
     pub async fn shutdown(&self) {
-        let mobile_h3 = self.mobile_h3.write().take();
-        if let Some(h3) = mobile_h3 {
-            h3.stop().await;
-        }
         if let Some(task) = self.bootstrap_task.lock().take() {
             task.abort();
         }
@@ -4531,11 +4782,6 @@ impl ServerRuntimeState {
         if let Some(bus) = self.skill_mutation_bus.lock().take() {
             bus.stop();
         }
-        if let Some((_, ticker)) = self.skill_improvement.lock().take()
-            && let Some(h) = ticker
-        {
-            h.abort();
-        }
         for entry in self.agent_controls.iter() {
             entry.value().interrupt_running_children();
         }
@@ -4545,8 +4791,6 @@ impl ServerRuntimeState {
         *self.runtime_lease.lock() = None;
         self.pending_codex_logins.clear();
         self.codex_pool.close_all().await;
-        self.task_subscribers.clear();
-        self.connection_access.clear();
         self.ws_sinks.clear();
         self.sessions.clear();
         self.journal.close().await;
@@ -4793,10 +5037,10 @@ const EDITABLE_CODEX_WEB_SEARCH_BACKEND_VALUES: [&str; 3] = ["native", "exa", "p
 const EDITABLE_LOCAL_WEB_SEARCH_PROVIDER_VALUES: [&str; 2] = ["exa", "parallel"];
 const EDITABLE_CODEX_WEB_SEARCH_MODE_VALUES: [&str; 3] = ["disabled", "cached", "live"];
 const EDITABLE_CODEX_WEB_SEARCH_CONTEXT_SIZE_VALUES: [&str; 3] = ["low", "medium", "high"];
-const EDITABLE_GOOGLE_THINKING_LEVEL_VALUES: [&str; 4] = ["minimal", "low", "medium", "high"];
-
-/// `EDITABLE_PROVIDER_OPTIONS_PROVIDER_NAMES`, in the order the TS merge walks them.
-const EDITABLE_PROVIDER_OPTION_SECTIONS: [&str; 4] = ["openai", "codex-cli", "google", "lmstudio"];
+/// `GOOGLE_THINKING_LEVEL_VALUES` (`src/shared/googleThinking.ts`): every level some Gemini model
+/// advertises. The request builder narrows a stored level to what the session's model accepts.
+const EDITABLE_GOOGLE_THINKING_LEVEL_VALUES: [&str; 5] =
+    ["minimal", "low", "medium", "high", "xhigh"];
 
 /// Copies `obj[key]` into `dst` when it is exactly one of `allowed` (TS `is*` enum guards).
 fn pick_enum_into(
@@ -4924,8 +5168,15 @@ fn pick_codex_cli_section(obj: &Map<String, Value>) -> Option<Map<String, Value>
 }
 
 /// TS `pickGoogleThinkingConfig`: a valid `thinkingLevel`, or `{}` for an explicit empty
-/// object (which the merge reads as "clear the stored level").
+/// object or `"dynamic"` (which the merge reads as "clear the stored level").
 fn pick_google_thinking_config(obj: &Map<String, Value>) -> Option<Map<String, Value>> {
+    if obj
+        .get("thinkingLevel")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("dynamic"))
+    {
+        return Some(Map::new());
+    }
     let mut dst = Map::new();
     pick_enum_into(
         &mut dst,
@@ -4940,12 +5191,100 @@ fn pick_google_thinking_config(obj: &Map<String, Value>) -> Option<Map<String, V
     }
 }
 
+/// TS `pickStringArray` (trimmed, non-empty entries), kept only when at least one survives.
+fn pick_non_empty_string_array(value: Option<&Value>) -> Option<Value> {
+    let kept: Vec<Value> = value?
+        .as_array()?
+        .iter()
+        .filter_map(|v| pick_trimmed_string(Some(v)))
+        .map(Value::String)
+        .collect();
+    (!kept.is_empty()).then_some(Value::Array(kept))
+}
+
+fn pick_finite_number(value: Option<&Value>) -> Option<Value> {
+    let n = value?.as_f64().filter(|n| n.is_finite())?;
+    serde_json::Number::from_f64(n).map(Value::Number)
+}
+
+/// TS `pickGoogleNativeFileSearch`: a store-name list, or the documented object fields.
+fn pick_google_native_file_search(value: &Value) -> Option<Value> {
+    if value.is_array() {
+        return pick_non_empty_string_array(Some(value));
+    }
+    let obj = value.as_object()?;
+    let mut dst = Map::new();
+    if let Some(b) = cowork_config::web_search_options::pick_boolean(obj.get("enabled")) {
+        dst.insert("enabled".to_owned(), Value::Bool(b));
+    }
+    for key in ["storeNames", "fileSearchStoreNames"] {
+        if let Some(names) = pick_non_empty_string_array(obj.get(key)) {
+            dst.insert(key.to_owned(), names);
+        }
+    }
+    if let Some(n) = pick_positive_integer(obj.get("topK")) {
+        dst.insert("topK".to_owned(), Value::from(n));
+    }
+    if let Some(filter) = pick_trimmed_string(obj.get("metadataFilter")) {
+        dst.insert("metadataFilter".to_owned(), Value::String(filter));
+    }
+    (!dst.is_empty()).then_some(Value::Object(dst))
+}
+
+/// TS `pickGoogleNativeMaps`: a boolean, or the documented object fields.
+fn pick_google_native_maps(value: &Value) -> Option<Value> {
+    if let Some(b) = cowork_config::web_search_options::pick_boolean(Some(value)) {
+        return Some(Value::Bool(b));
+    }
+    let obj = value.as_object()?;
+    let mut dst = Map::new();
+    for key in ["enabled", "enableWidget"] {
+        if let Some(b) = cowork_config::web_search_options::pick_boolean(obj.get(key)) {
+            dst.insert(key.to_owned(), Value::Bool(b));
+        }
+    }
+    for key in ["latitude", "longitude"] {
+        if let Some(n) = pick_finite_number(obj.get(key)) {
+            dst.insert(key.to_owned(), n);
+        }
+    }
+    (!dst.is_empty()).then_some(Value::Object(dst))
+}
+
 /// TS `pickGoogleProviderOptionsSection`. A `null` `responseFormat` is dropped (TS kept any
 /// defined value) so the Google request never carries `response_format: null`.
+///
+/// SECURITY BOUNDARY: `nativeMcpServer`/`nativeMcpServers` are not editable here. They carry a
+/// remote endpoint, request headers and a credential, which a session override never persists
+/// (see [`store_client_provider_options`]); they are honored only from trusted config tiers.
 fn pick_google_section(obj: &Map<String, Value>) -> Option<Map<String, Value>> {
     let mut dst = Map::new();
-    if let Some(b) = cowork_config::web_search_options::pick_boolean(obj.get("nativeWebSearch")) {
-        dst.insert("nativeWebSearch".to_owned(), Value::Bool(b));
+    for key in ["nativeWebSearch", "nativeImageSearch", "nativeUrlContext"] {
+        if let Some(b) = cowork_config::web_search_options::pick_boolean(obj.get(key)) {
+            dst.insert(key.to_owned(), Value::Bool(b));
+        }
+    }
+    if let Some(types) = obj.get("nativeWebSearchTypes").and_then(Value::as_array) {
+        let kept: Vec<Value> = types
+            .iter()
+            .filter(|t| matches!(t.as_str(), Some("web_search" | "image_search")))
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            dst.insert("nativeWebSearchTypes".to_owned(), Value::Array(kept));
+        }
+    }
+    if let Some(fs) = obj
+        .get("nativeFileSearch")
+        .and_then(pick_google_native_file_search)
+    {
+        dst.insert("nativeFileSearch".to_owned(), fs);
+    }
+    if let Some(maps) = obj
+        .get("nativeGoogleMaps")
+        .and_then(pick_google_native_maps)
+    {
+        dst.insert("nativeGoogleMaps".to_owned(), maps);
     }
     if let Some(tc) = obj
         .get("thinkingConfig")
@@ -4980,10 +5319,57 @@ fn pick_lmstudio_section(obj: &Map<String, Value>) -> Option<Map<String, Value>>
             dst.insert(key.to_owned(), Value::Bool(b));
         }
     }
+    pick_enum_into(
+        &mut dst,
+        obj,
+        "reasoningEffort",
+        &EDITABLE_REASONING_EFFORT_VALUES,
+    );
+    (!dst.is_empty()).then_some(dst)
+}
+
+fn pick_anthropic_section(obj: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mut dst = Map::new();
+    pick_enum_into(&mut dst, obj, "effort", &EDITABLE_REASONING_EFFORT_VALUES);
+    pick_enum_into(
+        &mut dst,
+        obj,
+        "reasoningEffort",
+        &EDITABLE_REASONING_EFFORT_VALUES,
+    );
+    if let Some(thinking) = obj.get("thinking").and_then(Value::as_object) {
+        let mut t_dst = Map::new();
+        pick_enum_into(
+            &mut t_dst,
+            thinking,
+            "type",
+            &["adaptive", "enabled", "disabled"],
+        );
+        if let Some(budget) = pick_positive_integer(thinking.get("budgetTokens")) {
+            t_dst.insert("budgetTokens".to_owned(), Value::from(budget));
+        }
+        if !t_dst.is_empty() {
+            dst.insert("thinking".to_owned(), Value::Object(t_dst));
+        }
+    }
+    (!dst.is_empty()).then_some(dst)
+}
+
+fn pick_reasoning_effort_section(obj: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mut dst = Map::new();
+    pick_enum_into(
+        &mut dst,
+        obj,
+        "reasoningEffort",
+        &EDITABLE_REASONING_EFFORT_VALUES,
+    );
+    pick_enum_into(&mut dst, obj, "effort", &EDITABLE_REASONING_EFFORT_VALUES);
     (!dst.is_empty()).then_some(dst)
 }
 
 /// The editable fields of one provider section (`undefined` in TS when nothing is editable).
+/// Callers walk [`EDITABLE_PROVIDER_OPTION_SECTIONS`], the list the config writer persists, so a
+/// section accepted here also reaches the workspace config.
 fn pick_editable_provider_section(provider: &str, section: &Value) -> Option<Map<String, Value>> {
     let obj = section.as_object()?;
     match provider {
@@ -4993,7 +5379,10 @@ fn pick_editable_provider_section(provider: &str, section: &Value) -> Option<Map
         }
         "codex-cli" => pick_codex_cli_section(obj),
         "google" => pick_google_section(obj),
+        "anthropic" => pick_anthropic_section(obj),
         "lmstudio" => pick_lmstudio_section(obj),
+        "bedrock" | "together" | "fireworks" | "firepass" | "opencode-go" | "opencode-zen"
+        | "claude-sdk" | "antigravity-acp" => pick_reasoning_effort_section(obj),
         _ => None,
     }
 }
@@ -5304,7 +5693,8 @@ fn store_client_tool_calling(overrides: &mut Map<String, Value>, value: &Value) 
 
 /// Validates and filters the `providerOptions` of a `cowork/session/defaults/apply` config
 /// patch. The TypeScript request schema was `.strict()` here, so an endpoint, header or
-/// credential override is rejected outright; other keys are reduced to the editable allowlist.
+/// credential override, or a remote server for the provider to call (which carries all three),
+/// is rejected outright; other keys are reduced to the editable allowlist.
 fn sanitize_session_defaults_config_patch(
     mut cp: Map<String, Value>,
 ) -> Result<Map<String, Value>, String> {
@@ -5334,6 +5724,7 @@ fn cleared_config_key(key: &str) -> Option<&'static str> {
         "clearSkillImprovementModel" => Some("skillImprovementModel"),
         "clearToolOutputOverflowChars" => Some("toolOutputOverflowChars"),
         "clearToolCalling" => Some("toolCalling"),
+        "clearProviderOptions" => Some("providerOptions"),
         _ => None,
     }
 }
@@ -5370,16 +5761,30 @@ fn merge_session_config_overrides(overrides: &mut Map<String, Value>, patch: Map
     for (k, v) in patch {
         if let Some(cleared) = cleared_config_key(&k) {
             if v.as_bool() == Some(true) {
-                overrides.remove(cleared);
-                if cleared == "toolCalling" {
-                    overrides.remove("deferredToolSearch");
-                    overrides.remove("codeMode");
+                if cleared == "providerOptions" {
                     if let Some(Value::Object(po)) = overrides.get_mut("providerOptions") {
-                        po.remove("deferredToolSearch");
-                        po.remove("codeMode");
-                        po.remove("toolCallingStrategy");
+                        po.retain(|key, _| {
+                            matches!(
+                                key.as_str(),
+                                "deferredToolSearch" | "codeMode" | "toolCallingStrategy"
+                            )
+                        });
                         if po.is_empty() {
                             overrides.remove("providerOptions");
+                        }
+                    }
+                } else {
+                    overrides.remove(cleared);
+                    if cleared == "toolCalling" {
+                        overrides.remove("deferredToolSearch");
+                        overrides.remove("codeMode");
+                        if let Some(Value::Object(po)) = overrides.get_mut("providerOptions") {
+                            po.remove("deferredToolSearch");
+                            po.remove("codeMode");
+                            po.remove("toolCallingStrategy");
+                            if po.is_empty() {
+                                overrides.remove("providerOptions");
+                            }
                         }
                     }
                 }
@@ -5516,6 +5921,7 @@ fn apply_session_config_to_project_patch(
         ("skillImprovementModel", "clearSkillImprovementModel"),
         ("toolOutputOverflowChars", "clearToolOutputOverflowChars"),
         ("toolCalling", "clearToolCalling"),
+        ("providerOptions", "clearProviderOptions"),
     ] {
         if cp.contains_key(value_key) && flag(clear_key) {
             return Err(format!("{value_key} cannot be combined with {clear_key}"));
@@ -5598,6 +6004,9 @@ fn apply_session_config_to_project_patch(
     if flag("clearToolCalling") {
         patch.clear_tool_calling = true;
     }
+    if flag("clearProviderOptions") {
+        patch.clear_provider_options = true;
+    }
     let mut tc_patch = ToolCallingPatch::default();
     if let Some(po) = cp.get("providerOptions").and_then(Value::as_object) {
         if let Some(b) = po.get("codeMode").and_then(Value::as_bool) {
@@ -5661,7 +6070,9 @@ fn apply_session_config_to_project_patch(
     {
         patch.feature_flags = Some(ff);
     }
-    if let Some(v) = cp.get("providerOptions").and_then(Value::as_object) {
+    if !patch.clear_provider_options
+        && let Some(v) = cp.get("providerOptions").and_then(Value::as_object)
+    {
         let mut persisted_po = v.clone();
         persisted_po.remove("codeMode");
         persisted_po.remove("deferredToolSearch");
@@ -5701,5 +6112,151 @@ mod tests {
             vec![("user", "hello"), ("assistant", "visible answer")],
             "reasoning parts must not become visible seed text"
         );
+    }
+
+    #[test]
+    fn clear_provider_options_clears_session_and_project_overrides_preserving_tool_calling() {
+        let mut overrides = Map::new();
+        overrides.insert(
+            "providerOptions".to_owned(),
+            json!({
+                "openai": { "reasoningEffort": "high" },
+                "google": { "nativeWebSearch": true },
+                "codeMode": true,
+                "deferredToolSearch": true
+            }),
+        );
+        let mut clear_patch = Map::new();
+        clear_patch.insert("clearProviderOptions".to_owned(), json!(true));
+        merge_session_config_overrides(&mut overrides, clear_patch.clone());
+        let remaining = overrides
+            .get("providerOptions")
+            .and_then(Value::as_object)
+            .expect("tool-calling toggles remain preserved");
+        assert!(!remaining.contains_key("openai"));
+        assert!(!remaining.contains_key("google"));
+        assert_eq!(remaining.get("codeMode"), Some(&json!(true)));
+        assert_eq!(remaining.get("deferredToolSearch"), Some(&json!(true)));
+
+        // When no tool-calling toggles exist, `providerOptions` is removed completely.
+        let mut plain_overrides = Map::new();
+        plain_overrides.insert(
+            "providerOptions".to_owned(),
+            json!({ "openai": { "reasoningEffort": "high" } }),
+        );
+        merge_session_config_overrides(&mut plain_overrides, clear_patch.clone());
+        assert!(!plain_overrides.contains_key("providerOptions"));
+
+        // Project patch conversion accepts `clearProviderOptions: true` and rejects combining it
+        // with `providerOptions`.
+        let mut proj_patch = ProjectConfigPatch::default();
+        apply_session_config_to_project_patch(&clear_patch, &mut proj_patch)
+            .expect("clearProviderOptions alone is valid");
+        assert!(proj_patch.clear_provider_options);
+        assert!(proj_patch.provider_options.is_none());
+
+        let mut combined = clear_patch;
+        combined.insert(
+            "providerOptions".to_owned(),
+            json!({ "openai": { "reasoningEffort": "low" } }),
+        );
+        let err =
+            apply_session_config_to_project_patch(&combined, &mut ProjectConfigPatch::default())
+                .expect_err("combining providerOptions with clearProviderOptions must fail");
+        assert!(err.contains("clearProviderOptions"));
+    }
+
+    /// A models.dev refresh installed after the registry was first used must reach turn
+    /// validation, not only the model picker.
+    #[tokio::test]
+    async fn installed_catalog_refresh_updates_turn_validation_metadata() {
+        use cowork_config::models_dev::{
+            ModelsDevReasoningOption, bundled_models_dev_catalog, install_models_dev_catalog,
+            reset_models_dev_catalog,
+        };
+        use cowork_storage::{SessionDb, SessionDbOptions};
+
+        struct ResetCatalog;
+        impl Drop for ResetCatalog {
+            fn drop(&mut self) {
+                reset_models_dev_catalog();
+            }
+        }
+
+        const MODEL: &str = "gpt-6.1-sol-healthcare";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let session_db = Arc::new(
+            SessionDb::open(SessionDbOptions {
+                root_dir: root.to_path_buf(),
+                db_path: Some(root.join("sessions.db")),
+                sessions_dir: root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .expect("open session db"),
+        );
+        let journal = Arc::new(ThreadJournal::new(Arc::clone(&session_db)));
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let runtime = ServerRuntimeState::new(
+            root.join("workspace"),
+            root.join("home"),
+            repo_root,
+            HashMap::new(),
+            false,
+            session_db,
+            journal,
+            None,
+            None,
+            false,
+            16,
+        );
+
+        // Initialize the registry against the catalog in effect: the model has no `none` effort.
+        let before = runtime.model_registry();
+        let declared = |registry: &ModelRegistry| {
+            registry
+                .get(ProviderName::Openai, MODEL)
+                .and_then(|m| m.supported_reasoning_efforts.clone())
+                .expect("catalog model declares an effort ladder")
+        };
+        assert!(!declared(&before).iter().any(|e| e == "none"));
+        let defaults = runtime.model_provider_option_defaults(ProviderName::Openai, MODEL);
+        assert!(!runtime.model_accepts_reasoning_effort(
+            ProviderName::Openai,
+            MODEL,
+            "none",
+            &defaults
+        ));
+
+        // A refresh adds `none` to the model's ladder.
+        let mut refreshed = (*bundled_models_dev_catalog()).clone();
+        refreshed.fetched_at = Some("2999-01-01T00:00:00Z".into());
+        let model = refreshed
+            .providers
+            .get_mut("openai")
+            .and_then(|p| p.models.get_mut(MODEL))
+            .expect("bundled catalog lists the model");
+        model.reasoning_options = vec![ModelsDevReasoningOption::Effort {
+            values: ["none", "low", "medium", "high", "xhigh", "max"]
+                .map(str::to_owned)
+                .to_vec(),
+        }];
+        let _reset = ResetCatalog;
+        install_models_dev_catalog(refreshed).expect("refreshed catalog installs");
+
+        let after = runtime.model_registry();
+        assert!(declared(&after).iter().any(|e| e == "none"));
+        let defaults = runtime.model_provider_option_defaults(ProviderName::Openai, MODEL);
+        assert!(runtime.model_accepts_reasoning_effort(
+            ProviderName::Openai,
+            MODEL,
+            "none",
+            &defaults
+        ));
+        // A caller still holding the earlier registry keeps the metadata it started with.
+        assert!(!declared(&before).iter().any(|e| e == "none"));
+        // Reads between installs reuse one registry.
+        assert!(Arc::ptr_eq(&after, &runtime.model_registry()));
     }
 }

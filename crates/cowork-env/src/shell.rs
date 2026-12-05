@@ -265,6 +265,56 @@ fn append_node_option_import(existing: Option<&str>, resolver_path: &Path) -> St
     }
 }
 
+/// Returns whether an environment variable name looks like a credential or host secret that
+/// must never be forwarded into a sandboxed child environment (even via `extra_env`).
+fn is_sensitive_sandbox_env_key(key: &str) -> bool {
+    if key.eq_ignore_ascii_case(PARENT_MANAGED_ENV_VAR) {
+        return true;
+    }
+    let upper = key.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "AWS_PROFILE"
+            | "AWS_DEFAULT_PROFILE"
+            | "AWS_CONFIG_FILE"
+            | "AWS_SHARED_CREDENTIALS_FILE"
+            | "AWS_WEB_IDENTITY_TOKEN_FILE"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "KUBECONFIG"
+            | "NETRC"
+            | "SSH_AUTH_SOCK"
+            | "GPG_AGENT_INFO"
+    ) {
+        return true;
+    }
+    for needle in [
+        "API_KEY",
+        "APIKEY",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PASSPHRASE",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "SIGNING_KEY",
+        "AUTHORIZATION",
+        "BEARER",
+        "COOKIE",
+        "JWT",
+    ] {
+        if upper.contains(needle) {
+            return true;
+        }
+    }
+    // Match `*_TOKEN`, `TOKEN_*`, or `TOKEN` without blocking benign non-secret vars.
+    upper == "TOKEN"
+        || upper.ends_with("_TOKEN")
+        || upper.starts_with("TOKEN_")
+        || upper.contains("_TOKEN_")
+        || upper.ends_with("_TOKENS")
+}
+
 /// Builds the canonical, secret-stripped child tool environment map (`PATH`, `NODE_PATH`,
 /// `NODE_OPTIONS`, `UV_*`, `COWORK_RUNTIME_*`, and `COWORK_DESKTOP_PARENT_MANAGED` stripped).
 pub fn build_canonical_shell_env(opts: ShellEnvOptions<'_>) -> HashMap<String, String> {
@@ -278,9 +328,13 @@ pub fn build_canonical_shell_env(opts: ShellEnvOptions<'_>) -> HashMap<String, S
 
     if let Some(extra) = opts.extra_env {
         for (k, v) in extra {
-            if !k.eq_ignore_ascii_case(PARENT_MANAGED_ENV_VAR) {
-                set_env(&mut env, k, v.clone(), opts.platform);
+            if k.eq_ignore_ascii_case(PARENT_MANAGED_ENV_VAR) {
+                continue;
             }
+            if opts.sandboxed && is_sensitive_sandbox_env_key(k) {
+                continue;
+            }
+            set_env(&mut env, k, v.clone(), opts.platform);
         }
     }
 
@@ -985,7 +1039,7 @@ pub async fn execute_non_login_shell(
             "No compatible shell executable was found for platform {platform}."
         ))
     })?;
-    let _temp_script = materialize_temp_script(&plan).map_err(|err| {
+    let temp_script = materialize_temp_script(&plan).map_err(|err| {
         EnvError::ShellFailed(format!("Failed to write the shell temp script: {err}"))
     })?;
 
@@ -995,6 +1049,7 @@ pub async fn execute_non_login_shell(
             && !k.eq_ignore_ascii_case("PATH")
             && !k.eq_ignore_ascii_case("NODE_PATH")
             && !k.eq_ignore_ascii_case("NODE_OPTIONS")
+            && (!effective_sandboxed || !is_sensitive_sandbox_env_key(k))
         {
             caller_extra_env.insert(k.clone(), v.clone());
         }
@@ -1011,6 +1066,9 @@ pub async fn execute_non_login_shell(
     req.env_source = Some(opts.base_env);
     req.child_env_source = Some(canonical_env);
     req.extra_env = caller_extra_env;
+    if let Some(script) = &temp_script {
+        req.read_allowed_roots.push(script.path().to_path_buf());
+    }
     req.read_denied_roots = opts.read_denied_roots;
 
     let res = runner

@@ -6,18 +6,20 @@
 pub mod agent_tools;
 pub mod bash;
 pub mod catalog;
+pub mod code_mode_prompt;
 pub mod code_mode_tool;
 pub mod context;
 pub mod fs_tools;
 pub mod interactive;
+pub mod mcp_host;
 pub mod mcp_tools;
 pub mod memory;
 pub mod mutation;
 pub mod overflow;
 pub mod search_tools;
-pub mod task_tools;
 pub mod text_codec;
 pub mod thread_tools;
+mod visualize;
 pub mod web;
 pub mod workflow;
 pub mod worktree;
@@ -27,23 +29,25 @@ pub use agent_tools::{
     SpawnAgentTool, VALID_AGENT_ROLES, VALID_CONTEXT_MODES, WaitForAgentTool, all_subagent_tools,
     resolve_context_mode_and_briefing, validate_and_resolve_target_paths,
 };
-pub use bash::BashTool;
+pub use bash::{BashTool, matches_ts_approval_patterns};
 pub use catalog::{
     DeferredToolCatalog, MAX_PARALLEL_READ_BATCH, ParallelTestHook, ToolBatchCall, ToolBatchResult,
     ToolMap, ToolSearchResult, create_builtin_tools, execute_tool_batch,
 };
 pub use code_mode_tool::{
-    CODE_MODE_DESCRIPTION, CatalogToolSearchTool, CodeModeTool, is_reserved_code_mode_tool,
+    CODE_MODE_DESCRIPTION, CatalogToolSearchTool, CodeModeTool, code_mode_description,
+    is_reserved_code_mode_tool,
 };
 pub use context::{
     ASK_SKIP_TOKEN, AgentControlBridge, ApprovalDecisionRequest, ApprovalHandler,
-    BeforeToolInvocationHook, BuiltinTool, CostTrackerBridge, DnsOverrideFn,
-    StructuredQuestionOption, StructuredUserQuestion, TaskToolBridge, ThreadControlBridge,
-    TodosUpdatedCallback, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput,
-    ToolResult, WorkflowProgressCallback, assert_read_path_allowed, assert_write_path_allowed,
-    canonicalize_with_missing_tail, cowork_home_read_roots, create_read_path_checker,
-    lexical_tool_path, normalize_and_validate_args, normalize_lexical_path,
-    protected_credential_roots, resolve_tool_path,
+    BeforeToolInvocationHook, BuiltinTool, CostTrackerBridge, DnsOverrideFn, McpSampler,
+    McpSamplingMessage, McpSamplingRequest, McpSamplingResponse, StructuredQuestionOption,
+    StructuredUserQuestion, ThreadControlBridge, TodosUpdatedCallback, ToolError,
+    ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult, WorkflowProgressCallback,
+    assert_read_path_allowed, assert_write_path_allowed, canonicalize_with_missing_tail,
+    cowork_home_read_roots, create_read_path_checker, lexical_tool_path,
+    normalize_and_validate_args, normalize_lexical_path, protected_credential_roots,
+    resolve_tool_path,
 };
 pub use fs_tools::{EditTool, ReadTool, WriteTool};
 pub use interactive::{
@@ -58,7 +62,7 @@ pub use interactive::{
 pub use mcp_tools::{
     DEFAULT_TOOL_SEARCH_LIMIT, LoadedMcpBuiltinToolAdapter, MAX_TOOL_SEARCH_LIMIT, McpCallTool,
     McpToolSearchTool, SearchableToolEntry, mcp_access_enabled, mcp_server_allowed,
-    score_and_paginate_tools, tokenize_search_text,
+    native_mcp_server_allowed, score_and_paginate_tools, tokenize_search_text,
 };
 pub use memory::{
     AdvancedMemoryEntry, AdvancedMemoryStore, ManageMemoryTool, MemoryTool,
@@ -72,10 +76,6 @@ pub use overflow::{
     maybe_spill_tool_output, maybe_spill_tool_output_with_inner,
 };
 pub use search_tools::{GlobTool, GrepTool};
-pub use task_tools::{
-    CreateTaskTool, ReviewTaskTool, TaskUpdateTool, omit_provider_null_optionals,
-    parse_reviewer_verdict, parse_task_update_directive,
-};
 pub use text_codec::{
     DecodedTextBuffer, LineEnding, TextEncoding, apply_eol, decode_text_buffer, detect_bom,
     detect_dominant_eol, encode_text_buffer, normalize_to_lf, replace_respecting_eol,
@@ -83,7 +83,7 @@ pub use text_codec::{
 pub use thread_tools::ThreadManagementTool;
 pub use web::{
     WebFetchTool, WebSearchTool, html_to_clean_markdown, is_blocked_hostname, is_blocked_ip,
-    wrap_untrusted_web_content,
+    resolve_and_validate_url_target, wrap_untrusted_web_content,
 };
 pub use workflow::{
     WORKFLOW_TOOL_DESCRIPTION, WorkflowTool,
@@ -108,11 +108,12 @@ pub use workflow::{
 pub use worktree::{CreatedWorktree, WorktreeCreateOptions, WorktreeService};
 
 /// Canonical built-in tool identifiers registered by the harness.
-pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 27] = [
+pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 28] = [
     "bash",
     "read",
     "write",
     "edit",
+    "visualize",
     "glob",
     "grep",
     "webFetch",
@@ -129,11 +130,11 @@ pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 27] = [
     "mcpCall",
     "codeMode",
     "workflow",
-    "createTask",
-    "taskUpdate",
-    "reviewTask",
     "spawnAgent",
-    "sendAgent",
-    "waitAgent",
+    "listAgents",
+    "sendAgentInput",
+    "waitForAgent",
+    "inspectAgent",
+    "resumeAgent",
     "closeAgent",
 ];

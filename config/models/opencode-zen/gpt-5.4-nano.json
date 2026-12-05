@@ -1,10 +1,5 @@
 {
   "id": "gpt-5.4-nano",
   "provider": "opencode-zen",
-  "displayName": "GPT-5.4 Nano",
-  "knowledgeCutoff": "Unknown",
-  "supportsImageInput": true,
-  "promptTemplate": "system.md",
-  "providerOptionsDefaults": {},
-  "isDefault": false
+  "promptTemplate": "system.md"
 }

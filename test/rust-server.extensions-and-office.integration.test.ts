@@ -3,9 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import { connectRustJsonRpc, startRustTestServer } from "./helpers/rustServerHarness";
-import { buildMinimalXlsxBuffer } from "./helpers/zipFixture";
 
-describe("Rust cowork-server skills, MCP, OOXML spreadsheet, backups, and importer routes", () => {
+describe("Rust cowork-server skills and MCP routes", () => {
   test("discovers workspace skills and manages MCP server configs over JSON-RPC", async () => {
     const srv = await startRustTestServer();
     try {
@@ -37,7 +36,7 @@ describe("Rust cowork-server skills, MCP, OOXML spreadsheet, backups, and import
 
       await rpc.request("cowork/mcp/server/upsert", {
         cwd: srv.workspaceDir,
-        scope: "workspace",
+        source: "workspace",
         server: {
           name: "echo-stdio",
           transport: {
@@ -54,75 +53,9 @@ describe("Rust cowork-server skills, MCP, OOXML spreadsheet, backups, and import
 
       await rpc.request("cowork/mcp/server/delete", {
         cwd: srv.workspaceDir,
-        scope: "workspace",
+        source: "workspace",
         name: "echo-stdio",
       });
-      rpc.close();
-    } finally {
-      await srv.stop();
-    }
-  }, 30_000);
-
-  test("round-trips spreadsheet workbook read & patch, workspace backups, and importer sources over JSON-RPC", async () => {
-    const srv = await startRustTestServer({
-      env: { AGENT_BACKUPS_ENABLED: "1" },
-    });
-    try {
-      const xlsxPath = path.join(srv.workspaceDir, "budget.xlsx");
-      await fs.writeFile(
-        xlsxPath,
-        buildMinimalXlsxBuffer({
-          sheetName: "Summary",
-          rows: [["Item", "100"]],
-        }),
-      );
-
-      const rpc = await connectRustJsonRpc(srv.wsUrl);
-      const initialWb = await rpc.request<any>("cowork/workspace/spreadsheet/workbook", {
-        cwd: srv.workspaceDir,
-        path: xlsxPath,
-      });
-      expect(initialWb.ok).toBe(true);
-      expect(initialWb.workbook.sheets.length).toBe(1);
-
-      const patched = await rpc.request<any>("cowork/workspace/spreadsheet/patch", {
-        cwd: srv.workspaceDir,
-        path: xlsxPath,
-        operations: [{ type: "cell", sheetName: "Summary", address: "B1", rawInput: "250" }],
-        expectedFileVersion: initialWb.workbook.fileVersion,
-      });
-      expect(patched.ok).toBe(true);
-
-      const reread = await rpc.request<any>("cowork/workspace/spreadsheet/workbook", {
-        cwd: srv.workspaceDir,
-        path: xlsxPath,
-      });
-      expect(reread.ok).toBe(true);
-      const sheet = reread.workbook.sheets[0];
-      expect(sheet.cells.find((c: any) => c.address === "B1")?.rawValue).toBe(250);
-
-      // Start a thread so we can create & read a workspace backup checkpoint
-      const started = await rpc.request<{ thread: { id: string } }>("thread/start", {
-        cwd: srv.workspaceDir,
-      });
-      const checkpoint = await rpc.request("cowork/backups/workspace/checkpoint", {
-        cwd: srv.workspaceDir,
-        targetSessionId: started.thread.id,
-      });
-      expect(checkpoint).toBeDefined();
-
-      const backupsRead = await rpc.request("cowork/backups/workspace/read", {
-        cwd: srv.workspaceDir,
-      });
-      expect(backupsRead).toBeDefined();
-
-      // Conversation importer discovery
-      const discovered = await rpc.request<{ sources: unknown[] }>(
-        "cowork/conversationImport/sources/list",
-        {},
-      );
-      expect(Array.isArray(discovered.sources)).toBe(true);
-
       rpc.close();
     } finally {
       await srv.stop();

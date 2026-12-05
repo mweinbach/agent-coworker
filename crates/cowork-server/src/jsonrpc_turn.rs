@@ -26,8 +26,8 @@ use cowork_inference::{
 use cowork_protocol::{
     JsonRpcLiteClientResponse, JsonRpcLiteError, JsonRpcLiteId, JsonRpcLiteNotification,
     JsonRpcLiteOutbound, JsonRpcLiteRequest, JsonRpcLiteResponse, PersistedJournalEventView,
-    ThreadTurnProjector, TurnInterruptParams, TurnRetrySpec, TurnStartParams, TurnSteerParams,
-    TurnToolsMode, error_codes,
+    SessionErrorNotification, SessionTodosNotification, ThreadTurnProjector, TurnInterruptParams,
+    TurnRetrySpec, TurnStartParams, TurnSteerParams, TurnToolsMode, error_codes,
 };
 use cowork_providers::bedrock::BedrockAuthConfig;
 use cowork_providers::chat_completions::lmstudio::{
@@ -35,8 +35,9 @@ use cowork_providers::chat_completions::lmstudio::{
 };
 use cowork_providers::codex_app_server::CodexSandboxRestrictions;
 use cowork_providers::{
-    CodexAppServerTransport, ProviderTransport, provider_base_url_override,
-    resolve_provider_api_key, resolve_provider_base_url, resolve_provider_bedrock_auth,
+    AntigravityAcpTransport, ClaudeSdkTransport, CodexAppServerTransport, ProviderTransport,
+    provider_base_url_override, resolve_provider_api_key, resolve_provider_base_url,
+    resolve_provider_bedrock_auth,
 };
 use cowork_sandbox::{
     ResolveSandboxPolicyInput, SandboxPolicy, policy_allows_network, resolve_sandbox_policy,
@@ -201,54 +202,95 @@ impl ServerHarnessEventSink {
     }
 
     /// Do not advertise a successful turn, including on replay, until its transcript commits.
-    async fn journal_turn_completed(&self, persist_error: Option<&str>) {
+    ///
+    /// Routes `turn/completed` through `ThreadEmitGate` atomically with releasing `active_turns`
+    /// and `live.busy` so `thread/resume` never delivers `turn/completed` twice (`SRV-13`) and no
+    /// mutator/evictor sees `live.busy == false` before settlement (`SRV-18`). When `skip_journal`
+    /// is true (e.g. `StorageError::Conflict` or deleted session, `XCORE-06`), broadcasts the
+    /// failure to live subscribers without appending a conflicting journal entry.
+    async fn finalize_and_emit_turn_completed(
+        &self,
+        live_session: &Arc<Mutex<LiveSession>>,
+        persist_error: Option<&str>,
+        skip_journal: bool,
+    ) {
         if let Some(error) = persist_error {
-            self.send_notification(
-                "error",
-                json!({
-                    "type": "error", "sessionId": self.thread_id, "message": error,
-                    "code": "internal_error", "source": "session",
-                }),
-            );
+            let err_payload = SessionErrorNotification::new(self.thread_id.clone(), error)
+                .with_code("internal_error")
+                .with_source("session")
+                .to_json_value();
+            if skip_journal {
+                let fallback = self.fallback_conn_id.lock().clone();
+                let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
+                    method: "error".to_owned(),
+                    params: Some(err_payload),
+                });
+                self.runtime
+                    .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+            } else {
+                self.send_notification("error", err_payload);
+            }
         }
         let params = {
             let mut deferred = self.deferred_turn_completed.lock();
-            let Some(params) = deferred.as_mut() else {
-                return;
-            };
-            if persist_error.is_some() {
-                params["turn"]["status"] = json!("failed");
-            }
-            params.clone()
-        };
-        let _ = self
-            .runtime
-            .journal
-            .enqueue(ThreadJournalEventInput {
-                thread_id: self.thread_id.clone(),
-                ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                event_type: "turn/completed".to_owned(),
-                turn_id: params
-                    .pointer("/turn/id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                item_id: None,
-                request_id: None,
-                payload: params,
+            deferred.take().map(|mut params| {
+                if persist_error.is_some() {
+                    params["turn"]["status"] = json!("failed");
+                }
+                params
             })
-            .await;
-    }
+        };
+        let (done_rx, _emitted) = {
+            let _gate = self.emit_gate.lock();
+            let done_rx = if !skip_journal && let Some(ref params) = params {
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                self.emit_gate.begin_journal_write();
+                let journal = Arc::clone(&self.runtime.journal);
+                let gate = Arc::clone(&self.emit_gate);
+                let entry = ThreadJournalEventInput {
+                    thread_id: self.thread_id.clone(),
+                    ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    event_type: "turn/completed".to_owned(),
+                    turn_id: params
+                        .pointer("/turn/id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    item_id: None,
+                    request_id: None,
+                    payload: params.clone(),
+                };
+                tokio::spawn(async move {
+                    let _ = journal.enqueue(entry).await;
+                    gate.finish_journal_writes(1);
+                    let _ = done_tx.send(());
+                });
+                Some(done_rx)
+            } else {
+                None
+            };
 
-    fn flush_deferred_turn_completed(&self) {
-        if let Some(params) = self.deferred_turn_completed.lock().take() {
-            let fallback = self.fallback_conn_id.lock().clone();
-            let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
-                method: "turn/completed".to_owned(),
-                params: Some(params),
-            });
-            self.runtime
-                .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+            // Release `active_turns` and `live.busy` right before broadcasting `turn/completed`
+            // (lock order: `emit_gate` -> `live_session`, matching `resume_thread`) so a client
+            // reacting immediately to `turn/completed` never hits a stale busy error, while no
+            // concurrent mutator/evictor could see `busy == false` before DB persistence.
+            self.runtime.active_turns.remove(&self.thread_id);
+            live_session.lock().busy = false;
+
+            if let Some(params) = params {
+                let fallback = self.fallback_conn_id.lock().clone();
+                let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
+                    method: "turn/completed".to_owned(),
+                    params: Some(params),
+                });
+                self.runtime
+                    .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+            }
+            (done_rx, ())
+        };
+        if let Some(done_rx) = done_rx {
+            let _ = done_rx.await;
         }
+        self.runtime.turn_settled_notify.notify_waiters();
     }
 
     /// Queues `entry` for the journal; called under the emit gate. The turn's journal writer
@@ -547,6 +589,44 @@ const RETIRED_INTERACTION_MANAGER_TTL: std::time::Duration = std::time::Duration
 /// Replaced interaction managers kept per thread (oldest dropped first).
 const MAX_RETIRED_INTERACTION_MANAGERS_PER_THREAD: usize = 8;
 
+/// Canonical `references` key for `turn/start` idempotency (`XCORE-01`).
+pub(crate) fn turn_start_references_key(references: Option<&[Value]>) -> Option<String> {
+    let refs: Vec<String> = references
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|v| {
+            let kind = v.get("kind").and_then(Value::as_str).map(str::trim);
+            let name = v.get("name").and_then(Value::as_str).map(str::trim);
+            match (kind, name) {
+                (Some(k), Some(n)) if !k.is_empty() && !n.is_empty() => Some(format!("{k}:{n}")),
+                _ => serde_json::to_string(v).ok(),
+            }
+        })
+        .collect();
+    if refs.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&refs).ok()
+}
+
+/// Canonical `retry` key for `turn/start` idempotency (`XCORE-01`).
+pub(crate) fn turn_start_retry_key(retry: Option<&TurnRetrySpec>) -> Option<String> {
+    let retry_ids: Vec<&str> = retry
+        .map(|spec| {
+            spec.tool_item_ids
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if retry_ids.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&retry_ids).ok()
+}
+
 /// Releases a thread's `busy` reservation (taken atomically with the busy check in
 /// `turn/start`) unless the turn was committed to `active_turns`.
 struct TurnReservation {
@@ -785,6 +865,36 @@ pub(crate) fn select_provider_transport_for_turn(
     built_in_dir: Option<&Path>,
     tools_disabled: bool,
 ) -> Result<Arc<dyn ProviderTransport>, String> {
+    if matches!(
+        provider,
+        ProviderName::ClaudeSdk | ProviderName::AntigravityAcp
+    ) {
+        let handler = if tools_disabled {
+            None
+        } else {
+            codex_tool_ctx.map(|(tctx, im, _steer, overflow, catalog)| {
+                let tools_map = create_builtin_tools(tctx);
+                TurnStepRunner::build_codex_dynamic_tool_handler_with_catalog(
+                    tools_map,
+                    tctx.clone(),
+                    Arc::clone(im),
+                    overflow,
+                    catalog,
+                )
+            })
+        };
+        return match provider {
+            ProviderName::ClaudeSdk => Ok(Arc::new(
+                ClaudeSdkTransport::with_env_and_handler(env.clone(), handler)
+                    .with_tools_disabled(tools_disabled),
+            )),
+            ProviderName::AntigravityAcp => Ok(Arc::new(
+                AntigravityAcpTransport::with_env_and_handler(env.clone(), handler)
+                    .with_tools_disabled(tools_disabled),
+            )),
+            _ => unreachable!(),
+        };
+    }
     cowork_providers::select_provider_transport(provider, bedrock_auth, homedir, env, || {
         let Some((tctx, im, steer, overflow, catalog)) = codex_tool_ctx else {
             return CodexAppServerTransport::with_env(env.clone())
@@ -849,8 +959,22 @@ impl ServerRuntimeState {
             cowork_config::parse_child_model_ref(model_ref, Some(current.provider))
                 .ok_or_else(|| format!("invalid memory generation model '{model_ref}'"))?;
         if target == current.provider {
+            let transport: Arc<dyn ProviderTransport> = match target {
+                ProviderName::CodexCli => Arc::new(
+                    CodexAppServerTransport::with_env(self.env.clone())
+                        .with_tools_disabled(true)
+                        .with_built_in_dir(Some(self.built_in_dir.clone())),
+                ),
+                ProviderName::ClaudeSdk => Arc::new(
+                    ClaudeSdkTransport::with_env(self.env.clone()).with_tools_disabled(true),
+                ),
+                ProviderName::AntigravityAcp => Arc::new(
+                    AntigravityAcpTransport::with_env(self.env.clone()).with_tools_disabled(true),
+                ),
+                _ => Arc::clone(current.transport),
+            };
             return Ok(RemoteMemoryModel {
-                transport: Arc::clone(current.transport),
+                transport,
                 model_id,
                 base_url: current.base_url.clone(),
                 api_key: current.api_key.clone(),
@@ -868,13 +992,14 @@ impl ServerRuntimeState {
             None,
         );
         let base_url = resolve_provider_base_url(target, provider_opts, &self.env, false);
-        let transport = select_provider_transport(
+        let transport = select_provider_transport_for_turn(
             target,
             bedrock_auth,
             &self.homedir,
             &self.env,
             None,
             Some(&self.built_in_dir),
+            true,
         )?;
         Ok(RemoteMemoryModel {
             transport,
@@ -1348,9 +1473,11 @@ impl ServerRuntimeState {
         };
 
         let mut owner: Option<Arc<InteractionManager>> = None;
+        let mut is_active_owner = false;
         for entry in self.interaction_managers.iter() {
             if entry.value().owns_request_id(&req_id_str) {
                 owner = Some(Arc::clone(entry.value()));
+                is_active_owner = true;
                 break;
             }
         }
@@ -1378,10 +1505,35 @@ impl ServerRuntimeState {
         };
 
         let thread_id = mgr.thread_id().to_owned();
-        let result_val = resp.result.as_ref().unwrap_or(&Value::Null);
+        // When the client replies with a JSON-RPC `error` frame (e.g. -32601 unsupported method or
+        // user dismissed dialog), resolve the pending prompt cleanly (deny approval / skip user
+        // input) rather than collapsing `error` to `Value::Null` which would stall approvals or
+        // trigger infinite `requestUserInput` re-emission (`SRV-17`).
+        let synthetic_error_cancel;
+        let result_val = if let Some(ref client_err) = resp.error {
+            tracing::warn!(
+                thread_id = %thread_id,
+                request_id = %req_id_str,
+                code = client_err.code,
+                message = %client_err.message,
+                "client returned JSON-RPC error for server interaction request; denying/skipping prompt"
+            );
+            synthetic_error_cancel = json!({ "approved": false, "skipped": true });
+            &synthetic_error_cancel
+        } else {
+            resp.result.as_ref().unwrap_or(&Value::Null)
+        };
         match mgr.resolve_client_response(&req_id_str, result_val) {
             Ok(val) => {
-                if let Some(live_arc) = self.get_live_thread(&thread_id) {
+                // Only sync pending approval/ask flags from the currently active InteractionManager
+                // — never allow a retired manager's duplicate receipt to clobber a newer turn's
+                // active pending prompt flags (`XCORE-05`).
+                let still_active_owner = is_active_owner
+                    && self
+                        .interaction_managers
+                        .get(&thread_id)
+                        .is_some_and(|cur| Arc::ptr_eq(cur.value(), &mgr));
+                if still_active_owner && let Some(live_arc) = self.get_live_thread(&thread_id) {
                     let mut live = live_arc.lock();
                     live.has_pending_approval = mgr.has_pending_approval();
                     live.has_pending_ask = mgr.has_pending_ask();
@@ -1478,33 +1630,32 @@ impl ServerRuntimeState {
             );
         }
 
-        let live_arc = if connection_id == "internal" || connection_id.is_empty() {
-            self.load_thread(&params.thread_id)
-        } else {
-            self.subscribe(connection_id, &params.thread_id)
+        let mut live_arc = {
+            let loaded = if connection_id == "internal" || connection_id.is_empty() {
+                self.load_thread(&params.thread_id)
+            } else {
+                self.subscribe(connection_id, &params.thread_id)
+            };
+            let Some(live_arc) = loaded else {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("Unknown thread: {}", params.thread_id),
+                ));
+            };
+            live_arc
         };
-        let Some(live_arc) = live_arc else {
-            return Err(JsonRpcLiteError::new(
-                error_codes::INVALID_PARAMS,
-                format!("Unknown thread: {}", params.thread_id),
-            ));
-        };
-
-        if let Some(lock) = self.get_session_task_lock(&params.thread_id) {
-            return Err(JsonRpcLiteError::with_data(
-                error_codes::INVALID_REQUEST,
-                lock.message,
-                lock.data.to_json_value(),
-            ));
-        }
 
         let ledger = self.ensure_thread_idempotency_ledger(&params.thread_id);
+        let references_key = turn_start_references_key(params.references.as_deref());
+        let retry_key = turn_start_retry_key(params.retry.as_ref());
         if let Some(cid) = params.client_message_id.as_deref()
-            && let Some(dup) = ledger.lookup_existing_turn_with_journal(
+            && let Some(dup) = ledger.lookup_existing_turn_with_journal_and_context(
                 cid,
                 &extracted.text,
                 &extracted.attachments,
                 params.tools,
+                references_key.as_deref(),
+                retry_key.as_deref(),
                 |cid| self.load_user_message_receipt(&params.thread_id, cid),
             )?
         {
@@ -1524,24 +1675,6 @@ impl ServerRuntimeState {
             None => Vec::new(),
         };
 
-        self.refresh_idle_root(&live_arc).await.map_err(|e| {
-            JsonRpcLiteError::new(
-                error_codes::INTERNAL_ERROR,
-                format!("Cannot refresh session: {e}"),
-            )
-        })?;
-
-        // A child agent's row may be newer than this cache (see `refresh_child_run_state`);
-        // read it before taking the session lock.
-        let stored_child_row = (live_arc.lock().session_kind != cowork_storage::SessionKind::Root)
-            .then(|| {
-                self.session_db
-                    .get_session_record(&params.thread_id)
-                    .ok()
-                    .flatten()
-            })
-            .flatten();
-
         let setup_interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (
             provider,
@@ -1555,57 +1688,113 @@ impl ServerRuntimeState {
             title_initial,
             requested_reasoning,
             session_enable_mcp,
-            session_backups_override,
             session_yolo_override,
             prev_idle_since,
         ) = {
-            let _admission = self.turn_admission_guard(&params.thread_id)?;
-            let mut live = live_arc.lock();
-            if live.busy || self.active_turns.contains_key(&params.thread_id) {
-                return Err(JsonRpcLiteError::new(
-                    error_codes::INVALID_REQUEST,
-                    "A turn is already in progress on this thread.",
-                ));
-            }
-            // Reserve the thread in the same critical section as the check so concurrent
-            // `turn/start` requests cannot both pass it while this one awaits setup.
-            live.busy = true;
-            // Published with the reservation so a `turn/interrupt` during setup is not lost.
-            self.turn_setup_interrupts
-                .insert(params.thread_id.clone(), Arc::clone(&setup_interrupt));
-            // The parent's `AgentControl` may have run a follow-up on this child since this
-            // cache last saw its row; start from the stored transcript then.
-            if let Some(stored) = &stored_child_row {
-                live.refresh_child_run_state(stored);
-            }
-            // A direct user turn reopens a closed session (`runUserMessageTurn.ts` parity);
-            // closing and resuming otherwise go through the parent's `AgentControl`.
-            if live.persistence_status == cowork_storage::SessionPersistenceStatus::Closed {
-                live.persistence_status = cowork_storage::SessionPersistenceStatus::Active;
-                if live.execution_state == Some(cowork_storage::AgentExecutionState::Closed) {
-                    live.execution_state = Some(cowork_storage::AgentExecutionState::Completed);
+            let mut attempts = 0usize;
+            loop {
+                attempts += 1;
+                self.refresh_idle_root(&live_arc).await.map_err(|e| {
+                    JsonRpcLiteError::new(
+                        error_codes::INTERNAL_ERROR,
+                        format!("Cannot refresh session: {e}"),
+                    )
+                })?;
+
+                // A child agent's row may be newer than this cache (see `refresh_child_run_state`);
+                // read it before taking the session lock.
+                let stored_child_row = (live_arc.lock().session_kind
+                    != cowork_storage::SessionKind::Root)
+                    .then(|| {
+                        self.session_db
+                            .get_session_record(&params.thread_id)
+                            .ok()
+                            .flatten()
+                    })
+                    .flatten();
+
+                let reserved = {
+                    let _admission = self.turn_admission_guard(&params.thread_id)?;
+                    let mut live = live_arc.lock();
+                    if live.busy || self.active_turns.contains_key(&params.thread_id) {
+                        return Err(JsonRpcLiteError::new(
+                            error_codes::INVALID_REQUEST,
+                            "A turn is already in progress on this thread.",
+                        ));
+                    }
+                    // Reserve the thread in the same critical section as the check so concurrent
+                    // `turn/start` requests cannot both pass it while this one awaits setup.
+                    live.busy = true;
+                    live.idle_since.take()
+                };
+                // Verify `live_arc` is still the live Arc registered in `self.sessions` AFTER
+                // dropping `live_arc.lock()` (preserving DashMap-shard -> live lock order) so an
+                // idle eviction racing our reservation cannot allow two turns on the same thread
+                // (`SRV-15`).
+                if !self
+                    .get_live_thread(&params.thread_id)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
+                {
+                    {
+                        let mut stale = live_arc.lock();
+                        stale.busy = false;
+                        stale.idle_since = reserved;
+                    }
+                    if attempts >= 4 {
+                        return Err(JsonRpcLiteError::new(
+                            error_codes::INVALID_REQUEST,
+                            "Thread was evicted while starting turn; please retry.",
+                        ));
+                    }
+                    let reloaded = if connection_id == "internal" || connection_id.is_empty() {
+                        self.load_thread(&params.thread_id)
+                    } else {
+                        self.subscribe(connection_id, &params.thread_id)
+                    };
+                    let Some(next_arc) = reloaded else {
+                        return Err(JsonRpcLiteError::new(
+                            error_codes::INVALID_PARAMS,
+                            format!("Unknown thread: {}", params.thread_id),
+                        ));
+                    };
+                    live_arc = next_arc;
+                    continue;
                 }
+
+                // Published only after confirming `live_arc` is the active live session.
+                self.turn_setup_interrupts
+                    .insert(params.thread_id.clone(), Arc::clone(&setup_interrupt));
+                let mut live = live_arc.lock();
+                // The parent's `AgentControl` may have run a follow-up on this child since this
+                // cache last saw its row; start from the stored transcript then.
+                if let Some(stored) = &stored_child_row {
+                    live.refresh_child_run_state(stored);
+                }
+                // A direct user turn reopens a closed session (`runUserMessageTurn.ts` parity);
+                // closing and resuming otherwise go through the parent's `AgentControl`.
+                if live.persistence_status == cowork_storage::SessionPersistenceStatus::Closed {
+                    live.persistence_status = cowork_storage::SessionPersistenceStatus::Active;
+                    if live.execution_state == Some(cowork_storage::AgentExecutionState::Closed) {
+                        live.execution_state = Some(cowork_storage::AgentExecutionState::Completed);
+                    }
+                }
+                break (
+                    live.provider,
+                    live.model.clone(),
+                    PathBuf::from(&live.cwd),
+                    // SECURITY BOUNDARY: endpoint/header/credential overrides are stripped here.
+                    live.provider_options_override(),
+                    live.session_kind,
+                    live.provider_state.clone(),
+                    live.harness_context.clone(),
+                    live.title_source,
+                    live.title.clone(),
+                    live.requested_reasoning_effort.clone(),
+                    live.enable_mcp,
+                    live.config_overrides.get("yolo").and_then(Value::as_bool),
+                    reserved,
+                );
             }
-            let prev_idle_since = live.idle_since.take();
-            (
-                live.provider,
-                live.model.clone(),
-                PathBuf::from(&live.cwd),
-                // SECURITY BOUNDARY: endpoint/header/credential overrides are stripped here.
-                live.provider_options_override(),
-                live.session_kind,
-                live.provider_state.clone(),
-                live.harness_context.clone(),
-                live.title_source,
-                live.title.clone(),
-                live.requested_reasoning_effort.clone(),
-                live.enable_mcp,
-                live.config_overrides
-                    .get("backupsEnabled")
-                    .and_then(Value::as_bool),
-                live.config_overrides.get("yolo").and_then(Value::as_bool),
-                prev_idle_since,
-            )
         };
         // Session `cowork/session/config/set { maxSteps }` override (legacy `state.maxSteps`).
         let max_steps = live_arc
@@ -1703,6 +1892,8 @@ impl ServerRuntimeState {
             .as_ref()
             .and_then(|cfg| cfg.provider_options.clone())
             .unwrap_or_default();
+        let session_has_reasoning_override =
+            session_options_have_reasoning_override(session_provider_opts.as_ref(), provider);
         if let Some(over) = session_provider_opts {
             for (k, v) in over {
                 match (merged_provider_opts.get_mut(&k), v) {
@@ -1717,23 +1908,16 @@ impl ServerRuntimeState {
                 }
             }
         }
-        // TS `applyReasoningEffort` wrote the effort only into OpenAI-compatible provider options
-        // (`openai`, `codex-cli`), and only for a model that takes it; Google thinking travels
-        // as `thinkingConfig`, so injecting `reasoningEffort` there would make the Google
-        // request builder send `thinking_level` to non-reasoning models.
         let model_defaults = self.model_provider_option_defaults(provider, &model_id);
         if let Some(effort) = requested_reasoning.as_ref().filter(|effort| {
-            matches!(provider, ProviderName::Openai | ProviderName::CodexCli)
-                && self.model_accepts_reasoning_effort(provider, &model_id, effort, &model_defaults)
+            self.model_accepts_reasoning_effort(provider, &model_id, effort, &model_defaults)
         }) {
-            let sub = merged_provider_opts
-                .entry(provider.as_str().to_owned())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(sub_map) = sub.as_object_mut() {
-                sub_map
-                    .entry("reasoningEffort".to_owned())
-                    .or_insert_with(|| Value::String(effort.clone()));
-            }
+            apply_requested_reasoning_effort(
+                &mut merged_provider_opts,
+                provider,
+                effort,
+                session_has_reasoning_override,
+            );
         }
         // Workspace defaults are reconciled against the workspace model, not this thread's
         // model; drop gated reasoning keys the thread's model does not support so the provider
@@ -1743,15 +1927,26 @@ impl ServerRuntimeState {
                 .unwrap_or_default();
 
         // Pre-turn LM Studio reachability gate BEFORE idempotency commit (`routes/turn.ts` parity).
+        let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+        let conn_store = read_connection_store(&paths).await.ok();
         let mut lmstudio_inference_url: Option<String> = None;
         // Applied in the turn task before inference (`prepareLmStudioModelMetadataForInference`).
         let mut lmstudio_prepare: Option<
             cowork_providers::chat_completions::lmstudio::LmStudioOptions,
         > = None;
         if provider == ProviderName::Lmstudio {
+            let saved_lm_key = conn_store
+                .as_ref()
+                .and_then(|store| store.provider_api_key(ProviderName::Lmstudio));
             let svc = LmStudioLocalService::new();
             let status = svc
-                .get_status(&self.homedir, &self.env, Some(&merged_provider_opts), None)
+                .get_status_with_key(
+                    &self.homedir,
+                    &self.env,
+                    Some(&merged_provider_opts),
+                    None,
+                    saved_lm_key.as_deref(),
+                )
                 .await;
             if !status.running {
                 return Err(JsonRpcLiteError::with_data(
@@ -1769,7 +1964,11 @@ impl ServerRuntimeState {
                     }),
                 ));
             }
-            let lms_opts = resolve_lmstudio_options(&self.env, Some(&merged_provider_opts), None);
+            let lms_opts = resolve_lmstudio_options(
+                &self.env,
+                Some(&merged_provider_opts),
+                saved_lm_key.as_deref(),
+            );
             lmstudio_inference_url = Some(lms_opts.inference_base_url.clone());
             lmstudio_prepare = Some(lms_opts);
             let lms_obj = merged_provider_opts
@@ -1789,20 +1988,12 @@ impl ServerRuntimeState {
                 format!("Unknown thread: {}", params.thread_id),
             ));
         }
-        // Re-check task locks after async preflight before committing idempotency (`routes/turn.ts` parity).
-        if let Some(lock) = self.get_session_task_lock(&params.thread_id) {
-            return Err(JsonRpcLiteError::with_data(
-                error_codes::INVALID_REQUEST,
-                lock.message,
-                lock.data.to_json_value(),
-            ));
-        }
 
         // Materialize attachments before committing idempotency so invalid base64 / missing files roll back cleanly!
         let canonical_cwd = canonicalize_sync(&cwd_path);
         let (output_dir, uploads_dir) = workspace_io_dirs(workspace_cfg.as_ref(), &canonical_cwd);
         let attachment_caps = AttachmentModelCapabilities::resolve(
-            self.model_registry(),
+            &self.model_registry(),
             provider,
             &model_id,
             &self.homedir,
@@ -1819,62 +2010,10 @@ impl ServerRuntimeState {
         // Imported / pre-journal threads: record the stored prefix before this turn journals.
         self.ensure_journal_seed_marker(&live_arc).await;
 
-        let proposed_turn_id = Uuid::new_v4().to_string();
-        let idem_outcome = match ledger.check_or_record_turn_with_journal(
-            params.client_message_id.as_deref().unwrap_or(""),
-            &proposed_turn_id,
-            &extracted.text,
-            &extracted.attachments,
-            params.tools,
-            |cid| self.load_user_message_receipt(&params.thread_id, cid),
-        ) {
-            Ok(o) => o,
-            Err(err) => {
-                materialized.rollback();
-                return Err(err);
-            }
-        };
-        if idem_outcome.was_duplicate {
-            materialized.rollback();
-            return Ok(json!({
-                "turn": {
-                    "id": idem_outcome.turn_id,
-                    "threadId": params.thread_id,
-                    "status": "inProgress",
-                    "items": [],
-                },
-                "replayed": true,
-            }));
-        }
-        let turn_id = idem_outcome.turn_id;
+        // Defer durable idempotency recording and `internal/userMessageAccepted` journaling until
+        // after async setup completes and `turn_admission_guard` succeeds at activation (`XCORE-01`).
+        let turn_id = Uuid::new_v4().to_string();
 
-        if let Some(cid) = params
-            .client_message_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let accepted_payload = TurnIdempotencyLedger::build_journal_payload(
-                cid,
-                &turn_id,
-                &idem_outcome.payload_fingerprint,
-            );
-            let _ = self
-                .journal
-                .enqueue(ThreadJournalEventInput {
-                    thread_id: params.thread_id.clone(),
-                    ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    event_type: USER_MESSAGE_ACCEPTED_EVENT.to_owned(),
-                    turn_id: Some(turn_id.clone()),
-                    item_id: None,
-                    request_id: None,
-                    payload: accepted_payload,
-                })
-                .await;
-        }
-
-        let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
-        let conn_store = read_connection_store(&paths).await.ok();
         let api_key = resolve_provider_api_key(provider, conn_store.as_ref(), &self.env);
         let bedrock_auth = resolve_provider_bedrock_auth(
             provider,
@@ -2002,7 +2141,6 @@ impl ServerRuntimeState {
                     .unwrap_or_default()
             },
         );
-        let mentioned_skill_names = mentions.injected_skill_names.clone();
 
         let sqlite_mem = self.memory_store_for_workspace(&canonical_cwd);
         let adv_mem = self.advanced_memory_store_for_workspace(&canonical_cwd);
@@ -2052,20 +2190,9 @@ impl ServerRuntimeState {
         };
 
         let prompts_dir = self.built_in_dir.join("prompts");
-        let task_ctx = self
-            .task_coordinator
-            .get_context_for_thread(&params.thread_id);
-        let in_task_context = task_ctx.is_some();
-        let tasks_enabled = effective_agent_cfg
-            .as_ref()
-            .map(|c| c.tasks_enabled)
-            .unwrap_or_else(|| self.is_tasks_enabled(Some(&canonical_cwd)));
-        let task_context_section = task_ctx
-            .as_ref()
-            .map(|ctx| cowork_harness::tasks::render_task_context_section(Some(ctx)))
-            .filter(|s| !s.is_empty());
 
-        let session_model = self.model_registry().get(provider, &model_id);
+        let model_registry = self.model_registry();
+        let session_model = model_registry.get(provider, &model_id);
         // A child agent runs with its own saved prompt (TS used `state.system`, which only root
         // sessions regenerate), as the child executor does with `role_prompt`; a legacy child
         // saved without one gets its role/profile prompt rebuilt as `AgentControl` restores it.
@@ -2118,7 +2245,6 @@ impl ServerRuntimeState {
             effective_tool_calling.strategy,
         );
 
-        let available_skills_for_usage = available_skills.clone();
         let read_roots = tool_read_roots(
             &self.built_in_dir,
             &paths.root_dir,
@@ -2140,7 +2266,7 @@ impl ServerRuntimeState {
             memory_section,
             workspace_context: None,
             harness_context: harness_context_val,
-            task_context_section,
+            task_context_section: None,
             referenced_plugins: mentions.referenced_plugins,
             deferred_tool_search_enabled: effective_tool_calling.deferred_tool_search,
             code_mode_enabled: effective_tool_calling.code_mode,
@@ -2154,14 +2280,7 @@ impl ServerRuntimeState {
                 enable_memory: Some(enable_memory),
                 advanced_memory,
                 provider_options: Some(merged_provider_opts.clone()),
-                provider_catalog: Some(
-                    cowork_harness::system_prompt::PromptProviderCatalog::from_snapshot(
-                        cowork_providers::read_provider_catalog_snapshot(
-                            &self.catalog_build_options(&canonical_cwd, false),
-                        )
-                        .await,
-                    ),
-                ),
+                provider_catalog: Some(self.cached_prompt_provider_catalog(&canonical_cwd).await),
                 native_tool_search_enabled: effective_tool_calling.deferred_tool_search
                     && endpoint_caps.native_tool_search.is_some(),
                 native_code_execution_enabled: effective_tool_calling.code_mode
@@ -2198,7 +2317,10 @@ impl ServerRuntimeState {
             max_steps,
             step_timeout_ms: STEP_TIMEOUT_MS,
             overflow_threshold_chars: overflow_threshold,
-            tool_retry_lineage,
+            // Always project canonical tool retry lineage (`inputDigest` / `retryOf`) into
+            // `thread_journal_events`; `SocketSendQueue` performs per-recipient compatibility
+            // stripping for clients that negotiated `toolRetryLineage: false` (`XCORE-03`).
+            tool_retry_lineage: true,
             initial_user_message: Some((
                 effective_display_text.clone(),
                 params.client_message_id.clone(),
@@ -2210,27 +2332,93 @@ impl ServerRuntimeState {
         .with_tool_calling(effective_tool_calling);
         let cancel_handle = runner.cancellation_handle();
 
-        {
+        // Run final admission, idempotency commit, and atomic `active_turns` insertion together
+        // after all async setup awaits succeed so rejected/deleted turns never commit durable
+        // `internal/userMessageAccepted` receipts (`XCORE-01`) and never overwrite an existing
+        // active turn handle (`SRV-15`).
+        let accepted_journal_payload = {
             let _activation = self
                 .turn_admission_guard(&params.thread_id)
                 .inspect_err(|_| materialized.rollback())?;
-            if let Some(previous) = self
-                .interaction_managers
-                .insert(params.thread_id.clone(), Arc::clone(&interactions))
+            if !self
+                .get_live_thread(&params.thread_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
             {
-                self.retire_interaction_manager(&params.thread_id, previous);
+                materialized.rollback();
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!("Unknown thread: {}", params.thread_id),
+                ));
             }
-            self.active_turns.insert(
-                params.thread_id.clone(),
-                ActiveTurnControl {
-                    turn_id: turn_id.clone(),
-                    cancel: cancel_handle,
-                    steer: Arc::clone(&steer),
-                    interactions: Arc::clone(&interactions),
-                    mention_context,
-                },
-            );
-        }
+            let idem_outcome = match ledger.check_or_record_turn_with_journal_and_context(
+                params.client_message_id.as_deref().unwrap_or(""),
+                &turn_id,
+                &extracted.text,
+                &extracted.attachments,
+                params.tools,
+                references_key.as_deref(),
+                retry_key.as_deref(),
+                |cid| self.load_user_message_receipt(&params.thread_id, cid),
+            ) {
+                Ok(o) => o,
+                Err(err) => {
+                    materialized.rollback();
+                    return Err(err);
+                }
+            };
+            if idem_outcome.was_duplicate {
+                materialized.rollback();
+                return Ok(json!({
+                    "turn": {
+                        "id": idem_outcome.turn_id,
+                        "threadId": params.thread_id,
+                        "status": "inProgress",
+                        "items": [],
+                    },
+                    "replayed": true,
+                }));
+            }
+            match self.active_turns.entry(params.thread_id.clone()) {
+                dashmap::mapref::entry::Entry::Occupied(_) => {
+                    materialized.rollback();
+                    return Err(JsonRpcLiteError::new(
+                        error_codes::INVALID_REQUEST,
+                        "A turn is already in progress on this thread.",
+                    ));
+                }
+                dashmap::mapref::entry::Entry::Vacant(slot) => {
+                    if let Some(previous) = self
+                        .interaction_managers
+                        .insert(params.thread_id.clone(), Arc::clone(&interactions))
+                    {
+                        self.retire_interaction_manager(&params.thread_id, previous);
+                    }
+                    slot.insert(ActiveTurnControl {
+                        turn_id: turn_id.clone(),
+                        cancel: cancel_handle,
+                        steer: Arc::clone(&steer),
+                        interactions: Arc::clone(&interactions),
+                        mention_context,
+                    });
+                }
+            }
+            params
+                .client_message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|cid| {
+                    TurnIdempotencyLedger::build_journal_payload(
+                        cid,
+                        &turn_id,
+                        &idem_outcome.payload_fingerprint,
+                    )
+                })
+        };
+        // The turn now owns the thread. Nothing from here to the runner spawn below may await:
+        // this request is dropped when its connection goes away, and an `active_turns` entry
+        // left without a runner would keep the thread busy until the server restarts. The
+        // runner task therefore writes the acceptance receipt itself.
         if reservation.commit() {
             // Interrupted during setup: the runner sees the cancellation before its first step,
             // so the turn ends `interrupted` without dispatching to the provider.
@@ -2279,13 +2467,9 @@ impl ServerRuntimeState {
         let runtime = Arc::clone(self);
         let thread_id = params.thread_id.clone();
         let conn_id = connection_id.to_owned();
-        let allow_thread_management_tools = self.is_task_read_allowed(connection_id);
         let live_for_task = Arc::clone(&live_arc);
         let return_turn_id = turn_id.clone();
         let user_query_for_title = extracted.text.clone();
-
-        let backups_enabled = session_backups_override
-            .unwrap_or_else(|| workspace_cfg.as_ref().is_some_and(|c| c.backups_enabled));
 
         self.observability.record_server_event(
             "info",
@@ -2308,7 +2492,28 @@ impl ServerRuntimeState {
                 .capture_product_event("turn_started", &analytics_props);
         }
 
+        // Handshake with this request: the runner reports the receipt written, then holds its
+        // first event until the request has returned its answer or been dropped.
+        let (receipt_written_tx, mut receipt_written_rx) = mpsc::channel::<()>(1);
         tokio::spawn(async move {
+            if let Some(accepted_payload) = accepted_journal_payload
+                && !runtime.is_session_deleted(&thread_id)
+            {
+                let _ = runtime
+                    .journal
+                    .enqueue(ThreadJournalEventInput {
+                        thread_id: thread_id.clone(),
+                        ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        event_type: USER_MESSAGE_ACCEPTED_EVENT.to_owned(),
+                        turn_id: Some(turn_id.clone()),
+                        item_id: None,
+                        request_id: None,
+                        payload: accepted_payload,
+                    })
+                    .await;
+            }
+            let _ = receipt_written_tx.send(()).await;
+            receipt_written_tx.closed().await;
             let turn_started_instant = std::time::Instant::now();
             let (journal_tx, mut journal_rx) = mpsc::unbounded_channel::<ThreadJournalEventInput>();
             let journal_for_writer = Arc::clone(&runtime.journal);
@@ -2328,28 +2533,6 @@ impl ServerRuntimeState {
             });
             sink_impl.set_turn_context(&conn_id, &turn_id, journal_tx);
 
-            if backups_enabled && session_kind == cowork_storage::SessionKind::Root {
-                let bm = Arc::clone(&runtime.backup_manager);
-                let tid_bk = thread_id.clone();
-                let cwd_bk = canonical_cwd.clone();
-                let title_bk = {
-                    let l = live_for_task.lock();
-                    l.title.clone()
-                };
-                let prov_bk = provider.as_str().to_owned();
-                let model_bk = model_id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    bm.ensure_initial_backup(
-                        &tid_bk,
-                        &cwd_bk,
-                        Some(title_bk),
-                        Some(prov_bk),
-                        Some(model_bk),
-                    )
-                })
-                .await;
-            }
-
             let stored_history = {
                 let live = live_for_task.lock();
                 parse_stored_history(&live.messages, Some(&live.created_at))
@@ -2364,7 +2547,6 @@ impl ServerRuntimeState {
                 );
             }
             let mut history = stored_history.messages.clone();
-            let turn_message_start_index = history.len();
 
             let mut user_blocks = materialized.content_blocks;
             for skill_block in mentions.injected_skill_blocks {
@@ -2384,16 +2566,19 @@ impl ServerRuntimeState {
                     let mut live = live_for_todos.lock();
                     live.todos = todos.clone();
                 }
+                let todo_values = todos
+                    .into_iter()
+                    .filter_map(|t| serde_json::to_value(t).ok())
+                    .collect();
                 runtime_for_todos.broadcast_to_thread(
                     &tid_for_todos,
                     Some(&cid_for_todos),
                     &JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
                         method: "cowork/todos".to_owned(),
-                        params: Some(json!({
-                            "type": "todos",
-                            "sessionId": tid_for_todos,
-                            "todos": todos,
-                        })),
+                        params: Some(
+                            SessionTodosNotification::new(tid_for_todos.clone(), todo_values)
+                                .to_json_value(),
+                        ),
                     }),
                 );
             });
@@ -2406,11 +2591,8 @@ impl ServerRuntimeState {
 
             let approval_bridge: Option<Arc<dyn ApprovalHandler>> =
                 Some(Arc::clone(&interactions) as Arc<dyn ApprovalHandler>);
-            let thread_bridge: Option<Arc<dyn cowork_tools::ThreadControlBridge>> = (session_kind
-                == cowork_storage::SessionKind::Root
-                && !in_task_context
-                && allow_thread_management_tools)
-                .then(|| {
+            let thread_bridge: Option<Arc<dyn cowork_tools::ThreadControlBridge>> =
+                (session_kind == cowork_storage::SessionKind::Root).then(|| {
                     Arc::new(ServerThreadControlBridge {
                         runtime: Arc::clone(&runtime),
                         connection_id: conn_id.clone(),
@@ -2432,26 +2614,6 @@ impl ServerRuntimeState {
                 } else {
                     None
                 };
-
-            let task_bridge: Option<Arc<dyn cowork_tools::TaskToolBridge>> =
-                (session_kind == cowork_storage::SessionKind::Root && tasks_enabled).then(|| {
-                    Arc::new(crate::task_routes::ServerTaskToolBridge {
-                        runtime: Arc::clone(&runtime),
-                        connection_id: conn_id.clone(),
-                    }) as Arc<dyn cowork_tools::TaskToolBridge>
-                });
-
-            let rt_for_lock_hook = Arc::clone(&runtime);
-            let tid_for_lock_hook = thread_id.clone();
-            let before_tool_hook: cowork_tools::BeforeToolInvocationHook =
-                Arc::new(move |tool_name: &str| {
-                    if let Some(lock) = rt_for_lock_hook.get_session_task_lock(&tid_for_lock_hook) {
-                        return Err(crate::task_routes::format_tool_task_lock_error(
-                            tool_name, &lock,
-                        ));
-                    }
-                    Ok(())
-                });
 
             let live_for_wf = Arc::clone(&live_for_task);
             let sink_for_wf = Arc::clone(&sink);
@@ -2504,15 +2666,13 @@ impl ServerRuntimeState {
                 approval_handler: approval_bridge,
                 thread_control: thread_bridge,
                 agent_control: agent_bridge,
-                task_bridge,
                 cost_tracker_bridge: None,
                 on_workflow_progress: Some(on_workflow_progress),
-                in_task_context,
                 stop_after_step: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                before_tool_invocation: Some(before_tool_hook),
+                before_tool_invocation: None,
                 agent_config: effective_agent_cfg.map(Arc::new),
                 mcp_tool_cache: Some(Arc::clone(&runtime.mcp_tool_cache)),
-                can_ask_user: !in_task_context,
+                can_ask_user: true,
                 allowed_builtin_tools: child_restrictions
                     .as_ref()
                     .map(|r| r.allowed_builtin_tools.clone()),
@@ -2528,6 +2688,21 @@ impl ServerRuntimeState {
                 on_todos_updated: Some(on_todos),
                 cancel_rx: None,
                 dns_override_for_tests: None,
+                // Lent to MCP servers for sampling; each request still needs the user's
+                // approval, so sessions without a user never sample. Not lent where the
+                // approved output limit cannot be enforced.
+                mcp_sampler: crate::mcp_sampling::SessionMcpSampler {
+                    provider,
+                    bedrock_auth: bedrock_auth.clone(),
+                    homedir: runtime.homedir.clone(),
+                    env: runtime.env.clone(),
+                    built_in_dir: runtime.built_in_dir.clone(),
+                    model_id: model_id.clone(),
+                    base_url: base_url.clone(),
+                    api_key: api_key.clone(),
+                    provider_options: merged_provider_opts.clone(),
+                }
+                .lend(),
             };
 
             let initial_continuation = stored_provider_state
@@ -2644,7 +2819,8 @@ impl ServerRuntimeState {
 
                     {
                         let mut live = live_for_task.lock();
-                        live.busy = false;
+                        // Keep `live.busy = true` until journal settlement, DB persistence,
+                        // and `active_turns.remove` complete (`SRV-18`).
                         live.has_pending_approval = false;
                         live.has_pending_ask = false;
                         live.updated_at = now;
@@ -2655,20 +2831,29 @@ impl ServerRuntimeState {
                     }
                     sink_impl.clear_turn_journal_tx();
                     let _ = journal_writer.await;
-                    let persist_error = runtime
+                    let persist_res = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
-                        .await
+                        .await;
+                    let is_conflict = persist_res.as_ref().is_err_and(|e| {
+                        matches!(
+                            e.downcast_ref::<cowork_storage::StorageError>(),
+                            Some(cowork_storage::StorageError::Conflict(_))
+                        )
+                    });
+                    let persist_error = persist_res
                         .err()
                         .map(|e| format!("Failed to save this turn: {e}"));
                     if persist_error.is_some() {
                         outcome.status = "failed".to_owned();
                     }
+                    let skip_journal = is_conflict || runtime.is_session_deleted(&thread_id);
                     sink_impl
-                        .journal_turn_completed(persist_error.as_deref())
+                        .finalize_and_emit_turn_completed(
+                            &live_for_task,
+                            persist_error.as_deref(),
+                            skip_journal,
+                        )
                         .await;
-                    runtime.active_turns.remove(&thread_id);
-                    runtime.turn_settled_notify.notify_waiters();
-                    sink_impl.flush_deferred_turn_completed();
 
                     let turn_duration_ms = turn_started_instant.elapsed().as_millis() as u64;
                     runtime.observability.record_server_event(
@@ -2730,76 +2915,6 @@ impl ServerRuntimeState {
                             &analytics_props,
                         );
                     }
-
-                    if outcome.status == "completed"
-                        && backups_enabled
-                        && session_kind == cowork_storage::SessionKind::Root
-                    {
-                        let bm = Arc::clone(&runtime.backup_manager);
-                        let tid_bk = thread_id.clone();
-                        let cwd_bk = canonical_cwd.clone();
-                        let title_bk = {
-                            let l = live_for_task.lock();
-                            l.title.clone()
-                        };
-                        let prov_bk = provider.as_str().to_owned();
-                        let model_bk = model_id.clone();
-                        if let Ok(Ok(Some(state))) = tokio::task::spawn_blocking(move || {
-                            bm.create_checkpoint(
-                                &tid_bk,
-                                &cwd_bk,
-                                cowork_harness::backups::BackupTrigger::Auto,
-                                Some(title_bk),
-                                Some(prov_bk),
-                                Some(model_bk),
-                            )
-                        })
-                        .await
-                        {
-                            runtime.emit_session_backup_state(
-                                &thread_id,
-                                Some(&conn_id),
-                                "auto_checkpoint",
-                                &state,
-                            );
-                        }
-                    }
-
-                    if outcome.status == "completed"
-                        && session_kind == cowork_storage::SessionKind::Root
-                        && let Some(completed_usage) = collect_completed_turn_skill_usage(
-                            &thread_id,
-                            &turn_id,
-                            &canonical_cwd,
-                            &mentioned_skill_names,
-                            &available_skills_for_usage,
-                            &outcome.messages,
-                            turn_message_start_index,
-                        )
-                    {
-                        let _ = runtime
-                            .ensure_skill_improvement_service()
-                            .record_completed_turn_usage(completed_usage);
-                    }
-
-                    let task_outcome_kind = match outcome.status.as_str() {
-                        "completed" => "completed",
-                        "interrupted" => "cancelled",
-                        _ => "error",
-                    };
-                    let _ = runtime
-                        .task_coordinator
-                        .handle_thread_outcome(&thread_id, task_outcome_kind, None)
-                        .await;
-                    let _ = runtime
-                        .task_coordinator
-                        .checkpoint_thread(
-                            &thread_id,
-                            &format!("turn {}", outcome.status),
-                            outcome.last_assistant_text.as_deref().unwrap_or(""),
-                            false,
-                        )
-                        .await;
 
                     // Background advanced-memory generation (model-based extraction plus
                     // explicit directives). TS `triggerMemoryGeneration` /
@@ -2905,12 +3020,28 @@ impl ServerRuntimeState {
                             if cur_src == SessionTitleSource::Manual {
                                 return;
                             }
+                            let title_transport: Arc<dyn ProviderTransport> = match provider {
+                                ProviderName::CodexCli => Arc::new(
+                                    CodexAppServerTransport::with_env(rt_title.env.clone())
+                                        .with_tools_disabled(true)
+                                        .with_built_in_dir(Some(rt_title.built_in_dir.clone())),
+                                ),
+                                ProviderName::ClaudeSdk => Arc::new(
+                                    ClaudeSdkTransport::with_env(rt_title.env.clone())
+                                        .with_tools_disabled(true),
+                                ),
+                                ProviderName::AntigravityAcp => Arc::new(
+                                    AntigravityAcpTransport::with_env(rt_title.env.clone())
+                                        .with_tools_disabled(true),
+                                ),
+                                _ => transport,
+                            };
                             let (new_title, new_src) = generate_remote_session_title(
                                 cur_src,
                                 &cur_title,
                                 &user_query_for_title,
                                 Some(RemoteTitleOptions {
-                                    transport,
+                                    transport: title_transport,
                                     model_id: t_model.clone(),
                                     base_url,
                                     api_key,
@@ -2962,13 +3093,10 @@ impl ServerRuntimeState {
                 Err(msg) => {
                     sink.send_notification(
                         "error",
-                        json!({
-                            "type": "error",
-                            "sessionId": thread_id,
-                            "message": msg,
-                            "code": "provider_error",
-                            "source": "provider",
-                        }),
+                        SessionErrorNotification::new(thread_id.clone(), &msg)
+                            .with_code("provider_error")
+                            .with_source("provider")
+                            .to_json_value(),
                     );
                     // `run_turn` never ran, so reject steers accepted during setup the same way
                     // it would on exit (correlated errors), instead of dropping them silently.
@@ -3006,26 +3134,35 @@ impl ServerRuntimeState {
                     );
                     {
                         let mut live = live_for_task.lock();
-                        live.busy = false;
+                        // Keep `live.busy = true` until journal settlement, DB persistence,
+                        // and `active_turns.remove` complete (`SRV-18`).
+                        live.has_pending_approval = false;
+                        live.has_pending_ask = false;
                         live.updated_at =
                             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                     }
                     sink_impl.clear_turn_journal_tx();
                     let _ = journal_writer.await;
-                    let persist_error = runtime
+                    let persist_res = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
-                        .await
+                        .await;
+                    let is_conflict = persist_res.as_ref().is_err_and(|e| {
+                        matches!(
+                            e.downcast_ref::<cowork_storage::StorageError>(),
+                            Some(cowork_storage::StorageError::Conflict(_))
+                        )
+                    });
+                    let persist_error = persist_res
                         .err()
                         .map(|e| format!("Failed to save this turn: {e}"));
+                    let skip_journal = is_conflict || runtime.is_session_deleted(&thread_id);
                     sink_impl
-                        .journal_turn_completed(persist_error.as_deref())
+                        .finalize_and_emit_turn_completed(
+                            &live_for_task,
+                            persist_error.as_deref(),
+                            skip_journal,
+                        )
                         .await;
-                    // Release the turn only once its history is persisted: a parent-driven
-                    // child run (`reserve_child_thread`) and settle waiters key off
-                    // `active_turns`, so none of them can read the stored row before it lands.
-                    runtime.active_turns.remove(&thread_id);
-                    runtime.turn_settled_notify.notify_waiters();
-                    sink_impl.flush_deferred_turn_completed();
                     let turn_duration_ms = turn_started_instant.elapsed().as_millis() as u64;
                     runtime.observability.record_server_event(
                         "error",
@@ -3073,13 +3210,10 @@ impl ServerRuntimeState {
                             .observability
                             .capture_product_event("turn_failed", &analytics_props);
                     }
-                    let _ = runtime
-                        .task_coordinator
-                        .handle_thread_outcome(&thread_id, "error", Some(&msg))
-                        .await;
                 }
             }
         });
+        let _ = receipt_written_rx.recv().await;
 
         Ok(json!({
             "turn": {
@@ -3096,14 +3230,6 @@ impl ServerRuntimeState {
             .input
             .extract_payload()
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
-
-        if let Some(lock) = self.get_session_task_lock(&params.thread_id) {
-            return Err(JsonRpcLiteError::with_data(
-                error_codes::INVALID_REQUEST,
-                lock.message,
-                lock.data.to_json_value(),
-            ));
-        }
 
         let Some(ctrl) = self.active_turns.get(&params.thread_id) else {
             return Err(JsonRpcLiteError::new(
@@ -3164,15 +3290,17 @@ impl ServerRuntimeState {
         });
 
         if extracted.attachments.is_empty() {
-            let Some(reference_block) = reference_context else {
-                return ctrl
-                    .steer
-                    .enqueue_steer(extracted.text, params.client_message_id.clone());
-            };
+            // Always preserve `references_key` in the steer dedupe fingerprint even when
+            // `injected_skill_blocks` is empty (e.g. plugin or unresolved references, `XCORE-01`).
             let dedupe_key = references_key
                 .as_ref()
                 .and_then(|refs| serde_json::to_string(&(extracted.text.trim(), refs)).ok());
-            let content = vec![reference_block, new_text_block(extracted.text.trim())];
+            let content = match reference_context {
+                Some(reference_block) => {
+                    vec![reference_block, new_text_block(extracted.text.trim())]
+                }
+                None => Vec::new(),
+            };
             return ctrl.steer.enqueue_steer_with_content(
                 extracted.text,
                 content,
@@ -3214,7 +3342,7 @@ impl ServerRuntimeState {
             });
         let (_, uploads_dir) = workspace_io_dirs(steer_cfg.as_ref(), &canonical_cwd);
         let attachment_caps = AttachmentModelCapabilities::resolve(
-            self.model_registry(),
+            &self.model_registry(),
             provider,
             &model_id,
             &self.homedir,
@@ -3295,137 +3423,76 @@ impl ServerRuntimeState {
     }
 }
 
-fn collect_completed_turn_skill_usage(
-    session_id: &str,
-    turn_id: &str,
-    working_directory: &Path,
-    mentioned_skill_names: &[String],
-    available_skills: &std::collections::BTreeMap<String, cowork_tools::DiscoveredSkill>,
-    messages: &[CanonicalMessage],
-    message_start_index: usize,
-) -> Option<cowork_harness::skill_improvement::CompletedTurnSkillUsage> {
-    if available_skills.is_empty() {
-        return None;
+/// Whether the session's own stored provider-option override already carries an explicit
+/// reasoning selection. `requested_reasoning_effort` must override inherited workspace defaults
+/// for resumed child agents, but it must not overwrite a deliberate per-session override written
+/// through `cowork/session/config/set` / thread thinking controls.
+///
+/// For Google any session `thinkingConfig` object counts, including one without a
+/// `thinkingLevel`: that is how Dynamic is stored (`merge_google_section` keeps the object and
+/// clears only the level), so it is a selection, not an absence of one.
+fn session_options_have_reasoning_override(
+    session_provider_opts: Option<&Map<String, Value>>,
+    provider: ProviderName,
+) -> bool {
+    let Some(section) = session_provider_opts
+        .and_then(|po| po.get(provider.as_str()))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    match provider {
+        ProviderName::Google => section.get("thinkingConfig").is_some_and(Value::is_object),
+        ProviderName::Anthropic => {
+            section.contains_key("effort")
+                || section.contains_key("reasoningEffort")
+                || section.contains_key("thinking")
+        }
+        _ => section.contains_key("reasoningEffort"),
     }
+}
 
-    let now_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let mut usages = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-
-    // Skills injected from explicit `references` or `@` mentions (resolved at turn start).
-    for name in mentioned_skill_names {
-        let skill = available_skills
-            .get(name)
-            .or_else(|| available_skills.values().find(|s| &s.name == name));
-        if let Some(skill) = skill
-            && seen.insert((skill.name.clone(), "at-mention"))
-        {
-            usages.push(
-                cowork_harness::skill_improvement::CompletedTurnSkillUsageInput {
-                    skill_name: skill.name.clone(),
-                    kind: "reference".to_owned(),
-                    source: "at-mention".to_owned(),
-                    turn_id: turn_id.to_owned(),
-                    used_at: now_ts.clone(),
-                    skill_path: Some(skill.skill_md_path.to_string_lossy().into_owned()),
-                    skill_source: Some(skill.scope.as_str().to_owned()),
-                },
+/// Applies the thread's requested reasoning effort to merged provider options. Workspace
+/// defaults are replaced because the requested effort belongs to this thread; an explicit
+/// per-session provider-options override wins because it is the newer, narrower configuration.
+fn apply_requested_reasoning_effort(
+    merged_provider_opts: &mut Map<String, Value>,
+    provider: ProviderName,
+    effort: &str,
+    preserve_existing: bool,
+) {
+    if preserve_existing {
+        return;
+    }
+    let sub = merged_provider_opts
+        .entry(provider.as_str().to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(sub_map) = sub.as_object_mut() else {
+        return;
+    };
+    match provider {
+        ProviderName::Google => {
+            let tc = sub_map
+                .entry("thinkingConfig".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(tc_map) = tc.as_object_mut() {
+                if effort.eq_ignore_ascii_case("dynamic") {
+                    tc_map.remove("thinkingLevel");
+                } else {
+                    tc_map.insert("thinkingLevel".to_owned(), Value::String(effort.to_owned()));
+                }
+            }
+        }
+        ProviderName::Anthropic => {
+            sub_map.insert("effort".to_owned(), Value::String(effort.to_owned()));
+        }
+        _ => {
+            sub_map.insert(
+                "reasoningEffort".to_owned(),
+                Value::String(effort.to_owned()),
             );
         }
     }
-
-    let start = message_start_index.min(messages.len());
-    for msg in &messages[start..] {
-        for block in &msg.content {
-            let ContentBlock::ToolCall {
-                name, arguments, ..
-            } = block
-            else {
-                continue;
-            };
-            let extracted_skill_name = if name == "skill" {
-                arguments
-                    .get("name")
-                    .or_else(|| arguments.get("skill"))
-                    .and_then(Value::as_str)
-            } else if name == "toolCall"
-                && arguments.get("name").and_then(Value::as_str) == Some("skill")
-            {
-                arguments
-                    .get("arguments")
-                    .and_then(|a| a.get("name").or_else(|| a.get("skill")))
-                    .and_then(Value::as_str)
-            } else {
-                None
-            };
-            let Some(skill_name) = extracted_skill_name
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if let Some(skill) = available_skills.get(skill_name)
-                && seen.insert((skill.name.clone(), "skill-tool"))
-            {
-                usages.push(
-                    cowork_harness::skill_improvement::CompletedTurnSkillUsageInput {
-                        skill_name: skill.name.clone(),
-                        kind: "tool".to_owned(),
-                        source: "skill-tool".to_owned(),
-                        turn_id: turn_id.to_owned(),
-                        used_at: now_ts.clone(),
-                        skill_path: Some(skill.skill_md_path.to_string_lossy().into_owned()),
-                        skill_source: Some(skill.scope.as_str().to_owned()),
-                    },
-                );
-            }
-        }
-    }
-
-    if usages.is_empty() {
-        return None;
-    }
-
-    let mut transcript_lines = Vec::new();
-    for msg in &messages[start..] {
-        let role_label = match msg.role {
-            MessageRole::User => "user",
-            MessageRole::Assistant => "assistant",
-            MessageRole::Tool => "tool",
-            MessageRole::System => "system",
-            MessageRole::Developer => "developer",
-        };
-        for block in &msg.content {
-            match block {
-                ContentBlock::Text { text, .. } if !text.trim().is_empty() => {
-                    transcript_lines.push(format!("[{role_label}] {}", text.trim()));
-                }
-                ContentBlock::ToolCall {
-                    name, arguments, ..
-                } => {
-                    let args_str = serde_json::to_string(arguments).unwrap_or_default();
-                    transcript_lines.push(format!("[tool_call:{name}] {args_str}"));
-                }
-                ContentBlock::ToolResult {
-                    tool_name, content, ..
-                } => {
-                    let label = tool_name.as_deref().unwrap_or("tool");
-                    transcript_lines.push(format!("[tool_result:{label}] {content:?}"));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    Some(cowork_harness::skill_improvement::CompletedTurnSkillUsage {
-        session_id: session_id.to_owned(),
-        turn_id: turn_id.to_owned(),
-        working_directory: working_directory.to_string_lossy().into_owned(),
-        message_start_index: start,
-        message_end_index: messages.len(),
-        transcript: transcript_lines.join("\n"),
-        usages,
-    })
 }
 
 #[cfg(test)]
@@ -3499,5 +3566,365 @@ mod tests {
                 "{ty}"
             );
         }
+    }
+    #[test]
+    fn requested_child_effort_overrides_workspace_default_but_not_session_override() {
+        let mut merged: Map<String, Value> = serde_json::json!({
+            "anthropic": { "effort": "high", "betaFlags": ["context-1m"] }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        apply_requested_reasoning_effort(&mut merged, ProviderName::Anthropic, "low", false);
+        assert_eq!(merged["anthropic"]["effort"], serde_json::json!("low"));
+        assert_eq!(
+            merged["anthropic"]["betaFlags"],
+            serde_json::json!(["context-1m"])
+        );
+
+        let mut preserved = merged.clone();
+        apply_requested_reasoning_effort(&mut preserved, ProviderName::Anthropic, "none", true);
+        assert_eq!(preserved["anthropic"]["effort"], serde_json::json!("low"));
+
+        let session_override: Map<String, Value> = serde_json::json!({
+            "anthropic": { "reasoningEffort": "minimal" }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(session_options_have_reasoning_override(
+            Some(&session_override),
+            ProviderName::Anthropic
+        ));
+        assert!(!session_options_have_reasoning_override(
+            None,
+            ProviderName::Anthropic
+        ));
+    }
+
+    #[test]
+    fn google_session_dynamic_thinking_config_is_an_explicit_reasoning_override() {
+        let dynamic: Map<String, Value> = serde_json::json!({
+            "google": { "thinkingConfig": {} }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(session_options_have_reasoning_override(
+            Some(&dynamic),
+            ProviderName::Google
+        ));
+        let level: Map<String, Value> = serde_json::json!({
+            "google": { "thinkingConfig": { "thinkingLevel": "low" } }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(session_options_have_reasoning_override(
+            Some(&level),
+            ProviderName::Google
+        ));
+        let unrelated: Map<String, Value> = serde_json::json!({
+            "google": { "webSearch": true }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(!session_options_have_reasoning_override(
+            Some(&unrelated),
+            ProviderName::Google
+        ));
+        assert!(!session_options_have_reasoning_override(
+            None,
+            ProviderName::Google
+        ));
+    }
+
+    #[test]
+    fn requested_google_dynamic_effort_clears_inherited_workspace_level() {
+        let mut merged: Map<String, Value> = serde_json::json!({
+            "google": { "thinkingConfig": { "thinkingLevel": "high" } }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        apply_requested_reasoning_effort(&mut merged, ProviderName::Google, "dynamic", false);
+        assert!(
+            merged["google"]["thinkingConfig"]
+                .as_object()
+                .is_none_or(|tc| !tc.contains_key("thinkingLevel")),
+            "{merged:?}"
+        );
+    }
+
+    #[test]
+    fn turn_start_references_and_retry_keys_distinguish_references_and_retry() {
+        assert_eq!(turn_start_references_key(None), None);
+        assert_eq!(turn_start_references_key(Some(&[])), None);
+        assert_eq!(turn_start_retry_key(None), None);
+        let k_a = turn_start_references_key(Some(&[json!({ "kind": "skill", "name": "a" })]));
+        let k_b = turn_start_references_key(Some(&[json!({ "kind": "skill", "name": "b" })]));
+        let k_retry_1 = turn_start_retry_key(Some(&TurnRetrySpec {
+            tool_item_ids: vec!["call-1".to_owned()],
+        }));
+        let k_retry_2 = turn_start_retry_key(Some(&TurnRetrySpec {
+            tool_item_ids: vec!["call-2".to_owned()],
+        }));
+        assert!(k_a.is_some());
+        assert_ne!(k_a, k_b);
+        assert!(k_retry_1.is_some());
+        assert_ne!(k_retry_1, k_retry_2);
+    }
+
+    #[tokio::test]
+    async fn srv17_and_xcore05_client_error_settles_prompt_and_retired_reply_preserves_flags() {
+        use cowork_tools::ApprovalHandler;
+
+        struct CapturingSink {
+            requests: parking_lot::Mutex<Vec<String>>,
+        }
+        impl HarnessEventSink for CapturingSink {
+            fn send_notification(&self, _method: &str, _params: Value) {}
+            fn send_server_request(&self, request_id: &str, _method: &str, _params: Value) {
+                self.requests.lock().push(request_id.to_owned());
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".into(),
+            home.join(".cowork").to_string_lossy().into_owned(),
+        );
+        let cowork_root = home.join(".cowork");
+        let db = Arc::new(
+            cowork_storage::SessionDb::open(cowork_storage::SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(cowork_storage::ThreadJournal::new(Arc::clone(&db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws.clone(),
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            false,
+            db,
+            journal,
+            None,
+            None,
+            false,
+            64,
+        ));
+        let (thread, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let tid = thread.id;
+        let live_arc = runtime.subscribe("conn-1", &tid).unwrap();
+
+        let sink1 = Arc::new(CapturingSink {
+            requests: parking_lot::Mutex::new(Vec::new()),
+        });
+        let im1 = Arc::new(InteractionManager::new(&tid, sink1.clone()));
+        runtime
+            .interaction_managers
+            .insert(tid.clone(), Arc::clone(&im1));
+        let im1_ask = Arc::clone(&im1);
+        let ask_task = tokio::spawn(async move { im1_ask.ask_user("Need input?", None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(im1.has_pending_ask());
+        let ask_req_id = sink1.requests.lock()[0].clone();
+
+        let err_reply = JsonRpcLiteClientResponse {
+            id: JsonRpcLiteId::String(ask_req_id),
+            result: None,
+            error: Some(JsonRpcLiteError::new(
+                error_codes::METHOD_NOT_FOUND,
+                "Client cannot render prompt",
+            )),
+        };
+        let resp = runtime.resolve_client_interaction_response("conn-1", &err_reply);
+        assert!(resp.is_none(), "client error must settle prompt cleanly");
+        let ask_result = tokio::time::timeout(std::time::Duration::from_secs(2), ask_task)
+            .await
+            .expect("ask_user must unblock on client error")
+            .unwrap();
+        assert!(ask_result.is_ok(), "ask skipped cleanly: {ask_result:?}");
+        assert!(!im1.has_pending_ask());
+        assert_eq!(
+            sink1.requests.lock().len(),
+            1,
+            "client error must NOT trigger requestUserInput re-emission"
+        );
+
+        // Retire im1 and install Turn 2 im2 with an active pending approval (XCORE-05).
+        let sink2 = Arc::new(CapturingSink {
+            requests: parking_lot::Mutex::new(Vec::new()),
+        });
+        let im2 = Arc::new(InteractionManager::new(&tid, sink2));
+        let prev = runtime
+            .interaction_managers
+            .insert(tid.clone(), Arc::clone(&im2))
+            .unwrap();
+        runtime.retire_interaction_manager(&tid, prev);
+        live_arc.lock().has_pending_approval = true;
+
+        let dup_reply = runtime.resolve_client_interaction_response("conn-1", &err_reply);
+        assert!(dup_reply.is_none());
+        assert!(
+            live_arc.lock().has_pending_approval,
+            "retired InteractionManager reply must not clear active turn's has_pending_approval"
+        );
+    }
+    /// A `turn/start` request is dropped when its connection goes away. One dropped right
+    /// after the turn claimed the thread must leave a turn that still runs and settles.
+    #[tokio::test]
+    async fn turn_start_dropped_after_acceptance_still_runs_and_frees_the_thread() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        let prompts: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+        let prompts_route = Arc::clone(&prompts);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let prompts = Arc::clone(&prompts_route);
+                async move {
+                    prompts
+                        .lock()
+                        .push(String::from_utf8_lossy(&body).into_owned());
+                    let sse = concat!(
+                        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"}}]}\n\n",
+                        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    ([("content-type", "text/event-stream")], sse)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = base.join("ws");
+        let home = base.join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cowork_root = home.join(".cowork");
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".into(),
+            cowork_root.to_string_lossy().into_owned(),
+        );
+        env.insert("COWORK_DISABLE_RUNTIME".into(), "1".into());
+        env.insert("COWORK_RUNTIME_ALLOW_NETWORK".into(), "0".into());
+        env.insert("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into());
+        env.insert(
+            "NVIDIA_BASE_URL".into(),
+            format!("http://127.0.0.1:{port}/v1"),
+        );
+        env.insert("NVIDIA_API_KEY".into(), "nvapi-mock-test".into());
+        let db = Arc::new(
+            cowork_storage::SessionDb::open(cowork_storage::SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(cowork_storage::ThreadJournal::new(Arc::clone(&db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws.clone(),
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            true,
+            db,
+            journal,
+            None,
+            None,
+            false,
+            64,
+        ));
+        let (thread, _) = runtime
+            .start_or_get_thread(
+                &ws,
+                None,
+                Some("nvidia"),
+                Some("moonshotai/kimi-k2-instruct"),
+                "conn-1",
+            )
+            .await
+            .unwrap();
+        let tid = thread.id;
+        let live = runtime.subscribe("conn-1", &tid).unwrap();
+        let start_params = |cid: &str, text: &str| -> TurnStartParams {
+            serde_json::from_value(json!({
+                "threadId": tid,
+                "clientMessageId": cid,
+                "input": text,
+            }))
+            .unwrap()
+        };
+
+        // Drive the request by hand and drop it at the first pause after the turn owns the thread.
+        let first = start_params("cid-dropped", "first message");
+        {
+            let mut request = Box::pin(runtime.handle_turn_start("conn-1", false, &first));
+            let mut cx = Context::from_waker(Waker::noop());
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Poll::Ready(done) = request.as_mut().poll(&mut cx) {
+                    panic!("turn/start finished before it could be dropped: {done:?}");
+                }
+                if runtime.active_turns.contains_key(&tid) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "turn/start never claimed the thread"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while runtime.active_turns.contains_key(&tid) || live.lock().busy {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the accepted turn never settled after its request was dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            prompts
+                .lock()
+                .iter()
+                .any(|body| body.contains("first message")),
+            "the accepted message never reached the model"
+        );
+
+        let second = start_params("cid-next", "second message");
+        let next = runtime.handle_turn_start("conn-1", false, &second).await;
+        assert!(next.is_ok(), "the thread must accept a new turn: {next:?}");
     }
 }

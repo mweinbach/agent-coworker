@@ -356,14 +356,14 @@ fn projector_assigns_occurrence_ids_and_strips_retry_lineage_when_unsupported() 
 }
 
 #[test]
-fn schema_manifest_exports_all_21_namespaces_and_method_registries() {
+fn schema_manifest_exports_all_17_namespaces_and_method_registries() {
     use cowork_protocol::{
         NOTIFICATION_METHODS, REQUEST_METHODS, RESULT_METHODS, SERVER_REQUEST_METHODS,
         export_websocket_jsonrpc_schema,
     };
     use std::collections::BTreeSet;
 
-    assert_eq!(NAMESPACE_NAMES.len(), 21);
+    assert_eq!(NAMESPACE_NAMES.len(), 17);
     let manifest = export_protocol_schema_manifest();
     assert_eq!(manifest["protocolVersion"], JSONRPC_PROTOCOL_VERSION);
     assert_eq!(
@@ -371,7 +371,7 @@ fn schema_manifest_exports_all_21_namespaces_and_method_registries() {
         WEBSOCKET_PROTOCOL_VERSION
     );
     assert_eq!(manifest["subprotocol"], WEBSOCKET_SUBPROTOCOL);
-    assert_eq!(manifest["namespaces"].as_array().unwrap().len(), 21);
+    assert_eq!(manifest["namespaces"].as_array().unwrap().len(), 17);
 
     let ws_schema = export_websocket_jsonrpc_schema();
     let req_keys: BTreeSet<&str> = ws_schema["properties"]["requests"]["properties"]
@@ -543,5 +543,380 @@ fn provider_capabilities_check_params_contract() {
         manifest["schemas"]
             .get("ProviderCapabilitiesCheckParams")
             .is_some()
+    );
+}
+
+#[test]
+fn typed_notifications_roundtrip_and_export_schemas() {
+    use cowork_protocol::{
+        AlertCode, AlertSeverity, AlertSource, HarnessAlert, SessionBudgetEventType,
+        SessionBudgetNotification, SessionErrorNotification, SessionLogNotification,
+        SessionSteerAcceptedNotification, SessionTodosNotification,
+        WorkspaceFileChangedNotification, WorkspaceListChangedNotification,
+    };
+
+    let alert = HarnessAlert::new(
+        AlertSeverity::Warning,
+        AlertCode::RateLimit,
+        AlertSource::Provider,
+        "Rate limited by upstream provider",
+    )
+    .with_session_id("thr-1")
+    .with_turn_id("turn-1")
+    .with_data(json!({ "retryAfterMs": 1500 }))
+    .with_ts(1_700_000_000);
+    let alert_val = alert.to_json_value();
+    assert_eq!(alert_val["severity"], json!("warning"));
+    assert_eq!(alert_val["code"], json!("rate_limit"));
+    assert_eq!(alert_val["source"], json!("provider"));
+    assert_eq!(alert_val["sessionId"], json!("thr-1"));
+    assert_eq!(alert_val["turnId"], json!("turn-1"));
+    assert_eq!(
+        serde_json::from_value::<HarnessAlert>(alert_val).unwrap(),
+        alert
+    );
+
+    let log = SessionLogNotification::warn("thr-1", "[warn] approval timed out").with_ts(42);
+    let log_val = log.to_json_value();
+    assert_eq!(
+        log_val,
+        json!({
+            "type": "log",
+            "sessionId": "thr-1",
+            "level": "warn",
+            "line": "[warn] approval timed out",
+            "ts": 42
+        })
+    );
+    assert!(log_val.get("message").is_none());
+    assert_eq!(
+        serde_json::from_value::<SessionLogNotification>(log_val).unwrap(),
+        log
+    );
+
+    let warn_budget = SessionBudgetNotification::warning(
+        "thr-1",
+        1.25,
+        1.0,
+        "Session cost reached warning threshold.",
+    );
+    let warn_val = warn_budget.to_json_value();
+    assert_eq!(warn_budget.method_name(), "cowork/session/budgetWarning");
+    assert_eq!(warn_val["type"], json!("budget_warning"));
+    assert_eq!(warn_val["sessionId"], json!("thr-1"));
+    assert_eq!(warn_val["currentCostUsd"], json!(1.25));
+    assert_eq!(warn_val["thresholdUsd"], json!(1.0));
+    assert_eq!(warn_val["severity"], json!("warning"));
+    assert_eq!(
+        serde_json::from_value::<SessionBudgetNotification>(warn_val).unwrap(),
+        warn_budget
+    );
+
+    let exceeded_budget =
+        SessionBudgetNotification::exceeded("thr-1", 2.5, 2.0, "Session cost budget exceeded.");
+    let exceeded_val = exceeded_budget.to_json_value();
+    assert_eq!(
+        exceeded_budget.method_name(),
+        "cowork/session/budgetExceeded"
+    );
+    assert_eq!(exceeded_val["type"], json!("budget_exceeded"));
+    assert_eq!(exceeded_val["severity"], json!("error"));
+    let parsed_legacy_budget: SessionBudgetNotification = serde_json::from_value(json!({
+        "type": "budget_exceeded",
+        "sessionId": "thr-1",
+        "currentCostUsd": 2.5,
+        "thresholdUsd": 2.0,
+        "message": "Budget exceeded"
+    }))
+    .unwrap();
+    assert_eq!(
+        parsed_legacy_budget.event_type,
+        SessionBudgetEventType::BudgetExceeded
+    );
+    assert_eq!(parsed_legacy_budget.severity, None);
+
+    let err = SessionErrorNotification::new("thr-1", "Tool execution failed")
+        .with_code("tool_failure")
+        .with_source("tool")
+        .with_turn_id("turn-2")
+        .with_steer_request_id("steer-1")
+        .with_client_message_id("cm-1")
+        .with_data(json!({ "tool": "bash" }));
+    let err_val = err.to_json_value();
+    assert_eq!(err_val["type"], json!("error"));
+    assert_eq!(err_val["sessionId"], json!("thr-1"));
+    assert_eq!(err_val["steerRequestId"], json!("steer-1"));
+    assert_eq!(err_val["clientMessageId"], json!("cm-1"));
+    assert_eq!(
+        serde_json::from_value::<SessionErrorNotification>(err_val).unwrap(),
+        err
+    );
+
+    let steer = SessionSteerAcceptedNotification::new("thr-1", "turn-1", "Focus on tests")
+        .with_steer_request_id("sr-1")
+        .with_client_message_id("cm-9")
+        .with_queued(true);
+    let steer_val = steer.to_json_value();
+    assert_eq!(
+        steer_val,
+        json!({
+            "type": "steer_accepted",
+            "sessionId": "thr-1",
+            "turnId": "turn-1",
+            "steerRequestId": "sr-1",
+            "clientMessageId": "cm-9",
+            "text": "Focus on tests",
+            "queued": true
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<SessionSteerAcceptedNotification>(steer_val).unwrap(),
+        steer
+    );
+
+    let todos = SessionTodosNotification::new(
+        "thr-1",
+        vec![json!({ "content": "Ship fix", "status": "in_progress" })],
+    );
+    let todos_val = todos.to_json_value();
+    assert_eq!(todos_val["type"], json!("todos"));
+    assert_eq!(todos_val["sessionId"], json!("thr-1"));
+    assert_eq!(
+        serde_json::from_value::<SessionTodosNotification>(todos_val).unwrap(),
+        todos
+    );
+
+    let ws_list = WorkspaceListChangedNotification::new(7);
+    let ws_list_val = ws_list.to_json_value();
+    assert_eq!(ws_list_val, json!({ "revision": 7 }));
+    assert_eq!(
+        serde_json::from_value::<WorkspaceListChangedNotification>(ws_list_val).unwrap(),
+        ws_list
+    );
+
+    let ws_changed = WorkspaceFileChangedNotification::changed(
+        "/tmp/ws",
+        "src/lib.rs",
+        json!({ "modifiedAtMs": 1, "changeTimeMs": 1, "size": 10, "fingerprint": "abc" }),
+    );
+    let ws_changed_val = ws_changed.to_json_value();
+    assert_eq!(ws_changed_val["kind"], json!("changed"));
+    assert_eq!(
+        serde_json::from_value::<WorkspaceFileChangedNotification>(ws_changed_val).unwrap(),
+        ws_changed
+    );
+
+    let ws_deleted = WorkspaceFileChangedNotification::deleted("/tmp/ws", "src/old.rs");
+    let ws_deleted_val = ws_deleted.to_json_value();
+    assert_eq!(
+        ws_deleted_val,
+        json!({
+            "cwd": "/tmp/ws",
+            "kind": "deleted",
+            "path": "src/old.rs",
+            "version": null
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<WorkspaceFileChangedNotification>(ws_deleted_val).unwrap(),
+        ws_deleted
+    );
+
+    let manifest = export_protocol_schema_manifest();
+    let schemas = manifest["schemas"].as_object().unwrap();
+    for name in [
+        "AlertSeverity",
+        "AlertCode",
+        "AlertSource",
+        "HarnessAlert",
+        "SessionBudgetEventType",
+        "SessionLogNotification",
+        "SessionBudgetNotification",
+        "SessionErrorNotification",
+        "SessionSteerAcceptedNotification",
+        "SessionTodosNotification",
+        "WorkspaceListChangedNotification",
+        "WorkspaceFileChangedNotification",
+    ] {
+        assert!(
+            schemas.contains_key(name),
+            "missing {name} in protocol schema manifest"
+        );
+    }
+}
+
+#[test]
+fn canonical_ws_schema_required_matches_properties_and_methods() {
+    let schema = cowork_protocol::export_websocket_jsonrpc_schema();
+    for (section, expected) in [
+        ("requests", cowork_protocol::REQUEST_METHODS),
+        ("results", cowork_protocol::RESULT_METHODS),
+        ("notifications", cowork_protocol::NOTIFICATION_METHODS),
+        ("serverRequests", cowork_protocol::SERVER_REQUEST_METHODS),
+    ] {
+        let sub = schema["properties"][section]
+            .as_object()
+            .expect("section object");
+        let props: std::collections::BTreeSet<&str> = sub["properties"]
+            .as_object()
+            .expect("properties object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let req: std::collections::BTreeSet<&str> = sub["required"]
+            .as_array()
+            .expect("required array")
+            .iter()
+            .map(|v| v.as_str().expect("required key string"))
+            .collect();
+        let exp: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
+        assert_eq!(props, req, "{section}: required must equal properties");
+        assert_eq!(props, exp, "{section}: properties must equal methods.rs");
+    }
+}
+
+#[test]
+fn envelope_rejects_lossy_float_ids_and_dual_result_error_responses() {
+    // 2^63 as f64 previously saturated to i64::MAX
+    let saturated = parse_client_message(r#"{"id":9223372036854775808.0,"method":"ping"}"#);
+    assert_eq!(
+        saturated.unwrap_err().error.code,
+        error_codes::INVALID_REQUEST
+    );
+
+    // 2^53 as f64 is lossy and must be rejected
+    let at_2_53 = parse_client_message(r#"{"id":9007199254740992.0,"method":"ping"}"#);
+    assert_eq!(
+        at_2_53.unwrap_err().error.code,
+        error_codes::INVALID_REQUEST
+    );
+
+    // -2^53 as f64 is lossy and must be rejected
+    let neg_2_53 = parse_client_message(r#"{"id":-9007199254740992.0,"method":"ping"}"#);
+    assert_eq!(
+        neg_2_53.unwrap_err().error.code,
+        error_codes::INVALID_REQUEST
+    );
+
+    // Exact safe float integer and exact i64 integer still succeed
+    let safe_float = parse_client_message(r#"{"id":1000000000000.0,"method":"ping"}"#).unwrap();
+    assert_eq!(
+        safe_float,
+        JsonRpcLiteClientMessage::Request(JsonRpcLiteRequest {
+            id: JsonRpcLiteId::Number(1_000_000_000_000),
+            method: "ping".into(),
+            params: None,
+        })
+    );
+    let exact_i64 = parse_client_message(r#"{"id":9223372036854775807,"method":"ping"}"#).unwrap();
+    assert!(matches!(
+        exact_i64,
+        JsonRpcLiteClientMessage::Request(r) if r.id == JsonRpcLiteId::Number(i64::MAX)
+    ));
+
+    // ClientResponse carrying both result and error must be rejected
+    let both = parse_client_message(
+        r#"{"id":"req-1","result":{"ok":true},"error":{"code":-32000,"message":"boom"}}"#,
+    );
+    assert_eq!(both.unwrap_err().error.code, error_codes::INVALID_REQUEST);
+}
+
+#[test]
+fn thread_list_rejects_zero_limit_and_section_upsert_rejects_oversized_position() {
+    let zero_limit = serde_json::from_value::<cowork_protocol::ThreadListParams>(json!({
+        "limit": 0
+    }));
+    assert!(zero_limit.is_err(), "thread/list must reject limit: 0");
+
+    let valid_limit = serde_json::from_value::<cowork_protocol::ThreadListParams>(json!({
+        "limit": 1
+    }))
+    .unwrap();
+    assert_eq!(valid_limit.limit, Some(1));
+
+    let bad_pos = serde_json::from_value::<cowork_protocol::ThreadSectionUpsertParams>(json!({
+        "projectId": "p1",
+        "sectionId": "s1",
+        "name": "Later",
+        "position": 9_223_372_036_854_775_808u64
+    }));
+    assert!(bad_pos.is_err(), "position >= 2^63 must be rejected");
+
+    let over_max_safe =
+        serde_json::from_value::<cowork_protocol::ThreadSectionUpsertParams>(json!({
+            "projectId": "p1",
+            "sectionId": "s1",
+            "name": "Later",
+            "position": 9_007_199_254_740_992u64
+        }));
+    assert!(
+        over_max_safe.is_err(),
+        "position > MAX_SAFE_INTEGER must be rejected"
+    );
+
+    let ok_pos = serde_json::from_value::<cowork_protocol::ThreadSectionUpsertParams>(json!({
+        "projectId": "p1",
+        "sectionId": "s1",
+        "name": "Later",
+        "position": 9_007_199_254_740_991u64
+    }))
+    .unwrap();
+    assert_eq!(ok_pos.position, Some(9_007_199_254_740_991));
+}
+
+#[test]
+fn methods_registry_doc_comments_do_not_hardcode_counts() {
+    let methods_rs = include_str!("../src/methods.rs");
+    for (idx, line) in methods_rs.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("/// All ") {
+            let starts_with_digit = rest.chars().next().is_some_and(|c| c.is_ascii_digit());
+            assert!(
+                !starts_with_digit,
+                "methods.rs:{} hardcodes a method count (`{trimmed}`), which rots whenever methods change",
+                idx + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn schemars_min_length_fields_have_serde_deserializer() {
+    let schemas_rs = include_str!("../src/schemas.rs");
+    let lines: Vec<&str> = schemas_rs.lines().collect();
+    let mut violations = Vec::new();
+    let mut attr_start: Option<usize> = None;
+    let mut paren_depth: i32 = 0;
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if paren_depth > 0 || trimmed.starts_with("#[") {
+            if attr_start.is_none() {
+                attr_start = Some(idx);
+            }
+            for ch in trimmed.chars() {
+                match ch {
+                    '(' | '[' => paren_depth += 1,
+                    ')' | ']' => paren_depth = (paren_depth - 1).max(0),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with("pub ")
+            && let Some(start) = attr_start
+        {
+            let attrs = lines[start..idx].join("\n");
+            if attrs.contains("length(min =") && !attrs.contains("deserialize_with") {
+                violations.push(format!("schemas.rs:{}: {}", idx + 1, trimmed));
+            }
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with("//") {
+            attr_start = None;
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "schemars `length(min = ...)` only affects JSON Schema; add `#[serde(deserialize_with = ...)]` so Rust enforces non-empty strings too:\n{}",
+        violations.join("\n")
     );
 }

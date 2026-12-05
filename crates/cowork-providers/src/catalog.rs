@@ -32,14 +32,20 @@ use crate::sse::build_http_client;
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 10_000;
 
+/// Masks a secret for display: `abcd...wxyz` for 20+ chars (at least 12 stay hidden),
+/// `****...yz` for 12-19 chars, and a fixed `****` below that.
 pub fn mask_api_key(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 8 {
-        return "*".repeat(chars.len().max(4));
+    if chars.len() >= 20 {
+        let first4: String = chars[..4].iter().collect();
+        let last4: String = chars[chars.len() - 4..].iter().collect();
+        return format!("{first4}...{last4}");
     }
-    let first4: String = chars[..4].iter().collect();
-    let last4: String = chars[chars.len() - 4..].iter().collect();
-    format!("{first4}...{last4}")
+    if chars.len() >= 12 {
+        let last2: String = chars[chars.len() - 2..].iter().collect();
+        return format!("****...{last2}");
+    }
+    "****".to_owned()
 }
 
 /// User-facing provider name (`displayName` in `config/providers.json`).
@@ -253,35 +259,20 @@ pub fn lmstudio_catalog_endpoint(
     endpoint
 }
 
+/// The layered registry models of `provider` (curated `config/models` overlays first, then
+/// models.dev-only models; `cowork_config::load_bundled_models_for`).
 fn load_builtin_models_for(built_in_dir: &Path, provider: ProviderName) -> Vec<SupportedModel> {
-    let dir = built_in_dir
-        .join("config")
-        .join("models")
-        .join(provider.as_str());
-    let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(raw) = std::fs::read_to_string(&p)
-                && let Ok(m) = serde_json::from_str::<SupportedModel>(&raw)
-            {
-                out.push(m);
-            }
-        }
-    }
-    out.sort_by(|a, b| {
-        b.is_default
-            .cmp(&a.is_default)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let mut out = cowork_config::load_bundled_models_for(built_in_dir, provider);
     if out.is_empty() && provider != ProviderName::Lmstudio {
-        let reg = ModelRegistry::load_from_builtin_dir(built_in_dir);
+        let reg = ModelRegistry::shared(built_in_dir);
         out.push(reg.default_for(provider));
     }
     out
+}
+
+/// models.dev's one-line description of a discovered model.
+fn models_dev_description(provider: ProviderName, model_id: &str) -> Option<String> {
+    cowork_config::models_dev::model_capabilities(provider, model_id).and_then(|c| c.description)
 }
 
 fn model_deny_regex() -> &'static Regex {
@@ -297,6 +288,7 @@ fn model_deny_regex() -> &'static Regex {
 fn is_openai_reasoning_id(model_id: &str) -> bool {
     let lower = model_id.trim().to_ascii_lowercase();
     lower.starts_with("gpt-5")
+        || lower.starts_with("gpt-6")
         || lower == "o1"
         || lower == "o3"
         || lower == "o4"
@@ -308,24 +300,112 @@ fn is_openai_reasoning_id(model_id: &str) -> bool {
         || lower.starts_with("o4.")
 }
 
+fn claude_reasoning_for_model(
+    provider: ProviderName,
+    model_id: &str,
+) -> Option<ProviderCatalogReasoning> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if !lower.contains("claude") {
+        return None;
+    }
+    // models.dev ladder first (toggle -> `none`, budget-only -> low/medium/high).
+    if let Some(ladder) = cowork_config::models_dev::model_capabilities(provider, model_id)
+        .and_then(|caps| caps.supported_reasoning_efforts)
+        .filter(|ladder| !ladder.is_empty())
+    {
+        let default_effort = if ladder.iter().any(|e| e == "high") {
+            "high".to_string()
+        } else {
+            ladder
+                .iter()
+                .rev()
+                .find(|e| *e != "none")
+                .cloned()
+                .unwrap_or_else(|| ladder[0].clone())
+        };
+        return Some(ProviderCatalogReasoning {
+            default_effort,
+            available_efforts: ladder,
+        });
+    }
+    let adaptive = lower.contains("claude-opus-4-6")
+        || lower.contains("claude-sonnet-4-6")
+        || lower.contains("claude-opus-4-7")
+        || lower.contains("claude-sonnet-4-7")
+        || lower.contains("claude-opus-4-8")
+        || lower.contains("claude-sonnet-4-8")
+        || lower.contains("claude-opus-5")
+        || lower.contains("claude-sonnet-5")
+        || lower.contains("claude-fable-5");
+    if adaptive {
+        return Some(ProviderCatalogReasoning {
+            default_effort: "high".to_string(),
+            available_efforts: vec![
+                "none".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "max".to_string(),
+            ],
+        });
+    }
+    let budgeted = lower.contains("claude-3-7-sonnet")
+        || lower.contains("claude-opus-4")
+        || lower.contains("claude-sonnet-4")
+        || lower.contains("claude-haiku-4-5");
+    if budgeted {
+        return Some(ProviderCatalogReasoning {
+            default_effort: "high".to_string(),
+            available_efforts: vec![
+                "none".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+            ],
+        });
+    }
+    None
+}
+
 fn google_reasoning_for_model(model_id: &str) -> ProviderCatalogReasoning {
     let lower = model_id.to_ascii_lowercase();
-    let efforts = if lower.contains("flash-lite") || lower.contains("flash") {
-        vec![
-            "dynamic".to_string(),
-            "minimal".to_string(),
-            "low".to_string(),
-            "medium".to_string(),
-            "high".to_string(),
-        ]
+    let mut efforts = vec!["dynamic".to_string()];
+    // models.dev thinking levels first; the hardcoded ladders below cover unlisted ids.
+    if let Some(levels) =
+        cowork_config::models_dev::model_capabilities(ProviderName::Google, model_id)
+            .map(|caps| caps.effort_values)
+            .filter(|levels| !levels.is_empty())
+    {
+        efforts.extend(levels.into_iter().filter(|l| l != "none"));
+        return ProviderCatalogReasoning {
+            default_effort: "dynamic".into(),
+            available_efforts: efforts,
+        };
+    }
+    if matches!(lower.as_str(), "gemini-4-neon" | "gemini-4-hydrogen") {
+        efforts.extend(
+            ["low", "medium", "high", "xhigh"]
+                .into_iter()
+                .map(str::to_string),
+        );
+    } else if matches!(
+        lower.as_str(),
+        "gemini-4-carbon" | "gemini-4-argon" | "gemini-3.8-flash"
+    ) {
+        efforts.extend(["low", "medium", "high"].into_iter().map(str::to_string));
+    } else if lower.contains("flash-lite-image") {
+        efforts.extend(["minimal", "high"].into_iter().map(str::to_string));
+    } else if lower == "gemini-3-pro-preview" {
+        efforts.extend(["low", "high"].into_iter().map(str::to_string));
+    } else if lower.contains("flash-lite") || lower.contains("flash") {
+        efforts.extend(
+            ["minimal", "low", "medium", "high"]
+                .into_iter()
+                .map(str::to_string),
+        );
     } else {
-        vec![
-            "dynamic".to_string(),
-            "low".to_string(),
-            "medium".to_string(),
-            "high".to_string(),
-        ]
-    };
+        efforts.extend(["low", "medium", "high"].into_iter().map(str::to_string));
+    }
     ProviderCatalogReasoning {
         default_effort: "dynamic".into(),
         available_efforts: efforts,
@@ -340,6 +420,7 @@ fn static_reasoning_for_supported(model: &SupportedModel) -> Option<ProviderCata
     let default_effort = model
         .provider_options_defaults
         .get("reasoningEffort")
+        .or_else(|| model.provider_options_defaults.get("effort"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -350,12 +431,30 @@ fn static_reasoning_for_supported(model: &SupportedModel) -> Option<ProviderCata
         .clone()
         .filter(|v| !v.is_empty())
         .or_else(|| {
+            if matches!(
+                model.provider,
+                ProviderName::Anthropic | ProviderName::Bedrock
+            ) {
+                return claude_reasoning_for_model(model.provider, &model.id)
+                    .map(|r| r.available_efforts);
+            }
             default_effort
                 .as_ref()
                 .map(|_| vec!["low".to_string(), "medium".to_string(), "high".to_string()])
         })?;
 
-    let default = default_effort.unwrap_or_else(|| available[0].clone());
+    let default = default_effort.unwrap_or_else(|| {
+        if matches!(
+            model.provider,
+            ProviderName::Anthropic | ProviderName::Bedrock
+        ) {
+            claude_reasoning_for_model(model.provider, &model.id)
+                .map(|r| r.default_effort)
+                .unwrap_or_else(|| available[0].clone())
+        } else {
+            available[0].clone()
+        }
+    });
     let mut deduped = Vec::new();
     for item in available {
         if !deduped.contains(&item) {
@@ -371,8 +470,11 @@ fn static_reasoning_for_supported(model: &SupportedModel) -> Option<ProviderCata
     })
 }
 
-fn static_catalog_entry(built_in_dir: &Path, provider: ProviderName) -> ProviderCatalogEntry {
-    let supported = load_builtin_models_for(built_in_dir, provider);
+fn static_catalog_entry(provider: ProviderName, all: &[SupportedModel]) -> ProviderCatalogEntry {
+    // Without live discovery the catalog lists the curated overlays plus the models.dev
+    // successors enabled by default (`default_enabled_model_ids`), not every models.dev model.
+    let enabled = cowork_config::default_enabled_model_ids(all);
+    let supported: Vec<&SupportedModel> = all.iter().filter(|m| enabled.contains(&m.id)).collect();
     let default_model = if provider.is_runtime_discovery_provider() {
         String::new()
     } else {
@@ -386,13 +488,13 @@ fn static_catalog_entry(built_in_dir: &Path, provider: ProviderName) -> Provider
     let models = supported
         .into_iter()
         .map(|m| {
-            let reasoning = static_reasoning_for_supported(&m);
+            let reasoning = static_reasoning_for_supported(m);
             ProviderCatalogModelEntry {
-                id: m.id,
+                id: m.id.clone(),
                 model: None,
-                display_name: m.display_name,
+                display_name: m.display_name.clone(),
                 description: None,
-                knowledge_cutoff: m.knowledge_cutoff,
+                knowledge_cutoff: m.knowledge_cutoff.clone(),
                 supports_image_input: m.supports_image_input,
                 reasoning,
                 runtime_options: None,
@@ -401,7 +503,6 @@ fn static_catalog_entry(built_in_dir: &Path, provider: ProviderName) -> Provider
             }
         })
         .collect();
-
     ProviderCatalogEntry {
         id: provider,
         name: provider_display_label(provider).to_string(),
@@ -523,13 +624,12 @@ fn extract_records_from_payload(payload: &Value) -> Vec<Map<String, Value>> {
 
 async fn discover_api_models_http(
     client: &reqwest::Client,
-    built_in_dir: &Path,
+    supported: &[SupportedModel],
     provider: ProviderName,
     api_key: Option<&str>,
     base_url_override: Option<&str>,
     timeout: Duration,
 ) -> Result<ModelDiscoveryResult, String> {
-    let supported = load_builtin_models_for(built_in_dir, provider);
     let supported_by_id: HashMap<String, SupportedModel> = supported
         .iter()
         .cloned()
@@ -544,7 +644,17 @@ async fn discover_api_models_http(
     if provider == ProviderName::Google {
         let key =
             api_key.ok_or_else(|| "Google API key unavailable for model discovery.".to_string())?;
-        let endpoint = base_url_override.unwrap_or_else(|| default_discovery_base_url(provider));
+        let raw_endpoint = base_url_override
+            .unwrap_or_else(|| default_discovery_base_url(provider))
+            .trim()
+            .trim_end_matches('/');
+        let endpoint = if raw_endpoint.ends_with("/models") {
+            raw_endpoint.to_string()
+        } else if raw_endpoint.ends_with("/v1beta") || raw_endpoint.ends_with("/v1") {
+            format!("{raw_endpoint}/models")
+        } else {
+            format!("{raw_endpoint}/v1beta/models")
+        };
         let url = format!("{endpoint}?pageSize=1000");
         let resp = client
             .get(&url)
@@ -622,51 +732,96 @@ async fn discover_api_models_http(
     if provider == ProviderName::Anthropic {
         let key = api_key
             .ok_or_else(|| "Anthropic API key unavailable for model discovery.".to_string())?;
-        let endpoint = base_url_override.unwrap_or_else(|| default_discovery_base_url(provider));
-        let url = format!("{endpoint}?limit=100");
-        let resp = client
-            .get(&url)
-            .header(ACCEPT, "application/json")
-            .header("anthropic-version", "2023-06-01")
-            .header("x-api-key", key)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("anthropic model list failed: {}", resp.status()));
-        }
-        let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let raw_endpoint = base_url_override
+            .unwrap_or_else(|| default_discovery_base_url(provider))
+            .trim()
+            .trim_end_matches('/');
+        let endpoint = if raw_endpoint.ends_with("/models") {
+            raw_endpoint.to_string()
+        } else if raw_endpoint.ends_with("/v1") {
+            format!("{raw_endpoint}/models")
+        } else {
+            format!("{raw_endpoint}/v1/models")
+        };
+        let is_oauth = key.contains("sk-ant-oat");
         let mut models = Vec::new();
-        for rec in extract_records_from_payload(&payload) {
-            let Some(model_id) = rec.get("id").and_then(Value::as_str) else {
-                continue;
+        let mut after_id: Option<String> = None;
+        for _ in 0..10 {
+            let url = match &after_id {
+                Some(cursor) => format!(
+                    "{endpoint}?limit=100&after_id={}",
+                    url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>()
+                ),
+                None => format!("{endpoint}?limit=100"),
             };
-            if !model_id.to_ascii_lowercase().starts_with("claude-") {
-                continue;
+            let mut req = client
+                .get(&url)
+                .header(ACCEPT, "application/json")
+                .header("anthropic-version", "2023-06-01")
+                .timeout(timeout);
+            if is_oauth {
+                req = req
+                    .header(AUTHORIZATION, format!("Bearer {key}"))
+                    .header("anthropic-beta", "oauth-2025-04-20");
+            } else {
+                req = req.header("x-api-key", key);
             }
-            let sup = supported_by_id.get(model_id);
-            models.push(CachedModelDiscoveryModel {
-                id: model_id.to_string(),
-                model: None,
-                display_name: rec
-                    .get("display_name")
-                    .or_else(|| rec.get("displayName"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .or_else(|| sup.map(|s| s.display_name.clone()))
-                    .unwrap_or_else(|| humanize_model_id(model_id)),
-                description: None,
-                knowledge_cutoff: sup.map(|s| s.knowledge_cutoff.clone()),
-                supports_image_input: Some(sup.map(|s| s.supports_image_input).unwrap_or(false)),
-                is_default: (static_default_id.as_deref() == Some(model_id)).then_some(true),
-                reasoning: None,
-                runtime_options: Some(Map::from_iter([(
-                    "source".to_string(),
-                    Value::String("models-api".to_string()),
-                )])),
-                runtime_overrides: None,
-            });
+            let resp = req.send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("anthropic model list failed: {}", resp.status()));
+            }
+            let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
+            for rec in extract_records_from_payload(&payload) {
+                let Some(model_id) = rec.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !model_id.to_ascii_lowercase().starts_with("claude-") {
+                    continue;
+                }
+                let sup = supported_by_id.get(model_id);
+                let reasoning = sup
+                    .and_then(static_reasoning_for_supported)
+                    .or_else(|| claude_reasoning_for_model(provider, model_id))
+                    .map(|r| CachedModelReasoning {
+                        default_effort: Some(r.default_effort),
+                        available_efforts: Some(r.available_efforts),
+                    });
+                models.push(CachedModelDiscoveryModel {
+                    id: model_id.to_string(),
+                    model: None,
+                    display_name: rec
+                        .get("display_name")
+                        .or_else(|| rec.get("displayName"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| sup.map(|s| s.display_name.clone()))
+                        .unwrap_or_else(|| humanize_model_id(model_id)),
+                    description: models_dev_description(provider, model_id),
+                    knowledge_cutoff: sup.map(|s| s.knowledge_cutoff.clone()),
+                    supports_image_input: Some(sup.map(|s| s.supports_image_input).unwrap_or(true)),
+                    is_default: (static_default_id.as_deref() == Some(model_id)).then_some(true),
+                    reasoning,
+                    runtime_options: Some(Map::from_iter([(
+                        "source".to_string(),
+                        Value::String("models-api".to_string()),
+                    )])),
+                    runtime_overrides: None,
+                });
+            }
+            let has_more = payload
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let next_cursor = payload
+                .get("last_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if !has_more || next_cursor.is_none() || next_cursor == after_id {
+                break;
+            }
+            after_id = next_cursor;
         }
         return Ok(ModelDiscoveryResult {
             provider,
@@ -767,6 +922,10 @@ async fn discover_api_models_http(
                 || lower_id.contains("vl")
                 || lower_id.contains("multimodal")
                 || lower_id.contains("omni")
+                || (provider == ProviderName::Openai
+                    && (lower_id.starts_with("gpt-5")
+                        || lower_id.starts_with("gpt-6")
+                        || lower_id.starts_with("gpt-4o")))
         });
 
         models.push(CachedModelDiscoveryModel {
@@ -784,7 +943,8 @@ async fn discover_api_models_http(
             description: rec
                 .get("description")
                 .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+                .map(ToOwned::to_owned)
+                .or_else(|| models_dev_description(provider, model_id)),
             knowledge_cutoff: sup.map(|s| s.knowledge_cutoff.clone()),
             supports_image_input: Some(vision),
             is_default: (static_default_id.as_deref() == Some(model_id)).then_some(true),
@@ -893,29 +1053,66 @@ async fn discover_lmstudio_models_read_only(
         raw_ids.push(id.to_string());
     }
 
-    // Prefer already-loaded ornith model on local host when present, else first LLM
+    // Best-effort enrich with native `/api/v1/models` capabilities (vision + loaded instances).
+    struct LmStudioNativeMeta {
+        display_name: Option<String>,
+        description: Option<String>,
+        vision: Option<bool>,
+        loaded: bool,
+    }
+    let native_meta: HashMap<String, LmStudioNativeMeta> = {
+        let ctl = LmStudioControlClient::new(lm_opts);
+        match ctl.list_native_models().await {
+            Ok(native) => native
+                .into_iter()
+                .map(|m| {
+                    let loaded = !m.loaded_instances.is_empty();
+                    (
+                        m.key,
+                        LmStudioNativeMeta {
+                            display_name: m.display_name,
+                            description: m.description,
+                            vision: m.vision,
+                            loaded,
+                        },
+                    )
+                })
+                .collect(),
+            Err(_) => HashMap::new(),
+        }
+    };
+
     let default_id = raw_ids
         .iter()
-        .find(|id| id.contains("ornith-1.5-122b-uncensored"))
+        .find(|id| native_meta.get(*id).is_some_and(|meta| meta.loaded))
         .or_else(|| raw_ids.first())
         .cloned();
 
     let models = raw_ids
         .into_iter()
-        .map(|id| CachedModelDiscoveryModel {
-            id: id.clone(),
-            model: None,
-            display_name: id.clone(),
-            description: None,
-            knowledge_cutoff: Some("Unknown".into()),
-            supports_image_input: Some(false),
-            is_default: (default_id.as_deref() == Some(id.as_str())).then_some(true),
-            reasoning: None,
-            runtime_options: Some(Map::from_iter([(
-                "source".into(),
-                Value::String("local-http".into()),
-            )])),
-            runtime_overrides: None,
+        .map(|id| {
+            let meta = native_meta.get(&id);
+            let display_name = meta
+                .and_then(|m| m.display_name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| id.clone());
+            let description = meta.and_then(|m| m.description.clone());
+            let supports_image_input = meta.and_then(|m| m.vision).unwrap_or(false);
+            CachedModelDiscoveryModel {
+                id: id.clone(),
+                model: None,
+                display_name,
+                description,
+                knowledge_cutoff: Some("Unknown".into()),
+                supports_image_input: Some(supports_image_input),
+                is_default: (default_id.as_deref() == Some(id.as_str())).then_some(true),
+                reasoning: None,
+                runtime_options: Some(Map::from_iter([(
+                    "source".into(),
+                    Value::String("local-http".into()),
+                )])),
+                runtime_overrides: None,
+            }
         })
         .collect();
 
@@ -941,13 +1138,12 @@ fn cache_to_discovery(cache: &ModelDiscoveryCacheFile) -> ModelDiscoveryResult {
 }
 
 fn catalog_entry_from_discovery(
-    built_in_dir: &Path,
+    supported: &[SupportedModel],
     provider: ProviderName,
     discovery: &ModelDiscoveryResult,
     state: Option<String>,
     message: Option<String>,
 ) -> ProviderCatalogEntry {
-    let supported = load_builtin_models_for(built_in_dir, provider);
     let supported_by_id: HashMap<String, SupportedModel> = supported
         .iter()
         .cloned()
@@ -1064,14 +1260,15 @@ fn is_curated_aggregator(provider: ProviderName) -> bool {
 }
 
 fn merge_custom_models_and_preferences(
-    built_in_dir: &Path,
+    supported: &[SupportedModel],
     mut entry: ProviderCatalogEntry,
     custom_models: Option<&Vec<CustomModelEntry>>,
     preferences: Option<&Vec<ModelPreferenceEntry>>,
 ) -> ProviderCatalogEntry {
     let provider = entry.id;
-    let supported = load_builtin_models_for(built_in_dir, provider);
-    let supported_ids: HashSet<String> = supported.iter().map(|m| m.id.clone()).collect();
+    // Curated overlays and their models.dev successors are enabled by default; other
+    // models.dev-only models are listed (when discovered) but start disabled.
+    let supported_ids: HashSet<String> = cowork_config::default_enabled_model_ids(supported);
     let static_default_id = supported
         .iter()
         .find(|m| m.is_default)
@@ -1103,8 +1300,22 @@ fn merge_custom_models_and_preferences(
                 if matches!(provider, ProviderName::Openai) && is_openai_reasoning_id(&cm.id) {
                     Some(ProviderCatalogReasoning {
                         default_effort: "high".into(),
-                        available_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                        available_efforts: vec![
+                            "none".into(),
+                            "minimal".into(),
+                            "low".into(),
+                            "medium".into(),
+                            "high".into(),
+                            "xhigh".into(),
+                        ],
                     })
+                } else if matches!(provider, ProviderName::Anthropic | ProviderName::Bedrock) {
+                    claude_reasoning_for_model(provider, &cm.id)
+                } else if provider == ProviderName::Google
+                    && (cm.id.to_ascii_lowercase().starts_with("gemini-3")
+                        || cm.id.to_ascii_lowercase().starts_with("gemini-4"))
+                {
+                    Some(google_reasoning_for_model(&cm.id))
                 } else {
                     None
                 };
@@ -1149,11 +1360,8 @@ fn merge_custom_models_and_preferences(
 
     let is_default_enabled = |model_id: &str| -> bool {
         discovery_authoritative
-            || (if use_curated {
-                is_curated_open_model_default(model_id)
-            } else {
-                supported_ids.contains(model_id)
-            })
+            || supported_ids.contains(model_id)
+            || (use_curated && is_curated_open_model_default(model_id))
             || custom_ids.contains(model_id)
     };
 
@@ -1219,6 +1427,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
     let mut connected = Vec::new();
 
     for provider in ProviderName::ALL {
+        let builtin_models = load_builtin_models_for(built_in_dir, provider);
         let (raw_entry, is_connected) = match provider {
             ProviderName::Lmstudio => {
                 let lm_opts = lmstudio_catalog_endpoint(opts, &store);
@@ -1254,7 +1463,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                         });
                         (
                             catalog_entry_from_discovery(
-                                built_in_dir,
+                                &builtin_models,
                                 provider,
                                 &disc,
                                 Some(st.into()),
@@ -1268,7 +1477,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             let disc = cache_to_discovery(&c);
                             (
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &disc,
                                     Some("unreachable".into()),
@@ -1296,7 +1505,17 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                 }
             }
             ProviderName::Bedrock => {
-                let auth_opt = resolve_bedrock_auth_config(&opts.homedir, &opts.env, Some(&store));
+                let auth_opt = {
+                    let homedir = opts.homedir.clone();
+                    let env = opts.env.clone();
+                    let store_c = store.clone();
+                    tokio::task::spawn_blocking(move || {
+                        resolve_bedrock_auth_config(&homedir, &env, Some(&store_c))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
                 let is_conn = auth_opt.is_some();
                 if let Some(auth) = auth_opt {
                     let scope = compute_bedrock_auth_fingerprint(&auth);
@@ -1308,7 +1527,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                         let disc = cache_to_discovery(c);
                         (
                             catalog_entry_from_discovery(
-                                built_in_dir,
+                                &builtin_models,
                                 provider,
                                 &disc,
                                 Some("ready".into()),
@@ -1320,7 +1539,8 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                         let base_ov = opts
                             .base_url_overrides
                             .get(&ProviderName::Bedrock)
-                            .map(String::as_str);
+                            .map(String::as_str)
+                            .filter(|u| !u.to_ascii_lowercase().contains("bedrock-runtime."));
                         match discover_bedrock_models(&client, &auth, base_ov).await {
                             Ok(models) => {
                                 let disc = ModelDiscoveryResult {
@@ -1349,7 +1569,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                 };
                                 (
                                     catalog_entry_from_discovery(
-                                        built_in_dir,
+                                        &builtin_models,
                                         provider,
                                         &final_disc,
                                         Some(st.into()),
@@ -1363,7 +1583,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                     let disc = cache_to_discovery(&c);
                                     (
                                         catalog_entry_from_discovery(
-                                            built_in_dir,
+                                            &builtin_models,
                                             provider,
                                             &disc,
                                             Some("unreachable".into()),
@@ -1375,7 +1595,8 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                         true,
                                     )
                                 } else {
-                                    let mut fallback = static_catalog_entry(built_in_dir, provider);
+                                    let mut fallback =
+                                        static_catalog_entry(provider, &builtin_models);
                                     fallback.state = Some("unreachable".into());
                                     fallback.message = Some(format!(
                                         "Bedrock model discovery failed: {}",
@@ -1389,7 +1610,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                         let disc = cache_to_discovery(&c);
                         (
                             catalog_entry_from_discovery(
-                                built_in_dir,
+                                &builtin_models,
                                 provider,
                                 &disc,
                                 Some("ready".into()),
@@ -1398,12 +1619,12 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             true,
                         )
                     } else {
-                        let mut static_e = static_catalog_entry(built_in_dir, provider);
+                        let mut static_e = static_catalog_entry(provider, &builtin_models);
                         static_e.state = Some("ready".into());
                         (static_e, true)
                     }
                 } else {
-                    (static_catalog_entry(built_in_dir, provider), is_conn)
+                    (static_catalog_entry(provider, &builtin_models), is_conn)
                 }
             }
             ProviderName::CodexCli => {
@@ -1422,13 +1643,13 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                     || (has_codex_override && opts.refresh);
 
                 let entry = if !should_use_live {
-                    static_catalog_entry(built_in_dir, provider)
+                    static_catalog_entry(provider, &builtin_models)
                 } else if !is_conn && !has_codex_override {
                     let c = cached.expect("checked cached.is_some()");
                     let disc = cache_to_discovery(&c);
                     let stale = !cached_fresh || opts.refresh;
                     catalog_entry_from_discovery(
-                        built_in_dir,
+                        &builtin_models,
                         provider,
                         &disc,
                         Some(if stale { "unreachable" } else { "ready" }.into()),
@@ -1445,7 +1666,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                 {
                     let disc = cache_to_discovery(c);
                     catalog_entry_from_discovery(
-                        built_in_dir,
+                        &builtin_models,
                         provider,
                         &disc,
                         Some(
@@ -1506,7 +1727,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             {
                                 let c_disc = cache_to_discovery(c);
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &c_disc,
                                     Some("unreachable".into()),
@@ -1533,7 +1754,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                     "ready"
                                 };
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &final_disc,
                                     Some(st.into()),
@@ -1545,7 +1766,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             if let Some(c) = cached {
                                 let c_disc = cache_to_discovery(&c);
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &c_disc,
                                     Some("unreachable".into()),
@@ -1555,7 +1776,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                     )),
                                 )
                             } else {
-                                let mut se = static_catalog_entry(built_in_dir, provider);
+                                let mut se = static_catalog_entry(provider, &builtin_models);
                                 se.state = Some("unreachable".into());
                                 se.message =
                                     Some(format!("Codex model discovery failed: {err_msg}"));
@@ -1574,22 +1795,20 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                     });
                 let cached = read_model_discovery_cache(&paths, provider, None).await;
                 let cached_fresh = is_model_discovery_cache_fresh(cached.as_ref(), None);
-                let is_public = matches!(
-                    provider,
-                    ProviderName::OpencodeGo | ProviderName::OpencodeZen
-                );
+                let is_public =
+                    ProviderQuirks::for_provider(provider).is_some_and(|q| q.is_public_catalog);
                 let should_use_live = cached.is_some()
                     || (api_key.is_some() && opts.refresh)
                     || (is_public && opts.refresh);
 
                 let entry = if !should_use_live {
-                    static_catalog_entry(built_in_dir, provider)
+                    static_catalog_entry(provider, &builtin_models)
                 } else if api_key.is_none() && !is_public {
                     let c = cached.expect("checked cached.is_some()");
                     let disc = cache_to_discovery(&c);
                     let stale = !cached_fresh || opts.refresh;
                     catalog_entry_from_discovery(
-                        built_in_dir,
+                        &builtin_models,
                         provider,
                         &disc,
                         Some(if stale { "unreachable" } else { "ready" }.into()),
@@ -1607,7 +1826,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                 {
                     let disc = cache_to_discovery(c);
                     catalog_entry_from_discovery(
-                        built_in_dir,
+                        &builtin_models,
                         provider,
                         &disc,
                         Some(
@@ -1624,7 +1843,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                     let base_ov = opts.base_url_overrides.get(&provider).map(String::as_str);
                     match discover_api_models_http(
                         &client,
-                        built_in_dir,
+                        &builtin_models,
                         provider,
                         api_key.as_deref(),
                         base_ov,
@@ -1639,7 +1858,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             {
                                 let c_disc = cache_to_discovery(c);
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &c_disc,
                                     Some("unreachable".into()),
@@ -1673,7 +1892,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                     )
                                 });
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &final_disc,
                                     Some(st.into()),
@@ -1685,7 +1904,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                             if let Some(c) = cached {
                                 let c_disc = cache_to_discovery(&c);
                                 catalog_entry_from_discovery(
-                                    built_in_dir,
+                                    &builtin_models,
                                     provider,
                                     &c_disc,
                                     Some("unreachable".into()),
@@ -1696,7 +1915,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                                     )),
                                 )
                             } else {
-                                let mut fallback = static_catalog_entry(built_in_dir, provider);
+                                let mut fallback = static_catalog_entry(provider, &builtin_models);
                                 fallback.state = Some("unreachable".into());
                                 fallback.message = Some(format!(
                                     "{} model discovery failed: {err_msg}. Showing bundled model catalog.",
@@ -1716,7 +1935,7 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
         }
 
         let finalized = merge_custom_models_and_preferences(
-            built_in_dir,
+            &builtin_models,
             raw_entry,
             custom_store.providers.get(&provider),
             prefs_store.providers.get(&provider),
@@ -1816,6 +2035,7 @@ pub async fn read_provider_catalog_snapshot(opts: &CatalogBuildOptions) -> Provi
     let mut all = Vec::with_capacity(ProviderName::ALL.len());
     let mut configured = Vec::new();
     for provider in ProviderName::ALL {
+        let builtin_models = load_builtin_models_for(built_in_dir, provider);
         let cached = match provider {
             ProviderName::Lmstudio => {
                 read_model_discovery_cache(&paths, provider, Some(&lmstudio_scope)).await
@@ -1828,14 +2048,14 @@ pub async fn read_provider_catalog_snapshot(opts: &CatalogBuildOptions) -> Provi
         };
         let raw_entry = match cached {
             Some(cache) => catalog_entry_from_discovery(
-                built_in_dir,
+                &builtin_models,
                 provider,
                 &cache_to_discovery(&cache),
                 None,
                 None,
             ),
             None => {
-                let mut entry = static_catalog_entry(built_in_dir, provider);
+                let mut entry = static_catalog_entry(provider, &builtin_models);
                 entry
                     .models
                     .sort_by(|a, b| locale_compare_ids(&a.id, &b.id));
@@ -1843,7 +2063,7 @@ pub async fn read_provider_catalog_snapshot(opts: &CatalogBuildOptions) -> Provi
             }
         };
         let entry = merge_custom_models_and_preferences(
-            built_in_dir,
+            &builtin_models,
             raw_entry,
             custom_store.providers.get(&provider),
             prefs_store.providers.get(&provider),
@@ -2019,7 +2239,17 @@ pub async fn build_provider_statuses(
         }
 
         if provider == ProviderName::Bedrock {
-            let auth_opt = resolve_bedrock_auth_config(&opts.homedir, &opts.env, Some(&store));
+            let auth_opt = {
+                let homedir = opts.homedir.clone();
+                let env = opts.env.clone();
+                let store_c = store.clone();
+                tokio::task::spawn_blocking(move || {
+                    resolve_bedrock_auth_config(&homedir, &env, Some(&store_c))
+                })
+                .await
+                .ok()
+                .flatten()
+            };
             if let Some(auth) = auth_opt {
                 let mut verified = false;
                 let mut msg = "Amazon Bedrock credentials detected.".to_string();
@@ -2030,7 +2260,8 @@ pub async fn build_provider_statuses(
                     let base_ov = opts
                         .base_url_overrides
                         .get(&ProviderName::Bedrock)
-                        .map(String::as_str);
+                        .map(String::as_str)
+                        .filter(|u| !u.to_ascii_lowercase().contains("bedrock-runtime."));
                     if let Ok(models) = discover_bedrock_models(&client, &auth, base_ov).await {
                         verified = true;
                         let scope = compute_bedrock_auth_fingerprint(&auth);
@@ -2078,7 +2309,31 @@ pub async fn build_provider_statuses(
         }
 
         if provider == ProviderName::CodexCli {
-            if let Some(entry) = store.services.get(&ProviderName::CodexCli)
+            // Codex app-server authenticates only through its isolated ChatGPT account
+            // (`auth.json`); the transport never sends a saved API key, so do not report one as
+            // authorized just because a legacy connection-store entry exists.
+            if paths.codex_auth_dir.join("auth.json").is_file() {
+                out.push(ProviderStatusEntry {
+                    provider,
+                    authorized: true,
+                    verified: true,
+                    mode: "oauth".into(),
+                    account: None,
+                    message: "ChatGPT account verified.".into(),
+                    checked_at: checked_at.clone(),
+                    method_id: Some("oauth_cli".into()),
+                    saved_api_key_masks,
+                    saved_field_masks,
+                });
+                continue;
+            }
+        }
+
+        if matches!(
+            provider,
+            ProviderName::ClaudeSdk | ProviderName::AntigravityAcp
+        ) {
+            if let Some(entry) = store.services.get(&provider)
                 && entry.mode == ConnectionMode::ApiKey
                 && entry
                     .api_key
@@ -2091,24 +2346,24 @@ pub async fn build_provider_statuses(
                     verified: false,
                     mode: "api_key".into(),
                     account: None,
-                    message: "API key saved.".into(),
+                    message: "Credentials saved.".into(),
                     checked_at: checked_at.clone(),
-                    method_id: None,
+                    method_id: Some("api_key".into()),
                     saved_api_key_masks,
                     saved_field_masks,
                 });
                 continue;
             }
-            if paths.codex_auth_dir.join("auth.json").is_file() {
+            if resolve_provider_api_key(provider, None, &opts.env).is_some() {
                 out.push(ProviderStatusEntry {
                     provider,
                     authorized: true,
-                    verified: true,
-                    mode: "oauth".into(),
+                    verified: false,
+                    mode: "api_key".into(),
                     account: None,
-                    message: "ChatGPT account verified.".into(),
+                    message: "Using an environment API key.".into(),
                     checked_at: checked_at.clone(),
-                    method_id: Some("oauth_cli".into()),
+                    method_id: Some("api_key".into()),
                     saved_api_key_masks,
                     saved_field_masks,
                 });

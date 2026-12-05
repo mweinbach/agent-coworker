@@ -1,11 +1,13 @@
 #!/usr/bin/env bun
 
+import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
 import { WEBSOCKET_PROTOCOL_VERSION } from "../../../src/shared/protocol";
 import { checkProviderSpecs } from "./generate_provider_specs";
 import { loadRustProtocolSchemaManifest } from "./protocolManifest";
+import { checkModelsDevSnapshot } from "./sync_models_dev";
 
 type CheckResult = { ok: true } | { ok: false; message: string };
 const REPO_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
@@ -22,57 +24,55 @@ const REPO_PATH_PREFIXES = [
   "prompts/",
   "test/",
 ];
-const GENERATED_REPO_PATH_PREFIXES = [
-  "apps/desktop/resources/",
-  "apps/desktop/out/",
-  "apps/desktop/out-quality/",
-  "apps/desktop/out-web/",
-  "apps/desktop/release/",
-];
+const GENERATED_REPO_PATH_PREFIXES = ["dist/", "target/"];
 const TOP_LEVEL_DOCS = ["README.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONTRIBUTING.md"];
-export const CURATED_DOCS_WITH_PATH_CHECKS = [
-  ...TOP_LEVEL_DOCS,
-  "apps/desktop/AGENTS.md",
-  "apps/desktop/README.md",
-  "agent_docs/adding-models.md",
-  "agent_docs/astra.md",
-  "agent_docs/code-review-rules.md",
-  "agent_docs/cursor-cloud.md",
-  "agent_docs/desktop-ui.md",
-  "agent_docs/engineering-rules.md",
-  "agent_docs/mobile-ui.md",
-  "agent_docs/model-selection.md",
-  "agent_docs/repo-contracts.md",
-  "docs/harness/config.md",
-  "docs/harness/context.md",
-  "docs/harness/index.md",
-  "docs/harness/observability.md",
-  "docs/harness/office-conversion.md",
-  "docs/harness/reliability.md",
-  "docs/harness/runbook.md",
-  "docs/harness/slo.md",
-  "docs/harness/tool-calling.md",
-  "docs/harness/ux-reliability-map.md",
-  "docs/architecture.md",
-  "docs/bundling-guide.md",
-  "docs/cloud-sync.md",
-  "docs/custom-tools.md",
-  "docs/desktop-design-system.md",
-  "docs/diagnostics.md",
-  "docs/mcp-guide.md",
-  "docs/mobile-accessibility.md",
-  "docs/mobile-list-performance.md",
-  "docs/mobile-remote-access.md",
-  "docs/packaged-telemetry.md",
-  "docs/privacy-telemetry.md",
-  "docs/quic-pairing.md",
-  "docs/release-telemetry-checklist.md",
-  "docs/sandbox.md",
-  "docs/session-storage-architecture.md",
-  "docs/websocket-protocol.md",
-  "docs/workflows.md",
-  "docs/workspace-context.md",
-] as const;
+const HISTORICAL_EXCLUDED_DOCS = new Set<string>(["docs/ui-foundation-plan.md"]);
+
+async function collectMarkdownFiles(
+  cwd: string,
+  relDir: string,
+  recursive: boolean,
+): Promise<string[]> {
+  const absDir = path.join(cwd, relDir);
+  let entries: Dirent<string>[];
+  try {
+    entries = await fs.readdir(absDir, { withFileTypes: true, encoding: "utf8" });
+  } catch {
+    return [];
+  }
+  const files: string[] = [];
+  for (const entry of entries) {
+    const relPath = `${relDir}/${entry.name}`;
+    if (entry.isDirectory()) {
+      if (recursive) {
+        files.push(...(await collectMarkdownFiles(cwd, relPath, true)));
+      }
+      continue;
+    }
+    if (entry.isFile() && entry.name.endsWith(".md") && !HISTORICAL_EXCLUDED_DOCS.has(relPath)) {
+      files.push(relPath);
+    }
+  }
+  return files.sort();
+}
+
+export async function discoverCuratedDocsWithPathChecks(
+  cwd: string = REPO_ROOT,
+): Promise<string[]> {
+  const candidates: string[] = [];
+  for (const rel of [...TOP_LEVEL_DOCS, "crates/cowork-desktop/README.md"]) {
+    if (await fileExists(path.join(cwd, rel))) {
+      candidates.push(rel);
+    }
+  }
+  candidates.push(
+    ...(await collectMarkdownFiles(cwd, "agent_docs", true)),
+    ...(await collectMarkdownFiles(cwd, "docs", true)),
+    ...(await collectMarkdownFiles(cwd, ".opencode/agents", false)),
+    ...(await collectMarkdownFiles(cwd, ".opencode/commands", false)),
+  );
+  return candidates;
+}
 
 export function protocolVersionNeedle(
   version: string = loadRustProtocolSchemaManifest().websocketProtocolVersion,
@@ -130,7 +130,9 @@ function isPlainRelativeDocLink(reference: string): boolean {
   return /\.md$/i.test(normalized);
 }
 
-const NON_PATH_INLINE_TOKENS = new Set<string>(["config/read"]);
+// JSON-RPC / MCP method names that share a first segment with a repo directory (`config/`,
+// `prompts/`).
+const NON_PATH_INLINE_TOKENS = new Set<string>(["config/read", "prompts/get", "prompts/list"]);
 
 function isGeneratedRepoPath(candidate: string): boolean {
   return GENERATED_REPO_PATH_PREFIXES.some((prefix) => candidate.startsWith(prefix));
@@ -343,14 +345,7 @@ export async function validateReferencedPaths(
 
 async function main() {
   const cwd = REPO_ROOT;
-  const requiredFiles = [
-    "docs/harness/index.md",
-    "docs/harness/config.md",
-    "docs/harness/observability.md",
-    "docs/harness/context.md",
-    "docs/harness/slo.md",
-    "docs/websocket-protocol.md",
-  ];
+  const requiredFiles = ["README.md", "AGENTS.md", "docs/websocket-protocol.md"];
 
   for (const rel of requiredFiles) {
     const abs = path.join(cwd, rel);
@@ -359,11 +354,6 @@ async function main() {
     }
   }
 
-  const agents = await readText(path.join(cwd, "AGENTS.md"));
-  const claude = await readText(path.join(cwd, "CLAUDE.md"));
-  const gemini = await readText(path.join(cwd, "GEMINI.md"));
-  const contributing = await readText(path.join(cwd, "CONTRIBUTING.md"));
-  const harnessIndex = await readText(path.join(cwd, "docs/harness/index.md"));
   const readme = await readText(path.join(cwd, "README.md"));
   const wsProtocol = await readText(path.join(cwd, "docs/websocket-protocol.md"));
   const manifest = loadRustProtocolSchemaManifest();
@@ -375,24 +365,16 @@ async function main() {
           ok: false,
           message: `WEBSOCKET_PROTOCOL_VERSION in src/shared/protocol.ts (${WEBSOCKET_PROTOCOL_VERSION}) drifted from Rust cowork-protocol (${manifest.websocketProtocolVersion})`,
         },
-    assertContains(agents, "docs/harness/index.md", "AGENTS.md"),
-    assertContains(claude, "docs/harness/index.md", "CLAUDE.md"),
-    assertContains(gemini, "docs/harness/index.md", "GEMINI.md"),
-    assertContains(contributing, "docs/harness/index.md", "CONTRIBUTING.md"),
-    assertContains(harnessIndex, "config.md", "docs/harness/index.md"),
-    assertContains(harnessIndex, "observability.md", "docs/harness/index.md"),
-    assertContains(harnessIndex, "context.md", "docs/harness/index.md"),
-    assertContains(harnessIndex, "slo.md", "docs/harness/index.md"),
-    assertContains(readme, "docs/harness/index.md", "README.md"),
-    assertContains(readme, "docs/harness/config.md", "README.md"),
     assertContains(readme, "docs/websocket-protocol.md", "README.md"),
     assertContains(wsProtocol, "cowork/session/harnessContext/get", "docs/websocket-protocol.md"),
     assertContains(wsProtocol, protocolVersionNeedle(), "docs/websocket-protocol.md"),
     ...checkJsonRpcMethodDrift(wsProtocol),
     ...(await checkProviderSpecs()).map((message) => ({ ok: false as const, message })),
+    ...(await checkModelsDevSnapshot()).map((message) => ({ ok: false as const, message })),
   ];
 
-  for (const docPath of CURATED_DOCS_WITH_PATH_CHECKS) {
+  const docsWithPathChecks = await discoverCuratedDocsWithPathChecks(cwd);
+  for (const docPath of docsWithPathChecks) {
     const text = await readText(path.join(cwd, docPath));
     checks.push(...(await validateReferencedPaths(cwd, docPath, text)));
   }

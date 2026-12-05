@@ -5,6 +5,5 @@
   "knowledgeCutoff": "February 2026",
   "supportsImageInput": false,
   "promptTemplate": "system.md",
-  "providerOptionsDefaults": {},
   "isDefault": true
 }

@@ -11,7 +11,7 @@ use axum::routing::any;
 use cowork_config::get_one_off_chats_root;
 use cowork_protocol::{
     JsonRpcLiteClientMessage, JsonRpcLiteOutbound, WEBSOCKET_SUBPROTOCOL,
-    decode_client_message_bytes, parse_client_message,
+    decode_client_message_bytes, parse_client_message, parse_client_message_value,
 };
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
@@ -20,15 +20,13 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::http_desktop::{
-    WorkspaceAction, handle_desktop_route, handle_http_workspaces, handle_mobile_h3_admin_route,
-    handle_workspace_lifecycle,
+    WorkspaceAction, handle_desktop_route, handle_http_workspaces, handle_workspace_lifecycle,
 };
 use crate::http_fs::{
     handle_fs_create_directory, handle_fs_list, handle_fs_open, handle_fs_preview, handle_fs_read,
     handle_fs_rename_with_listener, handle_fs_trash_with_listener,
 };
 use crate::jsonrpc::{ConnectionRpcState, dispatch_client_message};
-use crate::mobile_h3::permissions::parse_http_jsonrpc_payload;
 use crate::registry::ServerRuntimeState;
 use crate::security::{
     ALLOWED_CORS_HEADERS, ALLOWED_CORS_METHODS, SecurityGateDecision, apply_cors_headers,
@@ -37,8 +35,10 @@ use crate::security::{
 use crate::startup::ShutdownCoordinator;
 use crate::workspace_file_monitor::broadcast_workspace_file_changed;
 
-const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+// Sized to carry the 25MB inline-attachment budget (base64) and the 100MB upload payload
+// inside one frame after encoding.
+const MAX_HTTP_BODY_BYTES: usize = 140 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 40 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -53,6 +53,21 @@ pub struct AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let reaper_state = state.clone();
+        handle.spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = reaper_state.shutdown.cancelled() => break,
+                    _ = interval.tick() => {
+                        evict_idle_http_clients(&reaper_state, "");
+                    }
+                }
+            }
+        });
+    }
     Router::new()
         .route("/{*path}", any(handle_any_request))
         .route("/", any(handle_any_request))
@@ -129,6 +144,31 @@ async fn handle_any_request(
     resp
 }
 
+/// Desktop JSON control body limit (4 MiB) for state/workspace routes; avoids buffering 140 MiB.
+const MAX_DESKTOP_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Small JSON mutation body limit (64 KiB) for `/cowork/fs/{create-directory,rename,trash}`.
+const MAX_FS_MUTATION_BODY_BYTES: usize = 64 * 1024;
+
+fn max_desktop_route_body_bytes(pathname: &str) -> (usize, &'static str) {
+    if pathname == "/cowork/desktop/transcripts/batch" {
+        (
+            crate::desktop_transcript_inbox::TRANSCRIPT_REQUEST_BODY_MAX_BYTES,
+            "Transcript request body exceeds the byte limit",
+        )
+    } else {
+        (MAX_DESKTOP_JSON_BODY_BYTES, "Payload too large")
+    }
+}
+
+fn exceeds_declared_content_length(headers: &axum::http::HeaderMap, max_bytes: usize) -> bool {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .is_some_and(|n| n > max_bytes as u64)
+}
+
 async fn dispatch_http_or_ws(
     state: &AppState,
     remote_addr: SocketAddr,
@@ -157,25 +197,14 @@ async fn dispatch_http_or_ws(
         );
     }
 
-    if pathname.starts_with("/mobile-h3/trusted") {
-        let headers = req.headers().clone();
-        let Ok(body) = to_bytes(req.into_body(), MAX_HTTP_BODY_BYTES).await else {
-            return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
-        };
-        return handle_mobile_h3_admin_route(
-            method,
-            pathname,
-            &headers,
-            &body,
-            state.runtime.mobile_h3(),
-        )
-        .await;
-    }
-
     if pathname.starts_with("/cowork/desktop/") {
         let headers = req.headers().clone();
-        let Ok(body) = to_bytes(req.into_body(), MAX_HTTP_BODY_BYTES).await else {
-            return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
+        let (max_bytes, too_large_msg) = max_desktop_route_body_bytes(pathname);
+        if exceeds_declared_content_length(&headers, max_bytes) {
+            return plain_text(StatusCode::PAYLOAD_TOO_LARGE, too_large_msg);
+        }
+        let Ok(body) = to_bytes(req.into_body(), max_bytes).await else {
+            return plain_text(StatusCode::PAYLOAD_TOO_LARGE, too_large_msg);
         };
         if method == Method::POST {
             let action = match pathname {
@@ -215,13 +244,19 @@ async fn dispatch_http_or_ws(
             ("GET", "/cowork/fs/open") => handle_fs_open(&allowed_roots, cwd, query, false).await,
             ("GET", "/cowork/fs/reveal") => handle_fs_open(&allowed_roots, cwd, query, true).await,
             ("POST", "/cowork/fs/create-directory") => {
-                let Ok(body) = to_bytes(req.into_body(), MAX_HTTP_BODY_BYTES).await else {
+                if exceeds_declared_content_length(req.headers(), MAX_FS_MUTATION_BODY_BYTES) {
+                    return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
+                }
+                let Ok(body) = to_bytes(req.into_body(), MAX_FS_MUTATION_BODY_BYTES).await else {
                     return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
                 };
                 handle_fs_create_directory(&allowed_roots, cwd, &body)
             }
             ("POST", "/cowork/fs/rename") => {
-                let Ok(body) = to_bytes(req.into_body(), MAX_HTTP_BODY_BYTES).await else {
+                if exceeds_declared_content_length(req.headers(), MAX_FS_MUTATION_BODY_BYTES) {
+                    return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
+                }
+                let Ok(body) = to_bytes(req.into_body(), MAX_FS_MUTATION_BODY_BYTES).await else {
                     return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
                 };
                 handle_fs_rename_with_listener(&allowed_roots, cwd, &body, &|event| {
@@ -233,7 +268,10 @@ async fn dispatch_http_or_ws(
                 })
             }
             ("POST", "/cowork/fs/trash") => {
-                let Ok(body) = to_bytes(req.into_body(), MAX_HTTP_BODY_BYTES).await else {
+                if exceeds_declared_content_length(req.headers(), MAX_FS_MUTATION_BODY_BYTES) {
+                    return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
+                }
+                let Ok(body) = to_bytes(req.into_body(), MAX_FS_MUTATION_BODY_BYTES).await else {
                     return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
                 };
                 handle_fs_trash_with_listener(&allowed_roots, cwd, &body, &|event| {
@@ -373,26 +411,47 @@ async fn run_websocket_session(
 
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(64);
-    runtime.register_ws_sink(&connection_id, tx);
+    let overflow_cancel = runtime.register_ws_sink(&connection_id, tx);
 
     let writer_runtime = runtime.clone();
     let writer_conn_id = connection_id.clone();
+    let writer_overflow = overflow_cancel.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            if ws_sink
-                .send(AxumWsMessage::Text(frame.into()))
-                .await
-                .is_err()
-            {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                _ = writer_overflow.cancelled() => {
+                    let close = axum::extract::ws::CloseFrame {
+                        code: 1008,
+                        reason: "Slow consumer queue overflow; resync required".into(),
+                    };
+                    let _ = ws_sink.send(AxumWsMessage::Close(Some(close))).await;
+                    break;
+                }
+                maybe_frame = rx.recv() => {
+                    let Some(frame) = maybe_frame else {
+                        break;
+                    };
+                    if ws_sink
+                        .send(AxumWsMessage::Text(frame.into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    writer_runtime.flush_connection_queue(&writer_conn_id);
+                }
             }
-            writer_runtime.flush_connection_queue(&writer_conn_id);
         }
     });
 
+    let mut request_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+
     loop {
+        while request_tasks.try_join_next().is_some() {}
         let next_msg = tokio::select! {
             _ = shutdown.cancelled() => break,
+            _ = overflow_cancel.cancelled() => break,
             next = ws_stream.next() => next,
         };
         let Some(Ok(msg)) = next_msg else {
@@ -436,7 +495,7 @@ async fn run_websocket_session(
             let rt = runtime.clone();
             let cs = conn_state.clone();
             let cid = connection_id.clone();
-            tokio::spawn(async move {
+            request_tasks.spawn(async move {
                 if let Some(resp) = dispatch_client_message(&rt, &cs, client_msg).await {
                     rt.send_to_connection(&cid, &JsonRpcLiteOutbound::Response(resp));
                 }
@@ -447,8 +506,59 @@ async fn run_websocket_session(
         }
     }
 
+    // Cancel all in-flight spawned request tasks and tombstone the connection so no zombie
+    // subscriber can be inserted after disconnect (`SRV-16`).
+    request_tasks.abort_all();
     runtime.remove_connection(&connection_id);
-    writer_task.abort();
+    if overflow_cancel.is_cancelled() {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), writer_task).await;
+    } else {
+        writer_task.abort();
+    }
+}
+
+/// How long a `/rpc` client may sit idle before its connection state is reclaimed. HTTP has no
+/// disconnect signal, so without this every client id (and any thread it subscribed to) would
+/// leak for the lifetime of the process.
+const HTTP_CLIENT_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// Hard cap on tracked `/rpc` clients (`SRV-16`) so unbounded distinct `X-Cowork-Client-Id`
+/// headers cannot exhaust memory.
+const MAX_HTTP_CLIENTS: usize = 256;
+
+fn evict_idle_http_clients(state: &AppState, keep_client_id: &str) {
+    let stale: Vec<(String, String)> = state
+        .http_clients
+        .iter()
+        .filter(|entry| {
+            entry.key() != keep_client_id && entry.value().idle_for() > HTTP_CLIENT_IDLE_TTL
+        })
+        .map(|entry| (entry.key().clone(), entry.value().connection_id.clone()))
+        .collect();
+    for (client_id, connection_id) in stale {
+        state.http_clients.remove(&client_id);
+        state.runtime.remove_connection(&connection_id);
+    }
+    if state.http_clients.len() > MAX_HTTP_CLIENTS {
+        let mut candidates: Vec<(std::time::Duration, String, String)> = state
+            .http_clients
+            .iter()
+            .filter(|entry| entry.key() != keep_client_id)
+            .map(|entry| {
+                (
+                    entry.value().idle_for(),
+                    entry.key().clone(),
+                    entry.value().connection_id.clone(),
+                )
+            })
+            .collect();
+        // Evict most-idle (oldest touched) first.
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let to_drop = state.http_clients.len().saturating_sub(MAX_HTTP_CLIENTS);
+        for (_, client_id, connection_id) in candidates.into_iter().take(to_drop) {
+            state.http_clients.remove(&client_id);
+            state.runtime.remove_connection(&connection_id);
+        }
+    }
 }
 
 async fn handle_loopback_rpc(
@@ -509,13 +619,16 @@ async fn handle_loopback_rpc(
         .entry(client_id.clone())
         .or_insert_with(|| {
             Arc::new(ConnectionRpcState::new(
-                format!("http:{client_id}"),
+                format!("http:{client_id}:{}", Uuid::new_v4()),
                 "http",
                 Some(WEBSOCKET_SUBPROTOCOL.to_owned()),
             ))
         })
         .value()
         .clone();
+
+    conn_state.touch();
+    evict_idle_http_clients(state, &client_id);
 
     let is_request = matches!(client_msg, JsonRpcLiteClientMessage::Request(_));
     let maybe_resp = dispatch_client_message(&state.runtime, &conn_state, client_msg).await;
@@ -536,4 +649,18 @@ async fn handle_loopback_rpc(
             .unwrap(),
         (true, None) => json_resp(StatusCode::OK, &json!({})),
     }
+}
+
+pub fn parse_http_jsonrpc_payload(raw: &Value) -> Result<JsonRpcLiteClientMessage, String> {
+    // HTTP `/rpc` tolerates callers that include `"jsonrpc": "2.0"`, while enforcing the exact
+    // same strict envelope, numeric ID, and ClientResponse invariants as WebSocket (`SRV-21`).
+    if let Some(obj) = raw.as_object()
+        && obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+    {
+        let mut stripped = obj.clone();
+        stripped.remove("jsonrpc");
+        return parse_client_message_value(&Value::Object(stripped))
+            .map_err(|err| err.error.message);
+    }
+    parse_client_message_value(raw).map_err(|err| err.error.message)
 }

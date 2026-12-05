@@ -1650,4 +1650,86 @@ Model candidates above come from saved settings and cached discovery. Availabili
             "unexpected body:\n{body}"
         );
     }
+
+    /// Every `<tool name="...">` tag across bundled system-model prompts and every `### <tool>`
+    /// heading under `prompts/system.md` must refer to an actual callable built-in tool ID (or the
+    /// `"mcp"` virtual tool-group section), never a generic alias like `shell` or `search`.
+    #[test]
+    fn bundled_prompt_tool_tags_match_callable_builtin_tool_ids() {
+        let prompts_dir = bundled_prompts_dir();
+        let callable_tools: std::collections::BTreeSet<&str> = [
+            "bash",
+            "read",
+            "write",
+            "edit",
+            "glob",
+            "grep",
+            "webSearch",
+            "webFetch",
+            "AskUserQuestion",
+            "todoWrite",
+            "skill",
+            "memory",
+            "recallMemory",
+            "manageMemory",
+            "readPastConversation",
+            "visualize",
+            "workflow",
+            "toolSearch",
+            "toolCall",
+            "mcpCall",
+            "codeMode",
+            // Virtual MCP tool-group tag stripped when MCP is disabled.
+            "mcp",
+        ]
+        .into_iter()
+        .collect();
+        let banned_aliases = ["shell", "search", "readFile", "writeFile", "editFile"];
+        let tag_re = Regex::new(r#"<tool\s+name="([^"]+)">"#).unwrap();
+
+        let models_dir = prompts_dir.join("system-models");
+        let mut checked_files = 0usize;
+        for entry in std::fs::read_dir(&models_dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            checked_files += 1;
+            let raw = std::fs::read_to_string(&path).unwrap();
+            for caps in tag_re.captures_iter(&raw) {
+                let name = &caps[1];
+                assert!(
+                    !banned_aliases.contains(&name),
+                    "{}: uses banned non-callable tool alias `{name}`",
+                    path.display()
+                );
+                assert!(
+                    callable_tools.contains(name),
+                    "{}: `<tool name=\"{name}\">` is not a known callable built-in tool ID",
+                    path.display()
+                );
+            }
+        }
+        assert!(
+            checked_files > 0,
+            "expected bundled system-models/*.md prompts"
+        );
+
+        let system_md = std::fs::read_to_string(prompts_dir.join("system.md")).unwrap();
+        let mut in_tools_section = false;
+        for line in system_md.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("## ") {
+                in_tools_section = trimmed.eq_ignore_ascii_case("## Tools");
+                continue;
+            }
+            if in_tools_section && let Some(heading) = trimmed.strip_prefix("### ") {
+                let tool_id = heading.trim();
+                assert!(
+                    callable_tools.contains(tool_id),
+                    "prompts/system.md: `### {tool_id}` under `## Tools` is not a callable built-in tool ID"
+                );
+            }
+        }
+    }
 }

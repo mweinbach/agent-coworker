@@ -263,7 +263,7 @@ try {
       // disabled or network bootstrap is off, and the resolved runtime might not be the one asked
       // for. Require the final `ready` progress event and, when a target was given, its version.
       const progress = startup.progress ?? null;
-      if (!progress || progress.phase !== "ready") {
+      if (progress?.phase !== "ready") {
         throw new Error(
           "Cowork runtime setup did not install a runtime: startup reported ready without a resolved runtime version.",
         );

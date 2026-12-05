@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 pub use cowork_inference::ToolDefinition;
 use cowork_inference::{
-    CanonicalMessage, MessageRole, ProviderContinuationState, ProviderTransportError,
-    RequestPolicy, StepBudget, StreamEvent, TurnUsage,
+    CanonicalMessage, MessageRole, ModelTurnUsage, ProviderContinuationState,
+    ProviderTransportError, RequestPolicy, StepBudget, StreamEvent, TurnUsage,
 };
 use serde_json::{Map, Value};
 
@@ -45,6 +45,11 @@ pub struct ProviderStepResult {
     /// text blocks while keeping `final_answer`, encrypted reasoning, and tool calls).
     pub persisted_assistant: Option<CanonicalMessage>,
     pub usage: TurnUsage,
+    /// Per-model split of `usage` when the step ran more than one model (for example native
+    /// subagents on a different model). Empty when all of `usage` belongs to the request's
+    /// `model_id`; otherwise the entries add up to `usage` and the request model's share is
+    /// listed under the request's `model_id`.
+    pub model_usages: Vec<ModelTurnUsage>,
     pub continuation: Option<ProviderContinuationState>,
     pub raw_events: Vec<Value>,
 }

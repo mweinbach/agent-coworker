@@ -1,0 +1,277 @@
+import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  jsonRpcControlRequestSchemas,
+  jsonRpcControlResultSchemas,
+} from "../src/shared/jsonrpcControlSchemas";
+
+/**
+ * Executable architecture, config, and dependency invariants that replace prose rules
+ * previously documented in `agent_docs/` and `AGENTS.md`.
+ */
+
+const REPO_ROOT = path.resolve(import.meta.dir, "..");
+
+function trackedFilesUnder(prefixes: string[]): string[] {
+  const out = execFileSync("git", ["ls-files", "--", ...prefixes], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return out.split("\n").filter(Boolean);
+}
+
+function productionRustLines(source: string): Array<{ line: number; text: string }> {
+  const lines: Array<{ line: number; text: string }> = [];
+  let inBlock = false;
+  for (const [idx, raw] of source.split("\n").entries()) {
+    const trimmed = raw.trim();
+    if (trimmed === "#[cfg(test)]") break;
+    if (inBlock) {
+      const end = trimmed.indexOf("*/");
+      if (end >= 0) {
+        inBlock = false;
+        const rest = trimmed.slice(end + 2).trim();
+        if (rest && !rest.startsWith("//")) lines.push({ line: idx + 1, text: rest });
+      }
+      continue;
+    }
+    if (trimmed.startsWith("/*")) {
+      if (!trimmed.includes("*/")) inBlock = true;
+      continue;
+    }
+    const commentIdx = trimmed.indexOf("//");
+    const code = (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim();
+    if (code) lines.push({ line: idx + 1, text: code });
+  }
+  return lines;
+}
+
+describe("repository architecture and config invariants", () => {
+  test("mxc-sdk and native-tls never enter non-Windows Cargo dependencies", () => {
+    const crateManifests = trackedFilesUnder(["crates"]).filter(
+      (f) => path.basename(f) === "Cargo.toml",
+    );
+    expect(crateManifests.length).toBeGreaterThan(0);
+
+    const violations: string[] = [];
+    for (const rel of crateManifests) {
+      const parsed = Bun.TOML.parse(fs.readFileSync(path.join(REPO_ROOT, rel), "utf8")) as {
+        dependencies?: Record<string, unknown>;
+        "build-dependencies"?: Record<string, unknown>;
+        target?: Record<string, { dependencies?: Record<string, unknown> }>;
+      };
+
+      for (const sectionName of ["dependencies", "build-dependencies"] as const) {
+        const deps = parsed[sectionName] ?? {};
+        for (const banned of ["mxc-sdk", "native-tls"]) {
+          if (banned in deps) {
+            violations.push(`${rel}: [${sectionName}] must not depend on ${banned}`);
+          }
+        }
+      }
+
+      for (const [cfg, cfgTable] of Object.entries(parsed.target ?? {})) {
+        const deps = cfgTable.dependencies ?? {};
+        if ("native-tls" in deps) {
+          violations.push(`${rel}: [target.${cfg}.dependencies] must not depend on native-tls`);
+        }
+        if (
+          "mxc-sdk" in deps &&
+          (rel !== "crates/cowork-sandbox/Cargo.toml" || !cfg.includes("windows"))
+        ) {
+          violations.push(
+            `${rel}: mxc-sdk may only live under [target.'cfg(windows)'.dependencies] in crates/cowork-sandbox/Cargo.toml`,
+          );
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  test("legacy .agent paths stay isolated to cowork-config migration", () => {
+    const files = trackedFilesUnder(["crates", "src", "packages"]).filter((f) => {
+      if (f.includes("/tests/") || f.endsWith("/tests.rs") || f.endsWith(".test.ts")) return false;
+      return f.endsWith(".rs") || f.endsWith(".ts");
+    });
+
+    const violations: string[] = [];
+    for (const rel of files) {
+      if (rel === "crates/cowork-config/src/migration.rs") continue;
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+      const lines = rel.endsWith(".rs")
+        ? productionRustLines(content)
+        : content.split("\n").map((text, idx) => ({ line: idx + 1, text: text.trim() }));
+      for (const { line, text } of lines) {
+        if (rel.endsWith(".ts") && (text.startsWith("//") || text.startsWith("*"))) continue;
+        if (/(?:["'`/~\\])\.agent(?:\/|["'`])/.test(text)) {
+          violations.push(`${rel}:${line}: ${text}`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  test("runtime code never reads foreign ~/.codex auth or config stores", () => {
+    const files = trackedFilesUnder(["crates", "src", "packages"]).filter((f) => {
+      if (f.includes("/tests/") || f.endsWith("/tests.rs") || f.endsWith(".test.ts")) return false;
+      return f.endsWith(".rs") || f.endsWith(".ts");
+    });
+
+    const violations: string[] = [];
+    for (const rel of files) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+      const lines = rel.endsWith(".rs")
+        ? productionRustLines(content)
+        : content.split("\n").map((text, idx) => ({ line: idx + 1, text: text.trim() }));
+      for (const { line, text } of lines) {
+        if (rel.endsWith(".ts") && (text.startsWith("//") || text.startsWith("*"))) continue;
+        // `.codex-plugin` is a workspace/remote plugin manifest dir, not `~/.codex`.
+        if (/(?:["'`/~\\])\.codex(?:\/|["'`])/.test(text)) {
+          violations.push(`${rel}:${line}: ${text}`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  test("runtime src/ modules do not rely on fragile __dirname lookups", () => {
+    const files = trackedFilesUnder(["src"]).filter((f) => f.endsWith(".ts"));
+    const violations: string[] = [];
+    for (const rel of files) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+      for (const [idx, line] of content.split("\n").entries()) {
+        if (/\b__dirname\b/.test(line)) {
+          violations.push(`${rel}:${idx + 1}: ${line.trim()}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  test("model overlays absent from models.dev declare required fallback fields and valid promptTemplates", () => {
+    const providersDoc = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, "config/providers.json"), "utf8"),
+    ) as { providers: Array<{ id: string; modelsDev?: { provider?: string } }> };
+    const modelsDevDoc = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, "config/models-dev.json"), "utf8"),
+    ) as { providers: Record<string, { models?: Record<string, unknown> }> };
+
+    const modelsDevByProvider = new Map(
+      providersDoc.providers.map((p) => [p.id, p.modelsDev?.provider]),
+    );
+
+    const modelsRoot = path.join(REPO_ROOT, "config/models");
+    const violations: string[] = [];
+    for (const entry of fs.readdirSync(modelsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const mdProvider = modelsDevByProvider.get(entry.name);
+      const mdModels = mdProvider ? (modelsDevDoc.providers[mdProvider]?.models ?? {}) : {};
+      const dir = path.join(modelsRoot, entry.name);
+      for (const file of fs.readdirSync(dir)) {
+        if (!file.endsWith(".json")) continue;
+        const rel = `config/models/${entry.name}/${file}`;
+        const model = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as {
+          id?: string;
+          modelsDevId?: string;
+          displayName?: unknown;
+          knowledgeCutoff?: unknown;
+          supportsImageInput?: unknown;
+          promptTemplate?: unknown;
+        };
+        const mdKey = model.modelsDevId ?? model.id ?? "";
+        if (!(mdKey in mdModels)) {
+          for (const field of ["displayName", "knowledgeCutoff", "supportsImageInput"] as const) {
+            if (model[field] === undefined) {
+              violations.push(
+                `${rel}: not in models.dev (${mdKey}); must explicitly define ${field}`,
+              );
+            }
+          }
+        }
+        if (typeof model.promptTemplate === "string") {
+          const templatePath = path.join(REPO_ROOT, "prompts", model.promptTemplate);
+          if (!fs.existsSync(templatePath)) {
+            violations.push(`${rel}: missing promptTemplate prompts/${model.promptTemplate}`);
+          }
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  test("biome.json carries no dead React or Tailwind rules when react is not a dependency", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const hasReact = Boolean(pkg.dependencies?.react) || Boolean(pkg.devDependencies?.react);
+    if (hasReact) return;
+
+    const biomeRaw = fs.readFileSync(path.join(REPO_ROOT, "biome.json"), "utf8");
+    for (const deadRule of [
+      "useExhaustiveDependencies",
+      "noRenderReturnValue",
+      "noVoidElementsWithChildren",
+      "noArrayIndexKey",
+      "tailwindDirectives",
+    ]) {
+      expect(biomeRaw).not.toContain(deadRule);
+    }
+  });
+
+  test("TS control request and result schemas match canonical additionalProperties: false strictness", () => {
+    const reqKeys = Object.keys(jsonRpcControlRequestSchemas).sort();
+    const resKeys = Object.keys(jsonRpcControlResultSchemas).sort();
+    expect(reqKeys).toEqual(resKeys);
+
+    const canonical = JSON.parse(
+      fs.readFileSync(
+        path.join(REPO_ROOT, "crates/cowork-protocol/src/ws_jsonrpc_schema.json"),
+        "utf8",
+      ),
+    ) as {
+      properties: {
+        requests: { properties: Record<string, { additionalProperties?: unknown }> };
+      };
+    };
+
+    const nonStrict: string[] = [];
+    for (const [method, schema] of Object.entries(jsonRpcControlRequestSchemas)) {
+      const canonicalReq = canonical.properties.requests.properties[method];
+      if (canonicalReq?.additionalProperties === false) {
+        const parsed = schema.safeParse({ __repoInvariantUnknownField: true });
+        if (parsed.success) {
+          nonStrict.push(method);
+        }
+      }
+    }
+    expect(nonStrict).toEqual([]);
+  });
+
+  test("pruned unstructured agent prose and dead skill trees stay removed", () => {
+    for (const removedPath of [
+      "agent_docs",
+      ".agents/skills",
+      ".claude/skills",
+      "skills-lock.json",
+      ".opencode",
+      "docs/ui-foundation-plan.md",
+      "docs/desktop-design-system.md",
+      "docs/harness/slo.md",
+      "prompts/system-models/.research",
+    ]) {
+      expect(fs.existsSync(path.join(REPO_ROOT, removedPath))).toBe(false);
+    }
+    const portPlans = trackedFilesUnder(["crates"]).filter(
+      (f) => path.basename(f) === "PORT_PLAN.md",
+    );
+    expect(portPlans).toEqual([]);
+  });
+});

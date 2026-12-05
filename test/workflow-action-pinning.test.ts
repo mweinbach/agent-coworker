@@ -77,10 +77,22 @@ describe("GitHub Actions supply-chain pinning", () => {
   });
 
   test("release-publishing jobs pin softprops/action-gh-release to a SHA", () => {
-    for (const name of ["cowork-server-release.yml", "desktop-release.yml"]) {
+    for (const name of ["cowork-server-release.yml", "desktop-rune-release.yml"]) {
       const content = readFileSync(path.join(workflowsDir, name), "utf8");
       expect(content).toMatch(/uses: softprops\/action-gh-release@[0-9a-f]{40}\b/);
       expect(content).not.toMatch(/uses: softprops\/action-gh-release@v\d/);
+    }
+  });
+
+  test("desktop release hands signing secrets only to signed packaging runs", () => {
+    const content = readFileSync(path.join(workflowsDir, "desktop-rune-release.yml"), "utf8");
+    const secretRefs = content.split("\n").filter((line) => line.includes("secrets."));
+    expect(secretRefs.length).toBeGreaterThan(0);
+    for (const line of secretRefs) {
+      // An unsigned run builds whatever ref was dispatched, so it must not hold the keys.
+      expect(line.trim()).toMatch(
+        /^[A-Z_]+: \$\{\{ needs\.validate\.outputs\.sign_release == 'true' && secrets\.[A-Z_]+ \|\| '' \}\}$/,
+      );
     }
   });
 });

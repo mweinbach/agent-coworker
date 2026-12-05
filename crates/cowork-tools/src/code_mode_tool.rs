@@ -4,25 +4,39 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cowork_inference::{MediaKind, MediaSource, ToolResultPart};
 use cowork_js_vm::{
-    CodeModeCatalog, CodeModeExecutionResult, CodeModeLimits, CodeModeOptions, execute_code_mode,
+    CodeModeCatalog, CodeModeExecutionResult, CodeModeLimits, CodeModeOptions, CodeModeToolInfo,
+    RESERVED_CODE_MODE_TOOL_NAMES, execute_code_mode,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::DeferredToolCatalog;
+use crate::code_mode_prompt::{render_code_mode_description, tool_signature};
 use crate::context::{
     BuiltinTool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult,
     normalize_and_validate_args,
 };
 use crate::fs_tools::model_supports_image_input;
 
-pub const CODE_MODE_DESCRIPTION: &str = "Execute a bounded async JavaScript/TypeScript body with tools.search(query) and tools.call(name, arguments). Return JSON data. No filesystem, shell, network, or import access exists except through permitted tools.";
+/// Short static summary of `codeMode`; the tool's real description also lists its callable tools
+/// (see [`code_mode_description`]).
+pub const CODE_MODE_DESCRIPTION: &str = "Run a JavaScript/TypeScript async function body that calls tools directly as `await tools.<name>(input)`, runs independent calls concurrently with Promise.all / Promise.allSettled, and returns JSON data. `tools.search(query)` finds tools. No filesystem, network, timers, or imports except through tools.";
 
-const RESERVED_TOOL_NAMES: &[&str] = &["toolSearch", "toolCall", "codeMode", "prototype"];
+/// The full `codeMode` description for a catalog: calling conventions, limits, and every
+/// callable tool's signature.
+pub fn code_mode_description(catalog: &DeferredToolCatalog, limits: &CodeModeLimits) -> String {
+    render_code_mode_description(
+        catalog
+            .inner_tools()
+            .values()
+            .map(|tool| (tool.name(), tool.description(), tool.input_schema())),
+        limits,
+    )
+}
 
 pub fn is_reserved_code_mode_tool(name: &str) -> bool {
-    RESERVED_TOOL_NAMES.contains(&name)
+    RESERVED_CODE_MODE_TOOL_NAMES.contains(&name)
 }
 
 /// Read-only `toolSearch` built-in backed by a `DeferredToolCatalog` (used when `codeMode` is
@@ -89,6 +103,11 @@ struct HarnessCodeModeCatalogBridge {
     catalog: DeferredToolCatalog,
     ctx: ToolExecutionContext,
     activated: Option<Arc<Mutex<BTreeSet<String>>>>,
+    /// Enforces `ToolExecutionPolicy` parity with `execute_tool_batch`: `ParallelRead` tools take
+    /// a shared read lock (running concurrently), while `Sequential` tools take an exclusive write
+    /// lock across both `check_before_tool_invocation` and `tool.execute` so `Promise.all` inside
+    /// `codeMode` cannot overlap mutating calls or race the task-mutation lock.
+    execution_lock: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl HarnessCodeModeCatalogBridge {
@@ -163,7 +182,33 @@ impl CodeModeCatalog for HarnessCodeModeCatalogBridge {
                 }
             }
         }
-        Ok(found.value)
+        let mut value = found.value;
+        // Inside a program, each match also carries the exact expression that calls it.
+        if let Some(Value::Array(items)) = value.get_mut("tools") {
+            for item in items {
+                let name = item.get("name").and_then(Value::as_str).map(str::to_owned);
+                let schema = item.get("inputSchema").cloned().unwrap_or(Value::Null);
+                if let (Some(name), Value::Object(fields)) = (name, item) {
+                    fields.insert(
+                        "call".to_owned(),
+                        Value::String(tool_signature(&name, &schema)),
+                    );
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    fn tools(&self) -> Vec<CodeModeToolInfo> {
+        self.catalog
+            .inner_tools()
+            .values()
+            .map(|tool| CodeModeToolInfo {
+                name: tool.name().to_owned(),
+                description: tool.description().to_owned(),
+                input_schema: tool.input_schema(),
+            })
+            .collect()
     }
 
     async fn call(
@@ -186,6 +231,28 @@ impl CodeModeCatalog for HarnessCodeModeCatalogBridge {
             .ok_or_else(|| {
                 format!("Tool '{name}' does not exist or is not permitted in this session.")
             })?;
+
+        let _policy_guard = match tool.execution_policy() {
+            ToolExecutionPolicy::ParallelRead => {
+                let guard = tokio::select! {
+                    g = self.execution_lock.read() => g,
+                    _ = cancel.cancelled() => return Err("code mode cancelled".to_owned()),
+                };
+                CodeModePolicyGuard::Read(guard)
+            }
+            ToolExecutionPolicy::Sequential => {
+                let guard = tokio::select! {
+                    g = self.execution_lock.write() => g,
+                    _ = cancel.cancelled() => return Err("code mode cancelled".to_owned()),
+                };
+                CodeModePolicyGuard::Write(guard)
+            }
+        };
+
+        if cancel.is_cancelled() || self.ctx.is_cancelled() {
+            return Err("code mode cancelled".to_owned());
+        }
+
         self.ctx
             .check_before_tool_invocation(name)
             .map_err(|e| e.to_string())?;
@@ -223,6 +290,12 @@ impl CodeModeCatalog for HarnessCodeModeCatalogBridge {
     }
 }
 
+#[allow(dead_code)]
+enum CodeModePolicyGuard<'a> {
+    Read(tokio::sync::RwLockReadGuard<'a, ()>),
+    Write(tokio::sync::RwLockWriteGuard<'a, ()>),
+}
+
 fn value_kind_label(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -234,11 +307,12 @@ fn value_kind_label(v: &Value) -> &'static str {
     }
 }
 
-/// Sandboxed `codeMode` built-in tool powered by `cowork-js-vm` (`oxc` + `rquickjs`).
+/// Sandboxed `codeMode` built-in tool powered by `cowork-js-vm` (`oxc` + psychoscript).
 pub struct CodeModeTool {
     catalog: DeferredToolCatalog,
     limits: CodeModeLimits,
     activated: Option<Arc<Mutex<BTreeSet<String>>>>,
+    description: String,
 }
 
 impl CodeModeTool {
@@ -246,14 +320,18 @@ impl CodeModeTool {
         catalog: DeferredToolCatalog,
         activated: Option<Arc<Mutex<BTreeSet<String>>>>,
     ) -> Self {
+        let limits = CodeModeLimits::default();
+        let description = code_mode_description(&catalog, &limits);
         Self {
             catalog,
-            limits: CodeModeLimits::default(),
+            limits,
             activated,
+            description,
         }
     }
 
     pub fn with_limits(mut self, limits: CodeModeLimits) -> Self {
+        self.description = code_mode_description(&self.catalog, &limits);
         self.limits = limits;
         self
     }
@@ -267,7 +345,7 @@ impl CodeModeTool {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": max_source_bytes,
-                    "description": "Async JavaScript or TypeScript function body. Use await tools.search(query) and await tools.call(name, arguments); return JSON data."
+                    "description": "Async JavaScript or TypeScript function body, sent as plain code. Call tools as `await tools.<name>(input)` (see the tool list in this tool's description), run independent calls with Promise.all, and `return` JSON data."
                 }
             },
             "required": ["code"]
@@ -304,6 +382,7 @@ impl CodeModeTool {
             catalog: self.catalog.clone(),
             ctx: ctx.clone(),
             activated: self.activated.clone(),
+            execution_lock: Arc::new(tokio::sync::RwLock::new(())),
         });
 
         let res = execute_code_mode(
@@ -332,7 +411,7 @@ impl BuiltinTool for CodeModeTool {
     }
 
     fn description(&self) -> &str {
-        CODE_MODE_DESCRIPTION
+        &self.description
     }
 
     fn input_schema(&self) -> Value {

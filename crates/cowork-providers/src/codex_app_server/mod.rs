@@ -10,7 +10,7 @@ pub mod turn_output;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -308,19 +308,46 @@ impl ProviderTransport for CodexAppServerTransport {
             self.sandbox_restrictions.as_ref(),
             &request.provider_options,
         );
+        let authorized_is_empty = request
+            .authorized_tool_names
+            .as_deref()
+            .is_some_and(|names| names.is_empty());
         let tools_disabled = self.disable_tools
-            || crate::transport::request_disables_all_tools(&request.provider_options);
+            || crate::transport::request_disables_all_tools(&request.provider_options)
+            || authorized_is_empty;
         if tools_disabled {
             restrictions.mode = Some(SandboxMode::ReadOnly);
             restrictions.network = Some(false);
             restrictions.yolo = Some(false);
             restrictions.read_only_role = true;
+        } else if let Some(authorized) = request.authorized_tool_names.as_deref() {
+            let allow_shell = codex_authorized_allows(Some(authorized), &["bash", "shell"]);
+            let allow_file_edits = codex_authorized_allows(Some(authorized), &["write", "edit"]);
+            if !allow_file_edits {
+                restrictions.mode = Some(SandboxMode::ReadOnly);
+                restrictions.read_only_role = true;
+            }
+            if !allow_shell || !allow_file_edits {
+                restrictions.yolo = Some(false);
+            }
         }
         // Scoped children keep Cowork's path-checked read/glob/grep (`runTurn.ts` parity).
         let dynamic_tools = if tools_disabled {
             Vec::new()
         } else {
-            filter_codex_dynamic_tools(&request.tools, !restrictions.target_paths.is_empty())
+            let mut filtered =
+                filter_codex_dynamic_tools(&request.tools, !restrictions.target_paths.is_empty());
+            // Defense in depth: never advertise a tool outside the per-turn allowlist, even if a
+            // caller forgot to pre-filter `request.tools`.
+            if let Some(authorized) = request.authorized_tool_names.as_deref() {
+                filtered.retain(|tool| {
+                    let canonical = from_codex_mcp_tool_name(&tool.name);
+                    authorized
+                        .iter()
+                        .any(|name| name.trim().eq_ignore_ascii_case(&canonical))
+                });
+            }
+            filtered
         };
         let effective_tool_handler = (!tools_disabled)
             .then(|| self.tool_handler.clone())
@@ -354,15 +381,26 @@ impl ProviderTransport for CodexAppServerTransport {
             })
             .collect();
 
-        let resume_plan = resolve_codex_resume_plan(&request, &wire_dynamic_tools);
+        let resume_plan = resolve_codex_resume_plan(
+            &request,
+            &wire_dynamic_tools,
+            self.disable_tools,
+            self.sandbox_restrictions.as_ref(),
+        );
 
-        let client = CodexAppServerClient::spawn_stdio(
+        let inbound_authorized_tools = if tools_disabled {
+            Some(Vec::new())
+        } else {
+            request.authorized_tool_names.clone()
+        };
+        let client = CodexAppServerClient::spawn_stdio_with_authorized_tools(
             &command,
             &args,
             &cwd,
             &resolved_cowork_home,
             &env,
             effective_tool_handler,
+            inbound_authorized_tools,
         )
         .await?;
 
@@ -373,6 +411,7 @@ impl ProviderTransport for CodexAppServerTransport {
             &request.provider_options,
             !policy.force_disable_web_search,
             tools_disabled,
+            request.authorized_tool_names.as_deref(),
         );
 
         let thread_payload = json!({
@@ -497,10 +536,7 @@ impl ProviderTransport for CodexAppServerTransport {
         }
 
         let turn_id = request.turn_id.clone();
-        let think_stream_id = format!("{turn_id}:codex-think");
-        let mut thinking_started = false;
-        let mut thinking_closed = false;
-        let mut thinking_text = String::new();
+        let mut reasoning = CodexReasoningStream::new(turn_id.clone());
         let mut items = CodexAssistantItems::new();
         let mut text_started: Vec<bool> = Vec::new();
         let mut text_ended: Vec<bool> = Vec::new();
@@ -508,60 +544,30 @@ impl ProviderTransport for CodexAppServerTransport {
         let mut tool_activity = CodexToolActivity::new();
         let mut code_mode = CodexCodeModeActivity::new();
         let mut completed_turn: Option<Value> = None;
-        let mut raw_events = Vec::new();
+        let raw_events = Vec::new();
 
         // Codex turns are whole agentic loops: like the TS Codex runtime they are bounded only
         // by the step budget the harness hands us (unbounded for Codex) and cancellation.
         let wait_res = budget
             .run(async {
-                // Closes the reasoning stream once assistant text starts (it never reopens).
-                macro_rules! close_thinking {
-                    () => {
-                        if thinking_started && !thinking_closed {
-                            thinking_closed = true;
-                            on_event(StreamEvent::ThinkingEnd {
-                                turn_id: turn_id.clone(),
-                                stream_id: think_stream_id.clone(),
-                                mode: ReasoningStreamMode::Summary,
-                                text: thinking_text.clone(),
-                                signature: None,
-                                redacted: false,
-                            });
-                        }
-                    };
-                }
                 while let Some(notif) = notif_rx.recv().await {
-                    raw_events.push(json!({
-                        "method": notif.method,
-                        "params": notif.params,
-                    }));
                     let params = &notif.params;
                     let item = params.get("item");
                     let item_type = item.and_then(|i| i.get("type")).and_then(Value::as_str);
                     let is_agent_message = item_type == Some("agentMessage");
                     match notif.method.as_str() {
+                        "item/reasoning/summaryPartAdded" => {
+                            if !targets_codex_turn(params, &thread_id, codex_turn_id.as_deref()) {
+                                continue;
+                            }
+                            reasoning.on_summary_part_added();
+                        }
                         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                             if !targets_codex_turn(params, &thread_id, codex_turn_id.as_deref()) {
                                 continue;
                             }
-                            if let Some(d) = params.get("delta").and_then(Value::as_str)
-                                && !d.is_empty()
-                            {
-                                if !thinking_started {
-                                    thinking_started = true;
-                                    on_event(StreamEvent::ThinkingStart {
-                                        turn_id: turn_id.clone(),
-                                        stream_id: think_stream_id.clone(),
-                                        mode: ReasoningStreamMode::Summary,
-                                    });
-                                }
-                                thinking_text.push_str(d);
-                                on_event(StreamEvent::ThinkingDelta {
-                                    turn_id: turn_id.clone(),
-                                    stream_id: think_stream_id.clone(),
-                                    mode: ReasoningStreamMode::Summary,
-                                    delta: d.to_string(),
-                                });
+                            if let Some(d) = params.get("delta").and_then(Value::as_str) {
+                                reasoning.on_delta(d, on_event);
                             }
                         }
                         // Every agentMessage item streams live as its own text block carrying its
@@ -581,7 +587,7 @@ impl ProviderTransport for CodexAppServerTransport {
                             text_started.resize(items.len(), false);
                             text_ended.resize(items.len(), false);
                             if !text_started[index] {
-                                close_thinking!();
+                                reasoning.close(on_event);
                                 text_started[index] = true;
                                 on_event(StreamEvent::TextStart {
                                     turn_id: turn_id.clone(),
@@ -605,7 +611,7 @@ impl ProviderTransport for CodexAppServerTransport {
                             if delta.is_empty() {
                                 continue;
                             }
-                            close_thinking!();
+                            reasoning.close(on_event);
                             let phase = codex_text_phase(phase.as_deref());
                             if !text_started[index] {
                                 text_started[index] = true;
@@ -651,7 +657,7 @@ impl ProviderTransport for CodexAppServerTransport {
                                     continue;
                                 }
                                 // Completed without streamed deltas: surface the whole item.
-                                close_thinking!();
+                                reasoning.close(on_event);
                                 text_started[index] = true;
                                 on_event(StreamEvent::TextStart {
                                     turn_id: turn_id.clone(),
@@ -676,7 +682,9 @@ impl ProviderTransport for CodexAppServerTransport {
                             });
                         }
                         // Plan/todo updates replace the session todo list (`updateTodos`).
-                        "todoList/updated" | "item/todoList/updated" => {
+                        // `turn/plan/updated` is the v2 protocol's checklist notification; the
+                        // other names are tolerated legacy shapes.
+                        "turn/plan/updated" | "todoList/updated" | "item/todoList/updated" => {
                             if !targets_codex_turn(params, &thread_id, codex_turn_id.as_deref()) {
                                 continue;
                             }
@@ -706,6 +714,11 @@ impl ProviderTransport for CodexAppServerTransport {
                             if !targets_codex_turn(params, &thread_id, codex_turn_id.as_deref()) {
                                 continue;
                             }
+                            // `willRetry: true` means the app-server retries the request itself
+                            // and the turn continues, so in-flight tools are not failed.
+                            if params.get("willRetry").and_then(Value::as_bool) == Some(true) {
+                                continue;
+                            }
                             let message = codex_error_notification_message(params);
                             tool_activity.fail_open_tools(&message, &turn_id, &mut *on_event);
                         }
@@ -722,7 +735,7 @@ impl ProviderTransport for CodexAppServerTransport {
                                 events.push(ev)
                             });
                             if !events.is_empty() {
-                                close_thinking!();
+                                reasoning.close(on_event);
                                 events.into_iter().for_each(&mut *on_event);
                             }
                         }
@@ -739,7 +752,7 @@ impl ProviderTransport for CodexAppServerTransport {
                             {
                                 continue;
                             }
-                            close_thinking!();
+                            reasoning.close(on_event);
                             tool_activity.handle(method, params, &turn_id, &mut *on_event);
                         }
                         "thread/tokenUsage/updated" => {
@@ -781,9 +794,12 @@ impl ProviderTransport for CodexAppServerTransport {
                 }
                 // The notification channel only closes when the app-server stdio stream ends
                 // (process exit/crash); a turn that never reported `turn/completed` is incomplete.
-                Err(ProviderTransportError::protocol(
-                    "Codex app-server exited before the turn completed.",
-                ))
+                let mut message = "Codex app-server exited before the turn completed.".to_owned();
+                if let Some(tail) = client.stderr_tail() {
+                    message.push_str(" stderr: ");
+                    message.push_str(&tail);
+                }
+                Err(ProviderTransportError::protocol(message))
             })
             .await;
 
@@ -808,16 +824,7 @@ impl ProviderTransport for CodexAppServerTransport {
         client.close().await;
         wait_res?;
 
-        if thinking_started && !thinking_closed {
-            on_event(StreamEvent::ThinkingEnd {
-                turn_id: turn_id.clone(),
-                stream_id: think_stream_id,
-                mode: ReasoningStreamMode::Summary,
-                text: thinking_text.clone(),
-                signature: None,
-                redacted: false,
-            });
-        }
+        let thinking_text = reasoning.finish(on_event);
         for index in 0..items.len() {
             if text_started.get(index).copied().unwrap_or(false)
                 && !text_ended.get(index).copied().unwrap_or(false)
@@ -889,7 +896,13 @@ impl ProviderTransport for CodexAppServerTransport {
         next_prefix.push(codex_fingerprint_message(
             persisted_assistant.as_ref().unwrap_or(&assistant),
         ));
-        let fp = codex_continuation_fingerprint(&request, &wire_dynamic_tools, &next_prefix);
+        let fp = codex_continuation_fingerprint(
+            &request,
+            &wire_dynamic_tools,
+            &next_prefix,
+            self.disable_tools,
+            self.sandbox_restrictions.as_ref(),
+        );
         let continuation = Some(ProviderContinuationState::CodexCli {
             model: request.model_id,
             thread_id,
@@ -903,6 +916,7 @@ impl ProviderTransport for CodexAppServerTransport {
             usage,
             continuation,
             raw_events,
+            model_usages: Vec::new(),
         })
     }
 }
@@ -949,7 +963,8 @@ fn codex_turn_outcome(turn: &Value, caller_cancelled: bool) -> Result<(), Provid
         .and_then(Value::as_str)
         .filter(|m| !m.trim().is_empty());
     match status {
-        "failed" => Err(ProviderTransportError::protocol(
+        "failed" => Err(codex_turn_error(
+            turn.get("error"),
             detail.unwrap_or("codex app-server turn failed."),
         )),
         "interrupted" | "cancelled" | "canceled" => {
@@ -966,11 +981,61 @@ fn codex_turn_outcome(turn: &Value, caller_cancelled: bool) -> Result<(), Provid
     }
 }
 
+/// Classifies a failed turn's `TurnError.codexErrorInfo` (a camelCase string, or a one-key object
+/// carrying `httpStatusCode`) so the harness's retry policy sees the real failure kind instead of
+/// an opaque protocol error. The raw Codex code is kept as the error `code`.
+fn codex_turn_error(error: Option<&Value>, message: &str) -> ProviderTransportError {
+    let info = error.and_then(|e| e.get("codexErrorInfo"));
+    let (code, http_status) = match info {
+        Some(Value::String(code)) => (Some(code.as_str()), None),
+        Some(Value::Object(map)) if map.len() == 1 => {
+            let (code, detail) = map.iter().next().expect("one entry");
+            let status = detail
+                .get("httpStatusCode")
+                .and_then(Value::as_u64)
+                .and_then(|s| u16::try_from(s).ok());
+            (Some(code.as_str()), status)
+        }
+        _ => (None, None),
+    };
+    let Some(code) = code else {
+        return ProviderTransportError::protocol(message);
+    };
+    let status = http_status.or(match code {
+        "unauthorized" => Some(401),
+        _ => None,
+    });
+    let mut err = match status {
+        Some(status) => {
+            let mut err = ProviderTransportError::http(status, message, HashMap::new());
+            err.code = Some(code.to_owned());
+            err
+        }
+        None => ProviderTransportError::stream_error(Some(code), message),
+    };
+    // Codex-specific transient kinds the shared stream-code table does not name. Without an
+    // upstream status, a dropped/unreachable Responses stream or an overloaded server is retryable.
+    if status.is_none()
+        && matches!(
+            code,
+            "serverOverloaded"
+                | "httpConnectionFailed"
+                | "responseStreamConnectionFailed"
+                | "responseStreamDisconnected"
+        )
+    {
+        err.is_network_transient = true;
+    }
+    err
+}
+
 /// Returns `(stored_thread_id, delta_start_index)` when the stored Codex continuation is for this
 /// model and its fingerprint matches a canonical prefix of `request.messages`.
 fn resolve_codex_resume_plan(
     request: &ProviderStepRequest,
     wire_dynamic_tools: &[Value],
+    disable_tools: bool,
+    sandbox_restrictions: Option<&CodexSandboxRestrictions>,
 ) -> Option<(String, usize)> {
     let stored = request.continuation.as_ref()?;
     let ProviderContinuationState::CodexCli {
@@ -987,7 +1052,13 @@ fn resolve_codex_resume_plan(
         }
         let normalized: Vec<CanonicalMessage> =
             prefix.iter().map(codex_fingerprint_message).collect();
-        let fp = codex_continuation_fingerprint(request, wire_dynamic_tools, &normalized);
+        let fp = codex_continuation_fingerprint(
+            request,
+            wire_dynamic_tools,
+            &normalized,
+            disable_tools,
+            sandbox_restrictions,
+        );
         if validate_continuation_state(Some(stored), "codex-cli", &request.model_id, &fp).is_some()
         {
             return Some((thread_id.clone(), prefix.len()));
@@ -997,12 +1068,38 @@ fn resolve_codex_resume_plan(
 }
 
 /// Continuation fingerprint over a prefix already normalized by [`codex_fingerprint_message`] /
-/// [`codex_fingerprint_steer`].
+/// [`codex_fingerprint_steer`]. Covers transport-level `disable_tools` and `sandbox_restrictions`
+/// in addition to `request.provider_options` so tightening sandbox/tool policy never resumes a
+/// more permissive Codex thread.
 fn codex_continuation_fingerprint(
     request: &ProviderStepRequest,
     wire_dynamic_tools: &[Value],
     normalized_prefix: &[CanonicalMessage],
+    disable_tools: bool,
+    sandbox_restrictions: Option<&CodexSandboxRestrictions>,
 ) -> String {
+    let mut stream_options = request.provider_options.clone();
+    if disable_tools {
+        stream_options.insert("__coworkTransportDisableTools".into(), Value::Bool(true));
+    }
+    if let Some(restrictions) = sandbox_restrictions {
+        let mut target_paths: Vec<String> = restrictions
+            .target_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        target_paths.sort();
+        stream_options.insert(
+            "__coworkSandboxRestrictions".into(),
+            json!({
+                "mode": restrictions.mode.map(|m| format!("{m:?}")),
+                "network": restrictions.network,
+                "yolo": restrictions.yolo,
+                "readOnlyRole": restrictions.read_only_role,
+                "targetPaths": target_paths,
+            }),
+        );
+    }
     compute_continuation_fingerprint(&ContinuationFingerprintInput {
         provider: "codex-cli",
         model_id: &request.model_id,
@@ -1010,7 +1107,7 @@ fn codex_continuation_fingerprint(
         tools: wire_dynamic_tools,
         authorized_tool_names: request.authorized_tool_names.as_deref(),
         canonical_prefix: normalized_prefix,
-        stream_options: &request.provider_options,
+        stream_options: &stream_options,
     })
 }
 
@@ -1238,19 +1335,127 @@ fn codex_developer_instructions(
     sections.join("\n\n")
 }
 
+/// Tracks Codex reasoning stream segments and paragraph breaks between summary parts.
+struct CodexReasoningStream {
+    turn_id: String,
+    segment: usize,
+    stream_id: String,
+    started: bool,
+    closed: bool,
+    total_text: String,
+    segment_text: String,
+    pending_summary_part_break: bool,
+}
+
+impl CodexReasoningStream {
+    fn new(turn_id: String) -> Self {
+        let stream_id = format!("{turn_id}:codex-think");
+        Self {
+            turn_id,
+            segment: 0,
+            stream_id,
+            started: false,
+            closed: false,
+            total_text: String::new(),
+            segment_text: String::new(),
+            pending_summary_part_break: false,
+        }
+    }
+
+    fn on_summary_part_added(&mut self) {
+        if self.started && !self.closed && !self.segment_text.is_empty() {
+            self.pending_summary_part_break = true;
+        }
+    }
+
+    fn on_delta(&mut self, delta: &str, on_event: &mut StreamEventCallback<'_>) {
+        if delta.is_empty() {
+            return;
+        }
+        if !self.started || self.closed {
+            if self.closed {
+                self.segment += 1;
+                self.stream_id = format!("{}:codex-think-{}", self.turn_id, self.segment);
+                self.closed = false;
+            }
+            self.started = true;
+            self.segment_text.clear();
+            self.pending_summary_part_break = false;
+            on_event(StreamEvent::ThinkingStart {
+                turn_id: self.turn_id.clone(),
+                stream_id: self.stream_id.clone(),
+                mode: ReasoningStreamMode::Summary,
+            });
+        }
+        let separator = if self.pending_summary_part_break {
+            self.pending_summary_part_break = false;
+            if self.segment_text.is_empty() || self.segment_text.ends_with("\n\n") {
+                ""
+            } else if self.segment_text.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            }
+        } else {
+            ""
+        };
+        let emitted = if separator.is_empty() {
+            self.total_text.push_str(delta);
+            self.segment_text.push_str(delta);
+            delta.to_owned()
+        } else {
+            let mut combined = String::with_capacity(separator.len() + delta.len());
+            combined.push_str(separator);
+            combined.push_str(delta);
+            self.total_text.push_str(&combined);
+            self.segment_text.push_str(&combined);
+            combined
+        };
+        on_event(StreamEvent::ThinkingDelta {
+            turn_id: self.turn_id.clone(),
+            stream_id: self.stream_id.clone(),
+            mode: ReasoningStreamMode::Summary,
+            delta: emitted,
+        });
+    }
+
+    fn close(&mut self, on_event: &mut StreamEventCallback<'_>) {
+        self.pending_summary_part_break = false;
+        if self.started && !self.closed {
+            self.closed = true;
+            on_event(StreamEvent::ThinkingEnd {
+                turn_id: self.turn_id.clone(),
+                stream_id: self.stream_id.clone(),
+                mode: ReasoningStreamMode::Summary,
+                text: std::mem::take(&mut self.segment_text),
+                signature: None,
+                redacted: false,
+            });
+        }
+    }
+
+    fn finish(mut self, on_event: &mut StreamEventCallback<'_>) -> String {
+        self.close(on_event);
+        self.total_text
+    }
+}
+
 /// `isInvalidCodexThreadError` parity: a stored thread the app-server no longer knows about.
 fn is_invalid_codex_thread_error(message: &str) -> bool {
     let normalized = message.to_lowercase();
-    normalized.contains("thread")
-        && [
-            "not found",
-            "invalid",
-            "expired",
-            "unknown",
-            "does not exist",
-        ]
-        .iter()
-        .any(|needle| normalized.contains(needle))
+    normalized.contains("no rollout")
+        || (normalized.contains("thread")
+            && [
+                "not found",
+                "not_found",
+                "invalid",
+                "expired",
+                "unknown",
+                "does not exist",
+                "does_not_exist",
+            ]
+            .iter()
+            .any(|needle| normalized.contains(needle)))
 }
 
 /// Builds Codex `turn/start` input parts (`turnInput.ts` parity). For a resumed thread only the new
@@ -1473,17 +1678,34 @@ fn codex_provider_option_str<'a>(
     codex_provider_option(provider_options, key).and_then(Value::as_str)
 }
 
+fn codex_authorized_allows(authorized_tool_names: Option<&[String]>, names: &[&str]) -> bool {
+    let Some(allowlist) = authorized_tool_names else {
+        return true;
+    };
+    allowlist.iter().any(|allowed| {
+        let trimmed = allowed.trim();
+        names
+            .iter()
+            .any(|candidate| trimmed.eq_ignore_ascii_case(candidate))
+    })
+}
+
 /// `codexThreadConfig` parity: the `thread/start` / `thread/resume` `config` overrides.
 /// Without network access web search is forced off and its tool config dropped; otherwise
 /// `webSearchMode` and the `webSearch` tool options (`contextSize`, `allowedDomains`,
-/// `location`) pass through when valid.
+/// `location`) pass through when valid. Also propagates per-turn `authorized_tool_names`
+/// restrictions to disable native Codex shell, file-edit, code-mode, and web-search tools when
+/// disallowed.
 fn codex_thread_config(
     provider_options: &serde_json::Map<String, Value>,
     web_search_allowed: bool,
     tools_disabled: bool,
+    authorized_tool_names: Option<&[String]>,
 ) -> serde_json::Map<String, Value> {
     let mut config = serde_json::Map::new();
-    if tools_disabled {
+    let effective_tools_disabled =
+        tools_disabled || authorized_tool_names.is_some_and(|names| names.is_empty());
+    if effective_tools_disabled {
         config.insert(
             "features".into(),
             json!({
@@ -1491,6 +1713,7 @@ fn codex_thread_config(
                 "multi_agent_v2": false,
                 "shell_tool": false,
                 "unified_exec": false,
+                "apply_patch_freeform": false,
                 "view_image": false,
                 "sleep_tool": false,
                 "apps": false,
@@ -1510,10 +1733,25 @@ fn codex_thread_config(
         }
         return config;
     }
+
+    let allow_shell = codex_authorized_allows(authorized_tool_names, &["bash", "shell"]);
+    let allow_file_edits = codex_authorized_allows(authorized_tool_names, &["write", "edit"]);
+    let allow_web_search = web_search_allowed
+        && codex_authorized_allows(authorized_tool_names, &["webSearch", "web_search"]);
+    let allow_code_mode =
+        codex_authorized_allows(authorized_tool_names, &["codeMode", "code_mode"]);
+
     // Child lifecycle, scopes, and budgets belong to Cowork's agent control.
     let mut features = serde_json::Map::new();
     features.insert("multi_agent".into(), Value::Bool(false));
     features.insert("multi_agent_v2".into(), Value::Bool(false));
+    if !allow_shell {
+        features.insert("shell_tool".into(), Value::Bool(false));
+        features.insert("unified_exec".into(), Value::Bool(false));
+    }
+    if !allow_file_edits {
+        features.insert("apply_patch_freeform".into(), Value::Bool(false));
+    }
     let explicit_code_mode =
         crate::endpoint_capabilities::read_native_tool_calling_plan(provider_options)
             .and_then(|plan| plan.codex_code_mode)
@@ -1523,11 +1761,13 @@ fn codex_thread_config(
                     .and_then(|o| o.get("codeMode"))
                     .and_then(Value::as_bool)
             });
-    if let Some(cm) = explicit_code_mode {
+    if !allow_code_mode {
+        features.insert("code_mode".into(), Value::Bool(false));
+    } else if let Some(cm) = explicit_code_mode {
         features.insert("code_mode".into(), Value::Bool(cm));
     }
     config.insert("features".into(), Value::Object(features));
-    if !web_search_allowed {
+    if !allow_web_search {
         config.insert("web_search".into(), Value::String("disabled".into()));
     } else if let Some(mode) = codex_provider_option_str(provider_options, "webSearchMode")
         .filter(|v| matches!(*v, "disabled" | "cached" | "live"))
@@ -1537,8 +1777,7 @@ fn codex_thread_config(
     if let Some(verbosity) = codex_text_verbosity(provider_options) {
         config.insert("model_verbosity".into(), Value::String(verbosity));
     }
-    if web_search_allowed && let Some(tool_config) = codex_web_search_tool_config(provider_options)
-    {
+    if allow_web_search && let Some(tool_config) = codex_web_search_tool_config(provider_options) {
         config.insert("tools".into(), json!({ "web_search": tool_config }));
     }
     config
@@ -1583,9 +1822,10 @@ fn codex_web_search_tool_config(
     (!tool_config.is_empty()).then_some(Value::Object(tool_config))
 }
 
-/// `normalizeTodoList` parity: the `todos` (or `items`) array of a todo-list payload, or the
-/// payload itself when it is an array, as `{ content, status, activeForm }` items. `None` when
-/// entries exist but none is a usable todo; an empty list clears the todos.
+/// `normalizeTodoList` parity: the `plan` (`turn/plan/updated`), `todos` or `items` array of a
+/// todo-list payload, or the payload itself when it is an array, as
+/// `{ content, status, activeForm }` items. `None` when entries exist but none is a usable todo;
+/// an empty list clears the todos.
 fn normalize_codex_todo_list(value: &Value) -> Option<Vec<Value>> {
     let non_empty_array = |key: &str| {
         value
@@ -1593,7 +1833,10 @@ fn normalize_codex_todo_list(value: &Value) -> Option<Vec<Value>> {
             .and_then(Value::as_array)
             .filter(|a| !a.is_empty())
     };
-    let candidates: &[Value] = match non_empty_array("todos").or_else(|| non_empty_array("items")) {
+    let candidates: &[Value] = match non_empty_array("plan")
+        .or_else(|| non_empty_array("todos"))
+        .or_else(|| non_empty_array("items"))
+    {
         Some(items) => items,
         None => value.as_array().map(Vec::as_slice).unwrap_or_default(),
     };
@@ -1604,16 +1847,17 @@ fn normalize_codex_todo_list(value: &Value) -> Option<Vec<Value>> {
     (!todos.is_empty() || candidates.is_empty()).then_some(todos)
 }
 
-/// `normalizeTodoItem` parity.
+/// `normalizeTodoItem` parity; also accepts the v2 `TurnPlanStep` shape
+/// (`{ step, status: "pending" | "inProgress" | "completed" }`).
 fn normalize_codex_todo_item(value: &Value) -> Option<Value> {
     let record = value.as_object()?;
-    let content = ["content", "title", "text", "task"]
+    let content = ["content", "step", "title", "text", "task"]
         .iter()
         .find_map(|key| record.get(*key).and_then(Value::as_str))
         .filter(|c| !c.is_empty())?;
     let status = match record.get("status").and_then(Value::as_str) {
         Some(s @ ("completed" | "in_progress" | "pending")) => s,
-        Some("in-progress") => "in_progress",
+        Some("in-progress" | "inProgress") => "in_progress",
         Some("done") => "completed",
         _ => "pending",
     };
@@ -1640,15 +1884,16 @@ fn codex_error_notification_message(params: &Value) -> String {
         .unwrap_or_else(|| "codex app-server error".to_owned())
 }
 
-/// Normalized `codex-cli.reasoningEffort` (top-level fallback) forwarded as `turn/start.effort`
-/// (`normalizeEffort` parity: `none`/unknown values are omitted).
+/// Normalized `codex-cli.reasoningEffort` (top-level fallback) forwarded as `turn/start.effort`.
+/// `none` is a real app-server effort and must be sent: omitting `effort` keeps the thread's
+/// previous effort. Unknown values are omitted.
 fn codex_reasoning_effort(provider_options: &serde_json::Map<String, Value>) -> Option<String> {
     let raw = codex_provider_option_str(provider_options, "reasoningEffort")?
         .trim()
         .to_ascii_lowercase();
     matches!(
         raw.as_str(),
-        "minimal" | "light" | "low" | "medium" | "high" | "xhigh" | "max"
+        "none" | "minimal" | "light" | "low" | "medium" | "high" | "xhigh" | "max"
     )
     .then_some(raw)
 }
@@ -1661,6 +1906,11 @@ fn codex_reasoning_summary(
     model_declares_summary: Option<bool>,
 ) -> Option<String> {
     if model_declares_summary == Some(false) {
+        return None;
+    }
+    if codex_provider_option_str(provider_options, "reasoningEffort")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+    {
         return None;
     }
     codex_provider_option_str(provider_options, "reasoningSummary")
@@ -1682,17 +1932,7 @@ fn codex_model_declares_reasoning_summary(
     built_in_dir: Option<&Path>,
     model_id: &str,
 ) -> Option<bool> {
-    static REGISTRIES: OnceLock<Mutex<HashMap<PathBuf, Arc<ModelRegistry>>>> = OnceLock::new();
-    let dir = built_in_dir?;
-    let registry = {
-        let cache = REGISTRIES.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-        Arc::clone(
-            guard
-                .entry(dir.to_path_buf())
-                .or_insert_with(|| Arc::new(ModelRegistry::load_from_builtin_dir(dir))),
-        )
-    };
+    let registry = ModelRegistry::shared(built_in_dir?);
     registry.get(ProviderName::CodexCli, model_id).map(|model| {
         model
             .provider_options_defaults
@@ -1732,4 +1972,165 @@ fn resolve_effective_codex_restrictions(
         restrictions.read_only_role = true;
     }
     restrictions
+}
+
+#[cfg(test)]
+mod turn_outcome_tests {
+    use super::*;
+
+    fn failed(error: Value) -> ProviderTransportError {
+        codex_turn_outcome(&json!({ "status": "failed", "error": error }), false)
+            .expect_err("failed turn")
+    }
+
+    #[test]
+    fn failed_turn_codex_error_info_drives_retry_classification() {
+        let err = failed(json!({ "message": "slow down", "codexErrorInfo": "rateLimitExceeded" }));
+        assert_eq!(err.code.as_deref(), Some("rateLimitExceeded"));
+        assert!(err.is_retryable());
+
+        let err = failed(json!({ "message": "busy", "codexErrorInfo": "serverOverloaded" }));
+        assert!(err.is_retryable());
+
+        let err = failed(json!({ "message": "dropped",
+            "codexErrorInfo": { "responseStreamDisconnected": { "httpStatusCode": null } } }));
+        assert_eq!(err.code.as_deref(), Some("responseStreamDisconnected"));
+        assert!(err.is_retryable());
+
+        let err = failed(json!({ "message": "upstream",
+            "codexErrorInfo": { "responseStreamConnectionFailed": { "httpStatusCode": 502 } } }));
+        assert_eq!(err.status, Some(502));
+        assert!(err.is_retryable());
+
+        let err = failed(json!({ "message": "sign in again", "codexErrorInfo": "unauthorized" }));
+        assert_eq!(err.status, Some(401));
+        assert!(!err.is_retryable());
+
+        let err =
+            failed(json!({ "message": "too long", "codexErrorInfo": "contextWindowExceeded" }));
+        assert_eq!(err.code.as_deref(), Some("contextWindowExceeded"));
+        assert_eq!(err.message, "too long");
+        assert!(!err.is_retryable());
+
+        let err = failed(json!({ "message": "boom" }));
+        assert!(err.code.is_none() && err.status.is_none());
+        assert_eq!(err.message, "boom");
+    }
+
+    #[test]
+    fn effort_none_is_forwarded() {
+        let mut opts = serde_json::Map::new();
+        opts.insert("codex-cli".into(), json!({ "reasoningEffort": "none" }));
+        assert_eq!(codex_reasoning_effort(&opts).as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn invalid_codex_thread_error_matches_no_rollout_and_rpc_metadata() {
+        assert!(is_invalid_codex_thread_error(
+            "no rollout found for thread thr-123"
+        ));
+        assert!(is_invalid_codex_thread_error(
+            "no rollout found for thread thr-123 (code=-32600)"
+        ));
+        assert!(is_invalid_codex_thread_error(
+            "resume failed (code=-32600, type=thread_not_found)"
+        ));
+        assert!(is_invalid_codex_thread_error("Thread does not exist"));
+        assert!(!is_invalid_codex_thread_error("rate limit exceeded"));
+        assert!(!is_invalid_codex_thread_error("connection reset by peer"));
+    }
+
+    #[test]
+    fn reasoning_summary_part_added_inserts_paragraph_boundary_only_between_parts() {
+        let mut reasoning = CodexReasoningStream::new("t1".to_owned());
+        let mut events = Vec::new();
+        let mut emit = |ev: StreamEvent| events.push(ev);
+
+        // Leading summaryPartAdded (index 0) before any text must not add leading newlines.
+        reasoning.on_summary_part_added();
+        reasoning.on_delta("First summary.", &mut emit);
+        // Subsequent summaryPartAdded inserts a paragraph break before the next part's delta.
+        reasoning.on_summary_part_added();
+        reasoning.on_delta("Second summary.\n", &mut emit);
+        // If prior part already ended in one newline, only one additional newline is added.
+        reasoning.on_summary_part_added();
+        reasoning.on_delta("Third summary.", &mut emit);
+        // Trailing summaryPartAdded with no following delta leaves no trailing newlines.
+        reasoning.on_summary_part_added();
+        let total = reasoning.finish(&mut emit);
+
+        let expected = "First summary.\n\nSecond summary.\n\nThird summary.";
+        assert_eq!(total, expected);
+        let streamed_deltas: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ThinkingDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed_deltas, expected);
+        let ended = events
+            .iter()
+            .find_map(|ev| match ev {
+                StreamEvent::ThinkingEnd { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("ThinkingEnd emitted");
+        assert_eq!(ended, expected);
+    }
+
+    #[test]
+    fn codex_thread_config_and_fingerprint_respect_authorized_tools_and_restrictions() {
+        let mut opts = serde_json::Map::new();
+        opts.insert(
+            "codex-cli".into(),
+            json!({ "webSearchMode": "live", "codeMode": true }),
+        );
+
+        // Empty allowlist disables all tools identically to tools_disabled == true.
+        let empty_cfg = codex_thread_config(&opts, true, false, Some(&[]));
+        assert_eq!(empty_cfg["web_search"], json!("disabled"));
+        assert_eq!(empty_cfg["features"]["shell_tool"], json!(false));
+        assert_eq!(empty_cfg["features"]["unified_exec"], json!(false));
+        assert_eq!(empty_cfg["features"]["apply_patch_freeform"], json!(false));
+        assert_eq!(empty_cfg["features"]["code_mode"], json!(false));
+
+        // Read-only allowlist disables shell, file edits, web search, and code mode.
+        let ro_tools = vec!["read".to_string(), "glob".to_string(), "grep".to_string()];
+        let ro_cfg = codex_thread_config(&opts, true, false, Some(&ro_tools));
+        assert_eq!(ro_cfg["web_search"], json!("disabled"));
+        assert_eq!(ro_cfg["features"]["shell_tool"], json!(false));
+        assert_eq!(ro_cfg["features"]["unified_exec"], json!(false));
+        assert_eq!(ro_cfg["features"]["apply_patch_freeform"], json!(false));
+        assert_eq!(ro_cfg["features"]["code_mode"], json!(false));
+
+        // Continuation fingerprint changes when disable_tools or sandbox_restrictions changes.
+        let req = ProviderStepRequest {
+            model_id: "gpt-5.4".into(),
+            base_url: None,
+            api_key: None,
+            extra_headers: HashMap::new(),
+            system_prompt: "Sys".into(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            authorized_tool_names: None,
+            provider_options: opts,
+            continuation: None,
+            policy: cowork_inference::RequestPolicy::default(),
+            turn_id: "t1".into(),
+        };
+        let fp_base = codex_continuation_fingerprint(&req, &[], &[], false, None);
+        let fp_disabled = codex_continuation_fingerprint(&req, &[], &[], true, None);
+        let restricted = CodexSandboxRestrictions {
+            mode: Some(SandboxMode::ReadOnly),
+            network: Some(false),
+            yolo: Some(false),
+            read_only_role: true,
+            target_paths: Vec::new(),
+        };
+        let fp_restricted =
+            codex_continuation_fingerprint(&req, &[], &[], false, Some(&restricted));
+        assert_ne!(fp_base, fp_disabled);
+        assert_ne!(fp_base, fp_restricted);
+    }
 }

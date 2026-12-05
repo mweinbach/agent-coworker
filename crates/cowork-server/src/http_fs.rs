@@ -7,12 +7,11 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use bytes::Bytes;
 use cowork_config::{canonicalize_sync, is_inside};
-use cowork_harness::ooxml::read_file_change_version;
 use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode, same_file_identity};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::workspace_file_monitor::WorkspaceFileChangeEvent;
+use crate::workspace_file_monitor::{WorkspaceFileChangeEvent, read_file_change_version};
 
 mod no_replace_rename;
 
@@ -218,8 +217,12 @@ fn query_map(query: Option<&str>) -> HashMap<String, String> {
 /// Reads `dir` (an already-confined directory) into explorer entries, folders first, then by
 /// case-insensitive name (`listDirectoryEntries` in `webDesktopRoutes.ts`). Names starting with
 /// `.` or `~$` are hidden and skipped unless `include_hidden` is set.
+///
+/// Symlinks whose targets resolve outside `canonical_roots` (or are dangling) are never followed
+/// for metadata, preventing an existence/size/mtime oracle for arbitrary host paths (`SRV-04`).
 fn list_directory_entries(
     dir: &Path,
+    canonical_roots: &[PathBuf],
     include_hidden: bool,
 ) -> Result<Vec<FsListEntry>, FsRouteError> {
     let read_dir = std::fs::read_dir(dir).map_err(FsRouteError::from_io)?;
@@ -233,7 +236,14 @@ fn list_directory_entries(
             continue;
         }
         let full_path = entry.path();
-        let meta = std::fs::metadata(&full_path).ok();
+        let lstat = std::fs::symlink_metadata(&full_path).ok();
+        let meta = match lstat {
+            Some(ref m) if m.file_type().is_symlink() => std::fs::canonicalize(&full_path)
+                .ok()
+                .filter(|real| real_path_within_roots(canonical_roots, real))
+                .and_then(|real| std::fs::metadata(real).ok()),
+            other => other,
+        };
         let is_directory = meta.as_ref().is_some_and(|m| m.is_dir());
         let size_bytes = meta.as_ref().and_then(|m| (!m.is_dir()).then_some(m.len()));
         let modified_at_ms = meta
@@ -277,7 +287,9 @@ pub fn handle_fs_list(
     let include_hidden = params.get("includeHidden").map(String::as_str) == Some("true");
 
     let safe_dir = assert_path_within_roots(allowed_roots, default_cwd, raw_path)?;
-    let entries = list_directory_entries(&safe_dir, include_hidden)?;
+    let canonical_roots: Vec<PathBuf> =
+        allowed_roots.iter().map(|p| canonicalize_sync(p)).collect();
+    let entries = list_directory_entries(&safe_dir, &canonical_roots, include_hidden)?;
 
     let body = serde_json::to_vec(&entries).unwrap_or_default();
     Ok(Response::builder()
@@ -569,7 +581,7 @@ const DIRECTORY_PAGE_STYLE: &str = concat!(
 /// the workspace root that contains it, so it can never point outside the roots. `dir` must be a
 /// canonical, already-confined directory; `canonical_roots` are the canonicalized roots.
 fn render_directory_html(dir: &Path, canonical_roots: &[PathBuf]) -> Result<String, FsRouteError> {
-    let entries = list_directory_entries(dir, true)?;
+    let entries = list_directory_entries(dir, canonical_roots, true)?;
     let containing_root = canonical_roots
         .iter()
         .filter(|root| is_inside(root, dir))

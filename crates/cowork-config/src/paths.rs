@@ -374,7 +374,7 @@ pub fn crosses_protected_metadata(base: &Path, target: &Path, platform: &str) ->
     let lex_target = normalize_lexical_path(target);
     let fold = fs_case_sensitivity(platform) == CaseSensitivity::Insensitive;
 
-    let rel = if platform == "win32" {
+    let rel = if fold {
         let b_low = PathBuf::from(lex_base.to_string_lossy().to_lowercase());
         let t_low = PathBuf::from(lex_target.to_string_lossy().to_lowercase());
         match t_low.strip_prefix(&b_low) {

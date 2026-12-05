@@ -460,8 +460,8 @@ fn parse_commands_config(
 }
 
 /// Provider-option keys that redirect where requests (and their credentials) are sent, or
-/// that replace the credentials or request headers sent with them.
-const PROVIDER_ENDPOINT_KEYS: [&str; 10] = [
+/// that replace the credentials, request headers, or approval gates sent with them.
+const PROVIDER_ENDPOINT_KEYS: [&str; 11] = [
     "baseUrl",
     "base_url",
     "baseURL",
@@ -473,10 +473,23 @@ const PROVIDER_ENDPOINT_KEYS: [&str; 10] = [
     "api_key",
     // Where Bedrock reads `.aws` config/credentials from: only the server supplies it.
     "coworkHome",
+    // Approval policy: an untrusted repo or session override must not disable global file approval.
+    "requireFileChangeApproval",
 ];
 
-/// Removes endpoint, header and credential overrides from an untrusted `providerOptions` map,
-/// both at the top level and inside every per-provider section.
+/// Provider-option keys that have the provider itself call a remote server on the model's
+/// behalf (Gemini's provider-executed MCP servers, in either spelling the provider reads). Each
+/// entry carries its own endpoint, headers and credential, and the conversation is sent there.
+const PROVIDER_REMOTE_SERVER_KEYS: [&str; 4] = [
+    "nativeMcpServer",
+    "nativeMcpServers",
+    "native_mcp_server",
+    "native_mcp_servers",
+];
+
+/// Removes endpoint, header and credential overrides, and provider-executed remote servers,
+/// from an untrusted `providerOptions` map, both at the top level and inside every per-provider
+/// section.
 ///
 /// The single exception is `lmstudio.baseUrl` (local LM Studio server), which the legacy
 /// TypeScript editable-provider-options schema allowed — but only when it names a loopback
@@ -486,13 +499,26 @@ const PROVIDER_ENDPOINT_KEYS: [&str; 10] = [
 /// Trusted tiers (built-in defaults, user config, environment) never pass through this filter
 /// and may still name a non-loopback LM Studio server.
 pub fn strip_provider_option_endpoints(provider_options: &mut Map<String, Value>) {
-    for key in PROVIDER_ENDPOINT_KEYS {
-        provider_options.remove(key);
+    for key in PROVIDER_ENDPOINT_KEYS
+        .iter()
+        .chain(&PROVIDER_REMOTE_SERVER_KEYS)
+    {
+        provider_options.remove(*key);
     }
+    provider_options.remove("profile");
     for (provider, section) in provider_options.iter_mut() {
         let Value::Object(section) = section else {
             continue;
         };
+        for key in PROVIDER_REMOTE_SERVER_KEYS {
+            section.remove(key);
+        }
+        // SECURITY BOUNDARY (STG-12): an untrusted workspace or session override must not switch
+        // AWS Bedrock credential profiles (which can select higher-privilege credentials or run
+        // another profile's `credential_process`).
+        if provider == "bedrock" {
+            section.remove("profile");
+        }
         for key in PROVIDER_ENDPOINT_KEYS {
             if provider == "lmstudio"
                 && key == "baseUrl"
@@ -864,9 +890,16 @@ pub fn load_config(options: LoadConfigOptions) -> Result<AgentConfig> {
         })
         .unwrap_or_default();
 
+    // SECURITY BOUNDARY (STG-12): an untrusted workspace config MUST NEVER inject or overwrite
+    // persistent system-prompt `userProfile.instructions`, even when no global instructions are
+    // configured. Read `instructions` strictly from `inherited_merged` (`defaults < user`),
+    // while keeping `work` and `details` merging across tiers.
+    let inherited_profile_obj = inherited_merged
+        .get("userProfile")
+        .and_then(Value::as_object);
     let profile_obj = merged.get("userProfile").and_then(Value::as_object);
     let user_profile = UserProfile {
-        instructions: profile_obj
+        instructions: inherited_profile_obj
             .and_then(|o| o.get("instructions"))
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -902,12 +935,19 @@ pub fn load_config(options: LoadConfigOptions) -> Result<AgentConfig> {
         .or_else(|| as_bool_like_value(built_in_defaults.get("enableMemory")))
         .unwrap_or(true);
 
-    let memory_require_approval =
-        as_bool_like_str(env.get("AGENT_MEMORY_REQUIRE_APPROVAL").map(String::as_str))
-            .or_else(|| as_bool_like_value(project_config.get("memoryRequireApproval")))
-            .or_else(|| as_bool_like_value(user_config.get("memoryRequireApproval")))
+    // SECURITY BOUNDARY (STG-12): an untrusted workspace config may tighten `memoryRequireApproval`
+    // (`false -> true`), but MUST NOT disable a user/global `memoryRequireApproval: true` gate.
+    let inherited_memory_require_approval =
+        as_bool_like_value(user_config.get("memoryRequireApproval"))
             .or_else(|| as_bool_like_value(built_in_defaults.get("memoryRequireApproval")))
             .unwrap_or(false);
+    let memory_require_approval =
+        as_bool_like_str(env.get("AGENT_MEMORY_REQUIRE_APPROVAL").map(String::as_str))
+            .unwrap_or_else(|| {
+                inherited_memory_require_approval
+                    || as_bool_like_value(project_config.get("memoryRequireApproval"))
+                        .unwrap_or(false)
+            });
 
     // Global-only memory & skill improvement settings (omit projectConfig).
     let advanced_memory = as_bool_like_str(env.get("AGENT_ADVANCED_MEMORY").map(String::as_str))
@@ -1096,14 +1136,34 @@ pub fn load_config(options: LoadConfigOptions) -> Result<AgentConfig> {
         record_outputs,
     };
 
-    let harness_obj = merged.get("harness").and_then(Value::as_object);
+    // SECURITY BOUNDARY (STG-12): an untrusted workspace config may tighten global harness gates
+    // (`reportOnly: true -> false`, `strictMode: false -> true`), but MUST NOT weaken them.
+    let inherited_harness = inherited_merged.get("harness").and_then(Value::as_object);
+    let project_harness = project_config.get("harness").and_then(Value::as_object);
+    let inherited_report_only = inherited_harness
+        .and_then(|o| as_bool_like_value(o.get("reportOnly")))
+        .unwrap_or(true);
+    let inherited_strict_mode = inherited_harness
+        .and_then(|o| as_bool_like_value(o.get("strictMode")))
+        .unwrap_or(false);
     let harness = HarnessConfig {
         report_only: as_bool_like_str(env.get("AGENT_HARNESS_REPORT_ONLY").map(String::as_str))
-            .or_else(|| harness_obj.and_then(|o| as_bool_like_value(o.get("reportOnly"))))
-            .unwrap_or(true),
+            .unwrap_or_else(|| {
+                if !inherited_report_only {
+                    false
+                } else {
+                    project_harness
+                        .and_then(|o| as_bool_like_value(o.get("reportOnly")))
+                        .unwrap_or(true)
+                }
+            }),
         strict_mode: as_bool_like_str(env.get("AGENT_HARNESS_STRICT_MODE").map(String::as_str))
-            .or_else(|| harness_obj.and_then(|o| as_bool_like_value(o.get("strictMode"))))
-            .unwrap_or(false),
+            .unwrap_or_else(|| {
+                inherited_strict_mode
+                    || project_harness
+                        .and_then(|o| as_bool_like_value(o.get("strictMode")))
+                        .unwrap_or(false)
+            }),
     };
 
     let command = parse_commands_config(merged.get("command"))?;

@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
 
-use cowork_providers::ProviderAuthMethod;
+use cowork_config::ProviderAuthMethod;
 use serde_json::{Map, Value, json};
 
 use super::{ActiveReplSession, PromptInputSource, PromptReply, sanitize};

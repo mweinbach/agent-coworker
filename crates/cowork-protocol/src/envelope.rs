@@ -146,6 +146,8 @@ impl EnvelopeParseError {
     }
 }
 
+const MAX_SAFE_FLOAT_ID_EXCLUSIVE: f64 = 9_007_199_254_740_992.0; // 2^53
+
 fn parse_valid_id(val: &Value) -> Option<JsonRpcLiteId> {
     match val {
         Value::String(s) => Some(JsonRpcLiteId::String(s.clone())),
@@ -155,8 +157,7 @@ fn parse_valid_id(val: &Value) -> Option<JsonRpcLiteId> {
             } else if let Some(u) = n.as_u64() {
                 i64::try_from(u).ok().map(JsonRpcLiteId::Number)
             } else if let Some(f) = n.as_f64() {
-                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64
-                {
+                if f.is_finite() && f.fract() == 0.0 && f.abs() < MAX_SAFE_FLOAT_ID_EXCLUSIVE {
                     Some(JsonRpcLiteId::Number(f as i64))
                 } else {
                     None
@@ -205,6 +206,10 @@ fn parse_strict_error_object(val: &Value) -> Option<JsonRpcLiteError> {
     })
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "built only for malformed frames; the error is the JSON-RPC reply sent back as-is"
+)]
 fn validate_object_envelope(
     obj: &Map<String, Value>,
 ) -> Result<JsonRpcLiteClientMessage, EnvelopeParseError> {
@@ -251,13 +256,13 @@ fn validate_object_envelope(
         ));
     }
 
-    // 3. Try ClientResponse: keys subset of {"id", "result", "error"}, requires "id" and ("result" or "error")
+    // 3. Try ClientResponse: keys subset of {"id", "result", "error"}, requires "id" and exactly one of "result" or "error"
     if obj.contains_key("id")
         && !obj.contains_key("method")
         && obj
             .keys()
             .all(|k| matches!(k.as_str(), "id" | "result" | "error"))
-        && (obj.contains_key("result") || obj.contains_key("error"))
+        && (obj.contains_key("result") ^ obj.contains_key("error"))
         && let Some(id) = obj.get("id").and_then(parse_valid_id)
     {
         let error = match obj.get("error") {
@@ -279,13 +284,14 @@ fn validate_object_envelope(
     Err(invalid_envelope())
 }
 
-/// Strictly parses a UTF-8 JSON-RPC-lite text frame, rejecting `"jsonrpc": "2.0"`, batches, and unknown keys.
-pub fn parse_client_message(raw: &str) -> Result<JsonRpcLiteClientMessage, EnvelopeParseError> {
-    let value: Value = serde_json::from_str(raw).map_err(|_| EnvelopeParseError {
-        id: None,
-        error: JsonRpcLiteError::new(error_codes::PARSE_ERROR, "Invalid JSON"),
-    })?;
-
+/// Strictly parses an already-decoded JSON value as a JSON-RPC-lite client frame.
+#[allow(
+    clippy::result_large_err,
+    reason = "built only for malformed frames; the error is the JSON-RPC reply sent back as-is"
+)]
+pub fn parse_client_message_value(
+    value: &Value,
+) -> Result<JsonRpcLiteClientMessage, EnvelopeParseError> {
     let Value::Object(obj) = value else {
         return Err(EnvelopeParseError {
             id: None,
@@ -293,10 +299,28 @@ pub fn parse_client_message(raw: &str) -> Result<JsonRpcLiteClientMessage, Envel
         });
     };
 
-    validate_object_envelope(&obj)
+    validate_object_envelope(obj)
+}
+
+/// Strictly parses a UTF-8 JSON-RPC-lite text frame, rejecting `"jsonrpc": "2.0"`, batches, and unknown keys.
+#[allow(
+    clippy::result_large_err,
+    reason = "built only for malformed frames; the error is the JSON-RPC reply sent back as-is"
+)]
+pub fn parse_client_message(raw: &str) -> Result<JsonRpcLiteClientMessage, EnvelopeParseError> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| EnvelopeParseError {
+        id: None,
+        error: JsonRpcLiteError::new(error_codes::PARSE_ERROR, "Invalid JSON"),
+    })?;
+
+    parse_client_message_value(&value)
 }
 
 /// Decodes raw WebSocket binary or text bytes into a validated `JsonRpcLiteClientMessage`.
+#[allow(
+    clippy::result_large_err,
+    reason = "built only for malformed frames; the error is the JSON-RPC reply sent back as-is"
+)]
 pub fn decode_client_message_bytes(
     raw: &[u8],
 ) -> Result<JsonRpcLiteClientMessage, EnvelopeParseError> {

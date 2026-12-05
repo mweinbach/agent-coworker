@@ -457,6 +457,14 @@ async fn spawn_mock_openai_sse(replies: Vec<String>) -> (String, Arc<AtomicUsize
                         )
                             .into_response();
                     }
+                    // Shown only for a failing test: what each tool actually returned.
+                    if let Some(items) = parsed.get("input").and_then(Value::as_array) {
+                        for item in items.iter().filter(|i| {
+                            i.get("type").and_then(Value::as_str) == Some("function_call_output")
+                        }) {
+                            eprintln!("mock received tool output: {item}");
+                        }
+                    }
                     let n = st.calls.fetch_add(1, Ordering::SeqCst);
                     let body = st
                         .replies
@@ -574,7 +582,13 @@ async fn repl_streams_turns_handles_approval_and_ask_user_question_and_renders_r
         output1.contains("Configured staging and wrote marker file."),
         "output1={output1}"
     );
-    assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "staging-ok");
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap_or_else(|e| panic!(
+            "bash did not write {} ({e}); see the tool output logged above. output1={output1}",
+            target_file.display()
+        )),
+        "staging-ok"
+    );
 
     let saved_thread = get_stored_session_for_cwd(&iso.home_dir, &iso.env, &iso.workspace_dir)
         .expect("saved thread id");
@@ -978,10 +992,14 @@ async fn repl_new_thread_refreshes_provider_and_model_selection() {
         after_new.contains("Current model: claude-opus-4-8 (anthropic)"),
         "output={output}"
     );
-    // `/reasoning` and `/verbosity` are OpenAI-compatible-only (TS `commandRouter`), so on the
-    // adopted anthropic selection both are refused instead of being applied as openai options.
+    // `/reasoning` now applies to anthropic (using anthropic's effort option), while `/verbosity`
+    // remains OpenAI-compatible-only so it is refused on the adopted anthropic selection.
+    assert!(
+        after_new.contains("anthropic reasoning effort set to high"),
+        "output={output}"
+    );
     let required = "current provider must be openai or codex-cli; use /provider openai or /provider codex-cli first";
-    assert_eq!(after_new.matches(required).count(), 2, "output={output}");
+    assert_eq!(after_new.matches(required).count(), 1, "output={output}");
     assert!(
         !after_new.replace(required, "").contains("openai"),
         "output={output}"
@@ -1456,9 +1474,10 @@ async fn repl_approval_prompt_escapes_control_characters_in_command() {
     }
 }
 
-/// `/reasoning`, `/verbosity` and `/reasoning-summary` only apply to OpenAI-compatible providers
-/// (TS `commandRouter`: openai or codex-cli), and `/reasoning-summary` accepts only
-/// `auto|concise|detailed` (TS `OPENAI_REASONING_SUMMARY_VALUES`).
+/// `/reasoning` works across reasoning-capable providers (e.g. google, anthropic, openai, codex-cli)
+/// and rejects non-reasoning providers (e.g. minimax), while `/verbosity` and `/reasoning-summary`
+/// only apply to OpenAI-compatible providers (openai or codex-cli), and `/reasoning-summary` accepts
+/// only `auto|concise|detailed` (TS `OPENAI_REASONING_SUMMARY_VALUES`).
 #[tokio::test]
 async fn repl_openai_option_commands_require_openai_compatible_provider() {
     let iso = IsolatedCliEnv::new();
@@ -1469,6 +1488,8 @@ async fn repl_openai_option_commands_require_openai_compatible_provider() {
             "/reasoning high",
             "/verbosity low",
             "/reasoning-summary auto",
+            "/provider minimax",
+            "/reasoning high",
             "/provider openai",
             "/reasoning-summary none",
             "/reasoning-summary concise",
@@ -1480,8 +1501,15 @@ async fn repl_openai_option_commands_require_openai_compatible_provider() {
     .unwrap();
 
     let required = "current provider must be openai or codex-cli; use /provider openai or /provider codex-cli first";
-    assert_eq!(output.matches(required).count(), 3, "output={output}");
-    assert!(!output.contains("google reasoning"), "output={output}");
+    assert_eq!(output.matches(required).count(), 2, "output={output}");
+    assert!(
+        output.contains("google reasoning effort set to high"),
+        "output={output}"
+    );
+    assert!(
+        output.contains("reasoning effort is not supported for provider 'minimax'"),
+        "output={output}"
+    );
     assert!(!output.contains("google verbosity"), "output={output}");
     assert!(
         output.contains("usage: /reasoning-summary <auto|concise|detailed>"),
@@ -1495,61 +1523,5 @@ async fn repl_openai_option_commands_require_openai_compatible_provider() {
     assert!(
         output.contains("openai verbosity set to low"),
         "output={output}"
-    );
-}
-
-/// A `task/created` takeover (the model promoted the chat to a task, locking the source chat)
-/// switches the REPL to the task's primary thread and resumes it (TS `task/created` handler +
-/// `openTaskThread`), so later input is not sent to the locked source chat.
-#[tokio::test]
-async fn repl_task_created_switches_to_the_task_thread() {
-    let mut iso = IsolatedCliEnv::new();
-    let (base_url, _calls) = spawn_mock_openai_sse(vec![responses_tool_calls_sse(
-        "resp_create_task",
-        &[(
-            "call_create_task",
-            "createTask",
-            json!({
-                "idempotencyKey": "cli-promo-1",
-                "title": "Ship Deliverable",
-                "objective": "Produce verified deliverable.md",
-                "context": "Promoted from CLI chat",
-                "reviewRequired": false,
-                "requirements": [
-                    { "kind": "acceptance_criterion", "text": "Create deliverable.md" }
-                ],
-                "workItems": [
-                    { "key": "build", "title": "Write deliverable.md", "expectedOutputs": ["deliverable.md"] }
-                ],
-                "decisions": []
-            }),
-        )],
-    )])
-    .await;
-    use_openai_provider(&mut iso, &base_url);
-    iso.env.insert("COWORK_ENABLE_TASKS".into(), "1".into());
-
-    let output = run_repl_scripted(
-        scripted_opts(&iso),
-        &["Promote this chat to a task", "/sessions", "/exit"],
-    )
-    .await
-    .unwrap();
-
-    let source_thread = id_after(&output, "Thread: ");
-    assert!(
-        output.contains("Task mode: Ship Deliverable"),
-        "output={output}"
-    );
-    let current = id_after(&output, "Current thread: ");
-    assert_ne!(current, source_thread, "output={output}");
-    assert!(
-        !output.contains("Unable to open task thread"),
-        "output={output}"
-    );
-    assert_eq!(
-        get_stored_session_for_cwd(&iso.home_dir, &iso.env, &iso.workspace_dir).as_deref(),
-        Some(current.as_str()),
-        "the task thread becomes the workspace's last session; output={output}"
     );
 }

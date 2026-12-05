@@ -1,0 +1,64 @@
+[package]
+name = "cowork-desktop"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+# A bare `cargo run` at the workspace root launches the desktop app.
+default-run = "cowork-desktop"
+
+[[bin]]
+name = "cowork-desktop"
+path = "src/main.rs"
+test = false
+
+[features]
+tooling = ["rune/tooling"]
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.23"
+calamine.workspace = true
+chrono.workspace = true
+cowork-config.workspace = true
+cowork-protocol.workspace = true
+csv.workspace = true
+dirs.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+katex-native = { version = "0.1.1", features = ["raster"] }
+minisign-verify = "0.3"
+notify.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+reqwest.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
+rune-notify.workspace = true
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing-subscriber.workspace = true
+trash = "5"
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = { version = "0.27", default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bench]]
+name = "ui_perf"
+harness = false

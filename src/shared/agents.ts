@@ -154,39 +154,3 @@ export const childAgentReportSchema: z.ZodType<ChildAgentReport> = z
     residualRisks: z.array(z.string().trim().min(1)).optional(),
   })
   .strict();
-
-type AgentReportStatus = {
-  reportRequired: boolean;
-  reportFound: boolean;
-  reportValid: boolean;
-  reportBlockCount: number;
-  reportDiagnostic: string | null;
-};
-
-type AgentInspectResult = {
-  agent: PersistentAgentSummary;
-  latestAssistantText: string | null;
-  parsedReport: ChildAgentReport | null;
-  reportRequired: boolean;
-  reportFound: boolean;
-  reportValid: boolean;
-  reportBlockCount: number;
-  reportDiagnostic: string | null;
-  sessionUsage: SessionUsageSnapshot | null;
-  lastTurnUsage: TurnUsage | null;
-};
-
-const agentInspectResultSchema: z.ZodType<AgentInspectResult> = z
-  .object({
-    agent: persistentAgentSummarySchema,
-    latestAssistantText: z.string().nullable(),
-    parsedReport: childAgentReportSchema.nullable(),
-    reportRequired: z.boolean(),
-    reportFound: z.boolean(),
-    reportValid: z.boolean(),
-    reportBlockCount: z.number().int().min(0),
-    reportDiagnostic: z.string().nullable(),
-    sessionUsage: sessionUsageSnapshotSchema.nullable(),
-    lastTurnUsage: turnUsageSchema.nullable(),
-  })
-  .strict();

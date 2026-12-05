@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use cowork_config::ensure_private_dir_sync;
 use serde::{Deserialize, Serialize};
+
+use crate::managed_runtime::build_isolated_runtime_env;
 
 use super::installer::{
     CodexRuntimeTarget, managed_codex_current_path, managed_codex_root,
@@ -39,35 +40,24 @@ pub fn resolve_codex_home(cowork_home: &Path) -> PathBuf {
 
 /// Builds the child environment for `codex app-server`:
 /// - Creates `<cowork_home>/auth/codex-cli` with `0700` permissions.
-/// - Strips every inherited `CODEX_*` variable (case-insensitively) and `COWORK_DESKTOP_PARENT_MANAGED`.
+/// - Strips every inherited `CODEX_*` variable (case-insensitively), every ambient provider
+///   credential prefix, and `COWORK_DESKTOP_PARENT_MANAGED`, matching the other managed
+///   runtimes so native shell tools cannot inherit unrelated saved or ambient credentials.
 /// - Pins `CODEX_HOME` to `<cowork_home>/auth/codex-cli`.
 pub fn build_codex_spawn_env(
     cowork_home: &Path,
     parent_env: &HashMap<String, String>,
 ) -> HashMap<String, String> {
     let codex_home = resolve_codex_home(cowork_home);
-    let _ = ensure_private_dir_sync(&codex_home);
-    let sandbox_home = parent_env
-        .get("COWORK_WIN_SANDBOX_HOME")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| cowork_home.to_path_buf());
-    cowork_sandbox::sync_codex_windows_sandbox_setup_state_between(&sandbox_home, &codex_home);
-
-    let mut spawn_env = HashMap::with_capacity(parent_env.len() + 1);
-    for (k, v) in parent_env {
-        if k.to_ascii_uppercase().starts_with("CODEX_")
-            || k.eq_ignore_ascii_case(cowork_sandbox::PARENT_MANAGED_ENV_VAR)
-        {
-            continue;
-        }
-        spawn_env.insert(k.clone(), v.clone());
-    }
-    spawn_env.insert(
-        "CODEX_HOME".to_string(),
-        codex_home.to_string_lossy().into_owned(),
+    let (_, spawn_env) = build_isolated_runtime_env(
+        cowork_home,
+        "codex-cli",
+        &["CODEX_"],
+        &[(
+            "CODEX_HOME".to_string(),
+            codex_home.to_string_lossy().into_owned(),
+        )],
+        parent_env,
     );
     spawn_env
 }

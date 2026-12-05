@@ -1,10 +1,5 @@
 {
   "id": "gpt-5-codex",
   "provider": "opencode-zen",
-  "displayName": "GPT-5 Codex",
-  "knowledgeCutoff": "Unknown",
-  "supportsImageInput": true,
-  "promptTemplate": "system.md",
-  "providerOptionsDefaults": {},
-  "isDefault": false
+  "promptTemplate": "system.md"
 }

@@ -18,11 +18,18 @@ This guide covers everything you need to start contributing to the project.
 
 ```bash
 git clone <repo-url> && cd agent-coworker
-bun install                     # installs root + apps/desktop deps
-bun install --cwd apps/mobile --frozen-lockfile # required by the full test suite
 
-# Run in different modes:
-bun run start                   # Desktop app in dev mode -- starts server automatically
+# Native Rust surfaces (no JS install required):
+cargo build -p cowork-server --bin cowork-server
+cargo run -p cowork-desktop --bin cowork-desktop # Native Rune desktop app
+cargo run -p cowork-cli --bin cowork             # Rust CLI REPL
+cargo run -p cowork-server --bin cowork-server   # Standalone WebSocket server
+
+# Optional Bun/JS workspace deps (packaging scripts, docs checks, TS tests):
+bun install
+
+# Bun convenience shortcuts:
+bun run start                   # Native Rune desktop app (builds sidecar + launches Rune)
 bun run cli                     # Rust CLI REPL via cargo
 bun run serve                   # Standalone WebSocket server
 ```
@@ -50,7 +57,7 @@ Key modules:
 | `crates/cowork-mcp/` | MCP server config registry, OAuth provider, auth store, and tool pool. |
 | `crates/cowork-harness/src/extensions/` | Skill, plugin, and marketplace discovery. |
 | `src/shared/` | Pure TypeScript client/UI contracts and schemas. |
-| `apps/desktop/` | Electron desktop app. |
+| `crates/cowork-desktop/` | Native Rune desktop app (`crates/cowork-desktop/README.md`). |
 | `crates/cowork-cli/` | CLI REPL client. |
 
 ## Directory Structure
@@ -64,26 +71,22 @@ crates/
   cowork-providers/     # AI provider definitions + streaming clients
   cowork-sandbox/       # OS sandboxing (Seatbelt, bubblewrap/seccomp, Windows helper)
   cowork-env/           # Runtime environment bootstrap and verification
-  cowork-js-vm/         # QuickJS + oxc codeMode and workflow VM
+  cowork-js-vm/         # oxc + psychoscript codeMode, QuickJS workflow VM
   cowork-mcp/           # MCP server config, OAuth, and client pool
   cowork-tools/         # Built-in tool implementations
   cowork-harness/       # Agent turn loop, subagents, tasks, extensions, OOXML, backups
   cowork-server/        # Axum WebSocket/HTTP server and sidecar binary
   cowork-cli/           # CLI REPL binary
+  cowork-desktop/       # Native Rust desktop app on Rune
 src/
   types.ts              # Shared TypeScript types
   client/               # WebSocket JSON-RPC client (JsonRpcSocket)
   models/               # Static client model registry
-  platform/             # Desktop host/path/sandbox helpers
+  platform/             # Host/path/sidecar/sandbox packaging helpers
   providers/            # Static client provider catalog
   session/              # Client usage/pricing helpers
   shared/               # Shared client/UI schemas and stream projection
-  sync/                 # Cloud sync outbox helpers
-  telemetry/            # Client privacy/telemetry wrappers
-  utils/                # Shared client/platform utilities
-apps/
-  desktop/              # Electron desktop app
-  mobile/               # Optional Expo mobile app (React Native)
+  utils/                # Shared path and type utilities
 packages/
   harness/              # Developer harness, docs checks and provider spec generation
 config/
@@ -91,9 +94,9 @@ config/
   mcp-servers.json      # System-level MCP server definitions
 skills/                 # Built-in skills (memories, task, workflow)
 prompts/                # System prompts, sub-agent prompts, command templates
-scripts/                # Runtime packaging and release build helpers
+scripts/                # Runtime packaging, bridge upgrade, and release build helpers
 docs/                   # Architecture docs, protocol spec, harness docs
-test/                   # All test files (*.test.ts)
+test/                   # TypeScript client, packaging, and black-box server tests (*.test.ts)
 ```
 
 ## Configuration
@@ -134,7 +137,7 @@ The `ToolExecutionContext` in `crates/cowork-tools/src/context.rs` provides:
 
 Follow these four steps whenever you add a new JSON-RPC request, result, or notification:
 
-1. **Add the type/schema** to `crates/cowork-protocol/src/schemas.rs`, register the method in `crates/cowork-protocol/src/ws_jsonrpc_schema.json` (`crates/cowork-protocol/src/methods.rs`), and update client control schemas in `src/shared/jsonrpcControlSchemas.ts` (and `SessionEvent` in `src/shared/protocol.ts` when consumed by clients).
+1. **Add the type/schema** to `crates/cowork-protocol/src/schemas.rs`, register the method in `crates/cowork-protocol/src/ws_jsonrpc_schema.json` (`crates/cowork-protocol/src/methods.rs`), and update client control schemas in `src/shared/jsonrpcControlSchemas.ts` when consumed by TS clients.
 2. **Add validation** in `crates/cowork-protocol/` and `crates/cowork-server/src/jsonrpc.rs` when the message is client-originated.
 3. **Add the handler** in `crates/cowork-server/src/` (request routing) and/or `crates/cowork-harness/` (session logic).
 4. **Update `docs/websocket-protocol.md`** with the new message format, fields, example JSON, and where it fits in the flow, then verify with `bun run docs:check`.
@@ -188,36 +191,30 @@ Credentials are stored separately from server configs:
 
 ## Testing
 
-Rust crate unit and integration tests run via **Cargo** (`crates/cowork-server/tests/` and inline `#[cfg(test)]`), while TypeScript client, desktop, mobile, and black-box server integration tests use **Bun's test runner** (`test/` and `apps/desktop/test/`).
-
-The full TypeScript suite exercises the installed Expo Router and native UI modules. Install both root and mobile dependencies using the Getting Started commands before running it.
+Rust crate unit and integration tests (including the native Rune desktop app in `crates/cowork-desktop/`) run via **Cargo**, while TypeScript client, packaging, and black-box server integration tests use **Bun's test runner** (`test/`).
 
 ```bash
-cargo test --workspace          # Run all Rust workspace tests
+cargo test --workspace          # Run all Rust workspace tests (including cowork-desktop)
 bun run test                    # Run all TypeScript + black-box integration tests
-bun run test -- apps/desktop/test # Run desktop tests
 bun run test -- test/rust-server.http-and-rpc.integration.test.ts # Run a specific test file
 ```
 
-The full runner keeps each test file in a fresh process. Backend tests skip the
-React/jsdom bootstrap; desktop and mobile tests keep it. Root tests that exercise
-UI code must include `mobile` or `desktop` in their path or use `.test.tsx`.
-Ad hoc runs with paths or filters retain the complete bootstrap.
+The project runner (`bun run test`) executes each test file in a fresh process.
 
 Key testing patterns:
 - **Deterministic local mocks** -- Rust provider/harness/server tests use local mock HTTP/SSE/stdio servers; black-box TypeScript integration tests spawn isolated `cowork-server` instances via `test/helpers/rustServerHarness.ts`.
 - **No network calls** -- Default test runs must stay 100% offline and isolate all state in temporary directories (`COWORK_HOME_OVERRIDE`).
-- **Test files follow `*.test.ts` naming** -- Place TypeScript tests in `test/` or `apps/desktop/test/`, and Rust integration tests in `crates/<crate>/tests/`.
+- **Test files follow `*.test.ts` naming** -- Place TypeScript tests in `test/`, and Rust integration tests in `crates/<crate>/tests/`.
 
 ## Commits & PRs
 
 - **Commit messages**: Follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`).
 - **Always run tests** before pushing: `cargo test --workspace && bun run test`
 - **Focused PRs**: Keep pull requests small and focused on a single concern.
-- **Code quality**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `bun run typecheck` (TypeScript strict, root + harness + desktop), `bun run check` (Biome + Vite+), `bun run knip`, and `bun run docs:check` all run in CI.
+- **Code quality**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `bun run typecheck` (TypeScript strict, root + harness), `bun run check` (Biome), `bun run knip`, and `bun run docs:check` all run in CI.
 
 Biome rejects unnecessary `else` branches, empty JavaScript blocks, and conditions made redundant
-by inferred types. Test and desktop quality fixtures are excluded from the latter two rules.
+by inferred types. Test fixtures are excluded from the latter two rules.
 Unused imports, variables, and parameters in `scripts/` are also errors. The existing local and CI
 checks enforce these rules.
 
@@ -232,4 +229,5 @@ with the runtime condition it misses; do not add generic comments merely to sile
 - [`docs/websocket-protocol.md`](docs/websocket-protocol.md) -- WebSocket message format and flow
 - [`docs/harness/index.md`](docs/harness/index.md) -- Harness docs map
 - [`docs/session-storage-architecture.md`](docs/session-storage-architecture.md) -- Session persistence design
-- [`AGENTS.md`](AGENTS.md) -- Agent onboarding doc; index of `agent_docs/` task-specific guides
+- [`crates/cowork-desktop/README.md`](crates/cowork-desktop/README.md) -- Native Rune desktop app quickstart, headless scenes, and module ownership
+- [`AGENTS.md`](AGENTS.md) -- Repository build and verification commands

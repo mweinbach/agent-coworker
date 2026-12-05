@@ -13,10 +13,7 @@ use cowork_sandbox::{
     ResolveSandboxPolicyInput, SandboxConfig, SandboxPolicy, resolve_sandbox_policy, scratch_roots,
     tmp_scratch_roots,
 };
-use cowork_storage::{
-    MemoryStore, SessionDb, SessionKind, TaskContextSnapshot, TaskCreationResult, TaskDirective,
-    TaskDirectiveResult, TaskReviewMaterialReference, ValidatedTaskCreationInput,
-};
+use cowork_storage::{MemoryStore, SessionDb, SessionKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -186,25 +183,6 @@ pub trait AgentControlBridge: Send + Sync {
     async fn close_agent(&self, parent_session_id: &str, args: Value) -> Result<Value, String>;
 }
 
-#[async_trait]
-pub trait TaskToolBridge: Send + Sync {
-    fn get_task_context(&self, session_id: &str) -> Option<TaskContextSnapshot>;
-    async fn get_task_review_material(
-        &self,
-        session_id: &str,
-    ) -> Result<TaskReviewMaterialReference, String>;
-    async fn apply_task_directive(
-        &self,
-        session_id: &str,
-        directive: TaskDirective,
-    ) -> Result<TaskDirectiveResult, String>;
-    async fn create_task(
-        &self,
-        session_id: &str,
-        input: ValidatedTaskCreationInput,
-    ) -> Result<TaskCreationResult, String>;
-}
-
 pub type DnsOverrideFn =
     Arc<dyn Fn(&str, u16) -> Result<(Vec<IpAddr>, Option<SocketAddr>), String> + Send + Sync>;
 
@@ -217,6 +195,14 @@ pub type BeforeToolInvocationHook = Arc<dyn Fn(&str) -> Result<(), String> + Sen
 pub trait CostTrackerBridge: Send + Sync {
     fn get_budget_status(&self) -> cowork_inference::BudgetStatus;
     fn record_unattributed_cost(&self, usd_cost: f64) -> Result<(), String>;
+    /// Records a model call made for the session outside the turn's own steps (an approved MCP
+    /// sampling request): its tokens and cost count toward the session's usage and budget.
+    fn record_model_usage(
+        &self,
+        provider: ProviderName,
+        model: &str,
+        usage: cowork_inference::TurnUsage,
+    ) -> Result<(), String>;
 }
 
 #[derive(Clone)]
@@ -245,8 +231,6 @@ pub struct ToolExecutionContext {
     pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
     pub thread_control: Option<Arc<dyn ThreadControlBridge>>,
     pub agent_control: Option<Arc<dyn AgentControlBridge>>,
-    pub task_bridge: Option<Arc<dyn TaskToolBridge>>,
-    pub in_task_context: bool,
     pub stop_after_step: Arc<AtomicBool>,
     pub before_tool_invocation: Option<BeforeToolInvocationHook>,
     pub agent_config: Option<Arc<AgentConfig>>,
@@ -263,6 +247,47 @@ pub struct ToolExecutionContext {
     pub cost_tracker_bridge: Option<Arc<dyn CostTrackerBridge>>,
     pub cancel_rx: Option<watch::Receiver<bool>>,
     pub dns_override_for_tests: Option<DnsOverrideFn>,
+    /// Runs MCP `sampling/createMessage` requests on the session's model (after the user approves
+    /// each one); `None` where the session has no model connection to lend.
+    pub mcp_sampler: Option<Arc<dyn McpSampler>>,
+}
+
+/// One MCP sampling request (`sampling/createMessage`) in provider-neutral form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpSamplingRequest {
+    pub server: String,
+    pub system_prompt: Option<String>,
+    pub messages: Vec<McpSamplingMessage>,
+    pub max_tokens: u64,
+    pub temperature: Option<f64>,
+    pub stop_sequences: Vec<String>,
+}
+
+/// One message of a sampling conversation: `user` or `assistant`, as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSamplingMessage {
+    pub assistant: bool,
+    pub text: String,
+}
+
+/// The completion a sampling request produced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpSamplingResponse {
+    pub text: String,
+    pub model: String,
+    /// `endTurn`, `maxTokens`, or `stopSequence`.
+    pub stop_reason: String,
+    /// What the provider reported the request used, for the session's usage and budget.
+    pub usage: cowork_inference::TurnUsage,
+}
+
+/// Runs an approved MCP sampling request on the session's model.
+#[async_trait]
+pub trait McpSampler: Send + Sync {
+    async fn create_message(
+        &self,
+        request: McpSamplingRequest,
+    ) -> Result<McpSamplingResponse, String>;
 }
 
 impl ToolExecutionContext {
@@ -321,8 +346,6 @@ impl ToolExecutionContext {
             approval_handler: None,
             thread_control: None,
             agent_control: None,
-            task_bridge: None,
-            in_task_context: false,
             stop_after_step: Arc::new(AtomicBool::new(false)),
             before_tool_invocation: None,
             agent_config: None,
@@ -339,6 +362,7 @@ impl ToolExecutionContext {
             cost_tracker_bridge: None,
             cancel_rx: None,
             dns_override_for_tests: None,
+            mcp_sampler: None,
         }
     }
 
@@ -398,8 +422,7 @@ pub fn normalize_and_validate_args(
 ) -> ToolResult<Map<String, Value>> {
     let mut value = Value::Object(raw_args.clone());
     strip_null_optional_properties(schema, &mut value);
-    let validator = jsonschema::validator_for(schema)
-        .map_err(|e| ToolError::InvalidArguments(format!("invalid tool schema: {e}")))?;
+    let validator = cached_jsonschema_validator(schema)?;
     if let Err(err) = validator.validate(&value) {
         return Err(ToolError::InvalidArguments(format!(
             "Invalid tool arguments: {err}"
@@ -411,6 +434,33 @@ pub fn normalize_and_validate_args(
             "Tool arguments must be a JSON object".to_owned(),
         )),
     }
+}
+
+pub(crate) fn cached_jsonschema_validator(
+    schema: &Value,
+) -> ToolResult<Arc<jsonschema::Validator>> {
+    use std::sync::{LazyLock, RwLock};
+    const MAX_CACHED_VALIDATORS: usize = 512;
+    static CACHE: LazyLock<RwLock<HashMap<String, Arc<jsonschema::Validator>>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    let key = serde_json::to_string(schema)
+        .map_err(|e| ToolError::InvalidArguments(format!("invalid tool schema: {e}")))?;
+    if let Ok(guard) = CACHE.read()
+        && let Some(existing) = guard.get(&key)
+    {
+        return Ok(Arc::clone(existing));
+    }
+    let compiled = Arc::new(
+        jsonschema::validator_for(schema)
+            .map_err(|e| ToolError::InvalidArguments(format!("invalid tool schema: {e}")))?,
+    );
+    if let Ok(mut guard) = CACHE.write() {
+        if guard.len() >= MAX_CACHED_VALIDATORS {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&compiled));
+    }
+    Ok(compiled)
 }
 
 fn strip_null_optional_properties(schema: &Value, value: &mut Value) {
@@ -459,11 +509,8 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-/// Canonicalize existing ancestor + join remaining leaf components so symlinks
-/// (like `/tmp` -> `/private/tmp` on macOS) cannot bypass boundary checks.
-pub fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
-    let normalized = normalize_lexical_path(path);
-    let mut cursor = normalized.as_path();
+fn resolve_existing_ancestor(path: &Path) -> PathBuf {
+    let mut cursor = path;
     let mut tail = Vec::new();
     loop {
         if let Ok(canon) = fs::canonicalize(cursor) {
@@ -478,15 +525,38 @@ pub fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
         }
         match cursor.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
-            _ => return normalized,
+            _ => return path.to_path_buf(),
         }
     }
 }
 
-/// Joins a model-supplied path onto `working_directory` and normalizes `.`/`..` lexically,
-/// WITHOUT resolving symlinks. Read checks take this form so the credential deny can match
-/// the path as the model spelled it (e.g. `.cowork/auth/x` whose file is a symlink elsewhere)
-/// as well as its canonical target; `assert_read_path_allowed` returns the canonical path.
+/// Canonicalize the existing ancestor and join the remaining leaf components so symlinks
+/// (like `/tmp` -> `/private/tmp` on macOS) cannot bypass boundary checks. Parent components
+/// are resolved against the physical directory the kernel would be in at that point: for
+/// `link/../file`, `link` is resolved before `..` is applied rather than collapsed away
+/// lexically first.
+pub fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
+    let mut physical = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&physical) {
+                    physical = canon;
+                }
+                physical.pop();
+            }
+            other => physical.push(other.as_os_str()),
+        }
+    }
+    resolve_existing_ancestor(&physical)
+}
+
+/// Joins a model-supplied path onto `working_directory` without resolving symlinks. The
+/// spelling keeps `.` and `..` components intact so `assert_read_path_allowed` /
+/// `assert_write_path_allowed` can resolve symlinked directories before parent components in
+/// the same order as the filesystem; their lexical gate still performs the purely lexical
+/// first-pass normalization before any filesystem access.
 pub fn lexical_tool_path(raw: &str, working_directory: &Path) -> ToolResult<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -495,20 +565,19 @@ pub fn lexical_tool_path(raw: &str, working_directory: &Path) -> ToolResult<Path
         ));
     }
     let candidate = Path::new(trimmed);
-    let joined = if candidate.is_absolute() {
+    Ok(if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
         working_directory.join(candidate)
-    };
-    Ok(normalize_lexical_path(&joined))
+    })
 }
 
-/// Resolves a model-supplied path against `working_directory` purely lexically (TS
-/// `path.resolve` parity). It deliberately does NOT touch the filesystem: canonicalizing an
-/// unvetted path can itself leak (on Windows, `\\host\share\x` makes the OS open SMB/WebDAV
-/// to `host` and send the user's NTLM response; on macOS `/net/<host>` triggers an automount).
-/// `assert_write_path_allowed` / `assert_read_path_allowed` gate the path lexically against
-/// the allowed roots first and only then resolve symlinks and re-check the canonical target.
+/// Resolves a model-supplied path against `working_directory` without touching the filesystem:
+/// canonicalizing an unvetted path can itself leak (on Windows, `\\host\share\x` makes the OS
+/// open SMB/WebDAV to `host` and send the user's NTLM response; on macOS `/net/<host>` triggers
+/// an automount). `assert_write_path_allowed` / `assert_read_path_allowed` gate the path
+/// lexically against the allowed roots first and only then resolve symlinks and re-check the
+/// canonical target.
 pub fn resolve_tool_path(raw: &str, working_directory: &Path) -> ToolResult<PathBuf> {
     lexical_tool_path(raw, working_directory)
 }
@@ -882,6 +951,7 @@ fn starts_with_ignore_ascii_case(path: &Path, root: &Path) -> bool {
 pub fn protected_credential_roots(ctx: &ToolExecutionContext) -> Vec<PathBuf> {
     let mut roots = vec![
         ctx.cowork_home.join("auth"),
+        ctx.cowork_home.join("config"),
         ctx.cowork_home.join("mobile-pairing"),
         // Workspace-scoped MCP credentials (see `cowork_mcp::credentials_path_for_scope`), which
         // are otherwise inside the readable workspace.
@@ -1075,7 +1145,7 @@ fn assert_read_path_allowed_with(
     })?;
 
     // 2. Canonical re-checks (symlink escapes, symlinked credential dirs).
-    let resolved = canonicalize(&lexical);
+    let resolved = canonicalize(path);
     if in_credential_root(&resolved, &credential_forms) {
         return Err(ToolError::PathDenied(format!(
             "Access to protected credential path is blocked: {}",
@@ -1226,7 +1296,7 @@ fn assert_write_path_allowed_impl(
     }
 
     // 2. Canonical re-checks (symlink escapes, protected metadata, credential dirs).
-    let resolved = canonicalize(&lexical);
+    let resolved = canonicalize(path);
     if in_credential_root(&resolved, &credential_forms) {
         return Err(ToolError::PathDenied(format!(
             "Write access to protected credential path is blocked: {}",

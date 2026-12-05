@@ -28,17 +28,17 @@ pub use ast::{
     CanonicalMessage, Citation, ContentBlock, MediaKind, MediaSource, MessageRole,
     ProviderNativeToolRole, ProviderOpaqueMeta, StopReason, TextPhase, ToolDefinition,
     ToolResultPart, compose_openai_tool_call_id, extract_nested_citations,
-    filter_persisted_assistant_history, sanitize_openai_composite_tool_id,
-    split_openai_tool_call_id,
+    filter_persisted_assistant_history, is_valid_tool_call_id_segment,
+    sanitize_openai_composite_tool_id, sanitize_tool_call_id_segment, split_openai_tool_call_id,
 };
 pub use continuation::{
-    ContinuationFingerprintInput, ProviderContinuationState, compute_continuation_fingerprint,
-    validate_continuation_state,
+    ClaudeSdkModelUsageTotals, ContinuationFingerprintInput, ProviderContinuationState,
+    compute_continuation_fingerprint, validate_continuation_state,
 };
 pub use cost_tracker::{
     BudgetStatus, BudgetThresholdUpdate, BudgetThresholds, COMPACT_SNAPSHOT_TURNS_LIMIT,
-    CostTrackerEvent, ModelUsageSummary, SessionCostTracker, SessionUsageSnapshot, TurnCostEntry,
-    TurnUsage, UsageCostBreakdown,
+    CostTrackerEvent, ModelTurnUsage, ModelUsageSummary, SessionCostTracker, SessionUsageSnapshot,
+    TurnCostEntry, TurnUsage, UsageCostBreakdown,
 };
 pub use error::InferenceError;
 pub use legacy_messages::migrate_stored_message;

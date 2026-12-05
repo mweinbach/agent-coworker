@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use rand::Rng;
+use rand::RngExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -230,9 +230,36 @@ impl ProviderTransportError {
         }
     }
 
+    /// Error reported inside an already-accepted (2xx) stream: an SSE `error` event,
+    /// `response.failed`, an event-stream exception frame, or a stdio agent's error notification.
+    /// `code` is the provider's machine-readable error type (`overloaded_error`, `server_error`,
+    /// `rate_limit_exceeded`, `modelStreamErrorException`, ...). Transient codes are retryable
+    /// before first visible output, exactly like their HTTP equivalents, instead of depending on
+    /// the human-readable message matching the transient-message regex.
+    pub fn stream_error(code: Option<&str>, message: impl Into<String>) -> Self {
+        let code = code.map(str::trim).filter(|c| !c.is_empty());
+        Self {
+            status: None,
+            message: message.into(),
+            code: code.map(str::to_owned),
+            headers: HashMap::new(),
+            is_network_transient: code.is_some_and(is_transient_stream_error_code),
+            is_timeout: code.is_some_and(is_timeout_stream_error_code),
+            is_abort: false,
+        }
+    }
+
     /// Classifies whether this failure is eligible for pre-first-visible-token retry.
     pub fn is_retryable(&self) -> bool {
         if self.is_abort {
+            return false;
+        }
+        // Quota / spend-cap rejections arrive as 429s but never succeed on retry.
+        if self
+            .code
+            .as_deref()
+            .is_some_and(is_non_retryable_error_code)
+        {
             return false;
         }
         if let Some(flag) = self.header_ci("x-should-retry") {
@@ -267,6 +294,69 @@ impl ProviderTransportError {
             })
             .map(String::as_str)
     }
+}
+
+/// Lowercases and strips `_`/`-` so `rate_limit_exceeded`, `RATE-LIMIT-EXCEEDED` and
+/// `rateLimitExceeded` compare equal.
+fn normalize_error_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_timeout_stream_error_code(code: &str) -> bool {
+    matches!(
+        normalize_error_code(code).as_str(),
+        "gatewaytimeout" | "deadlineexceeded" | "timeout" | "requesttimeout" | "4"
+    )
+}
+
+/// Provider stream-error codes documented as transient (retry the request).
+fn is_transient_stream_error_code(code: &str) -> bool {
+    is_timeout_stream_error_code(code)
+        || matches!(
+            normalize_error_code(code).as_str(),
+            // Anthropic SSE `error.type`
+            "overloadederror"
+                | "overloaded"
+                | "apierror"
+                | "ratelimiterror"
+                // OpenAI Responses `response.failed` / `error` codes
+                | "servererror"
+                | "ratelimitexceeded"
+                // Gemini Interactions SSE `error.code` (string + Google gRPC numeric codes:
+                // 4=DEADLINE_EXCEEDED above, 8=RESOURCE_EXHAUSTED, 10=ABORTED,
+                // 13=INTERNAL, 14=UNAVAILABLE)
+                | "toomanyrequests"
+                | "serviceunavailable"
+                | "unavailable"
+                | "aborted"
+                | "internal"
+                | "internalerror"
+                | "internalservererror"
+                | "8"
+                | "10"
+                | "13"
+                | "14"
+                // Bedrock ConverseStream exception frames
+                | "throttlingexception"
+                | "serviceunavailableexception"
+                | "internalserverexception"
+                | "modelstreamerrorexception"
+        )
+}
+
+/// Error codes that mean "this account cannot make the request until a human acts" (spend
+/// caps, exhausted prepaid quota). They usually arrive as 429 without `retry-after`.
+fn is_non_retryable_error_code(code: &str) -> bool {
+    matches!(
+        normalize_error_code(code).as_str(),
+        "insufficientquota"
+            | "enforcedspendlimitreached"
+            | "billinghardlimitreached"
+            | "billingnotactive"
+    )
 }
 
 fn is_rate_limit_or_transient_message(text: &str) -> bool {
@@ -350,9 +440,12 @@ pub fn compute_backoff_delay_ms(
         };
     }
     let shift = retry_number.saturating_sub(1).min(20) as u32;
-    let exp = base_delay_ms
-        .saturating_mul(1u64 << shift)
-        .min(max_delay_ms);
+    let cap = if max_delay_ms > 0 {
+        max_delay_ms
+    } else {
+        u64::MAX
+    };
+    let exp = base_delay_ms.saturating_mul(1u64 << shift).min(cap);
     let half = (exp as f64) / 2.0;
     let clamped_rand = random_unit.clamp(0.0, 0.999_999_999);
     (half + clamped_rand * half).floor() as u64
@@ -528,6 +621,11 @@ where
     for attempt_no in 1..=max_attempts {
         let emitted_visible = std::sync::Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
+        // Buffer pre-visible events (e.g., `TextStart` or whitespace-only `TextDelta`) until
+        // visible output arrives or the attempt succeeds, so a failed attempt that gets retried
+        // never mutates downstream `StreamEventProjector` state or leaks whitespace into the retry.
+        let mut buffered_pre_visible: Vec<StreamEvent> = Vec::new();
+        let mut flushed_visible = false;
 
         let vis_flag = std::sync::Arc::clone(&emitted_visible);
         let emit_cb: Box<dyn FnMut(StreamEvent) + Send> = Box::new(move |ev: StreamEvent| {
@@ -537,16 +635,33 @@ where
             let _ = tx.send(ev);
         });
 
+        let dispatch_event = |ev: StreamEvent,
+                              flushed_visible: &mut bool,
+                              buffered: &mut Vec<StreamEvent>,
+                              sink: &mut S| {
+            if *flushed_visible {
+                sink(ev);
+            } else if ev.is_visible_output() {
+                *flushed_visible = true;
+                for prev in buffered.drain(..) {
+                    sink(prev);
+                }
+                sink(ev);
+            } else {
+                buffered.push(ev);
+            }
+        };
+
         let mut attempt_fut = std::pin::pin!(budget.run(attempt_fn(attempt_no, emit_cb)));
         let outcome = loop {
             tokio::select! {
                 biased;
                 Some(ev) = rx.recv() => {
-                    sink(ev);
+                    dispatch_event(ev, &mut flushed_visible, &mut buffered_pre_visible, sink);
                 }
                 res = &mut attempt_fut => {
                     while let Ok(ev) = rx.try_recv() {
-                        sink(ev);
+                        dispatch_event(ev, &mut flushed_visible, &mut buffered_pre_visible, sink);
                     }
                     break res;
                 }
@@ -554,8 +669,14 @@ where
         };
 
         match outcome {
-            Ok(val) => return Ok(val),
+            Ok(val) => {
+                for prev in buffered_pre_visible.drain(..) {
+                    sink(prev);
+                }
+                return Ok(val);
+            }
             Err(err) => {
+                buffered_pre_visible.clear();
                 let already_visible = emitted_visible.load(Ordering::SeqCst);
                 if already_visible
                     || attempt_no >= max_attempts
@@ -738,5 +859,30 @@ mod tests {
         .unwrap_err();
         assert!(err.message.contains("Model step exceeded 80ms budget"));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn numeric_grpc_stream_error_codes_are_transient() {
+        for code in ["4", "8", "10", "13", "14"] {
+            let err = ProviderTransportError::stream_error(Some(code), "upstream grpc error");
+            assert!(
+                err.is_retryable(),
+                "gRPC numeric code {code} must be retryable"
+            );
+        }
+        let deadline = ProviderTransportError::stream_error(Some("4"), "deadline exceeded");
+        assert!(deadline.is_timeout);
+        let invalid_arg = ProviderTransportError::stream_error(Some("3"), "invalid argument");
+        assert!(!invalid_arg.is_retryable());
+    }
+
+    #[test]
+    fn compute_backoff_delay_treats_zero_max_delay_as_uncapped() {
+        // retry_number=1 -> exp=2000; random_unit=0.0 -> half=1000
+        assert_eq!(compute_backoff_delay_ms(1, None, 2_000, 0, 0.0), 1_000);
+        // retry_number=3 -> exp=8000; random_unit=0.5 -> 4000 + 2000 = 6000
+        assert_eq!(compute_backoff_delay_ms(3, None, 2_000, 0, 0.5), 6_000);
+        // Explicit cap still bounds exponential delay.
+        assert_eq!(compute_backoff_delay_ms(3, None, 2_000, 5_000, 0.5), 3_750);
     }
 }

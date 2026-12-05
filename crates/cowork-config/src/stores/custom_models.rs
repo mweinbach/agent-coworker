@@ -163,7 +163,6 @@ fn parse_custom_model_store_json(raw: &str, file_path: &Path) -> Result<CustomMo
 }
 
 pub fn read_custom_model_store_sync(paths: &AiCoworkerPaths) -> Result<CustomModelStore> {
-    ensure_ai_coworker_home(paths)?;
     let file_path = custom_model_store_path(paths);
     let raw = match fs::read_to_string(&file_path) {
         Ok(r) => r,
@@ -182,6 +181,23 @@ pub fn read_custom_model_store_sync(paths: &AiCoworkerPaths) -> Result<CustomMod
         }
         Err(e) => Err(e),
     }
+}
+
+/// Strict read used before mutating `custom-models.json`: fails closed on corrupt or
+/// unrecognized store versions instead of wiping the existing file.
+fn read_custom_model_store_for_update_sync(paths: &AiCoworkerPaths) -> Result<CustomModelStore> {
+    let file_path = custom_model_store_path(paths);
+    let raw = match fs::read_to_string(&file_path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CustomModelStore::empty()),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: file_path,
+                source,
+            });
+        }
+    };
+    parse_custom_model_store_json(&raw, &file_path)
 }
 
 pub async fn read_custom_model_store(paths: &AiCoworkerPaths) -> Result<CustomModelStore> {
@@ -216,7 +232,7 @@ pub async fn upsert_custom_model(
     with_file_lock(
         &file_path,
         || async {
-            let mut store = read_custom_model_store_sync(paths)?;
+            let mut store = read_custom_model_store_for_update_sync(paths)?;
             let now = Utc::now().to_rfc3339();
             let list = store.providers.entry(provider).or_default();
             let existing_display = list
@@ -234,6 +250,34 @@ pub async fn upsert_custom_model(
             store.updated_at = now;
             write_custom_model_store_sync(paths, &store)?;
             Ok(next_entry)
+        },
+        FileLockOptions {
+            lock_root: Some(lock_root),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Drops every custom model saved for `provider`, so a disconnected provider's model ids
+/// cannot reappear in the catalog. Returns whether anything was removed.
+pub async fn remove_provider_custom_models(
+    paths: &AiCoworkerPaths,
+    provider: ProviderName,
+) -> Result<bool> {
+    let file_path = custom_model_store_path(paths);
+    let lock_root = file_lock_root_for_cowork_home(&paths.root_dir);
+
+    with_file_lock(
+        &file_path,
+        || async {
+            let mut store = read_custom_model_store_for_update_sync(paths)?;
+            if store.providers.remove(&provider).is_none() {
+                return Ok(false);
+            }
+            store.updated_at = Utc::now().to_rfc3339();
+            write_custom_model_store_sync(paths, &store)?;
+            Ok(true)
         },
         FileLockOptions {
             lock_root: Some(lock_root),
@@ -261,7 +305,7 @@ pub async fn delete_custom_model(
     with_file_lock(
         &file_path,
         || async {
-            let mut store = read_custom_model_store_sync(paths)?;
+            let mut store = read_custom_model_store_for_update_sync(paths)?;
             let Some(existing) = store.providers.get_mut(&provider) else {
                 return Ok(());
             };

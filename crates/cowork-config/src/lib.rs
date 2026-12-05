@@ -22,6 +22,7 @@ pub mod lmstudio;
 pub mod merge;
 pub mod migration;
 pub mod models;
+pub mod models_dev;
 pub mod patch_store;
 pub mod paths;
 pub mod provider_specs;
@@ -57,13 +58,16 @@ pub use migration::{
     format_agent_config_migration_report, migrate_agent_config,
 };
 pub use models::{
-    ModelRegistry, NormalizedChildRouting, SupportedModel, fallback_default_model_id,
-    legacy_model_alias, normalize_child_routing_config, parse_child_model_ref,
-    reconcile_reasoning_provider_options,
+    ModelOrigin, ModelOverlay, ModelRegistry, NormalizedChildRouting, SupportedModel,
+    default_enabled_model_ids, fallback_default_model_id, layer_catalog_models, legacy_model_alias,
+    load_bundled_models, load_bundled_models_for, normalize_child_routing_config,
+    parse_child_model_ref, read_model_overlays_strict, reconcile_reasoning_provider_options,
+    resolve_model_overlay,
 };
 pub use patch_store::{
-    ProjectConfigPatch, ToolCallingPatch, UserProfilePatch, merge_config_patch,
-    persist_project_config_patch,
+    EDITABLE_PROVIDER_OPTION_SECTIONS, ProjectConfigPatch, ToolCallingPatch, UserProfilePatch,
+    merge_config_patch, persist_project_config_patch, purge_provider_config_refs,
+    workspace_config_path_is_confined,
 };
 pub use paths::{
     AiCoworkerPaths, CaseSensitivity, MEMORY_DB_FILE_NAME, PROTECTED_METADATA_DIR_NAMES,
@@ -76,8 +80,8 @@ pub use paths::{
     windows_path_compare_key, write_text_file_atomic,
 };
 pub use provider_specs::{
-    ProviderAuthMethod, ProviderAuthMethodField, ProviderDiscoveryMode, ProviderSpec,
-    ProviderWireProtocol, provider_spec, provider_specs,
+    ModelsDevMapping, ProviderAuthMethod, ProviderAuthMethodField, ProviderDiscoveryMode,
+    ProviderSpec, ProviderWireProtocol, provider_spec, provider_specs,
 };
 pub use providers::{
     ChildModelRoutingMode, ProviderName, RuntimeName, SandboxConfig, SandboxMode,
@@ -89,14 +93,14 @@ pub use stores::{
     CustomModelEntry, CustomModelStore, DEFAULT_MODEL_DISCOVERY_CACHE_TTL_MS,
     ModelDiscoveryCacheFile, ModelDiscoveryResult, ModelDiscoverySource, ModelPreferenceEntry,
     ModelPreferenceUpdate, ModelPreferencesStore, StoredConnection, ToolApiKeys,
-    delete_custom_model, get_saved_provider_api_key, is_model_discovery_cache_fresh,
-    model_discovery_cache_path, normalize_custom_model_id, parse_connection_store_json,
-    read_connection_store, read_connection_store_for_update_sync, read_connection_store_sync,
-    read_custom_model_store, read_custom_model_store_sync, read_model_discovery_cache,
-    read_model_discovery_cache_sync, read_model_preferences_store,
-    read_model_preferences_store_sync, remove_provider_connection, reset_model_preferences,
-    save_provider_connection, set_model_preferences, upsert_custom_model, write_connection_store,
-    write_model_discovery_cache, write_model_preferences_store,
+    clear_model_discovery_cache, delete_custom_model, get_saved_provider_api_key,
+    is_model_discovery_cache_fresh, model_discovery_cache_path, normalize_custom_model_id,
+    parse_connection_store_json, read_connection_store, read_connection_store_for_update_sync,
+    read_connection_store_sync, read_custom_model_store, read_custom_model_store_sync,
+    read_model_discovery_cache, read_model_discovery_cache_sync, read_model_preferences_store,
+    read_model_preferences_store_sync, remove_provider_connection, remove_provider_custom_models,
+    reset_model_preferences, save_provider_connection, set_model_preferences, upsert_custom_model,
+    write_connection_store, write_model_discovery_cache, write_model_preferences_store,
 };
 
 /// Environment variable overriding the canonical `~/.cowork` home directory.
@@ -146,6 +150,6 @@ mod tests {
         assert!(ConfigTier::Workspace < ConfigTier::Environment);
         assert_eq!(FEATURE_FLAG_NAMES.len(), 8);
         assert!(FEATURE_FLAG_NAMES.contains(&"remoteAccess"));
-        assert_eq!(supported_protocol_version(), "7.48");
+        assert_eq!(supported_protocol_version(), "7.50");
     }
 }

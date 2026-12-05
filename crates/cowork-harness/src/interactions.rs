@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use cowork_protocol::{JsonRpcLiteError, error_codes};
+use cowork_protocol::{JsonRpcLiteError, SessionLogNotification, error_codes};
 use cowork_tools::{
     ASK_SKIP_TOKEN, ApprovalDecisionRequest, ApprovalHandler, StructuredUserQuestion,
 };
@@ -82,14 +82,30 @@ struct CompletedReceipt {
     recorded_at: Instant,
 }
 
+struct InteractionState {
+    pending: HashMap<String, PendingPrompt>,
+    receipts: VecDeque<CompletedReceipt>,
+}
+
+impl InteractionState {
+    fn prune_expired_receipts(&mut self, now: Instant) {
+        while self
+            .receipts
+            .front()
+            .is_some_and(|r| now.duration_since(r.recorded_at) > RECEIPT_TTL)
+        {
+            self.receipts.pop_front();
+        }
+    }
+}
+
 pub struct InteractionManager {
     thread_id: String,
     turn_id: Option<String>,
     sink: Arc<dyn HarnessEventSink>,
     yolo: bool,
     require_file_change_approval: bool,
-    pending: Mutex<HashMap<String, PendingPrompt>>,
-    receipts: Mutex<VecDeque<CompletedReceipt>>,
+    state: Mutex<InteractionState>,
     /// `None` disables the abandoned-prompt backstop.
     prompt_timeout: Option<Duration>,
 }
@@ -100,6 +116,48 @@ enum PromptKind {
     Ask,
 }
 
+struct PendingPromptGuard<'a> {
+    manager: &'a InteractionManager,
+    request_id: &'a str,
+    kind: PromptKind,
+    armed: bool,
+}
+
+impl Drop for PendingPromptGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let removed = self
+            .manager
+            .state
+            .lock()
+            .pending
+            .remove(self.request_id)
+            .is_some();
+        if removed {
+            let mut params = Map::new();
+            params.insert(
+                "threadId".to_owned(),
+                Value::String(self.manager.thread_id.clone()),
+            );
+            params.insert(
+                "requestId".to_owned(),
+                Value::String(self.request_id.to_owned()),
+            );
+            if let PromptKind::Approval = self.kind {
+                params.insert(
+                    "response".to_owned(),
+                    json!({ "kind": "approval", "approved": false }),
+                );
+            }
+            self.manager
+                .sink
+                .send_notification("serverRequest/resolved", Value::Object(params));
+        }
+    }
+}
+
 impl InteractionManager {
     pub fn new(thread_id: impl Into<String>, sink: Arc<dyn HarnessEventSink>) -> Self {
         Self {
@@ -108,8 +166,10 @@ impl InteractionManager {
             sink,
             yolo: false,
             require_file_change_approval: false,
-            pending: Mutex::new(HashMap::new()),
-            receipts: Mutex::new(VecDeque::new()),
+            state: Mutex::new(InteractionState {
+                pending: HashMap::new(),
+                receipts: VecDeque::new(),
+            }),
             prompt_timeout: Some(DEFAULT_PROMPT_TIMEOUT),
         }
     }
@@ -144,38 +204,35 @@ impl InteractionManager {
     }
 
     pub fn owns_request_id(&self, request_id: &str) -> bool {
-        if self.pending.lock().contains_key(request_id) {
+        let mut state = self.state.lock();
+        if state.pending.contains_key(request_id) {
             return true;
         }
-        let mut receipts = self.receipts.lock();
-        let now = Instant::now();
-        while receipts
-            .front()
-            .is_some_and(|r| now.duration_since(r.recorded_at) > RECEIPT_TTL)
-        {
-            receipts.pop_front();
-        }
-        receipts.iter().any(|r| r.request_id == request_id)
+        state.prune_expired_receipts(Instant::now());
+        state.receipts.iter().any(|r| r.request_id == request_id)
     }
 
     pub fn has_pending_approval(&self) -> bool {
-        self.pending
+        self.state
             .lock()
+            .pending
             .values()
             .any(|p| matches!(p, PendingPrompt::Approval { .. }))
     }
 
     pub fn has_pending_ask(&self) -> bool {
-        self.pending
+        self.state
             .lock()
+            .pending
             .values()
             .any(|p| matches!(p, PendingPrompt::UserInput { .. }))
     }
 
     pub fn replay_pending_requests(&self) {
         let items: Vec<(String, String, Value)> = self
-            .pending
+            .state
             .lock()
+            .pending
             .iter()
             .map(|(id, p)| match p {
                 PendingPrompt::Approval { method, params, .. }
@@ -190,7 +247,7 @@ impl InteractionManager {
     }
 
     pub fn cancel_all_pending(&self, reason: &str) {
-        let drained: Vec<(String, PendingPrompt)> = self.pending.lock().drain().collect();
+        let drained: Vec<(String, PendingPrompt)> = self.state.lock().pending.drain().collect();
         for (req_id, prompt) in drained {
             let fallback_response = match prompt {
                 PendingPrompt::Approval { tx, .. } => {
@@ -222,16 +279,11 @@ impl InteractionManager {
         request_id: &str,
         result: &Value,
     ) -> Result<Value, JsonRpcLiteError> {
-        {
-            let mut receipts = self.receipts.lock();
+        let normalized_response = {
+            let mut state = self.state.lock();
             let now = Instant::now();
-            while receipts
-                .front()
-                .is_some_and(|r| now.duration_since(r.recorded_at) > RECEIPT_TTL)
-            {
-                receipts.pop_front();
-            }
-            if let Some(prev) = receipts.iter().find(|r| r.request_id == request_id) {
+            state.prune_expired_receipts(now);
+            if let Some(prev) = state.receipts.iter().find(|r| r.request_id == request_id) {
                 let kind = prev
                     .normalized_response
                     .get("kind")
@@ -257,74 +309,70 @@ impl InteractionManager {
                     format!("Conflicting duplicate response for server request '{request_id}'."),
                 ));
             }
-        }
 
-        let mut pending_guard = self.pending.lock();
-        let Some(entry) = pending_guard.remove(request_id) else {
-            return Err(JsonRpcLiteError::new(
-                error_codes::INVALID_REQUEST,
-                format!("Unknown or expired server requestId '{request_id}'."),
-            ));
-        };
+            let Some(entry) = state.pending.remove(request_id) else {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_REQUEST,
+                    format!("Unknown or expired server requestId '{request_id}'."),
+                ));
+            };
 
-        let normalized_response = match entry {
-            PendingPrompt::Approval { method, params, tx } => {
-                match parse_approval_decision(result) {
-                    Some(approved) => {
-                        let _ = tx.send(Ok(approved));
-                        json!({ "kind": "approval", "approved": approved })
-                    }
-                    None => {
-                        pending_guard.insert(
-                            request_id.to_owned(),
-                            PendingPrompt::Approval { method, params, tx },
-                        );
-                        return Err(JsonRpcLiteError::new(
-                            error_codes::INVALID_PARAMS,
-                            "Approval response must include boolean 'approved' or 'decision' ('accept'/'decline').",
-                        ));
+            let normalized_response = match entry {
+                PendingPrompt::Approval { method, params, tx } => {
+                    match parse_approval_decision(result) {
+                        Some(approved) => {
+                            let _ = tx.send(Ok(approved));
+                            json!({ "kind": "approval", "approved": approved })
+                        }
+                        None => {
+                            state.pending.insert(
+                                request_id.to_owned(),
+                                PendingPrompt::Approval { method, params, tx },
+                            );
+                            return Err(JsonRpcLiteError::new(
+                                error_codes::INVALID_PARAMS,
+                                "Approval response must include boolean 'approved' or 'decision' ('accept'/'decline').",
+                            ));
+                        }
                     }
                 }
-            }
-            PendingPrompt::UserInput { method, params, tx } => {
-                match parse_single_user_input_answer(result) {
-                    Ok(answer) => {
-                        let _ = tx.send(Ok(answer.clone()));
-                        json!({ "kind": "ask", "answer": answer })
-                    }
-                    Err(validation_msg) => {
-                        // Put the prompt back and re-emit so the user can retry or skip!
-                        pending_guard.insert(
-                            request_id.to_owned(),
-                            PendingPrompt::UserInput {
-                                method: method.clone(),
-                                params: params.clone(),
-                                tx,
-                            },
-                        );
-                        drop(pending_guard);
-                        self.sink.send_server_request(request_id, &method, params);
-                        return Err(JsonRpcLiteError::new(
-                            error_codes::INVALID_PARAMS,
-                            validation_msg,
-                        ));
+                PendingPrompt::UserInput { method, params, tx } => {
+                    match parse_single_user_input_answer(result) {
+                        Ok(answer) => {
+                            let _ = tx.send(Ok(answer.clone()));
+                            json!({ "kind": "ask", "answer": answer })
+                        }
+                        Err(validation_msg) => {
+                            // Put the prompt back and re-emit so the user can retry or skip!
+                            state.pending.insert(
+                                request_id.to_owned(),
+                                PendingPrompt::UserInput {
+                                    method: method.clone(),
+                                    params: params.clone(),
+                                    tx,
+                                },
+                            );
+                            drop(state);
+                            self.sink.send_server_request(request_id, &method, params);
+                            return Err(JsonRpcLiteError::new(
+                                error_codes::INVALID_PARAMS,
+                                validation_msg,
+                            ));
+                        }
                     }
                 }
-            }
-        };
-        drop(pending_guard);
+            };
 
-        {
-            let mut receipts = self.receipts.lock();
-            if receipts.len() >= MAX_RECEIPT_LEDGER_SIZE {
-                receipts.pop_front();
+            if state.receipts.len() >= MAX_RECEIPT_LEDGER_SIZE {
+                state.receipts.pop_front();
             }
-            receipts.push_back(CompletedReceipt {
+            state.receipts.push_back(CompletedReceipt {
                 request_id: request_id.to_owned(),
                 normalized_response: normalized_response.clone(),
-                recorded_at: Instant::now(),
+                recorded_at: now,
             });
-        }
+            normalized_response
+        };
 
         self.sink.send_notification(
             "serverRequest/resolved",
@@ -355,17 +403,31 @@ impl InteractionManager {
     where
         T: TimedOutPrompt,
     {
+        let mut guard = PendingPromptGuard {
+            manager: self,
+            request_id,
+            kind,
+            armed: true,
+        };
         let Some(timeout) = self.prompt_timeout else {
-            return rx.await.map_err(|_| cancelled_message.to_owned())?;
+            let outcome = rx.await.map_err(|_| cancelled_message.to_owned())?;
+            guard.armed = false;
+            return outcome;
         };
         match tokio::time::timeout(timeout, &mut rx).await {
-            Ok(res) => res.map_err(|_| cancelled_message.to_owned())?,
+            Ok(res) => {
+                guard.armed = false;
+                res.map_err(|_| cancelled_message.to_owned())?
+            }
             Err(_) => {
                 // Only act if still pending: a response (or cancellation) that won the race has
                 // already removed the entry and sent on the channel.
-                if self.pending.lock().remove(request_id).is_none() {
-                    return rx.await.map_err(|_| cancelled_message.to_owned())?;
+                if self.state.lock().pending.remove(request_id).is_none() {
+                    let outcome = rx.await.map_err(|_| cancelled_message.to_owned())?;
+                    guard.armed = false;
+                    return outcome;
                 }
+                guard.armed = false;
                 let response = match kind {
                     PromptKind::Approval => Some(json!({ "kind": "approval", "approved": false })),
                     PromptKind::Ask => None,
@@ -386,16 +448,12 @@ impl InteractionManager {
                     PromptKind::Approval => "; denying",
                     PromptKind::Ask => "",
                 };
-                self.sink.send_notification(
-                    "cowork/log",
-                    json!({
-                        "type": "log",
-                        "sessionId": self.thread_id,
-                        "line": format!(
-                            "[warn] {label} {request_id} timed out without a response{suffix}"
-                        ),
-                    }),
+                let log = SessionLogNotification::warn(
+                    self.thread_id.clone(),
+                    format!("[warn] {label} {request_id} timed out without a response{suffix}"),
                 );
+                self.sink
+                    .send_notification("cowork/log", log.to_json_value());
                 T::timed_out()
             }
         }
@@ -573,7 +631,7 @@ impl ApprovalHandler for InteractionManager {
         let params = Value::Object(params_map);
 
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().insert(
+        self.state.lock().pending.insert(
             request_id.clone(),
             PendingPrompt::Approval {
                 method: method.clone(),
@@ -622,7 +680,7 @@ impl ApprovalHandler for InteractionManager {
         let params = Value::Object(params_map);
 
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().insert(
+        self.state.lock().pending.insert(
             request_id.clone(),
             PendingPrompt::Approval {
                 method: method.clone(),
@@ -659,7 +717,7 @@ impl ApprovalHandler for InteractionManager {
         let params = Value::Object(params_map);
 
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().insert(
+        self.state.lock().pending.insert(
             request_id.clone(),
             PendingPrompt::UserInput {
                 method: method.clone(),

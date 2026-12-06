@@ -278,7 +278,7 @@ pub fn settings_layout(
 ) -> SettingsLayout {
     let include_dev = !s.is_packaged;
     let groups = settings_groups(include_dev);
-    settings_layout_with_groups(s, k, t, active_page, include_dev, &groups, content)
+    settings_layout_with_groups(s, k, t, active_page, include_dev, &groups, content, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,8 +290,20 @@ pub(crate) fn settings_layout_with_groups(
     include_dev: bool,
     groups: &[SettingsNavGroup],
     content: PageContent,
+    title_on_page: bool,
 ) -> SettingsLayout {
-    let mut intro = col().w_full().max_w(1040.0).gap(layout::SPACE_XS).child(
+    let mut intro = col().w_full().max_w(1040.0).gap(layout::SPACE_XS);
+    if title_on_page {
+        intro = intro.child(
+            text(active_page.title())
+                .key("settings-page-title")
+                .role("heading")
+                .font(t.title_sm)
+                .color(t.text_base)
+                .wrap(),
+        );
+    }
+    intro = intro.child(
         text(active_page.description())
             .font(t.body)
             .color(t.text_muted)

@@ -62,6 +62,23 @@ fn append_caption_reserve(toolbar: ShellToolbar, chrome: rune::ChromeInsets) -> 
     }
 }
 
+/// The application menu, its divider with margins, and two inter-item gaps.
+fn compact_menu_width(s: &AppState) -> f32 {
+    if s.shell_ui.layout_width() < NARROW_BREAKPOINT && s.shell_ui.menu_bar.is_bar_visible(s) {
+        layout::TOOLBAR_BUTTON_SIZE + 1.0 + 4.0 * layout::SPACE_XS
+    } else {
+        0.0
+    }
+}
+
+/// Move the page name into the scrollable introduction if the toolbar only fits icons.
+pub(crate) fn settings_title_on_page(s: &AppState, cx: &Cx<AppState>) -> bool {
+    let chrome = cx.chrome_insets();
+    let usable =
+        s.shell_ui.layout_width() - chrome.leading.max(cx.titlebar_inset()) - chrome.trailing;
+    toolbar_mode(usable - compact_menu_width(s)) == ToolbarMode::Minimal
+}
+
 /// Builds the Settings surface toolbar hosted inside the full-bleed split frame.
 #[allow(clippy::too_many_arguments)]
 pub fn build_settings_toolbar(
@@ -100,36 +117,42 @@ pub fn build_settings_toolbar(
         );
     }
 
+    let title_on_page = settings_title_on_page(s, cx);
     if let Some(menu_strip) =
         super::menu_bar::build_menu_bar_strip(s, k, t, Some(primary_width), chrome.trailing)
     {
-        toolbar = toolbar.leading(menu_strip).leading(menu_strip_divider(t));
+        toolbar = toolbar.leading(menu_strip);
+        if !title_on_page {
+            toolbar = toolbar.leading(menu_strip_divider(t));
+        }
     }
 
-    let mut heading = row()
-        .key("settings-toolbar-heading")
-        .items_center()
-        .gap(8.0)
-        .min_w(0.0)
-        .shrink()
-        .transition(rune::Transition::none())
-        .child(
-            text(title)
-                .font(t.title_sm)
-                .color(t.text_base)
-                .min_w(0.0)
-                .shrink()
-                .truncate()
-                .help(title.to_owned()),
-        );
-    if let Some(badge_label) = workspace_badge {
-        heading = heading.child(
-            soft_badge(k, t, badge_label)
-                .max_w(160.0)
-                .help(badge_label.to_owned()),
-        );
+    if !title_on_page {
+        let mut heading = row()
+            .key("settings-toolbar-heading")
+            .items_center()
+            .gap(8.0)
+            .min_w(0.0)
+            .shrink()
+            .transition(rune::Transition::none())
+            .child(
+                text(title)
+                    .font(t.title_sm)
+                    .color(t.text_base)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate()
+                    .help(title.to_owned()),
+            );
+        if let Some(badge_label) = workspace_badge {
+            heading = heading.child(
+                soft_badge(k, t, badge_label)
+                    .max_w(160.0)
+                    .help(badge_label.to_owned()),
+            );
+        }
+        toolbar = toolbar.leading(heading);
     }
-    toolbar = toolbar.leading(heading);
 
     for action in header_actions {
         toolbar = toolbar.trailing(action.transition(rune::Transition::none()));

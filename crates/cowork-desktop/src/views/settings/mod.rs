@@ -39,9 +39,10 @@ use crate::theme::{self, ThemeTokens};
 use crate::views::SubviewOutput;
 pub use crate::views::settings::shell::SettingsLayout;
 use crate::views::settings::shell::{resolve_active_page_with_groups, settings_layout_with_groups};
+use crate::views::shell::top_bar::settings_title_on_page;
 
 /// Builds the structural Settings pieces for `views::shell::build_settings_frame`.
-pub fn build_layout(s: &AppState, _cx: &Cx<AppState>, k: &Kit, t: &ThemeTokens) -> SettingsLayout {
+pub fn build_layout(s: &AppState, cx: &Cx<AppState>, k: &Kit, t: &ThemeTokens) -> SettingsLayout {
     let (active_page, include_dev, groups) = resolve_active_page_with_groups(s);
     let content = match active_page {
         SettingsPageId::Models | SettingsPageId::Providers => providers::view(s, k, t),
@@ -60,7 +61,16 @@ pub fn build_layout(s: &AppState, _cx: &Cx<AppState>, k: &Kit, t: &ThemeTokens) 
         SettingsPageId::PrivacyTelemetry => privacy_telemetry::view(s, k, t),
     };
 
-    settings_layout_with_groups(s, k, t, active_page, include_dev, &groups, content)
+    settings_layout_with_groups(
+        s,
+        k,
+        t,
+        active_page,
+        include_dev,
+        &groups,
+        content,
+        settings_title_on_page(s, cx),
+    )
 }
 
 /// Renders the full-window Settings shell in a standalone `SplitView` (used by settings tests).
@@ -90,11 +100,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, _k: &Kit) -> SubviewOutput {
 
     let layout = build_layout(s, cx, &resolved_k, &t);
 
-    let mut heading = row()
-        .items_center()
-        .gap(8.0)
-        .min_w(0.0)
-        .child(text(layout.title).font(t.title_sm).color(t.text_base));
+    let mut heading = row().items_center().gap(8.0).min_w(0.0);
+    if !settings_title_on_page(s, cx) {
+        heading = heading.child(text(layout.title).font(t.title_sm).color(t.text_base));
+    }
     if let Some(badge_label) = layout.workspace_badge.as_deref() {
         heading = heading.child(
             Badge::new(badge_label)

@@ -1031,7 +1031,7 @@ mod tests {
         assert_eq!(rt.state.settings_ui.usage_tab, UsageViewTab::Sessions);
         press_shell(&mut rt, "usage-view-trigger");
         assert!(rt.find("usage-view-content").is_some());
-        for width in [1280.0, 840.0, 720.0, 390.0, 320.0] {
+        for width in [1280.0, 840.0, 720.0, 390.0, 308.0, 720.0, 320.0] {
             rt.set_viewport((width, 900.0), 1.5);
             settle_shell(&mut rt);
             let compact = width < helpers::COMPACT_BREAKPOINT;
@@ -1044,8 +1044,23 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing {key}"))
                     .0
             };
-            let heading = rect("settings-toolbar-heading");
-            assert!(heading[0] + heading[2] <= width - insets.trailing + 0.5);
+            let title_on_page =
+                width <= 320.0 || (width == 390.0 && rt.find("menu-bar-hamburger").is_some());
+            assert_eq!(rt.find("settings-page-title").is_some(), title_on_page);
+            assert_eq!(
+                rt.find("settings-toolbar-heading").is_some(),
+                !title_on_page
+            );
+            if title_on_page {
+                let [x, y, w, h] = rect("settings-page-title");
+                assert!(x >= 0.0 && w > 30.0 && x + w <= width);
+                assert!(y >= insets.height && y + h <= rect("settings-page-actions")[1]);
+            } else {
+                let heading = rect("settings-toolbar-heading");
+                assert!(
+                    heading[2] > 30.0 && heading[0] + heading[2] <= width - insets.trailing + 0.5
+                );
+            }
             if compact {
                 assert!(rect("settings-page-actions")[1] >= insets.height);
             }

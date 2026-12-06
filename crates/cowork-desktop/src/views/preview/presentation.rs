@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use rune::{
-    Align, Color, Cursor, El, Icon, ImageCache, Pixels, ScrollSpec, SurfaceFit, TextStyle, Tx, col,
-    el, icon, memo, row, text,
+    Align, Color, Cursor, El, Icon, Image, ImageCache, Pixels, ScrollSpec, SurfaceFit, TextStyle,
+    Tx, col, el, icon, memo, row, text,
 };
 use rune_kit::{
     ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, ScrollBarStyle, SegmentedControl,
@@ -78,20 +78,13 @@ struct CachedDecodedSlide {
     text_overlay: Option<SvgTextOverlay>,
 }
 
-struct PendingSlideLoad {
-    key: PixelsCacheKey,
-    entry: Arc<CachedDecodedSlide>,
-    size_pt: f32,
-    scale: f32,
-}
-
 #[derive(Default)]
 struct PresentationCacheState {
     image_cache: Option<ImageCache>,
-    has_real_waker: bool,
+    waker: Option<rune::Waker>,
     decoded: HashMap<UriFingerprint, Option<Arc<CachedDecodedSlide>>>,
-    pixels: HashMap<PixelsCacheKey, Pixels>,
-    pending: VecDeque<PendingSlideLoad>,
+    pixels: HashMap<PixelsCacheKey, Option<Pixels>>,
+    pending: VecDeque<(PixelsCacheKey, Image)>,
     ready_gen: u64,
 }
 
@@ -170,65 +163,49 @@ fn uri_fingerprint(uri: &str) -> UriFingerprint {
     (h1.finish(), h2, len)
 }
 
-fn ensure_presentation_image_cache<'a>(
-    state: &'a mut PresentationCacheState,
-    s: &AppState,
-) -> &'a mut ImageCache {
-    if !state.has_real_waker
-        && let Some(waker) = s.services.waker.clone()
-    {
-        state.image_cache = Some(ImageCache::new(waker));
-        state.has_real_waker = true;
-        state.pixels.clear();
-        state.pending.clear();
-        state.ready_gen = state.ready_gen.wrapping_add(1);
+impl PresentationCacheState {
+    fn use_waker(&mut self, waker: Option<&rune::Waker>) {
+        let same_window = match (&self.waker, waker) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_window {
+            // An unfinished request can only wake the window that started it.
+            self.pending.clear();
+            self.ready_gen = self.ready_gen.wrapping_add(1);
+            self.waker = waker.cloned();
+            self.image_cache = None;
+        }
     }
-    state.image_cache.get_or_insert_with(|| {
-        let waker = s.services.waker.clone().unwrap_or_else(|| Arc::new(|| {}));
-        ImageCache::new(waker)
-    })
+
+    fn finish(&mut self, key: PixelsCacheKey, image: &Image) -> Option<Pixels> {
+        let pixels = image.error().is_none().then(|| image.pixels().clone());
+        if self.pixels.len() >= MAX_PIXELS_SLIDES_CACHE {
+            self.pixels.clear();
+        }
+        // Keep a failed decode terminal too, so a broken slide cannot loop on every wake.
+        self.pixels.insert(key, pixels.clone());
+        pixels
+    }
 }
 
-/// Polls any in-flight async slide image decodes and returns a monotonic generation counter
-/// that advances whenever a newly-decoded slide becomes ready or errors (invalidating `rune::memo`).
+/// Harvest the same requests that woke this window before computing the preview memo key.
 fn poll_pending_slide_visuals(s: &AppState) -> u64 {
     PRESENTATION_IMAGE_CACHE.with(|slot| {
         let mut state = slot.borrow_mut();
-        let _ = ensure_presentation_image_cache(&mut state, s);
-        if state.pending.is_empty() {
-            return state.ready_gen;
-        }
-        let mut still_pending = VecDeque::with_capacity(state.pending.len());
-        let pending = std::mem::take(&mut state.pending);
-        for job in pending {
-            if state.pixels.contains_key(&job.key) {
-                continue;
-            }
-            let Some(cache) = state.image_cache.as_mut() else {
-                still_pending.push_back(job);
-                continue;
+        state.use_waker(s.services.waker.as_ref());
+        for _ in 0..state.pending.len() {
+            let Some((key, image)) = state.pending.pop_front() else {
+                break;
             };
-            let img = cache.load_mime(
-                Arc::clone(&job.entry.bytes),
-                &job.entry.mime,
-                job.size_pt,
-                job.scale,
-            );
-            if img.error().is_some() {
-                state.ready_gen = state.ready_gen.wrapping_add(1);
-                continue;
-            }
-            if img.is_ready() {
-                if state.pixels.len() >= MAX_PIXELS_SLIDES_CACHE {
-                    state.pixels.clear();
-                }
-                state.pixels.insert(job.key, img.pixels().clone());
+            if image.is_ready() {
+                state.finish(key, &image);
                 state.ready_gen = state.ready_gen.wrapping_add(1);
             } else {
-                still_pending.push_back(job);
+                state.pending.push_back((key, image));
             }
         }
-        state.pending = still_pending;
         state.ready_gen
     })
 }
@@ -675,7 +652,7 @@ pub(super) fn decode_slide_visual(
 
     PRESENTATION_IMAGE_CACHE.with(|slot| {
         let mut state = slot.borrow_mut();
-        let _ = ensure_presentation_image_cache(&mut state, s);
+        state.use_waker(s.services.waker.as_ref());
 
         let decoded_entry = if let Some(cached) = state.decoded.get(&fp) {
             cached.clone()
@@ -696,46 +673,35 @@ pub(super) fn decode_slide_visual(
             slide_raster_spec(&entry, text_only_deck, size_pt);
         let px_key: PixelsCacheKey = (fp, bucket_id);
 
-        if let Some(px) = state.pixels.get(&px_key) {
-            return DecodedSlideVisual {
-                pixels: Some(px.clone()),
-                text_overlay: entry.text_overlay.clone(),
-                loading: false,
-            };
-        }
-
-        let cache = ensure_presentation_image_cache(&mut state, s);
-        let img = cache.load_mime(
-            Arc::clone(&entry.bytes),
-            &entry.mime,
-            decode_size_pt,
-            decode_scale,
-        );
-        if sync_wait && !img.is_ready() {
-            let _ = img.wait();
-        }
-        let (pixels, loading) = if img.error().is_some() {
-            (None, false)
-        } else if img.is_ready() {
-            let px = img.pixels().clone();
-            if state.pixels.len() >= MAX_PIXELS_SLIDES_CACHE {
-                state.pixels.clear();
-            }
-            state.pixels.insert(px_key, px.clone());
-            (Some(px), false)
+        let (pixels, loading) = if let Some(cached) = state.pixels.get(&px_key) {
+            (cached.clone(), false)
+        } else if state.pending.iter().any(|(key, _)| *key == px_key) {
+            (None, true)
         } else {
-            if !state.pending.iter().any(|job| job.key == px_key) {
-                while state.pending.len() >= MAX_PENDING_SLIDE_LOADS {
+            let cache = state.image_cache.get_or_insert_with(|| {
+                let waker = s.services.waker.clone().unwrap_or_else(|| Arc::new(|| {}));
+                ImageCache::new(waker)
+            });
+            let image = cache.load_mime(
+                Arc::clone(&entry.bytes),
+                &entry.mime,
+                decode_size_pt,
+                decode_scale,
+            );
+            if sync_wait {
+                let _ = image.wait();
+            }
+            if image.is_ready() {
+                (state.finish(px_key, &image), false)
+            } else {
+                // Both Rune's cache and worker only keep weak references. Hold the
+                // original handle until the worker publishes pixels or an error.
+                if state.pending.len() >= MAX_PENDING_SLIDE_LOADS {
                     state.pending.pop_front();
                 }
-                state.pending.push_back(PendingSlideLoad {
-                    key: px_key,
-                    entry: Arc::clone(&entry),
-                    size_pt: decode_size_pt,
-                    scale: decode_scale,
-                });
+                state.pending.push_back((px_key, image));
+                (None, true)
             }
-            (None, true)
         };
 
         DecodedSlideVisual {
@@ -1895,4 +1861,45 @@ fn build_grid_view(
             .scroll_edge_fade(12.0)
             .child(grid_rows),
     )
+}
+
+#[cfg(test)]
+mod slide_cache_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn async_slides_finish_once_and_reuse_both_pixels_and_failures() {
+        let mut state = AppState::default();
+        for (mime, bytes, valid) in [
+            (
+                "image/svg+xml",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="red"/></svg>"#,
+                true,
+            ),
+            ("image/png", "invalid raster", false),
+        ] {
+            let (send, wake) = mpsc::channel();
+            state.services.waker = Some(Arc::new(move || {
+                let _ = send.send(());
+            }));
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let uri = format!("data:{mime};base64,{encoded}");
+            let before = poll_pending_slide_visuals(&state);
+            let first = decode_slide_visual(&state, &uri, 220.0, false);
+            if first.loading {
+                wake.recv_timeout(Duration::from_secs(5))
+                    .expect("the pending slide must stay alive to wake the window");
+                assert_ne!(poll_pending_slide_visuals(&state), before);
+            }
+            let finished = current_slide_ready_gen();
+            for _ in 0..3 {
+                let result = decode_slide_visual(&state, &uri, 220.0, false);
+                assert!(!result.loading, "a completed slide must not restart");
+                assert_eq!(result.pixels.is_some(), valid);
+                assert_eq!(poll_pending_slide_visuals(&state), finished);
+            }
+        }
+    }
 }

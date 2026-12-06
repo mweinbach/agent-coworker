@@ -9,7 +9,7 @@ use cowork_protocol::{
     VISUALIZATION_MAX_PIXELS, VISUALIZATION_MAX_PNG_BYTES, VISUALIZATION_MAX_SIDE,
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use rune::{Color, El, Image, ImageCache, ImageLimits, SurfaceFit, col, el, text};
+use rune::{Color, El, Image, ImageCache, ImageLimits, col, el, text};
 use sha2::{Digest, Sha256};
 
 use crate::native::file_preview_read::{
@@ -282,7 +282,9 @@ pub(super) fn embed(
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .role("image")
             .label("Visualization")
-            .pixels_fit(image.pixels(), SurfaceFit::Fit),
+            // The frame already enforces the exact ratio. Fitting again after pixel
+            // snapping can expose a one-pixel white strip on either side in dark mode.
+            .pixels(image.pixels()),
     );
     // SVG labels default to black on a transparent canvas. The export stays untouched.
     super::image_preview::expandable_with_backing(
@@ -350,7 +352,7 @@ mod tests {
             (300.0, 650.0),
             Env::new(true, 1.0),
         );
-        for width in [300., 840.] {
+        for width in [300., 840., 301.] {
             rt.set_viewport((width, 650.0), 1.0);
             rt.frame(0.0);
             let pending = rt.presented("pending").unwrap().0;
@@ -368,6 +370,7 @@ mod tests {
             let i = ((h / 2 * w + x) * 4) as usize;
             &pixels[i..i + 4]
         };
+        assert_eq!(sample(0), &[0, 0, 0, 255]);
         assert_eq!(sample(w / 4), &[0, 0, 0, 255]);
         assert_eq!(sample(w * 3 / 4), &[255; 4]);
         assert_eq!(std::fs::read(path).unwrap(), bytes);

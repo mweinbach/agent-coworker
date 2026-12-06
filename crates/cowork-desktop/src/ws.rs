@@ -1676,8 +1676,11 @@ mod tests {
                             && let Some(id) = id
                         {
                             let resp = json!({ "id": id, "result": { "data": [] } });
-                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
-                            break;
+                            // Keep reading until client shutdown. Dropping a Windows socket
+                            // with two unread requests can discard the first reply as well.
+                            ws.send(Message::Text(resp.to_string().into()))
+                                .await
+                                .unwrap();
                         }
                     }
                 }
@@ -1708,7 +1711,8 @@ mod tests {
             ));
 
             // Send multiple outbound messages while `connect_async` is still pending.
-            for req_id in [101_u64, 102, 103] {
+            let request_ids = [101_u64, 102, 103];
+            for req_id in request_ids {
                 cmd_tx
                     .send(WsCommand::SendRequest {
                         workspace_id: "ws-connect".to_string(),
@@ -1722,9 +1726,9 @@ mod tests {
             }
 
             let mut extra_connecting = 0usize;
-            let mut saw_response = false;
+            let mut remaining = std::collections::BTreeSet::from(request_ids);
             let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline && !saw_response {
+            while Instant::now() < deadline && !remaining.is_empty() {
                 if let Ok(Some(ev)) = timeout(Duration::from_secs(2), event_rx.recv()).await {
                     match ev {
                         StoreEvent::WsStateChanged {
@@ -1732,15 +1736,22 @@ mod tests {
                             ..
                         } => extra_connecting += 1,
                         StoreEvent::WsResponse {
-                            request_id: 101,
-                            result: Ok(_),
-                            ..
-                        } => saw_response = true,
+                            request_id, result, ..
+                        } => {
+                            assert!(result.is_ok(), "request {request_id}: {result:?}");
+                            assert!(
+                                remaining.remove(&request_id),
+                                "unexpected reply {request_id}"
+                            );
+                        }
                         _ => {}
                     }
                 }
             }
-            assert!(saw_response, "queued request must complete after connect");
+            assert!(
+                remaining.is_empty(),
+                "queued requests still pending: {remaining:?}"
+            );
             assert_eq!(
                 extra_connecting, 0,
                 "outbound requests during Connecting must not restart connect_async"
@@ -1748,7 +1759,10 @@ mod tests {
             assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
             cmd_tx.send(WsCommand::Shutdown).unwrap();
-            let _ = server.await;
+            timeout(Duration::from_secs(2), server)
+                .await
+                .expect("server shutdown")
+                .unwrap();
         });
     }
 

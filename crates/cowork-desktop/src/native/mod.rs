@@ -26,6 +26,7 @@ pub mod server_platform;
 pub mod shell_ops;
 pub mod shutdown;
 pub mod sidecar;
+pub mod single_instance;
 pub mod telemetry_status;
 pub mod tray;
 pub mod updater;
@@ -175,6 +176,20 @@ fn resolve_desktop_user_data_dir(is_packaged: bool, env: &HashMap<String, String
             .join(".cowork")
             .join("desktop")
     })
+}
+
+/// Claims the desktop profile for this process before any of it is read. Returns `false` when
+/// another desktop process already owns the profile: it has been asked to show its window, and
+/// this launch should exit without starting the app.
+///
+/// Headless runs (scenes, snapshots) never write the profile and are not counted.
+pub fn claim_profile_instance() -> bool {
+    if is_headless_invocation() {
+        return true;
+    }
+    let env = cowork_config::env_map_from_process();
+    let user_data_dir = resolve_desktop_user_data_dir(is_packaged_build(), &env);
+    single_instance::claim_for_process(&user_data_dir)
 }
 
 fn shared_window_state_store() -> &'static WindowStateStore {
@@ -370,6 +385,11 @@ pub fn main_window_uses_vibrancy() -> bool {
 pub fn configure_app(app: App<AppState>) -> App<AppState> {
     let handle = app.handle();
     store_app_handle(handle);
+    single_instance::watch_activation_requests(|| {
+        if let Some(app_handle) = current_app_handle() {
+            reveal_and_activate_main_window(&app_handle);
+        }
+    });
 
     let headless = is_headless_invocation();
     let (mut startup_opts, startup_max) =
@@ -562,6 +582,9 @@ async fn run_native_shutdown(runtime_ctx: &NativeWorkerContext, coordinator: &Sh
         },
         coordinator.shutdown(),
     );
+    // Everything this process saves is on disk by now. Give the profile up before the update
+    // step, which starts the new version while this process is still exiting.
+    single_instance::release_for_process();
     if let Err(err) = runtime_ctx.updater.execute_pending_install_on_shutdown() {
         let meta = json!({ "error": err.to_string() });
         runtime_ctx.logger.error(

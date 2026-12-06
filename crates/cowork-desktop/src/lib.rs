@@ -1697,6 +1697,11 @@ pub fn run() {
         .try_init()
         .ok();
 
+    // A second launch on a profile that is already open hands over to the running app.
+    if !native::claim_profile_instance() {
+        return;
+    }
+
     let main_titlebar_h = crate::theme::layout::SHELL_TOOLBAR_HEIGHT;
     let main_tl_y = ((main_titlebar_h - 14.0) / 2.0).max(0.0).round();
     let mut app = App::new(app_spec())

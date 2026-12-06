@@ -85,6 +85,31 @@ pub(super) fn move_highlight(s: &mut AppState, down: bool, tx: &mut rune::Tx) {
     }
 }
 
+/// Submit from either the focused text field or the shell's keyboard handler.
+pub(super) fn submit_highlight(s: &mut AppState, tx: &mut rune::Tx) {
+    if s.command_palette_open {
+        let items = collect_palette_items(s, &s.command_palette_query.trim().to_lowercase());
+        let index = s
+            .shell_ui
+            .command_palette_selected
+            .min(items.len().saturating_sub(1));
+        if let Some(item) = items.into_iter().nth(index) {
+            close_command_palette(s);
+            s.dispatch_tx(item.action, tx);
+        }
+    } else if s.shell_ui.search_overlay_open {
+        let items = super::overlays::collect_search_overlay_items(s);
+        let index = s
+            .shell_ui
+            .search_selected
+            .min(items.len().saturating_sub(1));
+        if let Some(item) = items.into_iter().nth(index) {
+            super::state::close_search(s);
+            s.dispatch_tx(item.action, tx);
+        }
+    }
+}
+
 /// Constrain both search surfaces to the available window. The header and footer stay
 /// pinned while the results take the remaining height, even below the usual sheet size.
 pub(super) fn search_sheet(k: &Kit, t: &ThemeTokens, backdrop: El, panel: El) -> El {
@@ -140,7 +165,7 @@ pub fn build_command_palette(
         .placeholder(placeholder)
         .label("Command palette search")
         .leading_icon(&icons::SEARCH)
-        .clear_button()
+        .active_descendant(items.get(selected_idx).map(|item| item.key.clone()))
         .on_edit(|s: &mut AppState| &mut s.command_palette_edit)
         .on_change(|s: &mut AppState, tx| {
             let val = s.command_palette_edit.text.clone();
@@ -159,16 +184,19 @@ pub fn build_command_palette(
             }
             _ => false,
         })
-        .on_action(|s: &mut AppState, tx| {
-            let query = s.command_palette_query.trim().to_lowercase();
-            let items = collect_palette_items(s, &query);
-            let max_idx = items.len().saturating_sub(1);
-            if let Some(item) = items.get(s.shell_ui.command_palette_selected.min(max_idx)) {
-                let act = item.action.clone();
-                close_command_palette(s);
-                s.dispatch_tx(act, tx);
-            }
-        });
+        .on_submit(submit_highlight);
+    let search_input = if s.command_palette_edit.text.is_empty() {
+        search_input
+    } else {
+        search_input
+            .clear_button()
+            .clear_button_label("Clear command search")
+            .on_action(|s: &mut AppState, tx| {
+                s.dispatch(Action::Shell(ShellAction::SetCommandPaletteOpen(true)));
+                tx.scroll_to_instant("command-palette-results", 0.0, 0.0);
+                tx.focus("input", false);
+            })
+    };
     let search_input = FilledInput::new(search_input, &s.command_palette_edit).build(k, t);
 
     let mut list_children: Vec<El> = Vec::new();

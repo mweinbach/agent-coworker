@@ -474,15 +474,11 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         super::palette::move_highlight(s, matches!(ev.key, Key::Down), tx);
         return true;
     }
-    if s.window_mode == WindowMode::Main && s.command_palette_open && ev.key == Key::Enter {
-        let query = s.command_palette_query.trim().to_lowercase();
-        let items = super::palette::collect_palette_items(s, &query);
-        let max_idx = items.len().saturating_sub(1);
-        if let Some(item) = items.get(s.shell_ui.command_palette_selected.min(max_idx)) {
-            let act = item.action.clone();
-            super::palette::close_command_palette(s);
-            s.dispatch(act);
-        }
+    if s.window_mode == WindowMode::Main
+        && (s.command_palette_open || s.shell_ui.search_overlay_open)
+        && ev.key == Key::Enter
+    {
+        super::palette::submit_highlight(s, tx);
         return true;
     }
 
@@ -501,15 +497,6 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.dispatch(item.action.clone());
                 return true;
             }
-        }
-        if ev.key == Key::Enter {
-            let items = super::overlays::collect_search_overlay_items(s);
-            let max_idx = items.len().saturating_sub(1);
-            if let Some(item) = items.get(s.shell_ui.search_selected.min(max_idx)) {
-                close_search(s);
-                s.dispatch(item.action.clone());
-            }
-            return true;
         }
     }
 

@@ -27,6 +27,9 @@ use split_frame::FullBleedSplit;
 
 /// Root view of `cowork-desktop`, mounted by `lib.rs` inside the Rune window.
 pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El {
+    // Windows follows the system theme for caption glyphs unless we supply
+    // the foreground from the theme actually painted behind them.
+    cx.caption_color(t.text_base);
     match s.window_mode {
         WindowMode::Utility => {
             let base = windows::build_utility_window(s, cx, k, t);
@@ -1159,6 +1162,88 @@ mod tests {
         settle_shell(&mut rt);
         assert!(!rt.state.shell_ui.search_overlay_open);
         assert!(!rt.state.shell_ui.search_edit.focused);
+    }
+
+    #[test]
+    fn clear_only_resets_search_and_return_runs_the_focused_result() {
+        use rune::{Key, KeyEvent, Mods};
+        let mut s = AppState::default();
+        crate::scene_insights(&mut s);
+        s.onboarding.completed = true;
+        s.desktop_settings.theme = theme::ThemePreference::Light;
+        s.threads.push(crate::state::ThreadRecord {
+            id: "notes-id".into(),
+            title: "Release notes".into(),
+            workspace_id: s.workspaces[0].id.clone(),
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(s, crate::root_view, (410.0, 480.0), Env::new(true, 1.5));
+        rt.on_key = Some(crate::handle_key);
+        settle_shell(&mut rt);
+        for (command, shift, query, clear) in [
+            ('k', false, "Switch to Dark", "Clear command search"),
+            ('f', true, "Release notes", "Clear conversation search"),
+        ] {
+            rt.key(KeyEvent {
+                key: Key::Command(command),
+                mods: Mods {
+                    cmd: true,
+                    shift,
+                    ..Default::default()
+                },
+            });
+            settle_shell(&mut rt);
+            rt.key(KeyEvent::from(Key::Text(query.into())));
+            settle_shell(&mut rt);
+            let clear_rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(clear))
+                .unwrap_or_else(|| panic!("missing {clear} after typing {query}"))
+                .rect;
+            let x = clear_rect[0] + clear_rect[2] * 0.5;
+            let y = clear_rect[1] + clear_rect[3] * 0.5;
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle_shell(&mut rt);
+            assert!(
+                !rt.elements()
+                    .iter()
+                    .any(|e| e.label.as_deref() == Some(clear))
+            );
+            if command == 'k' {
+                assert!(rt.state.command_palette_open);
+                assert!(rt.state.command_palette_query.is_empty());
+                assert_eq!(
+                    rt.state.desktop_settings.theme,
+                    theme::ThemePreference::Light
+                );
+            } else {
+                assert!(rt.state.shell_ui.search_overlay_open);
+                assert!(rt.state.shell_ui.search_edit.text.is_empty());
+                assert_ne!(
+                    rt.state.route().active_thread_id.as_deref(),
+                    Some("notes-id")
+                );
+            }
+            rt.key(KeyEvent::from(Key::Text(query.into())));
+            settle_shell(&mut rt);
+            rt.key(KeyEvent::from(Key::Enter));
+            settle_shell(&mut rt);
+            assert!(!rt.state.command_palette_open);
+            assert!(!rt.state.shell_ui.search_overlay_open);
+            assert_eq!(
+                rt.state.desktop_settings.theme,
+                theme::ThemePreference::Dark
+            );
+            if command == 'f' {
+                assert_eq!(
+                    rt.state.route().active_thread_id.as_deref(),
+                    Some("notes-id")
+                );
+            }
+        }
     }
 
     #[test]

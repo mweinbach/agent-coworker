@@ -540,57 +540,60 @@ fn build_sidebar_search_overlay(
         .search_selected
         .min(items.len().saturating_sub(1));
 
-    let search_input = FilledInput::new(
-        TextInput::new(&s.shell_ui.search_edit)
-            .placeholder("Search chats, projects, tasks…")
-            .label("Search conversations and workspaces")
-            .leading_icon(&icons::SEARCH)
+    let search_input = TextInput::new(&s.shell_ui.search_edit)
+        .placeholder("Search chats, projects, tasks…")
+        .label("Search conversations and workspaces")
+        .leading_icon(&icons::SEARCH)
+        .active_descendant(items.get(selected_idx).map(|item| item.key.clone()))
+        .on_edit(|s: &mut AppState| &mut s.shell_ui.search_edit)
+        .on_change(|s: &mut AppState, tx| {
+            s.shell_ui.search_selected = 0;
+            tx.scroll_to_instant("search-overlay-results-scroll", 0.0, 0.0);
+        })
+        .on_key(|s: &mut AppState, ev, tx| {
+            let quick_slot = if !ev.mods.alt && !ev.mods.shift {
+                ['1', '2', '3', '4', '5', '6', '7', '8', '9']
+                    .into_iter()
+                    .position(|digit| ev.is_command(digit))
+            } else {
+                None
+            };
+            if let Some(slot) = quick_slot {
+                let items = collect_search_overlay_items(s);
+                if let Some(item) = items.get(slot) {
+                    super::state::close_search(s);
+                    s.dispatch_tx(item.action.clone(), tx);
+                    return true;
+                }
+            }
+            match ev.key {
+                rune::Key::Up | rune::Key::Down => {
+                    palette::move_highlight(s, matches!(ev.key, rune::Key::Down), tx);
+                    true
+                }
+                rune::Key::Escape => {
+                    super::state::close_search(s);
+                    true
+                }
+                _ => false,
+            }
+        })
+        .on_submit(palette::submit_highlight);
+    let search_input = if s.shell_ui.search_edit.text.is_empty() {
+        search_input
+    } else {
+        search_input
             .clear_button()
-            .on_edit(|s: &mut AppState| &mut s.shell_ui.search_edit)
-            .on_change(|s: &mut AppState, tx| {
+            .clear_button_label("Clear conversation search")
+            .on_action(|s: &mut AppState, tx| {
+                s.shell_ui.search_edit = rune::TextEdit::new("");
+                s.shell_ui.search_edit.focused = true;
                 s.shell_ui.search_selected = 0;
                 tx.scroll_to_instant("search-overlay-results-scroll", 0.0, 0.0);
+                tx.focus("input", false);
             })
-            .on_key(|s: &mut AppState, ev, tx| {
-                let quick_slot = if !ev.mods.alt && !ev.mods.shift {
-                    ['1', '2', '3', '4', '5', '6', '7', '8', '9']
-                        .into_iter()
-                        .position(|digit| ev.is_command(digit))
-                } else {
-                    None
-                };
-                if let Some(slot) = quick_slot {
-                    let items = collect_search_overlay_items(s);
-                    if let Some(item) = items.get(slot) {
-                        super::state::close_search(s);
-                        s.dispatch_tx(item.action.clone(), tx);
-                        return true;
-                    }
-                }
-                match ev.key {
-                    rune::Key::Up | rune::Key::Down => {
-                        palette::move_highlight(s, matches!(ev.key, rune::Key::Down), tx);
-                        true
-                    }
-                    rune::Key::Escape => {
-                        super::state::close_search(s);
-                        true
-                    }
-                    _ => false,
-                }
-            })
-            .on_action(|s: &mut AppState, tx| {
-                let items = collect_search_overlay_items(s);
-                let max_idx = items.len().saturating_sub(1);
-                if let Some(item) = items.get(s.shell_ui.search_selected.min(max_idx)) {
-                    let act = item.action.clone();
-                    super::state::close_search(s);
-                    s.dispatch_tx(act, tx);
-                }
-            }),
-        &s.shell_ui.search_edit,
-    )
-    .build(k, t);
+    };
+    let search_input = FilledInput::new(search_input, &s.shell_ui.search_edit).build(k, t);
 
     // Project filters: the active one takes the soft filled look, the rest stay ghost (a
     // neutral selection, never the accent).

@@ -111,10 +111,23 @@ pub fn build_settings_toolbar(
         .items_center()
         .gap(8.0)
         .min_w(0.0)
+        .shrink()
         .transition(rune::Transition::none())
-        .child(text(title).font(t.title_sm).color(t.text_base).truncate());
+        .child(
+            text(title)
+                .font(t.title_sm)
+                .color(t.text_base)
+                .min_w(0.0)
+                .shrink()
+                .truncate()
+                .help(title.to_owned()),
+        );
     if let Some(badge_label) = workspace_badge {
-        heading = heading.child(soft_badge(k, t, badge_label));
+        heading = heading.child(
+            soft_badge(k, t, badge_label)
+                .max_w(160.0)
+                .help(badge_label.to_owned()),
+        );
     }
     toolbar = toolbar.leading(heading);
 

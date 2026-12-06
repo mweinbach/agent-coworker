@@ -1374,17 +1374,14 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .gap(10.0)
         .py(12.0)
         .child(
-            el().grow(1.0).min_w(160.0).max_w(320.0).child(
-                search_field(
-                    &s.settings_ui.provider_search_edit,
-                    "Search providers or model IDs...",
-                )
-                .label("Filter providers and models")
-                .on_edit(|s: &mut AppState| &mut s.settings_ui.provider_search_edit)
-                .on_clear(|s: &mut AppState, _tx| {
-                    s.settings_ui.provider_search_edit = rune::TextEdit::new("");
-                })
-                .build(k, t),
+            el().grow(1.0).min_w(184.0).max_w(320.0).child(
+                search_field(&s.settings_ui.provider_search_edit, "Provider or model ID")
+                    .label("Filter providers and models")
+                    .on_edit(|s: &mut AppState| &mut s.settings_ui.provider_search_edit)
+                    .on_clear(|s: &mut AppState, _tx| {
+                        s.settings_ui.provider_search_edit = rune::TextEdit::new("");
+                    })
+                    .build(k, t),
             ),
         )
         .child(status_badge(

@@ -17,14 +17,14 @@ use std::sync::Arc;
 
 use base64::Engine;
 use rune::{Color, El, ImageCache, Pixels, col, el, row, text};
-use rune_kit::{Dialog, Kit};
+use rune_kit::{Dialog, Kit, SegmentedControl, Select};
 
 use crate::actions::{Action, SettingsAction};
 use crate::state::{AppState, DesktopSettings};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    Banner, SectionHeader, Tone, content_card, danger_button, monogram_tile, primary_button,
-    secondary_button, setting_group,
+    Banner, SectionHeader, Tone, content_card, danger_button, filled_select, monogram_tile,
+    primary_button, secondary_button, segmented_control, setting_group,
 };
 
 /// Maximum inner width of the Settings content column.
@@ -42,6 +42,55 @@ pub fn settings_page(children: Vec<El>) -> El {
             .gap(SETTINGS_SECTION_GAP)
             .children(children),
     )
+}
+
+/// Keep every section accessible when equal-width tabs cannot fit in the pane.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settings_tabs(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    overlays: &mut Vec<El>,
+    key: &'static str,
+    label: &'static str,
+    labels: &[&'static str],
+    active: usize,
+    pick: impl Fn(&mut AppState, usize) + Clone + 'static,
+) -> El {
+    if s.shell_ui.viewport_width >= crate::views::shell::helpers::COMPACT_BREAKPOINT {
+        return segmented_control(
+            SegmentedControl::new(labels, Some(active))
+                .label(label)
+                .fit()
+                .on_pick(move |s: &mut AppState, idx, _| pick(s, idx)),
+            k,
+        );
+    }
+    let choices = labels.to_vec();
+    let select = Select::new(key, labels)
+        .label(label)
+        .current(labels.get(active).copied())
+        .width(224.0)
+        .open(s.settings_ui.open_select_key.as_deref() == Some(key))
+        .on_toggle(move |s: &mut AppState| {
+            let open = &mut s.settings_ui.open_select_key;
+            *open = (open.as_deref() != Some(key)).then(|| key.to_owned());
+        })
+        .on_close(move |s: &mut AppState| {
+            if s.settings_ui.open_select_key.as_deref() == Some(key) {
+                s.settings_ui.open_select_key = None;
+            }
+        })
+        .on_choose(move |s: &mut AppState, chosen, tx| {
+            s.settings_ui.open_select_key = None;
+            if let Some(idx) = choices.iter().position(|&choice| choice == chosen) {
+                pick(s, idx);
+                tx.settle();
+            }
+        });
+    row()
+        .min_w(0.0)
+        .child(filled_select(s, select, k, t, overlays))
 }
 
 /// A titled group of settings rows: a [`SectionHeader`] (when titled) over a flat
@@ -153,11 +202,26 @@ pub fn stat_tile(
         .px(layout::SPACE_LG)
         .py(layout::SPACE_MD)
         .gap(layout::SPACE_XS)
-        .child(text(label.into()).font(t.body).color(t.text_muted))
-        .child(text(value.into()).font(t.title).color(t.text_base));
+        .child(
+            text(label.into())
+                .font(t.label)
+                .color(t.text_muted)
+                .wrap_anywhere(),
+        )
+        .child(
+            text(value.into())
+                .font(rune::TextStyle::new(24.0, 550.0).lh(30.0))
+                .color(t.text_base)
+                .wrap_anywhere(),
+        );
 
     if let Some(hint_text) = hint {
-        tile = tile.child(text(hint_text).font(t.ui_small).color(t.text_muted));
+        tile = tile.child(
+            text(hint_text)
+                .font(t.caption)
+                .color(t.text_muted)
+                .wrap_anywhere(),
+        );
     }
     content_card(t, tile)
 }

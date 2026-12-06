@@ -5,13 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
 use rune::{El, col, memo, row, text};
-use rune_kit::{Dialog, Kit, SegmentedControl};
+use rune_kit::{Dialog, Kit};
 
 use crate::state::{AppState, ThreadRecord, WorkspaceRecord};
 use crate::theme::ThemeTokens;
 use crate::views::base::{
-    Banner, EmptyState, SettingRow, Tone, ghost_button, secondary_button, segmented_groove,
-    status_badge,
+    Banner, EmptyState, SettingRow, Tone, ghost_button, secondary_button, status_badge,
 };
 use crate::views::settings::icons;
 use crate::views::settings::primitives::{
@@ -324,6 +323,8 @@ fn usage_page_memo_version(s: &AppState, t: &ThemeTokens) -> u64 {
     (
         theme_memo_sig(s, t),
         tab_idx,
+        s.shell_ui.viewport_width < crate::views::shell::helpers::COMPACT_BREAKPOINT,
+        s.settings_ui.open_select_key.as_deref() == Some("usage-view"),
         s.workspaces_rev,
         s.workspaces.len(),
         s.threads_rev,
@@ -483,24 +484,49 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .build(k, &mut overlays);
     }
 
+    // A select can push a floating layer even on a memo hit.
+    let active_tab_idx = match s.settings_ui.usage_tab {
+        UsageViewTab::Overview => 0,
+        UsageViewTab::Sessions => 1,
+        UsageViewTab::Models => 2,
+        UsageViewTab::Workspaces => 3,
+    };
+    let tabs_control = super::primitives::settings_tabs(
+        s,
+        k,
+        t,
+        &mut overlays,
+        "usage-view",
+        "Usage breakdown view",
+        &["Overview", "Sessions", "Models", "Workspaces"],
+        active_tab_idx,
+        |s, idx| {
+            s.settings_ui.usage_tab = match idx {
+                1 => UsageViewTab::Sessions,
+                2 => UsageViewTab::Models,
+                3 => UsageViewTab::Workspaces,
+                _ => UsageViewTab::Overview,
+            };
+        },
+    );
     let version = usage_page_memo_version(s, t);
     let body = memo("settings-usage-body", version, || {
         let agg = aggregate_usage(s);
         let total_tokens = agg.total_tokens();
 
         let cost_tile = stat_tile(
-            "Estimated total cost",
+            "Estimated cost",
             if agg.has_usage {
                 format_estimated_cost(agg.total_cost_usd)
             } else {
                 "—".to_string()
             },
             Some(if agg.has_usage && agg.total_cost_usd.is_none() {
-                "Unavailable: some models have no pricing data"
+                "Some models have no pricing data"
             } else if agg.has_usage {
                 "Based on local pricing data"
             } else {
-                "No usage recorded yet"
+                "No usage yet"
             }),
             k,
             t,
@@ -522,7 +548,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 )
             }
         } else {
-            "No usage recorded yet".to_string()
+            "No usage yet".to_string()
         };
         let tokens_tile = stat_tile(
             "Total tokens",
@@ -546,7 +572,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             "No sessions yet".to_string()
         };
         let sessions_tile = stat_tile(
-            "Tracked sessions",
+            "Sessions",
             agg.total_sessions.to_string(),
             Some(session_hint.as_str()),
             k,
@@ -555,7 +581,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
         let model_count = agg.total_models();
         let provider_hint = if agg.providers.is_empty() {
-            "No models used yet".to_string()
+            "No models yet".to_string()
         } else {
             format!(
                 "{model_count} model{} observed",
@@ -570,38 +596,30 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             t,
         );
 
-        let overview_grid = row()
+        // Fit complete pairs so the last metric never sits alone below a row of three.
+        let pair = |a: El, b: El| {
+            rune::el()
+                .min_w(0.0)
+                .auto_fit_columns(125.0)
+                .gap(10.0)
+                .child(a)
+                .child(b)
+        };
+        let overview_grid = rune::el()
+            .key("usage-metrics")
             .w_full()
-            .gap(12.0)
-            .child(cost_tile)
-            .child(tokens_tile)
-            .child(sessions_tile)
-            .child(providers_tile);
+            .auto_fit_columns(260.0)
+            .gap(10.0)
+            .child(pair(
+                cost_tile.key("usage-cost"),
+                tokens_tile.key("usage-tokens"),
+            ))
+            .child(pair(
+                sessions_tile.key("usage-sessions"),
+                providers_tile.key("usage-providers"),
+            ));
 
         let estimate_notice = Banner::new(Tone::Neutral, "Numbers are estimates based on provider-reported token usage and Cowork's local pricing catalog. Billing and cached-token discounts vary by provider.").build(k, t);
-
-        let active_tab_idx = match s.settings_ui.usage_tab {
-            UsageViewTab::Overview => 0,
-            UsageViewTab::Sessions => 1,
-            UsageViewTab::Models => 2,
-            UsageViewTab::Workspaces => 3,
-        };
-        let tabs_control = SegmentedControl::new(
-            &["Overview", "Sessions", "Models", "Workspaces"],
-            Some(active_tab_idx),
-        )
-        .label("Usage breakdown view")
-        .fit()
-        .on_pick(|s: &mut AppState, idx, _tx| {
-            s.settings_ui.usage_tab = match idx {
-                1 => UsageViewTab::Sessions,
-                2 => UsageViewTab::Models,
-                3 => UsageViewTab::Workspaces,
-                _ => UsageViewTab::Overview,
-            };
-        })
-        .build(k);
-        let tabs_control = segmented_groove(k, tabs_control);
 
         let breakdown_el: El = match s.settings_ui.usage_tab {
             UsageViewTab::Models => build_models_section(s, &agg, k, t),
@@ -613,7 +631,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         settings_page(vec![
             overview_grid,
             estimate_notice,
-            row().w_full().child(tabs_control),
+            tabs_control,
             breakdown_el,
         ])
     });

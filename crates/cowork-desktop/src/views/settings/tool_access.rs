@@ -685,20 +685,22 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .unwrap_or(0);
     let tab_targets: Vec<ToolAccessTab> = tabs.iter().map(|(_, tab)| *tab).collect();
 
-    let tab_strip = segmented_control(
-        SegmentedControl::new(&labels, Some(active_idx))
-            .label("Tool access tabs")
-            .fit()
-            .on_pick(move |s: &mut AppState, idx, _tx| {
-                if let Some(&picked) = tab_targets.get(idx) {
-                    s.settings_ui.tool_access_tab = picked;
-                    s.settings_ui.tool_access_synced_tab = s.nav.current().settings_tab.clone();
-                }
-            }),
+    children.push(super::primitives::settings_tabs(
+        s,
         k,
-    );
-
-    children.push(tab_strip);
+        t,
+        &mut overlays,
+        "tool-access-view",
+        "Tool access tabs",
+        &labels,
+        active_idx,
+        move |s, idx| {
+            if let Some(&picked) = tab_targets.get(idx) {
+                s.settings_ui.tool_access_tab = picked;
+                s.settings_ui.tool_access_synced_tab = s.nav.current().settings_tab.clone();
+            }
+        },
+    ));
 
     let tab_body = match effective_tab {
         ToolAccessTab::Plugins => plugins_tab_view(s, ws_id, k, t, &mut overlays),

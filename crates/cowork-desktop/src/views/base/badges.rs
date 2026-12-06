@@ -20,7 +20,13 @@ pub fn tinted_badge(k: &Kit, label: impl Into<String>, fill: Color, ink: Color) 
         .fill(fill)
         .center_y()
         .shrink()
-        .child(text(label.into()).font(k.ty.small_medium).color(ink))
+        .child(
+            text(label.into())
+                .font(k.ty.small_medium)
+                .color(ink)
+                .shrink()
+                .truncate(),
+        )
 }
 
 /// Semantic tone of a [`status_badge`] or [`status_dot`].

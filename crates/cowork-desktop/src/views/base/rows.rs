@@ -137,8 +137,9 @@ impl SettingRow {
             .w_full()
             .min_w(0.0)
             .center_y()
-            .gap(layout::SPACE_XL)
-            .child(head);
+            .flex_wrap()
+            .gaps(layout::SPACE_SM, layout::SPACE_XL)
+            .child(head.min_w(208.0));
         if let Some(c) = self.control {
             line = line.child(row().key("control").shrink().center_y().gap(8.0).child(c));
         }
@@ -392,8 +393,9 @@ impl SectionHeader {
             .w_full()
             .min_w(0.0)
             .items_end()
-            .gap(layout::SPACE_MD)
-            .child(block);
+            .flex_wrap()
+            .gaps(layout::SPACE_SM, layout::SPACE_MD)
+            .child(block.min_w(208.0));
         if let Some(a) = self.action {
             header = header.child(row().key("action").shrink().center_y().gap(8.0).child(a));
         }

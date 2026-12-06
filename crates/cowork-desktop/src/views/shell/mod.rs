@@ -102,6 +102,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                     s.shell_ui.toolbar_popover_open = false;
                 }
                 let after_compact_tb = s.shell_ui.viewport_width < helpers::COMPACT_BREAKPOINT;
+                if before_compact_tb
+                    && !after_compact_tb
+                    && matches!(
+                        s.settings_ui.open_select_key.as_deref(),
+                        Some("usage-view" | "tool-access-view")
+                    )
+                {
+                    s.settings_ui.open_select_key = None;
+                }
                 let after_menu_compact = s.shell_ui.menu_bar.is_bar_visible(s)
                     && menu_bar::is_compact_menu_bar(
                         s,
@@ -962,6 +971,94 @@ mod tests {
         );
     }
 
+    fn settle_shell(rt: &mut Runtime<AppState>) {
+        for _ in 0..3 {
+            rt.frame(0.016);
+            rt.settle_all();
+        }
+    }
+
+    fn press_shell(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle_shell(rt);
+    }
+
+    #[test]
+    fn settings_reflows_actions_and_metric_pairs_and_preserves_the_chosen_tab() {
+        use crate::actions::NavAction;
+        use crate::router::SettingsPageId;
+        use crate::views::settings::state::UsageViewTab;
+
+        let mut s = AppState::default();
+        crate::scene_insights(&mut s);
+        s.onboarding.completed = true;
+        s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+            SettingsPageId::Usage,
+        ))));
+        let mut rt = Runtime::new(s, test_shell_root, (390.0, 900.0), Env::new(false, 1.5));
+        let mut insets = rune::ChromeInsets::default();
+        insets.leading = 72.0;
+        insets.trailing = 138.0;
+        insets.height = 38.0;
+        rt.set_titlebar_inset(72.0);
+        rt.set_chrome_insets(insets);
+        settle_shell(&mut rt);
+        press_shell(&mut rt, "usage-view-trigger");
+        press_shell(&mut rt, "option1");
+        assert_eq!(rt.state.settings_ui.usage_tab, UsageViewTab::Sessions);
+        press_shell(&mut rt, "usage-view-trigger");
+        assert!(rt.find("usage-view-content").is_some());
+        for width in [1280.0, 840.0, 720.0, 390.0, 320.0] {
+            rt.set_viewport((width, 900.0), 1.5);
+            settle_shell(&mut rt);
+            let compact = width < helpers::COMPACT_BREAKPOINT;
+            assert_eq!(rt.find("usage-view-trigger").is_some(), compact);
+            assert_eq!(rt.state.settings_ui.usage_tab, UsageViewTab::Sessions);
+            assert!(rt.state.settings_ui.open_select_key.is_none());
+            assert!(rt.find("usage-view-content").is_none());
+            let rect = |key| {
+                rt.presented(key)
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .0
+            };
+            let heading = rect("settings-toolbar-heading");
+            assert!(heading[0] + heading[2] <= width - insets.trailing + 0.5);
+            if compact {
+                assert!(rect("settings-page-actions")[1] >= insets.height);
+            }
+            let grid = rect("usage-metrics");
+            let [cost, tokens, sessions, providers] = [
+                "usage-cost",
+                "usage-tokens",
+                "usage-sessions",
+                "usage-providers",
+            ]
+            .map(rect);
+            assert_eq!(cost[1], tokens[1]);
+            assert_eq!(sessions[1], providers[1]);
+            assert_eq!(cost[1] == sessions[1], grid[2] >= 530.0);
+            assert!(cost[0] + cost[2] < tokens[0]);
+            assert!(sessions[0] + sessions[2] < providers[0]);
+            assert!(providers[0] + providers[2] <= grid[0] + grid[2] + 0.5);
+        }
+        for page in [
+            SettingsPageId::Models,
+            SettingsPageId::Subagents,
+            SettingsPageId::ToolAccess,
+        ] {
+            rt.state
+                .dispatch(Action::Navigate(NavAction::OpenSettings(Some(page))));
+            rt.invalidate();
+            settle_shell(&mut rt);
+            assert!(rt.presented("settings-page-actions").unwrap().0[1] >= insets.height);
+        }
+        press_shell(&mut rt, "tool-access-view-trigger");
+        assert!(rt.find("tool-access-view-content").is_some());
+    }
+
     #[test]
     fn narrow_chat_actions_and_stop_stay_clear_of_window_buttons_during_resize() {
         let mut s = AppState::default();
@@ -976,19 +1073,6 @@ mod tests {
             ..Default::default()
         });
         let mut rt = Runtime::new(s, test_shell_root, (950.0, 780.0), Env::new(true, 1.5));
-        let settle = |rt: &mut Runtime<AppState>| {
-            for _ in 0..3 {
-                rt.frame(0.016);
-                rt.settle_all();
-            }
-        };
-        let press = |rt: &mut Runtime<AppState>, key: &str| {
-            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
-            rt.pointer_move(x, y);
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            settle(rt);
-        };
         for (width, leading, trailing) in [
             (678.0, 0.0, 138.0),
             (540.0, 72.0, 0.0),
@@ -1005,7 +1089,7 @@ mod tests {
             rt.set_titlebar_inset(leading);
             rt.set_chrome_insets(insets);
             rt.set_viewport((width, 780.0), 1.5);
-            settle(&mut rt);
+            settle_shell(&mut rt);
             let mut end = leading;
             for key in [
                 "topbar-narrow-sidebar-toggle",
@@ -1035,7 +1119,7 @@ mod tests {
             assert_eq!(rt.find("topbar-actions").is_some(), small);
             assert_eq!(rt.find("topbar-usage-chip").is_some(), !small);
         }
-        press(&mut rt, "topbar-actions");
+        press_shell(&mut rt, "topbar-actions");
         assert!(rt.state.shell_ui.toolbar_popover_open);
         assert!(rt.find("topbar-quick-chat").is_some());
         assert!(
@@ -1043,14 +1127,14 @@ mod tests {
                 .iter()
                 .any(|e| e.text.as_deref() == Some("Estimated cost"))
         );
-        press(&mut rt, "topbar-inspector-toggle");
+        press_shell(&mut rt, "topbar-inspector-toggle");
         assert!(!rt.state.shell_ui.toolbar_popover_open);
         assert!(rt.state.shell_ui.right_overlay_open);
         assert!(rt.presented("context-sidebar-close").unwrap().0[1] >= 38.0);
         assert!(state::handle_escape(&mut rt.state));
         rt.invalidate();
-        settle(&mut rt);
-        press(&mut rt, "topbar-narrow-sidebar-toggle");
+        settle_shell(&mut rt);
+        press_shell(&mut rt, "topbar-narrow-sidebar-toggle");
         assert!(rt.state.shell_ui.left_overlay_open);
         assert!(rt.presented("sidebar-new-chat").unwrap().0[1] >= 38.0);
     }

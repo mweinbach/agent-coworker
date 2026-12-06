@@ -3,7 +3,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rune::{El, Icon, ScrollSpec, Transition, col, memo, text};
+use rune::{El, Icon, ScrollSpec, Transition, col, memo, row, text};
 use rune_kit::Kit;
 use rune_kit::shell::{Sidebar, SidebarSection};
 
@@ -308,6 +308,34 @@ pub(crate) fn settings_layout_with_groups(
         );
     }
 
+    // Page actions can include several labelled buttons. Let the content column
+    // wrap them when the window caption would otherwise cover the page title.
+    let mut header_actions = content.header_actions;
+    let mut workspace_badge = active_workspace_banner_label(s);
+    if s.shell_ui.viewport_width < crate::views::shell::helpers::COMPACT_BREAKPOINT {
+        if let Some(workspace) = workspace_badge.take() {
+            intro = intro.child(
+                text(workspace)
+                    .key("settings-workspace-name")
+                    .font(t.label)
+                    .color(t.accent)
+                    .wrap_anywhere(),
+            );
+        }
+        if !header_actions.is_empty() {
+            intro = intro.child(
+                row()
+                    .key("settings-page-actions")
+                    .w_full()
+                    .min_w(0.0)
+                    .flex_wrap()
+                    .gap(layout::SPACE_SM)
+                    .pt(layout::SPACE_SM)
+                    .children(std::mem::take(&mut header_actions)),
+            );
+        }
+    }
+
     // Instant page and toolbar unmounts match the Electron settings shell and prevent
     // outgoing controls or body copy from ghosting underneath the incoming page.
     let inner_page_key = format!("settings-page-{}", page_key(active_page));
@@ -347,8 +375,7 @@ pub(crate) fn settings_layout_with_groups(
         .transition(Transition::none())
         .child(main_body);
 
-    let header_actions = content
-        .header_actions
+    let header_actions = header_actions
         .into_iter()
         .map(|el| el.transition(Transition::none()))
         .collect();
@@ -356,7 +383,7 @@ pub(crate) fn settings_layout_with_groups(
     SettingsLayout {
         sidebar: nav_pane(s, k, t, active_page, include_dev, groups),
         title: active_page.title().to_string(),
-        workspace_badge: active_workspace_banner_label(s),
+        workspace_badge,
         header_actions,
         main,
         overlays: content.overlays,

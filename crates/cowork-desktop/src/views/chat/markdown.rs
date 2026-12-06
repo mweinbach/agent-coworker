@@ -333,6 +333,9 @@ fn markdown_context_signature(
         workspace_id,
         workspace_path,
         external_cache.map(|c| Arc::as_ptr(c) as usize),
+        hooks.is_copied.is_some(),
+        hooks.on_copy.is_some(),
+        hooks.on_citation_click.is_some(),
         hooks.math_waker.is_some(),
         hooks.math_scale.map(f32::to_bits),
     )
@@ -820,83 +823,110 @@ fn desktop_markdown_with_depth(
     hooks: MarkdownHooks,
     genui_depth: usize,
 ) -> El {
-    if genui_depth < genui::MAX_GENUI_RECURSION_DEPTH
-        && (src.contains("```ui") || src.contains("~~~ui"))
-    {
+    if genui_depth < genui::MAX_GENUI_RECURSION_DEPTH && genui::may_have_ui_fence(src) {
         let segments = genui::split_ui_blocks(src, streaming);
         if segments
             .iter()
             .any(|seg| matches!(seg, UiSegment::Block { .. }))
         {
+            // A closed block and the prose before it can stay mounted as more
+            // deltas arrive. At rest, feed.rs already caches the entire row.
+            let context = streaming.then(|| {
+                markdown_context_signature(
+                    t,
+                    compact,
+                    reduce_motion,
+                    workspace_id,
+                    workspace_path,
+                    citations,
+                    external_cache.as_ref(),
+                    &hooks,
+                )
+            });
             let mut stack = col().key(format!("{key_prefix}:ui-root")).w_full();
             let count = segments.len();
             for (idx, seg) in segments.into_iter().enumerate() {
                 let seg_key = format!("{key_prefix}:ui:{idx}");
-                match seg {
-                    UiSegment::Markdown(md) => {
-                        let gap = segment_gap(idx, Some(&md), compact);
-                        stack = stack.child(
+                let (prose, complete) = match seg {
+                    UiSegment::Markdown(md) => (Some(md), idx + 1 < count),
+                    UiSegment::Block { complete, .. } => (None, complete),
+                };
+                let gap = segment_gap(idx, prose, compact);
+                let render = || match seg {
+                    UiSegment::Markdown(md) => desktop_markdown_with_depth(
+                        k,
+                        t,
+                        md,
+                        &seg_key,
+                        compact,
+                        streaming && !complete,
+                        reduce_motion,
+                        workspace_id,
+                        workspace_path,
+                        citations,
+                        external_cache.clone(),
+                        hooks.clone(),
+                        genui::MAX_GENUI_RECURSION_DEPTH,
+                    ),
+                    UiSegment::Block {
+                        complete: false, ..
+                    } => genui::render_ui_pending(t, &seg_key),
+                    UiSegment::Block { body, .. } => {
+                        let spec = match serde_json::from_str(body.trim()) {
+                            Ok(spec) => spec,
+                            Err(err) => return genui::render_ui_invalid(t, &seg_key, &err),
+                        };
+                        let render_md = |md: &str, key: &str| {
                             desktop_markdown_with_depth(
                                 k,
                                 t,
-                                &md,
-                                &seg_key,
+                                md,
+                                key,
                                 compact,
-                                streaming && idx + 1 == count,
+                                false,
                                 reduce_motion,
                                 workspace_id,
                                 workspace_path,
                                 citations,
                                 external_cache.clone(),
                                 hooks.clone(),
-                                genui::MAX_GENUI_RECURSION_DEPTH,
+                                genui_depth + 1,
                             )
-                            .mt(gap),
-                        );
-                    }
-                    UiSegment::Block { body, complete } => {
-                        let el = if !complete {
-                            genui::render_ui_pending(t, &seg_key)
-                        } else {
-                            match serde_json::from_str::<serde_json::Value>(body.trim()) {
-                                Ok(spec) => {
-                                    let hooks_inner = hooks.clone();
-                                    let cache_inner = external_cache.clone();
-                                    let next_depth = genui_depth.saturating_add(1);
-                                    let render_md = |body_md: &str, inner_key: &str| {
-                                        desktop_markdown_with_depth(
-                                            k,
-                                            t,
-                                            body_md,
-                                            inner_key,
-                                            compact,
-                                            streaming,
-                                            reduce_motion,
-                                            workspace_id,
-                                            workspace_path,
-                                            citations,
-                                            cache_inner.clone(),
-                                            hooks_inner.clone(),
-                                            next_depth,
-                                        )
-                                    };
-                                    genui::render_ui_spec(
-                                        k,
-                                        t,
-                                        &spec,
-                                        &seg_key,
-                                        workspace_id,
-                                        workspace_path,
-                                        external_cache.as_deref(),
-                                        &render_md,
-                                    )
-                                }
-                                Err(err) => genui::render_ui_invalid(t, &seg_key, &err),
-                            }
                         };
-                        stack = stack.child(el.mt(segment_gap(idx, None, compact)));
+                        genui::render_ui_spec(
+                            k,
+                            t,
+                            &spec,
+                            &seg_key,
+                            workspace_id,
+                            workspace_path,
+                            external_cache.as_deref(),
+                            &render_md,
+                        )
                     }
-                }
+                };
+                let el = if let Some(ctx) = context.filter(|_| complete) {
+                    let copied = hooks
+                        .active_copied_key
+                        .as_deref()
+                        .filter(|key| key.starts_with(&seg_key));
+                    let version = (
+                        ctx,
+                        genui_depth,
+                        seg,
+                        copied,
+                        image_decode_generation(),
+                        raster_generation(),
+                    );
+                    // Give memo its own wrapper. Card and image keys belong to controls
+                    // inside it, including the target that regains focus after zoom.
+                    memo(format!("{seg_key}:complete"), version, || {
+                        col().w_full().mt(gap).child(render())
+                    })
+                } else {
+                    render().mt(gap)
+                };
+                stack = stack.child(el);
             }
             return stack;
         }
@@ -1820,18 +1850,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tall.png");
         rune::render::write_png(&path, 256, 1024, &vec![235; 256 * 1024 * 4]).unwrap();
-        for doc in [
-            "![Portrait](tall.png)",
-            "```ui\n{\"type\":\"gallery\",\"images\":[{\"src\":\"tall.png\",\"alt\":\"Portrait\"}]}\n```",
+        for (doc, streaming) in [
+            ("![Portrait](tall.png)", false),
+            (
+                "```ui\n{\"type\":\"gallery\",\"images\":[{\"src\":\"tall.png\",\"alt\":\"Portrait\"}]}\n```",
+                false,
+            ),
+            (
+                "~~~ ui\n{\"type\":\"gallery\",\"images\":[{\"src\":\"tall.png\",\"alt\":\"Portrait\"}]}\n~~~\n\nNext",
+                true,
+            ),
         ] {
             let (send, recv) = std::sync::mpsc::channel();
-            let cache = Arc::new(ImageCache::new(Arc::new(move || {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = send.send(());
-            })));
+            });
+            let cache = super::super::attachments::shared_waker_image_cache(Some(&wake)).unwrap();
             let root = dir.path().to_str().unwrap().to_owned();
             let mut rt = Runtime::new(
-                (doc, root.clone(), cache.clone()),
-                |s, _: &mut Cx<(&str, String, Arc<ImageCache>)>| {
+                (doc, root.clone(), cache.clone(), streaming),
+                |s, _: &mut Cx<(&str, String, Arc<ImageCache>, bool)>| {
                     let (k, t) = crate::theme::build_kit(false, false, false);
                     col().w_full().child(desktop_markdown(
                         &k,
@@ -1839,7 +1877,7 @@ mod tests {
                         s.0,
                         "portrait",
                         false,
-                        false,
+                        s.3,
                         true,
                         Some("ws"),
                         Some(&s.1),
@@ -1974,6 +2012,84 @@ mod tests {
 
         let list_ref = "- item\n\n    [r]: https://example.com\n\nSee [docs][r].\n";
         assert_eq!(split_streaming_markdown_blocks(list_ref), vec![list_ref]);
+    }
+
+    #[test]
+    fn streaming_ui_updates_the_tail_copy_feedback_and_replaced_cards() {
+        use rune::{Cx, Env, Runtime};
+        #[derive(Default)]
+        struct Reply {
+            body: String,
+            copied: Option<String>,
+            done: bool,
+        }
+        let mut rt = Runtime::new(
+            Reply {
+                body: "~~~ ui\n".to_owned(),
+                ..Default::default()
+            },
+            |s, _: &mut Cx<Reply>| {
+                let (k, t) = crate::theme::build_kit(false, false, false);
+                let copied = s.copied.clone();
+                let hooks = MarkdownHooks {
+                    is_copied: Some(Rc::new(move |key| copied.as_deref() == Some(key))),
+                    active_copied_key: s.copied.clone(),
+                    ..Default::default()
+                };
+                desktop_markdown(
+                    &k,
+                    &t,
+                    &s.body,
+                    "reply",
+                    false,
+                    !s.done,
+                    true,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    hooks,
+                )
+            },
+            (480.0, 750.0),
+            Env::new(false, 1.0),
+        );
+        let refresh = |rt: &mut Runtime<Reply>| {
+            rt.invalidate();
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.016);
+            rt.elements()
+                .into_iter()
+                .filter(|e| !e.exiting)
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            refresh(&mut rt)
+                .iter()
+                .any(|t| t.contains("Preparing preview"))
+        );
+        let card = serde_json::json!({
+            "type": "card", "title": "Draft", "body": "```rust\nfn ready() {}\n```"
+        });
+        rt.state.body.push_str(&format!("{card}\n~~~\n\nProgress"));
+        let displayed = refresh(&mut rt);
+        assert!(displayed.iter().any(|t| t == "Draft"));
+        assert!(rt.find("reply:ui:0:complete").is_some());
+        rt.state.body.push_str(" continues");
+        let updated = refresh(&mut rt);
+        assert!(updated.iter().any(|t| t == "Progress continues"));
+        assert!(updated.iter().any(|t| t == "Copy"));
+        rt.state.copied = Some("reply:ui:0:card-body:code:0".into());
+        assert!(refresh(&mut rt).iter().any(|t| t == "Copied"));
+        rt.state.body = rt.state.body.replace("Draft", "Ready");
+        let replaced = refresh(&mut rt);
+        assert!(replaced.iter().any(|t| t == "Ready"));
+        assert!(!replaced.iter().any(|t| t == "Draft"));
+        rt.state.done = true;
+        assert!(refresh(&mut rt).iter().any(|t| t == "Ready"));
+        assert!(rt.find("reply:ui:0:complete").is_none());
     }
 
     #[test]

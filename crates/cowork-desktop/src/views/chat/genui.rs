@@ -16,8 +16,6 @@
 
 pub(crate) mod handoff;
 
-use std::borrow::Cow;
-
 use rune::{El, ImageCache, col, el, icon, row, text};
 use rune_kit::Kit;
 use serde_json::Value;
@@ -32,135 +30,97 @@ use super::icons;
 /// blocks, preventing pathological or stack-overflowing payloads.
 pub const MAX_GENUI_RECURSION_DEPTH: usize = 4;
 
-/// One top-level segment of chat Markdown after extracting `ui` fenced blocks.
-pub enum UiSegment {
-    /// Ordinary Markdown, rendered by the normal pipeline.
-    Markdown(String),
-    /// A fenced `ui` block: the raw JSON body, and whether its closing fence has arrived.
-    Block { body: String, complete: bool },
+/// Borrow the original message. A streaming reply can revisit its completed fences
+/// hundreds of times, including large JSON data URLs and already-rendered Markdown.
+#[derive(Clone, Copy, Debug, Hash, PartialEq)]
+pub enum UiSegment<'a> {
+    Markdown(&'a str),
+    Block { body: &'a str, complete: bool },
 }
 
-fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
-    let trimmed = line.trim_start();
-    if trimmed.len() < 3 {
+/// Fast prefilter shared by rendering and the feed's image-ready invalidation.
+pub(super) fn may_have_ui_fence(src: &str) -> bool {
+    src.match_indices("ui").any(|(i, _)| {
+        let marker = src[..i].trim_end_matches([' ', '\t']);
+        marker.ends_with("```") || marker.ends_with("~~~")
+    })
+}
+
+fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None; // Indented code, not a top-level fence.
+    }
+    let ch = *trimmed.as_bytes().first()?;
+    if !matches!(ch, b'`' | b'~') {
         return None;
     }
-    let mut chars = trimmed.char_indices();
-    let first = chars.next()?.1;
-    if first != '`' && first != '~' {
-        return None;
+    let len = trimmed.bytes().take_while(|&c| c == ch).count();
+    (len >= 3).then(|| (ch, len, &trimmed[len..]))
+}
+
+/// Keep fences nested inside ordinary code verbatim. An unclosed UI block is a
+/// placeholder while streaming, then reverts to its original Markdown at rest.
+pub fn split_ui_blocks(src: &str, streaming: bool) -> Vec<UiSegment<'_>> {
+    let mut out = Vec::new();
+    let mut markdown_start = 0;
+    let mut offset = 0;
+    struct Fence {
+        marker: u8,
+        min_len: usize,
+        // Only for UI, the byte offsets of the opening fence and its first body line.
+        ui: Option<(usize, usize)>,
     }
-    let mut len = 1;
-    for (_, c) in chars {
-        if c == first {
-            len += 1;
-        } else {
-            break;
+    let mut open: Option<Fence> = None;
+
+    for line in src.split_inclusive(['\n', '\r']) {
+        let start = offset;
+        offset += line.len();
+        let Some((ch, len, rest)) = fence_marker(line) else {
+            continue;
+        };
+        // A CRLF arrives as two parts. Skip the LF when starting the next slice.
+        let after = offset + usize::from(line.ends_with('\r') && src[offset..].starts_with('\n'));
+        if let Some(current) = &open {
+            if current.marker == ch && len >= current.min_len && rest.trim().is_empty() {
+                if let Some((fence, body)) = current.ui {
+                    push_markdown(&mut out, &src[markdown_start..fence]);
+                    out.push(UiSegment::Block {
+                        body: &src[body..start],
+                        complete: true,
+                    });
+                    markdown_start = after;
+                }
+                open = None;
+            }
+            continue;
         }
+        let is_ui = rest.split_ascii_whitespace().next() == Some("ui");
+        open = Some(Fence {
+            marker: ch,
+            min_len: len,
+            ui: is_ui.then_some((start, after)),
+        });
     }
-    if len < 3 {
-        return None;
-    }
-    Some((first, len, &trimmed[len..]))
-}
 
-/// Splits chat Markdown into ordinary segments and top-level `ui` fenced blocks.
-///
-/// `ui` fences nested inside another code fence stay part of the Markdown. While streaming,
-/// an unclosed trailing `ui` block is emitted with `complete: false` so the renderer can show
-/// a building placeholder instead of flickering raw JSON; once the stream finishes an unclosed
-/// block falls back to plain Markdown exactly as a browser would render it.
-pub fn split_ui_blocks(src: &str, streaming: bool) -> Vec<UiSegment> {
-    if !src.contains("```ui") && !src.contains("~~~ui") {
-        return vec![UiSegment::Markdown(src.to_string())];
-    }
-    let normalized: Cow<'_, str> = if src.contains("\r\n") || src.contains('\r') {
-        Cow::Owned(src.replace("\r\n", "\n").replace('\r', "\n"))
+    if streaming && let Some((fence, body)) = open.and_then(|o| o.ui) {
+        push_markdown(&mut out, &src[markdown_start..fence]);
+        out.push(UiSegment::Block {
+            body: &src[body..],
+            complete: false,
+        });
     } else {
-        Cow::Borrowed(src)
-    };
-
-    let mut out: Vec<UiSegment> = Vec::new();
-    let mut md = String::new();
-    // (fence char, fence len) of a Markdown code fence currently open, if any.
-    let mut md_fence: Option<(char, usize)> = None;
-    // State for an open `ui` block: fence char/len plus accumulated JSON body.
-    let mut ui_open: Option<(char, usize, String)> = None;
-
-    for line in normalized.split_inclusive('\n') {
-        if ui_open.is_some() {
-            let (ch, len, mut body) = ui_open.take().expect("checked above");
-            if let Some((close_ch, close_len, rest)) = fence_marker(line)
-                && close_ch == ch
-                && close_len >= len
-                && rest.trim().is_empty()
-            {
-                flush_md(&mut md, &mut out);
-                out.push(UiSegment::Block {
-                    body,
-                    complete: true,
-                });
-                continue;
-            }
-            body.push_str(line);
-            ui_open = Some((ch, len, body));
-            continue;
-        }
-
-        if let Some((ch, len, rest)) = fence_marker(line) {
-            match md_fence {
-                Some((open_ch, open_len))
-                    if open_ch == ch && len >= open_len && rest.trim().is_empty() =>
-                {
-                    md_fence = None;
-                    md.push_str(line);
-                    continue;
-                }
-                Some(_) => {
-                    md.push_str(line);
-                    continue;
-                }
-                None => {}
-            }
-            let tag = rest.trim();
-            if tag == "ui" || tag.starts_with("ui ") || tag.starts_with("ui\t") {
-                md_fence = None;
-                ui_open = Some((ch, len, String::new()));
-                continue;
-            }
-            md_fence = Some((ch, len));
-            md.push_str(line);
-            continue;
-        }
-
-        md.push_str(line);
+        push_markdown(&mut out, &src[markdown_start..]);
     }
-
-    if let Some((_, _, body)) = ui_open.take() {
-        if streaming {
-            flush_md(&mut md, &mut out);
-            out.push(UiSegment::Block {
-                body,
-                complete: false,
-            });
-        } else {
-            // Unterminated fence in settled content: keep the raw text as Markdown.
-            md.push_str("```ui\n");
-            md.push_str(&body);
-        }
-    }
-    flush_md(&mut md, &mut out);
     if out.is_empty() {
-        out.push(UiSegment::Markdown(src.to_string()));
+        out.push(UiSegment::Markdown(src));
     }
     out
 }
 
-fn flush_md(md: &mut String, out: &mut Vec<UiSegment>) {
+fn push_markdown<'a>(out: &mut Vec<UiSegment<'a>>, md: &'a str) {
     if !md.trim().is_empty() {
-        out.push(UiSegment::Markdown(std::mem::take(md)));
-    } else {
-        md.clear();
+        out.push(UiSegment::Markdown(md));
     }
 }
 
@@ -652,7 +612,7 @@ mod tests {
         let ui = segs
             .iter()
             .find_map(|seg| match seg {
-                UiSegment::Block { body, complete } if *complete => Some(body.clone()),
+                UiSegment::Block { body, complete } if *complete => Some(*body),
                 _ => None,
             })
             .expect("ui block");
@@ -722,12 +682,56 @@ mod tests {
         let ui = segs
             .iter()
             .find_map(|seg| match seg {
-                UiSegment::Block { body, complete } if *complete => Some(body.clone()),
+                UiSegment::Block { body, complete } if *complete => Some(*body),
                 _ => None,
             })
             .expect("ui block");
         let parsed: serde_json::Value = serde_json::from_str(ui.trim()).expect("valid json");
         assert_eq!(parsed["type"], "card");
+    }
+
+    #[test]
+    fn ui_fences_preserve_message_slices_and_original_line_endings() {
+        for nl in ["\r\n", "\r", "\n"] {
+            let intro = format!("確認 🔎{nl}");
+            let body = format!("{{\"title\":\"café\"}}{nl}");
+            let src = format!("{intro}  ~~~~ ui summary{nl}{body}~~~~~{nl}Résumé");
+            let segs = split_ui_blocks(&src, true);
+            assert_eq!(
+                segs,
+                [
+                    UiSegment::Markdown(&intro),
+                    UiSegment::Block {
+                        body: &body,
+                        complete: true
+                    },
+                    UiSegment::Markdown("Résumé"),
+                ]
+            );
+            let open = format!("{intro}  ~~~~ ui summary{nl}{body}");
+            assert_eq!(split_ui_blocks(&open, false), [UiSegment::Markdown(&open)]);
+            assert_eq!(
+                split_ui_blocks(&open, true),
+                [
+                    UiSegment::Markdown(&intro),
+                    UiSegment::Block {
+                        body: &body,
+                        complete: false
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn indented_ui_examples_remain_code() {
+        for indent in ["    ", "\t"] {
+            let example = format!("{indent}~~~ui\n{indent}{{}}\n{indent}~~~");
+            assert_eq!(
+                split_ui_blocks(&example, true),
+                [UiSegment::Markdown(&example)]
+            );
+        }
     }
 
     #[test]

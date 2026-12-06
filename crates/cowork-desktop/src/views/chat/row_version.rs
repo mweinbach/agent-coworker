@@ -238,8 +238,7 @@ pub fn item_has_images(item: &FeedItem) -> bool {
 fn markdown_has_images(content: &str) -> bool {
     content.contains("![")
         || content.contains(super::visualization::MARKER)
-        || content.contains("```ui")
-        || content.contains("~~~ui")
+        || super::genui::may_have_ui_fence(content)
 }
 
 /// Whether a tool step's opened detail may show a decoded image: images in its output, or the
@@ -522,6 +521,10 @@ mod tests {
 
     #[test]
     fn item_has_images_detects_genui_image_and_gallery_blocks() {
+        assert!(markdown_has_images("~~~  ui card\n{}\n~~~"));
+        assert!(!markdown_has_images(
+            "The UI is quick.\n```rust\nbuild();\n```"
+        ));
         let ui_img = FeedItem::Message {
             id: "m1".into(),
             role: crate::state::FeedMessageRole::Assistant,

@@ -41,6 +41,7 @@ Registered scenes (`crates/cowork-desktop/src/lib.rs`):
 - `dark` — forced dark theme
 - `settings` — full-window settings route (`models`). `COWORK_SCENE_SETTINGS_PAGE=<route segment>` opens another page (`desktop`, `behavior`, `subagents`, `toolAccess`, …); `COWORK_SCENE_SEED=1` seeds the `chat-demo` workspace, threads and providers first, so workspace-gated pages (Models, Subagents, Tool Access) render populated lists instead of the "open a workspace first" state
 - `chat` — chat route
+- `insights` — a [sample release report](examples/release-check/Report.md) with native cards, metrics and a chart. The PNG comes from [Latency.html](examples/release-check/Latency.html) through the same `visualize` tool used in chat. The `chat-demo` scene also shows three gallery variants.
 - `chat-demo` — populated thread with markdown, an activity trace (reasoning, reads incl. an image, a command with output, a failed step, edits and new files with diffstats, a subagent) split by interim assistant notes, citations, and pending approval. `COWORK_SCENE_TRACE=collapsed|expanded|step|image|edit|live|agent` sets the trace's state (every group shut; the first group open; its command open; the image read open; the edit group and its diff open; a running group of two subagents; that plus the subagent detail view) and drops the tall generative-UI reply so the trace fits one tall snapshot (`--size 1100x2000`). `COWORK_SCENE_POPUP=model|effort` opens a composer popover; `COWORK_SCENE_SHELL_OVERLAY=palette|search|confirm|thread-menu` forces a shell overlay open (command palette, sidebar search, external-link confirmation, the first chat's context menu)
 - `file-starters` and `handoff` — two moments in the same vendor review: picking a starter for a pair of quotes and inspecting the final comparison card. From the repo root, use `--scene handoff --snap /tmp/handoff.png` to see the card without a provider. To try the live flow, open [`examples/vendor-review`](examples/vendor-review) as a workspace, select `Alder.txt` and `Finch.txt` on the new-chat landing, and choose **Compare these**. Review the draft before sending. The included `Comparison.csv` is the sample scene’s deliverable.
 - `comparison` — the opened report. **Open comparison** keeps you in Cowork, where you can inspect a model-authored figure, filter identical rows, and open the original files. Use **Back** or Escape to return to chat.
@@ -48,15 +49,13 @@ Registered scenes (`crates/cowork-desktop/src/lib.rs`):
 - `thread-window` — a focused chat in its popout shell.
 - `quick-chat` — compact Quick Chat shell (`WindowMode::QuickChat`)
 - `utility` — compact Menu Bar Utility shell (`WindowMode::Utility`)
-- `tasks` — Tasks view landing (with the `tasks` feature flag on)
-- `primitives` — gallery of every `views/base` primitive in its states (nav rows, menus with search line and disclosure row, the activity trace, the settings sheet with setting rows (badge, meta line, leading tile) and list rows, tone banners, buttons, fields (filled, search, configured input, text area, select triggers, kit select, disclosure button), switches, badges (status, glyph status, monogram tile), pane header + empty state, stacked / inline callouts, tile cards and card internals); reachable only via `--scene primitives`
 
 Common headless checks:
 
 ```bash
 cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene chat-demo --theme dark --chrome --snap /tmp/cowork-chat.png
 cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene settings --size 1280x820 --tree /tmp/cowork-settings.json
-cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene primitives --theme light --size 1680x1240 --snap /tmp/cowork-primitives.png
+cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene insights --theme light --size 1280x920 --snap /tmp/cowork-insights.png
 COWORK_SCENE_TRACE=step cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene chat-demo --theme light --chrome --size 1100x2000 --snap /tmp/cowork-trace-step.png
 COWORK_SCENE_POPUP=model cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene chat-demo --chrome --size 1280x820 --snap /tmp/cowork-model-picker.png
 COWORK_SCENE_SHELL_OVERLAY=palette cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --scene chat-demo --chrome --size 1280x820 --snap /tmp/cowork-palette.png

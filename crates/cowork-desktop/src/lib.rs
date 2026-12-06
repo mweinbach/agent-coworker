@@ -195,6 +195,7 @@ static SCENES: &[SceneEntry] = &[
     ("settings", scene_settings),
     ("chat", scene_chat),
     ("chat-demo", scene_chat_demo),
+    ("insights", scene_insights),
     ("handoff", scene_handoff),
     ("comparison", scene_comparison),
     ("file-starters", scene_file_starters),
@@ -340,11 +341,59 @@ fn seed_demo_workspace(state: &mut AppState, name: &str, path: &str) {
     state.active_workspace_id = Some("ws-demo".to_string());
 }
 
-/// A repo-local example folder people can also open as a real workspace.
+/// Keep examples usable when the native launcher starts outside the repository.
+fn seed_example_workspace(state: &mut AppState, name: &str, folder: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join(folder);
+    let path = if path.is_dir() {
+        path
+    } else {
+        std::path::absolute("crates/cowork-desktop/examples")
+            .expect("scene working directory")
+            .join(folder)
+    };
+    seed_demo_workspace(state, name, &path.to_string_lossy());
+}
+
 fn seed_vendor_review(state: &mut AppState) {
-    let path = std::path::absolute("crates/cowork-desktop/examples/vendor-review")
-        .expect("scene needs a working directory");
-    seed_demo_workspace(state, "Vendor review", &path.to_string_lossy());
+    seed_example_workspace(state, "Vendor review", "vendor-review");
+}
+
+/// A standalone report exercising rich text, numeric metrics, an actual visualization and a callout.
+fn scene_insights(state: &mut AppState) {
+    seed_example_workspace(state, "Release review", "release-check");
+    let id = "release-check";
+    state.threads.push(state::ThreadRecord {
+        id: id.into(),
+        workspace_id: "ws-demo".into(),
+        title: "Weekly API health".into(),
+        status: state::ThreadStatus::Active,
+        session_id: Some(id.into()),
+        provider: Some("anthropic".into()),
+        model: Some("claude-sonnet-4-5".into()),
+        ..Default::default()
+    });
+    let rt = state.thread_runtime_by_id.entry(id.into()).or_default();
+    rt.hydrated = true;
+    rt.replace_feed(vec![
+        demo_text(
+            "request",
+            state::FeedMessageRole::User,
+            "How did the API perform this week? Are we ready to roll out?",
+            1,
+        ),
+        demo_text(
+            "result",
+            state::FeedMessageRole::Assistant,
+            include_str!("../examples/release-check/Report.md"),
+            2,
+        ),
+    ]);
+    state
+        .workspace_socket_by_id
+        .insert("ws-demo".into(), ws::WsConnectionState::Connected);
+    state.dispatch(Action::Navigate(NavAction::OpenThread(id.into())));
 }
 
 fn scene_file_starters(state: &mut AppState) {
@@ -412,7 +461,7 @@ fn seed_vendor_handoff(state: &mut AppState, open: bool) {
 /// reply, generative UI and a pending approval. `COWORK_SCENE_POPUP` opens a composer popover;
 /// `COWORK_SCENE_TRACE` sets the trace's state (see [`apply_scene_trace`]).
 fn scene_chat_demo(state: &mut AppState) {
-    seed_demo_workspace(state, "Demo Project", "/tmp/cowork-demo");
+    seed_example_workspace(state, "Demo Project", "release-check");
     state.threads.push(state::ThreadRecord {
         id: "th-demo".to_string(),
         workspace_id: "ws-demo".to_string(),
@@ -465,7 +514,17 @@ fn scene_chat_demo(state: &mut AppState) {
     rt.feed.push(state::FeedItem::Message {
         id: "msg-asst-genui".to_string(),
         role: state::FeedMessageRole::Assistant,
-        content: "Here is the visual comparison you asked for. The inline render: ![teal dashboard](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAUAAAADICAIAAAAWZq/8AAABvUlEQVR42u3TQQkAAAgEwYtgXj9WN4QvYWASLGyqB3gqEoCBAQMDBgYDAwYGDAwYGAwMGBgwMBgYMDBgYMDAYGDAwICBAQODgQEDAwYGAwMGBgwMGBgMDBgYMDBgYDAwYGDAwGBgwMCAgQEDg4EBAwMGBgOrAAYGDAwYGAwMGBgwMGBgMDBgYMDAYGDAwICBAQODgQEDAwYGDAwGBgwMGBgMDBgYMDBgYDAwYGDAwICBwcCAgQEDg4EBAwMGBgwMBgYMDBgYDAwYGDAwYGAwMGBgwMCAgcHAgIEBA4OBAQMDBgYMDAYGDAwYGDAwGBgwMGBgMDBgYMDAgIHBwICBAQMDBgYDAwYGDAwGBgwMGBgwMBgYMDBgYDAwYGDAwICBwcCAgQEDAwYGAwMGBgwMBgYMDBgYMDAYGDAwYGDAwGBgwMCAgcHAgIEBAwMGBgMDBgYMDAZWAQwMGBgwMBgYMDBgYMDAYGDAwICBwcCAgQEDAwYGAwMGBgwMGBgMDBgYMDAYGDAwYGDAwGBgwMCAgQEDg4EBAwMGBgMDBgYMDBgYDAwYGDAwGBgwMGBgwMBgYMDAgIEBA4OBAQMDFwvs+NkfgrJRWAAAAABJRU5ErkJggg==) sits inside the prose.\n\n```ui\n{\"type\": \"gallery\", \"images\": [{\"src\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAUAAAADICAIAAAAWZq/8AAABvUlEQVR42u3TQQkAAAgEwYtgXj9WN4QvYWASLGyqB3gqEoCBAQMDBgYDAwYGDAwYGAwMGBgwMBgYMDBgYMDAYGDAwICBAQODgQEDAwYGAwMGBgwMGBgMDBgYMDBgYDAwYGDAwGBgwMCAgQEDg4EBAwMGBgOrAAYGDAwYGAwMGBgwMGBgMDBgYMDAYGDAwICBAQODgQEDAwYGDAwGBgwMGBgMDBgYMDBgYDAwYGDAwICBwcCAgQEDg4EBAwMGBgwMBgYMDBgYDAwYGDAwYGAwMGBgwMCAgcHAgIEBA4OBAQMDBgYMDAYGDAwYGDAwGBgwMGBgMDBgYMDAgIHBwICBAQMDBgYDAwYGDAwGBgwMGBgwMBgYMDBgYDAwYGDAwICBwcCAgQEDAwYGAwMGBgwMBgYMDBgYMDAYGDAwYGDAwGBgwMCAgcHAgIEBAwMGBgMDBgYMDAZWAQwMGBgwMBgYMDBgYMDAYGDAwICBwcCAgQEDAwYGAwMGBgwMGBgMDBgYMDAYGDAwYGDAwGBgwMCAgQEDg4EBAwMGBgMDBgYMDBgYDAwYGDAwGBgwMGBgwMBgYMDAgIEBA4OBAQMDFwvs+NkfgrJRWAAAAABJRU5ErkJggg==\", \"caption\": \"Draft A \\u2014 cool palette\"}, {\"src\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAUAAAADICAIAAAAWZq/8AAABvUlEQVR42u3TQQkAAAgEwYtjWNOZyBC+hIFJsLCZLuCpSAAGBgwMGBgMDBgYMDBgYDAwYGDAwGBgwMCAgQEDg4EBAwMGBgwMBgYMDBgYDAwYGDAwYGAwMGBgwMCAgcHAgIEBA4OBAQMDBgYMDAYGDAwYGAysAhgYMDBgYDAwYGDAwICBwcCAgQEDg4EBAwMGBgwMBgYMDBgYMDAYGDAwYGAwMGBgwMCAgcHAgIEBAwMGBgMDBgYMDAYGDAwYGDAwGBgwMGBgMDBgYMDAgIHBwICBAQMDBgYDAwYGDAwGBgwMGBgwMBgYMDBgYMDAYGDAwICBwcCAgQEDAwYGAwMGBgwMGBgMDBgYMDAYGDAwYGDAwGBgwMCAgcHAgIEBAwMGBgMDBgYMDBgYDAwYGDAwGBgwMGBgwMBgYMDAgIEBA4OBAQMDBgYDAwYGDAwYGAwMGBgwMBhYBTAwYGDAwGBgwMCAgQEDg4EBAwMGBgMDBgYMDBgYDAwYGDAwYGAwMGBgwMBgYMDAgIEBA4OBAQMDBgYMDAYGDAwYGAwMGBgwMGBgMDBgYMDAYGDAwICBAQODgQEDAwYGDAwGBgwMXCwNOvJFruj4+wAAAABJRU5ErkJggg==\", \"caption\": \"Draft B \\u2014 warm palette\"}, {\"src\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAUAAAADICAIAAAAWZq/8AAABvUlEQVR42u3TQQkAAAgEwctpCOOY1xC+hIFJsLCpHuCpSAAGBgwMGBgMDBgYMDBgYDAwYGDAwGBgwMCAgQEDg4EBAwMGBgwMBgYMDBgYDAwYGDAwYGAwMGBgwMCAgcHAgIEBA4OBAQMDBgYMDAYGDAwYGAysAhgYMDBgYDAwYGDAwICBwcCAgQEDg4EBAwMGBgwMBgYMDBgYMDAYGDAwYGAwMGBgwMCAgcHAgIEBAwMGBgMDBgYMDAYGDAwYGDAwGBgwMGBgMDBgYMDAgIHBwICBAQMDBgYDAwYGDAwGBgwMGBgwMBgYMDBgYMDAYGDAwICBwcCAgQEDAwYGAwMGBgwMGBgMDBgYMDAYGDAwYGDAwGBgwMCAgcHAgIEBAwMGBgMDBgYMDBgYDAwYGDAwGBgwMGBgwMBgYMDAgIEBA4OBAQMDBgYDAwYGDAwYGAwMGBgwMBhYBTAwYGDAwGBgwMCAgQEDg4EBAwMGBgMDBgYMDBgYDAwYGDAwYGAwMGBgwMBgYMDAgIEBA4OBAQMDBgYMDAYGDAwYGAwMGBgwMGBgMDBgYMDAYGDAwICBAQODgQEDAwYGDAwGBgwMXCy+Od/8rF+zugAAAABJRU5ErkJggg==\", \"caption\": \"Draft C \\u2014 neutral palette\"}]}\n```\n\n```ui\n{\"type\": \"card\", \"title\": \"Launch readiness\", \"subtitle\": \"Updated just now\", \"accent\": \"success\", \"body\": \"All **three checks** passed:\\n\\n- API latency within budget\\n- Error rate below 0.1%\\n- Rollback plan verified\"}\n```\n\n```ui\n{\"type\": \"stats\", \"items\": [{\"label\": \"p95 latency\", \"value\": \"182 ms\", \"hint\": \"budget 250 ms\"}, {\"label\": \"error rate\", \"value\": \"0.04%\", \"hint\": \"budget 0.1%\"}, {\"label\": \"coverage\", \"value\": \"87%\", \"hint\": \"+2 pts this week\"}]}\n```\n\n```ui\n{\"type\": \"callout\", \"kind\": \"warning\", \"title\": \"One residual risk\", \"body\": \"The cache warm-up path is **untested** under failover.\"}\n```\n\n```ui\n{\"type\": \"image\", \"src\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAUAAAADICAIAAAAWZq/8AAABvUlEQVR42u3TQQkAAAgEwYtgXj9WN4QvYWASLGyqB3gqEoCBAQMDBgYDAwYGDAwYGAwMGBgwMBgYMDBgYMDAYGDAwICBAQODgQEDAwYGAwMGBgwMGBgMDBgYMDBgYDAwYGDAwGBgwMCAgQEDg4EBAwMGBgOrAAYGDAwYGAwMGBgwMGBgMDBgYMDAYGDAwICBAQODgQEDAwYGDAwGBgwMGBgMDBgYMDBgYDAwYGDAwICBwcCAgQEDg4EBAwMGBgwMBgYMDBgYDAwYGDAwYGAwMGBgwMCAgcHAgIEBA4OBAQMDBgYMDAYGDAwYGDAwGBgwMGBgMDBgYMDAgIHBwICBAQMDBgYDAwYGDAwGBgwMGBgwMBgYMDBgYDAwYGDAwICBwcCAgQEDAwYGAwMGBgwMBgYMDBgYMDAYGDAwYGDAwGBgwMCAgcHAgIEBAwMGBgMDBgYMDAZWAQwMGBgwMBgYMDBgYMDAYGDAwICBwcCAgQEDAwYGAwMGBgwMGBgMDBgYMDAYGDAwYGDAwGBgwMCAgQEDg4EBAwMGBgMDBgYMDBgYDAwYGDAwGBgwMGBgwMBgYMDAgIEBA4OBAQMDFwvs+NkfgrJRWAAAAABJRU5ErkJggg==\", \"caption\": \"Reference dashboard render\"}\n```".to_string(),
+        content: concat!(
+            "```ui\n",
+            r#"{"type":"gallery","images":[
+                {"src":"Cool.svg","caption":"Lagoon"},
+                {"src":"Warm.svg","caption":"Marigold"},
+                {"src":"Neutral.svg","caption":"Slate"}
+            ]}"#,
+            "\n```\n\n",
+            include_str!("../examples/release-check/Report.md"),
+        )
+        .to_owned(),
         client_message_id: None,
         attachments: Vec::new(),
         references: Vec::new(),

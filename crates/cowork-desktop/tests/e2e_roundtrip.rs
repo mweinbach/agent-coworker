@@ -422,7 +422,11 @@ fn desktop_starts_workspace_server_lists_threads_and_streams_reply() {
     }
 
     assert!(mock_openai.hits.load(Ordering::Relaxed) >= 1);
-    assert!(state.settings_mutation_error.is_none());
+    assert!(
+        state.settings_mutation_error.is_none(),
+        "workspace settings failed during the round trip: {:?}",
+        state.settings_mutation_error
+    );
     assert!(
         state
             .workspace_runtime_by_id

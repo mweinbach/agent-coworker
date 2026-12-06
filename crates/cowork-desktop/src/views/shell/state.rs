@@ -309,6 +309,7 @@ impl std::fmt::Debug for ShellUiState {
 /// application menu bar) is currently active.
 pub(crate) fn any_non_menu_overlay_open(s: &AppState) -> bool {
     s.command_palette_open
+        || s.chat_ui.image_viewer.is_open()
         || s.shell_ui.search_overlay_open
         || super::overlays::is_onboarding_visible(s)
         || s.lmstudio_start_modal.is_some()
@@ -607,6 +608,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn has_blocking_overlay_or_focused_input(s: &AppState) -> bool {
     s.command_palette_open
+        || s.chat_ui.image_viewer.is_open()
         || s.shell_ui.search_overlay_open
         || super::overlays::is_onboarding_visible(s)
         || s.lmstudio_start_modal.is_some()
@@ -799,6 +801,10 @@ pub fn handle_escape(s: &mut AppState) -> bool {
     }
     if s.chat_ui.active_mention_popover.is_some() {
         s.chat_ui.active_mention_popover = None;
+        return true;
+    }
+    if s.chat_ui.image_viewer.is_open() {
+        s.chat_ui.image_viewer.close();
         return true;
     }
     if s.active_file_preview.is_some() {

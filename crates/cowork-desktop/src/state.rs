@@ -5551,6 +5551,7 @@ impl AppState {
                 && self.nav.current().settings_page.canonical() != prev_settings_page)
         {
             crate::views::chat::comparison::ComparisonView::close(self);
+            self.chat_ui.image_viewer.close();
             self.settle_after_navigation = true;
         }
         if !already_persisted

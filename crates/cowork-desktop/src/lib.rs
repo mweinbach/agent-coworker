@@ -1291,7 +1291,11 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     if !state.scene_mode {
         state.now_secs = state::wall_clock_epoch_secs();
     }
-    let mut changed = false;
+    let mut changed =
+        state
+            .chat_ui
+            .image_viewer
+            .poll(state.nav.current().active_thread_id.as_deref(), now, tx);
     if state.window_mode == WindowMode::Thread && state.bind_thread_window_if_needed() {
         changed = true;
     }
@@ -1523,6 +1527,7 @@ fn handle_key(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn handle_global_menu_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let platform = state.effective_desktop_platform();
     let overlay_open = state.command_palette_open
+        || state.chat_ui.image_viewer.is_open()
         || state.shell_ui.search_overlay_open
         || state.pending_confirm_dialog.is_some()
         || state.pending_external_url.is_some()

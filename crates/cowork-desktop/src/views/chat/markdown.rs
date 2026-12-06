@@ -930,16 +930,11 @@ fn desktop_markdown_with_depth(
                     external_cache.clone(),
                 )
                 .mt(segment_gap(idx, Some(md), compact)),
-                Segment::Reference(id) => visualization::embed_with_cache(
-                    k,
-                    t,
-                    id,
-                    workspace_id,
-                    workspace_path,
-                    external_cache.as_deref(),
-                )
-                .key(key)
-                .mt(segment_gap(idx, None, compact)),
+                Segment::Reference(id) => {
+                    visualization::embed(t, id, workspace_path, external_cache.as_deref())
+                        .key(key)
+                        .mt(segment_gap(idx, None, compact))
+                }
             });
         }
         return stack;
@@ -1439,7 +1434,16 @@ fn desktop_markdown_chunk(
                         .is_some()
                     || resolve_safe_local_path(frame.src, ws_path_img.as_deref()).is_some());
             if !can_open {
-                return styled.cursor(Cursor::Default);
+                let label = if frame.alt.trim().is_empty() {
+                    "image"
+                } else {
+                    frame.alt
+                };
+                return super::image_preview::expandable(
+                    col().w_full().items_center().child(styled),
+                    frame.image,
+                    label,
+                );
             }
             let src_open = frame.src.to_string();
             let ws_id = ws_id_img.clone();

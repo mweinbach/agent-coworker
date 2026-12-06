@@ -13,7 +13,12 @@ use crate::views::base::{self, trace::BACK_CHEVRON};
 use crate::views::chat::genui::{handoff, spec_str};
 use crate::views::chat::visualization;
 
-pub(crate) fn view(k: &Kit, t: &ThemeTokens, detail: &ComparisonView) -> El {
+pub(crate) fn view(
+    k: &Kit,
+    t: &ThemeTokens,
+    detail: &ComparisonView,
+    cache: Option<&rune::ImageCache>,
+) -> El {
     let spec = detail.spec.as_ref();
     let workspace = detail.workspace_id.as_deref();
     let mut report = col()
@@ -44,11 +49,10 @@ pub(crate) fn view(k: &Kit, t: &ThemeTokens, detail: &ComparisonView) -> El {
     }
     if let Some(id) = spec_str(spec, "visualization") {
         report = report.child(visualization::embed(
-            k,
             t,
             id,
-            workspace,
             detail.workspace_path.as_deref(),
+            cache,
         ));
     }
     report = report.child(criteria(k, t, detail));

@@ -220,7 +220,7 @@ fn image_cell(
             layout::TRANSCRIPT_MAX_WIDTH,
             max_h,
         );
-        col()
+        let surface = col()
             .w_full()
             .min_w(0.0)
             .items_center()
@@ -228,7 +228,8 @@ fn image_cell(
             .fill(t.fill_soft)
             .radius(layout::RADIUS_LG)
             .clip_rounded(layout::RADIUS_LG)
-            .child(picture)
+            .child(picture);
+        super::image_preview::expandable(surface, img, label.unwrap_or("image"))
     } else {
         image_placeholder(t, image, label)
     };

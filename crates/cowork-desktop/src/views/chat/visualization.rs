@@ -9,8 +9,7 @@ use cowork_protocol::{
     VISUALIZATION_MAX_PIXELS, VISUALIZATION_MAX_PNG_BYTES, VISUALIZATION_MAX_SIDE,
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use rune::{El, Image, ImageCache, ImageLimits, SurfaceFit, el, text};
-use rune_kit::Kit;
+use rune::{El, Image, ImageCache, ImageLimits, col, el, text};
 use sha2::{Digest, Sha256};
 
 use crate::native::file_preview_read::{
@@ -19,7 +18,7 @@ use crate::native::file_preview_read::{
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base;
 
-use super::attachments::shared_image_cache;
+use super::attachments::{fitted_image, shared_image_cache};
 
 pub(super) const MARKER: &str = "[## visualization";
 
@@ -207,21 +206,9 @@ fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Ima
     })
 }
 
-pub(crate) fn embed(
-    k: &Kit,
+pub(super) fn embed(
     t: &ThemeTokens,
     id: &str,
-    workspace_id: Option<&str>,
-    workspace_path: Option<&str>,
-) -> El {
-    embed_with_cache(k, t, id, workspace_id, workspace_path, None)
-}
-
-pub(super) fn embed_with_cache(
-    _k: &Kit,
-    t: &ThemeTokens,
-    id: &str,
-    _workspace_id: Option<&str>,
     workspace_path: Option<&str>,
     cache: Option<&ImageCache>,
 ) -> El {
@@ -251,21 +238,29 @@ pub(super) fn embed_with_cache(
     };
     if !image.is_ready() {
         if cache.is_some() {
-            return note("Loading visualization…");
+            return note("Loading visualization…").data(image);
         }
-        // The comparison detail and headless frames have no decode waker.
+        // A headless snapshot has no decode waker.
         let _ = image.wait();
     }
     let Some([w, h]) = image.size() else {
-        return note("Visualization image could not be decoded.");
+        return note("Visualization image could not be decoded.").data(image);
     };
-    let ratio = w as f32 / h as f32;
-    el().role("image")
-        .label("Visualization")
+    let width = (w as f32).min(800.0).min(600.0 * w as f32 / h as f32);
+    let picture = fitted_image(
+        el().role("image").label("Visualization"),
+        &image,
+        width,
+        600.0,
+    );
+    let frame = col()
         .w_full()
-        .max_w((w as f32).min(800.0).min(600.0 * ratio))
-        .aspect_ratio(ratio)
-        .pixels_fit(image.pixels(), SurfaceFit::Fit)
+        .max_w(width)
+        .min_w(0.0)
+        .radius(layout::RADIUS_LG)
+        .clip_rounded(layout::RADIUS_LG)
+        .child(picture);
+    super::image_preview::expandable(frame, &image, "visualization")
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ pub mod feed;
 pub mod feed_row;
 pub mod genui;
 pub mod icons;
+mod image_preview;
 pub mod interaction;
 pub mod landing;
 pub mod markdown;
@@ -81,6 +82,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
 
     let chat_view_width = cx.layout_size("chat-view").map(|[w, _]| w);
     let mut overlays = Vec::new();
+    if let Some(viewer) = s.chat_ui.image_viewer.overlay(s, cx, k, &t) {
+        overlays.push(viewer);
+    }
     let content = if let Some(thread) = s.active_thread() {
         if let Some(detail) = s
             .chat_ui
@@ -95,7 +99,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
                 {
                     crate::views::shell::banners::build_inline_file_preview(s, preview, k, &t)
                 }
-                _ => comparison::detail::view(k, &t, detail),
+                _ => comparison::detail::view(
+                    k,
+                    &t,
+                    detail,
+                    shared_waker_image_cache(s.services.waker.as_ref()).as_deref(),
+                ),
             };
             return SubviewOutput { content, overlays };
         }

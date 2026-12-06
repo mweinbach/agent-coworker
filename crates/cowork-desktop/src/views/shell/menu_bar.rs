@@ -214,7 +214,7 @@ pub fn is_compact_menu_bar(
     primary_width_override: Option<f32>,
     chrome_trailing: f32,
 ) -> bool {
-    let vw = s.shell_ui.viewport_width;
+    let vw = s.shell_ui.layout_width();
     if vw <= 0.0 {
         return false;
     }

@@ -191,10 +191,10 @@ pub fn build_toolbar(
     layer: &mut Vec<El>,
 ) -> ShellToolbar {
     let chrome = cx.chrome_insets();
-    let narrow = s.shell_ui.viewport_width < NARROW_BREAKPOINT;
-    let compact = s.shell_ui.viewport_width < COMPACT_BREAKPOINT;
+    let narrow = s.shell_ui.layout_width() < NARROW_BREAKPOINT;
+    let compact = s.shell_ui.layout_width() < COMPACT_BREAKPOINT;
     let mode = toolbar_mode(
-        s.shell_ui.viewport_width - chrome.leading.max(cx.titlebar_inset()) - chrome.trailing,
+        s.shell_ui.layout_width() - chrome.leading.max(cx.titlebar_inset()) - chrome.trailing,
     );
 
     let title: &str = s

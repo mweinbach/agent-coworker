@@ -27,6 +27,12 @@ use split_frame::FullBleedSplit;
 
 /// Root view of `cowork-desktop`, mounted by `lib.rs` inside the Rune window.
 pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El {
+    // Layout callbacks arrive after the draw. Input and every builder already need the
+    // zoom-adjusted width of this frame, including on launch and during live resize.
+    s.shell_ui
+        .render_mirror
+        .pending_width
+        .set(Some(cx.window_size().0));
     // Windows follows the system theme for caption glyphs unless we supply
     // the foreground from the theme actually painted behind them.
     cx.caption_color(t.text_base);
@@ -72,8 +78,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
         .on_layout_tx::<AppState>(move |s, rect, tx| {
             let mut needs_commit = false;
             let mut resized = false;
-            let width = rect[2];
-            if width > 0.0 && (width - s.shell_ui.viewport_width).abs() > 1.0 {
+            // Clear the mirror before comparing the old committed layout to this one.
+            let width = s
+                .shell_ui
+                .render_mirror
+                .pending_width
+                .take()
+                .unwrap_or(rect[2]);
+            if width > 0.0 && width != s.shell_ui.viewport_width {
                 resized = true;
                 let before_adaptive = resolve_shell_adaptive_layout(s);
                 let before_toolbar =
@@ -244,7 +256,7 @@ fn drawer_scrim(s: &AppState, t: &ThemeTokens) -> El {
 pub(super) fn resolve_shell_adaptive_layout(s: &AppState) -> helpers::AdaptiveLayout {
     if s.route().view == ViewId::Settings {
         return helpers::resolve_adaptive_layout(
-            s.shell_ui.viewport_width,
+            s.shell_ui.layout_width(),
             true,
             s.settings_ui.nav_pane.width(),
             false,
@@ -255,7 +267,7 @@ pub(super) fn resolve_shell_adaptive_layout(s: &AppState) -> helpers::AdaptiveLa
     }
 
     helpers::resolve_adaptive_layout(
-        s.shell_ui.viewport_width,
+        s.shell_ui.layout_width(),
         s.sidebar.is_open(),
         s.sidebar.width(),
         true,
@@ -364,8 +376,9 @@ fn build_workspace_split_frame(
     mirror.last_route_view.set(Some(route_view));
 
     let motion = s.motion_tokens();
+    let resized = s.shell_ui.layout_width() != s.shell_ui.viewport_width;
     let suppress_pane_anim =
-        is_initial_frame || route_swapped || suppressed_resize || motion.reduced;
+        is_initial_frame || route_swapped || suppressed_resize || resized || motion.reduced;
 
     let sidebar_open = s.sidebar.is_open();
     let sidebar_dragging = s.shell_ui.sidebar_resize_start_width.is_some();
@@ -1008,6 +1021,10 @@ mod tests {
         insets.height = 38.0;
         rt.set_titlebar_inset(72.0);
         rt.set_chrome_insets(insets);
+        rt.frame(0.0);
+        assert!(rt.find("usage-view-trigger").is_some());
+        assert!(rt.find("topbar-narrow-settings-nav-toggle").is_some());
+        assert!(rt.presented("settings-page-actions").unwrap().0[1] >= insets.height);
         settle_shell(&mut rt);
         press_shell(&mut rt, "usage-view-trigger");
         press_shell(&mut rt, "option1");
@@ -1360,6 +1377,59 @@ mod tests {
                 end = x + w;
             }
         }
+    }
+
+    #[test]
+    fn first_frame_uses_live_window_width_at_launch_resize_and_zoom() {
+        let mut s = AppState {
+            menu_platform_override: Some(crate::state::DesktopPlatformOverride::Linux),
+            ..Default::default()
+        };
+        crate::scene_insights(&mut s);
+        s.onboarding.completed = true;
+        s.thread_runtime_by_id
+            .get_mut("release-check")
+            .unwrap()
+            .streaming = true;
+        let mut rt = Runtime::new(s, test_shell_root, (308.0, 780.0), Env::new(true, 1.5));
+        let mut insets = rune::ChromeInsets::default();
+        insets.leading = 76.0;
+        insets.trailing = 138.0;
+        insets.height = 38.0;
+        rt.set_titlebar_inset(insets.leading);
+        rt.set_chrome_insets(insets);
+
+        // Deliberately inspect a single draw, before any settling or follow-up commit.
+        rt.frame(0.0);
+        let mut edge = insets.leading + 4.0;
+        assert!(rt.find("menu-bar-hamburger").is_none());
+        for key in ["topbar-stop-turn", "topbar-actions"] {
+            let [x, _, w, _] = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key} on launch"))
+                .0;
+            assert!(x >= edge && w >= 27.5 && x + w <= 308.0 - insets.trailing);
+            edge = x + w + 1.0;
+        }
+        assert!(rt.find("sidebar-pane").is_none());
+        assert_eq!(rt.state.shell_ui.layout_width(), 308.0);
+
+        rt.set_viewport((1280.0, 780.0), 1.5);
+        rt.frame(0.016);
+        assert!(rt.find("sidebar-pane").is_some());
+        assert!(rt.find("topbar-quick-chat").is_some());
+        assert!(rt.find("menu-bar-strip").is_some());
+
+        rt.set_viewport((840.0, 780.0), 1.5);
+        rt.state.ui_scale = 1.25;
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(rt.find("topbar-narrow-sidebar-toggle").is_some());
+        assert!(rt.find("menu-bar-hamburger").is_some());
+        assert!(state::right_rail_uses_overlay(&rt.state));
+        assert_eq!(rt.state.shell_ui.layout_width(), 672.0);
+        settle_shell(&mut rt);
+        assert_eq!(rt.state.shell_ui.viewport_width, 672.0);
     }
 
     #[test]

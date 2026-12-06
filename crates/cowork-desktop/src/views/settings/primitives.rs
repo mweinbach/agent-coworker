@@ -57,7 +57,7 @@ pub(super) fn settings_tabs(
     active: usize,
     pick: impl Fn(&mut AppState, usize) + Clone + 'static,
 ) -> El {
-    if s.shell_ui.viewport_width >= crate::views::shell::helpers::COMPACT_BREAKPOINT {
+    if s.shell_ui.layout_width() >= crate::views::shell::helpers::COMPACT_BREAKPOINT {
         return segmented_control(
             SegmentedControl::new(labels, Some(active))
                 .label(label)

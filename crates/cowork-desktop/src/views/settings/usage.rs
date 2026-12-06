@@ -323,7 +323,7 @@ fn usage_page_memo_version(s: &AppState, t: &ThemeTokens) -> u64 {
     (
         theme_memo_sig(s, t),
         tab_idx,
-        s.shell_ui.viewport_width < crate::views::shell::helpers::COMPACT_BREAKPOINT,
+        s.shell_ui.layout_width() < crate::views::shell::helpers::COMPACT_BREAKPOINT,
         s.settings_ui.open_select_key.as_deref() == Some("usage-view"),
         s.workspaces_rev,
         s.workspaces.len(),

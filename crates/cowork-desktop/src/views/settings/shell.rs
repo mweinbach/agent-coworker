@@ -312,7 +312,7 @@ pub(crate) fn settings_layout_with_groups(
     // wrap them when the window caption would otherwise cover the page title.
     let mut header_actions = content.header_actions;
     let mut workspace_badge = active_workspace_banner_label(s);
-    if s.shell_ui.viewport_width < crate::views::shell::helpers::COMPACT_BREAKPOINT {
+    if s.shell_ui.layout_width() < crate::views::shell::helpers::COMPACT_BREAKPOINT {
         if let Some(workspace) = workspace_badge.take() {
             intro = intro.child(
                 text(workspace)

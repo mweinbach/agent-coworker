@@ -234,6 +234,7 @@ pub fn canvas_request_pill(k: &Kit, t: &ThemeTokens, filename: &str, spreadsheet
     };
     // A soft badge with a file glyph (borderless soft wash, badge metrics).
     row()
+        .help(filename.to_owned())
         .items_center()
         .gap(5.0)
         .h(layout::BADGE_HEIGHT + 4.0)

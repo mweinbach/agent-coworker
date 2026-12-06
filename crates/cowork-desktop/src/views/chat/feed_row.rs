@@ -137,6 +137,7 @@ fn build_user_message_row(
     let mut bubble = col()
         .key(anchor_key.clone())
         .max_w(580.0)
+        .shrink()
         .gap(8.0)
         .px(14.0)
         .py(9.0)
@@ -174,7 +175,7 @@ fn build_user_message_row(
                 },
             )),
         );
-        bubble = bubble.child(body_el);
+        bubble = bubble.child(body_el.wrap_anywhere());
     }
 
     if let Some(att_group) = user_attachment_group(
@@ -191,6 +192,8 @@ fn build_user_message_row(
             names_row = names_row.child(
                 row()
                     .key(format!("msg:{id}:attname:{idx}"))
+                    .shrink()
+                    .help(name.clone())
                     .items_center()
                     .gap(5.0)
                     .h(layout::BADGE_HEIGHT + 4.0)
@@ -201,7 +204,8 @@ fn build_user_message_row(
                     .child(
                         text(name.clone())
                             .font(k.ty.small_medium)
-                            .color(t.text_muted),
+                            .color(t.text_muted)
+                            .truncate(),
                     ),
             );
         }
@@ -216,7 +220,13 @@ fn build_user_message_row(
         .items_end()
         .gap(4.0)
         .animate_layout()
-        .child(row().w_full().justify_end().child(bubble));
+        .child(
+            row()
+                .w_full()
+                .pl(layout::SPACE_LG)
+                .justify_end()
+                .child(bubble),
+        );
 
     if !visible.text.is_empty() {
         outer = outer.child(
@@ -754,6 +764,78 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_text_and_both_kinds_of_attachment_fit_the_available_column() {
+        use rune::{Cx, Env, Runtime};
+
+        fn view(
+            s: &(String, Vec<TurnAttachmentInputPart>),
+            _: &mut Cx<(String, Vec<TurnAttachmentInputPart>)>,
+        ) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            let ctx = FeedRowContext {
+                workspace_id: None,
+                workspace_path: None,
+                catalog: &MentionCatalog::default(),
+                external_cache: None,
+                is_agent_viewer: false,
+                copied_key: None,
+                interim_note: false,
+            };
+            build_user_message_row(&k, &t, "request", &s.0, &s.1, &ctx)
+        }
+        let name = format!("{}.csv", "QuarterlyRevenue".repeat(8));
+        let request = format!(
+            "Compare the two production quotes. What does the extra money buy? {}",
+            "x".repeat(90)
+        );
+        for attachments in [
+            vec![],
+            vec![TurnAttachmentInputPart::InlineFile {
+                filename: name.clone(),
+                content_base64: String::new(),
+                mime_type: "text/csv".to_string(),
+            }],
+        ] {
+            let raw = format!("{request}\nAttached: [{name}]");
+            let mut rt = Runtime::new(
+                (raw, attachments),
+                view,
+                (246.0, 520.0),
+                Env::new(false, 1.5),
+            );
+            for width in [246.0, 368.0, 750.0] {
+                rt.set_viewport((width, 520.0), 1.5);
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                let [x, _, w, _] = rt.presented("mention-anchor:request").unwrap().0;
+                assert!(
+                    x >= layout::SPACE_LG && w <= 580.0 && (x + w - width).abs() < 1.0,
+                    "{x} {w} in {width}"
+                );
+                let elements = rt.elements();
+                let message = elements
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some(&request))
+                    .unwrap();
+                assert!(message.rect[3] >= 44.0);
+                let file = elements
+                    .iter()
+                    .find(|e| {
+                        e.key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("msg:request:att"))
+                    })
+                    .unwrap();
+                for element in [message, file] {
+                    let [left, _, size, _] = element.rect;
+                    assert!(left >= x && left + size <= x + w, "{:?}", element.rect);
+                }
+            }
+        }
+    }
 
     #[test]
     fn to_chat_citations_prefers_title_then_label_then_domain() {

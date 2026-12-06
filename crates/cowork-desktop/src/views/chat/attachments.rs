@@ -567,7 +567,7 @@ fn render_attachment_card(
         .key(key)
         .w(240.0)
         .max_w(240.0)
-        .min_w(160.0)
+        .shrink()
         .items_center()
         .gap(layout::ROW_GAP)
         .px(layout::SPACE_SM)

@@ -69,6 +69,8 @@ impl ImageViewer {
             .role("dialog")
             .label("Image preview")
             .fill(t.app_bg)
+            // A crossfade superimposes two sets of axis labels at different scales.
+            .transition(rune::Transition::none())
             .instant_changes(),
         )
     }

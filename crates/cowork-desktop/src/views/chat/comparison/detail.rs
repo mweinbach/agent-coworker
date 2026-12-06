@@ -101,7 +101,10 @@ pub(crate) fn view(
 
     let back = base::ghost_button("Back to chat")
         .icon(&BACK_CHEVRON)
-        .on_press(ComparisonView::close)
+        .on_press_tx(|s, tx| {
+            ComparisonView::close(s);
+            tx.settle();
+        })
         .build(k)
         .key("comparison-back");
     col()
@@ -278,7 +281,8 @@ fn criteria(k: &Kit, t: &ThemeTokens, detail: &ComparisonView) -> El {
                 .child(heading(t, "Criteria").grow(1.0).min_w(0.0))
                 .child(toggle),
         )
-        .child(base::content_card(t, table))
+        // A removed value must not fade over the next row's value.
+        .child(base::content_card(t, table.instant_changes()))
 }
 
 // Compare displayed text, not inferred quantities: "5" and "5%" can mean very

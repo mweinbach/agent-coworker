@@ -586,7 +586,11 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if ev.key == Key::Escape {
+        let reading_comparison = s.chat_ui.comparison.is_some();
         if handle_escape(s) {
+            if reading_comparison && s.chat_ui.comparison.is_none() {
+                tx.settle();
+            }
             return true;
         }
         if matches!(

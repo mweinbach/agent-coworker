@@ -69,8 +69,9 @@ pub(super) fn render(
         let spec = Arc::new(spec.clone());
         let workspace_id = workspace_id.map(str::to_owned);
         let open = base::primary_button("Open comparison")
-            .on_press(move |s: &mut crate::state::AppState| {
+            .on_press_tx(move |s: &mut crate::state::AppState, tx| {
                 ComparisonView::open(s, Arc::clone(&spec), workspace_id.clone());
+                tx.settle();
             })
             .build(k)
             .key(format!("{key}:open-comparison"));
@@ -314,6 +315,14 @@ mod tests {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             rt.frame(0.0);
+            // These replace content in the same location. Even on the first frame,
+            // the outgoing prose or prices must not paint over the incoming labels.
+            if matches!(key, OPEN | "comparison-back" | "comparison-filter") {
+                assert!(
+                    !rt.elements().iter().any(|e| e.exiting && e.text.is_some()),
+                    "{key}"
+                );
+            }
             rt.settle_all();
             rt.frame(0.0);
         }

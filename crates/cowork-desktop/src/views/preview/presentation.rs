@@ -67,6 +67,8 @@ static ICON_CHEVRON_LEFT: Icon = lucide_icon(
 const MAX_DECODED_SLIDES_CACHE: usize = 128;
 const MAX_PIXELS_SLIDES_CACHE: usize = 256;
 const MAX_PENDING_SLIDE_LOADS: usize = 64;
+const STAGE_SIZE_PT: f32 = 900.0;
+const THUMB_SIZE_PT: f32 = 220.0;
 
 type UriFingerprint = (u64, u64, usize);
 type PixelsCacheKey = (UriFingerprint, u32);
@@ -85,6 +87,7 @@ struct PresentationCacheState {
     decoded: HashMap<UriFingerprint, Option<Arc<CachedDecodedSlide>>>,
     pixels: HashMap<PixelsCacheKey, Option<Pixels>>,
     pending: VecDeque<(PixelsCacheKey, Image)>,
+    next_stage: Option<(PixelsCacheKey, Image)>,
     ready_gen: u64,
 }
 
@@ -173,10 +176,32 @@ impl PresentationCacheState {
         if !same_window {
             // An unfinished request can only wake the window that started it.
             self.pending.clear();
+            self.next_stage = None;
             self.ready_gen = self.ready_gen.wrapping_add(1);
             self.waker = waker.cloned();
             self.image_cache = None;
         }
+    }
+
+    // Most thumbnails and stage images already share their pixels. For vector
+    // artwork that needs a larger raster, let Rune prepare just the next slide
+    // while the current one is on screen. Never parse a URI or wait speculatively.
+    fn prepare_next_stage(&mut self, fp: UriFingerprint, text_only: bool) {
+        let (Some(Some(slide)), Some(cache)) = (self.decoded.get(&fp), self.image_cache.as_ref())
+        else {
+            return;
+        };
+        let (bucket, size, scale) = slide_raster_spec(slide, text_only, STAGE_SIZE_PT);
+        let key = (fp, bucket);
+        if bucket == slide_raster_spec(slide, text_only, THUMB_SIZE_PT).0
+            || self.pixels.contains_key(&key)
+            || self.next_stage.as_ref().is_some_and(|(k, _)| *k == key)
+            || self.pending.iter().any(|(k, _)| *k == key)
+        {
+            return;
+        }
+        let image = cache.load_mime(Arc::clone(&slide.bytes), &slide.mime, size, scale);
+        self.next_stage = Some((key, image));
     }
 
     fn finish(&mut self, key: PixelsCacheKey, image: &Image) -> Option<Pixels> {
@@ -720,16 +745,20 @@ pub(super) fn decode_slide_visual(
         } else if state.pending.iter().any(|(key, _)| *key == px_key) {
             (None, true)
         } else {
-            let cache = state.image_cache.get_or_insert_with(|| {
-                let waker = s.services.waker.clone().unwrap_or_else(|| Arc::new(|| {}));
-                ImageCache::new(waker)
-            });
-            let image = cache.load_mime(
-                Arc::clone(&entry.bytes),
-                &entry.mime,
-                decode_size_pt,
-                decode_scale,
-            );
+            let image = if let Some((_, image)) = state.next_stage.take_if(|(k, _)| *k == px_key) {
+                image
+            } else {
+                let cache = state.image_cache.get_or_insert_with(|| {
+                    let waker = s.services.waker.clone().unwrap_or_else(|| Arc::new(|| {}));
+                    ImageCache::new(waker)
+                });
+                cache.load_mime(
+                    Arc::clone(&entry.bytes),
+                    &entry.mime,
+                    decode_size_pt,
+                    decode_scale,
+                )
+            };
             if sync_wait {
                 let _ = image.wait();
             }
@@ -1433,17 +1462,18 @@ fn build_memoized_thumbnail_tile(
         text_only_deck,
     )
         .hash(&mut h);
+    let fp = uri_fingerprint(&slide.png_base64);
     (
         theme_sig,
         s.services.waker.is_some(),
         slide.slide_index,
         slide.slide_id.as_deref(),
         slide.title.as_deref(),
-        uri_fingerprint(&slide.png_base64),
+        fp,
     )
         .hash(&mut h);
     let key = format!("pptx-thumb-{idx}");
-    memo(key.as_str(), h.finish(), || {
+    let tile = memo(key.as_str(), h.finish(), || {
         build_thumbnail_tile(
             s,
             k,
@@ -1455,7 +1485,12 @@ fn build_memoized_thumbnail_tile(
             text_only_deck,
             t,
         )
-    })
+    });
+    if idx == s.preview_ui.active_slide.saturating_add(1) {
+        PRESENTATION_IMAGE_CACHE
+            .with_borrow_mut(|cache| cache.prepare_next_stage(fp, text_only_deck));
+    }
+    tile
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1490,7 +1525,7 @@ fn build_thumbnail_tile(
         .child(render_slide_canvas_frame(
             s,
             slide,
-            220.0,
+            THUMB_SIZE_PT,
             (thumb_w_pt, thumb_h),
             true,
             text_only_deck,
@@ -1621,7 +1656,8 @@ fn build_deck_view(
         )
     };
 
-    let stage_visual = decode_slide_visual(s, &active_slide.png_base64, 900.0, text_only_deck);
+    let stage_visual =
+        decode_slide_visual(s, &active_slide.png_base64, STAGE_SIZE_PT, text_only_deck);
     let stage_ratio = visual_aspect_ratio(&stage_visual);
     let stage_est_w = (est_width - if compact { 0.0 } else { 156.0 } - 28.0).clamp(260.0, 960.0);
 
@@ -1937,6 +1973,39 @@ mod slide_cache_tests {
         assert_ne!(first, slide("Résumé", "blue").0);
         assert!(svg_backdrop(b"<svg><text>bad").is_none());
         assert!(svg_backdrop(b"<svg><title>keep</title></svg>").is_none());
+    }
+
+    #[test]
+    fn next_stage_reuses_the_prepared_raster_and_skips_shared_sizes() {
+        let state = AppState::default();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360"><rect width="640" height="360" fill="navy"/><text x="20" y="60">Review</text></svg>"#;
+        let uri = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(svg)
+        );
+        let fp = uri_fingerprint(&uri);
+        let thumb = decode_slide_visual(&state, &uri, THUMB_SIZE_PT, false)
+            .pixels
+            .unwrap();
+        let prepared = PRESENTATION_IMAGE_CACHE.with_borrow_mut(|cache| {
+            cache.prepare_next_stage(fp, true);
+            assert!(cache.next_stage.is_none(), "text fallback shares one size");
+            cache.prepare_next_stage(fp, false);
+            cache.next_stage.as_ref().unwrap().1.clone()
+        });
+        let stage = decode_slide_visual(&state, &uri, STAGE_SIZE_PT, false)
+            .pixels
+            .unwrap();
+        assert!(stage.size().0 > thumb.size().0);
+        assert_eq!(stage.signature(), prepared.pixels().signature());
+        PRESENTATION_IMAGE_CACHE.with_borrow_mut(|cache| {
+            assert!(cache.next_stage.is_none(), "the stage consumed the request");
+            cache.prepare_next_stage(fp, false);
+            assert!(
+                cache.next_stage.is_none(),
+                "the full size is already cached"
+            );
+        });
     }
 
     #[test]

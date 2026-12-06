@@ -316,8 +316,19 @@ pub fn build_toolbar(
         heading
     });
 
+    // The smallest title bar fits two targets. An idle application menu button gives way to
+    // them; a menu in use keeps its anchor and takes the leading target instead.
+    let minimal = mode == ToolbarMode::Minimal;
+    let menu_in_use = s.shell_ui.menu_bar.temp_revealed || s.shell_ui.menu_bar.is_active();
+    let menu_strip = (!minimal || menu_in_use)
+        .then(|| {
+            super::menu_bar::build_menu_bar_strip(s, k, t, Some(primary_width), chrome.trailing)
+        })
+        .flatten();
+    let menu_takes_leading = minimal && menu_strip.is_some();
+
     let mut toolbar = ShellToolbar::new();
-    if narrow && !(mode == ToolbarMode::Minimal && is_busy) {
+    if narrow && !(minimal && (is_busy || menu_takes_leading)) {
         // `FullBleedSplit` already pads leading toolbar items past traffic lights on narrow viewports.
         toolbar = toolbar.leading(
             ToolbarButton::new(&shell::SIDEBAR, "Toggle navigation drawer")
@@ -331,10 +342,11 @@ pub fn build_toolbar(
         );
     }
 
-    if let Some(menu_strip) =
-        super::menu_bar::build_menu_bar_strip(s, k, t, Some(primary_width), chrome.trailing)
-    {
-        toolbar = toolbar.leading(menu_strip).leading(menu_strip_divider(t));
+    if let Some(menu_strip) = menu_strip {
+        toolbar = toolbar.leading(menu_strip);
+        if !minimal {
+            toolbar = toolbar.leading(menu_strip_divider(t));
+        }
     }
 
     if include_nav && !mode.actions_menu() {
@@ -342,7 +354,7 @@ pub fn build_toolbar(
             toolbar = toolbar.leading(btn);
         }
     }
-    if mode != ToolbarMode::Minimal || is_busy {
+    if !minimal || (is_busy && !menu_takes_leading) {
         toolbar = toolbar.leading(heading);
     }
 

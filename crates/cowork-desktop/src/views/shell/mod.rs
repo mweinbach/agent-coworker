@@ -1303,11 +1303,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn narrow_chat_actions_and_stop_stay_clear_of_window_buttons_during_resize() {
+    /// A busy chat with usage on a platform's title bar, sized by `narrow_title_bar_at`.
+    fn narrow_title_bar_runtime(
+        platform: crate::state::DesktopPlatformOverride,
+    ) -> Runtime<AppState> {
         let mut s = AppState::default();
         crate::scene_insights(&mut s);
         s.onboarding.completed = true;
+        s.menu_platform_override = Some(platform);
         let thread = s.thread_runtime_by_id.get_mut("release-check").unwrap();
         thread.streaming = true;
         thread.usage = Some(crate::state::UsageSummary {
@@ -1316,71 +1319,124 @@ mod tests {
             estimated_cost_usd: Some(293.174),
             ..Default::default()
         });
-        let mut rt = Runtime::new(s, test_shell_root, (950.0, 780.0), Env::new(true, 1.5));
-        for (width, leading, trailing) in [
-            (678.0, 0.0, 138.0),
-            (540.0, 72.0, 0.0),
-            (308.0, 72.0, 138.0),
-            (320.0, 0.0, 138.0),
-            (396.0, 0.0, 138.0),
-            (680.0, 0.0, 0.0),
-            (396.0, 0.0, 138.0),
+        Runtime::new(s, test_shell_root, (950.0, 780.0), Env::new(true, 1.5))
+    }
+
+    fn narrow_title_bar_at(rt: &mut Runtime<AppState>, width: f32, leading: f32, trailing: f32) {
+        let mut insets = rune::ChromeInsets::default();
+        insets.leading = leading;
+        insets.trailing = trailing;
+        insets.height = 38.0;
+        rt.set_titlebar_inset(leading);
+        rt.set_chrome_insets(insets);
+        rt.set_viewport((width, 780.0), 1.5);
+        settle_shell(rt);
+    }
+
+    /// Every title bar item on screen sits in order between the two native button groups.
+    fn assert_title_bar_items_fit(rt: &Runtime<AppState>, width: f32, leading: f32, trailing: f32) {
+        let mut end = leading;
+        for key in [
+            "topbar-narrow-sidebar-toggle",
+            "menu-bar-hamburger",
+            "menu-bar-strip",
+            "topbar-back",
+            "topbar-forward",
+            "topbar-title",
+            "topbar-busy-indicator",
+            "topbar-stop-turn",
+            "topbar-usage-chip",
+            "topbar-quick-chat",
+            "topbar-inspector-toggle",
+            "topbar-actions",
         ] {
-            let mut insets = rune::ChromeInsets::default();
-            insets.leading = leading;
-            insets.trailing = trailing;
-            insets.height = 38.0;
-            rt.set_titlebar_inset(leading);
-            rt.set_chrome_insets(insets);
-            rt.set_viewport((width, 780.0), 1.5);
-            settle_shell(&mut rt);
-            let mut end = leading;
-            for key in [
-                "topbar-narrow-sidebar-toggle",
-                "topbar-back",
-                "topbar-forward",
-                "topbar-title",
-                "topbar-busy-indicator",
-                "topbar-stop-turn",
-                "topbar-usage-chip",
-                "topbar-quick-chat",
-                "topbar-inspector-toggle",
-                "topbar-actions",
-            ] {
-                if let Some(([x, _, w, _], _)) = rt.presented(key) {
-                    assert!(
-                        x >= end - 0.5 && x + w <= width - trailing + 0.5,
-                        "{key} at {x}..{} must fit between {end} and {} (width {width})",
-                        x + w,
-                        width - trailing
-                    );
-                    end = x + w;
-                }
+            if let Some(([x, _, w, _], _)) = rt.presented(key) {
+                assert!(
+                    x >= end - 0.5 && x + w <= width - trailing + 0.5,
+                    "{key} at {x}..{} must fit between {end} and {} (width {width})",
+                    x + w,
+                    width - trailing
+                );
+                end = x + w;
             }
-            let stop = rt.presented("topbar-stop-turn").expect("Stop").0;
-            assert!(stop[2] >= 27.5);
-            let small = width - leading - trailing < 380.0;
-            assert_eq!(rt.find("topbar-actions").is_some(), small);
-            assert_eq!(rt.find("topbar-usage-chip").is_some(), !small);
         }
-        press_shell(&mut rt, "topbar-actions");
-        assert!(rt.state.shell_ui.toolbar_popover_open);
-        assert!(rt.find("topbar-quick-chat").is_some());
-        assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.text.as_deref() == Some("Estimated cost"))
-        );
-        press_shell(&mut rt, "topbar-inspector-toggle");
-        assert!(!rt.state.shell_ui.toolbar_popover_open);
-        assert!(rt.state.shell_ui.right_overlay_open);
-        assert!(rt.presented("context-sidebar-close").unwrap().0[1] >= 38.0);
-        assert!(state::handle_escape(&mut rt.state));
-        rt.invalidate();
+    }
+
+    #[test]
+    fn narrow_chat_actions_and_stop_stay_clear_of_window_buttons_during_resize() {
+        use crate::state::DesktopPlatformOverride::{Linux, MacOs};
+        // Linux adds its in-window application menu to the same title bar.
+        for platform in [MacOs, Linux] {
+            let mut rt = narrow_title_bar_runtime(platform);
+            for (width, leading, trailing) in [
+                (678.0, 0.0, 138.0),
+                (540.0, 72.0, 0.0),
+                (308.0, 72.0, 138.0),
+                (320.0, 0.0, 138.0),
+                (396.0, 0.0, 138.0),
+                (680.0, 0.0, 0.0),
+                (396.0, 0.0, 138.0),
+            ] {
+                narrow_title_bar_at(&mut rt, width, leading, trailing);
+                assert_title_bar_items_fit(&rt, width, leading, trailing);
+                let stop = rt.presented("topbar-stop-turn").expect("Stop").0;
+                assert!(stop[2] >= 27.5);
+                let available = width - leading - trailing;
+                let small = available < 380.0;
+                assert_eq!(rt.find("topbar-actions").is_some(), small);
+                assert_eq!(rt.find("topbar-usage-chip").is_some(), !small);
+                assert_eq!(
+                    rt.find("menu-bar-hamburger").is_some(),
+                    platform == Linux && available >= 150.0,
+                    "{platform:?} application menu button at width {width}"
+                );
+            }
+            press_shell(&mut rt, "topbar-actions");
+            assert!(rt.state.shell_ui.toolbar_popover_open);
+            assert!(rt.find("topbar-quick-chat").is_some());
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some("Estimated cost"))
+            );
+            press_shell(&mut rt, "topbar-inspector-toggle");
+            assert!(!rt.state.shell_ui.toolbar_popover_open);
+            assert!(rt.state.shell_ui.right_overlay_open);
+            assert!(rt.presented("context-sidebar-close").unwrap().0[1] >= 38.0);
+            assert!(state::handle_escape(&mut rt.state));
+            rt.invalidate();
+            settle_shell(&mut rt);
+            press_shell(&mut rt, "topbar-narrow-sidebar-toggle");
+            assert!(rt.state.shell_ui.left_overlay_open);
+            assert!(rt.presented("sidebar-new-chat").unwrap().0[1] >= 38.0);
+        }
+    }
+
+    #[test]
+    fn smallest_title_bar_swaps_stop_for_the_linux_menu_only_while_it_is_open() {
+        let (width, leading, trailing) = (308.0, 72.0, 138.0);
+        let mut rt = narrow_title_bar_runtime(crate::state::DesktopPlatformOverride::Linux);
+        rt.on_key = Some(handle_key);
+        narrow_title_bar_at(&mut rt, width, leading, trailing);
+        assert!(rt.find("menu-bar-hamburger").is_none());
+        assert!(rt.find("topbar-stop-turn").is_some());
+
+        // F10 opens the application menu, which needs its button to hang from.
+        rt.key(rune::KeyEvent::from(rune::Key::Function(10)));
         settle_shell(&mut rt);
-        press_shell(&mut rt, "topbar-narrow-sidebar-toggle");
-        assert!(rt.state.shell_ui.left_overlay_open);
-        assert!(rt.presented("sidebar-new-chat").unwrap().0[1] >= 38.0);
+        assert!(rt.state.shell_ui.menu_bar.is_active());
+        assert!(rt.presented("menu-bar-hamburger").is_some());
+        assert!(rt.find("topbar-stop-turn").is_none());
+        assert!(rt.find("topbar-narrow-sidebar-toggle").is_none());
+        assert!(rt.presented("topbar-actions").is_some());
+        assert_title_bar_items_fit(&rt, width, leading, trailing);
+
+        rt.key(rune::KeyEvent::from(rune::Key::Function(10)));
+        settle_shell(&mut rt);
+        assert!(!rt.state.shell_ui.menu_bar.is_active());
+        assert!(rt.find("menu-bar-hamburger").is_none());
+        assert!(rt.find("topbar-stop-turn").is_some());
+        assert_title_bar_items_fit(&rt, width, leading, trailing);
     }
 
     #[test]

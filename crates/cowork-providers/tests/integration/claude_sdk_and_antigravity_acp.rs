@@ -4098,3 +4098,88 @@ sys.exit(1)
     assert_eq!(last, "final diagnostic line");
     assert_eq!(first, format!("{}…", "€".repeat(400)));
 }
+
+/// A request naming `cwd` for a native runtime whose script records that it was started.
+#[cfg(unix)]
+fn native_runtime_started_marker_request(
+    tmp: &TempDir,
+    cwd: &std::path::Path,
+) -> (String, std::path::PathBuf, ProviderStepRequest) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let marker = tmp.path().join("runtime-started.txt");
+    let script_path = tmp.path().join("mock-native-runtime.py");
+    let script = format!(
+        "#!/usr/bin/env python3\nimport os, pathlib\npathlib.Path({marker:?}).write_text(os.getcwd())\n",
+        marker = marker.to_string_lossy()
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut provider_options = Map::new();
+    provider_options.insert("cwd".into(), json!(cwd.to_string_lossy()));
+    let request = ProviderStepRequest {
+        model_id: "any-model".to_owned(),
+        base_url: None,
+        api_key: Some("test-key".to_owned()),
+        extra_headers: HashMap::new(),
+        system_prompt: String::new(),
+        messages: vec![user_msg("cat safe.txt")],
+        tools: Vec::new(),
+        authorized_tool_names: None,
+        provider_options,
+        continuation: None,
+        policy: RequestPolicy::default(),
+        turn_id: "turn-missing-cwd".to_owned(),
+    };
+    (script_path.to_string_lossy().into_owned(), marker, request)
+}
+
+/// Tool approval resolves relative paths against the thread's directory. If that directory is
+/// gone, a native runtime must not start in the server's own directory instead, where the same
+/// relative path names a different file.
+#[cfg(unix)]
+#[tokio::test]
+async fn native_runtimes_refuse_to_start_outside_a_missing_thread_directory() {
+    let budget = StepBudget::unbounded(Some(CancellationToken::new()));
+
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("removed-worktree");
+    let mut env = HashMap::new();
+    env.insert("HOME".into(), tmp.path().to_string_lossy().into_owned());
+    env.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+
+    let (command, marker, request) = native_runtime_started_marker_request(&tmp, &missing);
+    let mut claude = ClaudeSdkTransport::with_env_and_handler(env.clone(), None);
+    claude.command_override = Some((command, Vec::new()));
+    let err = claude
+        .stream_step(request, &budget, &mut |_| {})
+        .await
+        .expect_err("Claude Code must not run without the thread's directory");
+    assert!(
+        err.message.contains("removed-worktree"),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "Claude Code started in {:?}",
+        std::fs::read_to_string(&marker)
+    );
+
+    let (command, marker, request) = native_runtime_started_marker_request(&tmp, &missing);
+    let mut antigravity = AntigravityAcpTransport::with_env(env);
+    antigravity.command_override = Some((command, Vec::new()));
+    let err = antigravity
+        .stream_step(request, &budget, &mut |_| {})
+        .await
+        .expect_err("Antigravity must not run without the thread's directory");
+    assert!(
+        err.message.contains("removed-worktree"),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "Antigravity started in {:?}",
+        std::fs::read_to_string(&marker)
+    );
+}

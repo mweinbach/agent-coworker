@@ -41,7 +41,7 @@ use crate::native_permission_coordinator::{
 };
 use crate::transport::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
-    candidate_continuation_splits, request_disables_all_tools,
+    candidate_continuation_splits, native_runtime_cwd, request_disables_all_tools,
 };
 
 pub use installer::{
@@ -1131,13 +1131,7 @@ impl ProviderTransport for AntigravityAcpTransport {
             .unwrap_or_else(env_map_from_process);
         let cw_home = cowork_home(&env);
 
-        let cwd = request
-            .provider_options
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let cwd = native_runtime_cwd(&request.provider_options)?;
         let (command, mut args) = match &self.command_override {
             Some((cmd, a)) => (cmd.clone(), a.clone()),
             None => {

@@ -18,6 +18,9 @@ use crate::views::base;
 use crate::views::chat::icons;
 
 const ROW_INDEX_COL_ID: &str = "__row";
+const ROW_INDEX_WIDTH: f32 = 44.0;
+const MIN_COLUMN_WIDTH: f32 = 64.0;
+const MAX_COLUMN_WIDTH: f32 = 360.0;
 const MAX_RAW_CSV_LINE_CACHE_ENTRIES: usize = 4;
 
 type CsvLineRanges = Arc<Vec<(usize, usize)>>;
@@ -513,11 +516,8 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
     // Until the pane has been measured, Rune assumes a full-width viewport and
     // mounts a much wider set of columns. Spend that frame on the visible rows.
     // Once the column window is known, buffer rows for smooth wheel scrolling.
-    let (overscan, edge) = if rune::memo::layout_with(&scroll_key, |_| ()).is_some() {
-        (0.625, 0.075)
-    } else {
-        (0.0, 0.0)
-    };
+    let measured = rune::memo::layout_with(&scroll_key, |_| ()).is_some();
+    let (overscan, edge) = if measured { (0.625, 0.075) } else { (0.0, 0.0) };
     let mut table = Table::new(
         |s: &AppState| &s.preview_ui.table,
         |s: &mut AppState| s.preview_ui.table_mut(),
@@ -536,20 +536,42 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
     .frozen_columns(1)
     .column(
         TableColumn::new(ROW_INDEX_COL_ID, "#")
-            .width(44.0)
+            .width(ROW_INDEX_WIDTH)
             .min(40.0)
             .max(84.0)
             .align(Align::End),
     );
 
+    // Bound the first layout pass to columns that could fit. The layout read
+    // above invalidates this memo as soon as the viewport is measured, so Rune
+    // gets the entire grid before the first frame is presented. A remounted
+    // table (e.g. returning from Raw) can already be scrolled horizontally.
     let narrow_sheet = sheet.headers.len() <= 3;
+    let table_state = &s.preview_ui.table;
+    let initial_width =
+        if !measured && !narrow_sheet && table_state.laid_out_width(ROW_INDEX_COL_ID).is_none() {
+            use crate::views::shell::helpers::{CHAT_WITH_PREVIEW_MIN, can_split_preview};
+            let primary = crate::views::shell::resolve_shell_adaptive_layout(s).primary_width;
+            if !s.shell_ui.preview_maximized && can_split_preview(primary) {
+                primary - CHAT_WITH_PREVIEW_MIN
+            } else {
+                primary
+            }
+        } else {
+            f32::INFINITY
+        };
+    let mut left = ROW_INDEX_WIDTH;
     for (col_idx, header) in sheet.headers.iter().enumerate() {
+        if left >= initial_width {
+            break;
+        }
         let base_w = sheet
             .col_widths
             .get(col_idx)
             .copied()
             .map(f32::from)
             .unwrap_or(110.0);
+        left += base_w.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
         let align = match sheet
             .col_alignments
             .get(col_idx)
@@ -561,11 +583,11 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
         };
         let mut col_def = TableColumn::new(format!("c{col_idx}"), header.as_str())
             .align(align)
-            .min(64.0);
+            .min(MIN_COLUMN_WIDTH);
         col_def = if narrow_sheet {
             col_def.flex(base_w / 110.0).min(base_w.min(120.0))
         } else {
-            col_def.width(base_w).max(360.0)
+            col_def.width(base_w).max(MAX_COLUMN_WIDTH)
         };
         table = table.column(col_def);
     }

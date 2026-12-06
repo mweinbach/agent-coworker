@@ -567,6 +567,54 @@ fn wide_and_tall_spreadsheet_preserves_sheet_tabs_without_vertical_overflow() {
     );
 }
 
+#[test]
+fn opening_a_wide_sheet_draws_the_first_and_last_columns_without_a_warmup_scroll() {
+    use crate::actions::{Action, ShellAction};
+    for (width, maximized) in [(1280., false), (780., false), (1280., true)] {
+        let mut s = wide_workbook_state();
+        let mut preview = s.active_file_preview.take().unwrap();
+        let sheet = &mut preview.spreadsheet.as_mut().unwrap().sheets[0];
+        sheet.col_widths.fill(145);
+        s.onboarding.completed = true;
+        s.shell_ui.preview_maximized = maximized;
+        s.desktop_settings.reduce_motion = true;
+        let mut rt = Runtime::new(s, crate::root_view, (width, 720.), Env::new(false, 1.5));
+        rt.frame(0.0);
+        rt.update(|s, _| s.dispatch(Action::Shell(ShellAction::OpenFilePreview(preview))));
+        rt.frame(0.016);
+
+        let tree = rt.accessibility_tree();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.column_count() == Some(13)),
+            "the grid should announce the row index and all twelve columns on first draw"
+        );
+        let [x, y, w, h] = rt.presented("spreadsheet-table-scroll-0").unwrap().0;
+        let visible = |rt: &Runtime<AppState>, value: &str| {
+            rt.elements().iter().any(|e| {
+                e.text.as_deref() == Some(value)
+                    && e.rect[0] >= x
+                    && e.rect[0] + e.rect[2] <= x + w + 1.0
+            })
+        };
+        assert!(visible(&rt, "Row-1") && visible(&rt, "100"));
+        assert!(!visible(&rt, "Theta"));
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_move(cx, cy);
+        rt.wheel_began();
+        rt.wheel_xy(cx, cy, -2400., 0.);
+        rt.wheel_ended();
+        for _ in 0..3 {
+            rt.frame(0.016);
+        }
+        assert!(
+            visible(&rt, "C12") && visible(&rt, "Theta"),
+            "viewport {width}, maximized {maximized}"
+        );
+    }
+}
+
 /// Large wheel jumps must reach the last row and column, with the row-index column pinned.
 #[test]
 fn wide_spreadsheet_scrolls_to_both_edges() {

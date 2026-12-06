@@ -29,6 +29,10 @@ pub(crate) struct PaletteItem {
 
 /// Open the Command Palette with a clean search query and focused input.
 pub(crate) fn open_command_palette(s: &mut AppState) {
+    super::state::close_search(s);
+    s.shell_ui.left_overlay_open = false;
+    s.shell_ui.right_overlay_open = false;
+    s.settings_ui.mobile_nav_open = false;
     s.shell_ui.command_palette_selected = 0;
     s.command_palette_edit = rune::TextEdit::new("");
     s.command_palette_edit.focused = true;
@@ -58,6 +62,57 @@ pub(crate) fn toggle_command_palette(s: &mut AppState) {
     }
 }
 
+/// Both the text field and the shell can receive navigation keys. Use the same selection
+/// and reveal logic regardless of focus, without moving focus off the query.
+pub(super) fn move_highlight(s: &mut AppState, down: bool, tx: &mut rune::Tx) {
+    let step = |idx: &mut usize, count: usize| {
+        let next = idx.saturating_add_signed(if down { 1 } else { -1 });
+        *idx = next.min(count.saturating_sub(1));
+        *idx
+    };
+    if s.command_palette_open {
+        let items = collect_palette_items(s, &s.command_palette_query.trim().to_lowercase());
+        let i = step(&mut s.shell_ui.command_palette_selected, items.len());
+        if let Some(item) = items.get(i) {
+            tx.scroll_into_view_in("command-palette-results", item.key.clone());
+        }
+    } else if s.shell_ui.search_overlay_open {
+        let items = super::overlays::collect_search_overlay_items(s);
+        let i = step(&mut s.shell_ui.search_selected, items.len());
+        if let Some(item) = items.get(i) {
+            tx.scroll_into_view_in("search-overlay-results-scroll", item.key.clone());
+        }
+    }
+}
+
+/// Constrain both search surfaces to the available window. The header and footer stay
+/// pinned while the results take the remaining height, even below the usual sheet size.
+pub(super) fn search_sheet(k: &Kit, t: &ThemeTokens, backdrop: El, panel: El) -> El {
+    backdrop
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(t.scrim)
+        .pt(52.0)
+        .pb(layout::SPACE_LG)
+        .px(layout::SPACE_LG)
+        .items_center()
+        .transition(rune::Transition::none())
+        .child(
+            dialog_sheet(
+                k,
+                t,
+                panel
+                    .w_full()
+                    .max_h(520.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .continuous_corners(),
+            )
+            .fill(t.popover_bg)
+            .transition(rune::Transition::none())
+            .instant_changes(),
+        )
+}
+
 /// Build the floating Command Palette modal overlay when `s.command_palette_open` is true.
 pub fn build_command_palette(
     s: &AppState,
@@ -76,32 +131,26 @@ pub fn build_command_palette(
         .command_palette_selected
         .min(items.len().saturating_sub(1));
 
-    let placeholder = "Jump to workspace, thread, command, or settings...";
+    let placeholder = if s.shell_ui.viewport_width < super::helpers::NARROW_BREAKPOINT {
+        "Search or run…"
+    } else {
+        "Search chats, projects, commands, or settings…"
+    };
     let search_input = TextInput::new(&s.command_palette_edit)
         .placeholder(placeholder)
         .label("Command palette search")
         .leading_icon(&icons::SEARCH)
         .clear_button()
         .on_edit(|s: &mut AppState| &mut s.command_palette_edit)
-        .on_change(|s: &mut AppState, _| {
+        .on_change(|s: &mut AppState, tx| {
             let val = s.command_palette_edit.text.clone();
             s.shell_ui.command_palette_selected = 0;
+            tx.scroll_to_instant("command-palette-results", 0.0, 0.0);
             s.dispatch(Action::Shell(ShellAction::SetCommandPaletteQuery(val)));
         })
-        .on_key(|s: &mut AppState, ev, _| match ev.key {
-            rune::Key::Up => {
-                s.shell_ui.command_palette_selected =
-                    s.shell_ui.command_palette_selected.saturating_sub(1);
-                true
-            }
-            rune::Key::Down => {
-                let query = s.command_palette_query.trim().to_lowercase();
-                let items = collect_palette_items(s, &query);
-                if !items.is_empty() {
-                    let max_idx = items.len().saturating_sub(1);
-                    s.shell_ui.command_palette_selected =
-                        (s.shell_ui.command_palette_selected + 1).min(max_idx);
-                }
+        .on_key(|s: &mut AppState, ev, tx| match ev.key {
+            rune::Key::Up | rune::Key::Down => {
+                move_highlight(s, matches!(ev.key, rune::Key::Down), tx);
                 true
             }
             rune::Key::Escape => {
@@ -157,9 +206,10 @@ pub fn build_command_palette(
         .child(spacer())
         .child(soft_badge(k, t, "Esc close"));
 
-    let motion = s.motion_tokens();
     let inner = col()
         .w_full()
+        .shrink()
+        .min_h(0.0)
         .max_h(518.0)
         .child(
             row()
@@ -167,7 +217,7 @@ pub fn build_command_palette(
                 .padding(layout::SPACE_MD)
                 .gap(layout::SPACE_SM)
                 .center_y()
-                .child(el().grow(1.0).child(search_input))
+                .child(el().grow(1.0).min_w(0.0).child(search_input))
                 .child(
                     ghost_button("Close")
                         .control_size(ControlSize::Small)
@@ -183,6 +233,8 @@ pub fn build_command_palette(
                 col()
                     .key("command-palette-results")
                     .w_full()
+                    .shrink()
+                    .min_h(0.0)
                     .max_h(410.0)
                     .scroll(ScrollSpec {
                         stick_bottom: false,
@@ -196,36 +248,21 @@ pub fn build_command_palette(
         .child(hairline(t))
         .child(footer);
 
-    let card = dialog_sheet(
+    Some(search_sheet(
         k,
         t,
+        col()
+            .key("command-palette-backdrop")
+            .modal(true, |s: &mut AppState| {
+                close_command_palette(s);
+            }),
         col()
             .key("command-palette-card")
             .role("dialog")
             .label("Command palette")
-            .w(580.0)
-            .max_h(520.0)
-            .continuous_corners()
+            .max_w(580.0)
             .child(inner),
-    )
-    .fill(t.popover_bg)
-    .transition(motion.overlay_card_transition())
-    .motion_intent(motion.overshoot_intent());
-
-    Some(
-        col()
-            .key("command-palette-backdrop")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(t.scrim)
-            .pt(76.0)
-            .px(layout::SPACE_LG)
-            .items_center()
-            .transition(motion.scrim_transition())
-            .modal(true, |s: &mut AppState| {
-                close_command_palette(s);
-            })
-            .child(card),
-    )
+    ))
 }
 
 /// One palette result: a [`MenuRow`] (two lines when it has a subtitle). The keyboard
@@ -262,9 +299,16 @@ pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteIte
         .as_deref()
         .or_else(|| s.workspaces.first().map(|w| w.id.as_str()));
 
-    let next_theme = match s.desktop_settings.theme {
-        ThemePreference::Dark => ThemePreference::Light,
-        ThemePreference::Light | ThemePreference::System => ThemePreference::Dark,
+    let system_dark = s
+        .shell_ui
+        .os_accessibility
+        .system_dark
+        .get()
+        .unwrap_or(false);
+    let (next_theme, theme_title) = if s.effective_dark(system_dark) {
+        (ThemePreference::Light, "Switch to Light theme")
+    } else {
+        (ThemePreference::Dark, "Switch to Dark theme")
     };
 
     let push_static = |out: &mut Vec<PaletteItem>,
@@ -380,11 +424,6 @@ pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteIte
         &icons::FILE_TEXT,
         Action::Shell(ShellAction::ToggleContextSidebar),
     );
-    let theme_title = match next_theme {
-        ThemePreference::Dark => "Switch to Dark theme",
-        ThemePreference::Light => "Switch to Light theme",
-        ThemePreference::System => "Switch to System theme",
-    };
     push_static(
         &mut out,
         "pal-act-theme",
@@ -509,6 +548,32 @@ mod tests {
         assert!(zoom_keys.contains(&"pal-act-zoom-out"));
         assert!(zoom_keys.contains(&"pal-act-zoom-reset"));
     }
+
+    #[test]
+    fn appearance_action_offers_the_opposite_of_the_visible_theme() {
+        let mut s = AppState::default();
+        for (preference, system_dark, expected) in [
+            (ThemePreference::System, true, ThemePreference::Light),
+            (ThemePreference::System, false, ThemePreference::Dark),
+            (ThemePreference::Light, true, ThemePreference::Dark),
+            (ThemePreference::Dark, false, ThemePreference::Light),
+        ] {
+            s.desktop_settings.theme = preference;
+            s.shell_ui
+                .os_accessibility
+                .system_dark
+                .set(Some(system_dark));
+            let action = collect_palette_items(&s, "theme")
+                .into_iter()
+                .find(|item| item.key == "pal-act-theme")
+                .unwrap();
+            assert!(
+                matches!(action.action, Action::Shell(ShellAction::SetTheme(theme)) if theme == expected)
+            );
+            assert_eq!(action.title, format!("Switch to {expected:?} theme"));
+        }
+    }
+
     #[test]
     fn command_palette_and_search_overlay_top_and_bottom_corners_match() {
         use std::path::PathBuf;

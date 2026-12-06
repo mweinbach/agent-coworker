@@ -443,6 +443,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             super::menu_bar::dismiss_menu_bar(s, tx, false);
         }
         super::palette::toggle_command_palette(s);
+        tx.settle();
         return true;
     }
 
@@ -451,42 +452,38 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             super::menu_bar::dismiss_menu_bar(s, tx, false);
         }
         let opening = !s.shell_ui.search_overlay_open;
+        if opening {
+            if s.command_palette_open {
+                super::palette::close_command_palette(s);
+            }
+            s.shell_ui.left_overlay_open = false;
+            s.shell_ui.right_overlay_open = false;
+            s.settings_ui.mobile_nav_open = false;
+            tx.settle();
+        }
         s.shell_ui.search_overlay_open = opening;
         s.shell_ui.search_selected = 0;
         s.shell_ui.search_edit.focused = opening;
         return true;
     }
 
-    if s.window_mode == WindowMode::Main && s.command_palette_open {
-        match ev.key {
-            Key::Up => {
-                s.shell_ui.command_palette_selected =
-                    s.shell_ui.command_palette_selected.saturating_sub(1);
-                return true;
-            }
-            Key::Down => {
-                let query = s.command_palette_query.trim().to_lowercase();
-                let items = super::palette::collect_palette_items(s, &query);
-                if !items.is_empty() {
-                    let max_idx = items.len().saturating_sub(1);
-                    s.shell_ui.command_palette_selected =
-                        (s.shell_ui.command_palette_selected + 1).min(max_idx);
-                }
-                return true;
-            }
-            Key::Enter => {
-                let query = s.command_palette_query.trim().to_lowercase();
-                let items = super::palette::collect_palette_items(s, &query);
-                let max_idx = items.len().saturating_sub(1);
-                if let Some(item) = items.get(s.shell_ui.command_palette_selected.min(max_idx)) {
-                    let act = item.action.clone();
-                    super::palette::close_command_palette(s);
-                    s.dispatch(act);
-                }
-                return true;
-            }
-            _ => {}
+    if s.window_mode == WindowMode::Main
+        && (s.command_palette_open || s.shell_ui.search_overlay_open)
+        && matches!(ev.key, Key::Up | Key::Down)
+    {
+        super::palette::move_highlight(s, matches!(ev.key, Key::Down), tx);
+        return true;
+    }
+    if s.window_mode == WindowMode::Main && s.command_palette_open && ev.key == Key::Enter {
+        let query = s.command_palette_query.trim().to_lowercase();
+        let items = super::palette::collect_palette_items(s, &query);
+        let max_idx = items.len().saturating_sub(1);
+        if let Some(item) = items.get(s.shell_ui.command_palette_selected.min(max_idx)) {
+            let act = item.action.clone();
+            super::palette::close_command_palette(s);
+            s.dispatch(act);
         }
+        return true;
     }
 
     if s.window_mode == WindowMode::Main && s.shell_ui.search_overlay_open {
@@ -500,36 +497,19 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(slot) = quick_slot {
             let items = super::overlays::collect_search_overlay_items(s);
             if let Some(item) = items.get(slot) {
-                s.shell_ui.search_overlay_open = false;
-                s.shell_ui.search_selected = 0;
+                close_search(s);
                 s.dispatch(item.action.clone());
                 return true;
             }
         }
-        match ev.key {
-            Key::Up => {
-                s.shell_ui.search_selected = s.shell_ui.search_selected.saturating_sub(1);
-                return true;
+        if ev.key == Key::Enter {
+            let items = super::overlays::collect_search_overlay_items(s);
+            let max_idx = items.len().saturating_sub(1);
+            if let Some(item) = items.get(s.shell_ui.search_selected.min(max_idx)) {
+                close_search(s);
+                s.dispatch(item.action.clone());
             }
-            Key::Down => {
-                let items = super::overlays::collect_search_overlay_items(s);
-                if !items.is_empty() {
-                    let max_idx = items.len().saturating_sub(1);
-                    s.shell_ui.search_selected = (s.shell_ui.search_selected + 1).min(max_idx);
-                }
-                return true;
-            }
-            Key::Enter => {
-                let items = super::overlays::collect_search_overlay_items(s);
-                let max_idx = items.len().saturating_sub(1);
-                if let Some(item) = items.get(s.shell_ui.search_selected.min(max_idx)) {
-                    s.shell_ui.search_overlay_open = false;
-                    s.shell_ui.search_selected = 0;
-                    s.dispatch(item.action.clone());
-                }
-                return true;
-            }
-            _ => {}
+            return true;
         }
     }
 
@@ -707,6 +687,13 @@ pub(crate) fn settings_back_action(_s: &AppState) -> NavAction {
     NavAction::ExitSettings
 }
 
+/// The retained query can be reused next time, but a hidden search field must not own focus.
+pub(super) fn close_search(s: &mut AppState) {
+    s.shell_ui.search_overlay_open = false;
+    s.shell_ui.search_selected = 0;
+    s.shell_ui.search_edit.focused = false;
+}
+
 /// Dismisses the highest-precedence overlay, preview, or modal route cleanly.
 pub fn handle_escape(s: &mut AppState) -> bool {
     if s.command_palette_open {
@@ -714,8 +701,7 @@ pub fn handle_escape(s: &mut AppState) -> bool {
         return true;
     }
     if s.window_mode == WindowMode::Main && s.shell_ui.search_overlay_open {
-        s.shell_ui.search_overlay_open = false;
-        s.shell_ui.search_selected = 0;
+        close_search(s);
         return true;
     }
     if s.shell_ui.pending_delete_thread_id.is_some() {

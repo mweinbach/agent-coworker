@@ -338,8 +338,9 @@ fn build_header_items(s: &AppState, k: &Kit, t: &ThemeTokens, pending: usize) ->
 
     let search = NavRow::new("Search")
         .icon(&icons::SEARCH)
-        .on_click(|s: &mut AppState| {
+        .on_click_tx(|s: &mut AppState, tx| {
             super::palette::open_command_palette(s);
+            tx.settle();
         })
         .build(k, t)
         .key("sidebar-command-palette");

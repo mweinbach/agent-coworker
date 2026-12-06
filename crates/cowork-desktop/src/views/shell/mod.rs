@@ -1060,6 +1060,108 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_search_keeps_the_selected_row_and_footer_inside_small_windows() {
+        use rune::{Key, KeyEvent, Mods};
+        let mut s = AppState::default();
+        crate::scene_insights(&mut s);
+        s.onboarding.completed = true;
+        for i in 0..18 {
+            s.threads.push(crate::state::ThreadRecord {
+                id: format!("thread-{i}"),
+                title: format!("Project conversation {i}"),
+                workspace_id: "ws-demo".into(),
+                ..Default::default()
+            });
+        }
+        let mut rt = Runtime::new(s, test_shell_root, (370.0, 390.0), Env::new(true, 1.5));
+        rt.on_key = Some(crate::handle_key);
+        settle_shell(&mut rt);
+        press_shell(&mut rt, "topbar-narrow-sidebar-toggle");
+        press_shell(&mut rt, "sidebar-command-palette");
+        assert!(rt.state.command_palette_open);
+        assert!(!rt.state.shell_ui.left_overlay_open);
+        for (panel, viewport, footer) in [
+            (
+                "command-palette-card",
+                "command-palette-results",
+                "command-palette-footer",
+            ),
+            (
+                "sidebar-search-overlay-card",
+                "search-overlay-results-scroll",
+                "search-overlay-footer",
+            ),
+        ] {
+            let is_command = panel == "command-palette-card";
+            if !is_command {
+                rt.key(KeyEvent {
+                    key: Key::Command('f'),
+                    mods: Mods {
+                        cmd: true,
+                        shift: true,
+                        ..Default::default()
+                    },
+                });
+                settle_shell(&mut rt);
+                assert!(rt.state.shell_ui.search_overlay_open);
+                assert!(!rt.state.command_palette_open);
+            }
+            for (width, height) in [
+                (370.0, 390.0),
+                (320.0, 328.0),
+                (980.0, 740.0),
+                (410.0, 480.0),
+            ] {
+                rt.set_viewport((width, height), 1.5);
+                settle_shell(&mut rt);
+                let card = rt.presented(panel).unwrap().0;
+                let bottom = rt.presented(footer).unwrap().0;
+                assert!(
+                    card[0] >= 12.0 && card[0] + card[2] <= width - 12.0,
+                    "{panel}: {card:?}"
+                );
+                assert!(
+                    card[1] >= 38.0 && card[1] + card[3] <= height - 8.0,
+                    "{panel}: {card:?}"
+                );
+                assert!(
+                    bottom[1] + bottom[3] <= card[1] + card[3] + 0.5,
+                    "{panel}: {bottom:?}"
+                );
+                assert!(rt.presented(viewport).unwrap().0[3] >= 72.0);
+            }
+            for (key, count) in [(Key::Down, 11), (Key::Up, 10)] {
+                for _ in 0..count {
+                    rt.key(KeyEvent::from(key.clone()));
+                    settle_shell(&mut rt);
+                }
+                let expected = if count == 11 { 11 } else { 1 };
+                let row_key = if is_command {
+                    assert_eq!(rt.state.shell_ui.command_palette_selected, expected);
+                    palette::collect_palette_items(&rt.state, "")[expected]
+                        .key
+                        .clone()
+                } else {
+                    assert_eq!(rt.state.shell_ui.search_selected, expected);
+                    overlays::collect_search_overlay_items(&rt.state)[expected]
+                        .key
+                        .clone()
+                };
+                let row = rt.presented(&row_key).unwrap().0;
+                let list = rt.presented(viewport).unwrap().0;
+                assert!(
+                    row[1] >= list[1] - 1.0 && row[1] + row[3] <= list[1] + list[3] + 1.0,
+                    "selected {row_key} at {row:?} should be visible in {list:?}"
+                );
+            }
+        }
+        rt.key(KeyEvent::from(Key::Escape));
+        settle_shell(&mut rt);
+        assert!(!rt.state.shell_ui.search_overlay_open);
+        assert!(!rt.state.shell_ui.search_edit.focused);
+    }
+
+    #[test]
     fn long_usage_breakdowns_scroll_within_the_chat_menu_in_short_windows() {
         use crate::state::{ModelUsageBreakdown, UsageSummary};
         let mut s = AppState::default();

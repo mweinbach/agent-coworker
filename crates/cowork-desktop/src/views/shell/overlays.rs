@@ -15,8 +15,8 @@ use crate::state::{
 };
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    EmptyState, FilledInput, MenuRow, Tone, Trailing, danger_button, dialog_sheet, ghost_button,
-    hairline, menu_section_label, primary_button, secondary_button,
+    EmptyState, FilledInput, MenuRow, Tone, Trailing, danger_button, ghost_button, hairline,
+    menu_section_label, primary_button, secondary_button,
 };
 use crate::views::chat::components::status_badge_for;
 
@@ -542,13 +542,14 @@ fn build_sidebar_search_overlay(
 
     let search_input = FilledInput::new(
         TextInput::new(&s.shell_ui.search_edit)
-            .placeholder("Search chats, projects, and tasks...")
+            .placeholder("Search chats, projects, tasks…")
             .label("Search conversations and workspaces")
             .leading_icon(&icons::SEARCH)
             .clear_button()
             .on_edit(|s: &mut AppState| &mut s.shell_ui.search_edit)
-            .on_change(|s: &mut AppState, _| {
+            .on_change(|s: &mut AppState, tx| {
                 s.shell_ui.search_selected = 0;
+                tx.scroll_to_instant("search-overlay-results-scroll", 0.0, 0.0);
             })
             .on_key(|s: &mut AppState, ev, tx| {
                 let quick_slot = if !ev.mods.alt && !ev.mods.shift {
@@ -561,29 +562,18 @@ fn build_sidebar_search_overlay(
                 if let Some(slot) = quick_slot {
                     let items = collect_search_overlay_items(s);
                     if let Some(item) = items.get(slot) {
-                        s.shell_ui.search_overlay_open = false;
-                        s.shell_ui.search_selected = 0;
+                        super::state::close_search(s);
                         s.dispatch_tx(item.action.clone(), tx);
                         return true;
                     }
                 }
                 match ev.key {
-                    rune::Key::Up => {
-                        s.shell_ui.search_selected = s.shell_ui.search_selected.saturating_sub(1);
-                        true
-                    }
-                    rune::Key::Down => {
-                        let items = collect_search_overlay_items(s);
-                        if !items.is_empty() {
-                            let max_idx = items.len().saturating_sub(1);
-                            s.shell_ui.search_selected =
-                                (s.shell_ui.search_selected + 1).min(max_idx);
-                        }
+                    rune::Key::Up | rune::Key::Down => {
+                        palette::move_highlight(s, matches!(ev.key, rune::Key::Down), tx);
                         true
                     }
                     rune::Key::Escape => {
-                        s.shell_ui.search_overlay_open = false;
-                        s.shell_ui.search_selected = 0;
+                        super::state::close_search(s);
                         true
                     }
                     _ => false,
@@ -594,8 +584,7 @@ fn build_sidebar_search_overlay(
                 let max_idx = items.len().saturating_sub(1);
                 if let Some(item) = items.get(s.shell_ui.search_selected.min(max_idx)) {
                     let act = item.action.clone();
-                    s.shell_ui.search_overlay_open = false;
-                    s.shell_ui.search_selected = 0;
+                    super::state::close_search(s);
                     s.dispatch_tx(act, tx);
                 }
             }),
@@ -616,6 +605,8 @@ fn build_sidebar_search_overlay(
     let mut chips = row()
         .key("search-overlay-workspace-filters")
         .w_full()
+        .min_w(0.0)
+        .scroll_x()
         .px(layout::SPACE_MD)
         .py(layout::SPACE_SM - 2.0)
         .gap(layout::SPACE_XS)
@@ -625,9 +616,10 @@ fn build_sidebar_search_overlay(
                 "All projects".to_owned(),
                 s.shell_ui.search_workspace_filter.is_none(),
             )
-            .on_press_tx(|s: &mut AppState, _| {
+            .on_press_tx(|s: &mut AppState, tx| {
                 s.shell_ui.search_workspace_filter = None;
                 s.shell_ui.search_selected = 0;
+                tx.scroll_to_instant("search-overlay-results-scroll", 0.0, 0.0);
             })
             .build(k),
         );
@@ -637,13 +629,14 @@ fn build_sidebar_search_overlay(
         let active = s.shell_ui.search_workspace_filter.as_deref() == Some(ws.id.as_str());
         chips = chips.child(
             filter_chip(ws.name.clone(), active)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press_tx(move |s: &mut AppState, tx| {
                     if s.shell_ui.search_workspace_filter.as_deref() == Some(wid.as_str()) {
                         s.shell_ui.search_workspace_filter = None;
                     } else {
                         s.shell_ui.search_workspace_filter = Some(wid.clone());
                     }
                     s.shell_ui.search_selected = 0;
+                    tx.scroll_to_instant("search-overlay-results-scroll", 0.0, 0.0);
                 })
                 .build(k),
         );
@@ -676,8 +669,7 @@ fn build_sidebar_search_overlay(
                 // The keyboard selection holds the pressed wash, as an open submenu row does.
                 .active(selected)
                 .on_click_tx(move |s: &mut AppState, tx| {
-                    s.shell_ui.search_overlay_open = false;
-                    s.shell_ui.search_selected = 0;
+                    super::state::close_search(s);
                     s.dispatch_tx(action.clone(), tx);
                 });
             if idx < 9 {
@@ -687,9 +679,10 @@ fn build_sidebar_search_overlay(
         }
     }
 
-    let motion = s.motion_tokens();
     let inner = col()
         .w_full()
+        .min_h(0.0)
+        .shrink()
         .max_h(518.0)
         .child(el().w_full().padding(layout::SPACE_MD).child(search_input))
         .child(hairline(t))
@@ -700,6 +693,8 @@ fn build_sidebar_search_overlay(
                 col()
                     .key("search-overlay-results-scroll")
                     .w_full()
+                    .min_h(0.0)
+                    .shrink()
                     .max_h(330.0)
                     .scroll(ScrollSpec {
                         stick_bottom: false,
@@ -721,10 +716,16 @@ fn build_sidebar_search_overlay(
                 .gap(layout::SPACE_MD)
                 .center_y()
                 .child(
-                    text(format!(
-                        "↑↓ navigate · Enter open · {} quick jump · Esc close",
-                        crate::shortcut_label("Cmd+1-9")
-                    ))
+                    text(if s.shell_ui.viewport_width < helpers::NARROW_BREAKPOINT {
+                        "↑↓ navigate · Enter open".into()
+                    } else {
+                        format!(
+                            "↑↓ navigate · Enter open · {} quick jump · Esc close",
+                            crate::shortcut_label("Cmd+1-9")
+                        )
+                    })
+                    .shrink()
+                    .truncate()
                     .font(t.caption)
                     .color(t.text_faint),
                 )
@@ -733,45 +734,27 @@ fn build_sidebar_search_overlay(
                     ghost_button("Close")
                         .control_size(ControlSize::Small)
                         .on_press_tx(|s: &mut AppState, _| {
-                            s.shell_ui.search_overlay_open = false;
-                            s.shell_ui.search_selected = 0;
+                            super::state::close_search(s);
                         })
                         .build(k),
                 ),
         );
 
-    let card = dialog_sheet(
+    Some(palette::search_sheet(
         k,
         t,
+        col()
+            .key("sidebar-search-overlay-backdrop")
+            .modal(true, |s: &mut AppState| {
+                super::state::close_search(s);
+            }),
         col()
             .key("sidebar-search-overlay-card")
             .role("dialog")
             .label("Search")
-            .w(600.0)
             .max_w(600.0)
-            .max_h(520.0)
-            .continuous_corners()
             .child(inner),
-    )
-    .fill(t.popover_bg)
-    .transition(motion.overlay_card_transition())
-    .motion_intent(motion.overshoot_intent());
-
-    Some(
-        col()
-            .key("sidebar-search-overlay-backdrop")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(t.scrim)
-            .items_center()
-            .pt(72.0)
-            .px(layout::SPACE_LG)
-            .transition(motion.scrim_transition())
-            .modal(true, |s: &mut AppState| {
-                s.shell_ui.search_overlay_open = false;
-                s.shell_ui.search_selected = 0;
-            })
-            .child(card),
-    )
+    ))
 }
 
 /// Headless snapshots only: the delete-chat confirmation for a sample title, so the dialog

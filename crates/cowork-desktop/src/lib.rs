@@ -417,6 +417,9 @@ fn scene_comparison(state: &mut AppState) {
 
 fn seed_vendor_handoff(state: &mut AppState, open: bool) {
     seed_vendor_review(state);
+    state
+        .workspace_socket_by_id
+        .insert("ws-demo".into(), ws::WsConnectionState::Connected);
     let thread_id = "vendor-review";
     state.threads.push(state::ThreadRecord {
         id: thread_id.into(),

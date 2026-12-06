@@ -26,27 +26,39 @@ pub(super) fn render(
         .padding(layout::SPACE_LG)
         .gap(layout::SPACE_MD)
         .child(
-            col()
+            row()
                 .w_full()
-                .gap(layout::SPACE_XS)
-                .child(caption(t, "Agent handoff"))
-                .child(
-                    text(
-                        spec_str(spec, "title")
-                            .unwrap_or("Untitled handoff")
-                            .to_owned(),
-                    )
-                    .font(t.title_sm)
-                    .color(t.text_base)
-                    .role("heading")
-                    .wrap(),
-                )
-                .child(body(
+                .items_center()
+                .gap(layout::SPACE_MD)
+                .child(super::title_icon(
+                    k,
                     t,
-                    spec_str(spec, "summary").unwrap_or("No summary provided."),
-                )),
-        );
-
+                    base::Tone::Accent,
+                    &icons::FILE_TEXT,
+                ))
+                .child(
+                    col()
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(caption(t, "Agent handoff"))
+                        .child(
+                            text(
+                                spec_str(spec, "title")
+                                    .unwrap_or("Untitled handoff")
+                                    .to_owned(),
+                            )
+                            .font(t.title)
+                            .color(t.text_base)
+                            .role("heading")
+                            .wrap_anywhere(),
+                        ),
+                ),
+        )
+        .child(body(
+            t,
+            spec_str(spec, "summary").unwrap_or("No summary provided."),
+        ));
     if let Some(rows) = spec.get("comparison").and_then(Value::as_array)
         && !rows.is_empty()
         && let Some([left, right]) = spec.get("options").and_then(option_names)
@@ -62,11 +74,22 @@ pub(super) fn render(
             })
             .build(k)
             .key(format!("{key}:open-comparison"));
-        return base::content_card(
-            t,
-            card.child(caption(t, &format!("{left} vs. {right} · {n} {unit}")))
-                .child(row().child(open)),
-        );
+        let footer = row()
+            .w_full()
+            .min_w(0.0)
+            .flex_wrap()
+            .items_center()
+            .gap(layout::SPACE_MD)
+            .child(
+                col()
+                    .min_w(166.0)
+                    .grow(1.0)
+                    .gap(2.0)
+                    .child(body(t, &format!("{left} vs. {right}")).font(t.title_sm))
+                    .child(caption(t, &format!("{n} {unit}"))),
+            )
+            .child(open);
+        return base::content_card(t, card.child(base::hairline(t)).child(footer));
     }
 
     if let Some(file) = spec.get("artifact").filter(|v| !v.is_null()) {
@@ -104,11 +127,14 @@ fn caption(t: &ThemeTokens, s: &str) -> El {
     text(s.to_owned())
         .font(t.caption)
         .color(t.text_muted)
-        .wrap()
+        .wrap_anywhere()
 }
 
 fn body(t: &ThemeTokens, s: &str) -> El {
-    text(s.to_owned()).font(t.body).color(t.text_base).wrap()
+    text(s.to_owned())
+        .font(t.body)
+        .color(t.text_base)
+        .wrap_anywhere()
 }
 
 fn section(t: &ThemeTokens, name: &str) -> El {

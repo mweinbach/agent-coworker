@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use rune::{El, ScrollSpec, col, row, text};
+use rune::{El, ScrollSpec, col, icon, row, text};
 use rune_kit::Kit;
 use serde_json::Value;
 
@@ -11,7 +11,7 @@ use super::ComparisonView;
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{self, trace::BACK_CHEVRON};
 use crate::views::chat::genui::{handoff, spec_str};
-use crate::views::chat::visualization;
+use crate::views::chat::{icons, visualization};
 
 pub(crate) fn view(
     k: &Kit,
@@ -21,32 +21,34 @@ pub(crate) fn view(
 ) -> El {
     let spec = detail.spec.as_ref();
     let workspace = detail.workspace_id.as_deref();
+    let intro = section()
+        .child(
+            row()
+                .items_center()
+                .gap(layout::SPACE_SM)
+                .child(
+                    icon(&icons::GRID_2X2, layout::ICON_SM)
+                        .color(t.accent)
+                        .a11y_hidden(),
+                )
+                .child(eyebrow(t, "Agent comparison").color(t.accent)),
+        )
+        .child(
+            text(spec_str(spec, "title").unwrap_or("Comparison").to_owned())
+                .font(t.display)
+                .color(t.text_base)
+                .wrap_anywhere()
+                .selectable(true)
+                .role("heading")
+                .level(1),
+        )
+        .children(spec_str(spec, "summary").map(|summary| body(t, summary).font(t.body_lg)));
     let mut report = col()
         .w_full()
         .min_w(0.0)
         .max_w(layout::TRANSCRIPT_MAX_WIDTH)
         .gap(layout::SPACE_XL)
-        .child(
-            section().child(eyebrow(t, "COMPARISON BRIEF")).child(
-                text(spec_str(spec, "title").unwrap_or("Comparison").to_owned())
-                    .font(t.display)
-                    .color(t.text_base)
-                    .wrap_anywhere()
-                    .selectable(true)
-                    .role("heading")
-                    .level(1),
-            ),
-        );
-
-    if let Some(summary) = spec_str(spec, "summary") {
-        report = report.child(
-            section()
-                .pl(layout::SPACE_LG)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.accent)
-                .child(eyebrow(t, "Agent summary"))
-                .child(body(t, summary).font(t.body_lg)),
-        );
-    }
+        .child(intro);
     if let Some(id) = spec_str(spec, "visualization") {
         report = report.child(visualization::embed(
             t,
@@ -60,10 +62,20 @@ pub(crate) fn view(
     if let Some(question) = spec_str(spec, "question") {
         report = report.child(base::soft_well(
             t,
-            section()
+            row()
+                .w_full()
+                .min_w(0.0)
                 .padding(layout::SPACE_LG)
-                .child(heading(t, "Open question"))
-                .child(body(t, question)),
+                .gap(layout::SPACE_MD)
+                .child(icon(&icons::LIGHTBULB, 19.0).color(t.accent).a11y_hidden())
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(layout::SPACE_XS)
+                        .child(heading(t, "Open question").font(t.title_sm))
+                        .child(body(t, question)),
+                ),
         ));
     }
     if let Some(file) = spec.get("artifact").filter(|v| !v.is_null()) {
@@ -150,16 +162,26 @@ fn body(t: &ThemeTokens, s: impl Into<String>) -> El {
         .selectable(true)
 }
 
-// A zero basis keeps long content from borrowing width from the other option. Always
-// use the same column geometry in the legend and in every pair, even after filtering.
-fn columns(left: El, right: El) -> El {
+// Wrap the pair as one unit so narrow panes put the criterion above both values.
+// A zero basis keeps unlimited text in one option from borrowing width from the other.
+fn columns(criterion: El, left: El, right: El) -> El {
     let cell = |content| col().w(0.0).min_w(0.0).grow(1.0).child(content);
     row()
         .w_full()
         .min_w(0.0)
-        .gap(layout::SPACE_LG)
-        .child(cell(left))
-        .child(cell(right))
+        .flex_wrap()
+        .gap(layout::SPACE_SM)
+        .px(layout::SPACE_LG)
+        .py(layout::SPACE_MD)
+        .child(col().min_w(158.0).grow(0.8).child(criterion))
+        .child(
+            row()
+                .min_w(196.0)
+                .grow(2.0)
+                .gap(layout::SPACE_LG)
+                .child(cell(left))
+                .child(cell(right)),
+        )
 }
 
 fn criteria(k: &Kit, t: &ThemeTokens, detail: &ComparisonView) -> El {
@@ -182,31 +204,20 @@ fn criteria(k: &Kit, t: &ThemeTokens, detail: &ComparisonView) -> El {
         t,
     )
     .key("comparison-filter");
-    let legend = |label: &str, name: &str| {
-        col()
-            .min_w(0.0)
-            .gap(layout::SPACE_XS)
-            .child(eyebrow(t, label))
-            .child(body(t, name).font(t.title_sm))
-    };
-    let mut table = col().w_full().min_w(0.0).child(
-        columns(
-            legend("Option A", options[0]),
-            legend("Option B", options[1]),
-        )
-        .padding(layout::SPACE_LG)
-        .fill(t.fill_soft),
-    );
-    let mut visible = 0;
+    let mut entries = Vec::new();
+    let mut differences = 0;
     for (i, r) in rows.into_iter().flatten().enumerate() {
         let [left, right] = ["left", "right"].map(|key| value_text(r.get(key)));
-        if detail.differences_only && left == right {
+        let differs = left != right;
+        if differs {
+            differences += 1;
+        } else if detail.differences_only {
             continue;
         }
-        visible += 1;
         let cell = |name: &str, value: Option<Cow<'_, str>>| {
             let label = match value {
-                Some(value) => body(t, value),
+                Some(value) if differs => body(t, value),
+                Some(value) => body(t, value).color(t.text_muted),
                 None => body(t, "Not provided").color(t.text_muted),
             };
             col()
@@ -215,22 +226,36 @@ fn criteria(k: &Kit, t: &ThemeTokens, detail: &ComparisonView) -> El {
                 .label(name.to_owned())
                 .child(label)
         };
-        table = table.child(
-            section()
+        let criterion = body(t, spec_str(r, "criterion").unwrap_or("Unnamed criterion"))
+            .font(t.title_sm)
+            .role("heading")
+            .level(3);
+        entries.push(
+            columns(criterion, cell(options[0], left), cell(options[1], right))
                 .key(format!("comparison:criterion:{i}"))
-                .padding(layout::SPACE_LG)
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
-                .child(
-                    body(t, spec_str(r, "criterion").unwrap_or("Unnamed criterion"))
-                        .font(t.label)
-                        .color(t.text_muted)
-                        .role("heading")
-                        .level(3),
-                )
-                .child(columns(cell(options[0], left), cell(options[1], right))),
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted),
         );
     }
-    if visible == 0 {
+    let empty = entries.is_empty();
+    let noun = if differences == 1 {
+        "difference"
+    } else {
+        "differences"
+    };
+    let mut table = col()
+        .w_full()
+        .min_w(0.0)
+        .child(
+            columns(
+                eyebrow(t, &format!("{differences} {noun}")).font(t.body),
+                body(t, options[0]).font(t.title_sm),
+                body(t, options[1]).font(t.title_sm),
+            )
+            .key("comparison-legend")
+            .fill(t.fill_soft),
+        )
+        .children(entries);
+    if empty {
         let message = if rows.is_some_and(|rows| !rows.is_empty()) {
             "No differences in the reported values. Turn off the filter to see all criteria."
         } else {
@@ -247,6 +272,7 @@ fn criteria(k: &Kit, t: &ThemeTokens, detail: &ComparisonView) -> El {
             row()
                 .w_full()
                 .min_w(0.0)
+                .flex_wrap()
                 .items_center()
                 .gap(layout::SPACE_SM)
                 .child(heading(t, "Criteria").grow(1.0).min_w(0.0))
@@ -270,6 +296,60 @@ fn value_text(value: Option<&Value>) -> Option<Cow<'_, str>> {
 mod tests {
     use super::value_text;
     use serde_json::json;
+
+    #[test]
+    fn both_options_stay_aligned_after_filtering_and_when_the_criterion_wraps() {
+        use crate::state::AppState;
+        use rune::{Cx, Env, Runtime};
+
+        let mut state = AppState::default();
+        crate::scene_comparison(&mut state);
+        let mut rt = Runtime::new(
+            state,
+            |s: &AppState, _: &mut Cx<AppState>| {
+                let (kit, t) = crate::theme::build_kit(false, false, false);
+                super::criteria(&kit, &t, s.chat_ui.comparison.as_ref().unwrap())
+            },
+            (760.0, 800.0),
+            Env::new(false, 1.5),
+        );
+        for (width, filtered) in [(760.0, false), (310.0, true), (620.0, true), (280.0, false)] {
+            rt.state
+                .chat_ui
+                .comparison
+                .as_mut()
+                .unwrap()
+                .differences_only = filtered;
+            rt.set_viewport((width, 800.0), 1.5);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let els = rt.elements();
+            let bounds = |value: &str| {
+                els.iter()
+                    .find(|e| !e.exiting && e.text.as_deref() == Some(value))
+                    .unwrap_or_else(|| panic!("missing {value} at width {width}"))
+                    .rect
+            };
+            bounds("3 differences");
+            assert_eq!(
+                els.iter()
+                    .any(|e| !e.exiting && e.text.as_deref() == Some("Crew")),
+                !filtered
+            );
+            let [x, y, w, _] = bounds("$6,500");
+            let [right, y2, rw, _] = bounds("$7,200");
+            assert!(x + w < right && right + rw <= width && y == y2);
+            assert_eq!(bounds("Alder Studio")[0], x);
+            assert_eq!(bounds("Finch Films")[0], right);
+            let [label_x, label_y, label_w, label_h] = bounds("Production fee");
+            if width < 400.0 {
+                assert!(label_y + label_h <= y && label_x == x);
+            } else {
+                assert!(label_x + label_w < x && label_y == y);
+            }
+        }
+    }
 
     #[test]
     fn differences_use_full_labels_without_inferring_units_or_rounding() {

@@ -2,7 +2,7 @@
   "type": "handoff",
   "title": "Two quotes for the event film",
   "summary": "Finch costs $700 more for an earlier first cut and a second round of revisions.",
-  "visualization": "cf0c5555a3806efdbf007d350ff53093eb496d1f3d12d173c788dd4a58d75ac7",
+  "visualization": "e7771d5587d96605e4e19e105ad681f73746c3ace7b5a6002fb44409bf976b2f",
   "artifact": { "path": "Comparison.csv", "label": "Comparison spreadsheet" },
   "options": ["Alder Studio", "Finch Films"],
   "comparison": [

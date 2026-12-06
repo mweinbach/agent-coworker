@@ -72,7 +72,9 @@ cargo build -p cowork-server --bin cowork-server && cargo test -p cowork-desktop
 
 ### UI performance harness
 
-`benches/ui_perf.rs` drives the Main window's real `view`, `poll`, and `on_key` in a headless Rune runtime over a realistic multi-workspace fixture (6 workspaces, 60 threads, two with 400 mixed markdown/code/table/KaTeX/diff items, 12 providers / 84 models, 40 skills, 100-entry explorer, Canvas, Spreadsheet, and Presentation previews). It reports per-step CPU frame time (and optional offscreen GPU render time with `--gpu`), p95/p99/max, frames exceeding 8.33 ms (120 Hz) and 16.67 ms (60 Hz), commits/step, layout nodes, and paint instances across 17 scenarios (`open_thread`, `switch_thread`, `streaming`, `typing`, `scroll`, `settings`, `resize`, `idle`, `streaming_burst`, `sidebar_toggle`, `inspector_toggle`, `resize_breakpoints`, `typing_while_streaming`, `scroll_full_history`, `overlays`, `canvas_and_previews`, `idle_with_bg_activity`).
+`benches/ui_perf.rs` drives the Main window's real `view`, `poll`, and `on_key` in a headless Rune runtime over a realistic multi-workspace fixture (6 workspaces, 60 threads, two with 400 mixed markdown/code/table/KaTeX/diff items, 12 providers / 84 models, 40 skills, 100-entry explorer, Canvas, Spreadsheet, and Presentation previews). It reports per-step CPU frame time (and optional offscreen GPU render time with `--gpu`), p95/p99/max, frames exceeding 8.33 ms (120 Hz) and 16.67 ms (60 Hz), commits/step, layout nodes, and paint instances across 18 scenarios (`open_thread`, `switch_thread`, `streaming`, `typing`, `scroll`, `settings`, `resize`, `idle`, `streaming_burst`, `sidebar_toggle`, `inspector_toggle`, `resize_breakpoints`, `typing_while_streaming`, `scroll_full_history`, `overlays`, `canvas_and_previews`, `idle_with_bg_activity`, `streaming_ui`).
+
+`streaming_ui` sends the release report followed by a long Markdown reply in 150 chunks. It also checks that the cards and decoded chart stay in the message.
 
 ```bash
 cargo bench -p cowork-desktop --bench ui_perf                         # optimized, all scenarios

@@ -1292,8 +1292,31 @@ fn scenario_switch_thread(items: usize, gpu: bool) -> Report {
 
 /// Assistant text streaming into the open long thread: ~6 KB realistic markdown over 150 chunks.
 fn scenario_streaming(items: usize, gpu: bool) -> Report {
+    measure_streaming(items, gpu, false)
+}
+
+/// A completed report stays in the same assistant message while later Markdown streams in.
+fn scenario_streaming_ui(items: usize, gpu: bool) -> Report {
+    measure_streaming(items, gpu, true)
+}
+
+fn measure_streaming(items: usize, gpu: bool, with_report: bool) -> Report {
     let mut samples = Samples::default();
     let (state, temp_dir) = fixture(items);
+    let mut body = build_long_streaming_markdown();
+    if with_report {
+        let report = include_str!("../examples/release-check/Report.md");
+        let id = report
+            .lines()
+            .find_map(|line| line.strip_prefix("[## visualization ")?.strip_suffix(']'))
+            .expect("report should contain a visualization");
+        let relative = cowork_protocol::visualization_path(id).expect("report visualization id");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/release-check");
+        let output = temp_dir.path().join(&relative);
+        std::fs::create_dir_all(output.parent().unwrap()).expect("create visualization directory");
+        std::fs::copy(source.join(relative), output).expect("copy report figure");
+        body = format!("{report}\n\n{body}");
+    }
     let mut h = Harness::new(state, temp_dir, gpu);
     let tid = thread_id(0);
     open_thread(&mut h, &tid);
@@ -1304,7 +1327,6 @@ fn scenario_streaming(items: usize, gpu: bool) -> Report {
         json!({ "threadId": tid, "turnId": "turn-perf" }),
     );
     h.settle();
-    let body = build_long_streaming_markdown();
     let chunks = split_into_chunks(&body, 150);
     assert!(
         chunks.len() >= 140 && body.len() >= 5_500,
@@ -1327,9 +1349,38 @@ fn scenario_streaming(items: usize, gpu: bool) -> Report {
         body.len(),
         "streaming deltas should drain and apply via poll()"
     );
+    if with_report {
+        let elements = h.rt.elements();
+        for label in [
+            "Release checks passed",
+            "P95 latency",
+            "One remaining check",
+        ] {
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| !e.exiting && e.text.as_deref() == Some(label)),
+                "missing UI content: {label}"
+            );
+        }
+        assert!(
+            elements
+                .iter()
+                .any(|e| !e.exiting && e.label.as_deref() == Some("Enlarge visualization")),
+            "the workspace figure should be decoded"
+        );
+    }
     Report {
-        name: "streaming",
-        what: "~6KB markdown delta -> frame (150 chunks)",
+        name: if with_report {
+            "streaming_ui"
+        } else {
+            "streaming"
+        },
+        what: if with_report {
+            "report, chart + markdown delta -> frame (150 chunks)"
+        } else {
+            "~6KB markdown delta -> frame (150 chunks)"
+        },
         nodes: h.rt.stats.layout_nodes,
         instances: h.instances_len(),
         samples,
@@ -2038,6 +2089,7 @@ const SCENARIOS: &[Scenario] = &[
     ("overlays", scenario_overlays),
     ("canvas_and_previews", scenario_canvas_and_previews),
     ("idle_with_bg_activity", scenario_idle_with_bg_activity),
+    ("streaming_ui", scenario_streaming_ui),
 ];
 
 struct ScenarioSummary {

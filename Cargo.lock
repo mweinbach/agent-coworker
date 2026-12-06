@@ -1661,6 +1661,7 @@ dependencies = [
  "notify",
  "pulldown-cmark",
  "reqwest",
+ "roxmltree 0.20.0",
  "rune",
  "rune-kit",
  "rune-notify",

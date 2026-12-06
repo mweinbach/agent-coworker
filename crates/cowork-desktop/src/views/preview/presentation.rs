@@ -75,7 +75,7 @@ type PixelsCacheKey = (UriFingerprint, u32);
 struct CachedDecodedSlide {
     mime: String,
     bytes: Arc<[u8]>,
-    text_overlay: Option<SvgTextOverlay>,
+    text_overlay: Option<Arc<SvgTextOverlay>>,
 }
 
 #[derive(Default)]
@@ -257,9 +257,14 @@ fn decode_data_uri_payload(uri: &str) -> Option<Arc<CachedDecodedSlide>> {
     }
 
     let text_overlay = if mime.eq_ignore_ascii_case("image/svg+xml") {
-        extract_svg_text_overlay(&bytes)
+        extract_svg_text_overlay(&bytes).map(Arc::new)
     } else {
         None
+    };
+    let bytes = if text_overlay.is_some() {
+        svg_backdrop(&bytes).unwrap_or(bytes)
+    } else {
+        bytes
     };
 
     Some(Arc::new(CachedDecodedSlide {
@@ -267,6 +272,43 @@ fn decode_data_uri_payload(uri: &str) -> Option<Arc<CachedDecodedSlide>> {
         bytes: Arc::<[u8]>::from(bytes),
         text_overlay,
     }))
+}
+
+/// Rune paints the labels separately in the native text layer. Exclude only
+/// their character data from the image cache key, so slides using the same
+/// template can share a raster and a GPU upload. Keep styles and geometry intact.
+fn svg_backdrop(bytes: &[u8]) -> Option<Vec<u8>> {
+    // Keep the extra XML work bounded on the UI thread. More elaborate artwork,
+    // invalid XML and unsupported labels still take the original rendering path.
+    if bytes.len() > 256 * 1024 {
+        return None;
+    }
+    let doc = roxmltree::Document::parse_with_options(
+        std::str::from_utf8(bytes).ok()?,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 4096,
+        },
+    )
+    .ok()?;
+    let mut result = Vec::new();
+    let mut start = 0;
+    for node in doc.descendants().filter(|node| node.is_text()) {
+        let Some(parent) = node.parent_element() else {
+            continue;
+        };
+        if !matches!(parent.tag_name().name(), "text" | "tspan") {
+            continue;
+        }
+        let range = node.range();
+        result.extend_from_slice(bytes.get(start..range.start)?);
+        start = range.end;
+    }
+    if start == 0 {
+        return None;
+    }
+    result.extend_from_slice(bytes.get(start..)?);
+    Some(result)
 }
 
 fn decode_percent_encoded_bytes(raw: &str) -> Vec<u8> {
@@ -317,7 +359,7 @@ pub(super) struct SvgTextOverlay {
 #[derive(Clone, Debug, Default)]
 pub(super) struct DecodedSlideVisual {
     pub pixels: Option<Pixels>,
-    pub text_overlay: Option<SvgTextOverlay>,
+    pub text_overlay: Option<Arc<SvgTextOverlay>>,
     pub loading: bool,
 }
 
@@ -1870,6 +1912,32 @@ mod slide_cache_tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn template_slides_share_pixels_but_keep_their_own_text_and_styling() {
+        let state = AppState::default();
+        let slide = |label: &str, color: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180"><style>rect {{fill:{color}}}</style><rect width="320" height="180"/><text x="12" y="32"><tspan>{label}</tspan></text></svg>"#
+            );
+            let uri = format!(
+                "data:image/svg+xml;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(svg)
+            );
+            let visual = decode_slide_visual(&state, &uri, 220.0, false);
+            let pixels = visual.pixels.expect("valid slide raster");
+            let overlay = visual.text_overlay.expect("native slide labels");
+            (pixels.signature(), overlay.lines[0].text.clone())
+        };
+        let (first, first_label) = slide("Cost &amp; time", "red");
+        let (second, second_label) = slide("Résumé", "red");
+        assert_eq!(first, second);
+        assert_eq!(first_label, "Cost & time");
+        assert_eq!(second_label, "Résumé");
+        assert_ne!(first, slide("Résumé", "blue").0);
+        assert!(svg_backdrop(b"<svg><text>bad").is_none());
+        assert!(svg_backdrop(b"<svg><title>keep</title></svg>").is_none());
+    }
 
     #[test]
     fn async_slides_finish_once_and_reuse_both_pixels_and_failures() {

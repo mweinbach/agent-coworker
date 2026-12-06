@@ -31,6 +31,7 @@ minisign-verify = "0.3"
 notify.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 reqwest.workspace = true
+roxmltree = "0.20"
 rune.workspace = true
 rune-kit.workspace = true
 rune-notify.workspace = true

@@ -887,7 +887,7 @@ pub fn render_presentation_preview(
 
     memo("pptx-preview-root", version, || {
         render_presentation_preview_inner(
-            s, preview, data, active_idx, compact, est_w, ready_gen, theme_sig, k, t,
+            s, preview, data, active_idx, compact, est_w, theme_sig, k, t,
         )
     })
 }
@@ -900,7 +900,6 @@ fn render_presentation_preview_inner(
     active_idx: usize,
     compact: bool,
     est_w: f32,
-    ready_gen: u64,
     theme_sig: u64,
     k: &Kit,
     t: &ThemeTokens,
@@ -917,7 +916,7 @@ fn render_presentation_preview_inner(
         .shrink()
         .min_h(0.0)
         .focusable(true)
-        .on_layout_tx(|s: &mut AppState, rect, tx| {
+        .on_layout_tx(move |s: &mut AppState, rect, tx| {
             let width = rect[2];
             if width <= 0.0 {
                 tx.live_only();
@@ -925,6 +924,25 @@ fn render_presentation_preview_inner(
             }
             let before = preview_width(s);
             s.preview_ui.presentation_width = Some(width);
+            // A new strip axis or grid column count changes where the active
+            // slide lives. Reveal it in the incoming layout, even when virtual.
+            if total_slides > 0 && before != width {
+                let selected = s.preview_ui.active_slide.min(total_slides - 1);
+                match s.preview_ui.presentation_layout {
+                    PresentationLayoutMode::Deck if (before < 520.0) != (width < 520.0) => {
+                        tx.scroll_into_view_in(
+                            "pptx-thumb-strip",
+                            format!("pptx-thumb-{selected}"),
+                        );
+                    }
+                    PresentationLayoutMode::Grid
+                        if grid_cols_for_width(before) != grid_cols_for_width(width) =>
+                    {
+                        reveal_grid_slide(tx, selected, grid_cols_for_width(width));
+                    }
+                    _ => {}
+                }
+            }
             // Rebuild only for a layout change or a new raster size bucket.
             let bucket = |w: f32| (w < 520.0, grid_cols_for_width(w), (w / 16.0).round());
             if bucket(before) == bucket(width) {
@@ -970,7 +988,6 @@ fn render_presentation_preview_inner(
                 active_idx,
                 compact,
                 est_w,
-                ready_gen,
                 is_text_only_rendering_mode(data.rendering_mode.as_deref()),
                 theme_sig,
                 k,
@@ -1480,7 +1497,6 @@ fn build_deck_view(
     active_idx: usize,
     compact: bool,
     est_width: f32,
-    ready_gen: u64,
     text_only_deck: bool,
     theme_sig: u64,
     k: &Kit,
@@ -1489,78 +1505,64 @@ fn build_deck_view(
     let total = slides.len();
     let active_slide = &slides[active_idx];
 
+    let tokens = *t;
+    let kit = k.clone();
+    fn thumb_key(_: &AppState, idx: usize) -> Cow<'_, str> {
+        Cow::Owned(format!("pptx-thumb-{idx}"))
+    }
+    let tile = move |s: &AppState, idx: usize| {
+        let Some(pres) = s
+            .active_file_preview
+            .as_ref()
+            .and_then(|p| p.presentation.as_deref())
+        else {
+            return el().key(format!("pptx-thumb-{idx}"));
+        };
+        let Some(slide) = pres.slides.get(idx) else {
+            return el().key(format!("pptx-thumb-{idx}"));
+        };
+        let total = pres.slides.len();
+        build_memoized_thumbnail_tile(
+            s,
+            &kit,
+            slide,
+            idx,
+            total,
+            idx == s.preview_ui.active_slide.min(total - 1),
+            compact,
+            current_slide_ready_gen(),
+            is_text_only_rendering_mode(pres.rendering_mode.as_deref()),
+            theme_sig,
+            &tokens,
+        )
+    };
     let thumb_items = if compact {
-        let mut strip = row()
+        let tiles = row()
+            .key("pptx-thumb-strip-cols")
+            .h_full()
+            .gap(6.0)
+            .center_y()
+            .virtual_cols(total, 112.0, thumb_key, tile)
+            .virtual_overscan(0.75, 0.25);
+        row()
             .key("pptx-thumb-strip")
             .w_full()
             .h(98.0)
             .shrink()
             .px(8.0)
             .py(6.0)
-            .gap(6.0)
-            .center_y()
             .fill(t.sidebar_bg)
-            .scroll_x();
-        for (idx, slide) in slides.iter().enumerate() {
-            strip = strip.child(build_memoized_thumbnail_tile(
-                s,
-                k,
-                slide,
-                idx,
-                total,
-                idx == active_idx,
-                true,
-                ready_gen,
-                text_only_deck,
-                theme_sig,
-                t,
-            ));
-        }
-        strip.scroll_bar_styled(ScrollBarStyle::from_kit(k).horizontal())
+            .scroll_x()
+            .child(tiles)
+            .scroll_bar_styled(ScrollBarStyle::from_kit(k).horizontal())
     } else {
-        let tokens = *t;
-        let kit = k.clone();
         let rows_stack = col()
             .key("pptx-thumb-strip-rows")
             .w_full()
             .padding(8.0)
             .gap(6.0)
             .growth(s.motion_tokens().growth_spec())
-            .virtual_rows(
-                total,
-                108.0,
-                |_: &AppState, idx| Cow::Owned(format!("pptx-thumb-{idx}")),
-                move |s: &AppState, idx| {
-                    let Some(pres) = s
-                        .active_file_preview
-                        .as_ref()
-                        .and_then(|p| p.presentation.as_deref())
-                    else {
-                        return el().key(format!("pptx-thumb-{idx}"));
-                    };
-                    let Some(slide) = pres.slides.get(idx) else {
-                        return el().key(format!("pptx-thumb-{idx}"));
-                    };
-                    let live_total = pres.slides.len();
-                    let live_active = s.preview_ui.active_slide.min(live_total.saturating_sub(1));
-                    let live_text_only =
-                        is_text_only_rendering_mode(pres.rendering_mode.as_deref());
-                    let live_ready_gen = current_slide_ready_gen();
-                    build_memoized_thumbnail_tile(
-                        s,
-                        &kit,
-                        slide,
-                        idx,
-                        live_total,
-                        idx == live_active,
-                        false,
-                        live_ready_gen,
-                        live_text_only,
-                        theme_sig,
-                        &tokens,
-                    )
-                },
-            );
+            .virtual_rows(total, 108.0, thumb_key, tile);
         k.scroll_bar(
             col()
                 .key("pptx-thumb-strip")

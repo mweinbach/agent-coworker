@@ -1351,6 +1351,11 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
             strip_rect[1] + strip_rect[3] <= COMPACT_VIEWPORT.1 + 0.5,
             "compact thumbnail strip must fit inside viewport: {strip_rect:?}"
         );
+        assert!(
+            !els.iter()
+                .any(|e| e.key.as_deref() == Some("pptx-thumb-17")),
+            "the compact strip should not decode distant slides on open"
+        );
 
         rt.update(|_, tx| tx.focus("pptx-preview-root", false));
         rt.key(KeyEvent {
@@ -1383,6 +1388,16 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
             let stage = rt.presented("pptx-slide-stage").unwrap().0;
             assert_eq!(strip[1] > stage[1], size == COMPACT_VIEWPORT);
             assert_eq!(rt.state.preview_ui.active_slide, 17);
+            let selected = rt
+                .presented("pptx-thumb-17")
+                .expect("keep the active slide in view")
+                .0;
+            let axis = usize::from(size == PRES_VIEWPORT);
+            assert!(
+                selected[axis] >= strip[axis] - 0.5
+                    && selected[axis] + selected[axis + 2] <= strip[axis] + strip[axis + 2] + 0.5,
+                "resizing should reveal the selected tile: {selected:?} in {strip:?}"
+            );
         }
     }
 

@@ -40,7 +40,13 @@ impl BuiltinTool for VisualizeTool {
             "type": "object", "additionalProperties": false,
             "properties": {
                 "html": {"type":"string", "minLength":1, "maxLength":MAX_HTML_BYTES,
-                    "description":"Well-formed SVG, optionally wrapped in <figure>. Set width/height (each ≤1600, at most 1.2M pixels) or viewBox. Use shapes, paths, groups, SVG text labels and local gradients. CSS: inline styles or <style> with tag, .class and #id selectors. No browser layout, scripts, images, external resources or URLs. Maximum 64 KiB UTF-8."},
+                    "description":concat!(
+                        "Well-formed SVG, optionally wrapped in <figure>. Set width/height (each ≤1600, at most 1.2M pixels) or viewBox. ",
+                        "Design for a chat column. For example, use 1440×720 with viewBox=\"0 0 720 360\", labels around 14 viewBox units, ",
+                        "a solid background and strong text contrast. Leave margins for edge labels, show units and highlight the key comparison. ",
+                        "Use shapes, paths, groups, SVG text labels and local gradients. Use inline styles or <style> with tag, .class and #id selectors. ",
+                        "No browser layout, scripts, images, external resources or URLs. Maximum 64 KiB UTF-8."
+                    )},
                 "title": {"type":"string", "maxLength":MAX_TITLE_BYTES, "description":"Optional short description of the visualization (up to 256 UTF-8 bytes)."}
             }, "required":["html"]
         })

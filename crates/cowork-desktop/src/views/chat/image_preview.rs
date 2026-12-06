@@ -1,7 +1,7 @@
 //! The viewer retains the exact image that was decoded and checked for this window.
 //! Opening a preview never interprets a caption as a path or reopens the source.
 
-use rune::{Cursor, Cx, El, Image, Tx, el};
+use rune::{Color, Cursor, Cx, El, Image, Tx, el};
 use rune_kit::{ImageZoom, Kit, Preview, image_zoom};
 
 use crate::state::AppState;
@@ -11,6 +11,7 @@ struct Picture {
     image: Image,
     label: String,
     thread: String,
+    backing: Option<Color>,
 }
 
 #[derive(Default)]
@@ -51,11 +52,14 @@ impl ImageViewer {
         let picture = self.picture.as_ref()?;
         let [width, height] = picture.image.size()?;
         let (w, h) = cx.window_size();
-        let image = el()
+        let mut image = el()
             .key("chat-preview-image")
             .role("image")
             .label(picture.label.clone())
             .pixels(picture.image.pixels());
+        if let Some(color) = picture.backing {
+            image = image.fill(color);
+        }
         Some(
             Preview::new(
                 |s: &mut AppState| &mut s.chat_ui.image_viewer.zoom,
@@ -78,6 +82,19 @@ impl ImageViewer {
 
 /// A zoom cursor and a focusable control keep labels at the edges of charts unobstructed.
 pub(super) fn expandable(surface: El, image: &Image, label: &str) -> El {
+    expandable_with_backing(surface, image, label, None)
+}
+
+/// Keep transparent chart regions on the same paper color at every zoom level.
+pub(super) fn expandable_with_backing(
+    mut surface: El,
+    image: &Image,
+    label: &str,
+    backing: Option<Color>,
+) -> El {
+    if let Some(color) = backing {
+        surface = surface.fill(color);
+    }
     let image = image.clone();
     let label = label.to_owned();
     surface
@@ -95,6 +112,7 @@ pub(super) fn expandable(surface: El, image: &Image, label: &str) -> El {
                 image: image.clone(),
                 label: label.clone(),
                 thread,
+                backing,
             });
             tx.focus(image_zoom::KEY, false);
         })
@@ -203,6 +221,7 @@ mod tests {
         click(&mut rt, (x + w / 2.0, y + h / 2.0));
         let picture = rt.state.chat_ui.image_viewer.picture.as_ref().unwrap();
         assert_eq!(picture.label, "Marigold");
+        assert!(picture.backing.is_none());
         assert_eq!(picture.thread, "release-check");
         let close = rt.find("image-preview-close").unwrap();
         click(&mut rt, close);
@@ -215,6 +234,16 @@ mod tests {
         let mut rt = mount(crate::scene_insights, true);
         let origin = figure(&rt);
         click(&mut rt, origin);
+        assert_eq!(
+            rt.state
+                .chat_ui
+                .image_viewer
+                .picture
+                .as_ref()
+                .unwrap()
+                .backing,
+            Some(Color::WHITE)
+        );
         rt.set_viewport((360.0, 420.0), 1.5);
         settle(&mut rt);
         let [x, y, w, h] = rt.presented("chat-preview-image").unwrap().0;

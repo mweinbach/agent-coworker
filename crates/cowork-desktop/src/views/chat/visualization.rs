@@ -9,7 +9,7 @@ use cowork_protocol::{
     VISUALIZATION_MAX_PIXELS, VISUALIZATION_MAX_PNG_BYTES, VISUALIZATION_MAX_SIDE,
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use rune::{El, Image, ImageCache, ImageLimits, col, el, text};
+use rune::{Color, El, Image, ImageCache, ImageLimits, SurfaceFit, col, el, text};
 use sha2::{Digest, Sha256};
 
 use crate::native::file_preview_read::{
@@ -18,7 +18,7 @@ use crate::native::file_preview_read::{
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base;
 
-use super::attachments::{fitted_image, shared_image_cache};
+use super::attachments::shared_image_cache;
 
 pub(super) const MARKER: &str = "[## visualization";
 
@@ -154,7 +154,13 @@ pub(super) fn split(src: &str, streaming: bool) -> Option<Vec<Segment<'_>>> {
 struct CachedPreview {
     path: PathBuf,
     version: FileChangeVersion,
-    image: Option<Image>,
+    chart: Option<Chart>,
+}
+
+#[derive(Clone)]
+struct Chart {
+    image: Image,
+    size: [u32; 2],
 }
 
 thread_local! {
@@ -165,7 +171,17 @@ const LIMITS: ImageLimits = ImageLimits::new()
     .with_max_side(VISUALIZATION_MAX_SIDE)
     .with_max_pixels(VISUALIZATION_MAX_PIXELS as _);
 
-fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Image> {
+// IHDR is the first PNG chunk. Its bounded dimensions let us reserve the final layout while
+// Rune decodes on a worker. The decoder still validates the whole file under the same limits.
+fn chart_size(bytes: &[u8]) -> Option<[u32; 2]> {
+    let header = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")?;
+    let w = u32::from_be_bytes(header.get(..4)?.try_into().ok()?);
+    let h = u32::from_be_bytes(header.get(4..8)?.try_into().ok()?);
+    (w.min(h) > 0 && w.max(h) <= VISUALIZATION_MAX_SIDE && w * h <= VISUALIZATION_MAX_PIXELS)
+        .then_some([w, h])
+}
+
+fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Chart> {
     if !root.is_absolute() {
         return None;
     }
@@ -181,18 +197,19 @@ fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Ima
         if let Some(i) = entries.iter().position(|e| e.path == path) {
             let entry = entries.remove(i).expect("located entry");
             if entry.version == version {
-                let image = entry.image.clone();
+                let chart = entry.chart.clone();
                 entries.push_front(entry);
-                return image;
+                return chart;
             }
         }
-        let image = read_capped_file_preview(&path, VISUALIZATION_MAX_PNG_BYTES, Some(&path))
+        let chart = read_capped_file_preview(&path, VISUALIZATION_MAX_PNG_BYTES, Some(&path))
             .ok()
             .and_then(|file| {
-                (!file.truncated
-                    && file.bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-                    && hex::encode(Sha256::digest(&file.bytes)) == id)
-                    .then(|| cache.load_scaled_with_limits(file.bytes, 800.0, 2.0, LIMITS))
+                let size = chart_size(&file.bytes)?;
+                (!file.truncated && hex::encode(Sha256::digest(&file.bytes)) == id).then(|| Chart {
+                    image: cache.load_scaled_with_limits(file.bytes, 800.0, 2.0, LIMITS),
+                    size,
+                })
             });
         if entries.len() == 12 {
             entries.pop_back();
@@ -200,10 +217,21 @@ fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Ima
         entries.push_front(CachedPreview {
             path,
             version,
-            image: image.clone(),
+            chart: chart.clone(),
         });
-        image
+        chart
     })
+}
+
+fn chart_frame([w, h]: [u32; 2]) -> El {
+    let ratio = w as f32 / h as f32;
+    col()
+        .w_full()
+        .min_w(0.0)
+        .max_w((w as f32).min(800.0).min(600.0 * ratio))
+        .aspect_ratio(ratio)
+        .radius(layout::RADIUS_LG)
+        .clip_rounded(layout::RADIUS_LG)
 }
 
 pub(super) fn embed(
@@ -228,7 +256,7 @@ pub(super) fn embed(
     let Some(root) = workspace_path else {
         return note("Visualization workspace unavailable.");
     };
-    let Some(image) = load(
+    let Some(Chart { image, size }) = load(
         Path::new(root),
         &relative,
         id,
@@ -238,29 +266,31 @@ pub(super) fn embed(
     };
     if !image.is_ready() {
         if cache.is_some() {
-            return note("Loading visualization…").data(image);
+            return chart_frame(size)
+                .role("image")
+                .label("Loading visualization…")
+                .fill(t.fill_soft)
+                .data(image);
         }
         // A headless snapshot has no decode waker.
         let _ = image.wait();
     }
-    let Some([w, h]) = image.size() else {
+    let Some(decoded) = image.size() else {
         return note("Visualization image could not be decoded.").data(image);
     };
-    let width = (w as f32).min(800.0).min(600.0 * w as f32 / h as f32);
-    let picture = fitted_image(
-        el().role("image").label("Visualization"),
-        &image,
-        width,
-        600.0,
+    let frame = chart_frame(decoded).child(
+        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .role("image")
+            .label("Visualization")
+            .pixels_fit(image.pixels(), SurfaceFit::Fit),
     );
-    let frame = col()
-        .w_full()
-        .max_w(width)
-        .min_w(0.0)
-        .radius(layout::RADIUS_LG)
-        .clip_rounded(layout::RADIUS_LG)
-        .child(picture);
-    super::image_preview::expandable(frame, &image, "visualization")
+    // SVG labels default to black on a transparent canvas. The export stays untouched.
+    super::image_preview::expandable_with_backing(
+        frame,
+        &image,
+        "visualization",
+        Some(Color::WHITE),
+    )
 }
 
 #[cfg(test)]
@@ -270,6 +300,78 @@ mod tests {
     use rune::{Cx, Env, Runtime, col};
 
     const ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn pending_chart_geometry_is_bounded_to_valid_png_headers() {
+        let header = |w: u32, h: u32| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            bytes.extend(w.to_be_bytes());
+            bytes.extend(h.to_be_bytes());
+            bytes
+        };
+        let valid = header(1600, 750);
+        assert_eq!(chart_size(&valid), Some([1600, 750]));
+        for end in 0..valid.len() {
+            assert_eq!(chart_size(&valid[..end]), None);
+        }
+        for (w, h) in [(0, 200), (1, 1601), (1600, 751), (u32::MAX, u32::MAX)] {
+            assert_eq!(chart_size(&header(w, h)), None);
+        }
+    }
+
+    #[test]
+    fn transparent_chart_keeps_its_slot_and_black_ink_on_white_in_dark_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("source.png");
+        let mut rgba = vec![0u8; 400 * 200 * 4];
+        for row in rgba.chunks_exact_mut(400 * 4) {
+            for pixel in row[..200 * 4].chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+        }
+        rune::render::write_png(&file, 400, 200, &rgba).unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        let size = chart_size(&bytes).unwrap();
+        let id = hex::encode(Sha256::digest(&bytes));
+        std::fs::create_dir(tmp.path().join("visualizations")).unwrap();
+        let path = tmp
+            .path()
+            .join(cowork_protocol::visualization_path(&id).unwrap());
+        std::fs::rename(file, &path).unwrap();
+        let mut rt = Runtime::new(
+            (id, tmp.path().to_string_lossy().into_owned(), size),
+            |s: &(String, String, [u32; 2]), _| {
+                let (_, t) = crate::theme::build_kit(true, false, false);
+                col()
+                    .w_full()
+                    .child(chart_frame(s.2).key("pending"))
+                    .child(embed(&t, &s.0, Some(&s.1), None).key("chart"))
+            },
+            (300.0, 650.0),
+            Env::new(true, 1.0),
+        );
+        for width in [300., 840.] {
+            rt.set_viewport((width, 650.0), 1.0);
+            rt.frame(0.0);
+            let pending = rt.presented("pending").unwrap().0;
+            let decoded = rt.presented("chart").unwrap().0;
+            assert_eq!(&pending[2..], &decoded[2..]);
+            assert_eq!(decoded[2], width.min(400.0));
+            assert_eq!(decoded[2], decoded[3] * 2.0);
+        }
+        let (w, h, pixels) = rt
+            .capture_subtree_pixels("chart")
+            .unwrap()
+            .to_rgba()
+            .unwrap();
+        let sample = |x: u32| {
+            let i = ((h / 2 * w + x) * 4) as usize;
+            &pixels[i..i + 4]
+        };
+        assert_eq!(sample(w / 4), &[0, 0, 0, 255]);
+        assert_eq!(sample(w * 3 / 4), &[255; 4]);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
 
     #[test]
     fn references_split_prose_in_order_without_touching_literal_examples() {

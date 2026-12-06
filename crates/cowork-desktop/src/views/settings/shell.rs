@@ -278,7 +278,7 @@ pub fn settings_layout(
 ) -> SettingsLayout {
     let include_dev = !s.is_packaged;
     let groups = settings_groups(include_dev);
-    settings_layout_with_groups(s, k, t, active_page, include_dev, &groups, content)
+    settings_layout_with_groups(s, k, t, active_page, include_dev, &groups, content, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,8 +290,20 @@ pub(crate) fn settings_layout_with_groups(
     include_dev: bool,
     groups: &[SettingsNavGroup],
     content: PageContent,
+    title_on_page: bool,
 ) -> SettingsLayout {
-    let mut intro = col().w_full().max_w(1040.0).gap(layout::SPACE_XS).child(
+    let mut intro = col().w_full().max_w(1040.0).gap(layout::SPACE_XS);
+    if title_on_page {
+        intro = intro.child(
+            text(active_page.title())
+                .key("settings-page-title")
+                .role("heading")
+                .font(t.title_sm)
+                .color(t.text_base)
+                .wrap(),
+        );
+    }
+    intro = intro.child(
         text(active_page.description())
             .font(t.body)
             .color(t.text_muted)
@@ -312,7 +324,7 @@ pub(crate) fn settings_layout_with_groups(
     // wrap them when the window caption would otherwise cover the page title.
     let mut header_actions = content.header_actions;
     let mut workspace_badge = active_workspace_banner_label(s);
-    if s.shell_ui.viewport_width < crate::views::shell::helpers::COMPACT_BREAKPOINT {
+    if s.shell_ui.layout_width() < crate::views::shell::helpers::COMPACT_BREAKPOINT {
         if let Some(workspace) = workspace_badge.take() {
             intro = intro.child(
                 text(workspace)

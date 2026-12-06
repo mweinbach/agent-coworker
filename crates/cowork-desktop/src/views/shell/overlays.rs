@@ -719,7 +719,7 @@ fn build_sidebar_search_overlay(
                 .gap(layout::SPACE_MD)
                 .center_y()
                 .child(
-                    text(if s.shell_ui.viewport_width < helpers::NARROW_BREAKPOINT {
+                    text(if s.shell_ui.layout_width() < helpers::NARROW_BREAKPOINT {
                         "↑↓ navigate · Enter open".into()
                     } else {
                         format!(

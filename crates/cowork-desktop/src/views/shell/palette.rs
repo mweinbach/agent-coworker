@@ -156,7 +156,7 @@ pub fn build_command_palette(
         .command_palette_selected
         .min(items.len().saturating_sub(1));
 
-    let placeholder = if s.shell_ui.viewport_width < super::helpers::NARROW_BREAKPOINT {
+    let placeholder = if s.shell_ui.layout_width() < super::helpers::NARROW_BREAKPOINT {
         "Search or run…"
     } else {
         "Search chats, projects, commands, or settings…"

@@ -105,6 +105,8 @@ impl PaneAnimDeadline {
 /// accurate on every commit (not only viewport resizes that fire `root.on_layout_tx`).
 #[derive(Clone, Debug)]
 pub struct ShellRenderMirror {
+    /// Live width exposed to builders and input until the root layout callback runs.
+    pub(super) pending_width: Cell<Option<f32>>,
     pub last_route_view: Cell<Option<ViewId>>,
     pub sidebar_last_rendered_open: Cell<bool>,
     pub inspector_last_rendered_open: Cell<bool>,
@@ -118,6 +120,7 @@ pub struct ShellRenderMirror {
 impl Default for ShellRenderMirror {
     fn default() -> Self {
         Self {
+            pending_width: Cell::new(None),
             last_route_view: Cell::new(None),
             sidebar_last_rendered_open: Cell::new(true),
             inspector_last_rendered_open: Cell::new(false),
@@ -140,6 +143,7 @@ pub enum ThreadMenuPanel {
 /// Ephemeral UI state owned by `views/shell` (wired onto `AppState` when Step 2 integrates it).
 #[derive(Clone)]
 pub struct ShellUiState {
+    /// Last committed width for event handling and detecting breakpoint crossings.
     pub viewport_width: f32,
     /// Thread usage, plus navigation and window actions when the title bar is crowded.
     pub toolbar_popover_open: bool,
@@ -195,6 +199,14 @@ pub struct ShellUiState {
 }
 
 impl ShellUiState {
+    /// The first render and live resizes can precede the root layout callback.
+    pub(crate) fn layout_width(&self) -> f32 {
+        self.render_mirror
+            .pending_width
+            .get()
+            .unwrap_or(self.viewport_width)
+    }
+
     pub fn reset_onboarding_transient(&mut self) {
         self.onboarding_step = 0;
         self.onboarding_confirm_discard = false;
@@ -271,7 +283,7 @@ impl Default for ShellUiState {
 
 /// True when the active right rail renders as an overlay drawer.
 pub(crate) fn right_rail_uses_overlay(s: &AppState) -> bool {
-    s.shell_ui.viewport_width < super::helpers::NARROW_BREAKPOINT
+    s.shell_ui.layout_width() < super::helpers::NARROW_BREAKPOINT
 }
 
 /// True when the narrow right overlay drawer should be visible.
@@ -420,7 +432,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.shell_ui.menu_bar.is_active() || s.shell_ui.menu_bar.temp_revealed {
             super::menu_bar::dismiss_menu_bar(s, tx, false);
         }
-        if s.shell_ui.viewport_width < super::helpers::NARROW_BREAKPOINT {
+        if s.shell_ui.layout_width() < super::helpers::NARROW_BREAKPOINT {
             if s.route().view == ViewId::Settings {
                 s.settings_ui.mobile_nav_open = !s.settings_ui.mobile_nav_open;
                 if s.settings_ui.mobile_nav_open {

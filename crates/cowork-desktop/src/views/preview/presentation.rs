@@ -789,8 +789,8 @@ fn preview_width(s: &AppState) -> f32 {
     }
     // Before the first layout, approximate the split. The pane itself then measures
     // the space left by the rails, window chrome and any active maximize preference.
-    let vp_w = if s.shell_ui.viewport_width > 0.0 {
-        s.shell_ui.viewport_width
+    let vp_w = if s.shell_ui.layout_width() > 0.0 {
+        s.shell_ui.layout_width()
     } else {
         1280.0
     };

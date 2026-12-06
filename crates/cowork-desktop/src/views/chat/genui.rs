@@ -17,14 +17,13 @@
 pub(crate) mod handoff;
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
-use rune::{Color, El, ImageCache, col, el, icon, row, text};
+use rune::{El, ImageCache, col, el, icon, row, text};
 use rune_kit::Kit;
 use serde_json::Value;
 
 use crate::theme::{ThemeTokens, layout};
-use crate::views::base;
+use crate::views::base::{self, Tone};
 
 use super::attachments::{decode_image_from_uri, fitted_image, image_placeholder};
 use super::icons;
@@ -172,334 +171,454 @@ pub(crate) fn spec_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn accent_color(t: &ThemeTokens, name: Option<&str>) -> Color {
-    match name.map(|s| s.to_ascii_lowercase()) {
-        Some(ref n) if n == "danger" || n == "error" || n == "red" => t.danger,
-        Some(ref n) if n == "success" || n == "green" => t.success,
-        Some(ref n) if n == "warning" || n == "yellow" || n == "amber" => t.warning,
-        Some(ref n) if n == "info" || n == "blue" => t.info,
-        _ => t.accent,
+fn tone_for(name: Option<&str>) -> Tone {
+    match name.unwrap_or_default().to_ascii_lowercase().as_str() {
+        "danger" | "error" | "red" => Tone::Danger,
+        "success" | "green" => Tone::Success,
+        "warning" | "warn" | "yellow" | "amber" => Tone::Warning,
+        "info" | "blue" => Tone::Info,
+        _ => Tone::Accent,
     }
 }
 
-/// Renders the decoded picture for a `src` at a natural width capped to the column,
-/// or an explanatory placeholder when the source cannot decode.
-fn genui_image(
-    src: &str,
-    alt: Option<&str>,
-    workspace_path: Option<&str>,
-    external_cache: Option<&ImageCache>,
+fn tone_icon(tone: Tone) -> &'static rune::Icon {
+    match tone {
+        Tone::Danger => &icons::SHIELD_ALERT,
+        Tone::Success => &icons::CHECK_CIRCLE,
+        Tone::Warning => &icons::ALERT,
+        Tone::Info => &icons::INFO,
+        _ => &icons::SPARKLES,
+    }
+}
+
+fn title_icon(k: &Kit, t: &ThemeTokens, tone: Tone, glyph: &'static rune::Icon) -> El {
+    el().size(34.0, 34.0)
+        .radius(layout::RADIUS_MD)
+        .fill(tone.fill(k, t))
+        .items_center()
+        .justify_center()
+        .child(icon(glyph, 19.0).color(tone.ink(t)).a11y_hidden())
+}
+
+fn image_cell(
     t: &ThemeTokens,
+    entry: &Value,
+    root: Option<&str>,
+    cache: Option<&ImageCache>,
     max_h: f32,
 ) -> El {
-    let image = decode_image_from_uri(src, workspace_path, external_cache);
-    if let Some(img) = &image
+    let alt = spec_str(entry, "alt");
+    let caption = spec_str(entry, "caption").or(alt);
+    let label = alt.or(caption);
+    let image = spec_str(entry, "src").and_then(|src| decode_image_from_uri(src, root, cache));
+    let frame = if let Some(img) = &image
         && img.size().is_some()
     {
-        return fitted_image(
-            el().role("image").label(alt.unwrap_or("Image")),
+        let picture = fitted_image(
+            el().role("image").label(label.unwrap_or("Image")),
             img,
             layout::TRANSCRIPT_MAX_WIDTH,
             max_h,
-        )
-        .radius(layout::RADIUS_BASE)
-        .clip_rounded(layout::RADIUS_BASE);
-    }
-    image_placeholder(t, image, alt)
-}
-
-fn captioned(frame: El, caption: Option<&str>, t: &ThemeTokens) -> El {
-    match caption {
-        Some(cap) => col().w_full().gap(4.0).child(frame).child(
-            text(cap.to_string())
-                .font(t.caption)
+        );
+        col()
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .justify_center()
+            .fill(t.fill_soft)
+            .radius(layout::RADIUS_LG)
+            .clip_rounded(layout::RADIUS_LG)
+            .child(picture)
+    } else {
+        image_placeholder(t, image, label)
+    };
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(frame)
+        .children(caption.map(|cap| {
+            text(cap.to_owned())
+                .font(t.ui_small)
                 .color(t.text_muted)
-                .wrap(),
-        ),
-        None => frame,
-    }
+                .wrap_anywhere()
+        }))
 }
 
-/// Renders one parsed `ui` spec into native elements.
-///
-/// `render_md` renders a Markdown body segment with the surrounding pipeline (used for card
-/// and callout bodies) and receives a key prefix so nested content keeps stable keys.
-#[allow(clippy::too_many_arguments)]
-pub fn render_ui_spec(
+fn card(
     k: &Kit,
     t: &ThemeTokens,
     spec: &Value,
-    key_prefix: &str,
-    streaming: bool,
-    reduce_motion: bool,
-    workspace_id: Option<&str>,
-    workspace_path: Option<&str>,
-    external_cache: Option<Arc<ImageCache>>,
+    key: &str,
     render_md: &dyn Fn(&str, &str) -> El,
 ) -> El {
-    let kind = spec_str(spec, "type").unwrap_or("").to_ascii_lowercase();
-    let _ = (streaming, reduce_motion);
-    match kind.as_str() {
-        "handoff" => handoff::render(k, t, spec, key_prefix, workspace_id),
-        "image" => {
-            let src = spec_str(spec, "src").unwrap_or("");
-            let alt = spec_str(spec, "alt");
-            let caption = spec_str(spec, "caption").or(alt);
-            let frame = genui_image(
-                src,
-                alt,
-                workspace_path,
-                external_cache.as_deref(),
-                t,
-                480.0,
-            );
+    let title = spec_str(spec, "title");
+    let subtitle = spec_str(spec, "subtitle");
+    let body = spec_str(spec, "body");
+    if title.is_none() && subtitle.is_none() && body.is_none() {
+        return ui_note(t, key, "This card has no content.");
+    }
+
+    let mut content = col().key(format!("{key}:ui-card")).w_full().min_w(0.0);
+    if title.is_some() || subtitle.is_some() {
+        let tone = tone_for(spec_str(spec, "accent"));
+        let labels = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .children(title.map(|s| {
+                text(s.to_owned())
+                    .role("heading")
+                    .font(t.title)
+                    .color(t.text_base)
+                    .wrap_anywhere()
+            }))
+            .children(subtitle.map(|s| {
+                text(s.to_owned())
+                    .font(t.ui_small)
+                    .color(t.text_muted)
+                    .wrap_anywhere()
+            }));
+        content = content.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(layout::SPACE_MD)
+                .px(layout::SPACE_LG)
+                .py(layout::SPACE_MD)
+                .child(title_icon(k, t, tone, tone_icon(tone)))
+                .child(labels),
+        );
+        if body.is_some() {
+            content = content.child(base::hairline(t));
+        }
+    }
+    if let Some(body) = body {
+        content = content.child(
             col()
-                .key(format!("{key_prefix}:ui-image"))
                 .w_full()
-                .child(captioned(frame, caption, t))
-        }
-        "gallery" => {
-            let images = spec
-                .get("images")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if images.is_empty() {
-                return ui_note(t, key_prefix, "gallery", "gallery has no images");
-            }
-            let cols = match images.len() {
-                1 => 1,
-                2 => 2,
-                3 => 3,
-                _ => 2,
-            };
-            let cell_h = if cols == 1 { 420.0 } else { 220.0 };
-            let mut grid = col()
-                .key(format!("{key_prefix}:ui-gallery"))
-                .w_full()
-                .gap(10.0);
-            let mut idx = 0usize;
-            while idx < images.len() {
-                let mut row_el = row().w_full().gap(10.0);
-                for col_idx in 0..cols {
-                    if let Some(entry) = images.get(idx + col_idx) {
-                        let src = entry.get("src").and_then(Value::as_str).unwrap_or("");
-                        let alt = entry
-                            .get("alt")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let caption = entry
-                            .get("caption")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .or(alt);
-                        let img = genui_image(
-                            src,
-                            alt,
-                            workspace_path,
-                            external_cache.as_deref(),
-                            t,
-                            cell_h,
-                        );
-                        row_el = row_el
-                            .child(col().grow(1.0).min_w(0.0).child(captioned(img, caption, t)));
-                    }
-                }
-                grid = grid.child(row_el);
-                idx += cols;
-            }
-            grid
-        }
-        "card" => {
-            let title = spec_str(spec, "title").unwrap_or("");
-            let subtitle = spec_str(spec, "subtitle");
-            let body = spec_str(spec, "body").unwrap_or("");
-            let accent = accent_color(t, spec_str(spec, "accent"));
-            let mut content = col().w_full().gap(6.0).px(14.0).py(12.0);
-            if !title.is_empty() {
-                content = content.child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(8.0)
-                        .child(el().size(8.0, 8.0).radius(4.0).fill(accent).a11y_hidden())
-                        .child(
-                            text(title.to_string())
-                                .font(t.title_sm)
-                                .color(t.text_base)
-                                .wrap(),
-                        ),
-                );
-            }
-            if let Some(sub) = subtitle {
-                content = content.child(
-                    text(sub.to_string())
-                        .font(t.caption)
-                        .color(t.text_muted)
-                        .wrap(),
-                );
-            }
-            if !body.is_empty() {
-                content = content.child(render_md(body, &format!("{key_prefix}:card-body")));
-            }
-            base::content_card(
-                t,
-                col()
-                    .key(format!("{key_prefix}:ui-card"))
-                    .w_full()
-                    .child(content),
-            )
-        }
-        "stats" => {
-            let items = spec
-                .get("items")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if items.is_empty() {
-                return ui_note(t, key_prefix, "stats", "stats has no items");
-            }
-            let mut cells = row().w_full().flex_wrap().gap(10.0);
-            for item in items {
-                let label = item
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let value = item
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let hint = item
-                    .get("hint")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let mut cell = col()
-                    .grow(1.0)
-                    .min_w(110.0)
-                    .gap(2.0)
-                    .px(layout::SPACE_LG)
-                    .py(layout::SPACE_MD)
-                    .child(
-                        text(value.to_string())
-                            .font(t.title_sm)
-                            .color(t.text_base)
-                            .wrap(),
-                    )
-                    .child(
-                        text(label.to_string())
-                            .font(t.caption)
-                            .color(t.text_muted)
-                            .wrap(),
-                    );
-                if let Some(hint) = hint {
-                    cell = cell.child(
-                        text(hint.to_string())
-                            .font(t.caption)
-                            .color(t.text_faint)
-                            .wrap(),
-                    );
-                }
-                cells = cells.child(base::content_card(t, cell));
-            }
-            col()
-                .key(format!("{key_prefix}:ui-stats"))
-                .w_full()
-                .child(cells)
-        }
-        "callout" => {
-            let kind = spec_str(spec, "kind")
-                .unwrap_or("info")
-                .to_ascii_lowercase();
-            let (tone, glyph) = match kind.as_str() {
-                "success" => (t.success, &icons::CHECK_CIRCLE),
-                "warning" | "warn" => (t.warning, &icons::ALERT),
-                "error" | "danger" => (t.danger, &icons::SHIELD_ALERT),
-                "tip" | "idea" => (t.accent, &icons::LIGHTBULB),
-                _ => (t.info, &icons::SPARKLES),
-            };
-            let title = spec_str(spec, "title");
-            let body = spec_str(spec, "body").unwrap_or("");
-            let mut content = col().w_full().gap(4.0).shrink();
-            if let Some(title) = title {
-                content = content.child(
-                    // Same type as a card title: at least the body's size, so the heading does
-                    // not read smaller than the text under it.
-                    text(title.to_string())
-                        .font(t.title_sm)
-                        .color(t.text_base)
-                        .wrap(),
-                );
-            }
-            if !body.is_empty() {
-                content = content.child(render_md(body, &format!("{key_prefix}:callout-body")));
-            }
-            base::content_card(
-                t,
-                col()
-                    .key(format!("{key_prefix}:ui-callout"))
-                    .w_full()
-                    .child(
-                        row()
-                            .w_full()
-                            .items_start()
-                            .gap(layout::ROW_GAP)
-                            .px(layout::SPACE_LG)
-                            .py(layout::SPACE_MD)
-                            .child(icon(glyph, layout::ICON_SM).color(tone).mt(2.0))
-                            .child(content),
-                    ),
-            )
-        }
-        _ => ui_note(t, key_prefix, &kind, "unsupported ui element type"),
+                .px(layout::SPACE_LG)
+                .py(layout::SPACE_MD)
+                .child(render_md(body, &format!("{key}:card-body"))),
+        );
+    }
+    base::content_card(t, content)
+}
+
+fn metric_value(item: &Value) -> Option<String> {
+    match item.get("value")? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(v) if !v.trim().is_empty() => Some(v.trim().to_owned()),
+        _ => None,
     }
 }
 
-fn ui_note(t: &ThemeTokens, key_prefix: &str, kind: &str, note: &str) -> El {
+fn stats(t: &ThemeTokens, spec: &Value, key: &str) -> El {
+    let mut cells = row()
+        .key(format!("{key}:ui-stats"))
+        .w_full()
+        .flex_wrap()
+        .gap(layout::SPACE_SM);
+    let mut any = false;
+    for (index, item) in spec
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let label = spec_str(item, "label");
+        let value = metric_value(item);
+        if value.is_none() && label.is_none() {
+            continue;
+        }
+        any = true;
+        let value = value.unwrap_or_else(|| "—".to_string());
+        let number_style = if value.chars().count() > 12 {
+            t.title
+        } else {
+            rune::TextStyle::new(24.0, 550.0).lh(30.0)
+        };
+        cells = cells.child(
+            col()
+                .key(format!("{key}:metric:{index}"))
+                .grow(1.0)
+                .min_w(138.0)
+                .gap(3.0)
+                .px(layout::SPACE_LG)
+                .py(layout::SPACE_MD)
+                .radius(layout::RADIUS_LG)
+                .fill(t.fill_soft)
+                .children(label.map(|s| {
+                    text(s.to_owned())
+                        .font(t.label)
+                        .color(t.text_muted)
+                        .wrap_anywhere()
+                }))
+                .child(
+                    text(value)
+                        .key("value")
+                        .font(number_style)
+                        .color(t.text_base)
+                        .wrap_anywhere(),
+                )
+                .children(spec_str(item, "hint").map(|s| {
+                    text(s.to_owned())
+                        .font(t.caption)
+                        .color(t.text_muted)
+                        .wrap_anywhere()
+                })),
+        );
+    }
+    if any {
+        cells
+    } else {
+        ui_note(t, key, "No metrics to display.")
+    }
+}
+
+fn callout(
+    k: &Kit,
+    t: &ThemeTokens,
+    spec: &Value,
+    key: &str,
+    render_md: &dyn Fn(&str, &str) -> El,
+) -> El {
+    let kind = spec_str(spec, "kind").unwrap_or("info");
+    let tone = tone_for(Some(kind));
+    let glyph = if kind.eq_ignore_ascii_case("tip") || kind.eq_ignore_ascii_case("idea") {
+        &icons::LIGHTBULB
+    } else {
+        tone_icon(tone)
+    };
+    let title = spec_str(spec, "title");
+    let body = spec_str(spec, "body");
+    if title.is_none() && body.is_none() {
+        return ui_note(t, key, "This callout has no content.");
+    }
+    let labels = col()
+        .min_w(0.0)
+        .grow(1.0)
+        .gap(layout::SPACE_XS)
+        .children(title.map(|s| {
+            text(s.to_owned())
+                .role("heading")
+                .font(t.title_sm)
+                .color(t.text_base)
+                .wrap_anywhere()
+        }))
+        .children(body.map(|md| render_md(md, &format!("{key}:callout-body"))));
     row()
-        .key(format!("{key_prefix}:ui-note"))
+        .key(format!("{key}:ui-callout"))
+        .w_full()
+        .items_start()
+        .gap(layout::ROW_GAP)
+        .px(layout::SPACE_LG)
+        .py(layout::SPACE_MD)
+        .radius(layout::RADIUS_LG)
+        .fill(k.alpha(tone.ink(t), if t.dark { 0.115 } else { 0.075 }))
+        .border(1.0, k.alpha(tone.ink(t), 0.18))
+        .child(
+            icon(glyph, layout::ROW_ICON)
+                .color(tone.ink(t))
+                .mt(1.0)
+                .a11y_hidden(),
+        )
+        .child(labels)
+}
+
+/// Render a complete JSON element. The Markdown callback controls the recursion limit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_ui_spec(
+    k: &Kit,
+    t: &ThemeTokens,
+    spec: &Value,
+    key: &str,
+    workspace_id: Option<&str>,
+    workspace_path: Option<&str>,
+    cache: Option<&ImageCache>,
+    render_md: &dyn Fn(&str, &str) -> El,
+) -> El {
+    let kind = spec_str(spec, "type").unwrap_or("").to_ascii_lowercase();
+    match kind.as_str() {
+        "handoff" => handoff::render(k, t, spec, key, workspace_id),
+        "image" => image_cell(t, spec, workspace_path, cache, 480.0).key(format!("{key}:ui-image")),
+        "gallery" => {
+            let Some(images) = spec
+                .get("images")
+                .and_then(Value::as_array)
+                .filter(|v| !v.is_empty())
+            else {
+                return ui_note(t, key, "No images in this gallery.");
+            };
+            // Let the actual transcript width decide when to wrap. The same message can
+            // be mounted in a popout, a wide split view, or a narrow inspector.
+            let width = if images.len() == 3 { 174.0 } else { 224.0 };
+            let max_h = if images.len() == 1 { 420.0 } else { 240.0 };
+            el().key(format!("{key}:ui-gallery"))
+                .w_full()
+                .auto_fit_columns(width)
+                .gap(layout::SPACE_MD)
+                .children(images.iter().enumerate().map(|(i, entry)| {
+                    image_cell(t, entry, workspace_path, cache, max_h)
+                        .key(format!("{key}:gallery:{i}"))
+                        .justify_between()
+                }))
+        }
+        "card" => card(k, t, spec, key, render_md),
+        "stats" => stats(t, spec, key),
+        "callout" => callout(k, t, spec, key, render_md),
+        _ => ui_note(t, key, "This type of content isn’t supported."),
+    }
+}
+
+fn ui_note(t: &ThemeTokens, key: &str, note: &str) -> El {
+    row()
+        .key(format!("{key}:ui-note"))
         .w_full()
         .items_center()
-        .gap(8.0)
-        .padding(layout::ROW_PX)
+        .gap(layout::SPACE_SM)
+        .padding(layout::SPACE_MD)
         .radius(layout::RADIUS_MD)
         .fill(t.fill_soft)
         .child(icon(&icons::ALERT, layout::ICON_SM).color(t.warning))
         .child(
-            text(format!("UI element ({kind}): {note}"))
-                .font(t.caption)
+            text(note.to_owned())
+                .font(t.ui_small)
                 .color(t.text_muted)
-                .wrap(),
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere(),
         )
 }
 
-/// Streaming placeholder while a `ui` block's JSON is still arriving.
-pub fn render_ui_pending(k: &Kit, t: &ThemeTokens, key_prefix: &str) -> El {
-    let _ = k;
+pub(super) fn render_ui_pending(t: &ThemeTokens, key: &str) -> El {
     row()
-        .key(format!("{key_prefix}:ui-building"))
+        .key(format!("{key}:ui-building"))
         .w_full()
         .items_center()
-        .gap(8.0)
+        .gap(layout::SPACE_SM)
         .padding(layout::SPACE_MD)
-        .radius(layout::RADIUS_BASE)
+        .radius(layout::RADIUS_LG)
         .fill(t.fill_soft)
-        .child(icon(&icons::SPARKLES, layout::ICON_SM).color(t.text_muted))
-        .child(text("Building UI…").font(t.caption).color(t.text_muted))
+        .child(icon(&icons::SPARKLES, layout::ICON_SM).color(t.accent))
+        .child(
+            text("Preparing preview…")
+                .font(t.ui_small)
+                .color(t.text_muted),
+        )
 }
 
-/// Parse-error fallback once a `ui` block is complete but invalid.
-pub fn render_ui_invalid(t: &ThemeTokens, key_prefix: &str, err: &str) -> El {
-    ui_note(t, key_prefix, "invalid", err)
+pub(super) fn render_ui_invalid(t: &ThemeTokens, key: &str, err: &serde_json::Error) -> El {
+    ui_note(t, key, "Couldn’t display this preview.").help(format!(
+        "Invalid UI data at line {}, column {}.",
+        err.line(),
+        err.column()
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Cx, Env, Runtime};
+    use serde_json::json;
+
+    fn render(spec: Value, width: f32) -> Runtime<Value> {
+        let mut rt = Runtime::new(
+            spec,
+            |spec, _: &mut Cx<Value>| {
+                let (k, t) = crate::theme::build_kit(false, false, false);
+                col().w_full().child(render_ui_spec(
+                    &k,
+                    &t,
+                    spec,
+                    "demo",
+                    None,
+                    None,
+                    None,
+                    &|md, _| text(md.to_owned()).font(t.body).wrap_anywhere(),
+                ))
+            },
+            (width, 1240.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn stats_show_numeric_zero_and_fractional_values_and_reflow_without_clipping() {
+        let spec = json!({"type":"stats","items":[
+            {"label":"Retry count", "value":0},
+            {"label":"Average", "value":2.75, "hint":"milliseconds"},
+            {"label":"Long uninterrupted value", "value":"abcdefghijklmnopqrstuvwxyz0123456789"},
+            null,
+        ]});
+        for width in [220.0, 300.0, 768.0] {
+            let rt = render(spec.clone(), width);
+            let all = rt.elements();
+            for value in ["0", "2.75", "abcdefghijklmnopqrstuvwxyz0123456789"] {
+                let entry = all
+                    .iter()
+                    .find(|el| el.text.as_deref() == Some(value))
+                    .unwrap();
+                let [x, _, w, h] = entry.rect;
+                assert!(
+                    x >= 0.0 && x + w <= width + 0.5 && h >= 20.0,
+                    "{width} {value} {:?}",
+                    entry.rect
+                );
+            }
+            assert!(rt.find("demo:metric:3").is_none());
+            let a = rt.presented("demo:metric:0").unwrap().0;
+            let b = rt.presented("demo:metric:1").unwrap().0;
+            assert_eq!(a[1] == b[1], width >= 300.0);
+        }
+    }
+
+    #[test]
+    fn gallery_wraps_at_the_available_width_and_preserves_captions_on_failure() {
+        let spec = json!({"type":"gallery","images":[
+            {"src":"data:image/png;base64,bad-payload", "caption":"One"},
+            {"caption":"Two"}, {"caption":"Three"}
+        ]});
+        for width in [212.0, 310.0, 768.0] {
+            let rt = render(spec.clone(), width);
+            let cells =
+                [0, 1, 2].map(|idx| rt.presented(&format!("demo:gallery:{idx}")).unwrap().0);
+            assert_eq!(cells[0][1] == cells[2][1], width >= 768.0, "{cells:?}");
+            for [x, _, w, h] in cells {
+                assert!(
+                    x >= 0.0 && x + w <= width + 0.5 && h > 38.0,
+                    "{width}: {cells:?}"
+                );
+            }
+            let all = rt.elements();
+            assert!(all.iter().any(|e| e.text.as_deref() == Some("Three")));
+            assert!(
+                !all.iter()
+                    .any(|e| e.text.as_deref().is_some_and(|s| s.contains("bad-payload")))
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_or_empty_elements_are_visible_without_echoing_the_payload() {
+        for spec in [
+            json!({"type":"data:image/private"}),
+            json!({"type":"stats","items":[{}]}),
+            json!({"type":"callout"}),
+            json!({"type":"card"}),
+        ] {
+            let rt = render(spec, 280.0);
+            assert!(rt.find("demo:ui-note").is_some());
+            assert!(
+                rt.elements()
+                    .iter()
+                    .all(|e| e.text.as_deref().is_none_or(|v| !v.contains("data:image")))
+            );
+        }
+    }
 
     fn kinds(segments: &[UiSegment]) -> Vec<String> {
         segments

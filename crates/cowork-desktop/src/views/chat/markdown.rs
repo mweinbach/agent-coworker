@@ -856,7 +856,7 @@ fn desktop_markdown_with_depth(
                     }
                     UiSegment::Block { body, complete } => {
                         let el = if !complete {
-                            genui::render_ui_pending(k, t, &seg_key)
+                            genui::render_ui_pending(t, &seg_key)
                         } else {
                             match serde_json::from_str::<serde_json::Value>(body.trim()) {
                                 Ok(spec) => {
@@ -885,19 +885,13 @@ fn desktop_markdown_with_depth(
                                         t,
                                         &spec,
                                         &seg_key,
-                                        streaming,
-                                        reduce_motion,
                                         workspace_id,
                                         workspace_path,
-                                        external_cache.clone(),
+                                        external_cache.as_deref(),
                                         &render_md,
                                     )
                                 }
-                                Err(err) => genui::render_ui_invalid(
-                                    t,
-                                    &seg_key,
-                                    &format!("invalid ui spec: {err}"),
-                                ),
+                                Err(err) => genui::render_ui_invalid(t, &seg_key, &err),
                             }
                         };
                         stack = stack.child(el.mt(segment_gap(idx, None, compact)));

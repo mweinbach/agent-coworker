@@ -509,6 +509,15 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
     style.header_height = 32.0;
     style.cell_pad = 10.0;
 
+    let scroll_key = format!("spreadsheet-table-scroll-{sheet_idx}");
+    // Until the pane has been measured, Rune assumes a full-width viewport and
+    // mounts a much wider set of columns. Spend that frame on the visible rows.
+    // Once the column window is known, buffer rows for smooth wheel scrolling.
+    let (overscan, edge) = if rune::memo::layout_with(&scroll_key, |_| ()).is_some() {
+        (0.625, 0.075)
+    } else {
+        (0.0, 0.0)
+    };
     let mut table = Table::new(
         |s: &AppState| &s.preview_ui.table,
         |s: &mut AppState| s.preview_ui.table_mut(),
@@ -523,9 +532,7 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
     // the unpinned columns so wide sheets only pay layout and text shaping near the viewport.
     .scroll_wide(true)
     .virtual_columns(true)
-    // Each offscreen row lays out a whole band of cells. Keep less than a screen on
-    // either side and move the window when a quarter-screen of buffer remains.
-    .virtual_overscan(0.75, 0.25)
+    .virtual_overscan(overscan, edge)
     .frozen_columns(1)
     .column(
         TableColumn::new(ROW_INDEX_COL_ID, "#")
@@ -597,7 +604,7 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
     });
 
     col()
-        .key(format!("spreadsheet-table-scroll-{sheet_idx}"))
+        .key(scroll_key)
         .w_full()
         .grow(1.0)
         .shrink()

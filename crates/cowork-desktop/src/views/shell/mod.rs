@@ -1060,6 +1060,63 @@ mod tests {
     }
 
     #[test]
+    fn long_usage_breakdowns_scroll_within_the_chat_menu_in_short_windows() {
+        use crate::state::{ModelUsageBreakdown, UsageSummary};
+        let mut s = AppState::default();
+        crate::scene_insights(&mut s);
+        s.onboarding.completed = true;
+        let thread = s.thread_runtime_by_id.get_mut("release-check").unwrap();
+        thread.usage_hard_cap_reached = true;
+        thread.usage = Some(UsageSummary {
+            input_tokens: 1_250_000,
+            output_tokens: 50_000,
+            by_model: (0..24)
+                .map(|i| {
+                    let model = format!("my-very-long-model-name-{i:02}");
+                    (
+                        model.clone(),
+                        ModelUsageBreakdown {
+                            provider: "Example".into(),
+                            model,
+                            turns: i + 1,
+                            estimated_cost_usd: Some((24 - i) as f64),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        });
+        s.shell_ui.usage_more_details = true;
+        let mut rt = Runtime::new(s, test_shell_root, (356.0, 380.0), Env::new(true, 1.5));
+        let mut insets = rune::ChromeInsets::default();
+        insets.trailing = 138.0;
+        insets.height = 38.0;
+        rt.set_chrome_insets(insets);
+        settle_shell(&mut rt);
+        press_shell(&mut rt, "topbar-actions");
+        let panel = rt.presented("topbar-usage-popover-content").unwrap().0;
+        assert!(panel[1] >= 0.0 && panel[1] + panel[3] <= 380.5, "{panel:?}");
+        let (x, y) = rt.find("topbar-usage-popover-content").unwrap();
+        rt.pointer_move(x, y);
+        rt.wheel_began();
+        rt.wheel(x, y, -2000.0);
+        rt.wheel_ended();
+        settle_shell(&mut rt);
+        let cap = rt.presented("topbar-clear-hard-cap").unwrap().0;
+        assert!(
+            cap[1] >= panel[1] && cap[1] + cap[3] <= panel[1] + panel[3],
+            "last action {cap:?} must scroll into the panel {panel:?}"
+        );
+        assert!(
+            rt.state
+                .active_thread_runtime()
+                .unwrap()
+                .usage_hard_cap_reached
+        );
+    }
+
+    #[test]
     fn narrow_chat_actions_and_stop_stay_clear_of_window_buttons_during_resize() {
         let mut s = AppState::default();
         crate::scene_insights(&mut s);

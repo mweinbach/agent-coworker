@@ -5,7 +5,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rune::{Cx, El, col, el, memo, row, spacer, text};
+use rune::{Cx, El, ScrollSpec, col, el, memo, row, spacer, text};
 use rune_kit::shell;
 use rune_kit::{ControlSize, Kit, Placement, Popover, Spinner};
 
@@ -474,7 +474,16 @@ fn build_thread_popover(
         if let Some((rt, usage)) = usage {
             content = content.child(usage_body(s, rt, usage, k, t));
         }
-        content
+        k.scroll_bar(
+            content
+                .key("thread-menu-scroll")
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(6.0),
+        )
     };
 
     let before_overlays = layer.len();
@@ -610,14 +619,6 @@ fn usage_body(
     }
 
     if !usage.by_model.is_empty() {
-        let mut details = usage.by_model.values().collect::<Vec<_>>();
-        details.sort_by(|a, b| {
-            b.estimated_cost_usd
-                .unwrap_or(-1.0)
-                .total_cmp(&a.estimated_cost_usd.unwrap_or(-1.0))
-                .then_with(|| a.model.cmp(&b.model))
-        });
-
         body = body.child(
             ghost_button(if s.shell_ui.usage_more_details {
                 "Hide model breakdown"
@@ -633,20 +634,30 @@ fn usage_body(
         );
 
         if s.shell_ui.usage_more_details {
+            let mut details = usage.by_model.values().collect::<Vec<_>>();
+            details.sort_by(|a, b| {
+                b.estimated_cost_usd
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.estimated_cost_usd.unwrap_or(-1.0))
+                    .then_with(|| a.model.cmp(&b.model))
+                    .then_with(|| a.provider.cmp(&b.provider))
+            });
             let mut models_col = col().w_full().gap(4.0);
             for entry in details {
                 let model_label = if entry.provider.is_empty() {
                     entry.model.clone()
                 } else {
-                    format!("{}:{}", entry.provider, entry.model)
+                    format!("{} · {}", entry.provider, entry.model)
                 };
+                let turns = entry.turns.max(1);
                 models_col = models_col.child(
                     row()
                         .w_full()
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text(model_label)
+                            text(model_label.clone())
+                                .help(model_label)
                                 .font(t.caption)
                                 .color(t.text_base)
                                 .truncate()
@@ -655,9 +666,9 @@ fn usage_body(
                         )
                         .child(
                             text(format!(
-                                "{} · {}t",
+                                "{} · {turns} turn{}",
                                 format_estimated_cost_usd(entry.estimated_cost_usd),
-                                entry.turns.max(1)
+                                if turns == 1 { "" } else { "s" }
                             ))
                             .font(t.caption)
                             .color(t.text_muted),

@@ -8,8 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rune::{
-    Color, Cursor, El, ImageCache, LinkPaint, Span, TextStyle, Tx, col, icon, memo, row, spacer,
-    text,
+    Color, Cursor, El, ImageCache, LinkPaint, Span, TextStyle, Tx, col, icon, memo, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle};
 
@@ -1323,6 +1322,95 @@ fn desktop_markdown_body(
     )
 }
 
+enum SourceBlock<'a> {
+    Code(Option<&'a str>),
+    Diff,
+    Diagram,
+}
+
+/// The same header and copy action for code, diffs and Mermaid diagrams.
+/// Rune owns each frame callback, so share one kit and set of handlers per document.
+struct SourceFrames {
+    kit: Kit,
+    tokens: ThemeTokens,
+    key_prefix: String,
+    is_copied: Option<CopyStateCheck>,
+    on_copy: Option<CopyHandler>,
+}
+
+impl SourceFrames {
+    fn build(&self, card: El, kind: SourceBlock<'_>, index: usize, source: &str) -> El {
+        let k = &self.kit;
+        let t = &self.tokens;
+        let (name, label, action, font, fill) = match kind {
+            SourceBlock::Code(language) => (
+                "code",
+                language
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("code"),
+                "Copy",
+                k.ty.mono,
+                t.code_bg,
+            ),
+            SourceBlock::Diff => ("diff", "diff", "Copy", k.ty.mono, t.code_bg),
+            SourceBlock::Diagram => (
+                "diagram",
+                "Diagram",
+                "Copy source",
+                k.ty.small_medium,
+                t.card_bg,
+            ),
+        };
+        let key = format!("{}:{name}:{index}", self.key_prefix);
+        let copied = self.is_copied.as_ref().is_some_and(|f| f(&key));
+        let on_copy = self.on_copy.clone();
+        let copy_key = key.clone();
+        let source = source.to_owned();
+        let copy = Button::new(if copied { "Copied" } else { action })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .icon(if copied { k.glyph.check } else { k.glyph.copy })
+            .on_press_tx(move |s: &mut AppState, tx| {
+                tx.copy(source.clone());
+                if let Some(cb) = &on_copy {
+                    cb(s, copy_key.clone(), tx);
+                }
+            })
+            .build(k)
+            .key(format!("{key}:copy"));
+        let header = row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .pl(12.0)
+            .pr(6.0)
+            .py(4.0)
+            .child(
+                text(label.to_owned())
+                    .font(font)
+                    .color(t.text_muted)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(copy);
+        col()
+            .key(key)
+            .w_full()
+            .min_w(0.0)
+            .radius(crate::theme::layout::RADIUS_MD)
+            .fill(fill)
+            .border(1.0, t.border_muted)
+            .border_layout()
+            .clip_rounded(crate::theme::layout::RADIUS_MD)
+            .child(header)
+            .child(rune::el().w_full().h(1.0).fill(t.border_muted))
+            .child(card)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn desktop_markdown_chunk(
     k: &Kit,
@@ -1340,14 +1428,18 @@ fn desktop_markdown_chunk(
 ) -> El {
     let style = markdown_style(k, t, compact, None);
 
-    let ws_id_link = workspace_id.map(str::to_owned);
-    let ws_path_link = workspace_path.map(str::to_owned);
-    let ws_id_img = workspace_id.map(str::to_owned);
-    let ws_path_img = workspace_path.map(str::to_owned);
-    let ws_path_img_decode = ws_path_img.clone();
-    let ws_path_code = workspace_path.map(str::to_owned);
-    let citations_help: Vec<CitationSource> = citations.to_vec();
-    let hooks_link = hooks.clone();
+    let ws_id_link = workspace_id.map(Rc::<str>::from);
+    let ws_path_link = workspace_path.map(Rc::<str>::from);
+    let ws_id_img = ws_id_link.clone();
+    let ws_path_img = ws_path_link.clone();
+    let ws_path_img_decode = ws_path_link.clone();
+    let ws_path_code = ws_path_link.clone();
+    let citations_help = if !citations.is_empty() && normalized.contains(CITATION_SCHEME) {
+        citations.to_vec()
+    } else {
+        Vec::new()
+    };
+    let on_citation_click = hooks.on_citation_click.clone();
 
     let chip_bg = k.alpha(t.elevated_bg, 0.9);
     let chip_hover_bg = t.hover;
@@ -1356,23 +1448,11 @@ fn desktop_markdown_chunk(
     let chip_hover_fg = t.text_base;
     let accent = t.accent;
 
-    let is_copied_code = hooks.is_copied.clone();
-    let on_copy_code = hooks.on_copy.clone();
-    let key_code = key_prefix.to_owned();
-    let kit_code = k.clone();
-    let tok_code = *t;
-
-    let is_copied_diff = hooks.is_copied.clone();
-    let on_copy_diff = hooks.on_copy.clone();
-    let key_diff = key_prefix.to_owned();
-    let kit_diff = k.clone();
-    let tok_diff = *t;
-
-    let is_copied_diag = hooks.is_copied.clone();
-    let on_copy_diag = hooks.on_copy.clone();
-    let key_diag = key_prefix.to_owned();
-    let kit_diag = k.clone();
-    let tok_diag = *t;
+    // Ordinary paragraphs have neither a fence nor indentation for a code block.
+    let may_have_source = normalized.contains("```")
+        || normalized.contains("~~~")
+        || normalized.contains("    ")
+        || normalized.contains('\t');
 
     // Rune's Markdown renderer discards a pending or failed picture when it draws the
     // alt text. Retain those handles on this document until it is rebuilt or unmounted.
@@ -1491,166 +1571,43 @@ fn desktop_markdown_chunk(
                     );
                 })
         })
-        .code_frame(move |card, frame| {
-            let lang_label = frame
-                .language
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .unwrap_or("code")
-                .to_string();
-            let block_key = format!("{key_code}:code:{}", frame.index);
-            let copied = is_copied_code.as_ref().is_some_and(|f| f(&block_key));
-            let source_text = frame.source.to_string();
-            let on_copy = on_copy_code.clone();
-            let block_key_cb = block_key.clone();
-
-            let copy_btn = Button::new(if copied { "Copied" } else { "Copy" })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .icon(if copied {
-                    kit_code.glyph.check
-                } else {
-                    kit_code.glyph.copy
-                })
-                .on_press_tx(move |s: &mut AppState, tx| {
-                    tx.copy(source_text.clone());
-                    if let Some(cb) = &on_copy {
-                        cb(s, block_key_cb.clone(), tx);
-                    }
-                })
-                .build(&kit_code);
-
-            let header = row()
-                .w_full()
-                .items_center()
-                .px(12.0)
-                .py(3.0)
-                .child(
-                    text(lang_label)
-                        .font(kit_code.ty.mono)
-                        .color(tok_code.text_faint),
-                )
-                .child(spacer())
-                .child(copy_btn);
-
-            col()
-                .key(block_key)
-                .w_full()
-                .radius(crate::theme::layout::RADIUS_BASE)
-                .fill(tok_code.code_bg)
-                .border(1.0, tok_code.border_muted)
-                .border_layout()
-                .clip_rounded(crate::theme::layout::RADIUS_BASE)
-                .child(header)
-                .child(rune::el().w_full().h(1.0).fill(tok_code.border_muted))
-                .child(card)
-        })
-        .diff_frame(move |card, frame| {
-            let block_key = format!("{key_diff}:diff:{}", frame.index);
-            let copied = is_copied_diff.as_ref().is_some_and(|f| f(&block_key));
-            let source_text = frame.source.to_string();
-            let on_copy = on_copy_diff.clone();
-            let block_key_cb = block_key.clone();
-
-            let copy_btn = Button::new(if copied { "Copied" } else { "Copy" })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .icon(if copied {
-                    kit_diff.glyph.check
-                } else {
-                    kit_diff.glyph.copy
-                })
-                .on_press_tx(move |s: &mut AppState, tx| {
-                    tx.copy(source_text.clone());
-                    if let Some(cb) = &on_copy {
-                        cb(s, block_key_cb.clone(), tx);
-                    }
-                })
-                .build(&kit_diff);
-
-            let header = row()
-                .w_full()
-                .items_center()
-                .px(12.0)
-                .py(3.0)
-                .child(
-                    text("diff")
-                        .font(kit_diff.ty.mono)
-                        .color(tok_diff.text_faint),
-                )
-                .child(spacer())
-                .child(copy_btn);
-
-            col()
-                .key(block_key)
-                .w_full()
-                .radius(crate::theme::layout::RADIUS_BASE)
-                .fill(tok_diff.code_bg)
-                .border(1.0, tok_diff.border_muted)
-                .border_layout()
-                .clip_rounded(crate::theme::layout::RADIUS_BASE)
-                .child(header)
-                .child(rune::el().w_full().h(1.0).fill(tok_diff.border_muted))
-                .child(card)
-        })
         .on_link_tx(move |s: &mut AppState, url, tx| {
             dispatch_link_action(
                 s,
                 url,
                 ws_id_link.as_deref(),
                 ws_path_link.as_deref(),
-                hooks_link.on_citation_click.as_deref(),
+                on_citation_click.as_deref(),
                 Some(tx),
             );
+        });
+    let md = if may_have_source {
+        let frames = Rc::new(SourceFrames {
+            kit: k.clone(),
+            tokens: *t,
+            key_prefix: key_prefix.to_owned(),
+            is_copied: hooks.is_copied.clone(),
+            on_copy: hooks.on_copy.clone(),
+        });
+        let code = frames.clone();
+        let diff = frames.clone();
+        md.code_frame(move |card, frame| {
+            code.build(
+                card,
+                SourceBlock::Code(frame.language),
+                frame.index,
+                frame.source,
+            )
+        })
+        .diff_frame(move |card, frame| {
+            diff.build(card, SourceBlock::Diff, frame.index, frame.source)
         })
         .diagram_frame(move |card, frame| {
-            let block_key = format!("{key_diag}:diagram:{}", frame.index);
-            let copied = is_copied_diag.as_ref().is_some_and(|f| f(&block_key));
-            let source_text = frame.source.to_string();
-            let on_copy = on_copy_diag.clone();
-            let block_key_cb = block_key.clone();
-
-            let copy_btn = Button::new(if copied { "Copied" } else { "Copy source" })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .icon(if copied {
-                    kit_diag.glyph.check
-                } else {
-                    kit_diag.glyph.copy
-                })
-                .on_press_tx(move |s: &mut AppState, tx| {
-                    tx.copy(source_text.clone());
-                    if let Some(cb) = &on_copy {
-                        cb(s, block_key_cb.clone(), tx);
-                    }
-                })
-                .build(&kit_diag);
-
-            let header = row()
-                .w_full()
-                .items_center()
-                .px(12.0)
-                .py(3.0)
-                .child(
-                    text("Diagram")
-                        .font(kit_diag.ty.small_medium)
-                        .color(tok_diag.text_faint),
-                )
-                .child(spacer())
-                .child(copy_btn);
-
-            col()
-                .key(block_key)
-                .w_full()
-                .radius(crate::theme::layout::RADIUS_BASE)
-                .fill(tok_diag.card_bg)
-                .border(1.0, tok_diag.border_muted)
-                .border_layout()
-                .clip_rounded(crate::theme::layout::RADIUS_BASE)
-                .child(header)
-                .child(rune::el().w_full().h(1.0).fill(tok_diag.border_muted))
-                .child(card)
-        });
+            frames.build(card, SourceBlock::Diagram, frame.index, frame.source)
+        })
+    } else {
+        md
+    };
 
     let doc = md.build(k);
     if let Some(pending) = pending
@@ -2012,6 +1969,56 @@ mod tests {
 
         let list_ref = "- item\n\n    [r]: https://example.com\n\nSee [docs][r].\n";
         assert_eq!(split_streaming_markdown_blocks(list_ref), vec![list_ref]);
+    }
+
+    #[test]
+    fn narrow_source_frames_keep_copy_actions_inside_their_headers() {
+        use rune::{Cx, Env, Runtime};
+        let long_language = "language".repeat(12);
+        for (doc, kind) in [
+            (format!("~~~{long_language}\nlet message = 1;\n~~~"), "code"),
+            ("    indented source\n".to_owned(), "code"),
+            ("```diff\n-removed\n+added\n```".to_owned(), "diff"),
+            (
+                "```mermaid\nflowchart LR\nA --> B\n```".to_owned(),
+                "diagram",
+            ),
+        ] {
+            let mut rt = Runtime::new(
+                doc,
+                |s, _: &mut Cx<String>| {
+                    let (k, t) = crate::theme::build_kit(true, false, false);
+                    col().w_full().child(desktop_markdown(
+                        &k,
+                        &t,
+                        s,
+                        "snippet",
+                        true,
+                        false,
+                        true,
+                        None,
+                        None,
+                        &[],
+                        None,
+                        MarkdownHooks::default(),
+                    ))
+                },
+                (248.0, 520.0),
+                Env::new(true, 1.5),
+            );
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.016);
+            let key = format!("snippet:{kind}:0:copy");
+            let [x, _, w, h] = rt
+                .presented(&key)
+                .unwrap_or_else(|| panic!("missing {key} in {}", rt.state))
+                .0;
+            assert!(
+                x >= 0.0 && x + w <= 248.5 && w > 40.0 && h >= 20.0,
+                "{kind}: copy at {x} ({w} x {h})"
+            );
+        }
     }
 
     #[test]

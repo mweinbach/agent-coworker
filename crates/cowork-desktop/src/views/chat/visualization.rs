@@ -1,9 +1,10 @@
 //! A chat visualization is an immutable, workspace-local PNG. Never interpret its ID as a URL,
 //! filename, or markup; the protocol derives the only permissible relative path.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use cowork_protocol::{
     VISUALIZATION_MAX_PIXELS, VISUALIZATION_MAX_PNG_BYTES, VISUALIZATION_MAX_SIDE,
@@ -154,13 +155,29 @@ pub(super) fn split(src: &str, streaming: bool) -> Option<Vec<Segment<'_>>> {
 struct CachedPreview {
     path: PathBuf,
     version: FileChangeVersion,
-    chart: Option<Chart>,
+    chart: Option<Rc<Chart>>,
 }
 
-#[derive(Clone)]
 struct Chart {
     image: Image,
     size: [u32; 2],
+    transparent: OnceCell<bool>,
+}
+
+impl Chart {
+    // A white backing behind an opaque plot shows through the antialiasing
+    // of its rounded corners. Check the decoded alpha once, without a copy.
+    fn backing(&self) -> Option<Color> {
+        self.transparent
+            .get_or_init(|| {
+                self.image
+                    .with_mip(0, |_, _, pixels| {
+                        pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
+                    })
+                    .unwrap_or(true)
+            })
+            .then_some(Color::WHITE)
+    }
 }
 
 thread_local! {
@@ -181,7 +198,7 @@ fn chart_size(bytes: &[u8]) -> Option<[u32; 2]> {
         .then_some([w, h])
 }
 
-fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Chart> {
+fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Rc<Chart>> {
     if !root.is_absolute() {
         return None;
     }
@@ -206,9 +223,12 @@ fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Cha
             .ok()
             .and_then(|file| {
                 let size = chart_size(&file.bytes)?;
-                (!file.truncated && hex::encode(Sha256::digest(&file.bytes)) == id).then(|| Chart {
-                    image: cache.load_scaled_with_limits(file.bytes, 800.0, 2.0, LIMITS),
-                    size,
+                (!file.truncated && hex::encode(Sha256::digest(&file.bytes)) == id).then(|| {
+                    Rc::new(Chart {
+                        image: cache.load_scaled_with_limits(file.bytes, 800.0, 2.0, LIMITS),
+                        size,
+                        transparent: OnceCell::new(),
+                    })
                 })
             });
         if entries.len() == 12 {
@@ -256,7 +276,7 @@ pub(super) fn embed(
     let Some(root) = workspace_path else {
         return note("Visualization workspace unavailable.");
     };
-    let Some(Chart { image, size }) = load(
+    let Some(chart) = load(
         Path::new(root),
         &relative,
         id,
@@ -264,19 +284,20 @@ pub(super) fn embed(
     ) else {
         return note("Visualization unavailable in this workspace.");
     };
+    let image = &chart.image;
     if !image.is_ready() {
         if cache.is_some() {
-            return chart_frame(size)
+            return chart_frame(chart.size)
                 .role("image")
                 .label("Loading visualization…")
                 .fill(t.fill_soft)
-                .data(image);
+                .data(image.clone());
         }
         // A headless snapshot has no decode waker.
         let _ = image.wait();
     }
     let Some(decoded) = image.size() else {
-        return note("Visualization image could not be decoded.").data(image);
+        return note("Visualization image could not be decoded.").data(image.clone());
     };
     let frame = chart_frame(decoded).child(
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -287,12 +308,7 @@ pub(super) fn embed(
             .pixels(image.pixels()),
     );
     // SVG labels default to black on a transparent canvas. The export stays untouched.
-    super::image_preview::expandable_with_backing(
-        frame,
-        &image,
-        "visualization",
-        Some(Color::WHITE),
-    )
+    super::image_preview::expandable_with_backing(frame, image, "visualization", chart.backing())
 }
 
 #[cfg(test)]
@@ -302,6 +318,21 @@ mod tests {
     use rune::{Cx, Env, Runtime, col};
 
     const ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn only_charts_with_transparency_need_a_white_backing() {
+        for alpha in [255, 254, 0] {
+            let image = shared_image_cache().rgba(2, 1, vec![0, 0, 0, 255, 0, 0, 0, alpha]);
+            image.wait().unwrap();
+            let chart = Chart {
+                image,
+                size: [2, 1],
+                transparent: OnceCell::new(),
+            };
+            assert_eq!(chart.backing().is_some(), alpha < 255);
+            assert_eq!(chart.transparent.get().copied(), Some(alpha < 255));
+        }
+    }
 
     #[test]
     fn pending_chart_geometry_is_bounded_to_valid_png_headers() {

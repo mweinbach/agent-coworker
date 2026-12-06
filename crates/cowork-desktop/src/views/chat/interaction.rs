@@ -414,6 +414,74 @@ fn position_label(t: &ThemeTokens, position: usize, total: usize) -> El {
         .color(t.text_muted)
 }
 
+fn approval_header(
+    k: &Kit,
+    t: &ThemeTokens,
+    title: impl Into<String>,
+    risk: impl Into<String>,
+    tone: Tone,
+    position: usize,
+    total: usize,
+) -> El {
+    let title = row()
+        .items_center()
+        .shrink()
+        .gap(layout::SPACE_SM)
+        .child(
+            icon(&icons::SHIELD_ALERT, layout::ICON_SM)
+                .color(tone.ink(t))
+                .a11y_hidden(),
+        )
+        .child(
+            text(title.into())
+                .font(k.ty.ui_medium)
+                .color(t.text_base)
+                .shrink()
+                .wrap_anywhere(),
+        );
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .items_center()
+        .gap(layout::SPACE_SM)
+        .child(title)
+        .child(status_badge(k, t, risk, tone));
+    if total > 1 {
+        header = header
+            .child(spacer())
+            .child(position_label(t, position, total));
+    }
+    header
+}
+
+fn approval_footer(t: &ThemeTokens, reason: Option<String>) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(layout::ROW_GAP)
+        .children(reason.filter(|r| !r.trim().is_empty()).map(|r| {
+            text(r)
+                .font(t.body)
+                .color(t.text_muted)
+                .wrap_anywhere()
+                .grow(1.0)
+                .min_w(156.0)
+        }))
+}
+
+fn approval_buttons() -> El {
+    row()
+        .items_center()
+        .justify_end()
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_command_approval_card(
     k: &Kit,
@@ -439,46 +507,32 @@ fn build_command_approval_card(
         || reason.is_some_and(|r| r.to_ascii_lowercase().contains("dangerous"));
 
     let (heading, badge, tone) = command_approval_title_and_badge(sandbox, dangerous, risk_code);
-    let is_danger = matches!(tone, Tone::Danger);
-    let icon_color = if is_danger { t.danger } else { t.text_muted };
-
-    let mut body = interaction_body();
-
-    let mut header = row()
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .gap(7.0)
-        .child(icon(&icons::SHIELD_ALERT, layout::ICON_SM).color(icon_color))
-        .child(
-            text(heading)
-                .font(k.ty.ui_medium)
-                .color(t.text_base)
-                .truncate(),
-        );
-    if is_danger {
-        header = header.child(status_badge(k, t, badge, Tone::Danger));
-    } else {
-        header = header
-            .child(text("·").font(t.body).color(t.text_faint))
-            .child(text(badge).font(t.body).color(t.text_muted));
-    }
-    header = header.child(spacer());
-
+    let mut body =
+        interaction_body().child(approval_header(k, t, heading, badge, tone, position, total));
     if let Some(dir) = cwd.filter(|c| !c.trim().is_empty()) {
-        header = header.child(
-            text(dir.to_string())
-                .font(k.ty.mono)
-                .color(t.text_faint)
-                .max_w(240.0)
-                .truncate(),
+        body = body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(layout::SPACE_SM)
+                .items_start()
+                .child(
+                    icon(&icons::FOLDER, layout::ICON_SM)
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(dir.to_string())
+                        .dir(Direction::Ltr)
+                        .font(k.ty.mono)
+                        .color(t.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .selectable(true),
+                ),
         );
     }
-    if total > 1 {
-        header = header.child(position_label(t, position, total));
-    }
-    body = body.child(header);
-
     if let Some(cmd) = command.filter(|c| !c.trim().is_empty()) {
         body = body.child(build_code_preview_box(
             t,
@@ -502,25 +556,8 @@ fn build_command_approval_card(
     let ws_allow = workspace_id;
     let tid_allow = thread_id;
 
-    let mut footer = row().w_full().min_w(0.0).items_center().gap(10.0).pt(1.0);
-    if let Some(r) = reason.filter(|v| !v.trim().is_empty()) {
-        footer = footer.child(
-            text(r.to_string())
-                .font(t.body)
-                .color(t.text_muted)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    } else {
-        footer = footer.child(spacer());
-    }
-
-    footer = footer.child(
-        row()
-            .items_center()
-            .gap(6.0)
-            .shrink()
+    let footer = approval_footer(t, reason.map(str::to_owned)).child(
+        approval_buttons()
             .child(
                 base::secondary_button(if sandbox { "Keep blocked" } else { "Deny" })
                     .control_size(ControlSize::Small)
@@ -578,27 +615,15 @@ fn build_file_approval_card(
     error_msg: Option<&str>,
 ) -> El {
     let req_key = request_id_key(request_id);
-    let mut header = row()
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .gap(7.0)
-        .child(icon(&icons::SHIELD_ALERT, layout::ICON_SM).color(t.text_muted))
-        .child(
-            text("Allow file access")
-                .font(k.ty.ui_medium)
-                .color(t.text_base)
-                .truncate(),
-        )
-        .child(text("·").font(t.body).color(t.text_faint))
-        .child(text("Outside workspace").font(t.body).color(t.text_muted))
-        .child(spacer());
-    if total > 1 {
-        header = header.child(position_label(t, position, total));
-    }
-
-    let mut body = interaction_body().child(header);
-
+    let mut body = interaction_body().child(approval_header(
+        k,
+        t,
+        "Allow file access",
+        "Outside workspace",
+        Tone::Warning,
+        position,
+        total,
+    ));
     if let Some(p) = path.filter(|v| !v.trim().is_empty()) {
         body = body.child(build_code_preview_box(
             t,
@@ -622,25 +647,8 @@ fn build_file_approval_card(
     let ws_allow = workspace_id;
     let tid_allow = thread_id;
 
-    let mut footer = row().w_full().min_w(0.0).items_center().gap(10.0).pt(1.0);
-    if let Some(r) = reason.filter(|v| !v.trim().is_empty()) {
-        footer = footer.child(
-            text(approval_risk_label(r))
-                .font(t.body)
-                .color(t.text_muted)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    } else {
-        footer = footer.child(spacer());
-    }
-
-    footer = footer.child(
-        row()
-            .items_center()
-            .gap(6.0)
-            .shrink()
+    let footer = approval_footer(t, reason.map(approval_risk_label)).child(
+        approval_buttons()
             .child(
                 base::secondary_button("Deny")
                     .control_size(ControlSize::Small)
@@ -721,14 +729,19 @@ fn build_user_input_card(
     ));
 
     if let Some(h) = &q.header {
-        card = card.child(text(h.clone()).font(t.ui_small).color(t.text_muted));
+        card = card.child(
+            text(h.clone())
+                .font(t.ui_small)
+                .color(t.text_muted)
+                .wrap_anywhere(),
+        );
     }
 
     card = card.child(
         text(q.question.clone())
             .font(k.ty.body_medium)
             .color(t.text_base)
-            .wrap()
+            .wrap_anywhere()
             .w_full(),
     );
 
@@ -812,14 +825,14 @@ fn build_user_input_card(
                             text(opt.label.clone())
                                 .font(t.body)
                                 .color(t.text_base)
-                                .wrap()
+                                .wrap_anywhere()
                                 .w_full(),
                         )
                         .children(opt.description.as_ref().map(|d| {
                             text(d.clone())
                                 .font(t.ui_small)
                                 .color(t.text_muted)
-                                .wrap()
+                                .wrap_anywhere()
                                 .w_full()
                         })),
                 );
@@ -910,7 +923,7 @@ fn build_user_input_card(
     }
 
     let can_submit_current = !current_text.is_empty() || !selected.is_empty();
-    let mut footer = row().w_full().items_center().gap(8.0).pt(2.0);
+    let mut footer = row().w_full().flex_wrap().items_center().gap(8.0).pt(2.0);
 
     if spec.is_multi_structured && active_step > 0 {
         let req_prev = req_key.clone();
@@ -1128,13 +1141,20 @@ fn build_card_header(
 ) -> El {
     let mut hdr = row()
         .w_full()
+        .flex_wrap()
         .items_center()
         .gap(7.0)
         .child(icon(badge_icon, layout::ICON_SM).color(match tone {
             Tone::Danger => t.danger,
             _ => t.text_muted,
         }))
-        .child(text(badge).font(k.ty.ui_medium).color(t.text_muted))
+        .child(
+            text(badge)
+                .font(k.ty.ui_medium)
+                .color(t.text_muted)
+                .shrink()
+                .wrap_anywhere(),
+        )
         .child(spacer());
 
     if total > 1 {
@@ -1233,6 +1253,90 @@ fn build_error_strip(k: &Kit, t: &ThemeTokens, err: &str) -> El {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn queued_approvals_wrap_before_clipping_the_risk_path_or_either_action() {
+        use rune::{Cx, Env, Runtime};
+
+        const DIRECTORY: &str =
+            "C:/Projects/long-folder-name-with-no-breaks/another-long-directory/review";
+        fn view(_: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(true, false, false);
+            let command = build_command_approval_card(
+                &k,
+                &t,
+                "ws".into(),
+                "th".into(),
+                &JsonRpcLiteId::Number(42),
+                "cmd",
+                Some("cargo test -p cowork-desktop"),
+                Some(DIRECTORY),
+                Some("Verify the changes"),
+                Some("sandbox"),
+                false,
+                1,
+                2,
+                None,
+            );
+            let file = build_file_approval_card(
+                &k,
+                &t,
+                "ws".into(),
+                "th".into(),
+                &JsonRpcLiteId::Number(43),
+                "file",
+                Some("review.pdf"),
+                Some("requires_manual_review"),
+                2,
+                2,
+                None,
+            );
+            col().w_full().child(command).child(file)
+        }
+
+        let mut rt = Runtime::new(
+            AppState::default(),
+            view,
+            (716.0, 1260.0),
+            Env::new(true, 1.5),
+        );
+        for width in [716.0, 320.0, 218.0] {
+            rt.set_viewport((width, 1260.0), 1.5);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let elements = rt.elements();
+            for label in [
+                "Re-run outside sandbox?",
+                "Full access",
+                DIRECTORY,
+                "1 of 2",
+                "Allow file access",
+                "Outside workspace",
+                "2 of 2",
+            ] {
+                let [x, _, w, h] = elements
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some(label))
+                    .unwrap()
+                    .rect;
+                assert!(
+                    x >= 0.0 && w > 0.0 && x + w <= width,
+                    "{label} at {x} + {w} in {width}"
+                );
+                if label == DIRECTORY && width <= 320.0 {
+                    assert!(h > 30.0);
+                }
+            }
+            for (deny, allow) in [("deny:42", "approve:42"), ("file-deny:43", "file-allow:43")] {
+                let [x, y, w, h] = rt.presented(deny).unwrap().0;
+                let [ax, ay, aw, _] = rt.presented(allow).unwrap().0;
+                assert!(x >= 0.0 && ax >= 0.0 && x + w <= width && ax + aw <= width);
+                assert!(x + w <= ax || y + h <= ay);
+            }
+            assert!(rt.state.services.emitted_native_commands.is_empty());
+        }
+    }
 
     #[test]
     fn parses_canonical_single_ask_payload() {

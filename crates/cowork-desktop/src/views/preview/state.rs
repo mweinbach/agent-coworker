@@ -245,6 +245,8 @@ pub struct PreviewUiState {
     pub(crate) table_rev: u64,
     pub active_slide: usize,
     pub presentation_layout: PresentationLayoutMode,
+    /// Width available to the slide stage and thumbnails after native pane layout.
+    pub(crate) presentation_width: Option<f32>,
 }
 
 impl Default for PreviewUiState {
@@ -257,6 +259,7 @@ impl Default for PreviewUiState {
             table_rev: 0,
             active_slide: 0,
             presentation_layout: PresentationLayoutMode::Deck,
+            presentation_width: None,
         }
     }
 }
@@ -291,6 +294,7 @@ impl PreviewUiState {
             self.table_rev = self.table_rev.wrapping_add(1);
             self.active_slide = 0;
             self.presentation_layout = PresentationLayoutMode::Deck;
+            self.presentation_width = None;
             return;
         };
 
@@ -302,6 +306,7 @@ impl PreviewUiState {
             self.table_rev = self.table_rev.wrapping_add(1);
             self.active_slide = 0;
             self.presentation_layout = PresentationLayoutMode::Deck;
+            self.presentation_width = None;
         }
     }
 

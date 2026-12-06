@@ -1294,7 +1294,8 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
         );
     }
 
-    // 3) Compact width (<520pt estimated preview width) in dark mode renders bottom strip cleanly.
+    // 3) A compact pane in a larger window uses a bottom strip, even when the
+    // shell estimate and measured width lie on opposite sides of the breakpoint.
     {
         let mut state = AppState {
             scene_mode: true,
@@ -1318,6 +1319,11 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
             Env::new(true, 2.0),
         );
         rt.frame(0.0);
+        rt.frame(0.0); // Deliver and apply the first layout measurement.
+        assert_eq!(
+            rt.state.preview_ui.presentation_width,
+            Some(COMPACT_VIEWPORT.0)
+        );
         let rgba = render_offscreen_rgba_sized(&mut rt, COMPACT_VIEWPORT, true);
         maybe_save_snap_sized(
             "presentation-preview-compact-dark",
@@ -1368,6 +1374,16 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
                 && selected_rect[0] + selected_rect[2] <= strip_rect[0] + strip_rect[2] + 0.5,
             "selected compact tile must be revealed horizontally: tile={selected_rect:?}, strip={strip_rect:?}"
         );
+        for size in [PRES_VIEWPORT, COMPACT_VIEWPORT] {
+            rt.set_viewport(size, 2.0);
+            rt.frame(0.0);
+            rt.frame(0.0);
+            assert_eq!(rt.state.preview_ui.presentation_width, Some(size.0));
+            let strip = rt.presented("pptx-thumb-strip").unwrap().0;
+            let stage = rt.presented("pptx-slide-stage").unwrap().0;
+            assert_eq!(strip[1] > stage[1], size == COMPACT_VIEWPORT);
+            assert_eq!(rt.state.preview_ui.active_slide, 17);
+        }
     }
 
     // 4) Error fallback card renders cleanly and "Try again" dispatches presentation RPC reload.

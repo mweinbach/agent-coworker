@@ -97,7 +97,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
                     if s.window_mode != crate::state::WindowMode::Main
                         && detail.workspace_id.as_deref() == Some(&preview.workspace_id) =>
                 {
-                    crate::views::shell::banners::build_inline_file_preview(s, preview, k, &t)
+                    crate::views::shell::banners::build_inline_file_preview(
+                        s, preview, k, &t, false,
+                    )
                 }
                 _ => comparison::detail::view(
                     k,

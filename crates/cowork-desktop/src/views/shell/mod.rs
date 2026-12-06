@@ -79,12 +79,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                         Some(before_adaptive.primary_width),
                         chrome_trailing,
                     );
-                let has_presentation_preview = s
-                    .active_file_preview
-                    .as_ref()
-                    .is_some_and(|p| p.presentation.is_some());
-                let before_pres_bucket = has_presentation_preview
-                    .then(|| (s.shell_ui.viewport_width / 16.0).round() as i32);
                 let before_left_ov = s.shell_ui.left_overlay_open;
                 let before_mobile_nav = s.settings_ui.mobile_nav_open;
                 let before_right_ov = s.shell_ui.right_overlay_open;
@@ -115,16 +109,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                         s.shell_ui.menu_bar.narrow_menu_open = false;
                     }
                 }
-                let after_pres_bucket = has_presentation_preview
-                    .then(|| (s.shell_ui.viewport_width / 16.0).round() as i32);
-
                 let structural_changed = (before_adaptive.tier == helpers::AdaptiveTier::Narrow)
                     != (after_adaptive.tier == helpers::AdaptiveTier::Narrow)
                     || before_adaptive.left_overlay != after_adaptive.left_overlay
                     || before_adaptive.right_overlay != after_adaptive.right_overlay
                     || before_compact_tb != after_compact_tb
                     || before_menu_compact != after_menu_compact
-                    || before_pres_bucket != after_pres_bucket
+                    || (s.active_file_preview.is_some()
+                        && helpers::can_split_preview(before_adaptive.primary_width)
+                            != helpers::can_split_preview(after_adaptive.primary_width))
                     || before_left_ov != s.shell_ui.left_overlay_open
                     || before_mobile_nav != s.settings_ui.mobile_nav_open
                     || before_right_ov != s.shell_ui.right_overlay_open;
@@ -1027,6 +1020,56 @@ mod tests {
             "quick chat header should stay within ~42px titlebar height, got h={}",
             qc_header_rect[3]
         );
+    }
+
+    #[test]
+    fn resizing_a_report_preview_restores_the_split_and_keeps_the_file_controls_visible() {
+        let mut s = AppState::default();
+        crate::scene_comparison_csv(&mut s);
+        s.onboarding.completed = true;
+        let mut rt = Runtime::new(s, test_shell_root, (1320.0, 820.0), Env::new(false, 1.5));
+        for (width, split) in [
+            (1320.0, true),
+            (840.0, false),
+            (356.0, false),
+            (680.0, true),
+            (640.0, false),
+            (1280.0, true),
+        ] {
+            rt.set_viewport((width, 820.0), 1.5);
+            for _ in 0..3 {
+                rt.frame(0.016);
+                rt.settle_all();
+            }
+            assert!(
+                rt.find("spreadsheet-preview-root").is_some(),
+                "width {width}"
+            );
+            assert_eq!(
+                rt.find("primary-split-with-preview").is_some(),
+                split,
+                "width {width}"
+            );
+            assert_eq!(
+                rt.find("file-preview-maximize").is_some(),
+                split,
+                "width {width}"
+            );
+            let [left, _, w, _] = rt.presented("inline-file-preview").unwrap().0;
+            let [x, _, close_width, _] = rt.presented("file-preview-close").unwrap().0;
+            assert!(
+                left >= 0.0 && left + w <= width + 1.0,
+                "{left} + {w} in {width}"
+            );
+            assert!(x >= left && close_width > 0.0 && x + close_width <= left + w);
+            assert!(!rt.state.shell_ui.preview_maximized);
+        }
+        let (x, y) = rt.find("file-preview-close").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.active_file_preview.is_none());
+        assert!(rt.find("comparison-report").is_some());
     }
 
     #[test]

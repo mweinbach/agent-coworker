@@ -198,6 +198,7 @@ static SCENES: &[SceneEntry] = &[
     ("insights", scene_insights),
     ("handoff", scene_handoff),
     ("comparison", scene_comparison),
+    ("comparison-csv", scene_comparison_csv),
     ("file-starters", scene_file_starters),
     ("quick-chat", scene_quick_chat),
     ("thread-window", scene_thread_window),
@@ -413,6 +414,20 @@ fn scene_handoff(state: &mut AppState) {
 
 fn scene_comparison(state: &mut AppState) {
     seed_vendor_handoff(state, true);
+}
+
+/// Scenes have no native worker. Load this example with the same reader as an opened file.
+fn scene_comparison_csv(state: &mut AppState) {
+    use native::file_preview_read::{DEFAULT_PREVIEW_MAX_BYTES, load_file_preview_state};
+
+    scene_comparison(state);
+    let workspace = state.active_workspace().expect("seeded vendor review");
+    let root = std::path::PathBuf::from(&workspace.path);
+    let path = root.join("Comparison.csv");
+    match load_file_preview_state(&[root], &workspace.id, &path, DEFAULT_PREVIEW_MAX_BYTES) {
+        Ok(preview) => state.dispatch(Action::Shell(ShellAction::OpenFilePreview(preview))),
+        Err(err) => eprintln!("Could not load the sample spreadsheet: {err}"),
+    }
 }
 
 fn seed_vendor_handoff(state: &mut AppState, open: bool) {

@@ -308,18 +308,12 @@ fn render_spreadsheet_preview_inner(
         .py(4.0)
         .gap(layout::SPACE_SM)
         .center_y()
-        .child(icon(&icons::SPREADSHEET, layout::ICON_SM).color(t.text_muted))
-        .child(base::soft_badge(k, t, data.format.as_str()))
+        .child(base::soft_badge(k, t, data.format.as_str()).help(preview.path.clone()))
         .child(
-            text(dim_summary)
-                .font(t.body)
-                .color(t.text_muted)
-                .truncate(),
-        )
-        .child(
-            text(preview.path.as_str())
+            text(dim_summary.clone())
+                .help(dim_summary)
                 .font(t.ui_small)
-                .color(t.text_faint)
+                .color(t.text_muted)
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
@@ -331,8 +325,9 @@ fn render_spreadsheet_preview_inner(
             SegmentedControl::new(&["Table", "Raw"], Some(mode_idx))
                 .label("CSV view mode")
                 .fit()
-                .on_pick(|s: &mut AppState, idx, _tx| {
+                .on_pick(|s: &mut AppState, idx, tx| {
                     s.preview_ui.raw_csv_mode = idx == 1;
+                    tx.settle();
                 }),
             k,
         ));
@@ -378,13 +373,15 @@ fn render_spreadsheet_preview_inner(
     }) = raw_csv_cache
     {
         let line_count = line_ranges.len();
+        let digits = line_count.max(1).ilog10() as usize + 1;
         let code_font = t.code;
         let text_color = t.text_base;
+        let line_color = t.text_muted;
         let lines_col = col()
             .key("spreadsheet-preview-raw-csv-lines")
             .w_full()
-            .padding(12.0)
-            .gap(2.0)
+            .padding(layout::SPACE_MD)
+            .gap(layout::SPACE_XS)
             .growth(s.motion_tokens().growth_spec())
             .virtual_rows(
                 line_count,
@@ -395,7 +392,26 @@ fn render_spreadsheet_preview_inner(
                         .get(i)
                         .and_then(|&(start, end)| raw_arc.get(start..end))
                         .unwrap_or("");
-                    text(line).font(code_font).color(text_color).w_full()
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(layout::SPACE_MD)
+                        .items_start()
+                        .child(
+                            text(format!("{:>digits$}", i + 1))
+                                .font(code_font)
+                                .color(line_color)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(line)
+                                .font(code_font)
+                                .color(text_color)
+                                .wrap_anywhere()
+                                .selectable(true)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
                 },
             );
         root = root.child(
@@ -489,8 +505,8 @@ fn render_spreadsheet_preview_inner(
 
 fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetData, k: &Kit) -> El {
     let mut style = TableStyle::from_kit(k);
-    style.row_height = 26.0;
-    style.header_height = 28.0;
+    style.row_height = 30.0;
+    style.header_height = 32.0;
     style.cell_pad = 10.0;
 
     let mut table = Table::new(
@@ -513,8 +529,8 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
     .frozen_columns(1)
     .column(
         TableColumn::new(ROW_INDEX_COL_ID, "#")
-            .width(52.0)
-            .min(44.0)
+            .width(44.0)
+            .min(40.0)
             .max(84.0)
             .align(Align::End),
     );
@@ -540,7 +556,7 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
             .align(align)
             .min(64.0);
         col_def = if narrow_sheet {
-            col_def.flex(1.0).min(base_w.min(120.0))
+            col_def.flex(base_w / 110.0).min(base_w.min(120.0))
         } else {
             col_def.width(base_w).max(360.0)
         };

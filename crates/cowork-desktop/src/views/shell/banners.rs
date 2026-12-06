@@ -3,7 +3,7 @@
 
 use cowork_protocol::{CreationReadinessCheck, CreationRepairAction};
 use rune::{El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{ControlSize, Kit, Spinner};
+use rune_kit::{ControlSize, Kit, Spinner, glyphs};
 
 use crate::actions::{Action, NativeAction, NavAction, SettingsAction, ShellAction};
 use crate::router::{SettingsPageId, ViewId};
@@ -90,7 +90,10 @@ pub fn build_primary_content(
     let active_preview = (!suppress_file_preview)
         .then_some(s.active_file_preview.as_ref())
         .flatten();
-    let preview_maximized = active_preview.is_some() && s.shell_ui.preview_maximized;
+    // A narrow pane shows just the file. Keep the user's maximize preference intact
+    // so widening the window restores the split, even when the inspector is open.
+    let can_split = active_preview.is_some()
+        && helpers::can_split_preview(super::resolve_shell_adaptive_layout(s).primary_width);
 
     let mut stack = col()
         .key("primary-content-stack")
@@ -116,7 +119,7 @@ pub fn build_primary_content(
     }
 
     let body = if let Some(preview) = active_preview
-        && preview_maximized
+        && (!can_split || s.shell_ui.preview_maximized)
     {
         el().key("primary-preview-maximized")
             .w_full()
@@ -124,7 +127,7 @@ pub fn build_primary_content(
             .grow(1.0)
             .shrink()
             .min_h(0.0)
-            .child(build_inline_file_preview(s, preview, k, t))
+            .child(build_inline_file_preview(s, preview, k, t, can_split))
     } else {
         let mut body_row = row()
             .key("primary-body-row")
@@ -137,7 +140,11 @@ pub fn build_primary_content(
                 el().key("primary-subview-pane")
                     .grow(1.0)
                     .shrink()
-                    .min_w(if active_preview.is_some() { 240.0 } else { 0.0 })
+                    .min_w(if can_split {
+                        helpers::CHAT_WITH_PREVIEW_MIN
+                    } else {
+                        0.0
+                    })
                     .min_h(0.0)
                     .h_full()
                     .child(main_subview),
@@ -148,11 +155,11 @@ pub fn build_primary_content(
                     .key("primary-split-with-preview")
                     .grow(1.65)
                     .shrink()
-                    .min_w(261.0)
+                    .min_w(helpers::FILE_PANE_MIN)
                     .min_h(0.0)
                     .h_full()
                     .child(vertical_hairline(t))
-                    .child(build_inline_file_preview(s, preview, k, t)),
+                    .child(build_inline_file_preview(s, preview, k, t, can_split)),
             );
         }
         body_row
@@ -569,7 +576,9 @@ pub(crate) fn build_inline_file_preview(
     preview: &FilePreviewState,
     k: &Kit,
     t: &ThemeTokens,
+    can_split: bool,
 ) -> El {
+    use crate::views::chat::icons as chat_icons;
     let title = if preview.title.is_empty() {
         preview
             .path
@@ -584,20 +593,35 @@ pub(crate) fn build_inline_file_preview(
     let maximized = s.shell_ui.preview_maximized;
 
     // The pane band (ref: the Files pane): file glyph and title, then ghost toolbar actions.
-    let mut header = PaneHeader::new(title)
-        .leading(icon(&icons::FILE_TEXT, layout::ICON_SM).color(t.text_muted));
+    let glyph = if preview.spreadsheet.is_some() {
+        &chat_icons::SPREADSHEET
+    } else {
+        &icons::FILE_TEXT
+    };
+    let mut header =
+        PaneHeader::new(title).leading(icon(glyph, layout::ICON_SM).color(t.text_muted));
     if preview.is_markdown {
         header = header.action(soft_badge(k, t, "MD").mr(layout::SPACE_XS));
     }
-    let header = header
-        .action(
-            ghost_button(if maximized { "Restore" } else { "Maximize" })
-                .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut AppState, _| {
+    if can_split {
+        let (glyph, label) = if maximized {
+            (&chat_icons::MINIMIZE_2, "Restore split view")
+        } else {
+            (&chat_icons::MAXIMIZE_2, "Maximize preview")
+        };
+        header = header.action(
+            ToolbarButton::new(glyph, label)
+                .muted(true)
+                .help(label)
+                .on_click_tx(|s: &mut AppState, tx| {
                     s.shell_ui.preview_maximized = !s.shell_ui.preview_maximized;
+                    tx.settle();
                 })
-                .build(k),
-        )
+                .build(k, t)
+                .key("file-preview-maximize"),
+        );
+    }
+    let header = header
         .action(
             ToolbarButton::new(&icons::EXTERNAL_LINK, "Open in default app")
                 .muted(true)
@@ -621,16 +645,20 @@ pub(crate) fn build_inline_file_preview(
                 .build(k, t),
         )
         .action(
-            ghost_button("Close")
-                .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut AppState, _| {
+            ToolbarButton::new(&glyphs::CLOSE, "Close preview")
+                .muted(true)
+                .help("Close preview")
+                .on_click_tx(|s: &mut AppState, tx| {
                     s.shell_ui.preview_maximized = false;
                     s.dispatch(Action::Shell(ShellAction::CloseFilePreview));
+                    tx.settle();
                 })
-                .build(k),
+                .build(k, t)
+                .key("file-preview-close"),
         )
         .build(k, t)
         .key("file-preview-header")
+        .help(preview.path.clone())
         .fill(t.panel_bg);
 
     let body = if let Some(err) = preview.error.as_deref() {
@@ -696,7 +724,7 @@ pub(crate) fn build_inline_file_preview(
         .key("inline-file-preview")
         .grow(1.0)
         .shrink()
-        .min_w(260.0)
+        .min_w(0.0)
         .min_h(0.0)
         .w_full()
         .h_full()

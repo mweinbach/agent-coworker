@@ -27,7 +27,9 @@ use crate::state::{AppState, FilePreviewState};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{self, EmptyState, ToolbarButton};
 use crate::views::chat::icons as chat_icons;
-use crate::views::shell::helpers::{RightRailKind, resolve_adaptive_layout};
+use crate::views::shell::helpers::{
+    CHAT_WITH_PREVIEW_MIN, RightRailKind, can_split_preview, resolve_adaptive_layout,
+};
 
 const fn lucide_icon(name: &'static str, body: &'static str) -> Icon {
     Icon {
@@ -744,7 +746,12 @@ pub(super) fn decode_slide_visual(
     })
 }
 
-fn estimated_preview_width(s: &AppState) -> f32 {
+fn preview_width(s: &AppState) -> f32 {
+    if let Some(width) = s.preview_ui.presentation_width {
+        return width;
+    }
+    // Before the first layout, approximate the split. The pane itself then measures
+    // the space left by the rails, window chrome and any active maximize preference.
     let vp_w = if s.shell_ui.viewport_width > 0.0 {
         s.shell_ui.viewport_width
     } else {
@@ -760,10 +767,10 @@ fn estimated_preview_width(s: &AppState) -> f32 {
         RightRailKind::Context,
     );
     let content_w = (vp_w - adaptive.left_width - adaptive.right_width).max(320.0);
-    if s.shell_ui.preview_maximized {
+    if s.shell_ui.preview_maximized || !can_split_preview(content_w) {
         content_w
     } else {
-        content_w * 0.62
+        (content_w * 0.62).min(content_w - CHAT_WITH_PREVIEW_MIN)
     }
 }
 
@@ -898,7 +905,7 @@ pub fn render_presentation_preview(
     k: &Kit,
     t: &ThemeTokens,
 ) -> El {
-    let est_w = estimated_preview_width(s);
+    let est_w = preview_width(s);
     let compact = est_w < 520.0;
     let total_slides = data.slides.len();
     let active_idx = if total_slides == 0 {
@@ -944,6 +951,22 @@ fn render_presentation_preview_inner(
         .shrink()
         .min_h(0.0)
         .focusable(true)
+        .on_layout_tx(|s: &mut AppState, rect, tx| {
+            let width = rect[2];
+            if width <= 0.0 {
+                tx.live_only();
+                return;
+            }
+            let before = preview_width(s);
+            s.preview_ui.presentation_width = Some(width);
+            // Rebuild only for a layout change or a new raster size bucket.
+            let bucket = |w: f32| (w < 520.0, grid_cols_for_width(w), (w / 16.0).round());
+            if bucket(before) == bucket(width) {
+                tx.live_only();
+            } else {
+                tx.instant();
+            }
+        })
         .on_key(move |s: &mut AppState, ev, tx| {
             if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
                 let handled = s
@@ -1055,7 +1078,7 @@ fn build_meta_bar(
                     PresentationLayoutMode::Deck
                 };
                 let active = s.preview_ui.active_slide;
-                let grid_cols = grid_cols_for_width(estimated_preview_width(s));
+                let grid_cols = grid_cols_for_width(preview_width(s));
                 s.preview_ui.set_presentation_layout(mode);
                 s.preview_ui.select_slide(active, total_slides, tx);
                 if mode == PresentationLayoutMode::Grid {

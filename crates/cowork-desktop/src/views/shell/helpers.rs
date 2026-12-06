@@ -18,6 +18,12 @@ pub const MIN_PRIMARY_WORKSPACE_WIDTH: f32 = 520.0;
 pub const MIN_COMPACT_PRIMARY_WORKSPACE_WIDTH: f32 = 320.0;
 pub const LEFT_SIDEBAR_MIN_WIDTH: f32 = 160.0;
 pub const LEFT_SIDEBAR_MAX_WIDTH: f32 = 440.0;
+pub(crate) const CHAT_WITH_PREVIEW_MIN: f32 = 300.0;
+pub(super) const FILE_PANE_MIN: f32 = 341.0;
+
+pub(crate) fn can_split_preview(primary_width: f32) -> bool {
+    primary_width >= CHAT_WITH_PREVIEW_MIN + FILE_PANE_MIN
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdaptiveTier {

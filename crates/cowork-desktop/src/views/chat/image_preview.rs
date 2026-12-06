@@ -124,7 +124,7 @@ mod tests {
     use crate::actions::{Action, NavAction};
     use rune::{Env, Key, KeyEvent, Runtime};
 
-    fn mount(scene: fn(&mut AppState), reduced: bool) -> Runtime<AppState> {
+    fn mount(scene: impl FnOnce(&mut AppState), reduced: bool) -> Runtime<AppState> {
         let mut s = AppState::default();
         scene(&mut s);
         s.onboarding.completed = true;
@@ -230,20 +230,48 @@ mod tests {
     }
 
     #[test]
+    fn zoomed_transparent_chart_retains_its_white_backing() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("chart.png");
+        rune::render::write_png(&source, 80, 40, &[0; 80 * 40 * 4]).unwrap();
+        let id = hex::encode(Sha256::digest(std::fs::read(&source).unwrap()));
+        let file = dir
+            .path()
+            .join(cowork_protocol::visualization_path(&id).unwrap());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::rename(source, file).unwrap();
+        let mut rt = mount(
+            |state| {
+                crate::scene_insights(state);
+                state.workspaces[0].path = dir.path().to_string_lossy().into_owned();
+                state
+                    .thread_runtime_by_id
+                    .get_mut("release-check")
+                    .unwrap()
+                    .replace_feed(vec![crate::demo_text(
+                        "transparent",
+                        crate::state::FeedMessageRole::Assistant,
+                        &format!("[## visualization {id}]"),
+                        1,
+                    )]);
+            },
+            true,
+        );
+        let origin = figure(&rt);
+        click(&mut rt, origin);
+        let picture = rt.state.chat_ui.image_viewer.picture.as_ref().unwrap();
+        assert_eq!(picture.backing, Some(Color::WHITE));
+    }
+
+    #[test]
     fn chart_preview_keeps_its_proportions_across_resize_and_drops_on_navigation() {
         let mut rt = mount(crate::scene_insights, true);
         let origin = figure(&rt);
         click(&mut rt, origin);
-        assert_eq!(
-            rt.state
-                .chat_ui
-                .image_viewer
-                .picture
-                .as_ref()
-                .unwrap()
-                .backing,
-            Some(Color::WHITE)
-        );
+        let picture = rt.state.chat_ui.image_viewer.picture.as_ref().unwrap();
+        assert!(picture.backing.is_none(), "the report PNG is fully opaque");
         rt.set_viewport((360.0, 420.0), 1.5);
         settle(&mut rt);
         let [x, y, w, h] = rt.presented("chat-preview-image").unwrap().0;

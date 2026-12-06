@@ -604,6 +604,12 @@ async fn monotonic_thread_journal_replay_and_snapshot_fallback_on_gap_or_corrupt
         assert_eq!(ev.seq, (i + 1) as u64);
         assert_eq!(ev.payload["delta"], format!("chunk-{}", i + 1));
     }
+    let page = journal.list("thread-1", 1045, Some(2)).unwrap();
+    assert_eq!(
+        page.iter().map(|ev| ev.seq).collect::<Vec<_>>(),
+        [1046, 1047]
+    );
+    assert_eq!(journal.list("thread-1", 1045, Some(0)).unwrap().len(), 1);
 
     // Incremental replay after_seq = 1045 returns exact tail 1046..=1050.
     let ok_replay = journal.replay_or_fallback("thread-1", 1045).await.unwrap();
@@ -631,7 +637,8 @@ async fn monotonic_thread_journal_replay_and_snapshot_fallback_on_gap_or_corrupt
         .expect("gap recorded in thread_journal_failures");
     assert!(persisted_failure.failed_write_count >= 1);
 
-    // Also test corrupt JSON payload on thread-2 -> fallback to snapshot + failure recorded!
+    // A SQLite read failure must not mark the journal corrupt. Malformed JSON, in contrast,
+    // must discard even the successfully decoded prefix and fall back to the snapshot.
     db.persist_session_mutation(sample_mutation(
         "thread-2",
         &iso.root.to_string_lossy(),
@@ -649,12 +656,26 @@ async fn monotonic_thread_journal_replay_and_snapshot_fallback_on_gap_or_corrupt
         let raw = Connection::open(iso.cowork_root.join("sessions.db")).unwrap();
         raw.execute(
             "INSERT INTO thread_journal_events (thread_id, seq, ts, event_type, turn_id, item_id, request_id, payload_json)
-             VALUES ('thread-2', 1, '2026-04-17T12:00:00.000Z', 'turn/started', 't1', NULL, NULL, '{not-json')",
+             VALUES ('thread-2', 1, '2026-04-17T12:00:00.000Z', 'turn/started', 't1', NULL, NULL, '{}'),
+                    ('thread-2', 2, '2026-04-17T12:00:01.000Z', 'turn/completed', 't1', NULL, NULL, CAST(x'ff' AS TEXT))",
             [],
         )
         .unwrap();
     }
+    assert!(matches!(
+        journal.replay_or_fallback("thread-2", 0).await,
+        Err(cowork_storage::StorageError::Sqlite(_))
+    ));
+    assert!(db.get_thread_journal_failure("thread-2").unwrap().is_none());
+    Connection::open(iso.cowork_root.join("sessions.db"))
+        .unwrap()
+        .execute(
+            "UPDATE thread_journal_events SET payload_json = '{not-json' WHERE thread_id = 'thread-2' AND seq = 2",
+            [],
+        )
+        .unwrap();
     let corrupt_replay = journal.replay_or_fallback("thread-2", 0).await.unwrap();
+    assert!(corrupt_replay.events.is_empty());
     assert!(!corrupt_replay.health.trusted);
     assert!(corrupt_replay.health.snapshot_required);
     assert!(corrupt_replay.fallback_snapshot.is_some());

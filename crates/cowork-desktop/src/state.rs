@@ -767,9 +767,6 @@ pub struct ThreadRuntime {
     #[serde(default)]
     pub interaction_errors: HashMap<String, String>,
     pub agents: Vec<ThreadAgentSummary>,
-    pub agent_run_feeds: HashMap<String, Vec<FeedItem>>,
-    #[serde(skip)]
-    pub agent_run_feed_revs: HashMap<String, (u64, Vec<u64>)>,
     pub todos: Vec<TodoItemView>,
     #[serde(default)]
     pub workflow_runs: Vec<WorkflowRunView>,
@@ -811,7 +808,6 @@ impl PartialEq for ThreadRuntime {
             && self.pending_interactions == other.pending_interactions
             && self.interaction_errors == other.interaction_errors
             && self.agents == other.agents
-            && self.agent_run_feeds == other.agent_run_feeds
             && self.todos == other.todos
             && self.workflow_runs == other.workflow_runs
             && self.unread == other.unread
@@ -958,15 +954,6 @@ impl ThreadRuntime {
         self.item_revs.push(rev);
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn insert_feed_item(&mut self, index: usize, item: FeedItem) {
-        self.align_item_revs();
-        let rev = self.next_feed_rev();
-        self.feed.insert(index, item);
-        self.item_revs.insert(index, rev);
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn remove_feed_item(&mut self, index: usize) -> FeedItem {
         self.align_item_revs();
         let _ = self.next_feed_rev();
@@ -1002,11 +989,8 @@ impl ThreadRuntime {
     }
 
     pub(crate) fn replace_feed(&mut self, next: Vec<FeedItem>) {
-        let rev = self.next_feed_rev();
-        let len = next.len();
         self.feed = next;
-        self.item_revs.clear();
-        self.item_revs.resize(len, rev);
+        self.sync_item_revs();
     }
 
     pub(crate) fn bump_feed_item(&mut self, index: usize) {
@@ -1022,62 +1006,6 @@ impl ThreadRuntime {
         let len = self.feed.len();
         self.item_revs.clear();
         self.item_revs.resize(len, rev);
-    }
-
-    fn next_agent_run_feed_rev(&mut self, agent_id: &str) -> u64 {
-        let entry = self
-            .agent_run_feed_revs
-            .entry(agent_id.to_string())
-            .or_insert_with(|| (0, Vec::new()));
-        entry.0 = entry.0.wrapping_add(1).max(1);
-        entry.0
-    }
-
-    pub(crate) fn set_agent_run_feed(&mut self, agent_id: impl Into<String>, items: Vec<FeedItem>) {
-        let id = agent_id.into();
-        let len = items.len();
-        let rev = self.next_agent_run_feed_rev(&id);
-        self.agent_run_feeds.insert(id.clone(), items);
-        if let Some((_, item_revs)) = self.agent_run_feed_revs.get_mut(&id) {
-            item_revs.clear();
-            item_revs.resize(len, rev);
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn push_agent_run_feed_item(&mut self, agent_id: impl Into<String>, item: FeedItem) {
-        let id = agent_id.into();
-        let rev = self.next_agent_run_feed_rev(&id);
-        let feed = self.agent_run_feeds.entry(id.clone()).or_default();
-        let prev_len = feed.len();
-        feed.push(item);
-        if let Some((_, item_revs)) = self.agent_run_feed_revs.get_mut(&id) {
-            if item_revs.len() != prev_len {
-                item_revs.resize(prev_len, rev);
-            }
-            item_revs.push(rev);
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn bump_agent_run_feed_item(&mut self, agent_id: &str, index: usize) {
-        let Some(feed_len) = self.agent_run_feeds.get(agent_id).map(Vec::len) else {
-            return;
-        };
-        let rev = self.next_agent_run_feed_rev(agent_id);
-        if let Some((_, item_revs)) = self.agent_run_feed_revs.get_mut(agent_id) {
-            if item_revs.len() != feed_len {
-                item_revs.resize(feed_len, rev);
-            }
-            if let Some(slot) = item_revs.get_mut(index) {
-                *slot = rev;
-            }
-        }
-    }
-
-    pub(crate) fn clear_agent_run_feeds(&mut self) {
-        self.agent_run_feeds.clear();
-        self.agent_run_feed_revs.clear();
     }
 }
 
@@ -3199,25 +3127,6 @@ impl AppState {
         Vec::new()
     }
 
-    /// Zero-allocation check for whether the active thread/task has any workflow runs.
-    #[allow(dead_code)]
-    pub(crate) fn has_workflow_runs_for_active_context(&self) -> bool {
-        if let Some(tid) = self.nav.current().active_thread_id.as_deref() {
-            if self
-                .thread_runtime_by_id
-                .get(tid)
-                .is_some_and(|rt| !rt.workflow_runs.is_empty())
-            {
-                return true;
-            }
-            return self
-                .workflow_runs
-                .iter()
-                .any(|run| run.session_id.as_deref() == Some(tid));
-        }
-        false
-    }
-
     /// Window-scoped dirty/busy work check for close guards.
     ///
     /// Hide-only secondary windows (`quick-chat`, `utility`) check only work belonging to that
@@ -3712,7 +3621,6 @@ impl AppState {
                 .or_default();
             rt.clear_feed();
             rt.agents.clear();
-            rt.clear_agent_run_feeds();
             rt.todos.clear();
             rt.pending_interactions.clear();
             rt.usage = None;
@@ -15790,7 +15698,7 @@ fn derive_thread_title(text: &str) -> String {
     out
 }
 
-fn feed_item_id(item: &FeedItem) -> &str {
+pub(crate) fn feed_item_id(item: &FeedItem) -> &str {
     match item {
         FeedItem::Message { id, .. }
         | FeedItem::Reasoning { id, .. }
@@ -28025,58 +27933,6 @@ mod tests {
         );
         assert!(!state.threads[0].unread);
         assert!(!state.bind_thread_window_if_needed());
-    }
-
-    #[test]
-    fn agent_run_feed_revs_track_mutations_for_o1_fast_signature() {
-        let mut rt = ThreadRuntime::default();
-        rt.set_agent_run_feed(
-            "sub-1",
-            vec![FeedItem::Message {
-                id: "m1".to_string(),
-                role: FeedMessageRole::Assistant,
-                content: "initial".to_string(),
-                client_message_id: None,
-                attachments: Vec::new(),
-                references: Vec::new(),
-                citations: Vec::new(),
-                streaming: false,
-                timestamp_ms: 1,
-            }],
-        );
-        let (rev1, item_revs1) = rt.agent_run_feed_revs.get("sub-1").expect("revs seeded");
-        assert_ne!(*rev1, 0);
-        assert_eq!(item_revs1.len(), 1);
-        let rev1_val = *rev1;
-
-        rt.push_agent_run_feed_item(
-            "sub-1",
-            FeedItem::Message {
-                id: "m2".to_string(),
-                role: FeedMessageRole::Assistant,
-                content: "second".to_string(),
-                client_message_id: None,
-                attachments: Vec::new(),
-                references: Vec::new(),
-                citations: Vec::new(),
-                streaming: true,
-                timestamp_ms: 2,
-            },
-        );
-        let (rev2, item_revs2) = rt.agent_run_feed_revs.get("sub-1").unwrap();
-        assert!(*rev2 > rev1_val);
-        assert_eq!(item_revs2.len(), 2);
-        let rev2_val = *rev2;
-
-        rt.bump_agent_run_feed_item("sub-1", 1);
-        let (rev3, item_revs3) = rt.agent_run_feed_revs.get("sub-1").unwrap();
-        assert!(*rev3 > rev2_val);
-        assert_eq!(item_revs3[1], *rev3);
-        assert_ne!(item_revs3[0], *rev3);
-
-        rt.clear_agent_run_feeds();
-        assert!(rt.agent_run_feeds.is_empty());
-        assert!(rt.agent_run_feed_revs.is_empty());
     }
 
     #[test]

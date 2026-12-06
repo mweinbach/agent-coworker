@@ -500,21 +500,18 @@ fn scene_chat_demo(state: &mut AppState) {
         completed_at: Some(1_700_000_016_000),
         error: None,
     });
-    rt.set_agent_run_feed(
-        "sub-rev-1",
-        vec![state::FeedItem::Message {
-            id: "sub-msg-1".to_string(),
-            role: state::FeedMessageRole::Assistant,
-            content: "Verified WCAG AA contrast for `tok.cta_on` and `tok.send_on` across light, dark, and high-contrast variants."
-                .to_string(),
-            client_message_id: None,
-            attachments: Vec::new(),
-            references: Vec::new(),
-            citations: Vec::new(),
-            streaming: false,
-            timestamp_ms: 1_700_000_015_500,
-        }],
-    );
+    let child = state
+        .thread_runtime_by_id
+        .entry("sub-rev-1".into())
+        .or_default();
+    child.hydrated = true;
+    child.child_session = true;
+    child.replace_feed(vec![demo_text(
+        "sub-msg-1",
+        state::FeedMessageRole::Assistant,
+        "Verified WCAG AA contrast for `tok.cta_on` and `tok.send_on` across light, dark, and high-contrast variants.",
+        1_700_000_015_500,
+    )]);
     state.dispatch(Action::Navigate(NavAction::OpenThread(
         "th-demo".to_string(),
     )));
@@ -2030,6 +2027,142 @@ mod motion_and_theme_runtime_tests {
         rt
     }
 
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+    }
+
+    #[test]
+    fn virtual_chat_reaches_older_messages_and_returns_to_new_arrivals() {
+        let mut rt = boot_chat_demo_runtime();
+        let message = |i| {
+            let text = if i % 3 == 0 {
+                "A wrapped reply. ".repeat(120)
+            } else {
+                "Short".into()
+            };
+            demo_text(
+                &format!("m{i}"),
+                state::FeedMessageRole::Assistant,
+                &text,
+                i,
+            )
+        };
+        rt.update(|s, tx| {
+            s.desktop_settings.reduce_motion = true;
+            let thread = s.thread_runtime_by_id.get_mut("th-demo").unwrap();
+            thread.pending_interactions.clear();
+            thread.replace_feed((0..100).map(message).collect());
+            tx.settle();
+        });
+        rt.frame(0.0);
+        let visible = |rt: &Runtime<AppState>, key: &str| {
+            let (viewport, _) = rt.presented("chat-feed-scroll").unwrap();
+            rt.presented(key).is_some_and(|(rect, _)| {
+                rect[1] < viewport[1] + viewport[3] && rect[1] + rect[3] > viewport[1]
+            })
+        };
+        assert!(visible(&rt, "row:m99"));
+        let (x, y) = rt.find("chat-feed-scroll").unwrap();
+        rt.wheel(x, y, 100_000.0);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "older-messages-btn");
+        rt.frame(1.0 / 60.0);
+        rt.wheel(x, y, 100_000.0);
+        rt.frame(1.0 / 60.0);
+        assert!(visible(&rt, "row:m0"));
+
+        rt.update(|s, _| {
+            s.thread_runtime_by_id
+                .get_mut("th-demo")
+                .unwrap()
+                .push_feed_item(message(100))
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!visible(&rt, "row:m100"));
+        click(&mut rt, "jump-to-latest-wrap");
+        rt.frame(1.0 / 60.0);
+        assert!(visible(&rt, "row:m100"));
+    }
+
+    #[test]
+    fn expanding_a_trace_opens_the_child_transcript_and_tracks_replacements() {
+        let mut rt = boot_chat_demo_runtime();
+        rt.update(|s, tx| {
+            s.desktop_settings.reduce_motion = true;
+            let parent = s.thread_runtime_by_id.get_mut("th-demo").unwrap();
+            parent.pending_interactions.clear();
+            parent.replace_feed(vec![demo_tool(
+                "review",
+                "spawn_agent",
+                state::ToolRunStatus::Completed,
+                serde_json::json!({"agentId": "sub-rev-1", "prompt": "Review the theme"}),
+                None,
+                1,
+            )]);
+            tx.settle();
+        });
+        rt.frame(0.0);
+        assert!(rt.find("step-line").is_none());
+        click(&mut rt, "trace-summary");
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "step-line");
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Verified WCAG")
+        );
+
+        rt.update(|s, _| {
+            let child = s.thread_runtime_by_id.get_mut("sub-rev-1").unwrap();
+            child.replace_feed(vec![demo_text(
+                "sub-msg-1",
+                state::FeedMessageRole::Assistant,
+                "Updated review",
+                2,
+            )]);
+        });
+        rt.frame(1.0 / 60.0);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Updated review"));
+        assert!(!tree.contains("Verified WCAG"));
+        click(&mut rt, "agent-viewer-close");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.agent_viewer.is_none());
+    }
+
+    #[test]
+    fn failed_trace_offers_retry_only_in_the_writable_thread() {
+        let mut rt = boot_chat_demo_runtime();
+        rt.update(|s, tx| {
+            s.desktop_settings.reduce_motion = true;
+            for id in ["th-demo", "sub-rev-1"] {
+                let thread = s.thread_runtime_by_id.get_mut(id).unwrap();
+                thread.pending_interactions.clear();
+                thread.replace_feed(vec![demo_tool(
+                    id,
+                    "read",
+                    state::ToolRunStatus::Failed,
+                    serde_json::json!({"path":"missing.txt"}),
+                    None,
+                    1,
+                )]);
+            }
+            s.dispatch(Action::Chat(actions::ChatAction::OpenAgentViewer {
+                agent_id: "sub-rev-1".into(),
+                title: None,
+            }));
+            tx.settle();
+        });
+        rt.frame(0.0);
+        assert!(rt.find("retry-group:activity-th-demo").is_some());
+        assert!(rt.find("group-hdr:activity-sub-rev-1").is_some());
+        assert!(rt.find("retry-group:activity-sub-rev-1").is_none());
+    }
+
     #[test]
     fn model_picker_and_reasoning_popovers_animate_from_trigger_and_settle_cleanly() {
         let rt = boot_chat_demo_runtime();
@@ -2279,13 +2412,6 @@ mod motion_and_theme_runtime_tests {
             rt.update_if(|s, tx| poll_app(s, now, tx));
             rt.frame(1.0 / 60.0)
         };
-        let click = |rt: &mut Runtime<AppState>, key: &str| {
-            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
-            rt.pointer_move(x, y);
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-        };
-
         // Drain startup `poll_app` (including initial `pending_navigation_settle`) before interacting,
         // matching the real native loop (`Harness::new` settles on boot).
         step(&mut rt, &mut clock);
@@ -2514,7 +2640,7 @@ mod motion_and_theme_runtime_tests {
         rt.update(|s, tx| {
             tx.settle();
             if let Some(tr) = s.thread_runtime_by_id.get_mut("th-demo") {
-                tr.feed.push(state::FeedItem::Message {
+                tr.push_feed_item(state::FeedItem::Message {
                     id: "msg-user-visible".to_string(),
                     role: state::FeedMessageRole::User,
                     content: "Can you find me nice examples of a good morph animation in software"
@@ -2526,7 +2652,6 @@ mod motion_and_theme_runtime_tests {
                     streaming: false,
                     timestamp_ms: 1_700_000_090_000,
                 });
-                tr.feed_rev = tr.feed_rev.wrapping_add(1);
             }
         });
         let mut clock = 0.0_f64;
@@ -2536,13 +2661,6 @@ mod motion_and_theme_runtime_tests {
             rt.update_if(|s, tx| poll_app(s, now, tx));
             rt.frame(1.0 / 60.0)
         };
-        let click = |rt: &mut Runtime<AppState>, key: &str| {
-            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
-            rt.pointer_move(x, y);
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-        };
-
         // Drain initial frames so the right inspector starts settled closed.
         for _ in 0..4 {
             step(&mut rt, &mut clock);

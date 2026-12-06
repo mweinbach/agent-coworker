@@ -567,10 +567,9 @@ fn wide_and_tall_spreadsheet_preserves_sheet_tabs_without_vertical_overflow() {
     );
 }
 
-/// A column past the right edge of a wide sheet must be reachable: the table keeps each column
-/// at its own width and scrolls sideways, with the row-index column pinned.
+/// Large wheel jumps must reach the last row and column, with the row-index column pinned.
 #[test]
-fn wide_spreadsheet_scrolls_sideways_to_reach_every_column() {
+fn wide_spreadsheet_scrolls_to_both_edges() {
     let mut rt = Runtime::new(
         wide_workbook_state(),
         render_preview_root,
@@ -580,7 +579,7 @@ fn wide_spreadsheet_scrolls_sideways_to_reach_every_column() {
     rt.frame(0.0);
     rt.frame(0.05);
 
-    macro_rules! header {
+    macro_rules! bounds {
         ($title:expr) => {
             rt.elements()
                 .iter()
@@ -589,13 +588,12 @@ fn wide_spreadsheet_scrolls_sideways_to_reach_every_column() {
         };
     }
 
-    let index_before = header!("#").expect("row index header");
+    let index_before = bounds!("#").expect("row index header");
     assert!(
-        header!("C12").is_none(),
+        bounds!("C12").is_none(),
         "horizontal windowing leaves the offscreen last column unmounted before scrolling"
     );
 
-    // A horizontal wheel gesture over the middle of the table scrolls it toward its last columns.
     let table = rt
         .elements()
         .iter()
@@ -604,6 +602,16 @@ fn wide_spreadsheet_scrolls_sideways_to_reach_every_column() {
         .rect;
     let (cx, cy) = (table[0] + table[2] / 2.0, table[1] + table[3] / 2.0);
     rt.pointer_move(cx, cy);
+    assert!(bounds!("Row-40").is_none());
+    for (dy, row) in [(-2000.0, "Row-40"), (2000.0, "Row-1")] {
+        rt.wheel_began();
+        rt.wheel(cx, cy, dy);
+        rt.wheel_ended();
+        rt.frame(0.05);
+        let rect = bounds!(row).expect("edge row mounted after scrolling");
+        assert!(rect[1] >= table[1] && rect[1] + rect[3] <= table[1] + table[3] + 1.0);
+    }
+
     rt.wheel_began();
     rt.wheel_xy(cx, cy, -600.0, 0.0);
     rt.wheel_ended();
@@ -611,8 +619,8 @@ fn wide_spreadsheet_scrolls_sideways_to_reach_every_column() {
         rt.frame(f64::from(step) * 0.05);
     }
 
-    let last_after = header!("C12").expect("last column header after scrolling");
-    let index_after = header!("#").expect("row index header after scrolling");
+    let last_after = bounds!("C12").expect("last column header after scrolling");
+    let index_after = bounds!("#").expect("row index header after scrolling");
     assert!(
         last_after[0] >= index_after[0] + index_after[2]
             && last_after[0] + last_after[2] <= PREVIEW_VIEWPORT.0 + 1.0,

@@ -4,11 +4,11 @@ Native Rust desktop client for Cowork built on [Rune](https://github.com/anomaly
 
 ## Running
 
-Run directly with Cargo (no Bun or Node install required):
+Build the server and app in one Cargo invocation to avoid recompiling shared dependencies with different features. With Cargo's default target directory, run:
 
 ```bash
-cargo build -p cowork-server --bin cowork-server
-cargo run -p cowork-desktop --bin cowork-desktop
+cargo build -p cowork-server -p cowork-desktop --bins
+./target/debug/cowork-desktop
 ```
 
 Or from the repository root via Bun (`bun run start` and `bun run desktop:rune` both build `cowork-server` and launch `cowork-desktop`, forwarding any extra arguments after `--`):
@@ -84,7 +84,7 @@ cargo bench --profile dev -p cowork-desktop --bench ui_perf           # the `car
 
 `idle` and `idle_with_bg_activity` should report zero commits. If either reports more, something in `poll` claims a change that no view reads. `settle` and `frames` are the median CPU time and frame count from the end of a navigation step until the runtime rests; a pane swap should rest within a frame or two. For a per-commit view/layout/text/apply breakdown, set `RUNE_COMMIT_BUDGET_MS=1`. Compare builds with paired, alternating runs on a quiet machine, using the median.
 
-The dev profile (`cargo run`, `bun run desktop:rune`) builds dependencies at `opt-level = 3` and `cowork-desktop` itself at `opt-level = 1` (root `Cargo.toml`) because generic `rune::Runtime<AppState>` frame/diff/layout code monomorphizes into `cowork-desktop`; all other workspace crates and `[profile.test]` remain at `opt-level = 0` for fast incremental rebuilds and testing.
+The dev and test profiles share build artifacts. Most crates stay unoptimized. The root `Cargo.toml` uses level 2 for selected rendering, JSON, and timestamp dependencies, and level 1 for `cowork-desktop` because it compiles Rune's generic `Runtime<AppState>` code.
 
 ## Module Ownership Layout
 

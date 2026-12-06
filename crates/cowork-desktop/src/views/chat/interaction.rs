@@ -23,7 +23,6 @@ use crate::views::base::{Tone, status_badge};
 
 use super::icons;
 use super::model::{ASK_SKIP_TOKEN, approval_risk_label, truncate_text};
-use super::row_version::ValueFp;
 
 const ASK_QUESTION_FALLBACK: &str = "The agent needs your input.";
 static EMPTY_ASK_EDIT: LazyLock<TextEdit> = LazyLock::new(TextEdit::default);
@@ -34,7 +33,7 @@ thread_local! {
 
 fn cached_ask_prompt_spec(req_key: &str, raw_questions: &Value) -> Rc<AskPromptSpec> {
     let mut h = DefaultHasher::new();
-    ValueFp(raw_questions).hash(&mut h);
+    raw_questions.hash(&mut h);
     let key = (req_key.to_string(), h.finish());
     ASK_SPEC_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();

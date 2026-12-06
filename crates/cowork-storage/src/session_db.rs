@@ -1042,53 +1042,19 @@ impl SessionDb {
                 .max(0) as u64;
 
             let events_res = if failure.is_none() && after_seq <= tail_seq {
-                let raw_rows: Vec<RawJournalRow> = {
-                    let mut stmt = sp.prepare_cached(
-                        "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
-                         FROM thread_journal_events
-                         WHERE thread_id = ?1 AND seq > ?2 AND seq <= ?3
-                         ORDER BY seq ASC",
-                    )?;
-                    let iter = stmt.query_map(
-                        params![thread_id, after_seq as i64, tail_seq as i64],
-                        |row| {
-                            Ok(RawJournalRow {
-                                seq: row.get(0)?,
-                                ts: row.get(1)?,
-                                event_type: row.get(2)?,
-                                turn_id: row.get(3)?,
-                                item_id: row.get(4)?,
-                                request_id: row.get(5)?,
-                                payload_json: row.get(6)?,
-                            })
-                        },
-                    )?;
-                    iter.collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                let mut decoded = Vec::with_capacity(raw_rows.len());
-                let mut decode_err: Option<StorageError> = None;
-                for raw in raw_rows {
-                    match decode_stored_json(&raw.payload_json) {
-                        Ok(payload) => decoded.push(PersistedThreadJournalEvent {
-                            thread_id: thread_id.to_string(),
-                            seq: raw.seq.max(0) as u64,
-                            ts: raw.ts,
-                            event_type: raw.event_type,
-                            turn_id: raw.turn_id,
-                            item_id: raw.item_id,
-                            request_id: raw.request_id,
-                            payload,
-                        }),
-                        Err(err) => {
-                            decode_err = Some(err);
-                            break;
-                        }
-                    }
+                match query_journal_events(
+                    &sp,
+                    thread_id,
+                    "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
+                     FROM thread_journal_events
+                     WHERE thread_id = ?1 AND seq > ?2 AND seq <= ?3
+                     ORDER BY seq ASC",
+                    params![thread_id, after_seq as i64, tail_seq as i64],
+                ) {
+                    // Only a bad payload should trigger snapshot fallback, not a failed read.
+                    Err(err @ StorageError::Sqlite(_)) => return Err(err),
+                    decoded => Some(decoded),
                 }
-                Some(match decode_err {
-                    Some(err) => Err(err),
-                    None => Ok(decoded),
-                })
             } else {
                 None
             };
@@ -1125,58 +1091,18 @@ impl SessionDb {
         after_seq: u64,
         limit: Option<usize>,
     ) -> Result<Vec<PersistedThreadJournalEvent>> {
+        // SQLite treats a negative LIMIT as unbounded.
+        let limit = limit.map_or(-1, |n| n.max(1) as i64);
         self.with_read_conn(|conn| {
-            let mut out = Vec::new();
-            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawJournalRow> {
-                Ok(RawJournalRow {
-                    seq: row.get(0)?,
-                    ts: row.get(1)?,
-                    event_type: row.get(2)?,
-                    turn_id: row.get(3)?,
-                    item_id: row.get(4)?,
-                    request_id: row.get(5)?,
-                    payload_json: row.get(6)?,
-                })
-            };
-
-            let raw_rows: Vec<_> = if let Some(lim) = limit {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
-                     FROM thread_journal_events
-                     WHERE thread_id = ?1 AND seq > ?2
-                     ORDER BY seq ASC
-                     LIMIT ?3",
-                )?;
-                let iter = stmt.query_map(
-                    params![thread_id, after_seq as i64, lim.max(1) as i64],
-                    map_row,
-                )?;
-                iter.collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
-                     FROM thread_journal_events
-                     WHERE thread_id = ?1 AND seq > ?2
-                     ORDER BY seq ASC",
-                )?;
-                let iter = stmt.query_map(params![thread_id, after_seq as i64], map_row)?;
-                iter.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-
-            for raw in raw_rows {
-                let payload: Value = decode_stored_json(&raw.payload_json)?;
-                out.push(PersistedThreadJournalEvent {
-                    thread_id: thread_id.to_string(),
-                    seq: raw.seq.max(0) as u64,
-                    ts: raw.ts,
-                    event_type: raw.event_type,
-                    turn_id: raw.turn_id,
-                    item_id: raw.item_id,
-                    request_id: raw.request_id,
-                    payload,
-                });
-            }
-            Ok(out)
+            query_journal_events(
+                conn,
+                thread_id,
+                "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
+                 FROM thread_journal_events
+                 WHERE thread_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC LIMIT ?3",
+                params![thread_id, after_seq as i64, limit],
+            )
         })
     }
 
@@ -1186,14 +1112,17 @@ impl SessionDb {
         thread_id: &str,
         event_type: &str,
     ) -> Result<Vec<PersistedThreadJournalEvent>> {
-        self.query_thread_journal_events(
-            "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
-             FROM thread_journal_events
-             WHERE thread_id = ?1 AND event_type = ?2
-             ORDER BY seq ASC",
-            thread_id,
-            params![thread_id, event_type],
-        )
+        self.with_read_conn(|conn| {
+            query_journal_events(
+                conn,
+                thread_id,
+                "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
+                 FROM thread_journal_events
+                 WHERE thread_id = ?1 AND event_type = ?2
+                 ORDER BY seq ASC",
+                params![thread_id, event_type],
+            )
+        })
     }
 
     /// The oldest `event_type` journal event of a thread whose payload has the string `value` at
@@ -1206,56 +1135,19 @@ impl SessionDb {
         value: &str,
     ) -> Result<Option<PersistedThreadJournalEvent>> {
         let path = format!("$.\"{}\"", payload_key.replace('"', ""));
-        Ok(self
-            .query_thread_journal_events(
+        self.with_read_conn(|conn| {
+            let events = query_journal_events(
+                conn,
+                thread_id,
                 "SELECT seq, ts, event_type, turn_id, item_id, request_id, payload_json
                  FROM thread_journal_events
                  WHERE thread_id = ?1 AND event_type = ?2
                    AND json_valid(payload_json) AND json_extract(payload_json, ?3) = ?4
                  ORDER BY seq ASC
                  LIMIT 1",
-                thread_id,
                 params![thread_id, event_type, path, value],
-            )?
-            .into_iter()
-            .next())
-    }
-
-    fn query_thread_journal_events(
-        &self,
-        sql: &str,
-        thread_id: &str,
-        query_params: &[&dyn rusqlite::ToSql],
-    ) -> Result<Vec<PersistedThreadJournalEvent>> {
-        self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(sql)?;
-            let raw_rows = stmt
-                .query_map(query_params, |row| {
-                    Ok(RawJournalRow {
-                        seq: row.get(0)?,
-                        ts: row.get(1)?,
-                        event_type: row.get(2)?,
-                        turn_id: row.get(3)?,
-                        item_id: row.get(4)?,
-                        request_id: row.get(5)?,
-                        payload_json: row.get(6)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut out = Vec::with_capacity(raw_rows.len());
-            for raw in raw_rows {
-                out.push(PersistedThreadJournalEvent {
-                    thread_id: thread_id.to_string(),
-                    seq: raw.seq.max(0) as u64,
-                    ts: raw.ts,
-                    event_type: raw.event_type,
-                    turn_id: raw.turn_id,
-                    item_id: raw.item_id,
-                    request_id: raw.request_id,
-                    payload: decode_stored_json(&raw.payload_json)?,
-                });
-            }
-            Ok(out)
+            )?;
+            Ok(events.into_iter().next())
         })
     }
 
@@ -3054,14 +2946,30 @@ struct RawSessionRecordRow {
     cost_tracker_json: Option<String>,
 }
 
-struct RawJournalRow {
-    seq: i64,
-    ts: String,
-    event_type: String,
-    turn_id: Option<String>,
-    item_id: Option<String>,
-    request_id: Option<String>,
-    payload_json: String,
+fn query_journal_events(
+    conn: &Connection,
+    thread_id: &str,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<PersistedThreadJournalEvent>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query(params)?;
+    let mut events = Vec::new();
+    while let Some(row) = rows.next()? {
+        // Decode SQLite's borrowed text before advancing, rather than buffering a second history.
+        let json = row.get_ref(6)?.as_str().map_err(rusqlite::Error::from)?;
+        events.push(PersistedThreadJournalEvent {
+            thread_id: thread_id.to_owned(),
+            seq: row.get::<_, i64>(0)?.max(0) as u64,
+            ts: row.get(1)?,
+            event_type: row.get(2)?,
+            turn_id: row.get(3)?,
+            item_id: row.get(4)?,
+            request_id: row.get(5)?,
+            payload: decode_stored_json(json)?,
+        });
+    }
+    Ok(events)
 }
 
 /// Fail-closed policy for a stored `sandbox_json` that cannot be parsed: read-only, no network,

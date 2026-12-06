@@ -20,8 +20,8 @@ This guide covers everything you need to start contributing to the project.
 git clone <repo-url> && cd agent-coworker
 
 # Native Rust surfaces (no JS install required):
-cargo build -p cowork-server --bin cowork-server
-cargo run -p cowork-desktop --bin cowork-desktop # Native Rune desktop app
+cargo build -p cowork-server -p cowork-desktop --bins # Share dependencies across both binaries
+./target/debug/cowork-desktop                  # Native Rune desktop app (default target directory)
 cargo run -p cowork-cli --bin cowork             # Rust CLI REPL
 cargo run -p cowork-server --bin cowork-server   # Standalone WebSocket server
 

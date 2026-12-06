@@ -12,8 +12,10 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
 use axum::routing::{get, post};
+use cowork_harness::TurnIdempotencyLedger;
 use cowork_protocol::WEBSOCKET_SUBPROTOCOL;
 use cowork_server::{ServerOptions, start_server};
+use cowork_storage::ThreadJournalEventInput;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -321,27 +323,52 @@ async fn start_turn(ws: &mut WsStream, id: &str, params: Value, notifs: &mut Vec
     call_collecting(ws, id, "turn/start", params, notifs).await
 }
 
-/// More accepted `clientMessageId`s than the in-memory cache holds: a retry of the oldest one
-/// must replay its original turn (from the journal receipt) instead of starting a new turn,
-/// both in the same process and after a restart.
+/// Evicted `clientMessageId`s replay from durable receipts, both live and after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn evicted_client_message_id_replays_the_original_turn_across_restart() {
-    const TURNS: usize = 257;
+    const CAPACITY: usize = 256;
     let env = Env::new(Vec::new()).await;
     let server = start_server(env.options()).await.unwrap();
     let mut ws = connect(server.ws_url()).await;
     let thread_id = start_thread(&mut ws, &env.workspace).await;
+    let params = |i: usize| json!({ "threadId": thread_id, "clientMessageId": format!("cmsg-{i}"), "input": format!("message {i}") });
 
+    // Seed the middle receipts before the first turn hydrates the ledger. Replaying them
+    // through the socket makes turn 0 least recently used, without running 255 more model
+    // calls and storing a growing conversation in every captured request.
+    let receipts = (1..CAPACITY)
+        .map(|i| {
+            let turn_id = format!("seed-{i}");
+            ThreadJournalEventInput {
+                thread_id: thread_id.clone(),
+                ts: "2026-04-17T12:00:00.000Z".into(),
+                event_type: "internal/userMessageAccepted".into(),
+                payload: TurnIdempotencyLedger::build_journal_payload(
+                    &format!("cmsg-{i}"),
+                    &turn_id,
+                    &TurnIdempotencyLedger::fingerprint_input(&format!("message {i}"), &[]),
+                ),
+                turn_id: Some(turn_id),
+                item_id: None,
+                request_id: None,
+            }
+        })
+        .collect();
+    server
+        .runtime()
+        .journal
+        .enqueue_batch(receipts)
+        .await
+        .unwrap();
     let mut first_turn_id = String::new();
-    for i in 0..TURNS {
+    for i in 0..=CAPACITY {
         let mut notifs = Vec::new();
-        let res = start_turn(
-            &mut ws,
-            &format!("t{i}"),
-            json!({ "threadId": thread_id, "clientMessageId": format!("cmsg-{i}"), "input": format!("message {i}") }),
-            &mut notifs,
-        )
-        .await;
+        let res = start_turn(&mut ws, &format!("t{i}"), params(i), &mut notifs).await;
+        if (1..CAPACITY).contains(&i) {
+            assert_eq!(res["result"]["replayed"], true, "{res}");
+            assert_eq!(res["result"]["turn"]["id"], format!("seed-{i}"));
+            continue;
+        }
         let turn_id = res["result"]["turn"]["id"]
             .as_str()
             .unwrap_or_else(|| panic!("turn {i} failed: {res}"))
@@ -351,15 +378,9 @@ async fn evicted_client_message_id_replays_the_original_turn_across_restart() {
         }
         await_turn_completed(&mut ws, &turn_id, &mut notifs).await;
     }
-    assert_eq!(env.bodies().len(), TURNS);
+    assert_eq!(env.bodies.lock().unwrap().len(), 2);
 
-    let retry = call(
-        &mut ws,
-        "retry-0",
-        "turn/start",
-        json!({ "threadId": thread_id, "clientMessageId": "cmsg-0", "input": "message 0" }),
-    )
-    .await;
+    let retry = call(&mut ws, "retry-0", "turn/start", params(0)).await;
     assert_eq!(retry["result"]["replayed"], json!(true), "{retry}");
     assert_eq!(retry["result"]["turn"]["id"], json!(first_turn_id));
     let conflict = call(
@@ -370,34 +391,24 @@ async fn evicted_client_message_id_replays_the_original_turn_across_restart() {
     )
     .await;
     assert!(conflict.get("error").is_some(), "{conflict}");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        env.bodies().len(),
-        TURNS,
-        "a replay must not reach the provider"
-    );
-
     drop(ws);
     server.shutdown().await;
 
     let server = start_server(env.options()).await.unwrap();
     let mut ws = connect(server.ws_url()).await;
-    let retry = call(
-        &mut ws,
-        "retry-0-restarted",
-        "turn/start",
-        json!({ "threadId": thread_id, "clientMessageId": "cmsg-0", "input": "message 0" }),
-    )
-    .await;
-    assert_eq!(retry["result"]["replayed"], json!(true), "{retry}");
-    assert_eq!(retry["result"]["turn"]["id"], json!(first_turn_id));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // On restart the journal order, not the previous LRU order, evicts the first seed.
+    for (i, expected) in [(0, first_turn_id.as_str()), (1, "seed-1")] {
+        let retry = call(&mut ws, "retry-restarted", "turn/start", params(i)).await;
+        assert_eq!(retry["result"]["replayed"], true, "{retry}");
+        assert_eq!(retry["result"]["turn"]["id"], expected);
+    }
+    drop(ws);
+    server.shutdown().await;
     assert_eq!(
-        env.bodies().len(),
-        TURNS,
+        env.bodies.lock().unwrap().len(),
+        2,
         "a replay must not reach the provider"
     );
-    server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

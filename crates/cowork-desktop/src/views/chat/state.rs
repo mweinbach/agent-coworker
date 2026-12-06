@@ -10,7 +10,9 @@ use rune::TextEdit;
 use rune_kit::ComboboxState;
 use rune_kit::diff::DiffState;
 
-use super::model::MentionItem;
+use crate::state::{ChatInteraction, FeedItem, ToolRunStatus};
+
+use super::model::{MentionItem, awaiting_tool_approval};
 
 pub const DEFAULT_VISIBLE_FEED_COUNT: usize = 80;
 pub const FEED_OLDER_PAGE_SIZE: usize = 60;
@@ -36,6 +38,25 @@ pub struct CitationPopoverState {
 pub struct MentionPopoverState {
     pub anchor_key: String,
     pub item: MentionItem,
+}
+
+#[derive(Clone, Copy, Default, Hash)]
+pub(super) struct FeedScroll {
+    away_from_bottom: bool,
+    far_from_bottom: bool,
+    seen_count: Option<usize>,
+}
+
+impl FeedScroll {
+    /// `Some(0)` still shows the jump button when scrolled far from the latest message.
+    pub(super) fn jump_count(self, total_items: usize) -> Option<usize> {
+        let unseen = if self.away_from_bottom {
+            total_items.saturating_sub(self.seen_count.unwrap_or(total_items))
+        } else {
+            0
+        };
+        (self.far_from_bottom || unseen > 0).then_some(unseen)
+    }
 }
 
 /// Local UI state for the chat view, landing composer, feed, tool cards, and chat dialogs.
@@ -108,14 +129,7 @@ pub struct ChatUiState {
     pub cancel_subagents_thread_id: Option<String>,
     /// Number of tail feed items currently rendered per thread key.
     pub feed_visible_count_by_thread: HashMap<String, usize>,
-    /// Latest `on_at_bottom` signal per thread key.
-    pub feed_at_bottom_by_thread: HashMap<String, bool>,
-    /// Latest `on_far_from_bottom_under` signal per thread key (drives jump-to-latest pill).
-    pub feed_far_from_bottom_by_thread: HashMap<String, bool>,
-    /// Unseen appended updates while scrolled away from the bottom, per thread key.
-    pub feed_unseen_updates_by_thread: HashMap<String, usize>,
-    /// Last rendered item count observed while at the bottom, per thread key.
-    pub feed_seen_count_by_thread: HashMap<String, usize>,
+    feed_scroll_by_thread: HashMap<String, FeedScroll>,
     /// Nested live activity timeline scroll at-bottom tracking, keyed by group ID.
     pub activity_at_bottom: HashMap<String, bool>,
     /// Transient `"Copied"` indicator `(target_key, expires_at_secs)`.
@@ -168,10 +182,7 @@ impl Default for ChatUiState {
             cancel_subagents_open: false,
             cancel_subagents_thread_id: None,
             feed_visible_count_by_thread: HashMap::new(),
-            feed_at_bottom_by_thread: HashMap::new(),
-            feed_far_from_bottom_by_thread: HashMap::new(),
-            feed_unseen_updates_by_thread: HashMap::new(),
-            feed_seen_count_by_thread: HashMap::new(),
+            feed_scroll_by_thread: HashMap::new(),
             activity_at_bottom: HashMap::new(),
             copied_feedback: None,
             ask_text_edits: HashMap::new(),
@@ -232,6 +243,12 @@ impl ChatUiState {
             .get(tool_id)
             .copied()
             .unwrap_or(default_open)
+    }
+
+    pub(super) fn has_open_diff(&self, item: &FeedItem, pending: &[ChatInteraction]) -> bool {
+        matches!(item, FeedItem::Tool { id, status, .. }
+            if self.tool_diff_states.contains_key(id)
+                && self.is_tool_expanded(id, awaiting_tool_approval(pending, id) || *status == ToolRunStatus::Failed))
     }
 
     /// Toggles an individual tool detail card relative to its current state.
@@ -302,72 +319,31 @@ impl ChatUiState {
         far_from_bottom: Option<bool>,
         total_items: usize,
     ) {
+        let scroll = self
+            .feed_scroll_by_thread
+            .entry(thread_key.to_owned())
+            .or_default();
         if let Some(at) = at_bottom {
-            self.feed_at_bottom_by_thread
-                .insert(thread_key.to_string(), at);
-            if at {
-                self.feed_unseen_updates_by_thread
-                    .insert(thread_key.to_string(), 0);
-                self.feed_seen_count_by_thread
-                    .insert(thread_key.to_string(), total_items);
-            }
+            scroll.away_from_bottom = !at;
         }
         if let Some(far) = far_from_bottom {
-            self.feed_far_from_bottom_by_thread
-                .insert(thread_key.to_string(), far);
-            if !far {
-                self.feed_unseen_updates_by_thread
-                    .insert(thread_key.to_string(), 0);
-                self.feed_seen_count_by_thread
-                    .insert(thread_key.to_string(), total_items);
-            }
+            scroll.far_from_bottom = far;
+        }
+        if at_bottom == Some(true) || far_from_bottom == Some(false) {
+            scroll.seen_count = Some(total_items);
         }
     }
 
     /// Clears unseen update count when the user jumps back to the bottom.
     pub fn mark_jumped_to_latest(&mut self, thread_key: &str, total_items: usize) {
-        self.feed_at_bottom_by_thread
-            .insert(thread_key.to_string(), true);
-        self.feed_far_from_bottom_by_thread
-            .insert(thread_key.to_string(), false);
-        self.feed_unseen_updates_by_thread
-            .insert(thread_key.to_string(), 0);
-        self.feed_seen_count_by_thread
-            .insert(thread_key.to_string(), total_items);
+        self.update_scroll_state(thread_key, Some(true), Some(false), total_items);
     }
 
-    /// Returns whether the jump-to-latest pill should be displayed for `thread_key`.
-    pub fn show_jump_to_latest(&self, thread_key: &str, total_items: usize) -> bool {
-        let far = self
-            .feed_far_from_bottom_by_thread
+    pub(super) fn feed_scroll(&self, thread_key: &str) -> FeedScroll {
+        self.feed_scroll_by_thread
             .get(thread_key)
             .copied()
-            .unwrap_or(false);
-        let unseen = self.unseen_update_count(thread_key, total_items);
-        far || unseen > 0
-    }
-
-    /// Returns unseen updates appended while detached from the bottom.
-    pub fn unseen_update_count(&self, thread_key: &str, total_items: usize) -> usize {
-        let at_bottom = self
-            .feed_at_bottom_by_thread
-            .get(thread_key)
-            .copied()
-            .unwrap_or(true);
-        if at_bottom {
-            return 0;
-        }
-        let baseline = self
-            .feed_seen_count_by_thread
-            .get(thread_key)
-            .copied()
-            .unwrap_or(total_items);
-        let recorded = self
-            .feed_unseen_updates_by_thread
-            .get(thread_key)
-            .copied()
-            .unwrap_or(0);
-        recorded.max(total_items.saturating_sub(baseline))
+            .unwrap_or_default()
     }
 
     /// Clears transient `ask` form buffers and active step for `req_key` after WS confirmation.
@@ -393,5 +369,26 @@ impl ChatUiState {
                 .iter()
                 .any(|rk| q_key.starts_with(rk) && q_key.as_bytes().get(rk.len()) == Some(&b':'))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jump_count_tracks_detached_updates_per_view_and_resets_on_return() {
+        let mut ui = ChatUiState::default();
+        ui.mark_jumped_to_latest("chat", 10);
+        ui.update_scroll_state("chat", Some(false), None, 10);
+        assert_eq!(ui.feed_scroll("chat").jump_count(12), Some(2));
+        assert_eq!(ui.feed_scroll("agent:child").jump_count(12), None);
+        ui.update_scroll_state("chat", None, Some(true), 12);
+        assert_eq!(ui.feed_scroll("chat").jump_count(9), Some(0));
+        ui.update_scroll_state("chat", None, Some(false), 12);
+        assert_eq!(ui.feed_scroll("chat").jump_count(12), None);
+        assert_eq!(ui.feed_scroll("chat").jump_count(13), Some(1));
+        ui.mark_jumped_to_latest("chat", 13);
+        assert_eq!(ui.feed_scroll("chat").jump_count(14), None);
     }
 }

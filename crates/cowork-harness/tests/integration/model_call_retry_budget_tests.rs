@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,7 +23,6 @@ use cowork_providers::{
 use cowork_tools::ToolExecutionContext;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 struct NullSink;
 
@@ -60,41 +58,14 @@ impl ProviderTransport for AlwaysUnavailableTransport {
     }
 }
 
-struct TestDirs {
-    root: PathBuf,
-    home: PathBuf,
-    ws: PathBuf,
-}
-
-impl TestDirs {
-    fn new() -> Self {
-        let base = if cfg!(target_os = "macos") {
-            PathBuf::from("/private/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let root = base.join(format!("cowork-harness-retry-budget-{}", Uuid::new_v4()));
-        let home = root.join("home");
-        let ws = root.join("workspace");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&ws).unwrap();
-        Self {
-            root: fs::canonicalize(&root).unwrap(),
-            home: fs::canonicalize(home).unwrap(),
-            ws: fs::canonicalize(ws).unwrap(),
-        }
-    }
-}
-
-impl Drop for TestDirs {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
 /// Runs one turn against an always-503 provider and returns the number of model requests made.
 async fn requests_for(model_max_retries: Option<u32>) -> usize {
-    let dirs = TestDirs::new();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let ws = root.join("ws");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&ws).unwrap();
     let sink: Arc<dyn HarnessEventSink> = Arc::new(NullSink);
     let interactions = Arc::new(InteractionManager::new("thread-1", sink.clone()));
     let steer = Arc::new(SteerCoordinator::new(
@@ -103,17 +74,13 @@ async fn requests_for(model_max_retries: Option<u32>) -> usize {
         sink.clone(),
         None,
     ));
-    let mut tool_ctx = ToolExecutionContext::new_for_tests(
-        dirs.home.clone(),
-        dirs.ws.clone(),
-        ProviderName::Openai,
-        "gpt-5.4",
-    );
+    let mut tool_ctx =
+        ToolExecutionContext::new_for_tests(home, ws, ProviderName::Openai, "gpt-5.4");
     tool_ctx.approval_handler = Some(interactions.clone());
     let mut cost_tracker = SessionCostTracker::new("thread-1", None);
 
-    // `maxRetryDelayMs: 0` collapses the backoff so the default 4-attempt budget runs instantly.
-    let provider_options = json!({ "openai": { "maxRetryDelayMs": 0 } })
+    // Zero means uncapped. Keep real retries, but don't wait seconds to test their count.
+    let provider_options = json!({ "openai": { "maxRetryDelayMs": 1 } })
         .as_object()
         .cloned()
         .unwrap();

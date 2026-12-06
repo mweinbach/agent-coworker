@@ -21,94 +21,53 @@ use super::components::{
 use super::feed_row::{FeedRowContext, build_feed_row};
 use super::interaction::{build_interaction_card, interaction_card_key};
 use super::model::{
-    ActivityGroup, ActivityNode, ChatRenderItem, MentionCatalog, build_chat_render_items,
-    cached_mention_catalog_for_state, day_bucket_key, format_day_separator, is_hidden_retry_turn,
-    item_id, local_day_bucket, prepare_feed, select_feed_window, should_show_working_placeholder,
+    ActivityGroup, ChatRenderItem, MentionCatalog, build_chat_render_items,
+    cached_mention_catalog_for_state, day_bucket_key, format_day_separator, item_id,
+    item_is_streaming, item_timestamp_ms, local_day_bucket, select_feed_window,
+    should_show_working_placeholder,
 };
 use super::row_version::{
-    activity_ui_signature, feed_fast_signature, group_agents_signature, group_copied_key,
-    group_has_active_diff_state, group_has_images, group_has_math, group_interactions_signature,
-    group_ui_signature, has_any_expanded_diff, hash_feed_item_or_rev, hash_group_or_rev,
-    item_has_images, item_has_math, resolve_item_rev, row_copied_key, set_signature,
+    activity_ui_signature, feed_fast_signature, hash_feed_item_or_rev, item_has_images,
+    item_has_math, resolve_item_rev, row_copied_key, set_signature,
 };
 use super::state::FEED_OLDER_PAGE_SIZE;
 
-/// Where a feed's items live in `AppState`. Transcript rows are built at layout time, only for
-/// the mounted window, from the state the window hands them, so they look their items up here.
-#[derive(Clone, Debug)]
-pub enum FeedSource {
-    /// A thread's own transcript and its pending interactions and subagents.
-    Thread(String),
-    /// A subagent run's transcript, shown in the agent viewer.
-    AgentRun { thread_id: String, agent_id: String },
-}
-
 /// The state a feed reads, borrowed from `AppState`.
+#[derive(Default)]
 struct FeedRefs<'s> {
     feed: &'s [FeedItem],
     feed_rev: u64,
     item_revs: &'s [u64],
+    last_event_seq: u64,
     pending_interactions: &'s [ChatInteraction],
     agents: &'s [ThreadAgentSummary],
 }
 
-impl FeedSource {
-    fn resolve<'s>(&self, s: &'s AppState) -> FeedRefs<'s> {
-        match self {
-            FeedSource::Thread(id) => {
-                let rt = s.thread_runtime_by_id.get(id);
-                FeedRefs {
-                    feed: rt.map(|r| r.feed.as_slice()).unwrap_or(&[]),
-                    feed_rev: rt.map_or(0, |r| r.feed_rev),
-                    item_revs: rt.map(|r| r.item_revs.as_slice()).unwrap_or(&[]),
-                    pending_interactions: rt
-                        .map(|r| r.pending_interactions.as_slice())
-                        .unwrap_or(&[]),
-                    agents: rt.map(|r| r.agents.as_slice()).unwrap_or(&[]),
-                }
-            }
-            FeedSource::AgentRun {
-                thread_id,
-                agent_id,
-            } => {
-                if let Some(rt) = s
-                    .thread_runtime_by_id
-                    .get(agent_id)
-                    .filter(|r| !r.feed.is_empty())
-                {
-                    return FeedRefs {
-                        feed: rt.feed.as_slice(),
-                        feed_rev: rt.feed_rev,
-                        item_revs: rt.item_revs.as_slice(),
-                        pending_interactions: &[],
-                        agents: &[],
-                    };
-                }
-                let rt = s.thread_runtime_by_id.get(thread_id);
-                let feed = rt
-                    .and_then(|r| r.agent_run_feeds.get(agent_id))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let (feed_rev, item_revs) = rt
-                    .and_then(|r| r.agent_run_feed_revs.get(agent_id))
-                    .map(|(rev, revs)| (*rev, revs.as_slice()))
-                    .unwrap_or((0, &[]));
-                FeedRefs {
-                    feed,
-                    feed_rev,
-                    item_revs,
-                    pending_interactions: &[],
-                    agents: &[],
-                }
-            }
+impl<'s> FeedRefs<'s> {
+    fn resolve(s: &'s AppState, thread_id: &str, is_agent_viewer: bool) -> Self {
+        let Some(rt) = s.thread_runtime_by_id.get(thread_id) else {
+            return Self::default();
+        };
+        Self {
+            feed: &rt.feed,
+            feed_rev: rt.feed_rev,
+            item_revs: &rt.item_revs,
+            last_event_seq: rt.last_event_seq,
+            pending_interactions: if is_agent_viewer {
+                &[]
+            } else {
+                &rt.pending_interactions
+            },
+            agents: if is_agent_viewer { &[] } else { &rt.agents },
         }
     }
 }
 
 /// Parameters configuring one feed viewport instance (main chat or subagent viewer).
 pub struct ChatFeedProps<'a> {
+    /// View-local key for paging and scroll state, distinct from the child thread ID in a drawer.
     pub thread_key: &'a str,
-    pub source: FeedSource,
+    pub thread_id: &'a str,
     pub thread_busy: bool,
     pub hydrating: bool,
     pub transcript_only: bool,
@@ -124,125 +83,10 @@ pub struct ChatFeedProps<'a> {
     pub frame_key: &'a str,
 }
 
-/// Owned index-based node layout for an `ActivityGroup` so `FeedRows::build` reconstructs
-/// `&FeedItem` references in O(group.len()) without re-running `prepare_feed` / `build_chat_render_items`.
-enum OwnedActivityNode {
-    Reasoning(usize),
-    ToolCluster {
-        cluster_id: String,
-        title: String,
-        item_indices: Vec<usize>,
-    },
-}
-
-struct OwnedActivityGroupSpec {
-    id: String,
-    item_indices: Vec<usize>,
-    nodes: Vec<OwnedActivityNode>,
-    is_live: bool,
-    tool_count: usize,
-    has_reasoning: bool,
-    error_count: usize,
-    has_pending_approval: bool,
-    started_at_ms: i64,
-    ended_at_ms: i64,
-    is_retryable: bool,
-    current_action: String,
-    summary_label: String,
-}
-
-impl OwnedActivityGroupSpec {
-    fn from_group(feed: &[FeedItem], group: &ActivityGroup<'_>) -> Self {
-        let item_indices = group
-            .items
-            .iter()
-            .map(|item| feed_index(feed, item))
-            .collect();
-        let nodes = group
-            .nodes
-            .iter()
-            .map(|node| match node {
-                ActivityNode::Reasoning(item) => {
-                    OwnedActivityNode::Reasoning(feed_index(feed, item))
-                }
-                ActivityNode::ToolCluster {
-                    cluster_id,
-                    title,
-                    items,
-                } => OwnedActivityNode::ToolCluster {
-                    cluster_id: cluster_id.clone(),
-                    title: title.clone(),
-                    item_indices: items.iter().map(|item| feed_index(feed, item)).collect(),
-                },
-            })
-            .collect();
-        Self {
-            id: group.id.clone(),
-            item_indices,
-            nodes,
-            is_live: group.is_live,
-            tool_count: group.tool_count,
-            has_reasoning: group.has_reasoning,
-            error_count: group.error_count,
-            has_pending_approval: group.has_pending_approval,
-            started_at_ms: group.started_at_ms,
-            ended_at_ms: group.ended_at_ms,
-            is_retryable: group.is_retryable,
-            current_action: group.current_action.clone(),
-            summary_label: group.summary_label.clone(),
-        }
-    }
-
-    fn resolve<'a>(&self, feed: &'a [FeedItem]) -> Option<ActivityGroup<'a>> {
-        let mut items = Vec::with_capacity(self.item_indices.len());
-        for &idx in &self.item_indices {
-            items.push(feed.get(idx)?);
-        }
-        let mut nodes = Vec::with_capacity(self.nodes.len());
-        for node in &self.nodes {
-            match node {
-                OwnedActivityNode::Reasoning(idx) => {
-                    nodes.push(ActivityNode::Reasoning(feed.get(*idx)?));
-                }
-                OwnedActivityNode::ToolCluster {
-                    cluster_id,
-                    title,
-                    item_indices,
-                } => {
-                    let mut cluster_items = Vec::with_capacity(item_indices.len());
-                    for &idx in item_indices {
-                        cluster_items.push(feed.get(idx)?);
-                    }
-                    nodes.push(ActivityNode::ToolCluster {
-                        cluster_id: cluster_id.clone(),
-                        title: title.clone(),
-                        items: cluster_items,
-                    });
-                }
-            }
-        }
-        Some(ActivityGroup {
-            id: self.id.clone(),
-            items,
-            nodes,
-            is_live: self.is_live,
-            tool_count: self.tool_count,
-            has_reasoning: self.has_reasoning,
-            error_count: self.error_count,
-            has_pending_approval: self.has_pending_approval,
-            started_at_ms: self.started_at_ms,
-            ended_at_ms: self.ended_at_ms,
-            is_retryable: self.is_retryable,
-            current_action: self.current_action.clone(),
-            summary_label: self.summary_label.clone(),
-        })
-    }
-}
-
 /// One row of the virtual transcript stack.
 enum RowSpec {
     /// A cheap row the view builds outright (banner, pager, day separator, placeholder, card).
-    Ready { key: String, el: El },
+    Ready { key: String, el: Box<El> },
     /// A transcript item at `index` in the source feed; memo version is computed lazily on mount.
     Item {
         key: String,
@@ -250,10 +94,7 @@ enum RowSpec {
         index: usize,
     },
     /// An activity group with pre-indexed feed references; memo version is computed lazily on mount.
-    Group {
-        key: String,
-        group: OwnedActivityGroupSpec,
-    },
+    Group { key: String, group: ActivityGroup },
 }
 
 impl RowSpec {
@@ -270,8 +111,7 @@ impl RowSpec {
 /// at layout time after the view has returned.
 struct FeedRows {
     rows: Vec<RowSpec>,
-    source: FeedSource,
-    thread_key: String,
+    thread_id: String,
     workspace_id: Option<String>,
     workspace_path: Option<String>,
     catalog: Rc<MentionCatalog>,
@@ -291,9 +131,9 @@ impl FeedRows {
         };
         let (k, t) = (&self.kit, &self.tokens);
         match spec {
-            RowSpec::Ready { el, .. } => el.clone(),
+            RowSpec::Ready { el, .. } => el.as_ref().clone(),
             RowSpec::Item { key, id, index } => {
-                let refs = self.source.resolve(s);
+                let refs = FeedRefs::resolve(s, &self.thread_id, self.is_agent_viewer);
                 let resolved = refs
                     .feed
                     .get(*index)
@@ -325,7 +165,7 @@ impl FeedRows {
                     copied_key: scoped_copied,
                     interim_note,
                 };
-                if is_streaming_row(item) {
+                if item_is_streaming(item) {
                     return build_feed_row(s, k, t, item, &ctx);
                 }
                 let mut h = DefaultHasher::new();
@@ -362,17 +202,20 @@ impl FeedRows {
                     build_feed_row(s, k, t, item, &ctx)
                 })
             }
-            RowSpec::Group {
-                key,
-                group: owned_group,
-            } => {
-                let refs = self.source.resolve(s);
-                let Some(group) = owned_group.resolve(refs.feed) else {
+            RowSpec::Group { key, group } => {
+                let refs = FeedRefs::resolve(s, &self.thread_id, self.is_agent_viewer);
+                // A virtual row can outlive a transcript replacement. Indices are in ascending
+                // source order, so checking the last one bounds the entire group.
+                if group
+                    .indices
+                    .last()
+                    .is_none_or(|&last| last >= refs.feed.len())
+                {
                     return col().key(key.as_str());
-                };
-                let scoped_copied = group_copied_key(self.copied_key.as_deref(), &group);
+                }
                 let ctx = ActivityCardContext {
-                    thread_id: &self.thread_key,
+                    thread_id: &self.thread_id,
+                    is_agent_viewer: self.is_agent_viewer,
                     workspace_id: self.workspace_id.as_deref(),
                     workspace_path: self.workspace_path.as_deref(),
                     feed: refs.feed,
@@ -380,50 +223,13 @@ impl FeedRows {
                     pending_interactions: refs.pending_interactions,
                     agents: refs.agents,
                     external_cache: self.external_cache.clone(),
-                    copied_key: scoped_copied,
+                    copied_key: self.copied_key.as_deref(),
                     shared_version: self.shared_version,
                 };
-                if group.is_live
-                    || group_has_active_diff_state(&s.chat_ui, &group, refs.pending_interactions)
-                {
-                    return build_activity_group_card(s, k, t, &group, &ctx);
-                }
-                let mut h = DefaultHasher::new();
-                self.shared_version.hash(&mut h);
-                hash_group_or_rev(
-                    &group,
-                    refs.feed,
-                    refs.item_revs,
-                    &owned_group.item_indices,
-                    &mut h,
-                );
-                scoped_copied.hash(&mut h);
-                group_ui_signature(&s.chat_ui, &group).hash(&mut h);
-                group_interactions_signature(refs.pending_interactions, &group).hash(&mut h);
-                group_agents_signature(refs.agents, &group).hash(&mut h);
-                if group_has_math(&group) {
-                    super::math::raster_generation().hash(&mut h);
-                }
-                if group_has_images(&group) {
-                    super::attachments::image_decode_generation().hash(&mut h);
-                }
-                memo(key.as_str(), h.finish(), || {
-                    build_activity_group_card(s, k, t, &group, &ctx)
-                })
+                build_activity_group_card(s, k, t, key, group, &ctx)
             }
         }
     }
-}
-
-fn count_prepared_feed(feed: &[FeedItem], developer_mode: bool) -> usize {
-    feed.iter()
-        .filter(|item| match item {
-            FeedItem::Todos { .. } => false,
-            FeedItem::Log { .. } | FeedItem::System { .. } => developer_mode,
-            FeedItem::Message { .. } => !is_hidden_retry_turn(item),
-            FeedItem::Reasoning { .. } | FeedItem::Tool { .. } | FeedItem::Error { .. } => true,
-        })
-        .count()
 }
 
 fn compute_shared_row_version(s: &AppState, t: &ThemeTokens, props: &ChatFeedProps<'_>) -> u64 {
@@ -462,19 +268,14 @@ pub(super) fn compute_feed_surface_version(
     t: &ThemeTokens,
     props: &ChatFeedProps<'_>,
 ) -> Option<u64> {
-    let refs = props.source.resolve(s);
-    if !refs.pending_interactions.is_empty() || has_any_expanded_diff(&s.chat_ui, refs.feed) {
+    let refs = FeedRefs::resolve(s, props.thread_id, props.is_agent_viewer);
+    let developer_mode = s.desktop_settings.developer_mode && !props.is_agent_viewer;
+    let visible_count = s.chat_ui.visible_count_for(props.thread_key);
+    if !refs.pending_interactions.is_empty()
+        || super::model::has_visible_diff(&s.chat_ui, refs.feed, developer_mode, visible_count)
+    {
         return None;
     }
-    let developer_mode = s.desktop_settings.developer_mode && !props.is_agent_viewer;
-    let total_items = count_prepared_feed(refs.feed, developer_mode);
-    let visible_count = s.chat_ui.visible_count_for(props.thread_key);
-    let show_jump = s.chat_ui.show_jump_to_latest(props.thread_key, total_items);
-    let unseen = if show_jump {
-        s.chat_ui.unseen_update_count(props.thread_key, total_items)
-    } else {
-        0
-    };
     let copied_key = s
         .chat_ui
         .copied_feedback
@@ -482,17 +283,6 @@ pub(super) fn compute_feed_surface_version(
         .filter(|(k, _)| s.chat_ui.is_copied(k, s.now_secs))
         .map(|(k, _)| k.as_str());
     let (_, catalog_sig) = cached_mention_catalog_for_state(s);
-    let last_event_seq = match &props.source {
-        FeedSource::Thread(id) => s
-            .thread_runtime_by_id
-            .get(id)
-            .map_or(0, |r| r.last_event_seq),
-        FeedSource::AgentRun { agent_id, .. } => s
-            .thread_runtime_by_id
-            .get(agent_id)
-            .map_or(0, |r| r.last_event_seq),
-    };
-
     let mut h = DefaultHasher::new();
     compute_shared_row_version(s, t, props).hash(&mut h);
     (
@@ -509,14 +299,20 @@ pub(super) fn compute_feed_surface_version(
         .hash(&mut h);
     (
         visible_count,
-        show_jump,
-        unseen,
+        s.chat_ui.feed_scroll(props.thread_key),
         copied_key,
         catalog_sig,
-        last_event_seq,
+        refs.last_event_seq,
     )
         .hash(&mut h);
-    feed_fast_signature(refs.feed, refs.feed_rev, refs.item_revs).hash(&mut h);
+    feed_fast_signature(
+        refs.feed,
+        refs.feed_rev,
+        refs.item_revs,
+        developer_mode,
+        visible_count,
+    )
+    .hash(&mut h);
     refs.agents.hash(&mut h);
     activity_ui_signature(&s.chat_ui).hash(&mut h);
     (
@@ -540,7 +336,7 @@ pub(super) fn compute_feed_surface_version(
 }
 
 /// Memoized entry point around `build_chat_feed` wrapped in `surface_key` so typing in the
-/// composer, opening pickers, or hovering chrome skips `prepare_feed` /
+/// composer, opening pickers, or hovering chrome skips `select_feed_window` /
 /// `build_chat_render_items` entirely while preserving the exact `"chat-feed-surface"` key.
 pub fn build_chat_feed_surface(
     s: &AppState,
@@ -563,7 +359,8 @@ pub fn build_chat_feed_surface(
 }
 
 fn estimate_virtual_row_height(
-    render_items: &[ChatRenderItem<'_>],
+    feed: &[FeedItem],
+    render_items: &[ChatRenderItem],
     ui: &super::state::ChatUiState,
 ) -> f32 {
     if render_items.is_empty() {
@@ -572,7 +369,7 @@ fn estimate_virtual_row_height(
     let mut sum = 0.0_f32;
     for node in render_items {
         let est = match node {
-            ChatRenderItem::Row(item) => match item {
+            ChatRenderItem::Row(index) => match &feed[*index] {
                 FeedItem::Message {
                     role: FeedMessageRole::User,
                     content,
@@ -597,8 +394,8 @@ fn estimate_virtual_row_height(
                 _ => 56.0,
             },
             ChatRenderItem::ActivityGroup(group) => {
-                if ui.is_activity_expanded(&group.id, group.default_open()) {
-                    (64.0 + (group.nodes.len() as f32) * 38.0).clamp(96.0, 360.0)
+                if ui.is_activity_expanded(&group.id, group.default_open) {
+                    (64.0 + (group.indices.len() as f32) * 38.0).clamp(96.0, 360.0)
                 } else {
                     36.0
                 }
@@ -613,13 +410,12 @@ fn estimate_virtual_row_height(
 /// live growth stack animation, and floating jump-to-latest pill.
 pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedProps<'_>) -> El {
     let developer_mode = s.desktop_settings.developer_mode && !props.is_agent_viewer;
-    let refs = props.source.resolve(s);
-    let prepared = prepare_feed(refs.feed, developer_mode);
-    let total_items = prepared.len();
+    let refs = FeedRefs::resolve(s, props.thread_id, props.is_agent_viewer);
     let visible_count = s.chat_ui.visible_count_for(props.thread_key);
-    let (visible_slice, hidden_count) = select_feed_window(&prepared, visible_count);
+    let (visible, hidden_count) = select_feed_window(refs.feed, developer_mode, visible_count);
+    let total_items = visible.len() + hidden_count;
 
-    if visible_slice.is_empty() && refs.pending_interactions.is_empty() {
+    if visible.is_empty() && refs.pending_interactions.is_empty() {
         let mut empty_col = col()
             .key(props.frame_key)
             .w_full()
@@ -646,7 +442,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         ));
     }
 
-    let render_items = build_chat_render_items(visible_slice, props.thread_busy);
+    let render_items = build_chat_render_items(refs.feed, &visible, props.thread_busy);
     let (catalog, catalog_sig) = cached_mention_catalog_for_state(s);
     let copied_key = s
         .chat_ui
@@ -659,10 +455,12 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     if props.transcript_only {
         rows.push(RowSpec::Ready {
             key: "transcript-only-banner".into(),
-            el: col()
-                .w_full()
-                .max_w(768.0)
-                .child(transcript_only_banner(k, t)),
+            el: Box::new(
+                col()
+                    .w_full()
+                    .max_w(768.0)
+                    .child(transcript_only_banner(k, t)),
+            ),
         });
     }
 
@@ -681,60 +479,65 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         .key("older-messages-btn");
         rows.push(RowSpec::Ready {
             key: "older-messages".into(),
-            el: row()
-                .w_full()
-                .max_w(768.0)
-                .justify_center()
-                .py(4.0)
-                .child(older_btn),
+            el: Box::new(
+                row()
+                    .w_full()
+                    .max_w(768.0)
+                    .justify_center()
+                    .py(4.0)
+                    .child(older_btn),
+            ),
         });
     }
 
     let shared_version = compute_shared_row_version(s, t, props);
-    let est_row_height = estimate_virtual_row_height(&render_items, &s.chat_ui);
+    let est_row_height = estimate_virtual_row_height(refs.feed, &render_items, &s.chat_ui);
 
     let mut prev_bucket: Option<(i32, u32)> = None;
     let mut day_bucket_occurrences: HashMap<(i32, u32), usize> = HashMap::new();
-    for node in &render_items {
-        if let Some(ts) = render_item_timestamp(node)
-            && let Some(bucket) = day_bucket_key(ts)
-        {
+    let show_placeholder = should_show_working_placeholder(refs.feed, &visible, props.thread_busy);
+    for node in render_items {
+        let ts = match &node {
+            ChatRenderItem::Row(index) => item_timestamp_ms(&refs.feed[*index]),
+            ChatRenderItem::ActivityGroup(group) => item_timestamp_ms(&refs.feed[group.indices[0]]),
+        };
+        if let Some(bucket) = day_bucket_key(ts) {
             if prev_bucket.is_some() && prev_bucket != Some(bucket) {
                 let key = next_day_separator_key(bucket, &mut day_bucket_occurrences);
                 rows.push(RowSpec::Ready {
                     key,
-                    el: row().w_full().max_w(768.0).child(day_separator_row(
+                    el: Box::new(row().w_full().max_w(768.0).child(day_separator_row(
                         k,
                         t,
                         format_day_separator(ts, s.now_secs),
-                    )),
+                    ))),
                 });
             }
             prev_bucket = Some(bucket);
         }
 
         match node {
-            ChatRenderItem::Row(item) => {
-                let id = item_id(item);
+            ChatRenderItem::Row(index) => {
+                let id = item_id(&refs.feed[index]);
                 rows.push(RowSpec::Item {
                     key: format!("row:{id}"),
                     id: id.to_string(),
-                    index: feed_index(refs.feed, item),
+                    index,
                 });
             }
             ChatRenderItem::ActivityGroup(group) => {
                 rows.push(RowSpec::Group {
                     key: format!("group:{}", group.id),
-                    group: OwnedActivityGroupSpec::from_group(refs.feed, group),
+                    group,
                 });
             }
         }
     }
 
-    if should_show_working_placeholder(&render_items, props.thread_busy) {
+    if show_placeholder {
         rows.push(RowSpec::Ready {
             key: "working-placeholder".into(),
-            el: working_placeholder_row(k, t),
+            el: Box::new(working_placeholder_row(k, t)),
         });
     }
 
@@ -742,7 +545,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     for (idx, interaction) in refs.pending_interactions.iter().enumerate() {
         rows.push(RowSpec::Ready {
             key: interaction_card_key(interaction),
-            el: build_interaction_card(
+            el: Box::new(build_interaction_card(
                 s,
                 k,
                 t,
@@ -752,7 +555,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
                 idx + 1,
                 total_interactions,
                 props.interaction_errors,
-            ),
+            )),
         });
     }
 
@@ -765,8 +568,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     let row_count = rows.len();
     let feed_rows = Rc::new(FeedRows {
         rows,
-        source: props.source.clone(),
-        thread_key: props.thread_key.to_string(),
+        thread_id: props.thread_id.to_string(),
         workspace_id: props.workspace_id.map(str::to_string),
         workspace_path: props.workspace_path.map(str::to_string),
         catalog,
@@ -802,7 +604,10 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
                 )
             },
             move |s: &AppState, i| feed_rows.build(s, i),
-        );
+        )
+        // A single rich reply can fill the viewport. Size the buffer by viewport
+        // instead of building Rune's default minimum of 32 rows at the pinned end.
+        .virtual_overscan(1.0, 0.5);
 
     let viewport = col()
         .key(props.viewport_key)
@@ -832,9 +637,12 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         .min_h(0.0)
         .child(scrolled);
 
-    if s.chat_ui.show_jump_to_latest(props.thread_key, total_items) {
+    if let Some(unseen) = s
+        .chat_ui
+        .feed_scroll(props.thread_key)
+        .jump_count(total_items)
+    {
         let motion = s.motion_tokens();
-        let unseen = s.chat_ui.unseen_update_count(props.thread_key, total_items);
         let tk_jump = props.thread_key.to_string();
         let vp_jump = props.viewport_key.to_string();
         let pill = scroll_to_latest_pill(k, t, unseen, move |s: &mut AppState, tx: &mut Tx| {
@@ -855,32 +663,6 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     frame
 }
 
-/// A row whose content is still arriving: it changes every delta, so memoizing it only adds a hash.
-fn is_streaming_row(item: &FeedItem) -> bool {
-    matches!(
-        item,
-        FeedItem::Message {
-            streaming: true,
-            ..
-        } | FeedItem::Reasoning {
-            streaming: true,
-            ..
-        } | FeedItem::Tool {
-            streaming: true,
-            ..
-        }
-    )
-}
-
-/// Index of `item`, an element borrowed from `feed`, within `feed`. Rows re-check the id there,
-/// so an index from a feed that has since changed only costs a search.
-fn feed_index(feed: &[FeedItem], item: &FeedItem) -> usize {
-    let offset = std::ptr::from_ref(item)
-        .addr()
-        .wrapping_sub(feed.as_ptr().addr());
-    offset / std::mem::size_of::<FeedItem>().max(1)
-}
-
 fn next_day_separator_key(
     bucket: (i32, u32),
     occurrences: &mut HashMap<(i32, u32), usize>,
@@ -895,34 +677,9 @@ fn next_day_separator_key(
     key
 }
 
-fn render_item_timestamp(item: &ChatRenderItem<'_>) -> Option<i64> {
-    let raw = match item {
-        ChatRenderItem::Row(feed_item) => feed_item,
-        ChatRenderItem::ActivityGroup(group) => return Some(group.started_at_ms),
-    };
-    Some(match raw {
-        FeedItem::Message { timestamp_ms, .. }
-        | FeedItem::Reasoning { timestamp_ms, .. }
-        | FeedItem::Tool { timestamp_ms, .. }
-        | FeedItem::Todos { timestamp_ms, .. }
-        | FeedItem::Log { timestamp_ms, .. }
-        | FeedItem::Error { timestamp_ms, .. }
-        | FeedItem::System { timestamp_ms, .. } => *timestamp_ms,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn select_feed_window_anchors_latest_messages() {
-        let items: Vec<i32> = (0..120).collect();
-        let (tail, hidden) = select_feed_window(&items, 40);
-        assert_eq!(hidden, 80);
-        assert_eq!(tail.first().copied(), Some(80));
-        assert_eq!(tail.last().copied(), Some(119));
-    }
 
     #[test]
     fn non_monotonic_day_buckets_produce_unique_separator_keys() {

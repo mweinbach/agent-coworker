@@ -8,26 +8,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use cowork_desktop::actions::{Action, ChatAction, NativeAction, SettingsAction};
+use cowork_desktop::actions::{Action, ChatAction, SettingsAction};
+use cowork_desktop::native::persistence::PersistenceService;
 use cowork_desktop::native::{on_shutdown, spawn_native_worker};
 use cowork_desktop::state::{
-    AppState, FeedItem, FeedMessageRole, ServerLifecycleState, ThreadBusyPolicy, WorkspaceRuntime,
+    AppState, FeedItem, FeedMessageRole, PersistedDesktopState, ServerLifecycleState,
+    ThreadBusyPolicy, WorkspaceRecord, WorkspaceRuntime,
 };
 use cowork_desktop::ws::{WsConnectionState, spawn_ws_manager};
 use serde_json::json;
 use tempfile::TempDir;
 
 struct MockOpenAiServer {
-    base_url: String,
     hits: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MockOpenAiServer {
-    fn start(reply_text: &'static str) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock OpenAI listener");
-        let port = listener.local_addr().expect("listener local_addr").port();
+    fn start(listener: TcpListener, reply_text: &'static str) -> Self {
         listener
             .set_nonblocking(true)
             .expect("set listener nonblocking");
@@ -72,7 +71,6 @@ impl MockOpenAiServer {
         });
 
         Self {
-            base_url: format!("http://127.0.0.1:{port}/v1"),
             hits,
             shutdown,
             handle: Some(handle),
@@ -230,12 +228,14 @@ fn set_isolated_env(home_dir: &Path, user_data_dir: &Path, openai_base_url: &str
     // SAFETY: Single-test integration binary; called before spawning background worker threads.
     unsafe {
         std::env::set_var("HOME", home_dir);
+        std::env::set_var("COWORK_HOME_OVERRIDE", home_dir);
         std::env::set_var("COWORK_DESKTOP_USER_DATA_DIR", user_data_dir);
         std::env::set_var("OPENAI_API_KEY", "sk-e2e-mock-openai-key");
         std::env::set_var("OPENAI_BASE_URL", openai_base_url);
         std::env::set_var("COWORK_TELEMETRY_DISABLED", "1");
         std::env::set_var("COWORK_DISABLE_RUNTIME", "1");
         std::env::set_var("COWORK_RUNTIME_ALLOW_NETWORK", "0");
+        std::env::set_var("COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP", "1");
     }
 }
 
@@ -282,8 +282,26 @@ fn desktop_starts_workspace_server_lists_threads_and_streams_reply() {
     std::fs::create_dir_all(&user_data_dir).expect("create user data dir");
     std::fs::create_dir_all(&workspace_dir).expect("create workspace dir");
 
-    let mock_openai = MockOpenAiServer::start(MOCK_REPLY);
-    set_isolated_env(&home_dir, &user_data_dir, &mock_openai.base_url);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock OpenAI listener");
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    set_isolated_env(&home_dir, &user_data_dir, &base_url);
+    let mock_openai = MockOpenAiServer::start(listener, MOCK_REPLY);
+
+    // There is no native folder picker in this test. Restore an already selected workspace
+    // so the worker authorizes the temporary root through the normal startup path.
+    PersistenceService::new(user_data_dir, None, true, None)
+        .merge_and_save_core_snapshot(&PersistedDesktopState {
+            workspaces: vec![WorkspaceRecord {
+                id: "e2e".into(),
+                name: "E2E Repo".into(),
+                path: workspace_dir.to_string_lossy().into_owned(),
+                created_at: 1_700_000_000_000,
+                last_opened_at: 1_700_000_000_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .expect("persist temporary workspace");
 
     let mut state = ShutdownGuard::new(AppState::default());
     let event_tx = state.services.event_tx.clone();
@@ -295,15 +313,10 @@ fn desktop_starts_workspace_server_lists_threads_and_streams_reply() {
         "timed out waiting for NativeReady"
     );
 
-    state.dispatch(Action::Native(NativeAction::AddWorkspace {
-        path: workspace_dir,
-        name: Some("E2E Repo".to_string()),
-    }));
-
     let ws_id = state
         .active_workspace_id
         .clone()
-        .expect("active_workspace_id set after AddWorkspace");
+        .expect("restored active workspace");
 
     if !pump_until(&mut state, Duration::from_secs(30), |s| {
         let server_running =

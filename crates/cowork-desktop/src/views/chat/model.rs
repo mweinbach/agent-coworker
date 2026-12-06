@@ -17,9 +17,10 @@ use cowork_protocol::{TurnAttachmentInputPart, TurnReference};
 use rune_kit::diff::{self, FileDiff};
 use serde_json::Value;
 
+pub(super) use crate::state::feed_item_id as item_id;
 use crate::state::{
-    AppState, FeedItem, FeedMessageRole, PendingSteerState, PluginSummary, ReasoningEffortValue,
-    SkillSummary, ThreadAgentSummary, ToolRunStatus, WorkspaceRuntime,
+    AppState, ChatInteraction, FeedItem, FeedMessageRole, PendingSteerState, PluginSummary,
+    ReasoningEffortValue, SkillSummary, ThreadAgentSummary, ToolRunStatus, WorkspaceRuntime,
 };
 
 /// Hidden turn text sent when retrying a failed tool call (`src/shared/chatRetry.ts`).
@@ -208,108 +209,108 @@ pub fn parse_reasoning_effort(raw: Option<&str>) -> Option<ReasoningEffortValue>
     ReasoningEffortValue::parse(raw?)
 }
 
-/// Returns whether a feed message is the hidden synthetic retry turn prompt.
-pub fn is_hidden_retry_turn(item: &FeedItem) -> bool {
-    matches!(
-        item,
-        FeedItem::Message {
-            role: FeedMessageRole::User,
-            content,
-            ..
-        } if content.trim() == HIDDEN_RETRY_TURN_PROMPT
-    )
-}
-
-/// Filters raw feed items for visibility (`Todos` and hidden retry turns always filtered;
-/// `Log` and `System` only visible in developer mode).
-pub fn prepare_feed(feed: &[FeedItem], developer_mode: bool) -> Vec<&FeedItem> {
+/// Newest first, so checking the displayed page need not walk earlier history.
+pub(super) fn displayable_indices(
+    feed: &[FeedItem],
+    developer_mode: bool,
+) -> impl Iterator<Item = usize> + Clone {
     feed.iter()
-        .filter(|item| match item {
-            FeedItem::Todos { .. } => false,
-            FeedItem::Log { .. } | FeedItem::System { .. } => developer_mode,
-            FeedItem::Message { .. } => !is_hidden_retry_turn(item),
-            FeedItem::Reasoning { .. } | FeedItem::Tool { .. } | FeedItem::Error { .. } => true,
+        .enumerate()
+        .rev()
+        .filter_map(move |(index, item)| {
+            let visible = match item {
+                FeedItem::Todos { .. } => false,
+                FeedItem::Log { .. } | FeedItem::System { .. } => developer_mode,
+                FeedItem::Message {
+                    role: FeedMessageRole::User,
+                    content,
+                    ..
+                } => content.trim() != HIDDEN_RETRY_TURN_PROMPT,
+                _ => true,
+            };
+            visible.then_some(index)
         })
-        .collect()
 }
 
-/// Slices the trailing `visible_count` items and returns `(visible_slice, hidden_count)`.
-pub fn select_feed_window<T>(items: &[T], visible_count: usize) -> (&[T], usize) {
-    let bounded = visible_count.max(1);
-    if items.len() <= bounded {
-        return (items, 0);
-    }
-    let hidden = items.len() - bounded;
-    (&items[hidden..], hidden)
+/// Filtered items never consume a slot or contribute to the pager or unseen count.
+pub(super) fn select_feed_window(
+    feed: &[FeedItem],
+    developer_mode: bool,
+    visible_count: usize,
+) -> (Vec<usize>, usize) {
+    let mut items = displayable_indices(feed, developer_mode);
+    let mut visible: Vec<_> = items.by_ref().take(visible_count.max(1)).collect();
+    visible.reverse();
+    (visible, items.count())
 }
 
-/// Top-level render node produced by grouping activity runs.
-#[derive(Clone, Debug)]
-pub enum ChatRenderItem<'a> {
-    Row(&'a FeedItem),
-    ActivityGroup(ActivityGroup<'a>),
+pub(super) enum ChatRenderItem {
+    Row(usize),
+    ActivityGroup(ActivityGroup),
 }
 
-/// Child entry inside a grouped activity card: one row of the expanded trace card.
-#[derive(Clone, Debug)]
-pub enum ActivityNode<'a> {
-    Reasoning(&'a FeedItem),
-    /// One tool step. Grouping gives every tool its own node (`items` holds exactly one).
-    ToolCluster {
-        cluster_id: String,
-        title: String,
-        items: Vec<&'a FeedItem>,
-    },
-}
-
-/// Collapsible activity group: a run of contiguous reasoning and tool items.
-///
-/// `summary_label` is the trace sentence shown while the group is collapsed ("Read 8 files, ran
-/// a command, 1 failed", see [`summary_sentence`]); `current_action` is the live phrase shown
-/// while the turn runs ("Running subagent", see [`live_phrase`]).
-#[derive(Clone, Debug)]
-pub struct ActivityGroup<'a> {
+/// A nonempty run of reasoning and tool steps in display order. Indices need not be
+/// contiguous in the source transcript: hidden messages can fall between two steps.
+pub(super) struct ActivityGroup {
     pub id: String,
-    pub items: Vec<&'a FeedItem>,
-    pub nodes: Vec<ActivityNode<'a>>,
+    pub indices: Vec<usize>,
     pub is_live: bool,
-    pub tool_count: usize,
-    pub has_reasoning: bool,
-    pub error_count: usize,
-    pub has_pending_approval: bool,
-    pub started_at_ms: i64,
-    pub ended_at_ms: i64,
     pub is_retryable: bool,
-    pub current_action: String,
-    pub summary_label: String,
+    pub default_open: bool,
 }
 
-impl ActivityGroup<'_> {
-    /// Whether the group's card opens without an explicit user toggle. A live group — the turn
-    /// still searching, thinking or running tools — stays shut so a working turn reads as one
-    /// quiet line; only a group that needs attention opens on its own.
-    pub fn default_open(&self) -> bool {
-        self.has_pending_approval || self.error_count > 0
+impl ActivityGroup {
+    pub fn items<'a>(
+        &'a self,
+        feed: &'a [FeedItem],
+    ) -> impl DoubleEndedIterator<Item = &'a FeedItem> {
+        self.indices.iter().map(|&i| &feed[i])
+    }
+
+    pub fn current_action(&self, feed: &[FeedItem]) -> String {
+        self.items(feed)
+            .rev()
+            .find_map(|item| match item {
+                FeedItem::Tool {
+                    tool_name,
+                    status: ToolRunStatus::Pending | ToolRunStatus::Running,
+                    ..
+                } => Some(live_phrase(step_kind(tool_name), tool_name)),
+                _ => None,
+            })
+            .unwrap_or_else(|| "Thinking".to_string())
+    }
+
+    pub fn summary_label(&self, feed: &[FeedItem]) -> String {
+        let steps: Vec<_> = self
+            .items(feed)
+            .filter_map(|item| {
+                let FeedItem::Tool {
+                    tool_name,
+                    input,
+                    status,
+                    ..
+                } = item
+                else {
+                    return None;
+                };
+                let kind = step_kind(tool_name);
+                Some(StepFact {
+                    kind,
+                    status: *status,
+                    name: step_name(kind, tool_name, input),
+                })
+            })
+            .collect();
+        if steps.is_empty() {
+            "Thought".to_string()
+        } else {
+            summary_sentence(&steps)
+        }
     }
 }
 
-fn is_activity_core_item(item: &FeedItem) -> bool {
-    matches!(item, FeedItem::Reasoning { .. } | FeedItem::Tool { .. })
-}
-
-pub(super) fn item_id(item: &FeedItem) -> &str {
-    match item {
-        FeedItem::Message { id, .. }
-        | FeedItem::Reasoning { id, .. }
-        | FeedItem::Tool { id, .. }
-        | FeedItem::Todos { id, .. }
-        | FeedItem::Log { id, .. }
-        | FeedItem::Error { id, .. }
-        | FeedItem::System { id, .. } => id,
-    }
-}
-
-fn item_timestamp_ms(item: &FeedItem) -> i64 {
+pub(super) fn item_timestamp_ms(item: &FeedItem) -> i64 {
     match item {
         FeedItem::Message { timestamp_ms, .. }
         | FeedItem::Reasoning { timestamp_ms, .. }
@@ -331,155 +332,111 @@ pub(super) fn item_is_streaming(item: &FeedItem) -> bool {
     }
 }
 
-/// Builds grouped render items from filtered feed items (`buildChatRenderItems` + `mergeTurnActivity`).
-pub fn build_chat_render_items<'a>(
-    items: &[&'a FeedItem],
-    thread_busy: bool,
-) -> Vec<ChatRenderItem<'a>> {
-    // Each run of contiguous reasoning and tool items becomes one activity group. Every message
-    // stays a top-level row, including short interim assistant notes ("Now the before
-    // snapshots."): they read as ordinary prose between the quiet trace summaries.
-    let mut raw_groups: Vec<ChatRenderItem<'a>> = Vec::new();
-    let mut i = 0;
-    while i < items.len() {
-        if is_activity_core_item(items[i]) {
-            let start = i;
-            while i < items.len() && is_activity_core_item(items[i]) {
-                i += 1;
-            }
-            raw_groups.push(ChatRenderItem::ActivityGroup(build_activity_group(
-                items[start..i].to_vec(),
-            )));
-        } else {
-            raw_groups.push(ChatRenderItem::Row(items[i]));
-            i += 1;
-        }
-    }
-
-    // Live ownership: keep the trailing ActivityGroup live for the duration of an active turn
-    // so inter-tool thinking gaps do not collapse/remount the card or flicker the placeholder.
-    if let Some(last) = raw_groups.last_mut() {
-        match last {
-            ChatRenderItem::ActivityGroup(group) => {
-                group.is_live = thread_busy;
-                let has_failures = group.error_count > 0;
-                group.is_retryable = !thread_busy && has_failures && !group.has_pending_approval;
-            }
-            ChatRenderItem::Row(_) => {}
-        }
-    }
-
-    raw_groups
+fn is_activity(item: &FeedItem) -> bool {
+    matches!(item, FeedItem::Reasoning { .. } | FeedItem::Tool { .. })
 }
 
-fn build_activity_group<'a>(items: Vec<&'a FeedItem>) -> ActivityGroup<'a> {
-    let first = items.first().copied();
-    let id = first
-        .map(|it| format!("activity-{}", item_id(it)))
-        .unwrap_or_else(|| "activity-empty".to_string());
-    let started_at_ms = first.map(item_timestamp_ms).unwrap_or(0);
-    let ended_at_ms = items
-        .last()
-        .copied()
-        .map(item_timestamp_ms)
-        .unwrap_or(started_at_ms);
+fn chat_runs<'a>(
+    feed: &'a [FeedItem],
+    visible: &'a [usize],
+) -> impl DoubleEndedIterator<Item = &'a [usize]> {
+    visible.chunk_by(|&a, &b| is_activity(&feed[a]) && is_activity(&feed[b]))
+}
 
-    let mut tool_count = 0usize;
-    let mut has_reasoning = false;
-    let mut error_count = 0usize;
-    let mut nodes: Vec<ActivityNode<'a>> = Vec::with_capacity(items.len());
-    let mut steps: Vec<StepFact> = Vec::new();
-    let mut running_kind: Option<(StepKind, &'a str)> = None;
-
-    for &item in &items {
-        match item {
-            FeedItem::Reasoning { .. } => {
-                has_reasoning = true;
-                nodes.push(ActivityNode::Reasoning(item));
-            }
+fn activity_disclosure(feed: &[FeedItem], indices: &[usize]) -> (String, bool) {
+    let id = format!("activity-{}", item_id(&feed[indices[0]]));
+    let failed = indices.iter().any(|&i| {
+        matches!(
+            feed[i],
             FeedItem::Tool {
-                tool_name,
-                input,
-                status,
+                status: ToolRunStatus::Failed | ToolRunStatus::Declined,
                 ..
-            } => {
-                let kind = step_kind(tool_name);
-                if matches!(status, ToolRunStatus::Failed | ToolRunStatus::Declined) {
-                    error_count += 1;
-                }
-                if matches!(status, ToolRunStatus::Pending | ToolRunStatus::Running) {
-                    running_kind = Some((kind, tool_name.as_str()));
-                }
-                steps.push(StepFact {
-                    kind,
-                    status: *status,
-                    name: step_name(kind, tool_name, input),
-                });
-                // Every tool is its own trace row, so the cluster always holds one item.
-                nodes.push(ActivityNode::ToolCluster {
-                    cluster_id: format!("{id}-c{tool_count}"),
-                    title: humanize_tool_name(tool_name),
-                    items: vec![item],
-                });
-                tool_count += 1;
             }
-            _ => {}
-        }
-    }
-
-    let current_action = match running_kind {
-        Some((kind, tool_name)) => live_phrase(kind, tool_name),
-        None => "Thinking".to_string(),
-    };
-    let summary_label = if steps.is_empty() {
-        "Thought".to_string()
-    } else {
-        summary_sentence(&steps)
-    };
-
-    ActivityGroup {
-        id,
-        items,
-        nodes,
-        is_live: false,
-        tool_count,
-        has_reasoning,
-        error_count,
-        has_pending_approval: false,
-        started_at_ms,
-        ended_at_ms,
-        is_retryable: false,
-        current_action,
-        summary_label,
-    }
+        )
+    });
+    (id, failed)
 }
 
-/// Returns true when the top-level working dots indicator should follow the feed tail.
-pub fn should_show_working_placeholder(
-    render_items: &[ChatRenderItem<'_>],
-    thread_busy: bool,
+pub(super) fn awaiting_tool_approval(pending: &[ChatInteraction], id: &str) -> bool {
+    pending.iter().any(|p| match p {
+        ChatInteraction::CommandApproval { item_id, .. }
+        | ChatInteraction::FileChangeApproval { item_id, .. } => item_id == id,
+        ChatInteraction::UserInput { .. } => false,
+    })
+}
+
+/// A cached diff only needs live input when both the tool and its displayed group are open.
+/// Pending approvals already bypass the surface cache before this check.
+pub(super) fn has_visible_diff(
+    ui: &super::state::ChatUiState,
+    feed: &[FeedItem],
+    developer_mode: bool,
+    visible_count: usize,
 ) -> bool {
-    if !thread_busy {
+    if ui.tool_diff_states.is_empty() {
         return false;
     }
-    match render_items.last() {
-        None => true,
-        Some(ChatRenderItem::Row(item)) => match item {
-            FeedItem::Message {
-                role: FeedMessageRole::Assistant,
-                streaming: true,
-                ..
-            } => false,
-            FeedItem::Message { .. }
-            | FeedItem::Error { .. }
-            | FeedItem::Log { .. }
-            | FeedItem::System { .. }
-            | FeedItem::Reasoning { .. }
-            | FeedItem::Tool { .. }
-            | FeedItem::Todos { .. } => true,
-        },
-        Some(ChatRenderItem::ActivityGroup(group)) => !group.is_live,
+    let page = displayable_indices(feed, developer_mode).take(visible_count.max(1));
+    let open = |i: usize| ui.has_open_diff(&feed[i], &[]);
+    if !page.clone().any(open) {
+        return false;
     }
+    let mut visible: Vec<_> = page.collect();
+    visible.reverse();
+    chat_runs(feed, &visible).rev().any(|indices| {
+        if !indices.iter().copied().any(open) {
+            return false;
+        }
+        let (id, default_open) = activity_disclosure(feed, indices);
+        ui.is_activity_expanded(&id, default_open)
+    })
+}
+
+/// Group adjacent displayed steps without formatting summaries for offscreen rows.
+/// Interim assistant messages stay separate, and only the trailing group owns a live turn.
+pub(super) fn build_chat_render_items(
+    feed: &[FeedItem],
+    visible: &[usize],
+    thread_busy: bool,
+) -> Vec<ChatRenderItem> {
+    chat_runs(feed, visible)
+        .map(|indices| {
+            let first = indices[0];
+            if !is_activity(&feed[first]) {
+                return ChatRenderItem::Row(first);
+            }
+            let trailing = indices.last() == visible.last();
+            let (id, failed) = activity_disclosure(feed, indices);
+            ChatRenderItem::ActivityGroup(ActivityGroup {
+                id,
+                indices: indices.to_vec(),
+                is_live: trailing && thread_busy,
+                is_retryable: trailing && !thread_busy && failed,
+                default_open: failed,
+            })
+        })
+        .collect()
+}
+
+/// A live activity group or a streaming assistant row already signals work.
+pub(super) fn should_show_working_placeholder(
+    feed: &[FeedItem],
+    visible: &[usize],
+    thread_busy: bool,
+) -> bool {
+    thread_busy
+        && !matches!(
+            visible.last().map(|&i| &feed[i]),
+            Some(
+                FeedItem::Reasoning { .. }
+                    | FeedItem::Tool { .. }
+                    | FeedItem::Message {
+                        role: FeedMessageRole::Assistant,
+                        streaming: true,
+                        ..
+                    }
+            )
+        )
 }
 
 /// Formats millisecond durations into concise human labels (`2s`, `1m 14s`, `420ms`).
@@ -1047,7 +1004,7 @@ pub fn tool_line_stats(
 }
 
 /// Sums [`tool_line_stats`] over a group's tools: the `+N −N` at the end of its summary.
-pub fn group_line_stats(items: &[&FeedItem]) -> (usize, usize) {
+pub(super) fn group_line_stats<'a>(items: impl Iterator<Item = &'a FeedItem>) -> (usize, usize) {
     let mut total = (0, 0);
     for item in items {
         if let FeedItem::Tool {
@@ -2588,91 +2545,115 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn activity_grouping_keeps_interim_assistant_text_between_groups() {
-        let f = [
-            FeedItem::Message {
-                id: "u1".into(),
-                role: FeedMessageRole::User,
-                content: "Check status".into(),
-                client_message_id: None,
-                attachments: vec![],
-                references: vec![],
-                citations: vec![],
-                streaming: false,
-                timestamp_ms: 100,
+    fn feed_window_pages_displayable_items_in_order() {
+        let feed = [
+            crate::demo_text("first", FeedMessageRole::User, "hello", 1),
+            crate::demo_text("second", FeedMessageRole::Assistant, "reply", 2),
+            crate::demo_text("retry", FeedMessageRole::User, HIDDEN_RETRY_TURN_PROMPT, 3),
+            FeedItem::System {
+                id: "system".into(),
+                message: "debug".into(),
+                timestamp_ms: 4,
             },
-            FeedItem::Reasoning {
-                id: "r1".into(),
-                content: "**Scanning files**\nChecking crate layout".into(),
-                mode: "reasoning".into(),
-                streaming: false,
-                timestamp_ms: 200,
-            },
-            FeedItem::Message {
-                id: "a1".into(),
-                role: FeedMessageRole::Assistant,
-                content: "Looking at Cargo.toml now.".into(),
-                client_message_id: None,
-                attachments: vec![],
-                references: vec![],
-                citations: vec![],
-                streaming: false,
-                timestamp_ms: 250,
-            },
-            FeedItem::Tool {
-                id: "t1".into(),
-                tool_name: "read".into(),
-                title: None,
-                call_id: None,
-                status: ToolRunStatus::Completed,
-                input: json!({ "path": "Cargo.toml" }),
-                output: None,
-                error: None,
-                diff: None,
-                streaming: false,
-                timestamp_ms: 300,
-                completed_at_ms: Some(310),
-                output_truncated: false,
-            },
-            FeedItem::Message {
-                id: "a2".into(),
-                role: FeedMessageRole::Assistant,
-                content: "All dependencies look good.".into(),
-                client_message_id: None,
-                attachments: vec![],
-                references: vec![],
-                citations: vec![],
-                streaming: false,
-                timestamp_ms: 400,
+            crate::demo_text("last", FeedMessageRole::Assistant, "done", 5),
+            FeedItem::Todos {
+                id: "todos".into(),
+                items: vec![],
+                timestamp_ms: 6,
             },
         ];
+        let window = |dev, count| {
+            let (items, hidden) = select_feed_window(&feed, dev, count);
+            (
+                items
+                    .into_iter()
+                    .map(|i| item_id(&feed[i]))
+                    .collect::<Vec<_>>(),
+                hidden,
+            )
+        };
+        assert_eq!(window(false, 2), (vec!["second", "last"], 1));
+        assert_eq!(window(true, 2), (vec!["system", "last"], 2));
+        assert_eq!(window(false, 0), (vec!["last"], 2));
+        assert_eq!(window(false, 80), (vec!["first", "second", "last"], 0));
+    }
 
-        let prepared = prepare_feed(&f, false);
-        let rendered = build_chat_render_items(&prepared, false);
-        // user · [reasoning] · "Looking at Cargo.toml now." · [read] · final reply
-        assert_eq!(rendered.len(), 5);
-        assert!(matches!(rendered[0], ChatRenderItem::Row(_)));
-        match &rendered[1] {
-            ChatRenderItem::ActivityGroup(g) => {
-                assert_eq!(g.tool_count, 0);
-                assert!(g.has_reasoning);
-                assert_eq!(g.nodes.len(), 1);
-                assert_eq!(g.summary_label, "Thought");
-            }
-            _ => panic!("expected the reasoning group"),
+    #[test]
+    fn cached_diffs_only_need_live_input_in_open_groups_on_the_current_page() {
+        let feed = [
+            crate::demo_reasoning("r", "Inspect", 1),
+            crate::demo_tool("t1", "edit", ToolRunStatus::Completed, Value::Null, None, 2),
+            crate::demo_text("m", FeedMessageRole::Assistant, "Done", 3),
+        ];
+        let mut ui = crate::views::chat::ChatUiState::default();
+        ui.tool_diff_states
+            .insert("t1".into(), diff::DiffState::new(Vec::new()));
+        ui.toggle_tool("t1", false);
+        ui.toggle_activity("activity-r", false);
+        assert!(has_visible_diff(&ui, &feed, false, 3));
+        assert!(!has_visible_diff(&ui, &feed, false, 1));
+        ui.toggle_activity("activity-r", true);
+        assert!(!has_visible_diff(&ui, &feed, false, 3));
+        ui.toggle_activity("activity-r", false);
+        ui.toggle_tool("t1", true);
+        assert!(!has_visible_diff(&ui, &feed, false, 3));
+    }
+
+    #[test]
+    fn activity_grouping_keeps_interim_assistant_text_between_groups() {
+        use crate::{demo_reasoning, demo_text, demo_tool};
+        use FeedMessageRole::{Assistant, User};
+
+        let mut f = [
+            demo_text("u1", User, "Check status", 100),
+            demo_reasoning("r1", "Checking crate layout", 200),
+            demo_text("a1", Assistant, "Looking at Cargo.toml now.", 250),
+            demo_tool(
+                "t1",
+                "read",
+                ToolRunStatus::Completed,
+                json!({"path":"Cargo.toml"}),
+                None,
+                300,
+            ),
+            demo_text("a2", Assistant, "All dependencies look good.", 400),
+        ];
+
+        let (visible, _) = select_feed_window(&f, false, f.len());
+        let rendered = build_chat_render_items(&f, &visible, false);
+        let [
+            ChatRenderItem::Row(0),
+            ChatRenderItem::ActivityGroup(reasoning),
+            ChatRenderItem::Row(2),
+            ChatRenderItem::ActivityGroup(read),
+            ChatRenderItem::Row(4),
+        ] = rendered.as_slice()
+        else {
+            panic!("interim assistant text must separate the reasoning and tool groups");
+        };
+        assert_eq!(reasoning.summary_label(&f), "Thought");
+        assert_eq!(read.summary_label(&f), "Read Cargo.toml");
+
+        // Hide the interim row and end on a failed tool. Both steps now share a card,
+        // even though their indices in the source feed are no longer consecutive.
+        if let FeedItem::Tool { status, .. } = &mut f[3] {
+            *status = ToolRunStatus::Failed;
         }
-        assert!(
-            matches!(rendered[2], ChatRenderItem::Row(FeedItem::Message { id, .. }) if id == "a1")
-        );
-        match &rendered[3] {
-            ChatRenderItem::ActivityGroup(g) => {
-                assert_eq!(g.tool_count, 1);
-                assert!(!g.has_reasoning);
-                assert_eq!(g.summary_label, "Read Cargo.toml");
-            }
-            _ => panic!("expected the tool group"),
+        f[2] = demo_text("retry", User, HIDDEN_RETRY_TURN_PROMPT, 250);
+        let (visible, _) = select_feed_window(&f[..4], false, 4);
+        for busy in [false, true] {
+            let rows = build_chat_render_items(&f, &visible, busy);
+            let [ChatRenderItem::Row(0), ChatRenderItem::ActivityGroup(group)] = rows.as_slice()
+            else {
+                panic!("adjacent visible steps must form one group");
+            };
+            assert_eq!(group.id, "activity-r1");
+            assert_eq!(group.indices, [1, 3]);
+            assert!(group.default_open);
+            assert_eq!(group.is_live, busy);
+            assert_eq!(group.is_retryable, !busy);
+            assert!(!should_show_working_placeholder(&f, &visible, busy));
         }
-        assert!(matches!(rendered[4], ChatRenderItem::Row(_)));
     }
 
     fn fact(kind: StepKind, status: ToolRunStatus, name: Option<&str>) -> StepFact {

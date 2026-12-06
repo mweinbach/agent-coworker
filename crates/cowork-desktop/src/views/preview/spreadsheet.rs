@@ -507,6 +507,9 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
     // the unpinned columns so wide sheets only pay layout and text shaping near the viewport.
     .scroll_wide(true)
     .virtual_columns(true)
+    // Each offscreen row lays out a whole band of cells. Keep less than a screen on
+    // either side and move the window when a quarter-screen of buffer remains.
+    .virtual_overscan(0.75, 0.25)
     .frozen_columns(1)
     .column(
         TableColumn::new(ROW_INDEX_COL_ID, "#")

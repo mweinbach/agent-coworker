@@ -38,7 +38,7 @@ use self::agent_run_viewer::build_agent_run_drawer;
 use self::attachments::shared_waker_image_cache;
 use self::components::read_only_notice_bar;
 use self::dialogs::{build_cancel_subagents_dialog, build_transcript_recovery_banner};
-use self::feed::{ChatFeedProps, FeedSource, build_chat_feed_surface};
+use self::feed::{ChatFeedProps, build_chat_feed_surface};
 use self::feed_row::render_active_feed_popovers;
 use self::model::workspace_is_reconnecting;
 
@@ -131,7 +131,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
             &t,
             &ChatFeedProps {
                 thread_key: &thread.id,
-                source: FeedSource::Thread(thread.id.clone()),
+                thread_id: &thread.id,
                 thread_busy,
                 hydrating: rt.is_some_and(|r| r.hydrating),
                 transcript_only: rt.is_some_and(|r| r.transcript_only),

@@ -28,15 +28,15 @@ use super::attachments::decode_image_from_uri;
 use super::icons;
 use super::markdown::{MarkdownHooks, desktop_markdown};
 use super::model::{
-    ActivityGroup, ActivityNode, StepKind, active_child_agent_labels, command_line,
-    extract_tool_diff, format_duration_compact, format_tool_card, group_line_stats,
-    image_read_path, item_is_streaming, middle_truncate_path, step_kind, step_object, step_verb,
-    tool_diff_fingerprint, tool_file_path, tool_line_stats, tool_text_output, truncate_text,
+    ActivityGroup, StepKind, active_child_agent_labels, ascii_contains_ignore_case,
+    awaiting_tool_approval, command_line, extract_tool_diff, format_duration_compact,
+    format_tool_card, group_line_stats, image_read_path, item_is_streaming, item_timestamp_ms,
+    middle_truncate_path, step_kind, step_object, step_verb, tool_diff_fingerprint, tool_file_path,
+    tool_line_stats, tool_text_output, truncate_text,
 };
 use super::row_version::{
-    hash_feed_item_or_rev, node_agents_signature, node_copied_key, node_has_active_diff_state,
-    node_has_images, node_has_math, node_interactions_signature, node_ui_signature,
-    resolve_item_rev_by_ptr,
+    hash_activity_item_ui, hash_feed_item_or_rev, item_has_images, item_has_math, resolve_item_rev,
+    row_copied_key,
 };
 
 const RAW_JSON_PREVIEW_LIMIT: usize = 12_000;
@@ -46,8 +46,9 @@ const OUTPUT_PREVIEW_LIMIT: usize = 8_000;
 const REASONING_OPEN_CHARS: usize = 400;
 
 /// Context passed into `build_activity_group_card`.
-pub struct ActivityCardContext<'a> {
+pub(super) struct ActivityCardContext<'a> {
     pub thread_id: &'a str,
+    pub is_agent_viewer: bool,
     pub workspace_id: Option<&'a str>,
     pub workspace_path: Option<&'a str>,
     pub feed: &'a [FeedItem],
@@ -59,121 +60,113 @@ pub struct ActivityCardContext<'a> {
     pub shared_version: u64,
 }
 
-fn node_is_streaming(node: &ActivityNode<'_>) -> bool {
-    match node {
-        ActivityNode::Reasoning(item) => item_is_streaming(item),
-        ActivityNode::ToolCluster { items, .. } => items.iter().copied().any(item_is_streaming),
-    }
-}
-
-fn node_memo_version(
-    s: &AppState,
-    pos: (usize, usize),
-    node: &ActivityNode<'_>,
-    ctx: &ActivityCardContext<'_>,
-) -> u64 {
-    let mut h = DefaultHasher::new();
-    let (node_idx, total_nodes) = pos;
-    (ctx.shared_version, node_idx, node_idx + 1 == total_nodes).hash(&mut h);
-    match node {
-        ActivityNode::Reasoning(item) => {
-            0u8.hash(&mut h);
-            let rev = resolve_item_rev_by_ptr(ctx.feed, ctx.item_revs, item);
+impl ActivityCardContext<'_> {
+    /// A settled card and a settled step within a live card depend on the same item state.
+    fn version(&self, s: &AppState, indices: &[usize], state: impl Hash) -> u64 {
+        let mut h = DefaultHasher::new();
+        (self.shared_version, state, indices.len()).hash(&mut h);
+        let mut uses_agents = false;
+        for &index in indices {
+            let item = &self.feed[index];
+            let rev = resolve_item_rev(self.feed, self.item_revs, index);
             hash_feed_item_or_rev(item, rev, &mut h);
-        }
-        ActivityNode::ToolCluster {
-            cluster_id,
-            title,
-            items,
-        } => {
-            (2u8, cluster_id.as_str(), title.as_str(), items.len()).hash(&mut h);
-            for item in items {
-                let rev = resolve_item_rev_by_ptr(ctx.feed, ctx.item_revs, item);
-                hash_feed_item_or_rev(item, rev, &mut h);
+            row_copied_key(self.copied_key, item).hash(&mut h);
+            hash_activity_item_ui(&s.chat_ui, item, &mut h);
+            if let FeedItem::Tool { id, tool_name, .. } = item {
+                awaiting_tool_approval(self.pending_interactions, id).hash(&mut h);
+                uses_agents |= ascii_contains_ignore_case(tool_name, "agent");
+            }
+            if item_has_math(item) {
+                super::math::raster_generation().hash(&mut h);
+            }
+            if item_has_images(item) {
+                super::attachments::image_decode_generation().hash(&mut h);
             }
         }
+        if uses_agents {
+            self.agents.hash(&mut h);
+        }
+        h.finish()
     }
-    node_copied_key(ctx.copied_key, node).hash(&mut h);
-    node_ui_signature(&s.chat_ui, node).hash(&mut h);
-    node_interactions_signature(ctx.pending_interactions, node).hash(&mut h);
-    node_agents_signature(ctx.agents, node).hash(&mut h);
-    if node_has_math(node) {
-        super::math::raster_generation().hash(&mut h);
-    }
-    if node_has_images(node) {
-        super::attachments::image_decode_generation().hash(&mut h);
-    }
-    h.finish()
 }
 
-/// Renders one activity group: its summary line and, while open, the trace card of its notes
-/// and steps. Every group starts shut, including a live one leading with the working dots, so a
-/// turn that is searching or thinking reads as one quiet line until it is opened by hand; only
-/// groups with a pending approval or a failed step open on their own.
-pub fn build_activity_group_card(
+/// Only mounted cards need summaries. Keep live cards and interactive diffs responsive while
+/// reusing their settled steps; an entirely settled card can be reused as a unit.
+pub(super) fn build_activity_group_card(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
-    group: &ActivityGroup<'_>,
+    key: &str,
+    group: &ActivityGroup,
     ctx: &ActivityCardContext<'_>,
 ) -> El {
     let expanded = s
         .chat_ui
-        .is_activity_expanded(&group.id, group.default_open());
+        .is_activity_expanded(&group.id, group.default_open);
+    let open_diff = |item: &FeedItem| s.chat_ui.has_open_diff(item, ctx.pending_interactions);
+    let interactive = group.is_live
+        || (expanded
+            && !s.chat_ui.tool_diff_states.is_empty()
+            && group.items(ctx.feed).any(open_diff));
+    let build = || {
+        let mut card = col()
+            .key(key)
+            .w_full()
+            .min_w(0.0)
+            .max_w(768.0)
+            .gap(layout::SPACE_SM)
+            .child(build_group_summary(s, k, t, group, expanded, ctx));
 
-    let mut card = col()
-        .key(format!("group:{}", group.id))
-        .w_full()
-        .min_w(0.0)
-        .max_w(768.0)
-        .gap(layout::SPACE_SM)
-        .child(build_group_summary(s, k, t, group, expanded, ctx));
-
-    if expanded && !group.nodes.is_empty() {
-        let total_nodes = group.nodes.len();
-        let memoize_settled_children = group.is_live
-            || super::row_version::group_has_active_diff_state(
-                &s.chat_ui,
-                group,
-                ctx.pending_interactions,
-            );
-        let mut cells = Vec::with_capacity(total_nodes);
-        for (idx, node) in group.nodes.iter().enumerate() {
-            let cell = if memoize_settled_children
-                && !node_is_streaming(node)
-                && !node_has_active_diff_state(&s.chat_ui, node, ctx.pending_interactions)
-            {
-                let ver = node_memo_version(s, (idx, total_nodes), node, ctx);
-                memo(format!("{}:node:{idx}", group.id), ver, || {
-                    build_activity_node(s, k, t, &group.id, idx, node, ctx)
-                })
+        if expanded {
+            let mut cells = Vec::with_capacity(group.indices.len());
+            for (pos, &index) in group.indices.iter().enumerate() {
+                let item = &ctx.feed[index];
+                let cell_key = format!("{}:node:{pos}", group.id);
+                let build_cell = || {
+                    let cell = match item {
+                        FeedItem::Reasoning { .. } => build_reasoning_cell(s, k, t, item, ctx),
+                        _ => build_step_cell(s, k, t, item, ctx),
+                    };
+                    cell.key(cell_key.as_str())
+                };
+                let cell = if interactive && !item_is_streaming(item) && !open_diff(item) {
+                    memo(cell_key.as_str(), ctx.version(s, &[index], pos), build_cell)
+                } else {
+                    build_cell()
+                };
+                cells.push(cell);
+            }
+            let motion = s.motion_tokens();
+            let body = trace_card(t, cells)
+                .key(format!("group-body:{}", group.id))
+                .transition(motion.disclosure_body_transition())
+                .motion_intent(motion.overshoot_intent());
+            card = card.child(if group.is_live {
+                row()
+                    .key(format!("group-body-row:{}", group.id))
+                    .w_full()
+                    .min_w(0.0)
+                    .child(el().w(WORKING_SLOT))
+                    .child(col().grow(1.0).min_w(0.0).child(body))
             } else {
-                build_activity_node(s, k, t, &group.id, idx, node, ctx)
-            };
-            cells.push(cell);
+                body
+            });
         }
-        let motion = s.motion_tokens();
-        let body = trace_card(t, cells)
-            .key(format!("group-body:{}", group.id))
-            .transition(motion.disclosure_body_transition())
-            .motion_intent(motion.overshoot_intent());
-        card = card.child(if group.is_live {
-            // The live card lines up with the summary text, right of the working dots.
-            row()
-                .key(format!("group-body-row:{}", group.id))
-                .w_full()
-                .min_w(0.0)
-                .child(el().w(WORKING_SLOT))
-                .child(col().grow(1.0).min_w(0.0).child(body))
-        } else {
-            body
-        });
-    }
 
-    if group.is_live {
-        card.streaming(true)
+        if group.is_live {
+            card.streaming(true)
+        } else {
+            card.arrives_whole()
+        }
+    };
+    if interactive {
+        build()
     } else {
-        card.arrives_whole()
+        memo(
+            key,
+            ctx.version(s, &group.indices, (expanded, group.is_retryable)),
+            build,
+        )
     }
 }
 
@@ -184,31 +177,28 @@ fn build_group_summary(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
-    group: &ActivityGroup<'_>,
+    group: &ActivityGroup,
     expanded: bool,
     ctx: &ActivityCardContext<'_>,
 ) -> El {
-    let (added, removed) = group_line_stats(&group.items);
-    let only_step = (group.tool_count == 1)
-        .then(|| {
-            group
-                .items
-                .iter()
-                .copied()
-                .find(|i| matches!(i, FeedItem::Tool { .. }))
-        })
-        .flatten();
+    let (added, removed) = group_line_stats(group.items(ctx.feed));
+    let started_at_ms = item_timestamp_ms(&ctx.feed[group.indices[0]]);
+    let mut tools = group
+        .items(ctx.feed)
+        .filter(|item| matches!(item, FeedItem::Tool { .. }));
+    let only_step = tools.next().filter(|_| tools.next().is_none());
 
     let mut summary = if group.is_live {
         let active_agents = active_child_agent_labels(ctx.agents);
+        let action = group.current_action(ctx.feed);
         let phrase = match active_agents.len() {
-            0 => group.current_action.clone(),
-            _ if group.current_action != "Thinking" => group.current_action.clone(),
+            0 => action,
+            _ if action != "Thinking" => action,
             1 => "Running subagent".to_string(),
             n => format!("Running {n} subagents"),
         };
-        let elapsed_ms = if group.started_at_ms > 0 {
-            ((s.live_clock_secs() * 1000.0) as i64 - group.started_at_ms).max(0)
+        let elapsed_ms = if started_at_ms > 0 {
+            ((s.live_clock_secs() * 1000.0) as i64 - started_at_ms).max(0)
         } else {
             0
         };
@@ -237,11 +227,12 @@ fn build_group_summary(
         }
         line
     } else {
-        TraceSummary::new(group.summary_label.clone())
+        TraceSummary::new(group.summary_label(ctx.feed))
     };
 
     if !group.is_live {
-        let duration_ms = (group.ended_at_ms - group.started_at_ms).max(0);
+        let ended_at_ms = item_timestamp_ms(&ctx.feed[group.indices[group.indices.len() - 1]]);
+        let duration_ms = (ended_at_ms - started_at_ms).max(0);
         if group.is_retryable {
             summary = summary.help(if duration_ms >= 1000 {
                 format!(
@@ -251,17 +242,14 @@ fn build_group_summary(
             } else {
                 "Couldn't finish".to_string()
             });
-        } else if group.started_at_ms > 0 && duration_ms >= 1000 {
+        } else if started_at_ms > 0 && duration_ms >= 1000 {
             summary = summary.help(format!(
                 "Worked for {}",
                 format_duration_compact(duration_ms)
             ));
         }
     }
-    if group.has_pending_approval {
-        summary = summary.status("Needs review", Tone::Danger);
-    }
-    if group.is_retryable {
+    if group.is_retryable && !ctx.is_agent_viewer {
         let retry_tid = ctx.thread_id.to_string();
         summary = summary.trailing(
             secondary_button("Retry")
@@ -284,28 +272,6 @@ fn build_group_summary(
         .on_toggle(move |s: &mut AppState| s.chat_ui.toggle_activity(&toggle_id, expanded))
         .build(k, t)
         .key(format!("group-hdr:{}", group.id))
-}
-
-fn build_activity_node(
-    s: &AppState,
-    k: &Kit,
-    t: &ThemeTokens,
-    group_id: &str,
-    node_idx: usize,
-    node: &ActivityNode<'_>,
-    ctx: &ActivityCardContext<'_>,
-) -> El {
-    let cell = match node {
-        ActivityNode::Reasoning(item) => build_reasoning_cell(s, k, t, item, ctx),
-        ActivityNode::ToolCluster { items, .. } => {
-            let mut steps = items.iter().map(|item| build_step_cell(s, k, t, item, ctx));
-            match (steps.next(), items.len()) {
-                (Some(only), 1) => only,
-                (first, _) => col().w_full().children(first).children(steps).gap(0.0),
-            }
-        }
-    };
-    cell.key(format!("{group_id}:node:{node_idx}"))
 }
 
 /// Tokens whose base ink is the muted ink, so reasoning markdown reads as quiet thinking.
@@ -373,7 +339,7 @@ fn build_reasoning_cell(
             ctx.workspace_path,
             &[],
             ctx.external_cache.clone(),
-            activity_markdown_hooks(s, ctx.copied_key),
+            activity_markdown_hooks(s, row_copied_key(ctx.copied_key, item)),
         )
     } else {
         text(reasoning_first_line(content))
@@ -450,11 +416,7 @@ fn build_step_cell(
     };
 
     let kind = step_kind(tool_name);
-    let awaiting_approval = ctx.pending_interactions.iter().any(|p| match p {
-        ChatInteraction::CommandApproval { item_id, .. }
-        | ChatInteraction::FileChangeApproval { item_id, .. } => item_id == id,
-        ChatInteraction::UserInput { .. } => false,
-    });
+    let awaiting_approval = awaiting_tool_approval(ctx.pending_interactions, id);
     let default_open = awaiting_approval || matches!(status, ToolRunStatus::Failed);
     let expanded = s.chat_ui.is_tool_expanded(id, default_open);
     let agent_ref = extract_child_agent_ref(tool_name, input, output.as_ref(), ctx.agents);
@@ -694,7 +656,7 @@ fn build_step_body(
         id,
         input,
         output.as_ref(),
-        ctx.copied_key,
+        row_copied_key(ctx.copied_key, item),
     ))
 }
 
@@ -803,28 +765,12 @@ fn find_tool_item_in_state<'a>(
     thread_id: &str,
     tool_id: &str,
 ) -> Option<&'a FeedItem> {
-    let find_in = |feed: &'a [FeedItem]| {
-        feed.iter()
-            .rev()
-            .find(|item| matches!(item, FeedItem::Tool { id, .. } if id == tool_id))
-    };
-    if let Some(agent_id) = thread_id.strip_prefix("agent:") {
-        if let Some(rt) = s.thread_runtime_by_id.get(agent_id)
-            && let Some(found) = find_in(&rt.feed)
-        {
-            return Some(found);
-        }
-        if let Some(viewer) = s.agent_viewer.as_ref()
-            && let Some(rt) = s.thread_runtime_by_id.get(&viewer.thread_id)
-            && let Some(feed) = rt.agent_run_feeds.get(agent_id)
-            && let Some(found) = find_in(feed)
-        {
-            return Some(found);
-        }
-    }
     s.thread_runtime_by_id
-        .get(thread_id)
-        .and_then(|rt| find_in(&rt.feed))
+        .get(thread_id)?
+        .feed
+        .iter()
+        .rev()
+        .find(|item| matches!(item, FeedItem::Tool { id, .. } if id == tool_id))
 }
 
 fn ensure_tool_diff_state_loaded(s: &mut AppState, thread_id: &str, tool_id: &str) {
@@ -1156,7 +1102,7 @@ pub(super) fn extract_child_agent_ref(
     output: Option<&Value>,
     agents: &[ThreadAgentSummary],
 ) -> Option<(String, Option<String>)> {
-    if !super::model::ascii_contains_ignore_case(tool_name, "agent") {
+    if !ascii_contains_ignore_case(tool_name, "agent") {
         return None;
     }
     let id_from_val = |v: &Value| -> Option<String> {

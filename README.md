@@ -35,14 +35,14 @@ It includes:
 - remote access settings for phone pairing
 - settings for privacy, telemetry, updates, defaults, and developer options
 
-Run the desktop app directly with Cargo (no Bun or Node install required):
+Build the desktop app and its server together with Cargo so they share dependencies (no Bun or Node install required):
 
 ```bash
-cargo build -p cowork-server --bin cowork-server
-cargo run -p cowork-desktop --bin cowork-desktop
+cargo build -p cowork-server -p cowork-desktop --bins
+./target/debug/cowork-desktop
 ```
 
-Or run via the root Bun shortcut:
+If you use a custom Cargo target directory, adjust the executable path or use the Bun shortcut:
 
 ```bash
 bun run start
@@ -149,8 +149,8 @@ Saved provider credentials live under `~/.cowork/auth/connections.json`.
 Native desktop (Cargo only — no JS required):
 
 ```bash
-cargo build -p cowork-server --bin cowork-server
-cargo run -p cowork-desktop --bin cowork-desktop
+cargo build -p cowork-server -p cowork-desktop --bins
+./target/debug/cowork-desktop
 ```
 
 Or via Bun:

@@ -17,16 +17,8 @@ members = [
   "crates/cowork-desktop",
 ]
 
-# Keep dev/test compiles fast and compact:
-# - Line tables preserve file:line panic backtraces at a fraction of full DWARF/PDB size.
-# - External dependencies and build-scripts/proc-macros need no debuginfo and stay at `opt-level = 0`
-#   so backend/CLI/test builds (`cowork-server`, `cowork-cli`, `cowork-protocol`, etc.) skip `-O3`.
-# - Only Rune's per-frame layout, text-shaping, and 2D/PNG crates are optimized at level 2 in
-#   `dev` (see `crates/cowork-desktop/benches/ui_perf.rs`), plus `cowork-desktop` at level 1
-#   because generic `rune::Runtime<AppState>` monomorphizes into it.
-# - `[profile.test]` inherits `[profile.dev]` (including `cowork-desktop` at `opt-level = 1`,
-#   which also prevents deep Rune `El` view builders from overflowing the 2 MB test thread stack),
-#   so all artifacts stay shared across `cargo build` and `cargo test`.
+# Tests inherit dev so both commands share artifacts. Keep file:line backtraces for
+# workspace code, and leave dependencies unoptimized unless they're on a measured hot path.
 [profile.dev]
 debug = "line-tables-only"
 
@@ -37,20 +29,29 @@ debug = false
 [profile.dev.package."*"]
 debug = false
 
+# Rune's generic Runtime<AppState> is compiled here. Level 1 also keeps deep view
+# builders within the test thread stack.
 [profile.dev.package.cowork-desktop]
 opt-level = 1
 
-# Targeted dev optimization (`opt-level = 2`, matching Rune's own workspace profile) for
-# Rune's per-frame layout, text-shaping, and 2D/PNG hot path. Shader compilation (`naga`),
-# GPU API wrappers (`wgpu*`), and one-shot cached parsers (`resvg`/`usvg`/`katex`/`image`)
-# stay at `opt-level = 0` to keep cold desktop & CI builds fast.
+# Journal payloads and transcript timestamps.
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.chrono]
+opt-level = 2
+
+# Layout, text, and previews (crates/cowork-desktop/benches/ui_perf.rs).
+# Split Rune's large compile into smaller units rather than slowing down every frame.
 [profile.dev.package.rune]
 opt-level = 2
+codegen-units = 64
 [profile.dev.package.rune-core]
 opt-level = 2
 [profile.dev.package.rune-taffy]
 opt-level = 2
 [profile.dev.package.rune-text]
+opt-level = 2
+[profile.dev.package.rune-image]
 opt-level = 2
 [profile.dev.package.rune-edit]
 opt-level = 2
@@ -68,6 +69,10 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.harfrust]
 opt-level = 2
+[profile.dev.package.fontique]
+opt-level = 2
+[profile.dev.package.zeno]
+opt-level = 2
 [profile.dev.package.skrifa]
 opt-level = 2
 [profile.dev.package.read-fonts]
@@ -79,6 +84,10 @@ opt-level = 2
 [profile.dev.package.png]
 opt-level = 2
 [profile.dev.package.fdeflate]
+opt-level = 2
+[profile.dev.package.katex-native]
+opt-level = 2
+[profile.dev.package.katex-rs]
 opt-level = 2
 
 [workspace.package]

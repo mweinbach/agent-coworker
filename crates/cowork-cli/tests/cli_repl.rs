@@ -622,15 +622,17 @@ async fn repl_streams_turns_handles_approval_and_ask_user_question_and_renders_r
 
 #[tokio::test]
 async fn repl_ctrl_c_interrupts_active_turn_without_exiting_repl() {
+    use std::time::Duration;
+
     let mut iso = IsolatedCliEnv::new();
-    let (base_url, _calls) = spawn_mock_openai_sse(vec![
+    let (base_url, calls) = spawn_mock_openai_sse(vec![
         responses_tool_calls_sse(
             "resp_int_1",
             &[(
                 "call_sleep_1",
                 "bash",
                 json!({
-                    "command": "sleep 30",
+                    "command": "echo started > interrupt-ready; sleep 30",
                     "description": "Long command to interrupt"
                 }),
             )],
@@ -643,36 +645,38 @@ async fn repl_ctrl_c_interrupts_active_turn_without_exiting_repl() {
         .insert("OPENAI_API_KEY".into(), "sk-test-cli".into());
     iso.env.insert("OPENAI_BASE_URL".into(), base_url);
 
-    // Run in yolo mode so bash starts immediately, then fire interrupt_notify 250ms into the turn!
+    // Interrupt the running command, not startup. An early interrupt can leave the
+    // sleep response queued for the next prompt and make a passing test wait 30s.
+    let started = iso.workspace_dir.join("interrupt-ready");
     let interrupt = Arc::new(Notify::new());
-    let interrupt_trigger = interrupt.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        interrupt_trigger.notify_one();
-    });
-
-    let opts = ReplOptions {
-        working_directory: iso.workspace_dir.clone(),
-        port: 0,
-        yolo: true,
-        homedir: Some(iso.home_dir.clone()),
-        built_in_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")),
-        env: iso.env.clone(),
+    let signal = async {
+        while !tokio::fs::try_exists(&started).await? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        interrupt.notify_one();
+        Ok(())
     };
-
-    let output = run_repl_scripted_with_interrupt(
-        opts,
+    let run = run_repl_scripted_with_interrupt(
+        ReplOptions {
+            yolo: true,
+            ..scripted_opts(&iso)
+        },
         &[
             "/provider openai",
             "Run sleep",
             "Say hello after interrupt",
             "/exit",
         ],
-        Some(interrupt),
-    )
+        Some(Arc::clone(&interrupt)),
+    );
+    let (output, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::try_join!(run, signal)
+    })
     .await
+    .expect("the REPL must interrupt sleep before it finishes")
     .unwrap();
 
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "one model call per prompt");
     assert!(
         output.contains("^C Interrupting turn..."),
         "output={output}"

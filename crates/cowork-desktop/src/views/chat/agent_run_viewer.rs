@@ -20,7 +20,7 @@ use crate::views::base::trace::BACK_CHEVRON;
 use super::activity::extract_child_agent_ref;
 use super::attachments::shared_waker_image_cache;
 use super::components::{StatusPresentation, status_presentation};
-use super::feed::{ChatFeedProps, FeedSource, build_chat_feed, compute_feed_surface_version};
+use super::feed::{ChatFeedProps, build_chat_feed, compute_feed_surface_version};
 use super::icons;
 use super::markdown::{MarkdownHooks, desktop_markdown};
 use super::model::{StepKind, agent_prompt, is_active_child_agent, step_kind};
@@ -44,14 +44,7 @@ pub fn build_agent_run_drawer(
     let rt = s.thread_runtime_by_id.get(&viewer.thread_id);
     let child_rt = s.thread_runtime_by_id.get(&viewer.agent_id);
     let agent = rt.and_then(|r| r.agents.iter().find(|a| a.agent_id == viewer.agent_id));
-    let raw_feed: &[FeedItem] = child_rt
-        .map(|r| r.feed.as_slice())
-        .filter(|items| !items.is_empty())
-        .or_else(|| {
-            rt.and_then(|r| r.agent_run_feeds.get(&viewer.agent_id))
-                .map(Vec::as_slice)
-        })
-        .unwrap_or(&[]);
+    let raw_feed = child_rt.map_or(&[][..], |r| r.feed.as_slice());
 
     let thread = s.threads.iter().find(|th| th.id == viewer.thread_id);
     let workspace = thread.and_then(|th| s.workspaces.iter().find(|w| w.id == th.workspace_id));
@@ -75,10 +68,7 @@ pub fn build_agent_run_drawer(
     let agent_feed_key = format!("agent:{}", viewer.agent_id);
     let feed_props = ChatFeedProps {
         thread_key: &agent_feed_key,
-        source: FeedSource::AgentRun {
-            thread_id: viewer.thread_id.clone(),
-            agent_id: viewer.agent_id.clone(),
-        },
+        thread_id: &viewer.agent_id,
         thread_busy: is_active,
         hydrating: is_hydrating,
         transcript_only: false,

@@ -4,10 +4,8 @@ import path from "node:path";
 
 import {
   buildTestInvocation,
-  FULL_RUN_TEST_BATCH_SIZE,
   formatFailureSummary,
   parseJUnitFailures,
-  partitionTestFiles,
   prepareFullSuiteRustEnv,
   resolveTestWorkerCount,
 } from "../scripts/run_tests";
@@ -17,34 +15,6 @@ const repoRoot = path.join(path.parse(import.meta.dir).root, "workspace", "agent
 const bunPath = path.join(path.parse(import.meta.dir).root, "runtime", "bun");
 
 describe("project test runner", () => {
-  test.each(["win32", "linux", "darwin"] as const)(
-    "only skips UI setup for isolated backend files on %s",
-    (platform) => {
-      const invoke = (args: string[], fullRunFile = true) =>
-        buildTestInvocation({ platform, repoRoot, bunPath, args, fullRunFile });
-
-      expect(invoke(["test/agent.test.ts"]).env.COWORK_TEST_UI_BOOTSTRAP).toBe("0");
-      expect(
-        invoke([path.join(repoRoot, "test", "providers", "openai.test.ts")]).env
-          .COWORK_TEST_UI_BOOTSTRAP,
-      ).toBe("0");
-      for (const args of [
-        ["test/mobile.session-bootstrap.test.ts"],
-        ["test/example.test.tsx"],
-        ["test/example.test.js"],
-        ["test/mobile/nested.test.ts"],
-        ["test/agent.test.ts", "test/types.test.ts"],
-        ["test/agent.test.ts", "--timeout", "1000"],
-        ["test/agent"],
-        ["../other/test/agent.test.ts"],
-        [],
-      ]) {
-        expect(invoke(args).env.COWORK_TEST_UI_BOOTSTRAP).toBe("1");
-      }
-      expect(invoke(["test/agent.test.ts"], false).env.COWORK_TEST_UI_BOOTSTRAP).toBe("1");
-    },
-  );
-
   test.each(["win32", "linux"] as const)("preserves direct Bun test behavior on %s", (platform) => {
     expect(
       buildTestInvocation({
@@ -56,7 +26,6 @@ describe("project test runner", () => {
     ).toEqual({
       command: [bunPath, "test", "test/example.test.ts", "--timeout", "1000"],
       cwd: repoRoot,
-      env: { COWORK_TEST_UI_BOOTSTRAP: "1" },
     });
   });
 
@@ -80,7 +49,6 @@ describe("project test runner", () => {
         "1000",
       ],
       cwd: repoRoot,
-      env: { COWORK_TEST_UI_BOOTSTRAP: "1" },
     });
   });
 
@@ -95,31 +63,8 @@ describe("project test runner", () => {
     expect(invocation.command.slice(-1)).toEqual([path.join(repoRoot, "test")]);
   });
 
-  test("runs each full-suite test file in a fresh Bun canary process on every platform", () => {
-    const testFiles = Array.from({ length: 3 }, (_, index) => `test/case-${index}.test.ts`);
-
-    expect(
-      partitionTestFiles(testFiles, FULL_RUN_TEST_BATCH_SIZE).map((batch) => batch.length),
-    ).toEqual([1, 1, 1]);
-  });
-
   test.each(["win32", "linux", "darwin"] as const)(
-    "serializes tests within each isolated full-suite file on %s",
-    (platform) => {
-      const invocation = buildTestInvocation({
-        platform,
-        repoRoot,
-        bunPath,
-        args: [path.join(repoRoot, "test", "example.test.ts")],
-        fullRunFile: true,
-      });
-
-      expect(invocation.command).toContain("--max-concurrency=1");
-    },
-  );
-
-  test.each(["win32", "linux", "darwin"] as const)(
-    "writes a junit report for each full-suite file on %s",
+    "serializes each full-suite file and writes its junit report on %s",
     (platform) => {
       const junitOutfile = path.join(repoRoot, "report.junit.xml");
       const invocation = buildTestInvocation({
@@ -127,10 +72,10 @@ describe("project test runner", () => {
         repoRoot,
         bunPath,
         args: [path.join(repoRoot, "test", "example.test.ts")],
-        fullRunFile: true,
         junitOutfile,
       });
 
+      expect(invocation.command).toContain("--max-concurrency=1");
       expect(invocation.command).toContain("--reporter=junit");
       expect(invocation.command).toContain(`--reporter-outfile=${junitOutfile}`);
     },
@@ -174,14 +119,14 @@ describe("project test runner", () => {
   test("summarizes every failing file and test at the bottom of a full run", () => {
     const summary = formatFailureSummary([
       {
-        files: ["test/foo.test.ts"],
+        file: "test/foo.test.ts",
         exitCode: 1,
         failures: [
           { name: "fails one", classname: "outer" },
           { name: "fails two", classname: "outer > inner" },
         ],
       },
-      { files: ["test/bar.test.ts"], exitCode: 134, failures: [] },
+      { file: "test/bar.test.ts", exitCode: 134, failures: [] },
     ]);
 
     expect(summary).toBe(

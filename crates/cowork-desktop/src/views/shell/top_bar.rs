@@ -154,7 +154,7 @@ pub fn build_toolbar(
                 tr.title.as_str()
             }
         })
-        .unwrap_or("New Cowork Chat");
+        .unwrap_or("New chat");
 
     let workspace_label = s
         .active_workspace()

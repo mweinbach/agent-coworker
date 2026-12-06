@@ -199,8 +199,8 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 /// Resolves live indicator status (`Busy`, `Attention`, `Unread`) for a sidebar thread row.
-pub fn thread_row_status(s: &AppState, thread_id: &str) -> Option<RowStatus> {
-    let rt = s.thread_runtime_by_id.get(thread_id);
+pub fn thread_row_status(s: &AppState, thread: &ThreadRecord) -> Option<RowStatus> {
+    let rt = s.thread_runtime_by_id.get(&thread.id);
     if rt.is_some_and(|rt| !rt.pending_interactions.is_empty()) {
         return Some(RowStatus::Attention);
     }
@@ -208,12 +208,7 @@ pub fn thread_row_status(s: &AppState, thread_id: &str) -> Option<RowStatus> {
     {
         return Some(RowStatus::Busy);
     }
-    let manual_unread = s
-        .threads
-        .iter()
-        .find(|thread| thread.id == thread_id)
-        .is_some_and(|thread| thread.unread);
-    if manual_unread || rt.is_some_and(|rt| rt.unread) {
+    if thread.unread || rt.is_some_and(|rt| rt.unread) {
         return Some(RowStatus::Unread);
     }
     None
@@ -413,14 +408,17 @@ mod tests {
             .or_default()
             .unread = true;
         assert!(matches!(
-            thread_row_status(&s, "t1"),
+            thread_row_status(&s, &s.threads[0]),
             Some(RowStatus::Unread)
         ));
         s.thread_runtime_by_id
             .entry("t1".into())
             .or_default()
             .streaming = true;
-        assert!(matches!(thread_row_status(&s, "t1"), Some(RowStatus::Busy)));
+        assert!(matches!(
+            thread_row_status(&s, &s.threads[0]),
+            Some(RowStatus::Busy)
+        ));
         s.thread_runtime_by_id
             .entry("t1".into())
             .or_default()
@@ -435,7 +433,7 @@ mod tests {
                 dangerous: false,
             });
         assert!(matches!(
-            thread_row_status(&s, "t1"),
+            thread_row_status(&s, &s.threads[0]),
             Some(RowStatus::Attention)
         ));
         assert_eq!(pending_input_count(&s), 1);

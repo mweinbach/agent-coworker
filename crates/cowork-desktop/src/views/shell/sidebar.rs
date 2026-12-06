@@ -6,7 +6,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use rune::{Align, El, Side, col, el, memo, row};
+use rune::{Align, El, Side, col, memo, row};
 use rune_kit::shell::{RowStatus, Sidebar, SidebarRow};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 
@@ -321,6 +321,10 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
 fn build_header_items(s: &AppState, k: &Kit, t: &ThemeTokens, pending: usize) -> Vec<El> {
     let new_chat = NavRow::new("New chat")
         .icon(&icons::PLUS)
+        .selected(
+            s.route().active_thread_id.is_none()
+                && s.active_workspace().is_none_or(|ws| ws.one_off_chat),
+        )
         .trailing(Trailing::Shortcut("Cmd+N".into()))
         .on_click_tx(|s: &mut AppState, tx| {
             let ws = s.active_workspace_id.clone();
@@ -330,9 +334,6 @@ fn build_header_items(s: &AppState, k: &Kit, t: &ThemeTokens, pending: usize) ->
             );
         })
         .build(k, t)
-        // The primary action keeps a resting fill, like the Claude apps' "New" row.
-        .fill(t.nav_selected)
-        .hover(t.nav_selected_hover)
         .key("sidebar-new-chat");
 
     let search = NavRow::new("Search")
@@ -1295,26 +1296,8 @@ fn push_thread_menu(
     s.motion_tokens().polish_pushed_popover(layer, false);
 }
 
-fn thread_status_mark(
-    s: &AppState,
-    k: &Kit,
-    t: &ThemeTokens,
-    thread_id: &str,
-    allow_spinners: bool,
-) -> El {
-    match thread_row_status(s, thread_id) {
-        Some(RowStatus::Busy) if allow_spinners && !s.effective_reduce_motion() => {
-            Spinner::new().size(12.0).color(t.text_muted).build(k)
-        }
-        Some(RowStatus::Busy) | Some(RowStatus::Unread) => crate::views::base::status_dot(t.accent),
-        Some(RowStatus::Attention) => crate::views::base::status_dot(t.warning),
-        Some(RowStatus::Other(mark)) => mark,
-        None => el().size(7.0, 7.0),
-    }
-}
-
-/// One chat (built with the sidebar's [`nav_kit`] as `k`): its title, plus a status mark only while it is working, waiting on the user or
-/// unread. The selected row shows an archive X at rest; the pointer reveals the overflow menu.
+/// A single trailing slot shows live status, or the archive shortcut on an idle selected
+/// chat. Hover and keyboard focus reveal the actions menu in that same slot.
 #[allow(clippy::too_many_arguments)]
 fn build_thread_row(
     s: &AppState,
@@ -1333,9 +1316,7 @@ fn build_thread_row(
     };
     let row_key = format!("{key_prefix}thread-{}", tr.id);
     let actions_key = format!("{key_prefix}thread-actions-{}", tr.id);
-    let close_key = format!("{key_prefix}thread-close-{}", tr.id);
     let tid_select = tr.id.clone();
-    let tid_archive = tr.id.clone();
     let tid_ctx = tr.id.clone();
     let tid_menu = tr.id.clone();
     let actions_key_press = actions_key.clone();
@@ -1371,9 +1352,6 @@ fn build_thread_row(
         );
     }
 
-    let status = thread_status_mark(s, k, t, &tr.id, allow_spinners)
-        .key("thread-status-mark")
-        .group_opacity(1.0, 0.0);
     let menu_button = IconButton::new(&icons::MORE_HORIZONTAL)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -1394,10 +1372,24 @@ fn build_thread_row(
         .key("thread-trailing")
         .size(20.0, 20.0)
         .center()
-        .shrink()
-        .child(status)
-        .child(menu_button);
-    if selected {
+        .shrink();
+    if let Some(status) = thread_row_status(s, tr) {
+        let mark = match status {
+            RowStatus::Busy if allow_spinners && !s.effective_reduce_motion() => {
+                Spinner::new().size(12.0).color(t.text_muted).build(k)
+            }
+            RowStatus::Busy | RowStatus::Unread => crate::views::base::status_dot(t.accent),
+            RowStatus::Attention => crate::views::base::status_dot(t.warning),
+            RowStatus::Other(mark) => mark,
+        };
+        trailing = trailing.child(
+            mark.key("thread-status-mark")
+                .transition(rune::Transition::none())
+                .group_opacity(1.0, 0.0)
+                .group_focus_within(row_key.clone()),
+        );
+    } else if selected {
+        let tid_archive = tr.id.clone();
         let close = IconButton::new(k.glyph.close)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
@@ -1407,13 +1399,15 @@ fn build_thread_row(
                 s.dispatch(Action::Chat(ChatAction::ArchiveThread(tid_archive.clone())));
             })
             .build(k)
-            .key(close_key)
+            .key(format!("{key_prefix}thread-close-{}", tr.id))
             .absolute(0.0, 0.0)
+            .transition(rune::Transition::none())
             .group_opacity(1.0, 0.0)
+            .group_focus_within(row_key.clone())
             .focusable(false);
         trailing = trailing.child(close);
     }
-    r = r.trailing(trailing);
+    r = r.trailing(trailing.child(menu_button));
 
     let built = finish_kit_row(r.build(k), selected, t);
     // Nested chats line their title up with the project name above them.
@@ -1434,6 +1428,44 @@ fn build_thread_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_thread_has_only_one_resting_indicator() {
+        let mut state = AppState::default();
+        state.threads.push(ThreadRecord {
+            id: "chosen".into(),
+            title: "Chosen".into(),
+            ..Default::default()
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            |s, _: &mut rune::Cx<AppState>| {
+                let (k, t) = crate::theme::build_kit(false, false, false);
+                build_thread_row(
+                    s,
+                    &k,
+                    &t,
+                    &s.threads[0],
+                    true,
+                    ThreadIndent::TopLevel,
+                    false,
+                    "",
+                )
+            },
+            (268.0, 40.0),
+            rune::Env::default(),
+        );
+        rt.frame(0.0);
+        assert!(rt.presented("thread-close-chosen").is_some());
+        assert!(rt.presented("thread-status-mark").is_none());
+        rt.update(|s, _| s.threads[0].unread = true);
+        rt.frame(0.1);
+        rt.settle_all();
+        rt.frame(0.2);
+        assert!(rt.presented("thread-close-chosen").is_none());
+        assert!(rt.presented("thread-status-mark").is_some());
+        assert!(rt.presented("thread-actions-chosen").is_some());
+    }
 
     #[test]
     fn reorder_project_workspaces_preserves_one_off_chats() {

@@ -16,20 +16,55 @@ use crate::views::chat::components::status_badge_for;
 
 use super::{helpers, icons};
 
+/// The space shared by a secondary window's title and actions, after native controls.
+struct Header {
+    band: El,
+    available: f32,
+    native_close: bool,
+}
+
+fn window_header(cx: &Cx<AppState>, t: &ThemeTokens, key: &'static str) -> Header {
+    let chrome = cx.chrome_insets();
+    let leading = chrome.leading.max(cx.titlebar_inset());
+    let left = leading + layout::SPACE_MD;
+    let right = chrome.trailing + layout::SPACE_SM;
+    let available = (cx.window_size().0 - left - right).max(0.0);
+    Header {
+        band: row()
+            .key(key)
+            .w_full()
+            .h(chrome.height.max(layout::SHELL_TOOLBAR_HEIGHT))
+            .pl(left)
+            .pr(right)
+            .gap(if available < 200.0 { 4.0 } else { 8.0 })
+            .center_y()
+            .window_drag()
+            .fill(t.panel_bg),
+        available,
+        native_close: leading > 0.0 || chrome.trailing > 0.0,
+    }
+}
+
+fn close_button(k: &Kit, t: &ThemeTokens, label: &'static str) -> El {
+    ToolbarButton::new(&glyphs::CLOSE, label)
+        .muted(true)
+        .help(label)
+        .on_click_tx(|_, tx| tx.close_window())
+        .build(k, t)
+}
+
+fn project_label(t: &ThemeTokens, name: &str, width: f32) -> El {
+    text(name.to_owned())
+        .font(t.caption)
+        .color(t.text_muted)
+        .max_w(width)
+        .min_w(0.0)
+        .truncate()
+        .help(name.to_owned())
+}
+
 /// Render the compact Menu Bar Utility shell when `s.window_mode == WindowMode::Utility`.
 pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El {
-    let chrome = cx.chrome_insets();
-    let lead_pad = if chrome.leading > 0.0 {
-        chrome.leading + 12.0
-    } else {
-        14.0
-    };
-    let trail_pad = if chrome.trailing > 0.0 {
-        chrome.trailing + 12.0
-    } else {
-        14.0
-    };
-    let header_h = chrome.height.max(40.0);
     let active_ws = s
         .active_workspace_id
         .as_deref()
@@ -48,32 +83,36 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
         .filter(|rt| rt.streaming || rt.pending_turn_count > 0 || rt.active_turn_id.is_some())
         .count();
 
-    let mut header = row()
-        .key("utility-header")
-        .w_full()
-        .h(header_h)
-        .pl(lead_pad)
-        .pr(trail_pad)
-        .gap(8.0)
-        .center_y()
-        .window_drag()
-        .child(icon(&icons::SPARKLES, layout::ICON_SM).color(t.accent))
-        .child(text("Cowork").font(t.label).color(t.text_base));
-    if busy_count > 0 {
+    let Header {
+        band, available, ..
+    } = window_header(cx, t, "utility-header");
+    let mut header = band
+        .children(
+            (available >= 124.0).then(|| icon(&icons::SPARKLES, layout::ICON_SM).color(t.accent)),
+        )
+        .child(
+            text("Cowork")
+                .font(k.ty.ui_medium)
+                .color(t.text_base)
+                .min_w(0.0)
+                .truncate(),
+        );
+    if busy_count > 0 && available >= 210.0 {
         header = header.child(soft_badge(k, t, format!("{busy_count} active")));
     }
     header = header.child(spacer()).child(
-        ghost_button("Open main")
-            .control_size(ControlSize::Small)
-            .icon(&icons::POPOUT)
-            .on_press_tx(|s: &mut AppState, tx| {
+        ToolbarButton::new(&icons::POPOUT, "Open main window")
+            .muted(true)
+            .help("Open main window")
+            .on_click_tx(|s: &mut AppState, tx| {
                 s.dispatch(Action::Shell(ShellAction::FocusMainWindow {
                     open_new_chat_workspace: None,
                     open_thread_id: None,
                 }));
                 tx.close_window();
             })
-            .build(k),
+            .build(k, t)
+            .key("utility-open-main"),
     );
 
     // The active project: an outlined card holding a list row (icon, name, muted path).
@@ -137,7 +176,7 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
             .w_full()
             .gap(1.0)
             .children(recent_threads.into_iter().map(|th| {
-                let status = helpers::thread_row_status(s, &th.id);
+                let status = helpers::thread_row_status(s, th);
                 let tid = th.id.clone();
 
                 let mut item_row = NavRow::new(th.title.clone()).icon(&icons::MESSAGE);
@@ -207,18 +246,11 @@ pub fn build_quick_chat_window(
     t: &ThemeTokens,
     chat_subview: SubviewOutput,
 ) -> El {
-    let chrome = cx.chrome_insets();
-    let lead_pad = if chrome.leading > 0.0 {
-        chrome.leading + 12.0
-    } else {
-        14.0
-    };
-    let trail_pad = if chrome.trailing > 0.0 {
-        chrome.trailing + 12.0
-    } else {
-        14.0
-    };
-    let header_h = chrome.height.max(42.0);
+    let Header {
+        band,
+        available,
+        native_close,
+    } = window_header(cx, t, "quick-chat-header");
     let ws_name = s
         .active_workspace_id
         .as_deref()
@@ -226,19 +258,23 @@ pub fn build_quick_chat_window(
         .map(|w| w.name.as_str());
 
     let new_chat_ws = s.active_workspace_id.clone();
-    let header = row()
-        .key("quick-chat-header")
-        .w_full()
-        .h(header_h)
-        .pl(lead_pad)
-        .pr(trail_pad)
-        .gap(8.0)
-        .center_y()
-        .window_drag()
-        .fill(t.panel_bg)
-        .child(icon(&icons::SPARKLES, layout::ICON_SM).color(t.accent))
-        .child(text("Quick Chat").font(t.label).color(t.text_base))
-        .children(ws_name.map(|name| soft_badge(k, t, name)))
+    let header = band
+        .children(
+            (available >= 180.0).then(|| icon(&icons::SPARKLES, layout::ICON_SM).color(t.accent)),
+        )
+        .child(
+            text("Quick Chat")
+                .key("quick-chat-title")
+                .font(k.ty.ui_medium)
+                .color(t.text_base)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .children(
+            ws_name
+                .filter(|_| available >= 300.0)
+                .map(|name| project_label(t, name, available - 240.0)),
+        )
         .child(spacer())
         .child(
             ToolbarButton::new(&icons::PLUS, "New chat")
@@ -256,10 +292,10 @@ pub fn build_quick_chat_window(
                 .key("quick-chat-new-chat"),
         )
         .child(
-            ghost_button("Pop out")
-                .control_size(ControlSize::Small)
-                .icon(&icons::POPOUT)
-                .on_press_tx(|s: &mut AppState, tx| {
+            ToolbarButton::new(&icons::POPOUT, "Pop out")
+                .muted(true)
+                .help("Open in main window")
+                .on_click_tx(|s: &mut AppState, tx| {
                     let active_thread_id = s.route().active_thread_id.clone();
                     let open_new_chat_workspace = if active_thread_id.is_some() {
                         None
@@ -277,18 +313,11 @@ pub fn build_quick_chat_window(
                     s.dispatch(Action::Shell(ShellAction::SetQuickChatOpen(false)));
                     tx.close_window();
                 })
-                .build(k)
+                .build(k, t)
                 .key("quick-chat-pop-out"),
         )
-        .child(
-            ToolbarButton::new(&glyphs::CLOSE, "Close Quick Chat")
-                .muted(true)
-                .help("Close Quick Chat")
-                .on_click_tx(|_: &mut AppState, tx| {
-                    tx.close_window();
-                })
-                .build(k, t)
-                .key("quick-chat-close"),
+        .children(
+            (!native_close).then(|| close_button(k, t, "Close Quick Chat").key("quick-chat-close")),
         );
 
     let (hover_enter, hover_exit) = s.motion_tokens().hover_motion();
@@ -323,18 +352,11 @@ pub fn build_thread_window(
     t: &ThemeTokens,
     chat_subview: SubviewOutput,
 ) -> El {
-    let chrome = cx.chrome_insets();
-    let lead_pad = if chrome.leading > 0.0 {
-        chrome.leading + 12.0
-    } else {
-        14.0
-    };
-    let trail_pad = if chrome.trailing > 0.0 {
-        chrome.trailing + 12.0
-    } else {
-        14.0
-    };
-    let header_h = chrome.height.max(42.0);
+    let Header {
+        band,
+        available,
+        native_close,
+    } = window_header(cx, t, "thread-window-header");
     let active_thread = s
         .route()
         .active_thread_id
@@ -360,27 +382,23 @@ pub fn build_thread_window(
         .map(|workspace| workspace.name.as_str());
     let thread_for_main = s.route().active_thread_id.clone();
 
-    let header = row()
-        .key("thread-window-header")
-        .w_full()
-        .h(header_h)
-        .pl(lead_pad)
-        .pr(trail_pad)
-        .gap(8.0)
-        .center_y()
-        .window_drag()
-        .fill(t.panel_bg)
+    let header = band
         .child(icon(&icons::MESSAGE, layout::ICON_SM).color(t.accent))
         .child(
             text(title)
                 .key("thread-window-title")
-                .font(t.label)
+                .font(k.ty.ui_medium)
                 .color(t.text_base)
+                .min_w(0.0)
                 .truncate()
                 .grow(1.0)
                 .shrink(),
         )
-        .children(project_name.map(|name| soft_badge(k, t, name)))
+        .children(
+            project_name
+                .filter(|_| available >= 400.0)
+                .map(|name| project_label(t, name, available * 0.28)),
+        )
         .child(
             ghost_button("Open in main")
                 .control_size(ControlSize::Small)
@@ -393,15 +411,9 @@ pub fn build_thread_window(
                 .build(k)
                 .key("thread-window-open-main"),
         )
-        .child(
-            ToolbarButton::new(&glyphs::CLOSE, "Close chat window")
-                .muted(true)
-                .help("Close chat window")
-                .on_click_tx(|_: &mut AppState, tx| {
-                    tx.close_window();
-                })
-                .build(k, t)
-                .key("thread-window-close"),
+        .children(
+            (!native_close)
+                .then(|| close_button(k, t, "Close chat window").key("thread-window-close")),
         );
 
     let body = if active_thread.is_some() {

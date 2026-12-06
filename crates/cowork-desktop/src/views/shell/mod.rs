@@ -947,6 +947,64 @@ mod tests {
     }
 
     #[test]
+    fn secondary_headers_keep_actions_inside_native_caption_insets() {
+        for (mode, width, action, close) in [
+            (
+                WindowMode::QuickChat,
+                360.0,
+                "quick-chat-pop-out",
+                "quick-chat-close",
+            ),
+            (
+                WindowMode::Thread,
+                640.0,
+                "thread-window-open-main",
+                "thread-window-close",
+            ),
+            (WindowMode::Utility, 320.0, "utility-open-main", ""),
+        ] {
+            for (leading, trailing) in [(0.0, 138.0), (72.0, 0.0), (0.0, 0.0)] {
+                let mut s = AppState {
+                    scene_mode: true,
+                    window_mode: mode,
+                    ..Default::default()
+                };
+                s.onboarding.completed = true;
+                s.active_workspace_id = Some("ws".into());
+                s.workspaces.push(crate::state::WorkspaceRecord::new(
+                    "ws",
+                    "A very long project name ".repeat(10),
+                    "/test",
+                    1,
+                ));
+                let mut rt = Runtime::new(s, test_shell_root, (width, 480.0), Env::new(false, 1.0));
+                let mut insets = rune::ChromeInsets::default();
+                insets.trailing = trailing;
+                insets.height = 38.0;
+                rt.set_chrome_insets(insets);
+                rt.set_titlebar_inset(leading);
+                rt.frame(0.0);
+                let (rect, _) = rt.presented(action).expect("window action");
+                assert!(
+                    rect[0] >= leading && rect[2] > 0.0 && rect[0] + rect[2] <= width - trailing,
+                    "{action} {rect:?} with {leading} and {trailing} reserved"
+                );
+                if !close.is_empty() {
+                    assert_eq!(
+                        rt.find(close).is_some(),
+                        leading + trailing == 0.0,
+                        "{close}"
+                    );
+                }
+                if mode == WindowMode::QuickChat {
+                    let (title, _) = rt.presented("quick-chat-title").unwrap();
+                    assert!(title[0] >= leading && title[2] > 0.0, "{title:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn quick_chat_clears_only_titlebar_band() {
         let mut qc = AppState {
             scene_mode: true,

@@ -317,7 +317,17 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Decodes a `data:image/...` URL or safe local image path into a ready [`rune::Image`].
+/// Live callers keep the returned handle in the element, including while decoding. Rune's
+/// cache and worker only hold weak handles. Dropping a pending image cancels its wake-up.
+/// Headless frames have no waker and need a finished image on the first pass.
+fn requested_image(img: Image, live: bool) -> Option<Image> {
+    if !live {
+        img.wait().ok()?;
+    }
+    Some(img)
+}
+
+/// Requests a `data:image/...` URL or safe local image. A live handle may still be pending.
 pub fn decode_image_from_uri(
     uri: &str,
     base_path: Option<&str>,
@@ -339,24 +349,67 @@ pub fn decode_image_from_uri(
             return None;
         }
         let bytes = decode_data_url_payload(meta, payload)?;
-        let img = cache.load_mime(bytes, mime, 420.0, 2.0);
-        if external_cache.is_none() && !img.is_ready() {
-            let _ = img.wait();
-        }
-        return (img.is_ready() && img.error().is_none()).then_some(img);
+        return requested_image(
+            cache.load_mime(bytes, mime, 420.0, 2.0),
+            external_cache.is_some(),
+        );
     }
 
     if let Some(local_path) = resolve_safe_local_path(trimmed, base_path)
         && looks_like_image_path(&local_path)
     {
-        let img = cache.file(local_path, 420.0, 2.0);
-        if external_cache.is_none() && !img.is_ready() {
-            let _ = img.wait();
-        }
-        return (img.is_ready() && img.error().is_none()).then_some(img);
+        return requested_image(cache.file(local_path, 420.0, 2.0), external_cache.is_some());
     }
 
     None
+}
+
+/// Clamp both dimensions together. A height cap alone leaves a stretched or cropped
+/// portrait in a wide column, especially in the middle of a window resize.
+pub(super) fn fitted_image(frame: El, image: &Image, max_w: f32, max_h: f32) -> El {
+    let Some([w, h]) = image.size() else {
+        return frame;
+    };
+    let ratio = w as f32 / h as f32;
+    frame
+        .w_full()
+        .max_w((w as f32).min(max_w).min(max_h * ratio))
+        .aspect_ratio(ratio)
+        .pixels_fit(image.pixels(), SurfaceFit::Fit)
+}
+
+/// Keep failures as well as in-flight requests attached to their placeholder. This prevents
+/// a corrupt image from scheduling a new decode on every wake-up.
+pub(super) fn image_placeholder(t: &ThemeTokens, image: Option<Image>, label: Option<&str>) -> El {
+    let loading = image.as_ref().is_some_and(|image| !image.is_ready());
+    let status = if loading {
+        "Loading image…"
+    } else {
+        "Image unavailable"
+    };
+    let mut frame = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(layout::SPACE_SM)
+        .items_center()
+        .padding(layout::SPACE_MD)
+        .radius(layout::RADIUS_BASE)
+        .fill(t.fill_soft)
+        .child(icon(&icons::IMAGE, layout::ICON_SM).color(t.text_muted))
+        .child(
+            text(status)
+                .font(t.caption)
+                .color(t.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        );
+    if let Some(label) = label {
+        frame = frame.role("image").label(label.to_owned());
+    }
+    if let Some(image) = image {
+        frame = frame.data(image);
+    }
+    frame
 }
 
 fn looks_like_image_path(path: &Path) -> bool {
@@ -378,21 +431,24 @@ pub fn decode_attachment_thumbnail(
     if info.category != AttachmentCategory::Image {
         return None;
     }
-    let cache: &ImageCache = match external_cache {
-        Some(c) => c,
-        None => shared_image_cache(),
+    thumbnail(
+        info.decoded_image_bytes.as_deref().map(Arc::from),
+        info.path.as_deref(),
+        external_cache,
+    )
+}
+
+fn thumbnail(
+    bytes: Option<Arc<[u8]>>,
+    path: Option<&str>,
+    external_cache: Option<&ImageCache>,
+) -> Option<Image> {
+    let cache = external_cache.unwrap_or_else(|| shared_image_cache());
+    let image = match bytes {
+        Some(bytes) => cache.load_scaled(bytes, ATTACHMENT_THUMB, 2.0),
+        None => cache.file_scaled(path?, ATTACHMENT_THUMB, 2.0),
     };
-    let img = if let Some(bytes) = &info.decoded_image_bytes {
-        cache.load_mime(bytes.clone(), &info.mime_type, 32.0, 2.0)
-    } else if let Some(path) = &info.path {
-        cache.file(path, 32.0, 2.0)
-    } else {
-        return None;
-    };
-    if external_cache.is_none() && !img.is_ready() {
-        let _ = img.wait();
-    }
-    (img.is_ready() && img.error().is_none()).then_some(img)
+    requested_image(image, external_cache.is_some())
 }
 
 fn category_icon(category: AttachmentCategory) -> &'static rune::Icon {
@@ -434,10 +490,6 @@ pub(super) fn file_attachment_card_for_part(
 ) -> El {
     let info = attachment_display_info_meta(part);
     let preview = if info.category == AttachmentCategory::Image {
-        let cache: &ImageCache = match external_cache {
-            Some(c) => c,
-            None => shared_image_cache(),
-        };
         let inline_bytes = match part {
             TurnAttachmentInputPart::InlineFile { content_base64, .. } => {
                 decode_base64_cached(content_base64)
@@ -448,17 +500,7 @@ pub(super) fn file_attachment_card_for_part(
                 .and_then(|rest| rest.split_once(','))
                 .and_then(|(meta, payload)| decode_data_url_payload(meta, payload)),
         };
-        let img = if let Some(bytes) = inline_bytes {
-            Some(cache.load_mime(bytes, &info.mime_type, 32.0, 2.0))
-        } else {
-            info.path.as_deref().map(|path| cache.file(path, 32.0, 2.0))
-        };
-        img.and_then(|img| {
-            if external_cache.is_none() && !img.is_ready() {
-                let _ = img.wait();
-            }
-            (img.is_ready() && img.error().is_none()).then_some(img)
-        })
+        thumbnail(inline_bytes, info.path.as_deref(), external_cache)
     } else {
         None
     };
@@ -475,7 +517,7 @@ fn render_attachment_card(
 ) -> El {
     let spreadsheet = info.category == AttachmentCategory::Spreadsheet;
 
-    let media = if let Some(image) = preview {
+    let media = if let Some(image) = preview.as_ref().filter(|img| img.size().is_some()) {
         el().size(ATTACHMENT_THUMB, ATTACHMENT_THUMB)
             .shrink()
             .radius(layout::RADIUS_SM)
@@ -487,12 +529,17 @@ fn render_attachment_card(
         } else {
             (t.fill_soft, t.text_muted)
         };
-        el().size(ATTACHMENT_THUMB, ATTACHMENT_THUMB)
+        let tile = el()
+            .size(ATTACHMENT_THUMB, ATTACHMENT_THUMB)
             .shrink()
             .radius(layout::RADIUS_SM)
             .fill(badge_bg)
             .center()
-            .child(icon(category_icon(info.category), 16.0).color(badge_fg))
+            .child(icon(category_icon(info.category), 16.0).color(badge_fg));
+        match preview {
+            Some(image) => tile.data(image),
+            None => tile,
+        }
     };
 
     let (stem, ext_opt) = split_filename_extension(&info.filename);
@@ -705,6 +752,20 @@ mod tests {
             Some(cowork_config::canonicalize_sync(&inside_txt))
         );
         assert!(decode_image_from_uri("photo.png", dir.path().to_str(), None).is_none());
+    }
+
+    #[test]
+    fn thumbnail_bounds_decoded_pixels_for_inline_and_uploaded_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.png");
+        rune::render::write_png(&path, 600, 300, &vec![255; 600 * 300 * 4]).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        for thumb in [
+            thumbnail(Some(bytes.into()), None, None),
+            thumbnail(None, path.to_str(), None),
+        ] {
+            assert_eq!(thumb.unwrap().size(), Some([64, 32]));
+        }
     }
 
     #[test]

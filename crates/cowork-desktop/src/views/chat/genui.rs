@@ -19,14 +19,14 @@ pub(crate) mod handoff;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use rune::{Color, Cursor, El, ImageCache, col, el, icon, row, text};
+use rune::{Color, El, ImageCache, col, el, icon, row, text};
 use rune_kit::Kit;
 use serde_json::Value;
 
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base;
 
-use super::attachments::decode_image_from_uri;
+use super::attachments::{decode_image_from_uri, fitted_image, image_placeholder};
 use super::icons;
 
 /// Maximum mutual recursion depth between Markdown rendering and nested GenUI `card`/`callout`
@@ -192,40 +192,20 @@ fn genui_image(
     t: &ThemeTokens,
     max_h: f32,
 ) -> El {
-    if let Some(img) = decode_image_from_uri(src, workspace_path, external_cache)
-        && let Some([w, _h]) = img.size()
+    let image = decode_image_from_uri(src, workspace_path, external_cache);
+    if let Some(img) = &image
+        && img.size().is_some()
     {
-        return el()
-            .role("image")
-            .label(if alt.unwrap_or("").is_empty() {
-                "Image"
-            } else {
-                alt.unwrap_or("")
-            })
-            .w_full()
-            .max_w(w as f32)
-            .max_h(max_h)
-            .pixels(img.pixels())
-            .radius(layout::RADIUS_BASE)
-            .cursor(Cursor::ZoomIn);
-    }
-    row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .padding(layout::SPACE_MD)
-        .radius(layout::RADIUS_BASE)
-        .fill(t.fill_soft)
-        .child(icon(&icons::IMAGE, layout::ICON_SM).color(t.text_faint))
-        .child(
-            text(format!(
-                "Image unavailable: {}",
-                alt.or(Some(src)).unwrap_or(src)
-            ))
-            .font(t.caption)
-            .color(t.text_muted)
-            .wrap(),
+        return fitted_image(
+            el().role("image").label(alt.unwrap_or("Image")),
+            img,
+            layout::TRANSCRIPT_MAX_WIDTH,
+            max_h,
         )
+        .radius(layout::RADIUS_BASE)
+        .clip_rounded(layout::RADIUS_BASE);
+    }
+    image_placeholder(t, image, alt)
 }
 
 fn captioned(frame: El, caption: Option<&str>, t: &ThemeTokens) -> El {

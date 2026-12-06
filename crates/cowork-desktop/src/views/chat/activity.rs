@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::{Direction, El, ImageCache, SurfaceFit, Tx, col, el, icon, memo, row, spacer, text};
+use rune::{Direction, El, ImageCache, Tx, col, el, icon, memo, row, spacer, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff, LineKind};
 use rune_kit::{ControlSize, Kit};
 use serde::Serialize;
@@ -24,7 +24,7 @@ use crate::views::base::{
     secondary_button, trace_card, trace_detail_text, trace_output,
 };
 
-use super::attachments::decode_image_from_uri;
+use super::attachments::{decode_image_from_uri, fitted_image, image_placeholder};
 use super::icons;
 use super::markdown::{MarkdownHooks, desktop_markdown};
 use super::model::{
@@ -662,13 +662,10 @@ fn build_step_body(
 
 /// A decoded image in the trace: bordered, rounded, at most 420 pt wide.
 fn image_frame(t: &ThemeTokens, img: &rune::Image, label: &str) -> El {
-    let natural_w = img.size().map(|[w, _]| w as f32).unwrap_or(320.0);
-    el().role("image")
-        .label(label)
-        .w_full()
-        .max_w(natural_w.min(420.0))
-        .max_h(280.0)
-        .pixels_fit(img.pixels(), SurfaceFit::Fit)
+    if img.size().is_none() {
+        return image_placeholder(t, Some(img.clone()), Some(label));
+    }
+    fitted_image(el().role("image").label(label), img, 420.0, 280.0)
         .radius(layout::RADIUS_MD)
         .clip_rounded(layout::RADIUS_MD)
         .border(1.0, t.border_muted)

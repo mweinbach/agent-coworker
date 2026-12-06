@@ -1,6 +1,7 @@
 //! Desktop Markdown wrapper over `rune_kit::Markdown` plus citation chips and sources strip.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -17,7 +18,7 @@ use crate::state::AppState;
 use crate::theme::ThemeTokens;
 
 use super::attachments::{
-    decode_image_from_uri, image_decode_generation, resolve_lexical_local_path,
+    decode_image_from_uri, fitted_image, image_decode_generation, resolve_lexical_local_path,
     resolve_safe_local_path,
 };
 use super::genui::{self, UiSegment};
@@ -1354,7 +1355,11 @@ fn desktop_markdown_chunk(
     let kit_diag = k.clone();
     let tok_diag = *t;
 
-    let external_cache_owned = external_cache;
+    // Rune's Markdown renderer discards a pending or failed picture when it draws the
+    // alt text. Retain those handles on this document until it is rebuilt or unmounted.
+    let pending = (external_cache.is_some() && normalized.contains("!["))
+        .then(|| Rc::new(RefCell::new(Vec::new())));
+    let pending_images = pending.clone();
 
     let md = Markdown::new(normalized)
         .style(style)
@@ -1411,25 +1416,36 @@ fn desktop_markdown_chunk(
                 .map(|p| p.to_string())
                 .or_else(|| Some(dest.to_string()))
         })
+        .missing_image(rune_kit::MissingImage::AltText)
         .images(move |img_src| {
-            decode_image_from_uri(
+            let image = decode_image_from_uri(
                 img_src,
                 ws_path_img_decode.as_deref(),
-                external_cache_owned.as_deref(),
-            )
+                external_cache.as_deref(),
+            )?;
+            if let Some(images) = &pending_images
+                && image.size().is_none()
+            {
+                images.borrow_mut().push(image.clone());
+            }
+            Some(image)
         })
         .image_frame(move |img_el, frame| {
-            let styled = img_el
-                .max_h(420.0)
-                .radius(crate::theme::layout::RADIUS_MD)
-                .border(1.0, Color::TRANSPARENT);
+            let styled = fitted_image(
+                img_el,
+                frame.image,
+                crate::theme::layout::TRANSCRIPT_MAX_WIDTH,
+                420.0,
+            )
+            .radius(crate::theme::layout::RADIUS_MD)
+            .clip_rounded(crate::theme::layout::RADIUS_MD);
             let can_open = !frame.src.trim_start().starts_with("data:")
                 && (is_allowed_external_url(frame.src)
                     || resolve_safe_workspace_file_link(frame.src, ws_path_img.as_deref())
                         .is_some()
                     || resolve_safe_local_path(frame.src, ws_path_img.as_deref()).is_some());
             if !can_open {
-                return styled;
+                return styled.cursor(Cursor::Default);
             }
             let src_open = frame.src.to_string();
             let ws_id = ws_id_img.clone();
@@ -1608,7 +1624,13 @@ fn desktop_markdown_chunk(
                 .child(card)
         });
 
-    md.build(k)
+    let doc = md.build(k);
+    if let Some(pending) = pending
+        && !pending.borrow().is_empty()
+    {
+        return doc.data(pending.take());
+    }
+    doc
 }
 
 pub(super) fn is_allowed_external_url(raw: &str) -> bool {
@@ -1793,6 +1815,69 @@ pub fn citation_sources_carousel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_markdown_and_gallery_keep_decodes_alive_and_preserve_portrait_ratio() {
+        use rune::{Cx, Env, Runtime};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tall.png");
+        rune::render::write_png(&path, 256, 1024, &vec![235; 256 * 1024 * 4]).unwrap();
+        for doc in [
+            "![Portrait](tall.png)",
+            "```ui\n{\"type\":\"gallery\",\"images\":[{\"src\":\"tall.png\",\"alt\":\"Portrait\"}]}\n```",
+        ] {
+            let (send, recv) = std::sync::mpsc::channel();
+            let cache = Arc::new(ImageCache::new(Arc::new(move || {
+                let _ = send.send(());
+            })));
+            let root = dir.path().to_str().unwrap().to_owned();
+            let mut rt = Runtime::new(
+                (doc, root.clone(), cache.clone()),
+                |s, _: &mut Cx<(&str, String, Arc<ImageCache>)>| {
+                    let (k, t) = crate::theme::build_kit(false, false, false);
+                    col().w_full().child(desktop_markdown(
+                        &k,
+                        &t,
+                        s.0,
+                        "portrait",
+                        false,
+                        false,
+                        true,
+                        Some("ws"),
+                        Some(&s.1),
+                        &[],
+                        Some(s.2.clone()),
+                        MarkdownHooks::default(),
+                    ))
+                },
+                (540.0, 900.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            recv.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("visible image must wake the view");
+            let next = decode_image_from_uri("tall.png", Some(&root), Some(&cache)).unwrap();
+            assert_eq!(
+                next.size(),
+                Some([256, 1024]),
+                "decode was cancelled: {doc}"
+            );
+            rt.invalidate();
+            rt.frame(0.1);
+            rt.settle_all();
+            rt.frame(0.2);
+            let picture = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.role == "image" && e.label.as_deref() == Some("Portrait"))
+                .expect("rendered portrait");
+            let [_, _, w, h] = picture.rect;
+            assert!(
+                h > 0.0 && h <= 420.0 && (4.0 * w - h).abs() <= 1.0,
+                "{doc}: {w} x {h}"
+            );
+        }
+    }
 
     #[test]
     fn normalize_citation_links_rewrites_matching_urls_outside_fences() {

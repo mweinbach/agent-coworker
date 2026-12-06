@@ -1451,36 +1451,31 @@ mod tests {
 
     #[test]
     fn explorer_fs_path_resolution_and_parent_dir_handle_relative_and_absolute() {
+        let root = std::env::temp_dir().join("demo-ws");
         let mut s = AppState::default();
         s.workspaces.push(crate::state::WorkspaceRecord {
             id: "ws-1".into(),
             name: "Demo".into(),
-            path: "/tmp/demo-ws".into(),
+            path: root.to_string_lossy().into_owned(),
             ..Default::default()
         });
 
-        assert_eq!(
-            resolve_explorer_fs_path(&s, "ws-1", "src/main.rs"),
-            "/tmp/demo-ws/src/main.rs"
-        );
-        assert_eq!(
-            resolve_explorer_fs_path(&s, "ws-1", "./notes.md"),
-            "/tmp/demo-ws/notes.md"
-        );
-        assert_eq!(resolve_explorer_fs_path(&s, "ws-1", "."), "/tmp/demo-ws");
-        assert_eq!(
-            resolve_explorer_fs_path(&s, "ws-1", "/tmp/demo-ws/README.md"),
-            "/tmp/demo-ws/README.md"
-        );
+        let resolve = |path| std::path::PathBuf::from(resolve_explorer_fs_path(&s, "ws-1", path));
+        assert_eq!(resolve("src/main.rs"), root.join("src").join("main.rs"));
+        assert_eq!(resolve("./notes.md"), root.join("notes.md"));
+        assert_eq!(resolve("."), root);
+        let readme = root.join("README.md");
+        assert_eq!(resolve(readme.to_str().unwrap()), readme);
 
         assert_eq!(explorer_parent_dir(&s, "ws-1", "notes.md"), "");
         assert_eq!(explorer_parent_dir(&s, "ws-1", "src/main.rs"), "src");
+        let nested = root.join("src").join("nested").join("a.rs");
         assert_eq!(
-            explorer_parent_dir(&s, "ws-1", "/tmp/demo-ws/src/nested/a.rs"),
-            "src/nested"
+            std::path::PathBuf::from(explorer_parent_dir(&s, "ws-1", nested.to_str().unwrap())),
+            std::path::Path::new("src").join("nested")
         );
         assert_eq!(
-            explorer_parent_dir(&s, "ws-1", "/tmp/demo-ws/README.md"),
+            explorer_parent_dir(&s, "ws-1", readme.to_str().unwrap()),
             ""
         );
 

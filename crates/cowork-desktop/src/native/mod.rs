@@ -2718,8 +2718,8 @@ mod tests {
             &recorded[0],
             StoreEvent::WorkspaceEntryRenamed { workspace_id, old_path, new_path }
                 if workspace_id == "ws-1"
-                    && old_path.ends_with("src/before.txt")
-                    && new_path.ends_with("src/after.txt")
+                    && Path::new(old_path).ends_with("src/before.txt")
+                    && Path::new(new_path).ends_with("src/after.txt")
         ));
         assert!(matches!(
             &recorded[1],
@@ -2777,7 +2777,7 @@ mod tests {
             tmp.path().join("home").to_string_lossy().to_string(),
         );
         env.insert(
-            "COWORK_USER_DATA_DIR".to_string(),
+            persistence::DESKTOP_USER_DATA_DIR_ENV.to_string(),
             user_data_dir.to_string_lossy().to_string(),
         );
 
@@ -2857,12 +2857,8 @@ mod tests {
         let empty_env = HashMap::new();
 
         // macOS .app/Contents/MacOS -> Contents/Resources
-        let mac_exe = tmp
-            .path()
-            .join("Cowork.app")
-            .join("Contents")
-            .join("MacOS")
-            .join("cowork-desktop");
+        // Keep the simulated macOS bundle suffix in its native spelling on Windows too.
+        let mac_exe = tmp.path().join("Cowork.app/Contents/MacOS/cowork-desktop");
         let mac_res = tmp
             .path()
             .join("Cowork.app")

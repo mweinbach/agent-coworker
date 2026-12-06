@@ -1929,16 +1929,16 @@ mod tests {
 
     #[test]
     fn resolve_workspace_code_link_accepts_relative_and_rejects_escapes() {
+        let root = std::env::temp_dir().join("demo repo");
+        let base = root.to_str();
+        let expected = root.join("src").join("main.rs");
         assert_eq!(
-            resolve_workspace_code_link("src/main.rs:42", Some("/repo")),
-            Some("cowork-file:/repo/src/main.rs".to_string())
+            resolve_workspace_code_link("src/main.rs:42", base),
+            Some(format!("cowork-file:{}", expected.display()))
         );
+        assert_eq!(resolve_workspace_code_link("../../etc/passwd", base), None);
         assert_eq!(
-            resolve_workspace_code_link("../../etc/passwd", Some("/repo")),
-            None
-        );
-        assert_eq!(
-            resolve_workspace_code_link("https://example.com/a.rs", Some("/repo")),
+            resolve_workspace_code_link("https://example.com/a.rs", base),
             None
         );
     }
@@ -1955,22 +1955,22 @@ mod tests {
 
     #[test]
     fn workspace_file_links_require_safe_workspace_containment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = cowork_config::canonicalize_sync(tmp.path());
+        let repo = dir.join("demo repo");
+        let main = repo.join("src").join("main.rs");
+        std::fs::create_dir_all(main.parent().unwrap()).unwrap();
+        std::fs::write(&main, "fn main() {}").unwrap();
+        let base = repo.to_str();
+        let link = resolve_workspace_code_link("src/main.rs:42", base).unwrap();
+        assert_eq!(resolve_safe_workspace_file_link(&link, base), Some(main));
+        let outside = format!("cowork-file:{}", dir.join("other.rs").display());
+        assert_eq!(resolve_safe_workspace_file_link(&outside, base), None);
         assert_eq!(
-            resolve_safe_workspace_file_link("cowork-file:/repo/src/main.rs", Some("/repo")),
-            Some(std::path::PathBuf::from("/repo/src/main.rs"))
-        );
-        assert_eq!(
-            resolve_safe_workspace_file_link("cowork-file:/etc/passwd", Some("/repo")),
+            resolve_safe_workspace_file_link("cowork-file:../../other.rs", base),
             None
         );
-        assert_eq!(
-            resolve_safe_workspace_file_link("cowork-file:../../etc/passwd", Some("/repo")),
-            None
-        );
-        assert_eq!(
-            resolve_safe_workspace_file_link("cowork-file:/repo/src/main.rs", None),
-            None
-        );
+        assert_eq!(resolve_safe_workspace_file_link(&link, None), None);
     }
 
     #[test]

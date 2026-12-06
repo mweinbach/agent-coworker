@@ -630,47 +630,38 @@ mod tests {
 
     #[test]
     fn resolve_safe_local_path_blocks_workspace_escape() {
-        assert_eq!(
-            resolve_safe_local_path("assets/chart.png", Some("/repo/project")),
-            Some(PathBuf::from("/repo/project/assets/chart.png"))
-        );
-        assert_eq!(
-            resolve_safe_local_path("./sub/../assets/chart.png", Some("/repo/project")),
-            Some(PathBuf::from("/repo/project/assets/chart.png"))
-        );
-        assert_eq!(
-            resolve_safe_local_path("/repo/project/assets/chart.png", Some("/repo/project")),
-            Some(PathBuf::from("/repo/project/assets/chart.png"))
-        );
-        assert_eq!(
-            resolve_safe_local_path(
-                "file:///repo/project/assets/chart.png",
-                Some("/repo/project")
-            ),
-            Some(PathBuf::from("/repo/project/assets/chart.png"))
-        );
-        assert_eq!(
-            resolve_safe_local_path("../../etc/passwd", Some("/repo/project")),
-            None
-        );
-        assert_eq!(
-            resolve_safe_local_path("/etc/passwd", Some("/repo/project")),
-            None
-        );
-        assert_eq!(
-            resolve_safe_local_path("file:///etc/passwd", Some("/repo/project")),
-            None
-        );
-        assert_eq!(resolve_safe_local_path("/etc/passwd", None), None);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = cowork_config::canonicalize_sync(tmp.path());
+        let project = root.join("repo").join("project");
+        let chart = project.join("assets").join("chart.png");
+        std::fs::create_dir_all(chart.parent().unwrap()).unwrap();
+        let base = project.to_str();
+        let file_url = url::Url::from_file_path(&chart).unwrap();
+        for path in [
+            "assets/chart.png",
+            "./sub/../assets/chart.png",
+            chart.to_str().unwrap(),
+            file_url.as_str(),
+        ] {
+            assert_eq!(
+                resolve_safe_local_path(path, base).as_ref(),
+                Some(&chart),
+                "{path}"
+            );
+        }
+        let outside = root.join("other.png");
+        let outside_url = url::Url::from_file_path(&outside).unwrap();
+        for path in [
+            "../../other.png",
+            outside.to_str().unwrap(),
+            outside_url.as_str(),
+            "https://example.com/a.png",
+            "data:image/png;base64,AAAA",
+        ] {
+            assert_eq!(resolve_safe_local_path(path, base), None, "{path}");
+        }
+        assert_eq!(resolve_safe_local_path(chart.to_str().unwrap(), None), None);
         assert_eq!(resolve_safe_local_path("assets/chart.png", None), None);
-        assert_eq!(
-            resolve_safe_local_path("https://example.com/a.png", Some("/repo/project")),
-            None
-        );
-        assert_eq!(
-            resolve_safe_local_path("data:image/png;base64,AAAA", Some("/repo/project")),
-            None
-        );
     }
 
     /// A network or device target must be refused from its text alone: canonicalizing it is

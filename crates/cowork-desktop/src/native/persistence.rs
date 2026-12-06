@@ -3224,13 +3224,15 @@ mod tests {
 
     #[test]
     fn dev_build_honors_user_data_override() {
+        let tmp = tempdir().unwrap();
+        let profile = tmp.path().join("dev-cowork-profile");
         let mut env = HashMap::new();
         env.insert(
             DESKTOP_USER_DATA_DIR_ENV.to_string(),
-            "/tmp/dev-cowork-profile".to_string(),
+            profile.to_string_lossy().into_owned(),
         );
         let resolved = resolve_user_data_dir(false, &env).unwrap();
-        assert_eq!(resolved, PathBuf::from("/tmp/dev-cowork-profile"));
+        assert_eq!(resolved, profile);
     }
 
     #[test]

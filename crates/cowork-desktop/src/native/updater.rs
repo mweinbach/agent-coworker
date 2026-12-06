@@ -1260,14 +1260,16 @@ fn verify_dir_owned_by_current_user(_dir: &Path, _meta: &fs::Metadata) -> Result
 
 fn create_ephemeral_staging_dir() -> Result<PathBuf> {
     let base = std::env::temp_dir();
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
     for _ in 0..16 {
         let candidate = base.join(format!("cowork-desktop-updates-{}", Uuid::new_v4()));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
         match builder.create(&candidate) {
             Ok(()) => {
                 let meta = fs::symlink_metadata(&candidate)?;

@@ -156,7 +156,6 @@ pub fn is_launchable_file_for_platform(file_path: &Path, platform: &str) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
 
     #[test]
     fn detects_platform_launchables_and_windows_ads() {
@@ -186,6 +185,7 @@ mod tests {
     #[test]
     fn checks_posix_execute_bit_and_fails_closed_on_missing() {
         use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
 
         let tmp = tempdir().unwrap();
         let plain = tmp.path().join("notes.txt");

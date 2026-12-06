@@ -1880,6 +1880,7 @@ mod tests {
     }
 
     /// Registers a startup's cancellation flag the way `start_workspace_server` does.
+    #[cfg(unix)]
     fn register_test_startup(manager: &ServerManager, workspace_id: &str) -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         manager
@@ -1909,6 +1910,7 @@ mod tests {
         (child, stdin, stdout)
     }
 
+    #[cfg(unix)]
     const LONG_STARTUP: Duration = Duration::from_secs(120);
 
     #[cfg(unix)]

@@ -53,7 +53,8 @@ pub async fn terminate_process_tree(pid: u32) -> Result<(), std::io::Error> {
 
     #[cfg(windows)]
     {
-        let status = tokio::process::Command::new("taskkill")
+        // Best effort when the sidecar already exited. Propagate errors starting taskkill.
+        tokio::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
@@ -61,7 +62,7 @@ pub async fn terminate_process_tree(pid: u32) -> Result<(), std::io::Error> {
             .stderr(std::process::Stdio::null())
             .status()
             .await?;
-        if status.success() { Ok(()) } else { Ok(()) }
+        Ok(())
     }
 
     #[cfg(not(any(unix, windows)))]

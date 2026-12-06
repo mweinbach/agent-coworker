@@ -326,8 +326,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("source.png");
         let mut rgba = vec![0u8; 400 * 200 * 4];
-        for row in rgba.chunks_exact_mut(400 * 4) {
-            for pixel in row[..200 * 4].chunks_exact_mut(4) {
+        for row in rgba.as_chunks_mut::<{ 400 * 4 }>().0 {
+            for pixel in row[..200 * 4].as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
         }

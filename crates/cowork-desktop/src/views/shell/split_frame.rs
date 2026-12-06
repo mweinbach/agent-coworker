@@ -60,7 +60,7 @@ impl ShellToolbar {
             .h(TOOLBAR_HEIGHT)
             .pl(leading_pad)
             .pr(TOOLBAR_EDGE_PAD)
-            .gap(8.0)
+            .gap(4.0)
             .center_y()
             .window_drag()
             .motion(motion)

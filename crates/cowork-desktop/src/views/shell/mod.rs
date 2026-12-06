@@ -49,6 +49,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
 
     let route_view = s.route().view;
     let chrome_trailing = cx.chrome_insets().trailing;
+    let caption_width = chrome_trailing + cx.chrome_insets().leading.max(cx.titlebar_inset());
     let mut layer = Vec::new();
     let base = match route_view {
         ViewId::Settings => {
@@ -72,6 +73,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
             if width > 0.0 && (width - s.shell_ui.viewport_width).abs() > 1.0 {
                 resized = true;
                 let before_adaptive = resolve_shell_adaptive_layout(s);
+                let before_toolbar =
+                    top_bar::toolbar_mode(s.shell_ui.viewport_width - caption_width);
                 let before_compact_tb = s.shell_ui.viewport_width < helpers::COMPACT_BREAKPOINT;
                 let before_menu_compact = s.shell_ui.menu_bar.is_bar_visible(s)
                     && menu_bar::is_compact_menu_bar(
@@ -93,6 +96,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                 }
 
                 let after_adaptive = resolve_shell_adaptive_layout(s);
+                let toolbar_changed =
+                    before_toolbar != top_bar::toolbar_mode(width - caption_width);
+                if toolbar_changed {
+                    s.shell_ui.toolbar_popover_open = false;
+                }
                 let after_compact_tb = s.shell_ui.viewport_width < helpers::COMPACT_BREAKPOINT;
                 let after_menu_compact = s.shell_ui.menu_bar.is_bar_visible(s)
                     && menu_bar::is_compact_menu_bar(
@@ -114,6 +122,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                     || before_adaptive.left_overlay != after_adaptive.left_overlay
                     || before_adaptive.right_overlay != after_adaptive.right_overlay
                     || before_compact_tb != after_compact_tb
+                    || toolbar_changed
                     || before_menu_compact != after_menu_compact
                     || (s.active_file_preview.is_some()
                         && helpers::can_split_preview(before_adaptive.primary_width)
@@ -172,7 +181,7 @@ fn push_left_drawer_overlay(
     on_close: fn(&mut AppState),
 ) {
     let motion = s.motion_tokens();
-    let left_drawer_top = if leading_lights > 0.0 {
+    let left_drawer_top = if leading_lights > 0.0 || chrome.trailing > 0.0 {
         chrome
             .height
             .max(crate::theme::layout::SHELL_TOOLBAR_HEIGHT)
@@ -183,13 +192,14 @@ fn push_left_drawer_overlay(
         col()
             .key("adaptive-left-drawer-backdrop")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(t.scrim)
             .items_start()
-            .transition(motion.scrim_transition())
+            .transition(rune::Transition::none())
             .modal(true, on_close)
+            .child(drawer_scrim(s, t))
             .child(
                 el().key("adaptive-left-drawer-panel")
-                    .w(280.0)
+                    .w_full()
+                    .max_w(280.0)
                     .h_full()
                     .min_h(0.0)
                     .pt(left_drawer_top)
@@ -206,6 +216,16 @@ fn push_left_drawer_overlay(
                     ),
             ),
     );
+}
+
+/// Fading a parent also makes the drawer's labels translucent over the previous screen.
+/// Animate the dimming layer independently of the opaque sliding surface.
+fn drawer_scrim(s: &AppState, t: &ThemeTokens) -> El {
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(t.scrim)
+        .transition(s.motion_tokens().scrim_transition())
+        .a11y_hidden()
+        .inert()
 }
 
 /// Resolves adaptive split-shell layout using identical right-rail and pane rules across frame builders and key handlers.
@@ -458,8 +478,10 @@ fn build_workspace_split_frame(
     let mut split = FullBleedSplit::new(primary_el).toolbar(toolbar);
     let chrome = cx.chrome_insets();
     let leading_lights = chrome.leading.max(cx.titlebar_inset());
-    let right_drawer_top = if chrome.trailing > 0.0 {
-        chrome.height
+    let right_drawer_top = if chrome.trailing > 0.0 || leading_lights > 0.0 {
+        chrome
+            .height
+            .max(crate::theme::layout::SHELL_TOOLBAR_HEIGHT)
     } else {
         0.0
     };
@@ -500,15 +522,16 @@ fn build_workspace_split_frame(
                     col()
                         .key("adaptive-right-drawer-backdrop")
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .fill(t.scrim)
                         .items_end()
-                        .transition(motion.scrim_transition())
+                        .transition(rune::Transition::none())
                         .modal(true, |s: &mut AppState| {
                             s.shell_ui.right_overlay_open = false;
                         })
+                        .child(drawer_scrim(s, t))
                         .child(
                             el().key("adaptive-right-drawer-panel")
-                                .w(300.0)
+                                .w_full()
+                                .max_w(300.0)
                                 .h_full()
                                 .min_h(0.0)
                                 .pt(right_drawer_top)
@@ -937,6 +960,99 @@ mod tests {
             rt.state.shell_ui.pending_trash_entry.is_none(),
             "Confirming Move to Trash should clear pending_trash_entry"
         );
+    }
+
+    #[test]
+    fn narrow_chat_actions_and_stop_stay_clear_of_window_buttons_during_resize() {
+        let mut s = AppState::default();
+        crate::scene_insights(&mut s);
+        s.onboarding.completed = true;
+        let thread = s.thread_runtime_by_id.get_mut("release-check").unwrap();
+        thread.streaming = true;
+        thread.usage = Some(crate::state::UsageSummary {
+            input_tokens: 17_245_230,
+            output_tokens: 90_000,
+            estimated_cost_usd: Some(293.174),
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(s, test_shell_root, (950.0, 780.0), Env::new(true, 1.5));
+        let settle = |rt: &mut Runtime<AppState>| {
+            for _ in 0..3 {
+                rt.frame(0.016);
+                rt.settle_all();
+            }
+        };
+        let press = |rt: &mut Runtime<AppState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle(rt);
+        };
+        for (width, leading, trailing) in [
+            (678.0, 0.0, 138.0),
+            (540.0, 72.0, 0.0),
+            (308.0, 72.0, 138.0),
+            (320.0, 0.0, 138.0),
+            (396.0, 0.0, 138.0),
+            (680.0, 0.0, 0.0),
+            (396.0, 0.0, 138.0),
+        ] {
+            let mut insets = rune::ChromeInsets::default();
+            insets.leading = leading;
+            insets.trailing = trailing;
+            insets.height = 38.0;
+            rt.set_titlebar_inset(leading);
+            rt.set_chrome_insets(insets);
+            rt.set_viewport((width, 780.0), 1.5);
+            settle(&mut rt);
+            let mut end = leading;
+            for key in [
+                "topbar-narrow-sidebar-toggle",
+                "topbar-back",
+                "topbar-forward",
+                "topbar-title",
+                "topbar-busy-indicator",
+                "topbar-stop-turn",
+                "topbar-usage-chip",
+                "topbar-quick-chat",
+                "topbar-inspector-toggle",
+                "topbar-actions",
+            ] {
+                if let Some(([x, _, w, _], _)) = rt.presented(key) {
+                    assert!(
+                        x >= end - 0.5 && x + w <= width - trailing + 0.5,
+                        "{key} at {x}..{} must fit between {end} and {} (width {width})",
+                        x + w,
+                        width - trailing
+                    );
+                    end = x + w;
+                }
+            }
+            let stop = rt.presented("topbar-stop-turn").expect("Stop").0;
+            assert!(stop[2] >= 27.5);
+            let small = width - leading - trailing < 380.0;
+            assert_eq!(rt.find("topbar-actions").is_some(), small);
+            assert_eq!(rt.find("topbar-usage-chip").is_some(), !small);
+        }
+        press(&mut rt, "topbar-actions");
+        assert!(rt.state.shell_ui.toolbar_popover_open);
+        assert!(rt.find("topbar-quick-chat").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Estimated cost"))
+        );
+        press(&mut rt, "topbar-inspector-toggle");
+        assert!(!rt.state.shell_ui.toolbar_popover_open);
+        assert!(rt.state.shell_ui.right_overlay_open);
+        assert!(rt.presented("context-sidebar-close").unwrap().0[1] >= 38.0);
+        assert!(state::handle_escape(&mut rt.state));
+        rt.invalidate();
+        settle(&mut rt);
+        press(&mut rt, "topbar-narrow-sidebar-toggle");
+        assert!(rt.state.shell_ui.left_overlay_open);
+        assert!(rt.presented("sidebar-new-chat").unwrap().0[1] >= 38.0);
     }
 
     #[test]

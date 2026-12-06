@@ -13,13 +13,41 @@ use crate::actions::{Action, ChatAction, NavAction, ShellAction};
 use crate::state::{AppState, ThreadRuntime, UsageSummary};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    Tone, ToolbarButton, danger_button, ghost_button, hairline, quiet_button, soft_badge,
+    MenuRow, Tone, ToolbarButton, danger_button, ghost_button, hairline, quiet_button, soft_badge,
 };
 use crate::views::shell::helpers::{
     COMPACT_BREAKPOINT, NARROW_BREAKPOINT, format_estimated_cost_usd, format_tokens,
 };
 use crate::views::shell::icons;
 use crate::views::shell::split_frame::ShellToolbar;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ToolbarMode {
+    Full,
+    Compact,
+    Actions,
+    Minimal,
+}
+
+/// Use the actual title bar space left after traffic lights and native caption buttons.
+/// At the smallest width there is room for just two full-size touch targets.
+pub(super) fn toolbar_mode(available: f32) -> ToolbarMode {
+    if available < 150.0 {
+        ToolbarMode::Minimal
+    } else if available < 380.0 {
+        ToolbarMode::Actions
+    } else if available < 580.0 {
+        ToolbarMode::Compact
+    } else {
+        ToolbarMode::Full
+    }
+}
+
+impl ToolbarMode {
+    fn actions_menu(self) -> bool {
+        matches!(self, Self::Actions | Self::Minimal)
+    }
+}
 
 fn append_caption_reserve(toolbar: ShellToolbar, chrome: rune::ChromeInsets) -> ShellToolbar {
     if chrome.trailing > 0.0 {
@@ -131,7 +159,15 @@ pub fn build_nav_buttons(s: &AppState, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     vec![back_btn, forward_btn]
 }
 
-/// Builds the main pane top toolbar matching the full-bleed `48`pt titlebar band.
+fn toggle_drawer(s: &mut AppState) {
+    s.shell_ui.toolbar_popover_open = false;
+    s.shell_ui.left_overlay_open = !s.shell_ui.left_overlay_open;
+    if s.shell_ui.left_overlay_open {
+        s.shell_ui.right_overlay_open = false;
+    }
+}
+
+/// Builds the main pane toolbar in the full-bleed title bar.
 pub fn build_toolbar(
     s: &AppState,
     cx: &Cx<AppState>,
@@ -144,6 +180,9 @@ pub fn build_toolbar(
     let chrome = cx.chrome_insets();
     let narrow = s.shell_ui.viewport_width < NARROW_BREAKPOINT;
     let compact = s.shell_ui.viewport_width < COMPACT_BREAKPOINT;
+    let mode = toolbar_mode(
+        s.shell_ui.viewport_width - chrome.leading.max(cx.titlebar_inset()) - chrome.trailing,
+    );
 
     let title: &str = s
         .active_thread()
@@ -177,7 +216,7 @@ pub fn build_toolbar(
             std::mem::discriminant(&s.desktop_settings.accent_palette),
             s.desktop_settings.motion_style,
             s.ui_scale.to_bits(),
-            compact,
+            (compact, mode),
             workspace_label,
             title,
             is_busy,
@@ -203,15 +242,20 @@ pub fn build_toolbar(
                 .child(text("/").font(k.ty.ui).color(t.text_faint));
         }
 
-        heading = heading.child(
-            text(title.to_owned())
-                .key("topbar-title")
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .truncate(),
-        );
+        if mode != ToolbarMode::Minimal {
+            heading = heading.child(
+                text(title.to_owned())
+                    .key("topbar-title")
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate()
+                    .help(title.to_owned()),
+            );
+        }
 
-        if is_busy {
+        if is_busy && mode == ToolbarMode::Full {
             let busy_glyph = if reduce_motion {
                 crate::views::base::status_dot(Tone::Accent.ink(t))
             } else {
@@ -239,28 +283,28 @@ pub fn build_toolbar(
                             .color(Tone::Accent.ink(t)),
                     ),
             );
-            if let Some(thread_id) = active_thread_id.map(str::to_owned) {
-                heading = heading.child(
-                    ToolbarButton::new(&icons::STOP_CIRCLE, "Stop current turn")
-                        .muted(true)
-                        .help("Stop current turn")
-                        .shortcut(crate::shortcut_label("Cmd+."))
-                        .on_click(move |s: &mut AppState| {
-                            s.dispatch(Action::Chat(ChatAction::CancelTurn {
-                                thread_id: thread_id.clone(),
-                                include_subagents: true,
-                            }));
-                        })
-                        .build(k, t)
-                        .key("topbar-stop-turn"),
-                );
-            }
+        }
+        if is_busy && let Some(thread_id) = active_thread_id.map(str::to_owned) {
+            heading = heading.child(
+                ToolbarButton::new(&icons::STOP_CIRCLE, "Stop current turn")
+                    .muted(true)
+                    .help("Stop current turn")
+                    .shortcut(crate::shortcut_label("Cmd+."))
+                    .on_click(move |s: &mut AppState| {
+                        s.dispatch(Action::Chat(ChatAction::CancelTurn {
+                            thread_id: thread_id.clone(),
+                            include_subagents: true,
+                        }));
+                    })
+                    .build(k, t)
+                    .key("topbar-stop-turn"),
+            );
         }
         heading
     });
 
     let mut toolbar = ShellToolbar::new();
-    if narrow {
+    if narrow && !(mode == ToolbarMode::Minimal && is_busy) {
         // `FullBleedSplit` already pads leading toolbar items past traffic lights on narrow viewports.
         toolbar = toolbar.leading(
             ToolbarButton::new(&shell::SIDEBAR, "Toggle navigation drawer")
@@ -268,12 +312,7 @@ pub fn build_toolbar(
                 .open(s.shell_ui.left_overlay_open)
                 .help("Toggle navigation drawer")
                 .shortcut(crate::shortcut_label("Cmd+B"))
-                .on_click(|s: &mut AppState| {
-                    s.shell_ui.left_overlay_open = !s.shell_ui.left_overlay_open;
-                    if s.shell_ui.left_overlay_open {
-                        s.shell_ui.right_overlay_open = false;
-                    }
-                })
+                .on_click(toggle_drawer)
                 .build(k, t)
                 .key("topbar-narrow-sidebar-toggle"),
         );
@@ -285,18 +324,21 @@ pub fn build_toolbar(
         toolbar = toolbar.leading(menu_strip).leading(menu_strip_divider(t));
     }
 
-    if include_nav {
+    if include_nav && !mode.actions_menu() {
         for btn in build_nav_buttons(s, k, t) {
             toolbar = toolbar.leading(btn);
         }
     }
-    toolbar = toolbar.leading(heading);
+    if mode != ToolbarMode::Minimal || is_busy {
+        toolbar = toolbar.leading(heading);
+    }
 
-    if let Some(rt) = active_rt
-        && let Some(usage) = &rt.usage
-    {
-        let usage_popover = build_usage_popover(s, rt, usage, k, t, layer);
-        toolbar = toolbar.trailing(usage_popover);
+    let usage = active_rt.and_then(|rt| rt.usage.as_ref().map(|summary| (rt, summary)));
+    if mode.actions_menu() || usage.is_some() {
+        toolbar = toolbar.trailing(build_thread_popover(s, usage, mode, k, t, layer));
+    }
+    if mode.actions_menu() {
+        return append_caption_reserve(toolbar, chrome);
     }
 
     let right_overlay_mode = super::state::right_rail_uses_overlay(s);
@@ -358,168 +400,279 @@ pub fn build_toolbar(
     append_caption_reserve(toolbar, chrome)
 }
 
-fn build_usage_popover(
+fn build_thread_popover(
     s: &AppState,
-    rt: &ThreadRuntime,
-    usage: &UsageSummary,
+    usage: Option<(&ThreadRuntime, &UsageSummary)>,
+    mode: ToolbarMode,
     k: &Kit,
     t: &ThemeTokens,
     layer: &mut Vec<El>,
 ) -> El {
-    let total_tokens = usage.input_tokens + usage.output_tokens;
-    let cost = format_estimated_cost_usd(usage.estimated_cost_usd);
-    let label = if rt.usage_hard_cap_reached {
-        format!("{cost} · {} tok · Cap", format_tokens(total_tokens))
+    let open = s.shell_ui.toolbar_popover_open;
+    let toggle =
+        |s: &mut AppState| s.shell_ui.toolbar_popover_open = !s.shell_ui.toolbar_popover_open;
+    let trigger = if mode.actions_menu() {
+        let capped = usage.is_some_and(|(rt, _)| rt.usage_hard_cap_reached);
+        let (icon, label) = if capped {
+            (&icons::ALERT_TRIANGLE, "Chat actions and usage cap")
+        } else {
+            (&icons::MORE_HORIZONTAL, "Chat actions")
+        };
+        ToolbarButton::new(icon, label)
+            .help(label)
+            .open(open)
+            .on_click_tx(move |s, tx| {
+                toggle(s);
+                tx.settle();
+            })
+            .build(k, t)
+            .key("topbar-actions")
+    } else if let Some((rt, usage)) = usage {
+        let total_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+        let cost = format_estimated_cost_usd(usage.estimated_cost_usd);
+        let details = format!("{cost} · {} tok", format_tokens(total_tokens));
+        let button = match (rt.usage_hard_cap_reached, mode) {
+            (true, ToolbarMode::Compact) => danger_button("Usage cap"),
+            (true, _) => danger_button(format!("{details} · Cap")),
+            (false, ToolbarMode::Compact) => quiet_button("Usage"),
+            (false, _) => quiet_button(details.clone()),
+        };
+        button
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut AppState, _| toggle(s))
+            .build(k)
+            .help(details)
+            .key("topbar-usage-chip")
     } else {
-        format!("{cost} · {} tok", format_tokens(total_tokens))
+        return el();
     };
 
-    let trigger = if rt.usage_hard_cap_reached {
-        danger_button(label)
-    } else {
-        quiet_button(label)
-    }
-    .control_size(ControlSize::Small)
-    .on_press_tx(|s: &mut AppState, _| {
-        s.shell_ui.usage_popover_open = !s.shell_ui.usage_popover_open;
-    })
-    .build(k)
-    .key("topbar-usage-chip");
-
-    // Keep the `Popover` wrapper mounted so trigger tree depth and anchor bounds stay stable,
-    // while skipping popover body formatting and `usage.by_model` sorting whenever closed.
-    let body = if !s.shell_ui.usage_popover_open {
+    // Keep a stable trigger, and defer building or sorting usage rows until opened.
+    let body = if !open {
         el()
     } else {
-        let mut body = col()
-            .w_full()
-            .gap(8.0)
-            .child(usage_row(
-                "Session tokens",
-                format!(
-                    "{} in · {} out",
-                    format_tokens(usage.input_tokens),
-                    format_tokens(usage.output_tokens)
-                ),
-                t,
-            ))
-            .child(usage_row(
-                "Cached tokens",
-                format_tokens(usage.cached_tokens),
-                t,
-            ))
-            .child(usage_row(
-                "Estimated cost",
-                format_estimated_cost_usd(usage.estimated_cost_usd),
-                t,
-            ));
-
-        if let Some(last_turn) = &rt.last_turn_usage {
-            body = body.child(hairline(t)).child(usage_row(
-                "Last turn",
-                format!(
-                    "{} · {} in / {} out",
-                    format_estimated_cost_usd(last_turn.estimated_cost_usd),
-                    format_tokens(last_turn.input_tokens),
-                    format_tokens(last_turn.output_tokens),
-                ),
-                t,
-            ));
-        }
-
-        if !usage.by_model.is_empty() {
-            let mut details = usage.by_model.values().collect::<Vec<_>>();
-            details.sort_by(|a, b| {
-                b.estimated_cost_usd
-                    .unwrap_or(-1.0)
-                    .total_cmp(&a.estimated_cost_usd.unwrap_or(-1.0))
-                    .then_with(|| a.model.cmp(&b.model))
-            });
-
-            body = body.child(
-                ghost_button(if s.shell_ui.usage_more_details {
-                    "Hide model breakdown"
-                } else {
-                    "Model breakdown"
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut AppState, _| {
-                    s.shell_ui.usage_more_details = !s.shell_ui.usage_more_details;
-                })
-                .build(k)
-                .key("usage-more-details-btn"),
-            );
-
-            if s.shell_ui.usage_more_details {
-                let mut models_col = col().w_full().gap(4.0);
-                for entry in details {
-                    let model_label = if entry.provider.is_empty() {
-                        entry.model.clone()
-                    } else {
-                        format!("{}:{}", entry.provider, entry.model)
-                    };
-                    models_col = models_col.child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(model_label)
-                                    .font(t.caption)
-                                    .color(t.text_base)
-                                    .truncate()
-                                    .grow(1.0)
-                                    .shrink(),
-                            )
-                            .child(
-                                text(format!(
-                                    "{} · {}t",
-                                    format_estimated_cost_usd(entry.estimated_cost_usd),
-                                    entry.turns.max(1)
-                                ))
-                                .font(t.caption)
-                                .color(t.text_muted),
-                            ),
-                    );
-                }
-                body = body.child(models_col);
+        let mut content = col().w_full().gap(6.0);
+        if mode.actions_menu() {
+            content = content.child(compact_actions(s, mode, k, t));
+            if usage.is_some() {
+                content = content.child(hairline(t));
             }
         }
-
-        if rt.usage_hard_cap_reached
-            && let Some(thread_id) = s.route().active_thread_id.clone()
-        {
-            body = body.child(
-                danger_button("Clear usage hard cap")
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut AppState, _| {
-                        s.shell_ui.usage_popover_open = false;
-                        s.dispatch(Action::Chat(ChatAction::ClearThreadUsageHardCap(
-                            thread_id.clone(),
-                        )));
-                    })
-                    .build(k)
-                    .key("topbar-clear-hard-cap"),
-            );
+        if let Some((rt, usage)) = usage {
+            content = content.child(usage_body(s, rt, usage, k, t));
         }
-
-        body
+        content
     };
 
     let before_overlays = layer.len();
     let trigger = Popover::new("topbar-usage-popover")
         .trigger(trigger)
-        .title("Thread Usage")
+        .title(if mode.actions_menu() {
+            "Chat actions"
+        } else {
+            "Thread usage"
+        })
+        .width(if mode.actions_menu() { 268.0 } else { 312.0 })
         .placement(Placement::BottomEnd)
-        .open(s.shell_ui.usage_popover_open)
+        .open(open)
         .on_close(|s: &mut AppState| {
-            s.shell_ui.usage_popover_open = false;
+            s.shell_ui.toolbar_popover_open = false;
         })
         .child(body)
         .build(k, layer);
     s.motion_tokens()
         .polish_pushed_popover_since(layer, before_overlays, false);
     trigger
+}
+
+fn compact_actions(s: &AppState, mode: ToolbarMode, k: &Kit, t: &ThemeTokens) -> El {
+    let mut items = col().w_full().gap(2.0);
+    if mode == ToolbarMode::Minimal {
+        items = items.child(
+            MenuRow::new("Navigation")
+                .icon(&shell::SIDEBAR)
+                .on_click_tx(|s, tx| {
+                    toggle_drawer(s);
+                    tx.settle();
+                })
+                .build(k, t),
+        );
+    }
+    if s.nav.can_go_back() {
+        items = items.child(
+            MenuRow::new("Back")
+                .icon(&icons::ARROW_LEFT)
+                .on_click_tx(|s, tx| {
+                    s.shell_ui.toolbar_popover_open = false;
+                    s.dispatch_tx(Action::Navigate(NavAction::GoBack), tx);
+                    tx.settle();
+                })
+                .build(k, t)
+                .key("topbar-back"),
+        );
+    }
+    if s.nav.can_go_forward() {
+        items = items.child(
+            MenuRow::new("Forward")
+                .icon(&icons::ARROW_RIGHT)
+                .on_click_tx(|s, tx| {
+                    s.shell_ui.toolbar_popover_open = false;
+                    s.dispatch_tx(Action::Navigate(NavAction::GoForward), tx);
+                    tx.settle();
+                })
+                .build(k, t)
+                .key("topbar-forward"),
+        );
+    }
+    let inspector = if super::state::is_right_overlay_visible(s) {
+        "Hide inspector"
+    } else {
+        "Show inspector"
+    };
+    items
+        .child(
+            MenuRow::new("Quick Chat")
+                .icon(&icons::POPOUT)
+                .on_click(|s| {
+                    s.shell_ui.toolbar_popover_open = false;
+                    s.dispatch(Action::Shell(ShellAction::OpenQuickChatWindow));
+                })
+                .build(k, t)
+                .key("topbar-quick-chat"),
+        )
+        .child(
+            MenuRow::new(inspector)
+                .icon(&shell::INSPECTOR)
+                .on_click_tx(|s, tx| {
+                    s.shell_ui.toolbar_popover_open = false;
+                    super::state::toggle_right_inspector(s);
+                    tx.settle();
+                })
+                .build(k, t)
+                .key("topbar-inspector-toggle"),
+        )
+}
+
+fn usage_body(
+    s: &AppState,
+    rt: &ThreadRuntime,
+    usage: &UsageSummary,
+    k: &Kit,
+    t: &ThemeTokens,
+) -> El {
+    let mut body = col()
+        .w_full()
+        .gap(8.0)
+        .child(usage_row(
+            "Session tokens",
+            format!(
+                "{} in · {} out",
+                format_tokens(usage.input_tokens),
+                format_tokens(usage.output_tokens)
+            ),
+            t,
+        ))
+        .child(usage_row(
+            "Cached tokens",
+            format_tokens(usage.cached_tokens),
+            t,
+        ))
+        .child(usage_row(
+            "Estimated cost",
+            format_estimated_cost_usd(usage.estimated_cost_usd),
+            t,
+        ));
+
+    if let Some(last_turn) = &rt.last_turn_usage {
+        body = body.child(hairline(t)).child(usage_row(
+            "Last turn",
+            format!(
+                "{} · {} in / {} out",
+                format_estimated_cost_usd(last_turn.estimated_cost_usd),
+                format_tokens(last_turn.input_tokens),
+                format_tokens(last_turn.output_tokens),
+            ),
+            t,
+        ));
+    }
+
+    if !usage.by_model.is_empty() {
+        let mut details = usage.by_model.values().collect::<Vec<_>>();
+        details.sort_by(|a, b| {
+            b.estimated_cost_usd
+                .unwrap_or(-1.0)
+                .total_cmp(&a.estimated_cost_usd.unwrap_or(-1.0))
+                .then_with(|| a.model.cmp(&b.model))
+        });
+
+        body = body.child(
+            ghost_button(if s.shell_ui.usage_more_details {
+                "Hide model breakdown"
+            } else {
+                "Model breakdown"
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(|s: &mut AppState, _| {
+                s.shell_ui.usage_more_details = !s.shell_ui.usage_more_details;
+            })
+            .build(k)
+            .key("usage-more-details-btn"),
+        );
+
+        if s.shell_ui.usage_more_details {
+            let mut models_col = col().w_full().gap(4.0);
+            for entry in details {
+                let model_label = if entry.provider.is_empty() {
+                    entry.model.clone()
+                } else {
+                    format!("{}:{}", entry.provider, entry.model)
+                };
+                models_col = models_col.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(model_label)
+                                .font(t.caption)
+                                .color(t.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink(),
+                        )
+                        .child(
+                            text(format!(
+                                "{} · {}t",
+                                format_estimated_cost_usd(entry.estimated_cost_usd),
+                                entry.turns.max(1)
+                            ))
+                            .font(t.caption)
+                            .color(t.text_muted),
+                        ),
+                );
+            }
+            body = body.child(models_col);
+        }
+    }
+
+    if rt.usage_hard_cap_reached
+        && let Some(thread_id) = s.route().active_thread_id.clone()
+    {
+        body = body.child(
+            danger_button("Clear usage hard cap")
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut AppState, _| {
+                    s.shell_ui.toolbar_popover_open = false;
+                    s.dispatch(Action::Chat(ChatAction::ClearThreadUsageHardCap(
+                        thread_id.clone(),
+                    )));
+                })
+                .build(k)
+                .key("topbar-clear-hard-cap"),
+        );
+    }
+
+    body
 }
 
 fn usage_row(label: &str, value: String, t: &ThemeTokens) -> El {
@@ -529,5 +682,12 @@ fn usage_row(label: &str, value: String, t: &ThemeTokens) -> El {
         .center_y()
         .child(text(label).font(t.caption).color(t.text_muted))
         .child(spacer())
-        .child(text(value).font(t.caption).color(t.text_base))
+        .child(
+            text(value)
+                .font(t.caption)
+                .color(t.text_base)
+                .min_w(0.0)
+                .shrink()
+                .wrap_anywhere(),
+        )
 }

@@ -141,7 +141,8 @@ pub enum ThreadMenuPanel {
 #[derive(Clone)]
 pub struct ShellUiState {
     pub viewport_width: f32,
-    pub usage_popover_open: bool,
+    /// Thread usage, plus navigation and window actions when the title bar is crowded.
+    pub toolbar_popover_open: bool,
     pub usage_more_details: bool,
     pub needs_input_only: bool,
     pub chats_expanded: bool,
@@ -211,7 +212,7 @@ impl Default for ShellUiState {
     fn default() -> Self {
         Self {
             viewport_width: 1280.0,
-            usage_popover_open: false,
+            toolbar_popover_open: false,
             usage_more_details: false,
             needs_input_only: false,
             chats_expanded: false,
@@ -295,7 +296,7 @@ impl std::fmt::Debug for ShellUiState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShellUiState")
             .field("viewport_width", &self.viewport_width)
-            .field("usage_popover_open", &self.usage_popover_open)
+            .field("toolbar_popover_open", &self.toolbar_popover_open)
             .field("needs_input_only", &self.needs_input_only)
             .field("renaming_thread_id", &self.renaming_thread_id)
             .field("search_overlay_open", &self.search_overlay_open)
@@ -321,7 +322,7 @@ pub(crate) fn any_non_menu_overlay_open(s: &AppState) -> bool {
         || s.shell_ui.context_menu_thread_id.is_some()
         || s.shell_ui.new_thread_section_thread_id.is_some()
         || s.shell_ui.file_context_menu.is_some()
-        || s.shell_ui.usage_popover_open
+        || s.shell_ui.toolbar_popover_open
         || s.shell_ui.onboarding_confirm_discard
         || s.agent_viewer.is_some()
         || (s.chat_ui.cancel_subagents_open
@@ -624,7 +625,7 @@ fn has_blocking_overlay_or_focused_input(s: &AppState) -> bool {
         || s.shell_ui.context_menu_thread_id.is_some()
         || s.shell_ui.new_thread_section_thread_id.is_some()
         || s.shell_ui.file_context_menu.is_some()
-        || s.shell_ui.usage_popover_open
+        || s.shell_ui.toolbar_popover_open
         || s.shell_ui.renaming_thread_id.is_some()
         || s.shell_ui.renaming_file_key.is_some()
         || s.shell_ui.left_overlay_open
@@ -743,8 +744,8 @@ pub fn handle_escape(s: &mut AppState) -> bool {
         s.shell_ui.file_context_menu = None;
         return true;
     }
-    if s.shell_ui.usage_popover_open {
-        s.shell_ui.usage_popover_open = false;
+    if s.shell_ui.toolbar_popover_open {
+        s.shell_ui.toolbar_popover_open = false;
         return true;
     }
     if s.shell_ui.selected_workflow_run_id.is_some() {
@@ -904,16 +905,16 @@ mod tests {
     fn slice2_escape_and_keyboard_navigation_priority() {
         let mut s = AppState::default();
         s.shell_ui.search_overlay_open = true;
-        s.shell_ui.usage_popover_open = true;
+        s.shell_ui.toolbar_popover_open = true;
         s.shell_ui.selected_workflow_run_id = Some("wf-1".into());
         s.shell_ui.left_overlay_open = true;
 
         assert!(handle_escape(&mut s));
         assert!(!s.shell_ui.search_overlay_open);
-        assert!(s.shell_ui.usage_popover_open);
+        assert!(s.shell_ui.toolbar_popover_open);
 
         assert!(handle_escape(&mut s));
-        assert!(!s.shell_ui.usage_popover_open);
+        assert!(!s.shell_ui.toolbar_popover_open);
         assert!(s.shell_ui.selected_workflow_run_id.is_some());
 
         assert!(handle_escape(&mut s));

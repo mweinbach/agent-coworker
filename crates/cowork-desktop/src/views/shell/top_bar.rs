@@ -26,14 +26,20 @@ pub(super) enum ToolbarMode {
     Full,
     Compact,
     Actions,
+    /// Room for the application menu, Stop or Navigation, and Chat actions.
+    Icons,
+    /// Two buttons. The application menu takes the leading slot while open.
     Minimal,
 }
 
-/// Use the actual title bar space left after traffic lights and native caption buttons.
-/// At the smallest width there is room for just two full-size touch targets.
-pub(super) fn toolbar_mode(available: f32) -> ToolbarMode {
-    if available < 150.0 {
+/// Reserve the native buttons and the in-window menu before adding chat controls.
+pub(super) fn toolbar_mode(s: &AppState, caption_width: f32) -> ToolbarMode {
+    let usable = s.shell_ui.layout_width() - caption_width;
+    let available = usable - compact_menu_width(s);
+    if usable < 150.0 {
         ToolbarMode::Minimal
+    } else if available < 150.0 {
+        ToolbarMode::Icons
     } else if available < 380.0 {
         ToolbarMode::Actions
     } else if available < 580.0 {
@@ -44,8 +50,12 @@ pub(super) fn toolbar_mode(available: f32) -> ToolbarMode {
 }
 
 impl ToolbarMode {
+    fn icons_only(self) -> bool {
+        matches!(self, Self::Icons | Self::Minimal)
+    }
+
     fn actions_menu(self) -> bool {
-        matches!(self, Self::Actions | Self::Minimal)
+        self == Self::Actions || self.icons_only()
     }
 }
 
@@ -74,9 +84,7 @@ fn compact_menu_width(s: &AppState) -> f32 {
 /// Move the page name into the scrollable introduction if the toolbar only fits icons.
 pub(crate) fn settings_title_on_page(s: &AppState, cx: &Cx<AppState>) -> bool {
     let chrome = cx.chrome_insets();
-    let usable =
-        s.shell_ui.layout_width() - chrome.leading.max(cx.titlebar_inset()) - chrome.trailing;
-    toolbar_mode(usable - compact_menu_width(s)) == ToolbarMode::Minimal
+    toolbar_mode(s, chrome.leading.max(cx.titlebar_inset()) + chrome.trailing).icons_only()
 }
 
 /// Builds the Settings surface toolbar hosted inside the full-bleed split frame.
@@ -216,9 +224,7 @@ pub fn build_toolbar(
     let chrome = cx.chrome_insets();
     let narrow = s.shell_ui.layout_width() < NARROW_BREAKPOINT;
     let compact = s.shell_ui.layout_width() < COMPACT_BREAKPOINT;
-    let mode = toolbar_mode(
-        s.shell_ui.layout_width() - chrome.leading.max(cx.titlebar_inset()) - chrome.trailing,
-    );
+    let mode = toolbar_mode(s, chrome.leading.max(cx.titlebar_inset()) + chrome.trailing);
 
     let title: &str = s
         .active_thread()
@@ -278,7 +284,7 @@ pub fn build_toolbar(
                 .child(text("/").font(k.ty.ui).color(t.text_faint));
         }
 
-        if mode != ToolbarMode::Minimal {
+        if !mode.icons_only() {
             heading = heading.child(
                 text(title.to_owned())
                     .key("topbar-title")
@@ -351,7 +357,7 @@ pub fn build_toolbar(
     let menu_takes_leading = minimal && menu_strip.is_some();
 
     let mut toolbar = ShellToolbar::new();
-    if narrow && !(minimal && (is_busy || menu_takes_leading)) {
+    if narrow && !(mode.icons_only() && (is_busy || menu_takes_leading)) {
         // `FullBleedSplit` already pads leading toolbar items past traffic lights on narrow viewports.
         toolbar = toolbar.leading(
             ToolbarButton::new(&shell::SIDEBAR, "Toggle navigation drawer")
@@ -367,7 +373,7 @@ pub fn build_toolbar(
 
     if let Some(menu_strip) = menu_strip {
         toolbar = toolbar.leading(menu_strip);
-        if !minimal {
+        if !mode.icons_only() {
             toolbar = toolbar.leading(menu_strip_divider(t));
         }
     }
@@ -377,7 +383,7 @@ pub fn build_toolbar(
             toolbar = toolbar.leading(btn);
         }
     }
-    if !minimal || (is_busy && !menu_takes_leading) {
+    if !mode.icons_only() || (is_busy && !menu_takes_leading) {
         toolbar = toolbar.leading(heading);
     }
 
@@ -544,7 +550,7 @@ fn build_thread_popover(
 
 fn compact_actions(s: &AppState, mode: ToolbarMode, k: &Kit, t: &ThemeTokens) -> El {
     let mut items = col().w_full().gap(2.0);
-    if mode == ToolbarMode::Minimal {
+    if mode.icons_only() {
         items = items.child(
             MenuRow::new("Navigation")
                 .icon(&shell::SIDEBAR)
@@ -553,6 +559,19 @@ fn compact_actions(s: &AppState, mode: ToolbarMode, k: &Kit, t: &ThemeTokens) ->
                     tx.settle();
                 })
                 .build(k, t),
+        );
+    }
+    if mode == ToolbarMode::Minimal && s.shell_ui.menu_bar.is_bar_visible(s) {
+        items = items.child(
+            MenuRow::new("Application menu")
+                .icon(&icons::MORE_HORIZONTAL)
+                .on_click_tx(|s: &mut AppState, tx| {
+                    s.shell_ui.toolbar_popover_open = false;
+                    super::menu_bar::open_compact_menu(s, tx);
+                    tx.settle();
+                })
+                .build(k, t)
+                .key("topbar-application-menu"),
         );
     }
     if s.nav.can_go_back() {

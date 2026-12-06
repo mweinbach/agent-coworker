@@ -767,6 +767,16 @@ fn render_mnemonic_text(
     t
 }
 
+/// The hamburger and the overflow menu open the same application menu.
+pub(super) fn open_compact_menu(s: &mut AppState, tx: &Tx) {
+    capture_focus_before_menu(s, tx);
+    s.shell_ui.menu_bar.narrow_menu_open = true;
+    s.shell_ui.menu_bar.narrow_root_idx = 0;
+    s.shell_ui.menu_bar.open_menu_idx = None;
+    s.shell_ui.menu_bar.active_item_idx = None;
+    s.shell_ui.menu_bar.show_mnemonics = false;
+}
+
 /// Builds the top-bar menu strip (`File  Edit  View  Window  Help` or `"☰"` when compact),
 /// returning `None` on macOS/Windows or when `desktop_settings.show_menu_bar == false` and not revealed.
 pub fn build_menu_bar_strip(
@@ -806,12 +816,7 @@ pub fn build_menu_bar_strip(
                 {
                     dismiss_menu_bar(s, tx, true);
                 } else {
-                    capture_focus_before_menu(s, tx);
-                    s.shell_ui.menu_bar.narrow_menu_open = true;
-                    s.shell_ui.menu_bar.narrow_root_idx = 0;
-                    s.shell_ui.menu_bar.open_menu_idx = None;
-                    s.shell_ui.menu_bar.active_item_idx = None;
-                    s.shell_ui.menu_bar.show_mnemonics = false;
+                    open_compact_menu(s, tx);
                 }
             })
             .child(text("☰").font(TextStyle::new(14.0, 500.0)).color(if open {

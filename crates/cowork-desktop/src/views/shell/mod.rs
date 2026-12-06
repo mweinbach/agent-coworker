@@ -88,8 +88,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
             if width > 0.0 && width != s.shell_ui.viewport_width {
                 resized = true;
                 let before_adaptive = resolve_shell_adaptive_layout(s);
-                let before_toolbar =
-                    top_bar::toolbar_mode(s.shell_ui.viewport_width - caption_width);
+                let before_toolbar = top_bar::toolbar_mode(s, caption_width);
                 let before_compact_tb = s.shell_ui.viewport_width < helpers::COMPACT_BREAKPOINT;
                 let before_menu_compact = s.shell_ui.menu_bar.is_bar_visible(s)
                     && menu_bar::is_compact_menu_bar(
@@ -111,8 +110,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
                 }
 
                 let after_adaptive = resolve_shell_adaptive_layout(s);
-                let toolbar_changed =
-                    before_toolbar != top_bar::toolbar_mode(width - caption_width);
+                let toolbar_changed = before_toolbar != top_bar::toolbar_mode(s, caption_width);
                 if toolbar_changed {
                     s.shell_ui.toolbar_popover_open = false;
                 }
@@ -1449,16 +1447,25 @@ mod tests {
 
     #[test]
     fn narrow_chat_actions_and_stop_stay_clear_of_window_buttons_during_resize() {
-        use crate::state::DesktopPlatformOverride::{Linux, MacOs};
+        use crate::state::DesktopPlatformOverride::{Linux, MacOs, Windows};
         // Linux adds its in-window application menu to the same title bar.
-        for platform in [MacOs, Linux] {
+        for platform in [MacOs, Windows, Linux] {
             let mut rt = narrow_title_bar_runtime(platform);
             for (width, leading, trailing) in [
                 (678.0, 0.0, 138.0),
                 (540.0, 72.0, 0.0),
                 (308.0, 72.0, 138.0),
                 (320.0, 0.0, 138.0),
+                (359.0, 72.0, 138.0),
+                (360.0, 72.0, 138.0),
+                (405.0, 72.0, 138.0),
+                (380.0, 0.0, 0.0),
+                (425.0, 0.0, 0.0),
+                (590.0, 72.0, 138.0),
+                (635.0, 72.0, 138.0),
                 (396.0, 0.0, 138.0),
+                (580.0, 0.0, 0.0),
+                (625.0, 0.0, 0.0),
                 (680.0, 0.0, 0.0),
                 (396.0, 0.0, 138.0),
             ] {
@@ -1467,7 +1474,7 @@ mod tests {
                 let stop = rt.presented("topbar-stop-turn").expect("Stop").0;
                 assert!(stop[2] >= 27.5);
                 let available = width - leading - trailing;
-                let small = available < 380.0;
+                let small = available < if platform == Linux { 425.0 } else { 380.0 };
                 assert_eq!(rt.find("topbar-actions").is_some(), small);
                 assert_eq!(rt.find("topbar-usage-chip").is_some(), !small);
                 assert_eq!(
@@ -1520,6 +1527,19 @@ mod tests {
         settle_shell(&mut rt);
         assert!(!rt.state.shell_ui.menu_bar.is_active());
         assert!(rt.find("menu-bar-hamburger").is_none());
+        assert!(rt.find("topbar-stop-turn").is_some());
+        assert_title_bar_items_fit(&rt, width, leading, trailing);
+
+        // The same menu must be reachable without a hardware F10 key.
+        press_shell(&mut rt, "topbar-actions");
+        press_shell(&mut rt, "topbar-application-menu");
+        assert!(!rt.state.shell_ui.toolbar_popover_open);
+        assert!(rt.state.shell_ui.menu_bar.narrow_menu_open);
+        assert!(rt.find("menu-bar-dropdown-modal").is_some());
+        assert_title_bar_items_fit(&rt, width, leading, trailing);
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        settle_shell(&mut rt);
+        assert!(!rt.state.shell_ui.menu_bar.is_active());
         assert!(rt.find("topbar-stop-turn").is_some());
         assert_title_bar_items_fit(&rt, width, leading, trailing);
     }

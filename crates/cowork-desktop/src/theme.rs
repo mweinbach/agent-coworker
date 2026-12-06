@@ -160,15 +160,11 @@ pub mod layout {
     /// Space under the last transcript row, the only gap between the conversation and the bar.
     pub const TRANSCRIPT_BOTTOM_GAP: f32 = 10.0;
 
-    /// Composer input bar: text inset from the leading edge, inset of the send slot from the
-    /// trailing edge, and the vertical padding around the text (one line tall when empty).
+    /// Insets for the message and the trailing action in the composer.
     pub const COMPOSER_BAR_PL: f32 = 16.0;
     pub const COMPOSER_BAR_PR: f32 = 10.0;
-    pub const COMPOSER_BAR_PY: f32 = 10.0;
     /// Lines of text the bar grows to before it scrolls (`auto_grow`'s cap).
     pub const COMPOSER_MAX_LINES: usize = 8;
-    /// The row of controls under the bar (attach, status hint, model, effort).
-    pub const COMPOSER_UNDER_BAR_HEIGHT: f32 = 30.0;
     /// The quiet text triggers in that row.
     pub const COMPOSER_TRIGGER_HEIGHT: f32 = 24.0;
     pub const COMPOSER_TRIGGER_PX: f32 = 6.0;

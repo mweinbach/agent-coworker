@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rune::{Align, Cursor, El, ScrollSpec, Side, col, el, icon, row, text};
+use rune::{Align, Cursor, Cx, El, ScrollSpec, Side, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
@@ -15,55 +15,67 @@ use super::composer;
 use super::icons;
 use super::model::{StarterPrompt, landing_starter_prompts};
 
-const LANDING_MAX_WIDTH: f32 = 672.0;
+const LANDING_MAX_WIDTH: f32 = 696.0;
 /// Width of the workspace target menu (room for a folder path on the second line).
 const LANDING_MENU_WIDTH: f32 = 400.0;
 /// Below this width the landing uses its compact layout.
-const LANDING_COMPACT_WIDTH: f32 = 520.0;
+const LANDING_COMPACT_WIDTH: f32 = 540.0;
 /// Side padding of the compact layout, so its starter chips can share the available width.
 const COMPACT_SIDE_PAD: f32 = 18.0;
-const COMPACT_CHIP_GAP: f32 = 8.0;
-
-/// Whether the landing is shown in a narrow surface such as the Quick Chat window, where the
-/// full-size greeting and starter cards would wrap and run off the bottom.
-fn is_compact(s: &AppState) -> bool {
-    s.window_mode == WindowMode::QuickChat || s.shell_ui.viewport_width < LANDING_COMPACT_WIDTH
-}
 
 /// Renders the new-chat landing experience when no active thread is open.
-pub fn build_landing_view(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<El>) -> El {
+pub fn build_landing_view(
+    s: &AppState,
+    cx: &Cx<AppState>,
+    k: &Kit,
+    t: &ThemeTokens,
+    overlays: &mut Vec<El>,
+) -> El {
     let selected_ws = composer::resolve_composer_workspace(s, None, true);
     let has_draft_input = !s.composer_edit.text.trim().is_empty()
         || s.composer_drafts
             .get(&s.composer_key())
             .is_some_and(|d| !d.attachments.is_empty());
-    let compact = is_compact(s);
-
-    let greeting = build_greeting_header(s, k, t, selected_ws, compact);
-    let target_picker = build_workspace_target_picker(s, k, t, overlays, selected_ws);
-    let hero_composer = composer::build_composer(s, k, t, overlays, true);
-    let starters = build_starter_prompts(s, k, t, selected_ws, has_draft_input, compact);
+    let compact = s.window_mode == WindowMode::QuickChat
+        || cx
+            .layout_size("chat-view")
+            .map_or_else(|| cx.window_size().0, |v| v[0])
+            < LANDING_COMPACT_WIDTH;
+    let greeting = build_greeting_header(t, selected_ws, compact);
+    let target_picker = build_workspace_target_picker(s, cx, k, t, overlays, selected_ws);
+    let hero_composer = composer::build_composer(s, cx, k, t, overlays, true);
+    // Retain the measured grid height while editing. A project with a file selection
+    // can have a different number of rows, and the composer should stay under the caret.
+    let key = if compact {
+        "landing-chips"
+    } else {
+        "landing-starters"
+    };
+    let starters = if has_draft_input {
+        let height = cx
+            .layout_size(key)
+            .map_or(if compact { 88.0 } else { 130.0 }, |v| v[1]);
+        el().w_full().h(height).a11y_hidden()
+    } else {
+        build_starter_prompts(s, k, t, selected_ws, compact)
+    }
+    .key(key);
 
     let center_col = col()
         .key("new-chat-landing")
         .w_full()
         .max_w(LANDING_MAX_WIDTH)
         .items_center()
-        .gap(if compact { 14.0 } else { 20.0 })
-        .child(greeting)
+        .gap(if compact { 12.0 } else { 18.0 })
         .child(
             col()
                 .w_full()
-                .gap(if compact { 8.0 } else { 10.0 })
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_start()
-                        .child(target_picker),
-                )
-                .child(hero_composer),
+                .items_center()
+                .gap(layout::SPACE_XS)
+                .child(greeting)
+                .child(target_picker),
         )
+        .child(hero_composer)
         .child(starters);
 
     col()
@@ -89,8 +101,6 @@ pub fn build_landing_view(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut
 }
 
 fn build_greeting_header(
-    _s: &AppState,
-    _k: &Kit,
     t: &ThemeTokens,
     selected_ws: Option<&crate::state::WorkspaceRecord>,
     compact: bool,
@@ -105,17 +115,21 @@ fn build_greeting_header(
         None => "What should we work on?".to_string(),
     };
 
-    let subtitle = match selected_ws {
-        Some(ws) if !ws.one_off_chat => format!("Working in {}", ws.name),
-        _ => "Choose a workspace folder or start a quick chat.".to_string(),
-    };
-
-    col()
+    row()
         .w_full()
         .items_center()
-        .gap(6.0)
+        .justify_center()
+        .gap(layout::SPACE_MD)
+        .children((!compact).then(|| icon(&icons::COWORK, 34.0).color(t.accent).a11y_hidden()))
         .child(
             text(heading)
+                .key("landing-greeting")
+                .role("heading")
+                .level(1)
+                .min_w(0.0)
+                .shrink()
+                .align(Align::Center)
+                .wrap_anywhere()
                 .font(if compact {
                     rune::TextStyle {
                         size: 24.0,
@@ -127,11 +141,11 @@ fn build_greeting_header(
                 })
                 .color(t.text_base),
         )
-        .child(text(subtitle).font(t.body).color(t.text_muted))
 }
 
 fn build_workspace_target_picker(
     s: &AppState,
+    cx: &Cx<AppState>,
     k: &Kit,
     t: &ThemeTokens,
     overlays: &mut Vec<El>,
@@ -165,7 +179,7 @@ fn build_workspace_target_picker(
         .focusable(true)
         .cursor(Cursor::Pointer)
         .expanded(is_open)
-        .help("Select workspace target")
+        .help("Choose a project folder or start a quick chat")
         .on_press(|s: &mut AppState| {
             s.chat_ui.landing_target_open = !s.chat_ui.landing_target_open;
         })
@@ -177,8 +191,8 @@ fn build_workspace_target_picker(
         .child(
             text(display_label)
                 .key("landing-target-label")
-                .font(t.body)
-                .color(t.text_base)
+                .font(t.ui_small)
+                .color(t.text_muted)
                 .max_w(220.0)
                 .truncate()
                 .a11y_hidden(),
@@ -250,7 +264,7 @@ fn build_workspace_target_picker(
                 "landing-target-menu",
                 "landing-target-trigger",
                 Side::Bottom,
-                Align::Start,
+                Align::Center,
                 6.0,
                 rows,
                 |s: &mut AppState| s.chat_ui.landing_target_open = false,
@@ -258,7 +272,7 @@ fn build_workspace_target_picker(
                 t,
             )
             .label("Workspace target")
-            .w(LANDING_MENU_WIDTH),
+            .w(LANDING_MENU_WIDTH.min(cx.window_size().0 - 2.0 * layout::SPACE_MD)),
         );
         motion.polish_pushed_popover(overlays, false);
     }
@@ -386,17 +400,8 @@ fn build_starter_prompts(
     k: &Kit,
     t: &ThemeTokens,
     workspace: Option<&WorkspaceRecord>,
-    hidden: bool,
     compact: bool,
 ) -> El {
-    if hidden {
-        return el()
-            .key("landing-starters-hidden")
-            .w_full()
-            .h(136.0)
-            .layer_opacity(0.0)
-            .disabled(true);
-    }
     let project = workspace.filter(|ws| !ws.one_off_chat);
     let files = selected_files(s, project);
     let root = project
@@ -406,13 +411,22 @@ fn build_starter_prompts(
     let mut cards = Vec::with_capacity(4);
 
     for prompt in prompts {
-        let mut tile = TileCard::new(prompt.label)
+        let label = if compact {
+            match prompt.id {
+                "brainstorm" => "Brainstorm",
+                "explain-concept" => "Explain a topic",
+                "summarize-repo" => "Repo overview",
+                "explain-folder" => "Explain folder",
+                "find-bugs" => "Review code",
+                "summarize-files" => "Summarize",
+                "extract-decisions" => "Find decisions",
+                _ => prompt.label,
+            }
+        } else {
+            prompt.label
+        };
+        let mut tile = TileCard::new(label)
             .icon(starter_icon(prompt.id))
-            .trailing(
-                icon(&icons::ARROW_UP, layout::ICON_SM)
-                    .color(t.text_faint)
-                    .a11y_hidden(),
-            )
             .on_click_tx(move |s, tx| {
                 apply_starter(s, prompt);
                 tx.focus("composer-input", false);
@@ -421,31 +435,24 @@ fn build_starter_prompts(
             tile = tile.subtitle(prompt.detail);
         }
         let card = tile.build(k, t).key(format!("starter:{}", prompt.id));
-        let card = if compact {
-            card.grow(1.0).min_w(0.0)
-        } else {
-            card.grow(1.0).min_w(260.0).max_w(331.0)
-        };
         let card = card
-            .help("Insert starter prompt")
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .help(prompt.detail)
             .press_scale(0.98)
             .scale_motion(k.motion.control);
 
         cards.push(card);
     }
 
-    let grid = if compact {
-        // Two chips share each row, so they fit any narrow width without measuring it.
-        let mut stack = col().w_full().gap(COMPACT_CHIP_GAP);
-        let mut rest = cards;
-        while !rest.is_empty() {
-            let pair: Vec<El> = rest.drain(..rest.len().min(2)).collect();
-            stack = stack.child(row().w_full().gap(COMPACT_CHIP_GAP).children(pair));
-        }
-        stack
-    } else {
-        row().w_full().flex_wrap().gap(10.0).children(cards)
-    };
+    // Equal columns even when a long title would otherwise steal width from its neighbour.
+    let gap = if compact { 8.0 } else { 10.0 };
+    let mut grid = col().w_full().gap(gap);
+    let mut cards = cards.into_iter();
+    while let Some(left) = cards.next() {
+        grid = grid.child(row().w_full().gap(gap).child(left).children(cards.next()));
+    }
     match project {
         Some(ws) => col()
             .w_full()
@@ -472,9 +479,9 @@ mod tests {
         state.chat_ui.landing_starter_files = Some(("ws".into(), files.clone()));
         let mut rt = Runtime::new(
             state,
-            |s, _: &mut Cx<AppState>| {
+            |s, cx: &mut Cx<AppState>| {
                 let (k, t) = crate::theme::build_kit(false, false, false);
-                build_landing_view(s, &k, &t, &mut Vec::new())
+                build_landing_view(s, cx, &k, &t, &mut Vec::new())
             },
             (950.0, 760.0),
             Env::new(false, 1.0),

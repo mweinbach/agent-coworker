@@ -90,7 +90,7 @@ const QUICK_STARTER_PROMPTS: [StarterPrompt; 4] = [
     StarterPrompt {
         id: "explain-concept",
         label: "Break down a topic",
-        detail: "Get a clear summary and mental model",
+        detail: "Get a step-by-step explanation",
         prompt: "Break down this topic clearly with key trade-offs and concrete examples.",
     },
 ];
@@ -98,19 +98,19 @@ const QUICK_STARTER_PROMPTS: [StarterPrompt; 4] = [
 const COMPARE_FILES: StarterPrompt = StarterPrompt {
     id: "compare-files",
     label: "Compare these",
-    detail: "See differences and trade-offs side by side",
+    detail: "Compare the key trade-offs",
     prompt: "Compare these two workspace files in a concise side-by-side handoff. Link each source file, highlight the important differences, and call out any decision still open.",
 };
 const EXTRACT_DECISIONS: StarterPrompt = StarterPrompt {
     id: "extract-decisions",
     label: "Pull out decisions",
-    detail: "Find agreements, owners and open questions",
+    detail: "Find decisions and owners",
     prompt: "Pull out the decisions recorded in these meeting notes. Separate confirmed decisions from open questions, and name owners where stated.",
 };
 const SUMMARIZE_FILES: StarterPrompt = StarterPrompt {
     id: "summarize-files",
     label: "Summarize the selection",
-    detail: "Bring the main points into one short brief",
+    detail: "Turn the main points into a brief",
     prompt: "Write a concise brief of the main points in the selected workspace files.",
 };
 

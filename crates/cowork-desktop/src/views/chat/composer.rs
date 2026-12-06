@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use cowork_protocol::{CommandInfo, TurnAttachmentInputPart, TurnReference};
 use rune::{
-    Align, Color, Cursor, Drag, El, Key, Phase, ScrollSpec, Side, TextEdit, auto_grow, col, el,
+    Align, Color, Cursor, Cx, Drag, El, Key, Phase, ScrollSpec, Side, TextEdit, auto_grow, col, el,
     icon, memo, row, text, text_input,
 };
 use rune_kit::{
@@ -129,6 +129,7 @@ fn hash_draft_attachments_sig<H: Hasher>(
 /// Renders the shared message composer used by both `ChatView` and `NewChatLanding`.
 pub fn build_composer(
     s: &AppState,
+    cx: &Cx<AppState>,
     k: &Kit,
     t: &ThemeTokens,
     overlays: &mut Vec<El>,
@@ -202,6 +203,10 @@ pub fn build_composer(
         && s.composer_edit.focused
         && (s.composer_edit.text.starts_with('/') || s.composer_edit.text.contains('@'));
     let has_preedit = s.composer_edit.preedit().is_some();
+    let compact = cx
+        .layout_size("chat-view")
+        .map_or_else(|| cx.window_size().0, |v| v[0])
+        < 520.0;
 
     let root_key = if is_landing {
         "chat-composer-landing"
@@ -220,9 +225,12 @@ pub fn build_composer(
             transcript_only,
             status_disconnected,
             ws_reconnecting,
+            compact,
         );
         let attachments_strip = build_draft_attachments_row(s, k, t, &key, draft, input_disabled);
         let ctx = FooterCtx {
+            cx,
+            compact,
             key: &key,
             thread,
             runtime,
@@ -238,16 +246,29 @@ pub fn build_composer(
             disconnected: status_disconnected,
             ws_reconnecting,
         };
-        let send_slot = build_send_slot(s, k, t, &ctx);
         let status_hint = if is_landing {
             None
         } else {
-            build_composer_status_hint(k, t, runtime, status_disconnected, ws_reconnecting)
+            build_composer_status_hint(
+                k,
+                t,
+                runtime,
+                status_disconnected && !compact,
+                ws_reconnecting && !compact,
+            )
         };
         let under_bar = build_under_bar(s, k, t, overlays, &ctx, status_hint);
 
-        if !input_disabled {
-            build_suggestion_popup(s, k, &catalog, slash_commands, is_landing, overlays);
+        if possible_suggestion_popup {
+            build_suggestion_popup(
+                s,
+                k,
+                &catalog,
+                slash_commands,
+                is_landing,
+                cx.window_size().0,
+                overlays,
+            );
         }
 
         let motion = s.motion_tokens();
@@ -295,20 +316,18 @@ pub fn build_composer(
         if let Some(strip) = attachments_strip {
             card = card.child(strip);
         }
-        // The bar holds only the text and, at its trailing edge, the send (or stop / steer)
-        // slot, which sits on the last line as the text grows.
-        card = card.child(
-            row()
-                .key("composer-bar")
-                .w_full()
-                .items_end()
-                .gap(layout::SPACE_SM)
-                .pl(layout::COMPOSER_BAR_PL)
-                .pr(layout::COMPOSER_BAR_PR)
-                .py(layout::COMPOSER_BAR_PY)
-                .child(col().grow(1.0).min_w(0.0).child(input_area))
-                .child(send_slot),
-        );
+        // Keep the text column clear for wrapping and put every action on one stable baseline.
+        card = card
+            .child(
+                col()
+                    .key("composer-bar")
+                    .w_full()
+                    .px(layout::COMPOSER_BAR_PL)
+                    .pt(layout::SPACE_MD + 2.0)
+                    .pb(layout::SPACE_SM)
+                    .child(input_area),
+            )
+            .child(under_bar);
 
         let mut stack = col().w_full();
         if !is_landing
@@ -316,7 +335,7 @@ pub fn build_composer(
         {
             stack = stack.child(banner.mb(layout::SPACE_SM));
         }
-        stack = stack.child(card).child(under_bar);
+        stack = stack.child(card);
 
         if is_landing {
             return stack;
@@ -346,6 +365,7 @@ pub fn build_composer(
     let ds = &s.desktop_settings;
     (
         is_landing,
+        compact,
         key.as_str(),
         t.dark,
         s.effective_reduced_transparency(),
@@ -440,23 +460,30 @@ fn build_composer_input_area(
     transcript_only: bool,
     disconnected: bool,
     ws_reconnecting: bool,
+    compact: bool,
 ) -> El {
     let decorations =
         super::components::composer_mention_spans(&s.composer_edit.text, catalog, k, t);
     let placeholder = if input_disabled {
         "Read-only conversation"
     } else if !is_landing && transcript_only {
-        "Continue in a new thread..."
+        "Continue in a new thread…"
     } else if disconnected {
         if ws_reconnecting {
-            "Reconnecting automatically... Keep writing."
+            "Keep writing while reconnecting…"
         } else {
-            "Write a message to reconnect..."
+            "Send a message to reconnect…"
+        }
+    } else if compact {
+        if is_landing {
+            "Ask anything…"
+        } else {
+            "Reply…"
         }
     } else if is_landing {
-        "Ask anything, @ to mention a skill or plugin, / for commands..."
+        "Ask anything, @ for skills or / for commands"
     } else {
-        "Reply... (@ for skills, / for commands)"
+        "Reply, @ for skills or / for commands"
     };
 
     let mut field = text_input(&s.composer_edit, t.body_lg)
@@ -536,8 +563,8 @@ fn build_composer_input_area(
             })
             .child(field)
     } else {
-        // One line when empty, growing a line at a time to the cap, then scrolling inside.
-        auto_grow(field, 1, layout::COMPOSER_MAX_LINES)
+        let min_lines = if is_landing { 2 } else { 1 };
+        auto_grow(field, min_lines, layout::COMPOSER_MAX_LINES)
     };
 
     col().w_full().child(box_wrapper)
@@ -664,6 +691,7 @@ fn build_suggestion_popup(
     catalog: &MentionCatalog,
     commands: &[CommandInfo],
     is_landing: bool,
+    window_width: f32,
     overlays: &mut Vec<El>,
 ) {
     let Some(active) = detect_active_suggestions(&s.composer_edit, &s.chat_ui, catalog, commands)
@@ -724,7 +752,7 @@ fn build_suggestion_popup(
 
     PopupList::new("composer-mention-menu", "composer-input")
         .anchored("composer-input", side, align, 6.0)
-        .width(MENTION_POPUP_WIDTH)
+        .width(picker_width(window_width, MENTION_POPUP_WIDTH))
         .max_height(224.0)
         .padding(layout::MENU_PADDING)
         .row_radius(layout::RADIUS_MD)
@@ -819,6 +847,8 @@ fn build_draft_attachments_row(
 }
 
 struct FooterCtx<'a> {
+    cx: &'a Cx<AppState>,
+    compact: bool,
     key: &'a str,
     thread: Option<&'a ThreadRecord>,
     runtime: Option<&'a ThreadRuntime>,
@@ -850,7 +880,7 @@ fn build_under_bar(
     hint: Option<El>,
 ) -> El {
     let key_attach = ctx.key.to_string();
-    let attach_btn = ToolbarButton::new(&crate::views::shell::icons::PLUS, "Attach files")
+    let attach_btn = ToolbarButton::new(&icons::PAPERCLIP, "Attach files")
         .help("Attach image or file")
         .muted(true)
         .disabled(ctx.input_disabled)
@@ -870,6 +900,7 @@ fn build_under_bar(
         .items_center()
         .gap(2.0)
         .shrink()
+        .min_w(0.0)
         .child(model_picker);
     if let Some(rp) = reasoning_picker {
         trailing = trailing.child(rp);
@@ -894,35 +925,53 @@ fn build_under_bar(
                             ws_id.clone(),
                         )));
                     })
-                    .child(
+                    .child(if ctx.compact {
+                        icon(&crate::views::shell::icons::REFRESH, layout::ICON_SM)
+                            .color(t.text_muted)
+                            .a11y_hidden()
+                    } else {
                         text("Reconnect")
                             .font(t.ui_small)
                             .color(t.text_base)
-                            .a11y_hidden(),
-                    ),
+                            .a11y_hidden()
+                    }),
             ),
         );
     }
 
     // The hint takes only the space left between the two ends (`grow` sets a zero basis), so
     // it is the first thing to give way.
+    let mut hint = hint;
     let center = row()
         .key("composer-under-bar-hint")
         .grow(1.0)
         .min_w(0.0)
         .items_center()
         .justify_center()
-        .px(layout::SPACE_SM)
-        .children(hint);
+        .px(if ctx.compact { 0.0 } else { layout::SPACE_SM })
+        .clip_rounded(0.0)
+        .children(if ctx.compact { None } else { hint.take() });
 
-    row()
+    let controls = row()
         .key("composer-under-bar")
         .w_full()
-        .h(layout::COMPOSER_UNDER_BAR_HEIGHT)
+        .pl(layout::SPACE_SM)
+        .pr(layout::COMPOSER_BAR_PR)
+        .pb(layout::SPACE_SM)
         .items_center()
         .child(attach_btn)
         .child(center)
         .child(trailing)
+        .child(build_send_slot(s, k, t, ctx).ml(layout::SPACE_XS));
+    if let Some(hint) = hint {
+        col()
+            .w_full()
+            .gap(layout::SPACE_XS)
+            .child(row().w_full().px(layout::SPACE_MD).child(hint))
+            .child(controls)
+    } else {
+        controls
+    }
 }
 
 /// The quiet text-style trigger the under-bar row is made of: clear at rest, the gray wash on
@@ -945,6 +994,10 @@ const MODEL_POPOVER_WIDTH: f32 = 540.0;
 const MODEL_RAIL_WIDTH: f32 = 200.0;
 const MODEL_LIST_HEIGHT: f32 = 264.0;
 const EFFORT_POPOVER_WIDTH: f32 = 280.0;
+
+fn picker_width(window_width: f32, preferred: f32) -> f32 {
+    (window_width - 2.0 * layout::SPACE_MD).clamp(1.0, preferred)
+}
 /// Inset of popover content that lines up with menu rows (menu padding + row padding).
 const MENU_CONTENT_PX: f32 = layout::MENU_PADDING + layout::ROW_PX;
 
@@ -1555,6 +1608,11 @@ fn build_model_selector(
     if model_disabled {
         trigger = trigger.layer_opacity(0.55);
     } else {
+        trigger = trigger.child(
+            icon(&base::icons::CHEVRON_DOWN, 12.0)
+                .color(t.text_muted)
+                .a11y_hidden(),
+        );
         let current_for_toggle = current_id.clone();
         trigger = motion.apply_tactile_press(
             trigger
@@ -1579,6 +1637,16 @@ fn build_model_selector(
         return trigger;
     }
 
+    let (window_w, window_h) = ctx.cx.window_size();
+    let picker_w = picker_width(window_w, MODEL_POPOVER_WIDTH);
+    let chrome_h = ctx
+        .cx
+        .chrome_insets()
+        .height
+        .max(layout::SHELL_TOOLBAR_HEIGHT);
+    let list_h =
+        (window_h - chrome_h - 2.0 * layout::SPACE_MD - 144.0).clamp(64.0, MODEL_LIST_HEIGHT);
+    let compact = picker_w < 460.0;
     let settings_ws = s.resolve_provider_settings_workspace(ctx.ws);
     let groups = configured_provider_groups(
         &s.provider_catalog,
@@ -1586,7 +1654,86 @@ fn build_model_selector(
         &s.desktop_settings.lmstudio_hidden_models,
     );
 
-    let placement = trigger_popover_placement(ctx.is_landing);
+    let mount = |body: El, width: f32, overlays: &mut Vec<El>| {
+        let surface = base::popover_surface(
+            k,
+            t,
+            col()
+                .key("composer-model-picker-content")
+                .role("dialog")
+                .label("Model and reasoning selector")
+                .w(width)
+                .padding(1.0)
+                .child(body),
+        );
+        // An anchored panel is clipped to the space on one side of its trigger. A
+        // centered landing composer and short windows cannot fit the split list there.
+        if ctx.is_landing || window_h < chrome_h + MODEL_LIST_HEIGHT + 212.0 {
+            overlays.push(
+                col()
+                    .key("composer-model-picker-scrim")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .pt(chrome_h)
+                    .items_center()
+                    .justify_center()
+                    .fill(t.scrim)
+                    .transition(motion.scrim_transition())
+                    .modal(true, close_model_picker)
+                    .child(surface.transition(motion.overlay_card_transition())),
+            );
+        } else {
+            overlays.push(scrim("composer-model-picker-scrim", close_model_picker));
+            overlays.push(motion.anchored_popover(
+                surface,
+                "composer-model-picker-button",
+                Placement::TopEnd,
+                6.0,
+            ));
+        }
+    };
+    let manage = |s: &mut AppState, tx: &mut rune::Tx| {
+        close_model_picker(s);
+        if s.window_mode == crate::state::WindowMode::Main {
+            s.dispatch_tx(
+                Action::Navigate(NavAction::OpenSettings(Some(SettingsPageId::Models))),
+                tx,
+            );
+        } else {
+            s.send_window(crate::state::WindowCommand::OpenMainSettings(
+                SettingsPageId::Models,
+            ));
+        }
+    };
+    if groups.is_empty() {
+        mount(
+            col()
+                .w_full()
+                .padding(layout::SPACE_LG)
+                .gap(layout::SPACE_SM)
+                .child(
+                    text("No configured models")
+                        .font(k.ty.ui_medium)
+                        .color(t.text_base),
+                )
+                .child(
+                    text("Connect a provider in Settings to choose a model.")
+                        .font(t.body)
+                        .color(t.text_muted)
+                        .wrap_anywhere(),
+                )
+                .child(
+                    row().w_full().justify_end().child(
+                        base::primary_button("Open Settings")
+                            .on_press_tx(manage)
+                            .build(k)
+                            .key("composer-model-manage"),
+                    ),
+                ),
+            picker_w.min(340.0),
+            overlays,
+        );
+        return trigger;
+    }
     let key_choose = ctx.key.to_string();
     let tid_choose = ctx.thread.filter(|tr| !tr.draft).map(|tr| tr.id.clone());
 
@@ -1715,22 +1862,29 @@ fn build_model_selector(
     let total_models: usize = groups.iter().map(|g| g.models.len()).sum();
     let all_selected = active_filter.is_none();
     let mut rail_items = col().w_full().padding(layout::MENU_PADDING);
+    let provider_row = |name: String, symbol: El, count: usize| {
+        if compact {
+            MenuRow::new(name.clone()).help(name)
+        } else {
+            MenuRow::new(name)
+                .leading(base::monogram_tile(t, layout::ROW_ICON, symbol))
+                .trailing(Trailing::Detail(count.to_string()))
+        }
+    };
 
     rail_items = rail_items.child(
-        MenuRow::new("All providers")
-            .leading(base::monogram_tile(
-                t,
-                layout::ROW_ICON,
-                icon(&icons::GRID_2X2, 11.0).color(t.text_muted),
-            ))
-            .trailing(Trailing::Detail(total_models.to_string()))
-            .active(all_selected)
-            .on_click(|s: &mut AppState| {
-                s.chat_ui.model_provider_filter = None;
-                s.chat_ui.model_picker_search.clear();
-            })
-            .build(k, t)
-            .key("model-rail:all"),
+        provider_row(
+            "All providers".into(),
+            icon(&icons::GRID_2X2, 11.0).color(t.text_muted),
+            total_models,
+        )
+        .active(all_selected)
+        .on_click(|s: &mut AppState| {
+            s.chat_ui.model_provider_filter = None;
+            s.chat_ui.model_picker_search.clear();
+        })
+        .build(k, t)
+        .key("model-rail:all"),
     );
 
     for g in &groups {
@@ -1741,27 +1895,29 @@ fn build_model_selector(
         let pid_click = pid.clone();
 
         rail_items = rail_items.child(
-            MenuRow::new(pname)
-                .leading(base::monogram_tile(
-                    t,
-                    layout::ROW_ICON,
-                    text(mono).font(k.ty.text_xsmall).color(t.text_muted),
-                ))
-                .trailing(Trailing::Detail(g.models.len().to_string()))
-                .active(selected)
-                .on_click(move |s: &mut AppState| {
-                    s.chat_ui.model_provider_filter = Some(pid_click.clone());
-                    s.chat_ui.model_picker_search.clear();
-                })
-                .build(k, t)
-                .key(format!("model-rail:{pid}")),
+            provider_row(
+                pname,
+                text(mono).font(k.ty.text_xsmall).color(t.text_muted),
+                g.models.len(),
+            )
+            .active(selected)
+            .on_click(move |s: &mut AppState| {
+                s.chat_ui.model_provider_filter = Some(pid_click.clone());
+                s.chat_ui.model_picker_search.clear();
+            })
+            .build(k, t)
+            .key(format!("model-rail:{pid}")),
         );
     }
 
     let rail_pane = col()
         .key("composer-model-rail")
-        .w(MODEL_RAIL_WIDTH)
-        .h(MODEL_LIST_HEIGHT)
+        .w(if compact {
+            picker_w * 0.37
+        } else {
+            MODEL_RAIL_WIDTH
+        })
+        .h(list_h)
         .shrink()
         .border_sides([0.0, 1.0, 0.0, 0.0], t.border_muted)
         .scroll(ScrollSpec {
@@ -1778,18 +1934,10 @@ fn build_model_selector(
         .padding(layout::MENU_PADDING)
         .instant_changes();
     if visible_groups.is_empty() {
-        let (title, subtitle) = if groups.is_empty() {
-            (
-                "No configured models",
-                "Connect a provider in Settings to pick a model.",
-            )
-        } else {
-            ("No matching models", "Try another model or provider name.")
-        };
         models_list = models_list.child(
-            EmptyState::new(title)
+            EmptyState::new("No matching models")
                 .icon(&base::icons::SEARCH)
-                .subtitle(subtitle)
+                .subtitle("Try another model or provider name.")
                 .build(k, t),
         );
     } else {
@@ -1846,7 +1994,7 @@ fn build_model_selector(
             .key("composer-model-list")
             .grow(1.0)
             .min_w(0.0)
-            .h(MODEL_LIST_HEIGHT)
+            .h(list_h)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
@@ -1854,22 +2002,12 @@ fn build_model_selector(
             .child(models_list),
     );
 
-    let split_body = row()
-        .w_full()
-        .h(MODEL_LIST_HEIGHT)
-        .child(rail_pane)
-        .child(models_pane);
+    let split_body = row().w_full().h(list_h).child(rail_pane).child(models_pane);
 
     // Footer: reasoning effort slider (or a quiet note) and the Manage… action.
     let manage_btn = base::quiet_button("Manage…")
         .control_size(ControlSize::Small)
-        .on_press_tx(|s: &mut AppState, tx| {
-            close_model_picker(s);
-            s.dispatch_tx(
-                Action::Navigate(NavAction::OpenSettings(Some(SettingsPageId::Models))),
-                tx,
-            );
-        })
+        .on_press_tx(manage)
         .build(k)
         .key("composer-model-manage");
 
@@ -1908,7 +2046,7 @@ fn build_model_selector(
             let current_label = format_effort_label(current_effort.as_str());
             let current_desc = format_effort_description(current_effort.as_str());
             let reasoning_disabled = ctx.input_disabled || ctx.streaming || ctx.non_draft_locked;
-            let track_w = MODEL_POPOVER_WIDTH - 2.0 - 2.0 * MENU_CONTENT_PX;
+            let track_w = picker_w - 2.0 - 2.0 * MENU_CONTENT_PX;
 
             footer_band()
                 .child(
@@ -1916,10 +2054,18 @@ fn build_model_selector(
                         .w_full()
                         .items_center()
                         .gap(layout::SPACE_SM)
-                        .child(text("Reasoning effort").font(t.body).color(t.text_base))
+                        .child(
+                            text(if compact {
+                                "Effort"
+                            } else {
+                                "Reasoning effort"
+                            })
+                            .font(t.body)
+                            .color(t.text_base),
+                        )
                         .child(text(current_label).font(t.body).color(t.text_muted))
                         .child(
-                            text(current_desc)
+                            text(if compact { "" } else { current_desc })
                                 .font(t.ui_small)
                                 .color(t.text_faint)
                                 .truncate()
@@ -1956,19 +2102,7 @@ fn build_model_selector(
         .child(split_body)
         .child(effort_footer);
 
-    let surface = col()
-        .key("composer-model-picker-content")
-        .role("dialog")
-        .label("Model and reasoning selector")
-        .w(MODEL_POPOVER_WIDTH)
-        .padding(1.0)
-        .child(inner);
-    let surface = base::popover_surface(k, t, surface);
-
-    overlays.push(scrim("composer-model-picker-scrim", |s: &mut AppState| {
-        close_model_picker(s);
-    }));
-    overlays.push(motion.anchored_popover(surface, "composer-model-picker-button", placement, 6.0));
+    mount(inner, picker_w, overlays);
 
     trigger
 }
@@ -2022,12 +2156,13 @@ fn build_reasoning_selector(
         let tid_choose = ctx.thread.filter(|tr| !tr.draft).map(|tr| tr.id.clone());
         let provider_choose = model.provider_id.clone();
         let placement = trigger_popover_placement(ctx.is_landing);
-        let track_w = EFFORT_POPOVER_WIDTH - 2.0 * MENU_CONTENT_PX;
+        let width = picker_width(ctx.cx.window_size().0, EFFORT_POPOVER_WIDTH);
+        let track_w = width - 2.0 * MENU_CONTENT_PX;
         let surface = col()
             .key("composer-reasoning-popover")
             .role("dialog")
             .label("Reasoning effort")
-            .w(EFFORT_POPOVER_WIDTH)
+            .w(width)
             .gap(layout::SPACE_SM)
             .px(MENU_CONTENT_PX)
             .pt(layout::SPACE_MD)
@@ -2137,11 +2272,11 @@ fn build_send_slot(s: &AppState, k: &Kit, t: &ThemeTokens, ctx: &FooterCtx<'_>) 
         let send_variant = if ctx.can_submit {
             IconButtonVariant::Submit
         } else {
-            IconButtonVariant::GhostMuted
+            IconButtonVariant::Neutral
         };
-        let mut send_btn = IconButton::new(&icons::CORNER_DOWN_LEFT)
+        let mut send_btn = IconButton::new(&icons::ARROW_UP)
             .variant(send_variant)
-            .control_size(ControlSize::Regular)
+            .control_size(ControlSize::Large)
             .label(send_help)
             .help(send_help)
             .disabled(!ctx.can_submit);
@@ -2159,7 +2294,7 @@ fn build_send_slot(s: &AppState, k: &Kit, t: &ThemeTokens, ctx: &FooterCtx<'_>) 
         if ctx.can_submit {
             built = motion.apply_tactile_press(built);
         }
-        slot = slot.child(if ctx.can_submit && ctx.streaming {
+        slot = slot.child(if ctx.can_submit && ctx.streaming && !ctx.compact {
             row()
                 .items_center()
                 .gap(4.0)
@@ -2452,14 +2587,10 @@ fn build_composer_status_hint(
     }
 
     if ws_reconnecting {
-        return Some(line(
-            "Reconnecting workspace session... Draft is safe.".to_string(),
-        ));
+        return Some(line("Reconnecting…".to_string()));
     }
     if disconnected {
-        return Some(line(
-            "Workspace disconnected. Use Reconnect or send to retry.".to_string(),
-        ));
+        return Some(line("Workspace offline".to_string()));
     }
 
     None
@@ -2773,6 +2904,85 @@ fn decode_model_option_id(encoded: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Env, Runtime};
+
+    fn quick_chat(configured: bool) -> Runtime<AppState> {
+        let mut state = AppState {
+            scene_mode: true,
+            window_mode: crate::state::WindowMode::QuickChat,
+            ..Default::default()
+        };
+        state.onboarding.completed = true;
+        if configured {
+            state.provider_catalog = vec![sample_provider()];
+        }
+        let mut rt = Runtime::new(
+            state,
+            crate::root_view,
+            (360.0, 420.0),
+            Env::new(false, 1.5),
+        );
+        let mut insets = rune::ChromeInsets::default();
+        insets.height = 40.0;
+        insets.trailing = 138.0;
+        rt.set_chrome_insets(insets);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn quick_chat_starter_keeps_the_input_and_actions_in_place() {
+        let mut rt = quick_chat(false);
+        let keys = ["composer-input", "composer-attach-btn", "composer-send-btn"];
+        let before = keys.map(|key| rt.presented(key).unwrap().0);
+        click(&mut rt, "starter:draft-plan");
+        assert!(rt.state.composer_edit.text.starts_with("Help me"));
+        assert!(rt.state.composer_edit.focused);
+        assert!(rt.state.services.emitted_ws_commands.is_empty());
+        for (key, rect) in keys.into_iter().zip(before) {
+            let after = rt.presented(key).unwrap().0;
+            assert!(
+                (after[1] - rect[1]).abs() < 1.0,
+                "{key} {rect:?} -> {after:?}"
+            );
+            assert!(after[0] > 0.0 && after[0] + after[2] <= 360.0);
+        }
+    }
+
+    #[test]
+    fn quick_chat_picker_contains_its_actions_below_the_caption_and_opens_settings_in_main() {
+        for configured in [false, true] {
+            let mut rt = quick_chat(configured);
+            click(&mut rt, "composer-model-picker-button");
+            let ([x, y, w, h], _) = rt.presented("composer-model-picker-content").unwrap();
+            assert!(
+                x >= 8.0 && y >= 40.0 && x + w <= 352.0 && y + h <= 412.0,
+                "{x},{y} {w}x{h}"
+            );
+            assert_eq!(rt.find("composer-model-rail").is_some(), configured);
+            let ([bx, by, bw, bh], _) = rt.presented("composer-model-manage").unwrap();
+            assert!(bx >= x && by >= y && bx + bw <= x + w && by + bh <= y + h);
+            click(&mut rt, "composer-model-manage");
+            assert!(!rt.state.chat_ui.model_combobox.is_open());
+            assert_eq!(rt.state.route().view, crate::router::ViewId::Chat);
+            assert_eq!(
+                rt.state.services.emitted_window_commands.last(),
+                Some(&crate::state::WindowCommand::OpenMainSettings(
+                    SettingsPageId::Models
+                ))
+            );
+        }
+    }
 
     fn sample_provider() -> ProviderSummary {
         ProviderSummary {

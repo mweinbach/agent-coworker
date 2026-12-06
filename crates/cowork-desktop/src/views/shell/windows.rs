@@ -36,7 +36,13 @@ fn window_header(cx: &Cx<AppState>, t: &ThemeTokens, key: &'static str) -> Heade
             .h(chrome.height.max(layout::SHELL_TOOLBAR_HEIGHT))
             .pl(left)
             .pr(right)
-            .gap(if available < 200.0 { 4.0 } else { 8.0 })
+            .gap(if available < 150.0 {
+                2.0
+            } else if available < 200.0 {
+                4.0
+            } else {
+                8.0
+            })
             .center_y()
             .window_drag()
             .fill(t.panel_bg),
@@ -92,7 +98,11 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
         )
         .child(
             text("Cowork")
-                .font(k.ty.ui_medium)
+                .font(if available < 112.0 {
+                    t.ui_small
+                } else {
+                    k.ty.ui_medium
+                })
                 .color(t.text_base)
                 .min_w(0.0)
                 .truncate(),
@@ -263,12 +273,21 @@ pub fn build_quick_chat_window(
             (available >= 180.0).then(|| icon(&icons::SPARKLES, layout::ICON_SM).color(t.accent)),
         )
         .child(
-            text("Quick Chat")
-                .key("quick-chat-title")
-                .font(k.ty.ui_medium)
-                .color(t.text_base)
-                .min_w(0.0)
-                .truncate(),
+            text(if available < 136.0 {
+                "Chat"
+            } else {
+                "Quick Chat"
+            })
+            .key("quick-chat-title")
+            .label("Quick Chat")
+            .font(if available < 150.0 {
+                t.ui_small
+            } else {
+                k.ty.ui_medium
+            })
+            .color(t.text_base)
+            .min_w(0.0)
+            .truncate(),
         )
         .children(
             ws_name
@@ -381,12 +400,31 @@ pub fn build_thread_window(
         .filter(|workspace| !workspace.one_off_chat)
         .map(|workspace| workspace.name.as_str());
     let thread_for_main = s.route().active_thread_id.clone();
+    let open_main = move |s: &mut AppState, _: &mut rune::Tx| {
+        s.dispatch(Action::Shell(ShellAction::FocusMainWindow {
+            open_new_chat_workspace: None,
+            open_thread_id: thread_for_main.clone(),
+        }));
+    };
+    let open_main_button = if available < 250.0 {
+        ToolbarButton::new(&icons::POPOUT, "Open in main")
+            .muted(true)
+            .help("Open in main window")
+            .on_click_tx(open_main)
+            .build(k, t)
+    } else {
+        ghost_button("Open in main")
+            .control_size(ControlSize::Small)
+            .on_press_tx(open_main)
+            .build(k)
+    };
 
     let header = band
         .child(icon(&icons::MESSAGE, layout::ICON_SM).color(t.accent))
         .child(
             text(title)
                 .key("thread-window-title")
+                .help(title.to_string())
                 .font(k.ty.ui_medium)
                 .color(t.text_base)
                 .min_w(0.0)
@@ -399,18 +437,7 @@ pub fn build_thread_window(
                 .filter(|_| available >= 400.0)
                 .map(|name| project_label(t, name, available * 0.28)),
         )
-        .child(
-            ghost_button("Open in main")
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut AppState, _| {
-                    s.dispatch(Action::Shell(ShellAction::FocusMainWindow {
-                        open_new_chat_workspace: None,
-                        open_thread_id: thread_for_main.clone(),
-                    }));
-                })
-                .build(k)
-                .key("thread-window-open-main"),
-        )
+        .child(open_main_button.key("thread-window-open-main"))
         .children(
             (!native_close)
                 .then(|| close_button(k, t, "Close chat window").key("thread-window-close")),

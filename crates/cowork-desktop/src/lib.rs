@@ -1362,6 +1362,15 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
                             handle.focus();
                         }
                     }
+                    WindowCommand::OpenMainSettings(page) => {
+                        state
+                            .dispatch_tx(Action::Navigate(NavAction::OpenSettings(Some(page))), tx);
+                        changed = true;
+                        if let Some(ref handle) = main_handle {
+                            native::window_lifecycle::reveal_and_activate_main_window(handle);
+                            handle.wake();
+                        }
+                    }
                     WindowCommand::FocusMain {
                         open_new_chat_workspace,
                         open_thread_id,

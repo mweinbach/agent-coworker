@@ -238,13 +238,12 @@ impl TileCard {
     pub fn build(self, k: &Kit, t: &ThemeTokens) -> El {
         let mut title_line = row().w_full().gap(layout::SPACE_SM).center_y();
         if let Some(g) = self.glyph {
-            title_line =
-                title_line.child(icon(g, layout::ICON_SM).color(t.text_muted).a11y_hidden());
+            title_line = title_line.child(icon(g, layout::ICON_SM).color(t.accent).a11y_hidden());
         }
         title_line = title_line.child(
             text(self.title.clone())
                 .key("title")
-                .font(t.body)
+                .font(k.ty.ui_medium)
                 .color(t.text_base)
                 .truncate()
                 .grow(1.0)
@@ -274,9 +273,9 @@ impl TileCard {
             footer = footer.child(
                 text(sub.clone())
                     .key("subtitle")
-                    .font(t.body)
+                    .font(t.ui_small)
                     .color(t.text_muted)
-                    .truncate(),
+                    .wrap_anywhere(),
             );
         }
         let mut card = col().key("tile").w_full().min_w(0.0);

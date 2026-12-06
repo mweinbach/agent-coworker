@@ -163,6 +163,7 @@ pub enum WindowCommand {
     OpenThreadWindow {
         thread_id: String,
     },
+    OpenMainSettings(SettingsPageId),
     FocusMain {
         open_new_chat_workspace: Option<String>,
         open_thread_id: Option<String>,

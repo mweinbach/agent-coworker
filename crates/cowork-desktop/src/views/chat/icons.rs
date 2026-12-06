@@ -23,6 +23,15 @@ macro_rules! stroke_icon {
     };
 }
 
+/// A folder and prompt, echoing the desktop app icon at small sizes.
+pub static COWORK: Icon = lucide(
+    "cowork-folder-prompt",
+    r#"<path fill="currentColor" opacity=".12" d="M2 6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/>
+    <g fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M2 6a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.4.6l.8.8a2 2 0 0 0 1.4.6H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/>
+    <path d="m7.5 10.5 2.5 2.5-2.5 2.5M13 15.5h3.5"/></g>"#,
+);
+
 pub static PAPERCLIP: Icon = stroke_icon!(
     "chat-paperclip",
     r#"<path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>"#

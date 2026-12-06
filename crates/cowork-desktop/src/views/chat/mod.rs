@@ -156,7 +156,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
             main_col = main_col.child(build_transcript_recovery_banner(k, &t, &thread.id, failure));
         }
 
-        main_col = main_col.child(composer::build_composer(s, k, &t, &mut overlays, false));
+        main_col = main_col.child(composer::build_composer(s, cx, k, &t, &mut overlays, false));
 
         let mut split = row()
             .key("chat-view")
@@ -196,7 +196,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(landing::build_landing_view(s, k, &t, &mut overlays))
+            .child(landing::build_landing_view(s, cx, k, &t, &mut overlays))
     };
 
     build_cancel_subagents_dialog(s, k, &mut overlays);

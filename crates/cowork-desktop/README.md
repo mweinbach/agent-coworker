@@ -21,7 +21,7 @@ bun run start -- --scene chat-demo --theme dark
 Relevant environment overrides:
 
 - `COWORK_DESKTOP_SIDECAR_PATH` — explicit path to a prebuilt `cowork-server` binary (by default, dev builds resolve `target/debug/cowork-server` or `target/release/cowork-server`)
-- `COWORK_DESKTOP_USER_DATA_DIR` — isolated user-data directory for dev/test runs (`state.json`, `logs/`, `diagnostics/`)
+- `COWORK_DESKTOP_USER_DATA_DIR` — isolated user-data directory for dev/test runs (`state.json`, `logs/`, `diagnostics/`). Each user-data directory is open in one desktop process at a time: a second launch asks the running app to show its window and exits, so give a parallel dev run its own directory
 - `COWORK_DISABLE_RUNTIME=1` / `COWORK_RUNTIME_ALLOW_NETWORK=0` — disable managed runtime downloads in offline or mock-provider runs
 
 ## Headless Scenes & Tooling

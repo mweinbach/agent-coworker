@@ -6198,14 +6198,14 @@ impl AppState {
                 thread_id,
                 include_subagents,
             } => {
-                // Stop must also cancel a send waiting for a model change. There is no
+                // Stop must also cancel a send waiting for a model or effort change. There is no
                 // server turn to interrupt yet, and a later acknowledgement must not send it.
                 if let Some(ComposerSubmissionStatus::Sending(id)) = self
                     .thread_runtime_by_id
                     .get(&thread_id)
                     .and_then(|rt| rt.composer_submission.as_ref())
                     .map(|sub| &sub.status)
-                    && self.pending_model_set_by_rpc_id.contains_key(id)
+                    && self.is_pending_turn_setting_change(*id)
                 {
                     self.finish_composer_turn(*id, Err("Stopped before sending."));
                     return;
@@ -7768,13 +7768,8 @@ impl AppState {
             None
         };
         // The server may execute adjacent requests concurrently. Keep the optimistic
-        // message on screen, but do not start a turn with the previous model.
-        let model_request = self
-            .pending_model_set_by_rpc_id
-            .iter()
-            .filter_map(|(&id, change)| (change.thread_id == thread_id).then_some(id))
-            .max();
-        let request_id = if let Some(id) = model_request {
+        // message on screen, but do not start a turn with the previous model or effort.
+        let request_id = if let Some(id) = self.pending_turn_setting_change(thread_id) {
             Some(id)
         } else if let Some((command_name, command_args)) = slash_command {
             let params = CommandExecuteParams {
@@ -7838,6 +7833,48 @@ impl AppState {
             },
             keep_failure,
         );
+    }
+
+    /// The newest unacknowledged model or reasoning-effort change for a chat. A turn started
+    /// before it lands would run with the previous setting.
+    fn pending_turn_setting_change(&self, thread_id: &str) -> Option<u64> {
+        let model_changes = self
+            .pending_model_set_by_rpc_id
+            .iter()
+            .filter_map(|(&id, change)| (change.thread_id == thread_id).then_some(id));
+        let effort_changes = self
+            .pending_reasoning_effort_config_by_rpc_id
+            .iter()
+            .filter_map(|(&id, (pending_thread_id, _, _))| {
+                (pending_thread_id == thread_id).then_some(id)
+            });
+        model_changes.chain(effort_changes).max()
+    }
+
+    fn is_pending_turn_setting_change(&self, request_id: u64) -> bool {
+        self.pending_model_set_by_rpc_id.contains_key(&request_id)
+            || self
+                .pending_reasoning_effort_config_by_rpc_id
+                .contains_key(&request_id)
+    }
+
+    /// Sends the message that waited for `request_id` (an acknowledged model or effort
+    /// change). It waits again if the chat has another change still in flight.
+    fn send_turn_held_for_setting_change(
+        &mut self,
+        workspace_id: &str,
+        thread_id: &str,
+        request_id: u64,
+    ) {
+        let Some(held) = self.thread_runtime_by_id.get_mut(thread_id).and_then(|rt| {
+            rt.remove_submission_where(|sub| {
+                sub.status == ComposerSubmissionStatus::Sending(request_id)
+            })
+        }) else {
+            return;
+        };
+        // Reuse the client id so the existing optimistic row and retry state survive.
+        self.send_composer_turn_keeping(workspace_id, thread_id, held.message, true);
     }
 
     fn finish_composer_turn(&mut self, request_id: u64, result: Result<&Value, &str>) {
@@ -11389,7 +11426,10 @@ impl AppState {
         result: Result<Value, WsRpcError>,
     ) -> bool {
         if matches!(method, "turn/start" | "command/execute")
-            || (method == "cowork/session/model/set" && result.is_err())
+            || (matches!(
+                method,
+                "cowork/session/model/set" | "cowork/session/config/set"
+            ) && result.is_err())
         {
             self.finish_composer_turn(
                 request_id,
@@ -11436,13 +11476,8 @@ impl AppState {
 
         if method == "cowork/session/model/set"
             && let Some(change) = self.pending_model_set_by_rpc_id.remove(&request_id)
-            && let Some(rt) = self.thread_runtime_by_id.get_mut(&change.thread_id)
-            && let Some(held) = rt.remove_submission_where(|sub| {
-                sub.status == ComposerSubmissionStatus::Sending(request_id)
-            })
         {
-            // Reuse the client id so the existing optimistic row and retry state survive.
-            self.send_composer_turn_keeping(workspace_id, &change.thread_id, held.message, true);
+            self.send_turn_held_for_setting_change(workspace_id, &change.thread_id, request_id);
         }
         if method == "thread/section/upsert"
             && let Some(pending) = self.pending_section_create_by_rpc_id.remove(&request_id)
@@ -11622,9 +11657,13 @@ impl AppState {
             }
             "cowork/session/config/set" => {
                 let target = payload.get("event").unwrap_or(&payload);
-                self.pending_reasoning_effort_config_by_rpc_id
+                let effort_change = self
+                    .pending_reasoning_effort_config_by_rpc_id
                     .remove(&request_id);
                 self.apply_session_config_event(workspace_id, target);
+                if let Some((tid, _, _)) = effort_change {
+                    self.send_turn_held_for_setting_change(workspace_id, &tid, request_id);
+                }
                 if let Some(tid) = self.pending_draft_config_by_rpc_id.remove(&request_id) {
                     self.flush_next_pending_message(workspace_id, &tid);
                 }
@@ -28673,6 +28712,142 @@ mod tests {
             assert_eq!(failed.message.text, "Review this chart");
             assert_eq!(failed.message.attachments, [uploaded("report.md")]);
             assert_eq!(failed.message.references[0].name, "charts");
+            let original_id = failed.message.client_message_id.clone();
+            state.dispatch(Action::Chat(ChatAction::RetryComposerSubmission(
+                "th-1".into(),
+            )));
+            let turns = thread_requests_since(&state, 0, "turn/start");
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0].2["clientMessageId"], json!(original_id));
+        }
+    }
+
+    fn send_during_effort_change() -> (AppState, u64) {
+        let mut state = state_with_high_effort_thread();
+        let request_id = pick_effort(&mut state, ReasoningEffortValue::High);
+        state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some("th-1".into()),
+            text: "Review this chart".into(),
+            attachments: vec![uploaded("report.md")],
+            references: Vec::new(),
+            busy_policy: ThreadBusyPolicy::Steer,
+        }));
+        (state, request_id)
+    }
+
+    #[test]
+    fn effort_change_holds_the_turn_until_the_server_acknowledges_it() {
+        let (mut state, request_id) = send_during_effort_change();
+        assert!(thread_requests_since(&state, 0, "turn/start").is_empty());
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(rt.sending_composer_message());
+        assert_eq!(rt.pending_turn_count, 1);
+        assert_eq!(rt.feed.len(), 1);
+        let message = rt.composer_submission.as_ref().unwrap().message.clone();
+
+        state.apply_ws_response(
+            "ws-1",
+            request_id,
+            "cowork/session/config/set",
+            Ok(openai_effort_config("high")),
+        );
+        let turns = thread_requests_since(&state, 0, "turn/start");
+        assert_eq!(turns.len(), 1);
+        let (id, _, params) = &turns[0];
+        assert_eq!(params["clientMessageId"], json!(message.client_message_id));
+        assert_eq!(params["threadId"], "th-1");
+        assert_eq!(params["input"].as_array().unwrap().len(), 2);
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert_eq!(rt.pending_turn_count, 1);
+        assert_eq!(rt.feed.len(), 1);
+        assert_eq!(
+            rt.composer_submission.as_ref().unwrap().status,
+            ComposerSubmissionStatus::Sending(*id)
+        );
+        assert!(rt.displaced_submissions.is_empty());
+    }
+
+    #[test]
+    fn turn_waits_for_every_model_and_effort_change_in_flight() {
+        for effort_lands_first in [false, true] {
+            let mut state = state_with_high_effort_thread();
+            state.dispatch(Action::Chat(ChatAction::SetThreadModel {
+                thread_id: "th-1".into(),
+                provider: "openai".into(),
+                model: "gpt-5.4".into(),
+                rollback: None,
+            }));
+            let model_request = thread_requests_since(&state, 0, "cowork/session/model/set")[0].0;
+            let effort_request = pick_effort(&mut state, ReasoningEffortValue::High);
+            state.send_composer_turn(
+                "ws-1",
+                "th-1",
+                PendingThreadMessage {
+                    text: "Review this chart".into(),
+                    ..Default::default()
+                },
+            );
+            let acknowledge = |state: &mut AppState, effort: bool| {
+                if effort {
+                    state.apply_ws_response(
+                        "ws-1",
+                        effort_request,
+                        "cowork/session/config/set",
+                        Ok(openai_effort_config("high")),
+                    );
+                } else {
+                    state.apply_ws_response(
+                        "ws-1",
+                        model_request,
+                        "cowork/session/model/set",
+                        Ok(json!({})),
+                    );
+                }
+            };
+
+            // One change has landed; the other is still in flight.
+            acknowledge(&mut state, effort_lands_first);
+            assert!(thread_requests_since(&state, 0, "turn/start").is_empty());
+            assert!(state.thread_runtime_by_id["th-1"].sending_composer_message());
+
+            acknowledge(&mut state, !effort_lands_first);
+            assert_eq!(thread_requests_since(&state, 0, "turn/start").len(), 1);
+            let rt = &state.thread_runtime_by_id["th-1"];
+            assert_eq!(rt.pending_turn_count, 1);
+            assert_eq!(rt.feed.len(), 1);
+        }
+    }
+
+    #[test]
+    fn effort_change_rejection_or_stop_keeps_unsent_text_and_attachments_for_retry() {
+        for cancel in [false, true] {
+            let (mut state, request_id) = send_during_effort_change();
+            let result = if cancel {
+                state.dispatch(Action::Chat(ChatAction::CancelTurn {
+                    thread_id: "th-1".into(),
+                    include_subagents: true,
+                }));
+                assert!(thread_requests_since(&state, 0, "turn/interrupt").is_empty());
+                Ok(openai_effort_config("high"))
+            } else {
+                Err(WsRpcError {
+                    code: -32000,
+                    message: "Agent is busy".into(),
+                    data: None,
+                })
+            };
+            state.apply_ws_response("ws-1", request_id, "cowork/session/config/set", result);
+            assert!(thread_requests_since(&state, 0, "turn/start").is_empty());
+            let rt = &state.thread_runtime_by_id["th-1"];
+            assert_eq!(rt.pending_turn_count, 0);
+            assert!(rt.feed.is_empty());
+            let failed = rt
+                .composer_submission
+                .as_ref()
+                .expect("retryable submission");
+            assert!(matches!(failed.status, ComposerSubmissionStatus::Failed(_)));
+            assert_eq!(failed.message.text, "Review this chart");
+            assert_eq!(failed.message.attachments, [uploaded("report.md")]);
             let original_id = failed.message.client_message_id.clone();
             state.dispatch(Action::Chat(ChatAction::RetryComposerSubmission(
                 "th-1".into(),

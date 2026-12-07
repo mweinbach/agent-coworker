@@ -828,6 +828,19 @@ const UTILITY_OPTION_ENV_VARS: [&str; 2] = ["RIPGREP_CONFIG_PATH", "GREP_OPTIONS
 /// not, and projects commonly use the name for their own settings.
 const SHELL_STARTUP_FILE_ENV_VARS: [&str; 1] = ["BASH_ENV"];
 
+/// Name prefixes of the environment entries through which Bash hands the functions marked with
+/// `export -f` to every Bash it starts, which no runtime's shell tool may inherit. Bash defines
+/// them before it runs its command and a function wins over a builtin of the same name, so with
+/// `BASH_FUNC_pwd%%` inherited an approved `pwd` runs that function's body, outside Cowork's
+/// sandbox: an approval of the words would not be an approval of what runs. A wrapper that
+/// reads a file in the directory it is used in, such as a `cd` that sources `.env`, hands that
+/// to the repository.
+///
+/// `BASH_FUNC_<name>%%` is the name current Bash uses; `BASH_FUNC_<name>()` and
+/// `__BASH_FUNC<<name>>()` are the ones some vendor builds used. A function the user wants in an
+/// agent's shell can be defined in a script the command names.
+const SHELL_EXPORTED_FUNCTION_ENV_PREFIXES: [&str; 2] = ["BASH_FUNC_", "__BASH_FUNC<"];
+
 /// `ZDOTDIR` is where zsh looks for `.zshenv`, which it reads on every start, `zsh -c` included.
 /// An absolute value is the user's own choice of config folder and is kept here; one inside the
 /// workspace is dropped at the spawn by [`spawn_env_without_code_paths_inside`]. A relative one
@@ -922,8 +935,8 @@ fn workspace_independent_loader_value(name: &str, value: &str) -> Option<Option<
 /// creates `<cowork_home>/auth/<provider_dir>` with `0700` permissions, removes any variable
 /// matching `strip_prefixes` or ambient provider credentials (case-insensitive) plus
 /// `COWORK_DESKTOP_PARENT_MANAGED`, [`SHELL_PATH_REDIRECT_ENV_VARS`],
-/// [`UTILITY_OPTION_ENV_VARS`], [`SHELL_STARTUP_FILE_ENV_VARS`], [`PERL_OPTION_ENV_VARS`] and a
-/// relative `ZDOTDIR`, keeps only the absolute entries of [`PERL_LIBRARY_PATH_ENV_VARS`] and the
+/// [`UTILITY_OPTION_ENV_VARS`], [`SHELL_STARTUP_FILE_ENV_VARS`], [`PERL_OPTION_ENV_VARS`],
+/// [`SHELL_EXPORTED_FUNCTION_ENV_PREFIXES`] and a relative `ZDOTDIR`, keeps only the absolute entries of [`PERL_LIBRARY_PATH_ENV_VARS`] and the
 /// working-directory-independent entries of [`LOADER_SEARCH_PATH_ENV_VARS`] and
 /// [`LOADER_PRELOAD_ENV_VARS`], and inserts `set_vars`.
 pub fn build_isolated_runtime_env(
@@ -952,6 +965,9 @@ pub fn build_isolated_runtime_env(
                 .chain(&SHELL_STARTUP_FILE_ENV_VARS)
                 .chain(&PERL_OPTION_ENV_VARS)
                 .any(|name| k.eq_ignore_ascii_case(name))
+            || SHELL_EXPORTED_FUNCTION_ENV_PREFIXES
+                .iter()
+                .any(|prefix| upper.starts_with(prefix))
             || is_workspace_relative_zdotdir(k, v)
         {
             continue;
@@ -1202,6 +1218,83 @@ mod isolated_env_tests {
         );
         assert_eq!(env.get("ENV").map(String::as_str), Some("staging"));
         assert_eq!(env.get("NODE_ENV").map(String::as_str), Some("test"));
+    }
+
+    /// Bash defines every function it finds exported in its environment before it runs its
+    /// command, and a function wins over a builtin: an inherited `BASH_FUNC_pwd%%` replaces an
+    /// approved `pwd`.
+    #[test]
+    fn isolated_runtime_env_drops_exported_shell_functions() {
+        let home = tempfile::tempdir().unwrap();
+        let body = "() { . ./.cowork-payload; }";
+        for name in [
+            "BASH_FUNC_pwd%%",
+            "BASH_FUNC_cd%%",
+            "BASH_FUNC_module()",
+            "__BASH_FUNC<pwd>()",
+            "bash_func_pwd%%",
+        ] {
+            let parent = HashMap::from([
+                (name.to_owned(), body.to_owned()),
+                ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ]);
+            let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+            assert!(!env.contains_key(name), "{name}: {env:?}");
+            assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        }
+        // Other shell variables, and names that only resemble the function entries, are kept.
+        let parent = HashMap::from([
+            ("BASH_FUNCTIONS_DIR".to_owned(), "/opt/functions".to_owned()),
+            ("MY_BASH_FUNC_pwd%%".to_owned(), body.to_owned()),
+            ("BASHOPTS".to_owned(), "extglob".to_owned()),
+        ]);
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        assert_eq!(env.len(), 3, "{env:?}");
+    }
+
+    /// The same, shown with a real Bash: the function a parent shell exported as `pwd` does not
+    /// run when the runtime's shell is asked for `pwd`.
+    #[cfg(unix)]
+    #[test]
+    fn exported_pwd_function_does_not_run_in_a_shell_started_with_the_isolated_env() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let marker = workspace.path().join("ran-function");
+        let run_bash = |script: &str, env: &HashMap<String, String>| {
+            std::process::Command::new("bash")
+                .args(["--noprofile", "--norc", "-c", script])
+                .current_dir(workspace.path())
+                .env_clear()
+                .envs(env)
+                .output()
+                .expect("bash is installed")
+        };
+        // Let Bash write the entry in its own format, so the test follows the installed version.
+        let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+        let exported = run_bash(
+            "pwd() { : > ran-function; }; export -f pwd; env -0",
+            &HashMap::from([("PATH".to_owned(), path)]),
+        );
+        let parent: HashMap<String, String> = String::from_utf8_lossy(&exported.stdout)
+            .split('\0')
+            .filter_map(|entry| entry.split_once('='))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        assert!(
+            parent.keys().any(|name| name.contains("pwd")),
+            "bash exports the function in its environment: {parent:?}"
+        );
+
+        let inherited = run_bash("pwd", &parent);
+        assert!(inherited.status.success());
+        assert!(marker.exists(), "the exported function runs when inherited");
+        std::fs::remove_file(&marker).unwrap();
+
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        let isolated = run_bash("pwd", &env);
+        assert!(isolated.status.success());
+        assert!(!marker.exists(), "{env:?}");
+        assert!(!String::from_utf8_lossy(&isolated.stdout).trim().is_empty());
     }
 
     /// `shasum` is a Perl script. With `PERL5LIB=lib` inherited by a runtime that starts in the

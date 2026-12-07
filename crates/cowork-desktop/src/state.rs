@@ -710,8 +710,11 @@ pub struct ComposerSubmissionState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ComposerSubmissionStatus {
+    /// The request currently advancing a send (thread creation, model selection or the turn).
     Sending(u64),
-    AcceptedSteer { steer_request_id: Option<String> },
+    AcceptedSteer {
+        steer_request_id: Option<String>,
+    },
     Failed(String),
 }
 
@@ -6194,6 +6197,18 @@ impl AppState {
                 thread_id,
                 include_subagents,
             } => {
+                // Stop must also cancel a send waiting for a model change. There is no
+                // server turn to interrupt yet, and a later acknowledgement must not send it.
+                if let Some(ComposerSubmissionStatus::Sending(id)) = self
+                    .thread_runtime_by_id
+                    .get(&thread_id)
+                    .and_then(|rt| rt.composer_submission.as_ref())
+                    .map(|sub| &sub.status)
+                    && self.pending_model_set_by_rpc_id.contains_key(id)
+                {
+                    self.finish_composer_turn(*id, Err("Stopped before sending."));
+                    return;
+                }
                 if let Some(ws_id) = self.workspace_for_thread(&thread_id) {
                     let params = TurnInterruptParams {
                         thread_id,
@@ -7751,7 +7766,16 @@ impl AppState {
         } else {
             None
         };
-        let request_id = if let Some((command_name, command_args)) = slash_command {
+        // The server may execute adjacent requests concurrently. Keep the optimistic
+        // message on screen, but do not start a turn with the previous model.
+        let model_request = self
+            .pending_model_set_by_rpc_id
+            .iter()
+            .filter_map(|(&id, change)| (change.thread_id == thread_id).then_some(id))
+            .max();
+        let request_id = if let Some(id) = model_request {
+            Some(id)
+        } else if let Some((command_name, command_args)) = slash_command {
             let params = CommandExecuteParams {
                 thread_id: thread_id.to_string(),
                 name: command_name,
@@ -7815,7 +7839,7 @@ impl AppState {
         );
     }
 
-    fn finish_composer_turn(&mut self, request_id: u64, result: &Result<Value, WsRpcError>) {
+    fn finish_composer_turn(&mut self, request_id: u64, result: Result<&Value, &str>) {
         let is_request = |sub: &ComposerSubmissionState| {
             sub.status == ComposerSubmissionStatus::Sending(request_id)
         };
@@ -7831,7 +7855,7 @@ impl AppState {
         };
         if let Err(error) = result {
             // A failure stays where it is tracked, keeping send order for the retry banner.
-            submission.status = ComposerSubmissionStatus::Failed(error.message.clone());
+            submission.status = ComposerSubmissionStatus::Failed(error.to_owned());
         }
         let cid = submission.message.client_message_id.clone();
         let text = submission.message.text.clone();
@@ -7849,7 +7873,7 @@ impl AppState {
         } else {
             rt.remove_submission_where(is_request);
             rt.settle_composer_submissions();
-            let replayed = result.as_ref().is_ok_and(|v| v["replayed"] == true);
+            let replayed = result.is_ok_and(|v| v["replayed"] == true);
             if replayed {
                 // An idempotent replay returns a receipt without broadcasting another turn.
                 rt.pending_turn_count = rt.pending_turn_count.saturating_sub(1);
@@ -11363,8 +11387,13 @@ impl AppState {
         method: &str,
         result: Result<Value, WsRpcError>,
     ) -> bool {
-        if matches!(method, "turn/start" | "command/execute") {
-            self.finish_composer_turn(request_id, &result);
+        if matches!(method, "turn/start" | "command/execute")
+            || (method == "cowork/session/model/set" && result.is_err())
+        {
+            self.finish_composer_turn(
+                request_id,
+                result.as_ref().map_err(|err| err.message.as_str()),
+            );
         } else if method == "turn/steer" {
             self.finish_composer_steer(request_id, &result);
         }
@@ -11404,8 +11433,15 @@ impl AppState {
             }
         }
 
-        if method == "cowork/session/model/set" {
-            self.pending_model_set_by_rpc_id.remove(&request_id);
+        if method == "cowork/session/model/set"
+            && let Some(change) = self.pending_model_set_by_rpc_id.remove(&request_id)
+            && let Some(rt) = self.thread_runtime_by_id.get_mut(&change.thread_id)
+            && let Some(held) = rt.remove_submission_where(|sub| {
+                sub.status == ComposerSubmissionStatus::Sending(request_id)
+            })
+        {
+            // Reuse the client id so the existing optimistic row and retry state survive.
+            self.send_composer_turn_keeping(workspace_id, &change.thread_id, held.message, true);
         }
         if method == "thread/section/upsert"
             && let Some(pending) = self.pending_section_create_by_rpc_id.remove(&request_id)
@@ -28525,6 +28561,125 @@ mod tests {
             ..Default::default()
         });
         state
+    }
+
+    fn send_during_model_change() -> (AppState, u64) {
+        let mut state = state_with_high_effort_thread();
+        state.dispatch(Action::Chat(ChatAction::SetThreadModel {
+            thread_id: "th-1".into(),
+            provider: "openai".into(),
+            model: "gpt-5.4".into(),
+            rollback: None,
+        }));
+        let request_id = thread_requests_since(&state, 0, "cowork/session/model/set")[0].0;
+        state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some("th-1".into()),
+            text: "Review this chart".into(),
+            attachments: vec![uploaded("report.md")],
+            references: vec![TurnReference {
+                kind: "plugin".into(),
+                name: "charts".into(),
+            }],
+            busy_policy: ThreadBusyPolicy::Steer,
+        }));
+        (state, request_id)
+    }
+
+    #[test]
+    fn model_change_holds_only_its_own_turn_and_keeps_one_optimistic_message() {
+        let (mut state, request_id) = send_during_model_change();
+        assert!(thread_requests_since(&state, 0, "turn/start").is_empty());
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(rt.sending_composer_message());
+        assert_eq!(rt.pending_turn_count, 1);
+        assert_eq!(rt.feed.len(), 1);
+        let message = rt.composer_submission.as_ref().unwrap().message.clone();
+        state.send_composer_turn(
+            "ws-1",
+            "th-2",
+            PendingThreadMessage {
+                text: "Unrelated chat".into(),
+                ..Default::default()
+            },
+        );
+        let turns = thread_requests_since(&state, 0, "turn/start");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].2["threadId"], "th-2");
+
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".into(),
+            request_id,
+            method: "cowork/session/model/set".into(),
+            result: Ok(json!({})),
+        });
+        let turns = thread_requests_since(&state, 0, "turn/start");
+        assert_eq!(turns.len(), 2);
+        let (id, _, params) = &turns[1];
+        assert_eq!(params["clientMessageId"], json!(message.client_message_id));
+        assert_eq!(params["threadId"], "th-1");
+        assert_eq!(params["references"][0]["name"], "charts");
+        assert_eq!(params["input"].as_array().unwrap().len(), 2);
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert_eq!(rt.pending_turn_count, 1);
+        assert_eq!(rt.feed.len(), 1);
+        assert_eq!(
+            rt.composer_submission.as_ref().unwrap().status,
+            ComposerSubmissionStatus::Sending(*id)
+        );
+        assert!(rt.displaced_submissions.is_empty());
+        state.apply_ws_response(
+            "ws-1",
+            request_id,
+            "cowork/session/model/set",
+            Ok(json!({})),
+        );
+        assert_eq!(thread_requests_since(&state, 0, "turn/start").len(), 2);
+    }
+
+    #[test]
+    fn model_change_rejection_or_stop_keeps_unsent_text_and_attachments_for_retry() {
+        for cancel in [false, true] {
+            let (mut state, request_id) = send_during_model_change();
+            let result = if cancel {
+                state.dispatch(Action::Chat(ChatAction::CancelTurn {
+                    thread_id: "th-1".into(),
+                    include_subagents: true,
+                }));
+                assert!(thread_requests_since(&state, 0, "turn/interrupt").is_empty());
+                Ok(json!({}))
+            } else {
+                Err(WsRpcError {
+                    code: -32000,
+                    message: "Agent is busy".into(),
+                    data: None,
+                })
+            };
+            state.apply_store_event(StoreEvent::WsResponse {
+                workspace_id: "ws-1".into(),
+                request_id,
+                method: "cowork/session/model/set".into(),
+                result,
+            });
+            assert!(thread_requests_since(&state, 0, "turn/start").is_empty());
+            let rt = &state.thread_runtime_by_id["th-1"];
+            assert_eq!(rt.pending_turn_count, 0);
+            assert!(rt.feed.is_empty());
+            let failed = rt
+                .composer_submission
+                .as_ref()
+                .expect("retryable submission");
+            assert!(matches!(failed.status, ComposerSubmissionStatus::Failed(_)));
+            assert_eq!(failed.message.text, "Review this chart");
+            assert_eq!(failed.message.attachments, [uploaded("report.md")]);
+            assert_eq!(failed.message.references[0].name, "charts");
+            let original_id = failed.message.client_message_id.clone();
+            state.dispatch(Action::Chat(ChatAction::RetryComposerSubmission(
+                "th-1".into(),
+            )));
+            let turns = thread_requests_since(&state, 0, "turn/start");
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0].2["clientMessageId"], json!(original_id));
+        }
     }
 
     fn pick_effort(state: &mut AppState, effort: ReasoningEffortValue) -> u64 {

@@ -5286,7 +5286,8 @@ impl AppState {
                 let preferred = self
                     .threads
                     .iter()
-                    .filter(|t| t.workspace_id == id && t.is_standard_chat())
+                    // A moved chat keeps its execution workspace but belongs to its new project.
+                    .filter(|t| t.effective_project_id() == id && t.is_standard_chat())
                     .max_by_key(|t| (prev_tid.as_ref() == Some(&t.id), t.updated_at));
                 match preferred {
                     Some(thread) => NavAction::OpenThread(thread.id.clone()),
@@ -28680,6 +28681,47 @@ mod tests {
             assert_eq!(turns.len(), 1);
             assert_eq!(turns[0].2["clientMessageId"], json!(original_id));
         }
+    }
+
+    #[test]
+    fn selecting_a_project_opens_the_chats_grouped_under_it() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-a", "Alpha", "/tmp/alpha", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-b", "Beta", "/tmp/beta", 2));
+        // Created in Alpha, then moved to Beta: it still runs in Alpha's workspace.
+        state.threads.push(ThreadRecord {
+            id: "moved".to_string(),
+            workspace_id: "ws-a".to_string(),
+            project_id: Some("ws-b".to_string()),
+            updated_at: 9,
+            ..Default::default()
+        });
+        state.threads.push(ThreadRecord {
+            id: "alpha-chat".to_string(),
+            workspace_id: "ws-a".to_string(),
+            updated_at: 1,
+            ..Default::default()
+        });
+        state.dispatch(Action::Navigate(NavAction::OpenThread("moved".to_string())));
+        let active_thread = |state: &AppState| state.nav.current().active_thread_id.clone();
+        assert_eq!(active_thread(&state).as_deref(), Some("moved"));
+
+        // Alpha's header leaves the chat that now sits under Beta.
+        state.dispatch(Action::Navigate(NavAction::SelectWorkspace(
+            "ws-a".to_string(),
+        )));
+        assert_eq!(active_thread(&state).as_deref(), Some("alpha-chat"));
+        assert_eq!(state.active_workspace_id.as_deref(), Some("ws-a"));
+
+        // Beta's header opens the chat listed under it, not an empty composer.
+        state.dispatch(Action::Navigate(NavAction::SelectWorkspace(
+            "ws-b".to_string(),
+        )));
+        assert_eq!(active_thread(&state).as_deref(), Some("moved"));
     }
 
     fn pick_effort(state: &mut AppState, effort: ReasoningEffortValue) -> u64 {

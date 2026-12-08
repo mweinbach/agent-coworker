@@ -8,6 +8,7 @@ const bunVersionPath = new URL("../.bun-version", import.meta.url);
 const setupBunActionPath = new URL("../.github/actions/setup-bun/action.yml", import.meta.url);
 const workflow = readFileSync(workflowPath, "utf8");
 const rootPackage = JSON.parse(readFileSync(rootPackagePath, "utf8")) as {
+  packageManager: string;
   scripts?: Record<string, string>;
 };
 const setupBunAction = readFileSync(setupBunActionPath, "utf8");
@@ -28,7 +29,7 @@ const { jobs } = Bun.YAML.parse(workflow) as {
 };
 
 describe("main CI workflow", () => {
-  test("pins Bun version via .bun-version file", () => {
+  test("pins setup-bun to the stable version declared in package.json", () => {
     expect(workflow).toContain("uses: ./.github/actions/setup-bun");
     expect(setupBunAction).toContain("- name: Setup Bun");
     // The third-party setup action must stay pinned to an immutable commit SHA
@@ -36,7 +37,8 @@ describe("main CI workflow", () => {
     expect(setupBunAction).toMatch(/uses: oven-sh\/setup-bun@[0-9a-f]{40}\b/);
     expect(setupBunAction).not.toMatch(/uses: oven-sh\/setup-bun@v\d/);
     expect(setupBunAction).toContain('bun-version-file: ".bun-version"');
-    expect(bunVersion).toBe("canary");
+    expect(bunVersion).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(rootPackage.packageManager).toBe(`bun@${bunVersion}`);
   });
 
   test("caches dependencies", () => {
@@ -94,7 +96,7 @@ describe("main CI workflow", () => {
     expect(workflow).toContain("- name: Unit tests");
     // Keep the workflow on the project runner. Windows/Linux retain the direct
     // single-process serial run; the runner adds per-file isolation on Darwin
-    // because Bun canary otherwise leaks mock.module registrations between
+    // because Bun otherwise leaks mock.module registrations between
     // unrelated desktop files. Do not add parallelism or sharding without
     // re-validating the complete suite.
     expect(workflow).toMatch(/- name: Unit tests\s*\n\s*run: bun run test\n/);

@@ -13,7 +13,8 @@ use serde_json::Value;
 
 use crate::actions::{Action, SettingsAction, ShellAction};
 use crate::state::{
-    AppState, ProviderModelSummary, ProviderStatusSummary, ProviderSummary, WorkspaceRecord,
+    AppState, ProviderModelSummary, ProviderStatusSummary, ProviderSummary, ServerLifecycleState,
+    WorkspaceRecord,
 };
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
@@ -24,14 +25,15 @@ use crate::views::base::{
 use crate::views::settings::icons;
 use crate::views::settings::manage_models_dialog;
 use crate::views::settings::primitives::{
-    ConfirmDialogSpec, EntityIconSize, Section, confirm_dialog, entity_icon,
-    find_management_target, management_targets, settings_page, theme_memo_sig,
+    ConfirmDialogSpec, EntityIconSize, Section, confirm_dialog, entity_icon, settings_page,
+    theme_memo_sig,
 };
 use crate::views::settings::providers_utils::{
     extract_rate_limit_hint, format_auth_method_label, model_display_name, provider_status_badge,
     sort_and_filter_provider_refs, uses_client_login,
 };
 use crate::views::settings::shell::PageContent;
+use crate::ws::WsConnectionState;
 
 fn disclosure_chevron(open: bool, size: f32, motion: rune::Spring) -> El {
     crate::views::disclosure_chevron(&icons::CHEVRON_RIGHT, open, size, motion)
@@ -358,6 +360,7 @@ fn managed_runtime_section(
                 .flex_wrap()
                 .child(
                     secondary_button("Check runtime")
+                        .disabled(!s.is_workspace_ws_connected(ws_id))
                         .icon(&icons::REFRESH_CCW)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
@@ -370,6 +373,7 @@ fn managed_runtime_section(
                 )
                 .child(
                     secondary_button("Download / update runtime")
+                        .disabled(!s.is_workspace_ws_connected(ws_id))
                         .icon(&icons::DOWNLOAD)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
@@ -398,7 +402,7 @@ fn lmstudio_section(
         .and_then(|w| w.defaults.get("lmStudioEnabled"))
         .and_then(Value::as_bool)
         .unwrap_or(summary.configured);
-    let can_mutate = active_ws.is_some();
+    let can_mutate = active_ws.is_some_and(|ws| s.is_workspace_ws_connected(&ws.id));
 
     let mut col_el = col()
         .w_full()
@@ -720,7 +724,7 @@ fn expanded_provider_body(
     t: &ThemeTokens,
 ) -> El {
     let active_ws_id = active_ws.map(|w| w.id.as_str());
-    let can_mutate = active_ws_id.is_some();
+    let can_mutate = active_ws_id.is_some_and(|id| s.is_workspace_ws_connected(id));
     let auth_methods = resolved_auth_methods(s, &summary.id);
     let plain_api_methods: Vec<&cowork_config::ProviderAuthMethod> = auth_methods
         .iter()
@@ -888,6 +892,7 @@ fn expanded_provider_body(
             if active_method.id == "api_key"
                 && saved_mask.is_none()
                 && key_empty
+                && can_mutate
                 && let Some(ws) = active_ws
                 && let Some(control) = super::provider_checks::reuse(s, ws, &summary.id, k, t)
             {
@@ -1335,11 +1340,70 @@ fn provider_card(
         .child(expanded_provider_body(s, summary, status, active_ws, k, t))
 }
 
+/// Shared by onboarding and Models. The socket, not a previous RPC error, owns availability.
+pub(crate) fn provider_notice(s: &AppState, id: &str, k: &Kit, t: &ThemeTokens) -> Option<El> {
+    let runtime = s.workspace_runtime_by_id.get(id);
+    let socket = s.workspace_socket_by_id.get(id);
+    let server = runtime.map(|rt| &rt.server_state);
+    let workspace_id = id.to_owned();
+    let banner = if s.is_workspace_ws_connected(id) {
+        let (method, error) = runtime?.provider_errors.first_key_value()?;
+        let method = method.clone();
+        Banner::new(Tone::Danger, error.as_str()).trailing(
+            ghost_button("Dismiss")
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    if let Some(rt) = s.workspace_runtime_by_id.get_mut(&workspace_id) {
+                        rt.provider_errors.remove(&method);
+                    }
+                })
+                .build(k),
+        )
+    } else if s.pending_workspace_server_starts.contains(id)
+        || matches!(server, Some(ServerLifecycleState::Starting { .. }))
+        || socket.is_some_and(WsConnectionState::is_connecting_or_reconnecting)
+    {
+        let message = if matches!(socket, Some(WsConnectionState::Reconnecting { .. })) {
+            "Reconnecting to the workspace…"
+        } else {
+            "Connecting to the workspace…"
+        };
+        Banner::new(Tone::Neutral, message)
+    } else {
+        let reason = match (server, socket) {
+            (Some(ServerLifecycleState::Failed { message }), _) => Some(message),
+            (
+                _,
+                Some(
+                    WsConnectionState::Failed { reason } | WsConnectionState::Exhausted { reason },
+                ),
+            ) => Some(reason),
+            _ => None,
+        };
+        let mut banner = Banner::new(Tone::Warning, "Couldn’t connect to the workspace.");
+        if let Some(reason) = reason.filter(|r| !r.trim().is_empty()) {
+            banner = banner.detail(reason);
+        }
+        banner.trailing(
+            secondary_button("Retry")
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
+                        workspace_id: workspace_id.clone(),
+                    }));
+                })
+                .build(k)
+                .key("provider-retry"),
+        )
+    };
+    Some(banner.build(k, t).key("provider-notice"))
+}
+
 /// Renders the Models & Providers settings page.
 pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
-    let targets = management_targets(s);
-    let active_ws_id = find_management_target(s, &targets, s.resolve_management_workspace_id())
-        .map(|entry| entry.id.as_str());
+    // The grouped Chats label can represent several servers. Use the active one for RPCs.
+    let active_ws_id = s.resolve_management_workspace_id();
+    let connected_ws_id = active_ws_id.filter(|id| s.is_workspace_ws_connected(id));
     let active_ws: Option<&WorkspaceRecord> =
         active_ws_id.and_then(|id| s.workspaces.iter().find(|w| w.id == id));
     let statuses: &[ProviderStatusSummary] = active_ws_id
@@ -1394,7 +1458,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     }
 
     let mut header_actions = Vec::new();
-    if let Some(ws_id) = active_ws_id {
+    if let Some(ws_id) = connected_ws_id {
         let ws_refresh = ws_id.to_string();
         header_actions.push(
             secondary_button("Refresh status")
@@ -1432,8 +1496,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .build(k, t),
         );
     }
-    if let Some(err) = s.settings_mutation_error.as_deref() {
-        blocks.push(Banner::new(Tone::Danger, err).build(k, t));
+    if let Some(notice) = active_ws_id.and_then(|id| provider_notice(s, id, k, t)) {
+        blocks.push(notice);
     }
 
     let search_bar = row()
@@ -1590,10 +1654,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             .build(k, &mut overlays);
     }
 
-    manage_models_dialog::push_overlay(s, active_ws_id, raw_catalog, k, t, &mut overlays);
+    manage_models_dialog::push_overlay(s, connected_ws_id, raw_catalog, k, t, &mut overlays);
 
     if let Some(logout_id) = s.settings_ui.provider_logout_confirm_id.as_deref() {
-        let ws_logout = active_ws_id.map(str::to_owned);
+        let ws_logout = connected_ws_id.map(str::to_owned);
         confirm_dialog(
             ConfirmDialogSpec {
                 key: "provider-logout-confirm",

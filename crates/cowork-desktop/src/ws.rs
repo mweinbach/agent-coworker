@@ -82,6 +82,11 @@ pub struct WsRpcError {
     pub data: Option<Value>,
 }
 
+impl WsRpcError {
+    /// Desktop transport failure. The server reserves -32001 for overload.
+    pub(crate) const DISCONNECTED: i64 = -32099;
+}
+
 impl std::fmt::Display for WsRpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "JSON-RPC error {}: {}", self.code, self.message)
@@ -426,7 +431,7 @@ fn fail_disconnected_request(
             request_id,
             method,
             result: Err(WsRpcError {
-                code: -32001,
+                code: WsRpcError::DISCONNECTED,
                 message: "WebSocket not connected".to_string(),
                 data: None,
             }),
@@ -1270,7 +1275,7 @@ fn requeue_or_fail_pending(
                     request_id: item.request_id,
                     method: item.method,
                     result: Err(WsRpcError {
-                        code: -32001,
+                        code: WsRpcError::DISCONNECTED,
                         message: reason.to_string(),
                         data: None,
                     }),
@@ -1333,7 +1338,7 @@ fn drain_queued_errors(
                 request_id: req.request_id,
                 method: req.method,
                 result: Err(WsRpcError {
-                    code: -32001,
+                    code: WsRpcError::DISCONNECTED,
                     message: reason.to_string(),
                     data: None,
                 }),

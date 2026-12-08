@@ -26,7 +26,8 @@ use crate::views::base::{
 use crate::views::settings::icons as settings_icons;
 use crate::views::settings::primitives::{EntityIconSize, entity_icon};
 use crate::views::settings::providers::{
-    client_sign_in_row, fallback_providers, is_provider_connected, resolved_auth_methods,
+    client_sign_in_row, fallback_providers, is_provider_connected, provider_notice,
+    resolved_auth_methods,
 };
 use crate::views::settings::providers_utils::sort_and_filter_providers;
 use crate::views::settings::providers_utils::uses_client_login;
@@ -803,6 +804,9 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
     ));
 
     let mut list_col = col().w_full().gap(layout::SPACE_SM).pr(2.0).pb(2.0);
+    if let Some(notice) = active_ws_id.and_then(|id| provider_notice(s, id, k, t)) {
+        list_col = list_col.child(notice);
+    }
     for prov in sorted {
         let status = statuses.iter().find(|st| st.provider == prov.id);
         let connected = is_provider_connected(prov, status, active_ws);
@@ -930,7 +934,8 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
         ))
         .child(scroll_list);
 
-    let can_continue = connected_count > 0;
+    let can_continue =
+        connected_count > 0 && active_ws_id.is_some_and(|id| s.is_workspace_ws_connected(id));
     let footer = step_footer(
         back_button(1, k),
         primary_button("Continue")
@@ -979,6 +984,7 @@ fn build_expanded_provider_controls(
         );
     };
 
+    let connected = s.is_workspace_ws_connected(ws_id);
     if prov.id == "lmstudio" {
         let lm_enabled = active_ws
             .and_then(|w| w.defaults.get("lmStudioEnabled"))
@@ -1003,6 +1009,7 @@ fn build_expanded_provider_controls(
                     .center_y()
                     .child(
                         secondary_button(if lm_enabled { "Disable" } else { "Connect" })
+                        .disabled(!connected)
                             .on_press(move |s: &mut AppState| {
                                 s.dispatch(Action::Settings(SettingsAction::SetLmStudioEnabled {
                                     workspace_id: ws_toggle.clone(),
@@ -1013,6 +1020,7 @@ fn build_expanded_provider_controls(
                     )
                     .child(
                         secondary_button("Check server")
+                        .disabled(!connected)
                             .on_press(move |s: &mut AppState| {
                                 s.dispatch(Action::Settings(SettingsAction::CheckLmStudioStatus {
                                     workspace_id: ws_check.clone(),
@@ -1023,6 +1031,7 @@ fn build_expanded_provider_controls(
                     )
                     .child(
                         ghost_button("Start server")
+                        .disabled(!connected)
                             .on_press(move |s: &mut AppState| {
                                 s.dispatch(Action::Settings(SettingsAction::StartLmStudio {
                                     workspace_id: ws_start.clone(),
@@ -1138,7 +1147,7 @@ fn build_expanded_provider_controls(
                     .child(reveal_btn)
                     .child(
                         secondary_button("Save")
-                            .disabled(key_empty)
+                            .disabled(!connected || key_empty)
                             .on_press(move |s: &mut AppState| {
                                 let val = s.shell_ui.onboarding_api_key_edit.text.trim().to_owned();
                                 if !val.is_empty() {
@@ -1181,6 +1190,7 @@ fn build_expanded_provider_controls(
             .center_y()
             .child(
                 secondary_button("Sign in")
+                    .disabled(!connected)
                     .on_press(move |s: &mut AppState| {
                         s.dispatch(Action::Settings(SettingsAction::StartProviderAuth {
                             workspace_id: ws_oauth.clone(),
@@ -1202,7 +1212,7 @@ fn build_expanded_provider_controls(
                 )
                 .child(
                     secondary_button("Submit")
-                        .disabled(code_empty)
+                        .disabled(!connected || code_empty)
                         .on_press(move |s: &mut AppState| {
                             let code = s.shell_ui.onboarding_oauth_code_edit.text.trim().to_owned();
                             if !code.is_empty() {
@@ -1830,6 +1840,8 @@ mod tests {
         let mut s = base_state(dark);
         s.workspaces.push(sample_workspace());
         s.active_workspace_id = Some("ws-demo".into());
+        s.workspace_socket_by_id
+            .insert("ws-demo".into(), crate::ws::WsConnectionState::Connected);
         s.workspace_runtime_by_id.insert(
             "ws-demo".into(),
             WorkspaceRuntime {
@@ -1888,6 +1900,64 @@ mod tests {
     }
 
     #[test]
+    fn models_retries_the_active_chat_and_clears_the_notice_after_reconnecting() {
+        use crate::actions::NativeCommand;
+        use crate::ws::WsConnectionState;
+
+        let mut s = populated_state(false);
+        s.workspaces[0].one_off_chat = true;
+        let mut older = sample_workspace();
+        older.id = "older".into();
+        older.one_off_chat = true;
+        s.workspaces.insert(0, older);
+        s.settings_mutation_error = Some("WebSocket not connected".into());
+        s.workspace_runtime_by_id
+            .entry("older".into())
+            .or_default()
+            .provider_errors
+            .insert(
+                "cowork/provider/catalog/read".into(),
+                "Unrelated failure".into(),
+            );
+        s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+            SettingsPageId::Models,
+        ))));
+        let mut rt = Runtime::new(s, test_shell_root, SNAP_VIEWPORT, Env::new(false, 1.0));
+        let frame = |rt: &mut Runtime<AppState>| {
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+        };
+        frame(&mut rt);
+        assert!(rt.presented("provider-notice").is_none());
+        let socket = |rt: &mut Runtime<AppState>, state| {
+            rt.update(|s, _| {
+                s.apply_store_event(StoreEvent::WsStateChanged {
+                    workspace_id: "ws-demo".into(),
+                    epoch: 2,
+                    state,
+                })
+            });
+            frame(rt);
+        };
+        socket(
+            &mut rt,
+            WsConnectionState::Exhausted {
+                reason: "Connection timed out".into(),
+            },
+        );
+        assert!(rt.presented("provider-notice").is_some());
+        click_key(&mut rt, "provider-retry");
+        assert!(rt.state.services.emitted_native_commands.iter().any(|command| matches!(
+            command, NativeCommand::StartWorkspaceServer {workspace_id, ..} if workspace_id == "ws-demo"
+        )));
+        assert!(rt.presented("provider-retry").is_none());
+        assert!(rt.presented("provider-notice").is_some());
+        socket(&mut rt, WsConnectionState::Connected);
+        assert!(rt.presented("provider-notice").is_none());
+    }
+
+    #[test]
     fn guided_onboarding_five_step_flow_skip_dialog_and_restart() {
         let s = base_state(false);
 
@@ -1917,6 +1987,8 @@ mod tests {
         rt.update(|st, _| {
             st.workspaces.push(sample_workspace());
             st.active_workspace_id = Some("ws-demo".into());
+            st.workspace_socket_by_id
+                .insert("ws-demo".into(), crate::ws::WsConnectionState::Connected);
             st.workspace_runtime_by_id.insert(
                 "ws-demo".into(),
                 WorkspaceRuntime {

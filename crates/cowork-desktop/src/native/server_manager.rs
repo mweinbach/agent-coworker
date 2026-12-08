@@ -725,13 +725,17 @@ impl ServerManager {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
-                    return Ok(StartedWorkspaceServer {
+                    // The process can outlive its desktop socket. A retry must deliver the
+                    // listening event even when we don't need to spawn another process.
+                    let started = StartedWorkspaceServer {
                         workspace_id: opts.workspace_id.clone(),
                         ws_url: existing.ws_url.clone(),
                         port: existing.port,
                         browser_access_token: existing.browser_access_token.clone(),
                         mobile_h3,
-                    });
+                    };
+                    self.emit_listening(&started);
+                    return Ok(started);
                 }
 
                 existing.suppressed_exit.store(true, Ordering::Release);
@@ -1013,22 +1017,25 @@ impl ServerManager {
             })),
         );
 
-        self.emit(StoreEvent::ServerListening {
-            workspace_id: opts.workspace_id.clone(),
-            ws_url: authed_ws_url.clone(),
-            port,
-            browser_access_token: token.clone(),
-        });
-
-        self.spawn_exit_watcher(opts.workspace_id.clone(), child, kill_rx, handle);
-
-        Ok(StartedWorkspaceServer {
+        let started = StartedWorkspaceServer {
             workspace_id: opts.workspace_id.clone(),
             ws_url: authed_ws_url,
             port,
             browser_access_token: token,
             mobile_h3: mobile_h3_val,
-        })
+        };
+        self.emit_listening(&started);
+        self.spawn_exit_watcher(opts.workspace_id.clone(), child, kill_rx, handle);
+        Ok(started)
+    }
+
+    fn emit_listening(&self, server: &StartedWorkspaceServer) {
+        self.emit(StoreEvent::ServerListening {
+            workspace_id: server.workspace_id.clone(),
+            ws_url: server.ws_url.clone(),
+            port: server.port,
+            browser_access_token: server.browser_access_token.clone(),
+        });
     }
 
     async fn wait_for_server_listening(
@@ -2867,6 +2874,34 @@ mod tests {
             .expect("B's startup ends")
             .expect_err("B's startup is cancelled");
         assert!(err_b.contains("cancelled"), "{err_b}");
+    }
+
+    #[tokio::test]
+    async fn workspace_server_reuse_announces_the_existing_listener_for_reconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = cowork_config::canonicalize_sync(tmp.path());
+        let mut manager = startup_test_manager(&path);
+        let (tx, rx) = std::sync::mpsc::channel();
+        manager.emit_event = Some(Arc::new(move |event| tx.send(event).unwrap()));
+        let _process = manager.insert_test_server_process("ws", path.clone(), None, true);
+        let started = manager
+            .start_workspace_server(StartWorkspaceServerOptions {
+                workspace_id: "ws".into(),
+                workspace_path: path,
+                yolo: false,
+                force_restart: false,
+                mobile_h3: None,
+                rotate_mobile_h3_tls: false,
+                feature_flags: WorkspaceServerFeatureFlags::default(),
+                privacy_telemetry: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(StoreEvent::ServerListening {
+            workspace_id, port, ws_url, browser_access_token,
+        }) if workspace_id == "ws" && port == started.port && ws_url == started.ws_url
+            && browser_access_token == started.browser_access_token));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -437,6 +437,12 @@ pub struct WorkspaceRuntime {
     pub config: Option<Value>,
     pub control_session_config: Option<Value>,
     pub provider_statuses: Vec<ProviderStatusSummary>,
+    /// A refresh requested during startup is folded into the initialization reads.
+    #[serde(skip)]
+    pub(crate) refresh_providers_on_connect: bool,
+    /// Scope errors to the workspace and operation so background reads cannot mask a failed save.
+    #[serde(skip)]
+    pub(crate) provider_errors: std::collections::BTreeMap<String, String>,
     pub mcp_servers: Vec<McpServerSummary>,
     pub mcp_servers_loaded: bool,
     pub plugins: Vec<PluginSummary>,
@@ -3079,13 +3085,14 @@ impl AppState {
     /// no workspaces would leave every connect control disabled. Provision the quick-chat
     /// workspace (shown as "Chats") so keys and OAuth can be saved right away.
     fn ensure_provider_management_workspace(&mut self) {
-        if self.scene_mode
-            || self.window_mode != WindowMode::Main
-            || self.workspaces.iter().any(|w| !w.archived)
-        {
+        if self.scene_mode || self.window_mode != WindowMode::Main {
             return;
         }
-        self.ensure_or_create_quick_chat_workspace();
+        if let Some(id) = self.resolve_management_workspace_id().map(str::to_owned) {
+            self.ensure_workspace_server_started(&id);
+        } else {
+            self.ensure_or_create_quick_chat_workspace();
+        }
     }
 
     fn apply_session_config_event(&mut self, workspace_id: &str, evt: &Value) {
@@ -3515,6 +3522,12 @@ impl AppState {
 
     /// Emits a `NativeCommand` to the attached native worker (or test buffer).
     pub fn send_native(&mut self, cmd: NativeCommand) {
+        // New workspaces and restored sessions also start servers directly. Track them before
+        // ServerStarting arrives so opening Models cannot race a second start.
+        if let NativeCommand::StartWorkspaceServer { workspace_id, .. } = &cmd {
+            self.pending_workspace_server_starts
+                .insert(workspace_id.clone());
+        }
         if let Some(ref tx) = self.services.native_tx {
             let _ = tx.send(cmd);
         } else {
@@ -6441,10 +6454,23 @@ impl AppState {
                     .workspace_runtime_by_id
                     .entry(workspace_id.clone())
                     .or_default();
+                // A start can reuse a live server. Leave a healthy socket to that instance alone.
+                if matches!(&rt.server_state, ServerLifecycleState::Running { ws_url: url, .. } if url == &ws_url)
+                    && self
+                        .workspace_socket_by_id
+                        .get(&workspace_id)
+                        .is_some_and(|state| {
+                            state.is_connected() || state.is_connecting_or_reconnecting()
+                        })
+                {
+                    return false;
+                }
                 rt.server_state = ServerLifecycleState::Running {
                     ws_url: ws_url.clone(),
                     port,
                 };
+                self.workspace_socket_by_id
+                    .insert(workspace_id.clone(), WsConnectionState::Connecting);
                 self.send_ws(WsCommand::ConnectWorkspace {
                     workspace_id,
                     ws_url,
@@ -6468,6 +6494,8 @@ impl AppState {
                 rt.server_state = ServerLifecycleState::Failed {
                     message: message.unwrap_or_else(|| format!("Server exited ({code:?})")),
                 };
+                self.workspace_socket_by_id
+                    .insert(workspace_id.clone(), WsConnectionState::Disconnected);
                 self.send_ws(WsCommand::DisconnectWorkspace { workspace_id });
             }
             StoreEvent::WsStateChanged {
@@ -6976,21 +7004,16 @@ impl AppState {
     }
 
     fn ensure_workspace_server_started(&mut self, workspace_id: &str) {
-        if self.is_workspace_ws_connected(workspace_id)
-            || self.pending_workspace_server_starts.contains(workspace_id)
-        {
-            return;
-        }
-        let needs_start = self
-            .workspace_runtime_by_id
+        if self
+            .workspace_socket_by_id
             .get(workspace_id)
-            .is_none_or(|rt| {
-                matches!(
-                    rt.server_state,
-                    ServerLifecycleState::Stopped | ServerLifecycleState::Failed { .. }
-                )
-            });
-        if !needs_start {
+            .is_some_and(|state| state.is_connected() || state.is_connecting_or_reconnecting())
+            || self.pending_workspace_server_starts.contains(workspace_id)
+            || self
+                .workspace_runtime_by_id
+                .get(workspace_id)
+                .is_some_and(|rt| matches!(rt.server_state, ServerLifecycleState::Starting { .. }))
+        {
             return;
         }
         let Some(ws) = self
@@ -7002,8 +7025,6 @@ impl AppState {
         };
         let path = ws.path.clone();
         let yolo = ws.yolo;
-        self.pending_workspace_server_starts
-            .insert(workspace_id.to_string());
         self.send_native(NativeCommand::StartWorkspaceServer {
             workspace_id: workspace_id.to_string(),
             path,
@@ -10365,6 +10386,37 @@ impl AppState {
         ids
     }
 
+    fn request_provider_catalog(&mut self, workspace_id: &str, refresh: bool) {
+        let cwd = self.workspace_path(workspace_id);
+        let catalog_params = ProviderCatalogReadParams {
+            cwd: cwd.clone(),
+            refresh: Some(refresh),
+        };
+        let _ = self.send_ws_typed(
+            workspace_id,
+            "cowork/provider/catalog/read",
+            &catalog_params,
+            true,
+        );
+        let status_params = ProviderStatusRefreshParams {
+            cwd: cwd.clone(),
+            refresh_bedrock_discovery: Some(false),
+        };
+        let _ = self.send_ws_typed(
+            workspace_id,
+            "cowork/provider/status/refresh",
+            &status_params,
+            true,
+        );
+        let auth_methods_params = ProviderAuthMethodsReadParams { cwd };
+        let _ = self.send_ws_typed(
+            workspace_id,
+            "cowork/provider/authMethods/read",
+            &auth_methods_params,
+            true,
+        );
+    }
+
     fn reduce_settings(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::UpdateDesktopSettings(settings) => {
@@ -10401,34 +10453,19 @@ impl AppState {
                 }
             }
             SettingsAction::RefreshProviderCatalog { workspace_id } => {
-                let cwd = self.workspace_path(&workspace_id);
-                let params = ProviderCatalogReadParams {
-                    cwd: cwd.clone(),
-                    refresh: Some(true),
-                };
-                let _ = self.send_ws_typed(
-                    &workspace_id,
-                    "cowork/provider/catalog/read",
-                    &params,
-                    true,
-                );
-                let auth_params = ProviderAuthMethodsReadParams { cwd: cwd.clone() };
-                let _ = self.send_ws_typed(
-                    &workspace_id,
-                    "cowork/provider/authMethods/read",
-                    &auth_params,
-                    true,
-                );
-                let status_params = ProviderStatusRefreshParams {
-                    cwd,
-                    refresh_bedrock_discovery: Some(false),
-                };
-                let _ = self.send_ws_typed(
-                    &workspace_id,
-                    "cowork/provider/status/refresh",
-                    &status_params,
-                    true,
-                );
+                if self.is_workspace_ws_connected(&workspace_id) {
+                    self.request_provider_catalog(&workspace_id, true);
+                } else if self
+                    .workspaces
+                    .iter()
+                    .any(|ws| ws.id == workspace_id && !ws.archived)
+                {
+                    self.workspace_runtime_by_id
+                        .entry(workspace_id.clone())
+                        .or_default()
+                        .refresh_providers_on_connect = true;
+                    self.ensure_workspace_server_started(&workspace_id);
+                }
             }
             SettingsAction::SetProviderApiKey {
                 workspace_id,
@@ -10548,7 +10585,11 @@ impl AppState {
                             "provider": provider,
                             "message": message.clone(),
                         }));
-                        self.settings_mutation_error = Some(message);
+                        self.workspace_runtime_by_id
+                            .entry(workspace_id)
+                            .or_default()
+                            .provider_errors
+                            .insert("cowork/provider/auth/setConfig".into(), message);
                         return;
                     }
                 };
@@ -12489,6 +12530,7 @@ impl AppState {
         rt.reconnect_attempt = 0;
         rt.last_error = None;
         rt.capabilities = serde_json::to_value(result.capabilities).ok();
+        let refresh_providers = std::mem::take(&mut rt.refresh_providers_on_connect);
 
         let cwd = self.workspace_path(workspace_id);
         self.flush_pending_workspace_defaults(workspace_id, true);
@@ -12530,33 +12572,7 @@ impl AppState {
             );
         }
 
-        let catalog_params = ProviderCatalogReadParams {
-            cwd: cwd.clone(),
-            refresh: Some(false),
-        };
-        let _ = self.send_ws_typed(
-            workspace_id,
-            "cowork/provider/catalog/read",
-            &catalog_params,
-            true,
-        );
-        let status_params = ProviderStatusRefreshParams {
-            cwd: cwd.clone(),
-            refresh_bedrock_discovery: Some(false),
-        };
-        let _ = self.send_ws_typed(
-            workspace_id,
-            "cowork/provider/status/refresh",
-            &status_params,
-            true,
-        );
-        let auth_methods_params = ProviderAuthMethodsReadParams { cwd: cwd.clone() };
-        let _ = self.send_ws_typed(
-            workspace_id,
-            "cowork/provider/authMethods/read",
-            &auth_methods_params,
-            true,
-        );
+        self.request_provider_catalog(workspace_id, refresh_providers);
         let connectors_params = ConnectorsOpenAiNativeListParams { cwd: cwd.clone() };
         let _ = self.send_ws_typed(
             workspace_id,
@@ -14219,6 +14235,24 @@ impl AppState {
             return true;
         }
 
+        if method.starts_with("cowork/provider/") {
+            let errors = &mut self
+                .workspace_runtime_by_id
+                .entry(workspace_id.to_owned())
+                .or_default()
+                .provider_errors;
+            let event = payload.get("event").unwrap_or(&payload);
+            if event.get("ok").and_then(Value::as_bool) == Some(false) {
+                let message = event
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Provider request failed. Try again.");
+                errors.insert(method.to_owned(), message.to_owned());
+            } else {
+                errors.remove(method);
+            }
+        }
+
         if method == "cowork/memory/upsert"
             && let Some(pending) = self
                 .pending_memory_upsert_rpc
@@ -14468,11 +14502,7 @@ impl AppState {
             | "cowork/provider/auth/setConfig" => {
                 let evt = payload.get("event").unwrap_or(&payload);
                 self.last_auth_result = Some(evt.clone());
-                if evt.get("ok").and_then(Value::as_bool) == Some(false)
-                    && let Some(msg) = evt.get("message").and_then(Value::as_str)
-                {
-                    self.settings_mutation_error = Some(msg.to_string());
-                } else {
+                if evt.get("ok").and_then(Value::as_bool) != Some(false) {
                     if method == "cowork/provider/auth/callback" {
                         let done_provider = evt.get("provider").and_then(Value::as_str);
                         let matches_active = self.last_auth_challenge.as_ref().is_some_and(|ch| {
@@ -14492,11 +14522,7 @@ impl AppState {
             "cowork/provider/auth/logout" => {
                 let evt = payload.get("event").unwrap_or(&payload);
                 self.last_auth_result = Some(evt.clone());
-                if evt.get("ok").and_then(Value::as_bool) == Some(false) {
-                    if let Some(msg) = evt.get("message").and_then(Value::as_str) {
-                        self.settings_mutation_error = Some(msg.to_string());
-                    }
-                } else {
+                if evt.get("ok").and_then(Value::as_bool) != Some(false) {
                     // The server dropped the provider's models and config refs; drop the ones this
                     // client owns too, so no draft or default keeps aiming new chats at it.
                     if let Some(provider) = evt.get("provider").and_then(Value::as_str)
@@ -15436,13 +15462,36 @@ impl AppState {
                 modal.error = Some(err.message.clone());
             }
         }
-        if method.starts_with("cowork/") && !method.starts_with("cowork/workspace/document/") {
-            self.settings_mutation_error = Some(err.message.clone());
-        }
         let rt = self
             .workspace_runtime_by_id
             .entry(workspace_id.to_string())
             .or_default();
+        if method.starts_with("cowork/provider/") {
+            match (err.code, method) {
+                // The live connection notice covers offline reads. Initialization reloads them.
+                (
+                    WsRpcError::DISCONNECTED,
+                    "cowork/provider/catalog/read"
+                    | "cowork/provider/status/refresh"
+                    | "cowork/provider/authMethods/read",
+                ) => {}
+                (WsRpcError::DISCONNECTED, _) => {
+                    let message = if method.ends_with("/status") {
+                        "The workspace disconnected. Try checking the status again."
+                    } else {
+                        "The workspace disconnected. Check whether your change was saved before trying again."
+                    };
+                    rt.provider_errors.insert(method.to_owned(), message.into());
+                }
+                _ => {
+                    rt.provider_errors
+                        .insert(method.to_owned(), err.message.clone());
+                }
+            }
+        } else if method.starts_with("cowork/") && !method.starts_with("cowork/workspace/document/")
+        {
+            self.settings_mutation_error = Some(err.message.clone());
+        }
         rt.last_error = Some(err.message);
     }
 
@@ -22360,6 +22409,152 @@ mod tests {
     }
 
     #[test]
+    fn models_refresh_waits_for_initialization_and_coalesces_during_startup() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws", "Demo", "/tmp/demo", 1));
+        state.active_workspace_id = Some("ws".into());
+        state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+            SettingsPageId::Models,
+        ))));
+        let refresh = |state: &mut AppState| {
+            state.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
+                workspace_id: "ws".into(),
+            }))
+        };
+        refresh(&mut state);
+        refresh(&mut state);
+        let starts = state.services.emitted_native_commands.iter().filter(|cmd| {
+            matches!(cmd, NativeCommand::StartWorkspaceServer { workspace_id, .. } if workspace_id == "ws")
+        });
+        assert_eq!(starts.count(), 1);
+        let listening = || StoreEvent::ServerListening {
+            workspace_id: "ws".into(),
+            ws_url: "ws://localhost:1/ws".into(),
+            browser_access_token: None,
+            port: 1,
+        };
+        state.apply_store_event(listening());
+        state.apply_store_event(listening());
+        refresh(&mut state);
+        assert_eq!(
+            state
+                .services
+                .emitted_ws_commands
+                .iter()
+                .filter(|cmd| matches!(cmd, WsCommand::ConnectWorkspace { .. }))
+                .count(),
+            1
+        );
+        let provider_reads = |state: &AppState| {
+            state
+                .services
+                .emitted_ws_commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    WsCommand::SendRequest { method, params, .. }
+                        if method.starts_with("cowork/provider/") =>
+                    {
+                        Some((method.clone(), params.clone()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(provider_reads(&state).is_empty());
+        state.apply_store_event(StoreEvent::WsStateChanged {
+            workspace_id: "ws".into(),
+            epoch: 1,
+            state: WsConnectionState::Connected,
+        });
+        let result: InitializeResult = serde_json::from_value(json!({
+            "protocolVersion": "1",
+            "serverInfo": { "name": "cowork-server" },
+            "capabilities": { "experimentalApi": true },
+            "transport": { "type": "websocket", "protocolMode": "jsonrpc-lite" }
+        }))
+        .unwrap();
+        let init = || StoreEvent::WsInitialized {
+            workspace_id: "ws".into(),
+            epoch: 1,
+            result: Box::new(result.clone()),
+        };
+        state.apply_store_event(init());
+        let reads = provider_reads(&state);
+        assert_eq!(reads.len(), 3);
+        assert_eq!(reads[0].0, "cowork/provider/catalog/read");
+        assert_eq!(reads[0].1["refresh"], true);
+        assert!(
+            reads
+                .iter()
+                .any(|(method, _)| method == "cowork/provider/authMethods/read")
+        );
+        assert!(
+            reads
+                .iter()
+                .any(|(method, _)| method == "cowork/provider/status/refresh")
+        );
+        state.apply_store_event(init());
+        assert_eq!(provider_reads(&state)[3].1["refresh"], false);
+    }
+
+    #[test]
+    fn provider_errors_survive_unrelated_success_and_clear_on_retry() {
+        let mut state = AppState::default();
+        let save = "cowork/provider/auth/setApiKey";
+        let load = "cowork/provider/catalog/read";
+        let disconnected = || {
+            Err(WsRpcError {
+                code: WsRpcError::DISCONNECTED,
+                message: "WebSocket not connected".into(),
+                data: None,
+            })
+        };
+        state.apply_ws_response("ws", 1, load, disconnected());
+        assert!(
+            state.workspace_runtime_by_id["ws"]
+                .provider_errors
+                .is_empty()
+        );
+        state.apply_ws_response(
+            "ws",
+            7,
+            load,
+            Err(WsRpcError {
+                code: cowork_protocol::error_codes::SERVER_OVERLOADED.into(),
+                message: "Busy".into(),
+                data: None,
+            }),
+        );
+        assert_eq!(
+            state.workspace_runtime_by_id["ws"].provider_errors[load],
+            "Busy"
+        );
+        state.apply_ws_response("ws", 2, save, disconnected());
+        assert!(state.workspace_runtime_by_id["ws"].provider_errors[save].contains("trying again"));
+        state.apply_ws_response(
+            "ws",
+            3,
+            save,
+            Ok(json!({"event":{"ok":false,"message":"Key rejected"}})),
+        );
+        state.apply_ws_response("other", 4, save, Ok(json!({"ok":true})));
+        state.apply_ws_response("ws", 5, load, Ok(json!({})));
+        assert_eq!(
+            state.workspace_runtime_by_id["ws"].provider_errors[save],
+            "Key rejected"
+        );
+        assert!(state.settings_mutation_error.is_none());
+        state.apply_ws_response("ws", 6, save, Ok(json!({"ok":true})));
+        assert!(
+            state.workspace_runtime_by_id["ws"]
+                .provider_errors
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn dispatch_navigation_and_theme_transitions() {
         let mut state = AppState::default();
         assert_eq!(state.route().view, ViewId::Chat);
@@ -22825,6 +23020,9 @@ mod tests {
     #[test]
     fn cowork_prefixed_settings_and_thread_rpcs_conform_to_protocol() {
         let mut state = AppState::default();
+        state
+            .workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
         state
             .workspaces
             .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
@@ -28750,7 +28948,7 @@ mod tests {
             request_id: steer_rpc_id,
             method: "turn/steer".to_string(),
             result: Err(WsRpcError {
-                code: -32001,
+                code: WsRpcError::DISCONNECTED,
                 message: "WebSocket connection closed".to_string(),
                 data: None,
             }),
@@ -28902,7 +29100,7 @@ mod tests {
             request_id: start_rpc_id,
             method: "turn/start".to_string(),
             result: Err(WsRpcError {
-                code: -32001,
+                code: WsRpcError::DISCONNECTED,
                 message: "WebSocket connection closed".to_string(),
                 data: None,
             }),
@@ -34087,7 +34285,7 @@ mod tests {
             request_id: start_rpc,
             method: "turn/start".to_string(),
             result: Err(WsRpcError {
-                code: -32001,
+                code: WsRpcError::DISCONNECTED,
                 message: "WebSocket disconnected".to_string(),
                 data: None,
             }),
@@ -35696,6 +35894,9 @@ mod tests {
     #[test]
     fn automatic_oauth_challenge_dispatches_callback_without_code_and_refreshes_on_success() {
         let mut state = AppState::default();
+        state
+            .workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
         state
             .workspaces
             .push(WorkspaceRecord::new("ws-1", "Repo", "/tmp/repo", 1));

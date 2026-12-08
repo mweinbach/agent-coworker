@@ -811,38 +811,76 @@ impl TurnStepRunner {
             let budget = if exempt_from_step_budget {
                 StepBudget::unbounded(Some(self.cancel_token.clone()))
             } else {
-                StepBudget::new(policy.step_timeout_ms, Some(self.cancel_token.clone()))
+                // A steer can supersede one HTTP generation without stopping its parent turn.
+                StepBudget::new(
+                    policy.step_timeout_ms,
+                    Some(self.cancel_token.child_token()),
+                )
             };
             let partial_output = Mutex::new(PartialStepOutput::default());
-            let mut sink_fn = |ev: StreamEvent| {
-                partial_output.lock().observe(&ev);
-                emit_stream_event(&mut projector, &ev);
-            };
             let transport_step = Arc::clone(&transport);
             let step_started = std::time::Instant::now();
             let max_attempts = policy.max_attempts.max(1);
-            let step_result = execute_step_with_sink(
-                &policy,
-                &budget,
-                &mut sink_fn,
-                &mut |attempt, mut emit_cb| {
-                    // Only the attempt that ends the step can leave partial output behind.
-                    partial_output.lock().clear();
-                    let t = Arc::clone(&transport_step);
-                    // Move without cloning on the final/single attempt (saves cloning full history).
-                    let r = if attempt >= max_attempts {
-                        req_slot.take().expect("req_slot present on final attempt")
-                    } else {
-                        req_slot
-                            .as_ref()
-                            .expect("req_slot present on retry attempt")
-                            .clone()
-                    };
-                    let b = budget.clone();
-                    async move { t.stream_step(r, &b, &mut *emit_cb).await }
-                },
-            )
-            .await;
+            let mut delivered_steers = Vec::new();
+            let step_result = {
+                // Native acknowledgements and provider tokens share one ordered projector.
+                let projection = Mutex::new(&mut projector);
+                let mut sink_fn = |ev: StreamEvent| {
+                    partial_output.lock().observe(&ev);
+                    emit_stream_event(&mut projection.lock(), &ev);
+                };
+                let step = async {
+                    execute_step_with_sink(
+                        &policy,
+                        &budget,
+                        &mut sink_fn,
+                        &mut |attempt, mut emit_cb| {
+                            // Only the attempt that ends the step can leave partial output behind.
+                            partial_output.lock().clear();
+                            let t = Arc::clone(&transport_step);
+                            // Move without cloning on the final/single attempt (saves cloning full history).
+                            let r = if attempt >= max_attempts {
+                                req_slot.take().expect("req_slot present on final attempt")
+                            } else {
+                                req_slot
+                                    .as_ref()
+                                    .expect("req_slot present on retry attempt")
+                                    .clone()
+                            };
+                            let b = budget.clone();
+                            async move { t.stream_step(r, &b, &mut *emit_cb).await }
+                        },
+                    )
+                    .await
+                };
+                tokio::pin!(step);
+                // App-server/SDKs own agent loops. A tool batch or a required protocol
+                // continuation must also finish before injecting more user input.
+                let can_redirect = !exempt_from_step_budget
+                    && step_index + 1 < max_steps
+                    && !history_requires_unmixed_continuation(&history);
+                loop {
+                    tokio::select! {
+                        biased;
+                        entries = steer.next_native_delivery(), if self.cfg.provider == ProviderName::CodexCli => {
+                            for entry in &entries {
+                                emit_steer_user_message_event(
+                                    &self.cfg.turn_id, entry, &mut projection.lock(), &emit_stream_event,
+                                );
+                            }
+                            delivered_steers.extend(entries);
+                        }
+                        result = &mut step => break Some(result),
+                        () = steer.wait_for_pending(), if can_redirect => {
+                            if partial_output.lock().tool_activity || self.cancel_token.is_cancelled() {
+                                break Some(step.await);
+                            }
+                            budget.cancellation_token().cancel();
+                            break None;
+                        }
+                    }
+                }
+            };
 
             let model_call = |outcome: ModelCallOutcome<'_>| {
                 sink.record_model_call(&ModelCallRecord {
@@ -855,9 +893,43 @@ impl TurnStepRunner {
                     outcome,
                 });
             };
+            let Some(step_result) = step_result else {
+                model_call(ModelCallOutcome::Failed {
+                    message: "Generation superseded by user steering.",
+                    code: Some("steered"),
+                    aborted: true,
+                });
+                // Close the old bubble before the steer, even when no TextEnd arrived.
+                for notif in projector.finish_partial_step(&self.cfg.turn_id) {
+                    sink.send_notification(&notif.method, notif.params);
+                }
+                if let Some(partial) = partial_output.into_inner().into_message() {
+                    history.push(partial);
+                }
+                current_continuation = None;
+                continue 'step_loop;
+            };
+            if step_result
+                .as_ref()
+                .is_err_and(|err| err.is_abort || self.cancel_token.is_cancelled())
+            {
+                steer.interrupt_codex_if_bound();
+            }
+            steer.clear_codex_binding();
+            // Acknowledgements racing completion still need their user item. Those already
+            // shown live are retained for history only and never resubmitted to the provider.
+            steer.settle_native_deliveries().await;
+            for entry in steer.take_natively_delivered() {
+                emit_steer_user_message_event(
+                    &self.cfg.turn_id,
+                    &entry,
+                    &mut projector,
+                    &emit_stream_event,
+                );
+                delivered_steers.push(entry);
+            }
             let step_ok = match step_result {
                 Ok(res) => {
-                    steer.clear_codex_binding();
                     model_call(ModelCallOutcome::Completed {
                         assistant: &res.assistant,
                         usage: &res.usage,
@@ -866,57 +938,20 @@ impl TurnStepRunner {
                 }
                 Err(err) => {
                     let is_abort = err.is_abort || self.cancel_token.is_cancelled();
-                    if is_abort {
-                        steer.interrupt_codex_if_bound();
-                    }
-                    steer.clear_codex_binding();
                     model_call(ModelCallOutcome::Failed {
                         message: &err.message,
                         code: err.code.as_deref(),
                         aborted: is_abort,
                     });
-                    // Settle natively delivered Codex steers causally before appending partial
-                    // assistant output or emitting `StreamEvent::Error` so history never places
-                    // a consumed steer after partial output or leaves a dangling `User` tail.
-                    steer.settle_native_deliveries().await;
-                    let delivered_steers = steer.take_natively_delivered();
                     if is_abort {
-                        for entry in delivered_steers {
-                            emit_steer_user_message_event(
-                                &self.cfg.turn_id,
-                                &entry,
-                                &mut projector,
-                                &emit_stream_event,
-                            );
-                        }
                         status = "interrupted".to_owned();
                     } else {
                         status = "failed".to_owned();
-                        // Keep the prose and reasoning the failed step already streamed so the
-                        // next request sees what the transcript shows (`pi/runTurn.ts` parity).
-                        // Its tool calls never ran and are dropped. A user stop discards the
-                        // in-flight step instead, as TS did (`codexAppServer/runTurn.ts`).
-                        let partial = partial_output.into_inner().into_message();
-                        if let Some(partial) = partial {
-                            for entry in delivered_steers {
-                                record_steer_message(
-                                    &self.cfg.turn_id,
-                                    entry,
-                                    &mut history,
-                                    &mut projector,
-                                    &emit_stream_event,
-                                );
-                            }
+                        // Never leave a dangling user tail or include tool calls that didn't run.
+                        if let Some(partial) = partial_output.into_inner().into_message() {
+                            history
+                                .extend(delivered_steers.into_iter().map(build_steer_user_message));
                             history.push(partial);
-                        } else {
-                            for entry in delivered_steers {
-                                emit_steer_user_message_event(
-                                    &self.cfg.turn_id,
-                                    &entry,
-                                    &mut projector,
-                                    &emit_stream_event,
-                                );
-                            }
                         }
                         emit_stream_event(
                             &mut projector,
@@ -1014,18 +1049,7 @@ impl TurnStepRunner {
                 }
             }
 
-            // Steers the native Codex turn accepted mid-step were consumed by this step: record
-            // them ahead of its assistant output instead of resubmitting them next step.
-            steer.settle_native_deliveries().await;
-            for entry in steer.take_natively_delivered() {
-                record_steer_message(
-                    &self.cfg.turn_id,
-                    entry,
-                    &mut history,
-                    &mut projector,
-                    &emit_stream_event,
-                );
-            }
+            history.extend(delivered_steers.into_iter().map(build_steer_user_message));
 
             let requires_continuation_step = step_ok
                 .assistant
@@ -1777,11 +1801,13 @@ struct PartialBlock {
 #[derive(Default)]
 struct PartialStepOutput {
     blocks: Vec<PartialBlock>,
+    tool_activity: bool,
 }
 
 impl PartialStepOutput {
     fn clear(&mut self) {
         self.blocks.clear();
+        self.tool_activity = false;
     }
 
     fn block(&mut self, key: PartialBlockKey) -> &mut PartialBlock {
@@ -1864,6 +1890,11 @@ impl PartialStepOutput {
                 block.redacted = *redacted;
                 block.open = false;
             }
+            StreamEvent::ToolCallStart { .. }
+            | StreamEvent::ToolCallDelta { .. }
+            | StreamEvent::ToolCallEnd { .. }
+            | StreamEvent::ToolApprovalRequested { .. }
+            | StreamEvent::ToolResult { .. } => self.tool_activity = true,
             _ => {}
         }
     }
@@ -3205,10 +3236,164 @@ mod tests {
         );
     }
 
+    struct StreamingSteerTransport {
+        steer: Arc<SteerCoordinator>,
+        tool_active: bool,
+        first_token: Mutex<Option<CancellationToken>>,
+    }
+
+    #[async_trait]
+    impl ProviderTransport for StreamingSteerTransport {
+        async fn stream_step(
+            &self,
+            req: ProviderStepRequest,
+            budget: &StepBudget,
+            emit: &mut cowork_providers::StreamEventCallback<'_>,
+        ) -> Result<cowork_providers::ProviderStepResult, cowork_inference::ProviderTransportError>
+        {
+            assert_eq!(req.turn_id, "turn");
+            assert!(!budget.cancellation_token().is_cancelled());
+            let first = self.first_token.lock().is_none();
+            let text = if first {
+                "Old answer"
+            } else {
+                "Corrected answer"
+            };
+            emit(StreamEvent::TextDelta {
+                turn_id: req.turn_id.clone(),
+                block_index: 0,
+                delta: text.into(),
+                phase: None,
+            });
+            if first {
+                *self.first_token.lock() = Some(budget.cancellation_token().clone());
+                if self.tool_active {
+                    emit(StreamEvent::ToolCallStart {
+                        turn_id: req.turn_id.clone(),
+                        key: "tool".into(),
+                        name: "read".into(),
+                        initial_args: None,
+                    });
+                }
+                tokio::task::yield_now().await;
+                self.steer
+                    .enqueue_steer("Use web search".into(), Some("correction".into()))
+                    .unwrap();
+                if !self.tool_active {
+                    // The old response won't produce another token or a completion event.
+                    return std::future::pending().await;
+                }
+                tokio::task::yield_now().await;
+                assert!(!budget.cancellation_token().is_cancelled());
+                emit(StreamEvent::ToolResult {
+                    turn_id: req.turn_id.clone(),
+                    key: "tool".into(),
+                    name: "read".into(),
+                    result: json!("done"),
+                    is_error: false,
+                    denied: false,
+                });
+            } else {
+                assert_eq!(req.messages.len(), 3);
+                assert_eq!(req.messages[1].role, MessageRole::Assistant);
+                assert_eq!(req.messages[2].role, MessageRole::User);
+                assert_eq!(
+                    assistant_content_text(&req.messages[2].content).as_deref(),
+                    Some("Use web search")
+                );
+            }
+            let mut assistant = new_user_text_message(text);
+            assistant.role = MessageRole::Assistant;
+            Ok(cowork_providers::ProviderStepResult {
+                assistant,
+                persisted_assistant: None,
+                usage: TurnUsage::default(),
+                continuation: None,
+                raw_events: Vec::new(),
+                model_usages: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_redirects_stalled_text_in_the_same_turn_but_does_not_cancel_tools() {
+        for tool_active in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = TurnStepRunner::new(test_config(ProviderName::Openai, "m", 3));
+            let mut ctx = ToolExecutionContext::new_for_tests(
+                dir.path().into(),
+                dir.path().into(),
+                ProviderName::Openai,
+                "m",
+            );
+            let recorder = Arc::new(RecordingSink::default());
+            let sink: Arc<dyn HarnessEventSink> = recorder.clone();
+            let im = Arc::new(InteractionManager::new("t", sink.clone()));
+            let steer = Arc::new(SteerCoordinator::new("t", "turn", sink.clone(), None));
+            let transport = Arc::new(StreamingSteerTransport {
+                steer: steer.clone(),
+                tool_active,
+                first_token: Mutex::new(None),
+            });
+            let mut cost = SessionCostTracker::new("t", None);
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                runner.run_turn(
+                    transport.clone(),
+                    vec![new_user_text_message("hi")],
+                    &mut ctx,
+                    &im,
+                    &steer,
+                    &mut cost,
+                    None,
+                    sink,
+                ),
+            )
+            .await
+            .expect("steer should wake an idle stream");
+            assert_eq!(outcome.status, "completed");
+            assert_eq!(
+                outcome.last_assistant_text.as_deref(),
+                Some("Corrected answer")
+            );
+            assert_eq!(
+                transport
+                    .first_token
+                    .lock()
+                    .as_ref()
+                    .unwrap()
+                    .is_cancelled(),
+                !tool_active
+            );
+            let events = recorder.notifications.lock();
+            let completed: Vec<_> = events
+                .iter()
+                .filter(|(m, p)| {
+                    m == "item/completed"
+                        && matches!(
+                            p["item"]["type"].as_str(),
+                            Some("agentMessage" | "userMessage")
+                        )
+                })
+                .map(|(_, p)| &p["item"])
+                .collect();
+            assert_eq!(completed.len(), 3, "{events:?}");
+            assert_eq!(completed[0]["text"], "Old answer");
+            assert_eq!(completed[1]["clientMessageId"], "correction");
+            assert_eq!(completed[2]["text"], "Corrected answer");
+            assert_ne!(completed[0]["id"], completed[2]["id"]);
+            assert_eq!(
+                events.iter().filter(|(m, _)| m == "turn/completed").count(),
+                1
+            );
+        }
+    }
+
     /// Simulates a steer accepted by the live native Codex turn during step 1.
     struct NativeSteerTransport {
         steer: Arc<SteerCoordinator>,
         steps: Mutex<usize>,
+        recorder: Arc<RecordingSink>,
     }
 
     #[async_trait]
@@ -3224,10 +3409,23 @@ mod tests {
             if *self.steps.lock() == 1 {
                 let res = self
                     .steer
-                    .enqueue_steer("NATIVE-STEER".to_owned(), None)
+                    .enqueue_steer("NATIVE-STEER".to_owned(), Some("native-cid".into()))
                     .unwrap();
                 self.steer
                     .mark_natively_delivered_for_tests(res["steerRequestId"].as_str().unwrap());
+                // The app-server stays busy. Delivery must be visible before it returns.
+                tokio::task::yield_now().await;
+                assert!(
+                    self.recorder
+                        .notifications
+                        .lock()
+                        .iter()
+                        .any(|(method, p)| {
+                            method == "item/completed"
+                                && p["item"]["clientMessageId"] == "native-cid"
+                                && p["item"]["steerRequestId"] == res["steerRequestId"]
+                        })
+                );
             }
             let mut assistant = new_user_text_message("");
             assistant.role = MessageRole::Assistant;
@@ -3258,12 +3456,14 @@ mod tests {
             ProviderName::CodexCli,
             "m",
         );
-        let sink: Arc<dyn HarnessEventSink> = Arc::new(NullSink);
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn HarnessEventSink> = recorder.clone();
         let im = Arc::new(InteractionManager::new("t", Arc::clone(&sink)));
         let steer = Arc::new(SteerCoordinator::new("t", "turn", Arc::clone(&sink), None));
         let transport = Arc::new(NativeSteerTransport {
             steer: Arc::clone(&steer),
             steps: Mutex::new(0),
+            recorder: recorder.clone(),
         });
         let mut cost = SessionCostTracker::new("t", None);
         let outcome = runner
@@ -3329,6 +3529,17 @@ mod tests {
             MessageRole::Assistant
         );
         assert!(!steer.has_pending());
+        assert_eq!(
+            recorder
+                .notifications
+                .lock()
+                .iter()
+                .filter(|(m, p)| {
+                    m == "item/completed" && p["item"]["clientMessageId"] == "native-cid"
+                })
+                .count(),
+            1
+        );
     }
 
     #[test]

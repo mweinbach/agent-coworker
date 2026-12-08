@@ -112,6 +112,7 @@ pub struct CodexNotification {
     pub params: Value,
 }
 
+type RpcReceiver = oneshot::Receiver<Result<Value, ProviderTransportError>>;
 type PendingRpcMap = HashMap<String, oneshot::Sender<Result<Value, ProviderTransportError>>>;
 
 /// A `turn/steer` input the app-server accepted for a live turn.
@@ -475,13 +476,42 @@ impl CodexAppServerClient {
             .await
     }
 
-    async fn request_tracking_steer(
+    fn request_tracking_steer<'a>(
         &self,
-        method: &str,
+        method: &'a str,
         params: Option<Value>,
         timeout: Duration,
         steer: Option<AcceptedNativeSteer>,
-    ) -> Result<Value, ProviderTransportError> {
+    ) -> impl Future<Output = Result<Value, ProviderTransportError>> + use<'a> {
+        // Enqueue synchronously so admission order also determines stdio order. Only
+        // waiting for the reply runs concurrently with other requests.
+        let request = self.send_request(method, params, steer);
+        let pending = Arc::clone(&self.pending);
+        let pending_steers = Arc::clone(&self.pending_steers);
+        async move {
+            let (id_key, rx) = request?;
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(ProviderTransportError::protocol(format!(
+                    "Codex app-server dropped response channel for {method}"
+                ))),
+                Err(_) => {
+                    pending.lock().remove(&id_key);
+                    pending_steers.lock().remove(&id_key);
+                    Err(ProviderTransportError::timeout(format!(
+                        "Codex app-server request {method} timed out"
+                    )))
+                }
+            }
+        }
+    }
+
+    fn send_request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        steer: Option<AcceptedNativeSteer>,
+    ) -> Result<(String, RpcReceiver), ProviderTransportError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(ProviderTransportError::protocol(
                 "Codex app-server client is closed.",
@@ -511,25 +541,14 @@ impl CodexAppServerClient {
             ));
         }
 
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(ProviderTransportError::protocol(format!(
-                "Codex app-server dropped response channel for {method}"
-            ))),
-            Err(_) => {
-                self.pending.lock().remove(&id_key);
-                self.pending_steers.lock().remove(&id_key);
-                Err(ProviderTransportError::timeout(format!(
-                    "Codex app-server request {method} timed out"
-                )))
-            }
-        }
+        Ok((id_key, rx))
     }
 
-    pub async fn steer_turn(
+    /// Queue the frame immediately and return a future for the app-server's acknowledgement.
+    pub fn steer_turn(
         &self,
         params: CodexTurnSteerParams,
-    ) -> Result<Value, ProviderTransportError> {
+    ) -> impl Future<Output = Result<Value, ProviderTransportError>> + use<> {
         let input = if params.input.is_empty() {
             vec![json!({
                 "type": "text",
@@ -555,7 +574,6 @@ impl CodexAppServerClient {
                 input,
             }),
         )
-        .await
     }
 
     /// Removes and returns (in send order) the `turn/steer` inputs the app-server accepted for

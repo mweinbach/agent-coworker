@@ -19,6 +19,7 @@ import fs from "node:fs";
 const [, , logPath] = process.argv;
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+let first;
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
@@ -26,7 +27,10 @@ rl.on("line", (line) => {
   if (msg.method === "initialize") {
     send({ id: msg.id, result: { serverInfo: { name: "mock-codex", version: "0.160.0" } } });
   } else if (msg.method === "turn/steer") {
+    // Hold the first reply until the next correction arrives, then acknowledge in reverse.
+    if (!first) { first = msg; return; }
     send({ id: msg.id, result: { turnId: msg.params.expectedTurnId } });
+    setTimeout(() => send({ id: first.id, result: { turnId: first.params.expectedTurnId } }), 30);
   } else if (msg.id !== undefined && msg.method) {
     send({ id: msg.id, result: {} });
   }
@@ -69,6 +73,24 @@ fn steer_requests(log_path: &PathBuf) -> Vec<Value> {
         .collect()
 }
 
+#[test]
+fn native_steer_replies_cannot_reorder_projected_user_messages() {
+    let steer = SteerCoordinator::new("thread", "turn", Arc::new(NullSink), None);
+    let first = steer.enqueue_steer("First".into(), None).unwrap();
+    let first_id = first["steerRequestId"].as_str().unwrap();
+    let guard = steer.mark_native_in_flight_for_tests(first_id);
+    let second = steer.enqueue_steer("Second".into(), None).unwrap();
+    steer.mark_natively_delivered_for_tests(second["steerRequestId"].as_str().unwrap());
+    assert!(steer.take_natively_delivered().is_empty());
+    steer.mark_natively_delivered_for_tests(first_id);
+    drop(guard);
+    let delivered = steer.take_natively_delivered();
+    assert_eq!(delivered.len(), 2);
+    assert_eq!(delivered[0].text, "First");
+    assert_eq!(delivered[1].text, "Second");
+    assert!(steer.take_natively_delivered().is_empty());
+}
+
 #[tokio::test]
 async fn native_codex_steer_forwards_skill_reference_context_and_images() {
     let base = std::env::temp_dir().join(format!("cowork-codex-steer-{}", Uuid::new_v4()));
@@ -99,7 +121,16 @@ async fn native_codex_steer_forwards_skill_reference_context_and_images() {
     .unwrap();
 
     let steer = SteerCoordinator::new("thread-1", "turn-1", Arc::new(NullSink), None);
+    // The harness has already taken its history, but the app-server is still starting.
+    let early = steer
+        .enqueue_steer("Use web search".into(), Some("early".into()))
+        .unwrap();
+    assert!(steer.has_pending());
     steer.on_turn_started(Arc::clone(&client), "codex-thr-1", Some("codex-turn-1"));
+    let replay = steer
+        .enqueue_steer("Use web search".into(), Some("early".into()))
+        .unwrap();
+    assert_eq!(replay["steerRequestId"], early["steerRequestId"]);
 
     // Steer with a referenced skill (injected reference context) and an image attachment, shaped
     // like `handle_turn_steer` materializes it.
@@ -116,11 +147,17 @@ async fn native_codex_steer_forwards_skill_reference_context_and_images() {
         )
         .unwrap();
     let image_request_id = accepted["steerRequestId"].as_str().unwrap().to_owned();
-    steer.settle_native_deliveries().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        steer.settle_native_deliveries(),
+    )
+    .await
+    .expect("second steer must be sent before the first RPC responds");
 
     let requests = steer_requests(&log_path);
-    assert_eq!(requests.len(), 1);
-    let params = &requests[0]["params"];
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["params"]["input"][0]["text"], "Use web search");
+    let params = &requests[1]["params"];
     assert_eq!(params["threadId"], "codex-thr-1");
     assert_eq!(params["expectedTurnId"], "codex-turn-1");
     let input = params["input"].as_array().unwrap();
@@ -133,8 +170,9 @@ async fn native_codex_steer_forwards_skill_reference_context_and_images() {
     assert_eq!(input[1]["url"], "data:image/png;base64,iVBORw0KGgo=");
 
     let delivered = steer.take_natively_delivered();
-    assert_eq!(delivered.len(), 1);
-    assert_eq!(delivered[0].request_id, image_request_id);
+    assert_eq!(delivered.len(), 2);
+    assert_eq!(delivered[0].request_id, early["steerRequestId"]);
+    assert_eq!(delivered[1].request_id, image_request_id);
     assert!(!steer.has_pending());
 
     // Inline non-image data cannot ride the native input: no `turn/steer`, and the entry stays
@@ -151,7 +189,7 @@ async fn native_codex_steer_forwards_skill_reference_context_and_images() {
         )
         .unwrap();
     steer.settle_native_deliveries().await;
-    assert_eq!(steer_requests(&log_path).len(), 1);
+    assert_eq!(steer_requests(&log_path).len(), 2);
     assert!(steer.take_natively_delivered().is_empty());
     assert!(steer.has_pending());
     let pending = steer.drain_pending();

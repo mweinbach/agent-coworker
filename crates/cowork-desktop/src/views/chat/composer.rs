@@ -251,7 +251,6 @@ pub fn build_composer(
             None
         } else {
             build_composer_status_hint(
-                k,
                 t,
                 runtime,
                 status_disconnected && !compact,
@@ -424,7 +423,7 @@ pub fn build_composer(
     if let Some(rt) = runtime {
         (
             rt.pending_turn_count,
-            rt.pending_steer.as_ref().map(|p| p.text.as_str()),
+            steer_preview(rt),
             streaming && rt.agents.iter().any(is_active_child_agent),
         )
             .hash(&mut h);
@@ -2439,6 +2438,27 @@ fn build_dev_resizer_bar(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
         )
 }
 
+/// An earlier correction can still be waiting after a newer one has been consumed.
+fn steer_preview(rt: &ThreadRuntime) -> Option<(&str, usize, bool)> {
+    if !rt.streaming {
+        return None;
+    }
+    let mut accepted = rt
+        .displaced_submissions
+        .iter()
+        .chain(rt.composer_submission.as_ref())
+        .filter(|sub| matches!(sub.status, ComposerSubmissionStatus::AcceptedSteer { .. }));
+    let first = accepted.next();
+    let sending = rt.pending_steer.is_some() && rt.sending_composer_message();
+    let count = usize::from(first.is_some()) + accepted.count() + usize::from(sending);
+    let preview = rt
+        .pending_steer
+        .as_ref()
+        .map(|p| p.text.as_str())
+        .or_else(|| first.map(|sub| sub.message.text.as_str()))?;
+    Some((preview, count.max(1), sending))
+}
+
 fn build_submission_feedback(
     k: &Kit,
     t: &ThemeTokens,
@@ -2480,6 +2500,40 @@ fn build_submission_feedback(
                         .build(k),
                 ),
         );
+    }
+
+    if let Some((message, count, sending)) = steer_preview(rt) {
+        let label = if sending { "Sending…" } else { "Steering…" };
+        let mut preview = row()
+            .key("composer-steer-preview")
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .gap(layout::SPACE_SM)
+            .px(layout::SPACE_MD)
+            .py(layout::SPACE_SM)
+            .radius(layout::RADIUS_BASE)
+            .fill(t.fill_soft)
+            .transition(motion.banner_transition())
+            .child(text(label).font(t.ui_small).color(t.accent))
+            .child(
+                text(message.to_owned())
+                    .key("composer-steer-text")
+                    .font(t.body)
+                    .color(t.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if count > 1 {
+            preview = preview.child(base::status_badge(
+                k,
+                t,
+                format!("+{}", count - 1),
+                Tone::Neutral,
+            ));
+        }
+        return Some(preview);
     }
 
     let ComposerSubmissionStatus::Failed(error) = &rt.composer_submission.as_ref()?.status else {
@@ -2538,10 +2592,8 @@ fn build_submission_feedback(
     )
 }
 
-/// The muted status line in the middle of the under-bar row (queued steer or follow-ups, or the
-/// workspace connection state). It truncates, and gives way before any control does.
+/// The muted follow-up or connection hint yields to controls when space is tight.
 fn build_composer_status_hint(
-    k: &Kit,
     t: &ThemeTokens,
     runtime: Option<&ThreadRuntime>,
     disconnected: bool,
@@ -2557,34 +2609,15 @@ fn build_composer_status_hint(
             .min_w(0.0)
             .truncate()
     };
-    if let Some(rt) = runtime {
-        if let Some(ref steer) = rt.pending_steer {
-            return Some(
-                row()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .items_center()
-                    .justify_center()
-                    .gap(6.0)
-                    .child(base::status_badge(k, t, "Steer queued", Tone::Accent))
-                    .child(
-                        text(steer.text.clone())
-                            .key("composer-status-hint")
-                            .font(t.ui_small)
-                            .color(t.text_faint)
-                            .shrink()
-                            .truncate(),
-                    ),
-            );
-        }
-        if rt.pending_turn_count > 0 {
-            let label = if rt.pending_turn_count == 1 {
-                "1 queued follow-up waiting".to_string()
-            } else {
-                format!("{} queued follow-ups waiting", rt.pending_turn_count)
-            };
-            return Some(line(label));
-        }
+    if let Some(rt) = runtime
+        && rt.pending_turn_count > 0
+    {
+        let label = if rt.pending_turn_count == 1 {
+            "1 queued follow-up waiting".to_string()
+        } else {
+            format!("{} queued follow-ups waiting", rt.pending_turn_count)
+        };
+        return Some(line(label));
     }
 
     if ws_reconnecting {

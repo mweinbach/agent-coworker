@@ -328,6 +328,8 @@ A successful `turn/start` result acknowledges admission of that request's messag
 
 For `turn/steer`, `clientMessageId` is an idempotency key for the active thread session. Retrying the exact turn id, text, attachments, input parts, and references replays `{ turnId, steerRequestId, replayed: true }` without admitting a second steer; changing that payload rejects the reused key. The first accepted result is `{ turnId, steerRequestId }`. `steerRequestId` remains stable through the accepted notification, projected user-message materialization, and any later projected dropped-steer error. If an accepted queued steer is dropped before materialization, the server releases its provisional claim so the client can retry the exact draft. Clients must retain the same key and payload until the steer materializes or reports a correlated error.
 
+A client can receive the steer's `userMessage` while the turn is still running. Codex forwards eligible steers as soon as its native turn is available and projects the message after native acknowledgement. A steer can redirect a streaming API answer within the same turn when another step is available. Active tools, required provider continuations, and SDK-managed loops finish before queued input is applied. Clear the pending indicator on the correlated user item or error, even if it arrives before the RPC response.
+
 `turn/interrupt` accepts `{ threadId, includeSubagents? }`. Omitting
 `includeSubagents`, or explicitly passing `false`, cancels only the thread's own active turn.
 Passing `includeSubagents: true` also cancels its running descendant agents, including when the

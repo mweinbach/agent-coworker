@@ -688,6 +688,89 @@ fn failed_composer_retry_uses_the_original_submission_and_preserves_other_drafts
 }
 
 #[test]
+fn steer_preview_frees_the_toolbar_and_clears_on_delivery_while_still_busy() {
+    let mut s = build_populated_thread_state(false);
+    let thread = s.thread_runtime_by_id.get_mut("th-demo").unwrap();
+    thread.streaming = true;
+    thread.active_turn_id = Some("live".into());
+    let message = "Use web search and verify the sources before continuing";
+    s.composer_edit = TextEdit::new(message);
+    chat::composer::submit_composer_message(&mut s);
+    let (request_id, cid) = s
+        .services
+        .emitted_ws_commands
+        .iter()
+        .find_map(|command| match command {
+            WsCommand::SendRequest {
+                request_id,
+                method,
+                params,
+                ..
+            } if method == "turn/steer" => Some((*request_id, params["clientMessageId"].clone())),
+            _ => None,
+        })
+        .unwrap();
+    let mut rt = Runtime::new(s, test_chat_root, SNAP_VIEWPORT, Env::new(false, 1.));
+    rt.frame(0.);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Sending…"))
+    );
+    rt.update(|s, _| {
+        s.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-demo".into(),
+            request_id,
+            method: "turn/steer".into(),
+            result: Ok(json!({"turnId":"live", "steerRequestId":"s1"})),
+        });
+    });
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Steering…"))
+    );
+    let preview = rect_of(&rt, "composer-steer-preview").unwrap();
+    let toolbar = rect_of(&rt, "composer-under-bar").unwrap();
+    assert!(preview[1] + preview[3] <= toolbar[1]);
+    assert!(rect_of(&rt, "composer-stop-btn").is_some());
+    if std::env::var_os("COWORK_CHAT_SNAP_DIR").is_some() {
+        let rgba = render_offscreen_rgba(&mut rt, false);
+        maybe_save_snap("steer-preview", &rgba, 1.);
+    }
+    rt.update(|s, _| {
+        for method in ["item/started", "item/completed"] {
+            s.apply_store_event(StoreEvent::WsNotification {
+                workspace_id: "ws-demo".into(),
+                method: method.into(),
+                params: json!({"threadId":"th-demo","turnId":"live","item":{
+                    "id":"steer-user","type":"userMessage","steerRequestId":"s1",
+                    "clientMessageId":cid,"content":[{"type":"text","text":message}]
+                }}),
+            });
+        }
+    });
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    assert!(rect_of(&rt, "composer-steer-preview").is_none());
+    let thread = rt.state.active_thread_runtime().unwrap();
+    assert!(thread.streaming);
+    assert_eq!(
+        thread
+            .feed
+            .iter()
+            .filter(|item| matches!(item,
+        FeedItem::Message {content, ..} if content == message))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn non_draft_busy_thread_disables_model_and_reasoning_selectors() {
     let mut s = build_populated_thread_state(false);
     s.thread_runtime_by_id.get_mut("th-demo").unwrap().streaming = true;

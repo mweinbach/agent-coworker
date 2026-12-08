@@ -862,6 +862,15 @@ pub struct PendingThreadMessage {
     pub draft_submission: Option<DraftSubmissionRef>,
 }
 
+impl PendingThreadMessage {
+    fn take_parts(&mut self) -> (Vec<TurnAttachmentInputPart>, Vec<TurnReference>) {
+        (
+            std::mem::take(&mut self.attachments),
+            std::mem::take(&mut self.references),
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComposerSubmissionState {
     pub message: PendingThreadMessage,
@@ -1073,6 +1082,25 @@ impl ThreadRuntime {
         self.remove_submission_where(|sub| {
             sub.message.client_message_id.as_deref() == Some(client_message_id)
         })
+    }
+
+    /// A steer has no optimistic feed item. Keep its local parts when the server echoes
+    /// the text, even if delivery beats the RPC response or only item/completed arrives.
+    fn confirm_user_submission(&mut self, cid: &str, item: &Value) -> Option<PendingThreadMessage> {
+        let was_pending = self
+            .pending_steer
+            .take_if(|s| s.client_message_id == cid)
+            .is_some();
+        let submission = self.remove_submission_by_client_id(cid);
+        self.settle_composer_submissions();
+        let submission = submission?;
+        (was_pending
+            || matches!(
+                submission.status,
+                ComposerSubmissionStatus::AcceptedSteer { .. }
+            )
+            || item.get("steerRequestId").and_then(Value::as_str).is_some())
+        .then_some(submission.message)
     }
 
     /// Surfaces failed submissions in the composer's retry banner once nothing is in flight.
@@ -13048,7 +13076,7 @@ impl AppState {
             return;
         };
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        let mut consumed_accepted_steer: Option<(String, Option<String>)> = None;
+        let mut consumed_steer: Option<PendingThreadMessage> = None;
         {
             let rt = self.thread_runtime_by_id.entry(tid.clone()).or_default();
 
@@ -13060,20 +13088,7 @@ impl AppState {
                         .and_then(Value::as_str)
                         .map(str::to_string);
                     if let Some(ref cid) = client_message_id {
-                        if rt
-                            .pending_steer
-                            .as_ref()
-                            .is_some_and(|s| s.client_message_id == *cid)
-                        {
-                            rt.pending_steer = None;
-                        }
-                        if let Some(sub) = rt.remove_submission_by_client_id(cid)
-                            && matches!(sub.status, ComposerSubmissionStatus::AcceptedSteer { .. })
-                        {
-                            consumed_accepted_steer =
-                                Some((sub.message.text, sub.message.client_message_id));
-                        }
-                        rt.settle_composer_submissions();
+                        consumed_steer = rt.confirm_user_submission(cid, item);
                     } else if !text.trim().is_empty()
                         && rt
                             .pending_steer
@@ -13085,8 +13100,7 @@ impl AppState {
                             matches!(sub.status, ComposerSubmissionStatus::AcceptedSteer { .. })
                                 && sub.message.text.trim() == text.trim()
                         }) {
-                            consumed_accepted_steer =
-                                Some((sub.message.text, sub.message.client_message_id));
+                            consumed_steer = Some(sub.message);
                         }
                         rt.settle_composer_submissions();
                     }
@@ -13141,13 +13155,17 @@ impl AppState {
                         }
                         rt.bump_feed_item(idx);
                     } else if !rt.feed.iter().rev().any(|f| feed_item_id(f) == item_id) {
+                        let (attachments, references) = consumed_steer
+                            .as_mut()
+                            .map(PendingThreadMessage::take_parts)
+                            .unwrap_or_default();
                         rt.push_feed_item(FeedItem::Message {
                             id: item_id,
                             role: FeedMessageRole::User,
                             content: text,
                             client_message_id,
-                            attachments: Vec::new(),
-                            references: Vec::new(),
+                            attachments,
+                            references,
                             citations: Vec::new(),
                             streaming: false,
                             timestamp_ms: now_ms,
@@ -13289,8 +13307,12 @@ impl AppState {
                 _ => {}
             }
         }
-        if let Some((text, cid)) = consumed_accepted_steer {
-            self.emit_client_transcript_user_message(&tid, &text, cid.as_deref());
+        if let Some(message) = consumed_steer {
+            self.emit_client_transcript_user_message(
+                &tid,
+                &message.text,
+                message.client_message_id.as_deref(),
+            );
         }
     }
 
@@ -13399,27 +13421,14 @@ impl AppState {
             return;
         };
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        let mut consumed_accepted_steer: Option<(String, Option<String>)> = None;
+        let mut consumed_steer: Option<PendingThreadMessage> = None;
         {
             let rt = self.thread_runtime_by_id.entry(tid.clone()).or_default();
 
             if item_type == "userMessage"
                 && let Some(cid) = item.get("clientMessageId").and_then(Value::as_str)
             {
-                if rt
-                    .pending_steer
-                    .as_ref()
-                    .is_some_and(|s| s.client_message_id == cid)
-                {
-                    rt.pending_steer = None;
-                }
-                if let Some(sub) = rt.remove_submission_by_client_id(cid)
-                    && matches!(sub.status, ComposerSubmissionStatus::AcceptedSteer { .. })
-                {
-                    consumed_accepted_steer =
-                        Some((sub.message.text, sub.message.client_message_id));
-                }
-                rt.settle_composer_submissions();
+                consumed_steer = rt.confirm_user_submission(cid, item);
             } else if item_type == "error" {
                 let message = item
                     .get("message")
@@ -13575,6 +13584,10 @@ impl AppState {
                 // Fallback creation if completion arrived without prior `item/started`.
                 match item_type {
                     "userMessage" => {
+                        let (attachments, references) = consumed_steer
+                            .as_mut()
+                            .map(PendingThreadMessage::take_parts)
+                            .unwrap_or_default();
                         rt.push_feed_item(FeedItem::Message {
                             id: item_id.to_string(),
                             role: FeedMessageRole::User,
@@ -13583,8 +13596,8 @@ impl AppState {
                                 .get("clientMessageId")
                                 .and_then(Value::as_str)
                                 .map(str::to_string),
-                            attachments: Vec::new(),
-                            references: Vec::new(),
+                            attachments,
+                            references,
                             citations: Vec::new(),
                             streaming: false,
                             timestamp_ms: now_ms,
@@ -13706,8 +13719,12 @@ impl AppState {
                 }
             }
         }
-        if let Some((text, cid)) = consumed_accepted_steer {
-            self.emit_client_transcript_user_message(&tid, &text, cid.as_deref());
+        if let Some(message) = consumed_steer {
+            self.emit_client_transcript_user_message(
+                &tid,
+                &message.text,
+                message.client_message_id.as_deref(),
+            );
         }
     }
 
@@ -33935,6 +33952,49 @@ mod tests {
             method: "turn/steer".to_string(),
             result: Ok(json!({ "accepted": true, "steerRequestId": steer_request_id })),
         });
+    }
+
+    #[test]
+    fn steer_keeps_files_and_references_even_when_delivery_beats_the_ack() {
+        for completion_only in [false, true] {
+            let mut state = streaming_steer_state();
+            let file = uploaded("brief.md");
+            let (rpc, cid) = send_steer(&mut state, "Use the brief", vec![file.clone()]);
+            let item = json!({
+                "threadId": "th-1",
+                "item": {
+                    "id": "um-brief", "type": "userMessage", "text": "Use the brief",
+                    "clientMessageId": cid, "steerRequestId": "req-brief"
+                }
+            });
+            if !completion_only {
+                ack_steer(&mut state, rpc, "req-brief");
+                state.apply_ws_notification("ws-1", "item/started", item.clone());
+            }
+            state.apply_ws_notification("ws-1", "item/completed", item);
+            if completion_only {
+                ack_steer(&mut state, rpc, "req-brief");
+            }
+            let rt = &state.thread_runtime_by_id["th-1"];
+            assert!(rt.pending_steer.is_none() && rt.composer_submission.is_none());
+            assert_eq!(rt.feed.len(), 1);
+            let FeedItem::Message {
+                attachments,
+                references,
+                ..
+            } = &rt.feed[0]
+            else {
+                panic!("expected a delivered steer");
+            };
+            assert_eq!(attachments, &[file]);
+            assert_eq!(
+                references,
+                &[TurnReference {
+                    kind: "plugin".into(),
+                    name: "plug-a".into()
+                }]
+            );
+        }
     }
 
     /// The harness rejects an unconsumed steer with its originating ids (both lifecycle

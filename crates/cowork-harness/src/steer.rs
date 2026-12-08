@@ -33,7 +33,6 @@ struct SteerIdempotencyRecord {
     request_id: String,
 }
 
-#[derive(Clone)]
 struct ActiveCodexBinding {
     client: Arc<CodexAppServerClient>,
     codex_thread_id: String,
@@ -101,6 +100,7 @@ pub struct SteerCoordinator {
     native_settlement_timeout: Duration,
     idempotency: Mutex<VecDeque<SteerIdempotencyRecord>>,
     codex_binding: Mutex<Option<ActiveCodexBinding>>,
+    pending: tokio::sync::Notify,
 }
 
 /// Rejection message for steers still queued when a turn is interrupted.
@@ -130,6 +130,7 @@ impl SteerCoordinator {
             native_settlement_timeout: DEFAULT_NATIVE_SETTLEMENT_TIMEOUT,
             idempotency: Mutex::new(VecDeque::new()),
             codex_binding: Mutex::new(None),
+            pending: tokio::sync::Notify::new(),
         }
     }
 
@@ -244,11 +245,6 @@ impl SteerCoordinator {
     /// recorded or rejected by the turn's settlement) or refused with an error, never both.
     fn push_entry(&self, entry: SteerEntry) -> Result<Value, JsonRpcLiteError> {
         let req_id = entry.request_id.clone();
-        let text_for_codex = entry.text.clone();
-        // Structured native input (text + reference context + images). `None` means some content
-        // cannot be sent natively: skip `turn/steer` so the entry stays owed to the provider.
-        let input_for_codex = codex_steer_input(&entry.text, &entry.content);
-
         let mut queue = self.queue.lock();
         if queue.admission_closed {
             return Err(JsonRpcLiteError::new(
@@ -256,15 +252,14 @@ impl SteerCoordinator {
                 "Active turn no longer accepts steering.",
             ));
         }
-        queue.entries.push_back(entry.clone());
 
         let mut notif = SessionSteerAcceptedNotification::new(
             self.thread_id.clone(),
             self.turn_id.clone(),
-            entry.text,
+            entry.text.clone(),
         )
         .with_steer_request_id(req_id.clone());
-        if let Some(cid) = entry.client_message_id {
+        if let Some(cid) = entry.client_message_id.clone() {
             notif = notif.with_client_message_id(cid);
         }
 
@@ -273,47 +268,73 @@ impl SteerCoordinator {
         self.sink
             .send_notification("cowork/session/steerAccepted", notif.to_json_value());
 
-        // If bound to a live Codex App-Server turn, also forward `turn/steer` over stdio!
-        // The in-flight count is registered before the lock is released so settlement after
-        // `close_admission` waits for this delivery instead of rejecting a steer the provider
-        // may still consume.
-        let native = self.codex_binding.lock().clone().and_then(|binding| {
-            let expected_turn_id = binding.codex_turn_id.clone()?;
-            Some((binding, expected_turn_id, input_for_codex?))
-        });
-        if native.is_some() {
-            queue.native_in_flight_ids.insert(req_id.clone());
-            self.native_in_flight.fetch_add(1, Ordering::SeqCst);
+        if let Some(binding) = self.codex_binding.lock().as_ref() {
+            self.forward_native(binding, &entry, &mut queue.native_in_flight_ids);
         }
+        queue.entries.push_back(entry);
         drop(queue);
-
-        if let Some((binding, expected_turn_id, input)) = native {
-            let guard = InFlightSteerGuard {
-                queue: Arc::clone(&self.queue),
-                in_flight: Arc::clone(&self.native_in_flight),
-                settled: Arc::clone(&self.native_settled),
-                steer_req_id: Some(req_id.clone()),
-            };
-            tokio::spawn(async move {
-                let guard = guard;
-                let accepted = binding
-                    .client
-                    .steer_turn(CodexTurnSteerParams {
-                        thread_id: binding.codex_thread_id,
-                        expected_turn_id,
-                        input_text: text_for_codex,
-                        input,
-                    })
-                    .await
-                    .is_ok();
-                guard.finish(accepted);
-            });
-        }
+        self.pending.notify_one();
 
         Ok(json!({
             "turnId": self.turn_id,
             "steerRequestId": req_id,
         }))
+    }
+
+    // Called under the queue lock both at admission and when a native turn first binds.
+    fn forward_native(
+        &self,
+        binding: &ActiveCodexBinding,
+        entry: &SteerEntry,
+        in_flight: &mut HashSet<String>,
+    ) {
+        let Some(expected_turn_id) = binding.codex_turn_id.clone() else {
+            return;
+        };
+        if entry.delivered_natively || in_flight.contains(&entry.request_id) {
+            return;
+        }
+        // Unsupported attachments must be sent with their full content at the next step.
+        let Some(input) = codex_steer_input(&entry.text, &entry.content) else {
+            return;
+        };
+        let params = CodexTurnSteerParams {
+            thread_id: binding.codex_thread_id.clone(),
+            expected_turn_id,
+            input_text: entry.text.clone(),
+            input,
+        };
+        in_flight.insert(entry.request_id.clone());
+        self.native_in_flight.fetch_add(1, Ordering::SeqCst);
+        let guard = InFlightSteerGuard {
+            queue: Arc::clone(&self.queue),
+            in_flight: Arc::clone(&self.native_in_flight),
+            settled: Arc::clone(&self.native_settled),
+            steer_req_id: Some(entry.request_id.clone()),
+        };
+        let reply = binding.client.steer_turn(params);
+        tokio::spawn(async move {
+            guard.finish(reply.await.is_ok());
+        });
+    }
+
+    /// Wake the current API generation even when no new tokens are coming in.
+    pub(crate) async fn wait_for_pending(&self) {
+        while !self.has_pending() {
+            self.pending.notified().await;
+        }
+    }
+
+    /// A native turn can keep running for minutes after it accepts a steer.
+    pub(crate) async fn next_native_delivery(&self) -> Vec<SteerEntry> {
+        loop {
+            let settled = self.native_settled.notified();
+            let delivered = self.take_natively_delivered();
+            if !delivered.is_empty() {
+                return delivered;
+            }
+            settled.await;
+        }
     }
 
     /// Drains queued steers that are still owed to the provider: excludes steers already
@@ -352,9 +373,25 @@ impl SteerCoordinator {
     /// Removes and returns the steers the native Codex turn already accepted.
     pub fn take_natively_delivered(&self) -> Vec<SteerEntry> {
         let mut q = self.queue.lock();
-        let (delivered, rest): (Vec<_>, Vec<_>) =
-            q.entries.drain(..).partition(|e| e.delivered_natively);
-        q.entries.extend(rest);
+        // Replies can arrive out of order. A later acknowledgement cannot overtake
+        // an earlier in-flight RPC in the transcript or the continuation history.
+        let SteerQueue {
+            entries,
+            native_in_flight_ids,
+            ..
+        } = &mut *q;
+        let mut delivered = Vec::new();
+        let mut blocked = false;
+        let mut retained = VecDeque::new();
+        while let Some(entry) = entries.pop_front() {
+            blocked |= native_in_flight_ids.contains(&entry.request_id);
+            if !blocked && entry.delivered_natively {
+                delivered.push(entry);
+            } else {
+                retained.push_back(entry);
+            }
+        }
+        *entries = retained;
         delivered
     }
 
@@ -412,15 +449,16 @@ impl SteerCoordinator {
         {
             e.delivered_natively = true;
         }
+        self.native_settled.notify_waiters();
     }
 
     pub fn interrupt_codex_if_bound(&self) {
-        if let Some(binding) = self.codex_binding.lock().clone() {
+        if let Some(binding) = self.codex_binding.lock().as_ref() {
+            let client = Arc::clone(&binding.client);
+            let thread = binding.codex_thread_id.clone();
+            let turn = binding.codex_turn_id.clone();
             tokio::spawn(async move {
-                let _ = binding
-                    .client
-                    .interrupt_turn(&binding.codex_thread_id, binding.codex_turn_id.as_deref())
-                    .await;
+                let _ = client.interrupt_turn(&thread, turn.as_deref()).await;
             });
         }
     }
@@ -433,10 +471,26 @@ impl CodexTurnObserver for SteerCoordinator {
         codex_thread_id: &str,
         codex_turn_id: Option<&str>,
     ) {
-        *self.codex_binding.lock() = Some(ActiveCodexBinding {
+        // Cover the gap between taking the request history and receiving turn/start. Admission
+        // takes the same locks in the same order, so a racing steer goes through exactly one path.
+        let mut queue = self.queue.lock();
+        if queue.admission_closed {
+            return;
+        }
+        let mut slot = self.codex_binding.lock();
+        let binding = ActiveCodexBinding {
             client,
             codex_thread_id: codex_thread_id.to_owned(),
             codex_turn_id: codex_turn_id.map(str::to_owned),
-        });
+        };
+        let SteerQueue {
+            entries,
+            native_in_flight_ids,
+            ..
+        } = &mut *queue;
+        for entry in entries {
+            self.forward_native(&binding, entry, native_in_flight_ids);
+        }
+        *slot = Some(binding);
     }
 }

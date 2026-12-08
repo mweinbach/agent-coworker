@@ -174,6 +174,15 @@ impl StreamEventProjector {
         self.capabilities
     }
 
+    /// Finish only streamed prose and reasoning when steering supersedes a generation.
+    /// The next model step stays in this turn and must start fresh item occurrences.
+    pub fn finish_partial_step(&mut self, turn_id: &str) -> Vec<ProjectedNotification> {
+        let mut out = Vec::new();
+        self.close_open_reasoning_for_turn(&mut out, turn_id);
+        self.close_open_assistant_before_boundary(&mut out, turn_id);
+        out
+    }
+
     pub fn project(&mut self, event: &StreamEvent) -> Vec<ProjectedNotification> {
         let mut out = Vec::new();
         match event {

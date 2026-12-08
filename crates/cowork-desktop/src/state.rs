@@ -3286,22 +3286,21 @@ impl AppState {
         changed
     }
 
-    fn resolve_provider_oauth_method(&self, provider: &str) -> String {
+    fn resolve_provider_oauth_method(&self, provider: &str) -> Option<String> {
         if let Some(specs) = self.provider_auth_method_specs.get(provider)
-            && let Some(m) = specs.iter().find(|m| m.method_type == "oauth")
+            && specs.iter().any(|m| !m.method_type.is_empty())
         {
-            return m.id.clone();
+            return specs
+                .iter()
+                .find(|m| m.method_type == "oauth")
+                .map(|m| m.id.clone());
         }
-        if let Some(ids) = self.provider_auth_methods.get(provider)
-            && let Some(id) = ids.iter().find(|id| id.contains("oauth"))
-        {
-            return id.clone();
-        }
-        if provider == "codex-cli" {
-            "oauth_cli".to_string()
-        } else {
-            "oauth".to_string()
-        }
+        cowork_config::ProviderName::parse(provider)?
+            .spec()
+            .auth_methods
+            .iter()
+            .find(|m| m.method_type == "oauth")
+            .map(|m| m.id.clone())
     }
 
     fn resolve_provider_api_key_method(&self, provider: &str) -> Option<String> {
@@ -10498,7 +10497,9 @@ impl AppState {
                 provider,
             } => {
                 let cwd = self.workspace_path(&workspace_id);
-                let method_id = self.resolve_provider_oauth_method(&provider);
+                let Some(method_id) = self.resolve_provider_oauth_method(&provider) else {
+                    return;
+                };
                 let params = ProviderAuthAuthorizeParams {
                     cwd,
                     provider,
@@ -16413,13 +16414,16 @@ impl AppState {
         else {
             return;
         };
-        let method_id = evt
+        let Some(method_id) = evt
             .get("methodId")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| self.resolve_provider_oauth_method(provider));
+            .or_else(|| self.resolve_provider_oauth_method(provider))
+        else {
+            return;
+        };
         let challenge = evt.get("challenge").unwrap_or(evt);
         let challenge_is_auto = challenge
             .get("method")
@@ -23974,6 +23978,18 @@ mod tests {
             .find(|t| t.id == "th-server-2")
             .expect("expected second server thread");
         assert_eq!(th2.reasoning_effort.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn api_only_providers_never_get_a_synthetic_oauth_method() {
+        let state = AppState::default();
+        for provider in ["google", "openai", "anthropic"] {
+            assert_eq!(state.resolve_provider_oauth_method(provider), None);
+        }
+        assert_eq!(
+            state.resolve_provider_oauth_method("codex-cli").as_deref(),
+            Some("oauth_cli")
+        );
     }
 
     #[test]

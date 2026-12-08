@@ -164,7 +164,7 @@ fn provider_display_title(summary: &ProviderSummary) -> &str {
     }
 }
 
-fn resolved_auth_methods(
+pub(crate) fn resolved_auth_methods(
     s: &AppState,
     provider_id: &str,
 ) -> Vec<cowork_config::ProviderAuthMethod> {
@@ -1014,11 +1014,11 @@ fn expanded_provider_body(
             body = body.child(cfg_col);
         }
 
-        // 3. OAuth methods (driven strictly by canonical `authMethods`; hide manual code input for `oauthMode: "auto"`)
+        // 3. Only code-based OAuth methods need a manual callback field.
         for oauth_method in oauth_methods {
             let ws_oauth = active_ws_id.map(str::to_owned);
             let prov_oauth = summary.id.clone();
-            let is_auto = oauth_method.oauth_mode.as_deref() == Some("auto");
+            let requires_code = oauth_method.oauth_mode.as_deref() == Some("code");
 
             let ws_cb = active_ws_id.map(str::to_owned);
             let prov_cb = summary.id.clone();
@@ -1039,7 +1039,7 @@ fn expanded_provider_body(
                     .build(k),
             );
 
-            if !is_auto {
+            if requires_code {
                 oauth_actions = oauth_actions
                     .child(
                         FilledField::new(&s.settings_ui.oauth_code_edit)
@@ -1087,10 +1087,10 @@ fn expanded_provider_body(
                     .unwrap_or(ch)
                     .get("instructions")
                     .and_then(Value::as_str)
-                    .unwrap_or(if is_auto {
-                        "Complete authorization in your browser to finish signing in."
-                    } else {
+                    .unwrap_or(if requires_code {
                         "Complete authorization in your browser, then paste the code above."
+                    } else {
+                        "Complete authorization in your browser to finish signing in."
                     });
                 oauth_col = oauth_col.child(text(instr).font(t.body).color(t.text_muted).wrap());
                 if let Some(safe_url) = ch

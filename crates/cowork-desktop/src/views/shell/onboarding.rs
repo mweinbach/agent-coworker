@@ -26,7 +26,7 @@ use crate::views::base::{
 use crate::views::settings::icons as settings_icons;
 use crate::views::settings::primitives::{EntityIconSize, entity_icon};
 use crate::views::settings::providers::{
-    client_sign_in_row, fallback_providers, is_provider_connected,
+    client_sign_in_row, fallback_providers, is_provider_connected, resolved_auth_methods,
 };
 use crate::views::settings::providers_utils::sort_and_filter_providers;
 use crate::views::settings::providers_utils::uses_client_login;
@@ -762,27 +762,6 @@ fn build_workspace_step(
     (body, footer)
 }
 
-fn supports_oauth(provider_id: &str, methods: &[String]) -> bool {
-    methods.iter().any(|m| {
-        let lower = m.to_ascii_lowercase();
-        lower.contains("oauth") || lower.contains("device") || lower.contains("cli")
-    }) || matches!(
-        provider_id,
-        "anthropic" | "openai" | "openai-codex" | "codex-cli" | "google"
-    )
-}
-
-fn supports_api_key(provider_id: &str, methods: &[String]) -> bool {
-    if matches!(provider_id, "ollama" | "lmstudio" | "codex-cli") {
-        return false;
-    }
-    methods.is_empty()
-        || methods.iter().any(|m| {
-            let lower = m.to_ascii_lowercase();
-            lower.contains("api") || lower.contains("key") || lower == "default"
-        })
-}
-
 fn extract_challenge<'a>(s: &'a AppState, provider_id: &str) -> Option<&'a Value> {
     let val = s.last_auth_challenge.as_ref()?;
     let target = val.get("event").unwrap_or(val);
@@ -1081,17 +1060,19 @@ fn build_expanded_provider_controls(
         return lm_detail;
     }
 
-    let methods = s
-        .provider_auth_methods
-        .get(&prov.id)
-        .cloned()
-        .unwrap_or_default();
-    let has_api = supports_api_key(&prov.id, &methods);
-    let has_oauth = supports_oauth(&prov.id, &methods) && !uses_client_login(status);
+    let methods = resolved_auth_methods(s, &prov.id);
+    // The onboarding field sets the model provider's primary key, never an optional tool key.
+    let api_method = methods.iter().find(|m| {
+        m.method_type == "api"
+            && m.id == "api_key"
+            && m.fields.as_deref().is_none_or(<[_]>::is_empty)
+    });
+    let oauth_method = methods.iter().find(|m| m.method_type == "oauth");
     if let Some(sign_in) = client_sign_in_row(prov, status, ws_id, k, t) {
         detail = detail.child(sign_in);
     }
-    if has_api {
+    if let Some(method) = api_method {
+        let method_id = method.id.clone();
         let saved_mask = status.and_then(|st| st.saved_api_key_mask.as_deref());
         let mask_non_empty = saved_mask.filter(|m| !m.trim().is_empty());
         let mut label_row = row()
@@ -1104,22 +1085,26 @@ fn build_expanded_provider_controls(
                 label_row.child(status_badge(k, t, format!("Saved ({mask})"), Tone::Success));
         }
 
-        let input = el().w(316.0).shrink().child(
-            FilledInput::new(
-                TextInput::new(&s.shell_ui.onboarding_api_key_edit)
-                    .label(format!("{display_name} API key"))
-                    .placeholder(if mask_non_empty.is_some() {
-                        "Enter replacement API key…"
-                    } else {
-                        "Paste your API key…"
-                    })
-                    .secure()
-                    .revealed(s.shell_ui.onboarding_api_key_revealed)
-                    .on_edit(|s: &mut AppState| &mut s.shell_ui.onboarding_api_key_edit),
-                &s.shell_ui.onboarding_api_key_edit,
-            )
-            .build(k, t),
-        );
+        let input = el()
+            .key("onboarding-provider-api-key")
+            .w(316.0)
+            .shrink()
+            .child(
+                FilledInput::new(
+                    TextInput::new(&s.shell_ui.onboarding_api_key_edit)
+                        .label(format!("{display_name} API key"))
+                        .placeholder(if mask_non_empty.is_some() {
+                            "Enter replacement API key…"
+                        } else {
+                            "Paste your API key…"
+                        })
+                        .secure()
+                        .revealed(s.shell_ui.onboarding_api_key_revealed)
+                        .on_edit(|s: &mut AppState| &mut s.shell_ui.onboarding_api_key_edit),
+                    &s.shell_ui.onboarding_api_key_edit,
+                )
+                .build(k, t),
+            );
 
         let reveal_btn = IconButton::new(if s.shell_ui.onboarding_api_key_revealed {
             &settings_icons::EYE_OFF
@@ -1158,9 +1143,10 @@ fn build_expanded_provider_controls(
                                 let val = s.shell_ui.onboarding_api_key_edit.text.trim().to_owned();
                                 if !val.is_empty() {
                                     s.dispatch(Action::Settings(
-                                        SettingsAction::SetProviderApiKey {
+                                        SettingsAction::SetProviderApiKeyForMethod {
                                             workspace_id: ws_save.clone(),
                                             provider: prov_save.clone(),
+                                            method_id: method_id.clone(),
                                             api_key: val,
                                         },
                                     ));
@@ -1173,38 +1159,19 @@ fn build_expanded_provider_controls(
         );
     }
 
-    if has_oauth {
+    if let Some(method) = oauth_method
+        && !uses_client_login(status)
+    {
         let ws_oauth = ws_id.to_owned();
         let prov_oauth = prov.id.clone();
         let ws_cb = ws_id.to_owned();
         let prov_cb = prov.id.clone();
-        let oauth_spec = s
-            .provider_auth_method_specs
-            .get(&prov.id)
-            .and_then(|specs| specs.iter().find(|m| m.method_type == "oauth"));
-        let method_id = oauth_spec
-            .map(|m| m.id.clone())
-            .or_else(|| {
-                methods
-                    .iter()
-                    .find(|m| m.to_ascii_lowercase().contains("oauth"))
-                    .cloned()
-            })
-            .unwrap_or_else(|| {
-                if prov.id == "codex-cli" {
-                    "oauth_cli".to_owned()
-                } else {
-                    "oauth".to_owned()
-                }
-            });
-        let is_auto = oauth_spec
-            .and_then(|m| m.oauth_mode.as_deref())
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("auto"))
-            || prov.id == "codex-cli";
+        let method_id = method.id.clone();
+        let requires_code = method.oauth_mode.as_deref() == Some("code");
         let code_empty = s.shell_ui.onboarding_oauth_code_edit.text.trim().is_empty();
 
-        let mut oauth_col = col().w_full().gap(6.0);
-        if has_api {
+        let mut oauth_col = col().key("onboarding-provider-oauth").w_full().gap(6.0);
+        if api_method.is_some() {
             oauth_col = oauth_col.child(hairline(t)).child(el().h(layout::SPACE_XS));
         }
         let mut oauth_actions = row()
@@ -1222,7 +1189,7 @@ fn build_expanded_provider_controls(
                     })
                     .build(k),
             );
-        if !is_auto {
+        if requires_code {
             oauth_actions = oauth_actions
                 .child(
                     FilledField::new(&s.shell_ui.onboarding_oauth_code_edit)
@@ -1230,7 +1197,8 @@ fn build_expanded_provider_controls(
                         .placeholder("Paste code if prompted…")
                         .width(272.0)
                         .on_edit(|s: &mut AppState| &mut s.shell_ui.onboarding_oauth_code_edit)
-                        .build(k, t),
+                        .build(k, t)
+                        .key("onboarding-provider-oauth-code"),
                 )
                 .child(
                     secondary_button("Submit")
@@ -1882,6 +1850,44 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_offers_only_the_providers_declared_auth_controls() {
+        for id in [
+            "google",
+            "openai",
+            "anthropic",
+            "claude-sdk",
+            "antigravity-acp",
+            "codex-cli",
+        ] {
+            let mut s = populated_state(false);
+            s.shell_ui.onboarding_step = 2;
+            s.shell_ui.onboarding_expanded_provider = Some(id.into());
+            s.provider_catalog = fallback_providers()
+                .into_iter()
+                .filter(|p| p.id == id)
+                .collect();
+            let mut rt = Runtime::new(s, test_shell_root, SNAP_VIEWPORT, Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(
+                rt.presented("onboarding-provider-api-key").is_some(),
+                id != "codex-cli",
+                "{id}"
+            );
+            assert_eq!(
+                rt.presented("onboarding-provider-oauth").is_some(),
+                id == "codex-cli",
+                "{id}"
+            );
+            assert!(
+                rt.presented("onboarding-provider-oauth-code").is_none(),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
     fn guided_onboarding_five_step_flow_skip_dialog_and_restart() {
         let s = base_state(false);
 
@@ -2100,6 +2106,28 @@ mod tests {
                 assert!(card_rect[3] < SNAP_VIEWPORT.1 - 32.0);
                 let rgba = render_offscreen_rgba(&gpu, &mut renderer, &mut rt, dark);
                 maybe_save_snap(&format!("03_provider_expanded_{suffix}"), &rgba, 2.0);
+            }
+
+            // A connected Google account can replace its API key without a browser flow.
+            {
+                let mut s = populated_state(dark);
+                s.shell_ui.onboarding_step = 2;
+                s.shell_ui.onboarding_expanded_provider = Some("google".into());
+                let ws = s.workspace_runtime_by_id.get_mut("ws-demo").unwrap();
+                ws.provider_statuses = vec![ProviderStatusSummary {
+                    provider: "google".into(),
+                    connected: true,
+                    auth_method: Some("api_key".into()),
+                    saved_api_key_mask: Some("demo…1234".into()),
+                    ..Default::default()
+                }];
+                let mut rt = Runtime::new(s, test_shell_root, SNAP_VIEWPORT, Env::new(dark, 2.0));
+                rt.frame(0.0);
+                rt.frame(1.0);
+                assert!(rt.presented("onboarding-provider-api-key").is_some());
+                assert!(rt.presented("onboarding-provider-oauth").is_none());
+                let rgba = render_offscreen_rgba(&gpu, &mut renderer, &mut rt, dark);
+                maybe_save_snap(&format!("03_google_api_key_{suffix}"), &rgba, 2.0);
             }
 
             // Client-owned logins can complete onboarding without a second browser login.

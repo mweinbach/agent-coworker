@@ -712,6 +712,8 @@ if gemini_dir:
     except OSError:
         settings = {}
 authed = settings.get("modelProvider") == "gemini" and bool(os.environ.get("GEMINI_API_KEY"))
+if not gemini_dir and "--include-default-customizations=false" in args and "GEMINI_API_KEY" not in os.environ:
+    authed = "client"
 
 for line in sys.stdin:
     line = line.strip()
@@ -817,7 +819,7 @@ for line in sys.stdin:
     let budget = StepBudget::unbounded(Some(CancellationToken::new()));
     let mut events = Vec::new();
     let res1 = transport
-        .stream_step(req1, &budget, &mut |ev| events.push(ev))
+        .stream_step(req1.clone(), &budget, &mut |ev| events.push(ev))
         .await
         .expect("Antigravity ACP turn succeeds");
 
@@ -899,6 +901,22 @@ for line in sys.stdin:
     assert_eq!(
         text2,
         "model=gemini-4-neon;thought=xhigh;authed=True;perm=opt-deny;resumed=True"
+    );
+    let native = deny_transport
+        .stream_step(
+            ProviderStepRequest {
+                api_key: None,
+                ..req1
+            },
+            &budget,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(
+        native.assistant.content.iter().any(
+            |b| matches!(b, ContentBlock::Text { text, .. } if text.contains("authed=client"))
+        )
     );
 }
 
@@ -1781,6 +1799,10 @@ async fn claude_sdk_isolates_cli_against_repository_hooks_for_api_key_and_oauth(
 import json, os, sys
 
 args = sys.argv[1:]
+if args[-2:] == ["auth", "status"]:
+    assert "CLAUDE_CONFIG_DIR" not in os.environ
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai"}))
+    sys.exit(0)
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1799,6 +1821,7 @@ for line in sys.stdin:
     elif msg.get("type") == "user":
         payload = json.dumps({
             "args": args,
+            "has_config_dir": "CLAUDE_CONFIG_DIR" in os.environ,
             "has_oauth": "CLAUDE_CODE_OAUTH_TOKEN" in os.environ,
             "has_api_key": "ANTHROPIC_API_KEY" in os.environ,
         })
@@ -1823,7 +1846,7 @@ for line in sys.stdin:
     env.insert("HOME".into(), tmp.path().to_string_lossy().into_owned());
     env.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
 
-    let mut transport = ClaudeSdkTransport::with_env(env);
+    let mut transport = ClaudeSdkTransport::with_env(env.clone());
     transport.command_override = Some((script_path.to_string_lossy().into_owned(), Vec::new()));
 
     let mut provider_options = Map::new();
@@ -1910,7 +1933,7 @@ for line in sys.stdin:
         turn_id: "turn-iso-oauth".to_owned(),
     };
     let oauth_res = transport
-        .stream_step(oauth_req, &budget, &mut |_| {})
+        .stream_step(oauth_req.clone(), &budget, &mut |_| {})
         .await
         .expect("OAuth token turn succeeds");
     let oauth_text = oauth_res
@@ -1956,6 +1979,42 @@ for line in sys.stdin:
         oauth_settings_val["enableAllProjectMcpServers"],
         json!(false)
     );
+    // An existing Claude Code login stays in the client. The CLI gets neither a proxy
+    // token nor permission to load user or project settings.
+    env.insert(
+        "COWORK_CLAUDE_SDK_BIN".into(),
+        script_path.display().to_string(),
+    );
+    let native = ClaudeSdkTransport::with_env(env)
+        .stream_step(
+            ProviderStepRequest {
+                api_key: None,
+                ..oauth_req
+            },
+            &budget,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let native: Value = native
+        .assistant
+        .content
+        .iter()
+        .find_map(|b| match b {
+            ContentBlock::Text { text, .. } => serde_json::from_str(text).ok(),
+            _ => None,
+        })
+        .unwrap();
+    for field in ["has_oauth", "has_api_key", "has_config_dir"] {
+        assert_eq!(native[field], false);
+    }
+    let args = native["args"].as_array().unwrap();
+    assert!(!args.contains(&json!("--bare")));
+    assert!(
+        args.windows(2)
+            .any(|a| a[0] == "--setting-sources" && a[1] == "")
+    );
+    assert!(args.contains(&json!("--strict-mcp-config")));
 }
 
 #[cfg(unix)]

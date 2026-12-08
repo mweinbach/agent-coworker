@@ -1404,12 +1404,57 @@ fn merge_custom_models_and_preferences(
     entry
 }
 
+async fn client_logins(
+    opts: &CatalogBuildOptions,
+    paths: &AiCoworkerPaths,
+    store: &ConnectionStore,
+    workspace_roots: &[PathBuf],
+    refresh: bool,
+) -> HashMap<ProviderName, crate::native_login::Client> {
+    let check = |provider| async move {
+        if resolve_provider_api_key(provider, Some(store), &opts.env).is_some() {
+            return None;
+        }
+        crate::native_login::detect(
+            provider,
+            &paths.root_dir,
+            &opts.env,
+            workspace_roots,
+            refresh,
+        )
+        .await
+        .map(|login| (provider, login))
+    };
+    let (codex, claude, agy) = tokio::join!(
+        check(ProviderName::CodexCli),
+        check(ProviderName::ClaudeSdk),
+        check(ProviderName::AntigravityAcp)
+    );
+    [codex, claude, agy].into_iter().flatten().collect()
+}
+
 pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatalogPayload {
+    build_provider_catalog_for_workspaces(opts, &default_workspace_roots(opts)).await
+}
+
+fn default_workspace_roots(opts: &CatalogBuildOptions) -> Vec<PathBuf> {
+    std::env::current_dir()
+        .ok()
+        .into_iter()
+        .chain(opts.env.get("AGENT_WORKING_DIR").map(PathBuf::from))
+        .collect()
+}
+
+pub async fn build_provider_catalog_for_workspaces(
+    opts: &CatalogBuildOptions,
+    workspace_roots: &[PathBuf],
+) -> ProviderCatalogPayload {
     let built_in_dir = opts.built_in_dir.as_path();
     let paths: AiCoworkerPaths = get_ai_coworker_paths(Some(&opts.homedir), &opts.env);
     let store = read_connection_store(&paths)
         .await
         .unwrap_or_else(|_| ConnectionStore::empty());
+    let logins = client_logins(opts, &paths, &store, workspace_roots, opts.refresh).await;
     let custom_store = read_custom_model_store(&paths)
         .await
         .unwrap_or_else(|_| cowork_config::CustomModelStore::empty());
@@ -1632,7 +1677,8 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                 let has_saved = store.services.get(&provider).is_some_and(|e| {
                     matches!(e.mode, ConnectionMode::ApiKey | ConnectionMode::Oauth)
                 });
-                let is_conn = has_auth_file || has_saved;
+                let login = logins.get(&provider);
+                let is_conn = has_auth_file || has_saved || login.is_some();
                 let has_codex_override = env_non_empty(&opts.env, "COWORK_CODEX_APP_SERVER_BIN")
                     .or_else(|| env_non_empty(&opts.env, "COWORK_CODEX_APP_SERVER_COMMAND"))
                     .is_some();
@@ -1687,37 +1733,51 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
                         .filter(|p| p.is_dir())
                         .unwrap_or_else(|| opts.homedir.clone());
                     let status = resolve_codex_app_server_status(&paths.root_dir, &opts.env);
-                    let live_res: Result<ModelDiscoveryResult, String> = if !status.available {
-                        Err(status.message)
-                    } else {
-                        let cmd = status.command.unwrap_or_else(|| "codex".to_string());
-                        let args = status.args.unwrap_or_default();
-                        match CodexAppServerClient::spawn_stdio(
-                            &cmd,
-                            &args,
-                            &spawn_cwd,
-                            &paths.root_dir,
-                            &opts.env,
-                            None,
-                        )
-                        .await
-                        {
-                            Ok(codex_client) => {
-                                let res = list_codex_models(&codex_client, timeout).await;
-                                codex_client.close().await;
-                                res.map(|models| ModelDiscoveryResult {
-                                    provider,
-                                    source: ModelDiscoverySource::AppServer,
-                                    models,
-                                    updated_at: None,
-                                    expires_at: None,
-                                    message: None,
-                                })
-                                .map_err(|e| e.message)
+                    let live_res: Result<ModelDiscoveryResult, String> =
+                        if !status.available && login.is_none() {
+                            Err(status.message)
+                        } else {
+                            let (cmd, args, spawn_env) = match login {
+                                Some(client) => (
+                                    client.command.clone(),
+                                    client.args.clone(),
+                                    client.spawn_env(&opts.env),
+                                ),
+                                None => (
+                                    status.command.unwrap_or_default(),
+                                    status.args.unwrap_or_default(),
+                                    crate::codex_app_server::build_codex_spawn_env(
+                                        &paths.root_dir,
+                                        &opts.env,
+                                    ),
+                                ),
+                            };
+                            match CodexAppServerClient::spawn_with_env(
+                                &cmd,
+                                &args,
+                                &spawn_cwd,
+                                spawn_env,
+                                None,
+                                Some(Vec::new()),
+                            )
+                            .await
+                            {
+                                Ok(codex_client) => {
+                                    let res = list_codex_models(&codex_client, timeout).await;
+                                    codex_client.close().await;
+                                    res.map(|models| ModelDiscoveryResult {
+                                        provider,
+                                        source: ModelDiscoverySource::AppServer,
+                                        models,
+                                        updated_at: None,
+                                        expires_at: None,
+                                        message: None,
+                                    })
+                                    .map_err(|e| e.message)
+                                }
+                                Err(e) => Err(e.message),
                             }
-                            Err(e) => Err(e.message),
-                        }
-                    };
+                        };
 
                     match live_res {
                         Ok(disc) => {
@@ -1790,6 +1850,9 @@ pub async fn build_provider_catalog(opts: &CatalogBuildOptions) -> ProviderCatal
             _ => {
                 let api_key = resolve_provider_api_key(provider, Some(&store), &opts.env);
                 let has_creds = api_key.is_some()
+                    || logins.contains_key(&provider)
+                    || (provider == ProviderName::AntigravityAcp
+                        && crate::antigravity_acp::antigravity_adc_requested(&opts.env))
                     || store.services.get(&provider).is_some_and(|e| {
                         matches!(e.mode, ConnectionMode::ApiKey | ConnectionMode::Oauth)
                     });
@@ -1999,7 +2062,7 @@ fn locale_compare_ids(a: &str, b: &str) -> std::cmp::Ordering {
 /// discovery result (any age) when present, else its bundled static entry; custom models and
 /// model preferences are then applied. `configured` lists providers with saved or ambient
 /// credentials (LM Studio: an API key or cached models; Bedrock: resolvable auth; Codex: an
-/// `auth.json`).
+/// `auth.json`) or a recent, positive sign-in check from an installed client.
 pub async fn read_provider_catalog_snapshot(opts: &CatalogBuildOptions) -> ProviderCatalogSnapshot {
     let built_in_dir = opts.built_in_dir.as_path();
     let paths: AiCoworkerPaths = get_ai_coworker_paths(Some(&opts.homedir), &opts.env);
@@ -2072,6 +2135,11 @@ pub async fn read_provider_catalog_snapshot(opts: &CatalogBuildOptions) -> Provi
             ProviderName::Lmstudio => lmstudio.api_key.is_some() || !entry.models.is_empty(),
             ProviderName::Bedrock => bedrock_auth.is_some(),
             ProviderName::CodexCli if has_codex_auth_file => true,
+            ProviderName::CodexCli | ProviderName::ClaudeSdk | ProviderName::AntigravityAcp
+                if crate::native_login::cached(provider, &paths.root_dir, &opts.env) =>
+            {
+                true
+            }
             _ => has_configured_credentials(provider, &store, &opts.env),
         };
         if is_configured {
@@ -2162,10 +2230,24 @@ pub async fn build_provider_statuses(
     opts: &CatalogBuildOptions,
     refresh_bedrock_discovery: bool,
 ) -> Vec<ProviderStatusEntry> {
+    build_provider_statuses_for_workspaces(
+        opts,
+        refresh_bedrock_discovery,
+        &default_workspace_roots(opts),
+    )
+    .await
+}
+
+pub async fn build_provider_statuses_for_workspaces(
+    opts: &CatalogBuildOptions,
+    refresh_bedrock_discovery: bool,
+    workspace_roots: &[PathBuf],
+) -> Vec<ProviderStatusEntry> {
     let paths = get_ai_coworker_paths(Some(&opts.homedir), &opts.env);
     let store = read_connection_store(&paths)
         .await
         .unwrap_or_else(|_| ConnectionStore::empty());
+    let logins = client_logins(opts, &paths, &store, workspace_roots, true).await;
     let checked_at = Utc::now().to_rfc3339();
     let client = build_http_client().expect("rustls HTTP client");
     let timeout = Duration::from_millis(
@@ -2308,10 +2390,30 @@ pub async fn build_provider_statuses(
             }
         }
 
+        if logins.contains_key(&provider) {
+            let client = match provider {
+                ProviderName::CodexCli => "Codex",
+                ProviderName::ClaudeSdk => "Claude Code",
+                ProviderName::AntigravityAcp => "Antigravity CLI",
+                _ => unreachable!(),
+            };
+            out.push(ProviderStatusEntry {
+                provider,
+                authorized: true,
+                verified: true,
+                mode: "oauth".into(),
+                account: None,
+                message: format!("Signed in through {client}."),
+                checked_at: checked_at.clone(),
+                method_id: Some("oauth_client".into()),
+                saved_api_key_masks,
+                saved_field_masks,
+            });
+            continue;
+        }
+
         if provider == ProviderName::CodexCli {
-            // Codex app-server authenticates only through its isolated ChatGPT account
-            // (`auth.json`); the transport never sends a saved API key, so do not report one as
-            // authorized just because a legacy connection-store entry exists.
+            // Cowork's own browser login takes precedence over the installed client.
             if paths.codex_auth_dir.join("auth.json").is_file() {
                 out.push(ProviderStatusEntry {
                     provider,
@@ -2333,37 +2435,35 @@ pub async fn build_provider_statuses(
             provider,
             ProviderName::ClaudeSdk | ProviderName::AntigravityAcp
         ) {
-            if let Some(entry) = store.services.get(&provider)
-                && entry.mode == ConnectionMode::ApiKey
-                && entry
-                    .api_key
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-            {
+            let key = resolve_provider_api_key(provider, Some(&store), &opts.env);
+            let adc = key.is_none()
+                && provider == ProviderName::AntigravityAcp
+                && crate::antigravity_acp::antigravity_adc_requested(&opts.env);
+            if key.is_some() || adc {
+                let oauth = provider == ProviderName::ClaudeSdk
+                    && crate::claude_sdk::claude_sdk_uses_oauth_token(key.as_deref());
+                let (mode, method, message) = if adc {
+                    (
+                        "credentials",
+                        "adc",
+                        "Google Cloud application default credentials configured.",
+                    )
+                } else if oauth {
+                    ("oauth", "api_key", "Using a configured Claude OAuth token.")
+                } else if saved_api_key_masks.is_some() {
+                    ("api_key", "api_key", "Credentials saved.")
+                } else {
+                    ("api_key", "api_key", "Using an environment API key.")
+                };
                 out.push(ProviderStatusEntry {
                     provider,
                     authorized: true,
                     verified: false,
-                    mode: "api_key".into(),
+                    mode: mode.into(),
                     account: None,
-                    message: "Credentials saved.".into(),
+                    message: message.into(),
                     checked_at: checked_at.clone(),
-                    method_id: Some("api_key".into()),
-                    saved_api_key_masks,
-                    saved_field_masks,
-                });
-                continue;
-            }
-            if resolve_provider_api_key(provider, None, &opts.env).is_some() {
-                out.push(ProviderStatusEntry {
-                    provider,
-                    authorized: true,
-                    verified: false,
-                    mode: "api_key".into(),
-                    account: None,
-                    message: "Using an environment API key.".into(),
-                    checked_at: checked_at.clone(),
-                    method_id: Some("api_key".into()),
+                    method_id: Some(method.into()),
                     saved_api_key_masks,
                     saved_field_masks,
                 });

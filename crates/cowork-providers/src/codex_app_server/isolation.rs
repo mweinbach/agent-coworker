@@ -172,9 +172,8 @@ pub fn resolve_codex_app_server_status(
         };
     }
 
-    // TS `getCodexAppServerInstallStatus` parity: only an explicit override or the pinned,
-    // checksum-verified managed runtime ever runs. `PATH` is never searched, so a foreign
-    // `codex` binary (or one planted in a relative/empty `PATH` entry) is never executed.
+    // This reports the managed runtime or its override. Detection of a signed-in
+    // system client is separate and never searches arbitrary PATH entries.
     CodexInstallStatus {
         available: false,
         source: "missing".to_string(),

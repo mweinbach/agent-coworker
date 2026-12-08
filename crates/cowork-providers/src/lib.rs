@@ -30,6 +30,7 @@ pub mod google_interactions;
 pub(crate) mod harness_mcp_bridge;
 pub mod managed_runtime;
 pub mod models_dev_refresh;
+mod native_login;
 pub(crate) mod native_permission_coordinator;
 pub mod oauth;
 pub mod openai_responses;

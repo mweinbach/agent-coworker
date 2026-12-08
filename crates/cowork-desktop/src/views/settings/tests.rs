@@ -2851,3 +2851,32 @@ fn desktop_settings_switches_toggle_and_rerender_on_click() {
         rt.frame(1.0 / 60.0);
     }
 }
+
+#[test]
+fn client_sign_in_controls_follow_status_even_if_catalog_is_stale() {
+    for id in ["codex-cli", "claude-sdk", "antigravity-acp"] {
+        let mut summary = ProviderSummary {
+            id: id.into(),
+            ..Default::default()
+        };
+        let status = ProviderStatusSummary {
+            provider: id.into(),
+            connected: true,
+            healthy: true,
+            auth_method: Some("oauth_client".to_string()),
+            ..Default::default()
+        };
+        assert!(is_provider_connected(&summary, Some(&status), None));
+        assert_eq!(
+            provider_status_badge(&summary, Some(&status)),
+            ("Signed in", Tone::Success)
+        );
+        summary.configured = true;
+        let signed_out = ProviderStatusSummary {
+            provider: id.into(),
+            auth_method: Some("missing".into()),
+            ..Default::default()
+        };
+        assert!(!is_provider_connected(&summary, Some(&signed_out), None));
+    }
+}

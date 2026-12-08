@@ -29,7 +29,7 @@ use crate::views::settings::primitives::{
 };
 use crate::views::settings::providers_utils::{
     extract_rate_limit_hint, format_auth_method_label, model_display_name, provider_status_badge,
-    sort_and_filter_provider_refs,
+    sort_and_filter_provider_refs, uses_client_login,
 };
 use crate::views::settings::shell::PageContent;
 
@@ -80,7 +80,64 @@ pub fn is_provider_connected(
             .unwrap_or(summary.configured);
         return lm_enabled && status.is_some_and(|st| st.healthy || st.connected);
     }
+    if client_name(&summary.id).is_some()
+        && let Some(st) = status
+    {
+        // A sign-out can arrive after a catalog that still lists the client.
+        return st.healthy || st.connected;
+    }
     summary.configured || status.is_some_and(|st| st.healthy || st.connected)
+}
+
+fn client_name(provider: &str) -> Option<&'static str> {
+    match provider {
+        "codex-cli" => Some("Codex"),
+        "claude-sdk" => Some("Claude Code"),
+        "antigravity-acp" => Some("Antigravity CLI"),
+        _ => None,
+    }
+}
+
+pub(crate) fn client_sign_in_row(
+    summary: &ProviderSummary,
+    status: Option<&ProviderStatusSummary>,
+    workspace_id: &str,
+    k: &Kit,
+    t: &ThemeTokens,
+) -> Option<El> {
+    let client = client_name(&summary.id)?;
+    let message = if uses_client_login(status) {
+        format!("Manage your account in {client}.")
+    } else if is_provider_connected(summary, status, None) {
+        return None;
+    } else {
+        format!("Sign in to {client}, then check again.")
+    };
+    let workspace_id = workspace_id.to_owned();
+    Some(
+        row()
+            .w_full()
+            .center_y()
+            .gap(layout::SPACE_SM)
+            .child(
+                text(message)
+                    .font(t.caption)
+                    .color(t.text_muted)
+                    .grow(1.0)
+                    .shrink()
+                    .wrap(),
+            )
+            .child(
+                secondary_button("Check again")
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| {
+                        s.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
+                            workspace_id: workspace_id.clone(),
+                        }));
+                    })
+                    .build(k),
+            ),
+    )
 }
 
 /// Computes preview labels and overflow count for a provider's model badges.
@@ -675,7 +732,7 @@ fn expanded_provider_body(
         .collect();
     let oauth_methods: Vec<&cowork_config::ProviderAuthMethod> = auth_methods
         .iter()
-        .filter(|m| m.method_type == "oauth")
+        .filter(|m| m.method_type == "oauth" && !uses_client_login(status))
         .collect();
 
     let mut body = col()
@@ -686,6 +743,11 @@ fn expanded_provider_body(
         .gap(14.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted);
 
+    if let Some(ws_id) = active_ws_id
+        && let Some(sign_in) = client_sign_in_row(summary, status, ws_id, k, t)
+    {
+        body = body.child(sign_in);
+    }
     if let Some(hint) = status.and_then(|st| extract_rate_limit_hint(st.rate_limits.as_ref())) {
         body = body.child(Banner::new(Tone::Neutral, hint).build(k, t));
     }
@@ -1141,7 +1203,7 @@ fn expanded_provider_body(
         body = body.child(models_block);
     }
 
-    if is_provider_connected(summary, status, active_ws) {
+    if !uses_client_login(status) && is_provider_connected(summary, status, active_ws) {
         let pid_logout = summary.id.clone();
         body = body.child(
             row()

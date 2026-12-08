@@ -1034,25 +1034,26 @@ fn build_claude_sdk_args(
     tools_disabled: bool,
     system_prompt_path: Option<&Path>,
     mcp_config_path: Option<&Path>,
+    client_login: bool,
 ) -> Vec<String> {
     let mut args = base_args;
     args.push("--print".to_owned());
-    if !claude_sdk_uses_oauth_token(request.api_key.as_deref()) {
+    if !client_login && !claude_sdk_uses_oauth_token(request.api_key.as_deref()) {
         // Bare mode skips all auto-discovery of project/user hooks, `CLAUDE.md`, skills,
         // custom commands, subagents, installed plugins, auto-memory, and `.mcp.json`. It
         // intentionally ignores OAuth credentials (`CLAUDE_CODE_OAUTH_TOKEN`), so OAuth runs
         // rely on the setting-source restriction below instead.
         args.push("--bare".to_owned());
     }
-    // Bare mode still reads settings files (permission rules, `defaultMode`, `env`), so in both
-    // modes restrict settings strictly to `user` scope (Cowork's isolated `CLAUDE_CONFIG_DIR`):
+    // Client sign-in uses the normal profile but no settings sources. Explicit credentials
+    // allow only the user scope inside Cowork's isolated CLAUDE_CONFIG_DIR. In either case,
     // untrusted repository `project` (`.claude/settings.json`, `CLAUDE.md`, project
     // skills/agents) and `local` (`.claude/settings.local.json`) settings are never loaded,
     // paired with CLI-precedence `disableAllHooks`, an explicit `default` permission mode (which
     // overrides any `defaultMode`), `--strict-mcp-config`, and `--disable-slash-commands`.
     args.extend([
         "--setting-sources".to_owned(),
-        "user".to_owned(),
+        if client_login { "" } else { "user" }.to_owned(),
         "--permission-mode".to_owned(),
         "default".to_owned(),
         "--settings".to_owned(),
@@ -1147,8 +1148,27 @@ impl ClaudeSdkTransport {
             .unwrap_or_else(env_map_from_process);
         let cw_home = cowork_home(&env);
 
+        let cwd = native_runtime_cwd(&request.provider_options)?;
+        let login = if self.command_override.is_none()
+            && request
+                .api_key
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            crate::native_login::detect(
+                cowork_config::ProviderName::ClaudeSdk,
+                &cw_home,
+                &env,
+                std::slice::from_ref(&cwd),
+                false,
+            )
+            .await
+        } else {
+            None
+        };
         let (command, base_args) = match &self.command_override {
             Some((cmd, args)) => (cmd.clone(), args.clone()),
+            None if let Some(client) = &login => (client.command.clone(), client.args.clone()),
             None => {
                 let opts = self
                     .install_options
@@ -1157,8 +1177,6 @@ impl ClaudeSdkTransport {
                 ensure_claude_sdk_runtime_command(&cw_home, &env, &opts).await?
             }
         };
-
-        let cwd = native_runtime_cwd(&request.provider_options)?;
 
         let tools_disabled =
             self.disable_tools || request_disables_all_tools(&request.provider_options);
@@ -1246,6 +1264,7 @@ impl ClaudeSdkTransport {
             tools_disabled,
             system_prompt_file.as_ref().map(|f| f.path.as_path()),
             mcp_config_path.as_deref(),
+            login.is_some(),
         );
 
         let credential_proxy = if let Some(secret) = request
@@ -1278,7 +1297,10 @@ impl ClaudeSdkTransport {
             proxy_token: proxy.proxy_token().to_owned(),
             uses_oauth: claude_sdk_uses_oauth_token(request.api_key.as_deref()),
         });
-        let mut spawn_env = build_claude_sdk_spawn_env(&cw_home, &env, proxy_auth.as_ref());
+        let mut spawn_env = match login {
+            Some(client) => client.spawn_env(&env),
+            None => build_claude_sdk_spawn_env(&cw_home, &env, proxy_auth.as_ref()),
+        };
         if claude_sdk_thinking_disabled(&request.provider_options) {
             spawn_env.insert("MAX_THINKING_TOKENS".to_owned(), "0".to_owned());
         }

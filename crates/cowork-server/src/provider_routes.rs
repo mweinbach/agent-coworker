@@ -130,9 +130,9 @@ fn parse_provider_param(raw: &str) -> Result<ProviderName, JsonRpcLiteError> {
 }
 
 impl ServerRuntimeState {
-    /// Project directories an installed Antigravity CLI must not be taken from: the request's
+    /// Project directories an installed client must not be taken from: the request's
     /// workspace and the one this server was started for.
-    fn antigravity_workspace_roots(&self, cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fn provider_workspace_roots(&self, cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut roots = vec![cwd.to_path_buf()];
         if self.working_directory != cwd {
             roots.push(self.working_directory.clone());
@@ -184,7 +184,11 @@ impl ServerRuntimeState {
             self.invalidate_prompt_provider_catalog_cache();
         }
         let opts = self.catalog_build_options(cwd, refresh);
-        let payload = cowork_providers::build_provider_catalog(&opts).await;
+        let payload = cowork_providers::catalog::build_provider_catalog_for_workspaces(
+            &opts,
+            &self.provider_workspace_roots(cwd),
+        )
+        .await;
         let mut defaults: Map<String, Value> = payload
             .default
             .into_iter()
@@ -253,9 +257,10 @@ impl ServerRuntimeState {
             .resolve_workspace_path(params.cwd.as_deref(), "cowork/provider/status/refresh")
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let opts = self.catalog_build_options(&cwd, false);
-        let providers = cowork_providers::build_provider_statuses(
+        let providers = cowork_providers::catalog::build_provider_statuses_for_workspaces(
             &opts,
             params.refresh_bedrock_discovery.unwrap_or(false),
+            &self.provider_workspace_roots(&cwd),
         )
         .await;
         let session_id = self.get_or_create_workspace_state_id(&cwd);
@@ -504,7 +509,7 @@ impl ServerRuntimeState {
                 // Resolution can run a blocking system `agy --version` probe.
                 let root = paths.root_dir.clone();
                 let env = self.env.clone();
-                let roots = self.antigravity_workspace_roots(&cwd);
+                let roots = self.provider_workspace_roots(&cwd);
                 let status = tokio::task::spawn_blocking(move || {
                     resolve_antigravity_acp_status(&root, &env, &roots)
                 })
@@ -584,7 +589,7 @@ impl ServerRuntimeState {
                 let st = if antigravity_acp_override_configured(&self.env) {
                     let root = paths.root_dir.clone();
                     let env = self.env.clone();
-                    let roots = self.antigravity_workspace_roots(&cwd);
+                    let roots = self.provider_workspace_roots(&cwd);
                     tokio::task::spawn_blocking(move || {
                         resolve_antigravity_acp_status(&root, &env, &roots)
                     })

@@ -33,11 +33,18 @@ pub fn provider_priority_rank(id: &str) -> usize {
     }
 }
 
+pub(crate) fn uses_client_login(status: Option<&ProviderStatusSummary>) -> bool {
+    status.is_some_and(|st| st.connected && st.auth_method.as_deref() == Some("oauth_client"))
+}
+
 /// Computes badge label and tone for a provider summary + runtime status snapshot.
 pub fn provider_status_badge(
     summary: &ProviderSummary,
     status: Option<&ProviderStatusSummary>,
 ) -> (&'static str, Tone) {
+    if uses_client_login(status) {
+        return ("Signed in", Tone::Success);
+    }
     if let Some(st) = status {
         if st.healthy || st.connected {
             return ("Connected", Tone::Success);
@@ -59,6 +66,7 @@ pub fn format_auth_method_label(method: &str) -> String {
         "api_key" | "apikey" => "API key".to_string(),
         "exa_api_key" => "Exa API key".to_string(),
         "parallel_api_key" => "Parallel API key".to_string(),
+        "oauth_client" => "Client sign-in".to_string(),
         "oauth" | "oauth_cli" => "OAuth sign-in".to_string(),
         "oauth_callback" | "oauth-callback" => "OAuth callback".to_string(),
         "device_code" | "device-code" => "Device code".to_string(),

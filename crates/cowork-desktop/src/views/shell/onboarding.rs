@@ -25,8 +25,11 @@ use crate::views::base::{
 };
 use crate::views::settings::icons as settings_icons;
 use crate::views::settings::primitives::{EntityIconSize, entity_icon};
-use crate::views::settings::providers::{fallback_providers, is_provider_connected};
+use crate::views::settings::providers::{
+    client_sign_in_row, fallback_providers, is_provider_connected,
+};
 use crate::views::settings::providers_utils::sort_and_filter_providers;
+use crate::views::settings::providers_utils::uses_client_login;
 
 use super::icons;
 
@@ -843,6 +846,8 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
             } else {
                 ("Offline", Tone::Warning)
             }
+        } else if uses_client_login(status) {
+            ("Signed in", Tone::Success)
         } else if connected {
             ("Connected", Tone::Success)
         } else {
@@ -907,7 +912,7 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
                 s,
                 prov,
                 display_name,
-                status.and_then(|st| st.saved_api_key_mask.as_deref()),
+                status,
                 active_ws,
                 active_ws_id,
                 k,
@@ -936,7 +941,11 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
         .gap(16.0)
         .child(step_header(
             "Connect a provider",
-            "Add an API key or sign in to at least one model provider.",
+            if connected_count > 0 {
+                "Continue to choose a default model, or connect another provider."
+            } else {
+                "Sign in with an installed client or add an API key."
+            },
             Some(count_badge),
             t,
         ))
@@ -968,7 +977,7 @@ fn build_expanded_provider_controls(
     s: &AppState,
     prov: &ProviderSummary,
     display_name: &str,
-    saved_mask: Option<&str>,
+    status: Option<&ProviderStatusSummary>,
     active_ws: Option<&WorkspaceRecord>,
     active_ws_id: Option<&str>,
     k: &Kit,
@@ -1078,9 +1087,12 @@ fn build_expanded_provider_controls(
         .cloned()
         .unwrap_or_default();
     let has_api = supports_api_key(&prov.id, &methods);
-    let has_oauth = supports_oauth(&prov.id, &methods);
-
+    let has_oauth = supports_oauth(&prov.id, &methods) && !uses_client_login(status);
+    if let Some(sign_in) = client_sign_in_row(prov, status, ws_id, k, t) {
+        detail = detail.child(sign_in);
+    }
     if has_api {
+        let saved_mask = status.and_then(|st| st.saved_api_key_mask.as_deref());
         let mask_non_empty = saved_mask.filter(|m| !m.trim().is_empty());
         let mut label_row = row()
             .w_full()
@@ -2088,6 +2100,31 @@ mod tests {
                 assert!(card_rect[3] < SNAP_VIEWPORT.1 - 32.0);
                 let rgba = render_offscreen_rgba(&gpu, &mut renderer, &mut rt, dark);
                 maybe_save_snap(&format!("03_provider_expanded_{suffix}"), &rgba, 2.0);
+            }
+
+            // Client-owned logins can complete onboarding without a second browser login.
+            {
+                let mut s = populated_state(dark);
+                s.shell_ui.onboarding_step = 2;
+                s.shell_ui.onboarding_expanded_provider = Some("codex-cli".into());
+                let ws = s.workspace_runtime_by_id.get_mut("ws-demo").unwrap();
+                ws.provider_statuses = ["codex-cli", "claude-sdk", "antigravity-acp"]
+                    .into_iter()
+                    .map(|provider| ProviderStatusSummary {
+                        provider: provider.into(),
+                        connected: true,
+                        healthy: true,
+                        auth_method: Some("oauth_client".into()),
+                        ..Default::default()
+                    })
+                    .collect();
+                let mut rt = Runtime::new(s, test_shell_root, SNAP_VIEWPORT, Env::new(dark, 2.0));
+                rt.frame(0.0);
+                rt.frame(1.0);
+                let rgba = render_offscreen_rgba(&gpu, &mut renderer, &mut rt, dark);
+                maybe_save_snap(&format!("03_client_sign_in_{suffix}"), &rgba, 2.0);
+                click_key(&mut rt, "onboarding-continue");
+                assert_eq!(rt.state.shell_ui.onboarding_step, 3);
             }
 
             // 4. Defaults

@@ -602,3 +602,121 @@ rl.on("line", (line) => {{
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn client_logins_are_detected_refreshed_and_never_imported() {
+    use cowork_providers::{build_provider_statuses, read_provider_catalog_snapshot};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mut opts = CatalogBuildOptions {
+        homedir: home.clone(),
+        built_in_dir: BUILTIN_DIR.into(),
+        env: HashMap::from([
+            ("HOME".to_owned(), home.display().to_string()),
+            ("PATH".to_owned(), std::env::var("PATH").unwrap()),
+            (
+                "COWORK_ANTIGRAVITY_ACP_BIN".to_owned(),
+                bin.join("agy").display().to_string(),
+            ),
+            ("OPENAI_API_KEY".to_owned(), "unrelated-test-key".to_owned()),
+        ]),
+        provider_options: None,
+        refresh: false,
+        discovery_timeout_ms: Some(200),
+        base_url_overrides: HashMap::from([(ProviderName::Lmstudio, "http://127.0.0.1:9".into())]),
+    };
+    for name in ["codex", "claude", "agy"] {
+        let file = bin.join(name);
+        std::fs::write(&file, r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+home = Path(os.environ["HOME"])
+active = not (home / "signed-out").exists()
+assert "OPENAI_API_KEY" not in os.environ
+name = Path(sys.argv[0]).name
+with (home / "checks").open("a") as log: print(name, file=log)
+if name == "claude":
+    assert "CLAUDE_CONFIG_DIR" not in os.environ and sys.argv[-2:] == ["auth", "status"]
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai" if active else "api_key", "email": "private@example.org"}))
+elif name == "agy":
+    assert sys.argv[1:] == ["models"]
+    print("gemini-4-neon" if active else "sign in required")
+    sys.exit(0 if active else 1)
+else:
+    assert "CODEX_HOME" not in os.environ and sys.argv[1] == "app-server"
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method = msg["method"]
+        if method == "initialized": continue
+        if method == "account/read":
+            assert msg["params"] == {"refreshToken": False}
+            result = {"account":{"type":"chatgpt" if active else "apiKey", "email":"private@example.org"}}
+        elif method == "initialize": result = {}
+        else: raise AssertionError(method)
+        print(json.dumps({"id":msg["id"], "result":result}), flush=True)
+"#).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let clients = [
+        ProviderName::CodexCli,
+        ProviderName::ClaudeSdk,
+        ProviderName::AntigravityAcp,
+    ];
+    let statuses = build_provider_statuses(&opts, false).await;
+    let catalog = build_provider_catalog(&opts).await;
+    let snapshot = read_provider_catalog_snapshot(&opts).await;
+    for provider in clients {
+        let status = statuses.iter().find(|s| s.provider == provider).unwrap();
+        assert!(status.authorized && status.verified, "{status:?}");
+        assert_eq!(status.mode, "oauth");
+        assert_eq!(status.method_id.as_deref(), Some("oauth_client"));
+        assert!(status.account.is_none());
+        assert!(catalog.connected.iter().any(|id| id == provider.as_str()));
+        assert!(snapshot.configured.contains(&provider));
+    }
+    assert!(
+        !serde_json::to_string(&statuses)
+            .unwrap()
+            .contains("private@example.org")
+    );
+    let paths = get_ai_coworker_paths(Some(&home), &opts.env);
+    assert!(!paths.codex_auth_dir.join("auth.json").exists());
+    assert!(!paths.auth_dir.join("connections.json").exists());
+    let count = || {
+        std::fs::read_to_string(home.join("checks"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(count(), 3, "catalog and snapshots reused status checks");
+
+    std::fs::write(home.join("signed-out"), "").unwrap();
+    let refreshed = build_provider_statuses(&opts, false).await;
+    assert_eq!(count(), 6);
+    let after = read_provider_catalog_snapshot(&opts).await;
+    for provider in clients {
+        assert!(
+            !refreshed
+                .iter()
+                .find(|s| s.provider == provider)
+                .unwrap()
+                .authorized
+        );
+        assert!(!after.configured.contains(&provider));
+    }
+
+    // Saved and explicit credentials win and must not launch client probes.
+    std::fs::write(paths.codex_auth_dir.join("auth.json"), "{}").unwrap();
+    opts.env
+        .insert("ANTHROPIC_API_KEY".into(), "explicit-test-key".into());
+    opts.env.insert("AGY_ADC_AUTH".into(), "true".into());
+    let explicit = build_provider_statuses(&opts, false).await;
+    for provider in clients {
+        let status = explicit.iter().find(|s| s.provider == provider).unwrap();
+        assert!(status.authorized);
+        assert_ne!(status.method_id.as_deref(), Some("oauth_client"));
+    }
+    assert_eq!(count(), 6);
+}

@@ -291,8 +291,21 @@ impl ProviderTransport for CodexAppServerTransport {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| homedir.clone());
 
+        let login = if self.command_override.is_none() {
+            crate::native_login::detect(
+                ProviderName::CodexCli,
+                &resolved_cowork_home,
+                &env,
+                std::slice::from_ref(&cwd),
+                false,
+            )
+            .await
+        } else {
+            None
+        };
         let (command, args) = match &self.command_override {
             Some((cmd, a)) => (cmd.clone(), a.clone()),
+            None if let Some(client) = &login => (client.command.clone(), client.args.clone()),
             None => {
                 let cancel = budget.cancellation_token().clone();
                 tokio::select! {
@@ -393,12 +406,15 @@ impl ProviderTransport for CodexAppServerTransport {
         } else {
             request.authorized_tool_names.clone()
         };
-        let client = CodexAppServerClient::spawn_stdio_with_authorized_tools(
+        let spawn_env = match login {
+            Some(client) => client.spawn_env(&env),
+            None => build_codex_spawn_env(&resolved_cowork_home, &env),
+        };
+        let client = CodexAppServerClient::spawn_with_env(
             &command,
             &args,
             &cwd,
-            &resolved_cowork_home,
-            &env,
+            spawn_env,
             effective_tool_handler,
             inbound_authorized_tools,
         )

@@ -1137,9 +1137,8 @@ Changes in `7.48`:
   `COWORK_ANTIGRAVITY_ACP_VERSION` may only name the pinned release (install the CLI yourself for
   any other version). An operator-set `COWORK_ANTIGRAVITY_MANIFEST_BASE_URL` switches managed
   installs to that manifest, which `checkLatest: true` then refreshes.
-- Antigravity ACP authenticates with a Gemini API key or Google Cloud Application Default
-  Credentials (`AGY_ADC_AUTH=true`). Cowork never selects Antigravity personal OAuth and runs
-  `agy` with an isolated `--gemini-dir`, per Google's Antigravity Additional Terms section 6.
+- For a Gemini API key or Google Cloud Application Default Credentials (`AGY_ADC_AUTH=true`),
+  Cowork runs `agy` with an isolated `--gemini-dir`.
 
 Changes in `7.47`:
 - `turn/steer` now claims `clientMessageId` with an exact payload fingerprint and returns a stable
@@ -2532,6 +2531,12 @@ Provider catalog metadata. Sent on connection and after model changes.
 | `all` | `ProviderCatalogEntry[]` | All available providers with their models |
 | `default` | `Record<string, string>` | Default model per provider (includes current session's selection) |
 | `connected` | `string[]` | Provider IDs that are currently usable. For local providers like LM Studio this can be based on reachability rather than stored auth |
+
+Provider discovery checks existing Codex, Claude Code, and Antigravity CLI sign-ins when no
+explicit credentials are configured. A detected client is listed in `connected` and reported
+by `cowork/provider/status/refresh` with `mode: "oauth"` and `methodId: "oauth_client"`.
+This status identifies a sign-in managed by the client. It is never a method for starting a
+Cowork login or signing out of the client. Antigravity uses its [official ACP interface](https://antigravity.google/docs/cli/acp/).
 
 Model entries may carry an optional `enabled` flag. When absent, the model is enabled. `"enabled": false` means the model should be hidden from model pickers, but an explicit selection of a disabled model is still honored at turn time — disabling is a visibility preference, not a hard block. Defaults: open-model aggregator providers (Together AI, NVIDIA, MiniMax, Baseten, Fireworks, Fire Pass, OpenCode) enable a curated cross-provider set — Nemotron 3 Ultra, MiniMax M3, GLM 5.2, Kimi K2.6, DeepSeek V4 Pro, and DeepSeek V4 Flash (matched by model ID, including provider-specific spellings such as `kimi-k2p6`) — falling back to the model registry when a catalog carries none of them. Other providers enable their registry models; user-added custom models and Codex app-server models are always enabled by default. Everything else starts disabled. Clients change preferences with `cowork/provider/model/setEnabled` (params: `cwd?`, `provider`, `models: [{ "id": string, "enabled": boolean }, ...]`) and clear a provider's overrides with `cowork/provider/model/resetEnabled` (params: `cwd?`, `provider`); both return the updated `provider_catalog` event as `{ "event": ... }`. LM Studio is excluded — its model visibility is a client-side concern.
 

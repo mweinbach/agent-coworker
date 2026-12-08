@@ -172,11 +172,29 @@ impl CodexAppServerClient {
         tool_handler: Option<Arc<dyn DynamicToolHandler>>,
         authorized_tool_names: Option<Vec<String>>,
     ) -> Result<Arc<Self>, ProviderTransportError> {
-        let authorized_tool_names = Arc::new(authorized_tool_names);
-        let spawn_env = crate::managed_runtime::spawn_env_without_code_paths_inside(
-            &build_codex_spawn_env(cowork_home, env),
+        Self::spawn_with_env(
+            command,
+            args,
             cwd,
-        );
+            build_codex_spawn_env(cowork_home, env),
+            tool_handler,
+            authorized_tool_names,
+        )
+        .await
+    }
+
+    // Login, logout and pooled account management always use the isolated spawn path above.
+    pub(crate) async fn spawn_with_env(
+        command: &str,
+        args: &[String],
+        cwd: &Path,
+        spawn_env: HashMap<String, String>,
+        tool_handler: Option<Arc<dyn DynamicToolHandler>>,
+        authorized_tool_names: Option<Vec<String>>,
+    ) -> Result<Arc<Self>, ProviderTransportError> {
+        let authorized_tool_names = Arc::new(authorized_tool_names);
+        let spawn_env =
+            crate::managed_runtime::spawn_env_without_code_paths_inside(&spawn_env, cwd);
 
         let mut cmd = Command::new(command);
         cmd.args(args)

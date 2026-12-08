@@ -33,6 +33,9 @@ import readline from "node:readline";
 import fs from "node:fs";
 
 const [, , logPath, behavior] = process.argv;
+if (behavior === "client" && process.env.CODEX_HOME !== process.env.HOME + "/client-profile") {
+  throw new Error("Codex did not use the selected client profile");
+}
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
 const threadId = "thr-1";
@@ -45,6 +48,8 @@ rl.on("line", (line) => {
   if (msg.method) fs.appendFileSync(logPath, JSON.stringify({ method: msg.method, params: msg.params ?? null }) + "\n");
   if (msg.method === "initialize") {
     send({ id: msg.id, result: { serverInfo: { name: "mock-codex", version: "0.160.0" } } });
+  } else if (msg.method === "account/read" && behavior === "client") {
+    send({ id: msg.id, result: { account: { type: "chatgpt" } } });
   } else if (msg.method === "thread/start") {
     send({ id: msg.id, result: { thread: { id: threadId } } });
   } else if (msg.method === "turn/start") {
@@ -206,6 +211,25 @@ impl Fixture {
         })
         .with_built_in_dir(built_in_dir)
         .with_todos_handler(todos);
+        if behavior == "client" {
+            let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|dir| dir.join("node"))
+                .find(|p| p.is_file())
+                .unwrap();
+            let (_, args) = transport.command_override.take().unwrap();
+            env.insert(
+                "COWORK_CODEX_APP_SERVER_BIN".into(),
+                node.display().to_string(),
+            );
+            env.insert(
+                "COWORK_CODEX_APP_SERVER_ARGS".into(),
+                json!(args).to_string(),
+            );
+            env.insert(
+                "CODEX_HOME".into(),
+                self.base.join("home/client-profile").display().to_string(),
+            );
+        }
         transport.env_override = Some(env);
         let mut events = Vec::new();
         let result = transport
@@ -869,4 +893,18 @@ async fn codex_native_plan_forwards_explicit_code_mode_feature_flag() {
 
     let started = fx.logged(run, "thread/start");
     assert_eq!(started["config"]["features"]["code_mode"], json!(true));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_client_login_and_turn_use_the_same_profile() {
+    let fixture = Fixture::new();
+    fixture
+        .run("client", "client", "gpt-5.4", json!({}), None)
+        .await;
+    assert_eq!(
+        fixture.logged("client", "account/read"),
+        json!({"refreshToken": false})
+    );
+    assert!(fixture.logged("client", "turn/start").is_object());
 }

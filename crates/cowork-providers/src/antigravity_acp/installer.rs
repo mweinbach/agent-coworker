@@ -6,17 +6,15 @@
 //! per-platform archive URL and SHA-512): no live manifest is consulted, because a response that
 //! supplies both the archive URL and its digest authenticates nothing. The archive is downloaded
 //! from Google's release hosts, checked against the embedded digest BEFORE
-//! extraction/promotion/execution, promoted atomically into ~/.cowork/antigravity-acp, and all
-//! runtime auth/config state is isolated under ~/.cowork/auth/antigravity-acp/gemini.
+//! extraction/promotion/execution and promoted atomically into ~/.cowork/antigravity-acp.
 //!
 //! An operator-set COWORK_ANTIGRAVITY_MANIFEST_BASE_URL (process environment only, the same trust
 //! level as COWORK_ANTIGRAVITY_ACP_BIN) switches to that updater-style manifest
 //! ({manifest_base_url}/manifests/{platform}.json) as the source of version, url, and sha512.
 //!
-//! Auth is API-key or ADC only. Google's Antigravity Additional Terms section 6 treats
-//! third-party harnesses that access the service with Antigravity OAuth as a breach, so Cowork
-//! never selects oauth-personal / oauth-business and never lets agy fall back to a cached
-//! account login.
+//! Explicit API keys and ADC use an isolated directory. For an existing client login,
+//! only the unmodified Antigravity CLI authenticates through its supported ACP interface.
+//! See https://antigravity.google/docs/cli/acp/.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -770,7 +768,7 @@ pub fn resolve_antigravity_acp_status(
 }
 
 /// Whether `path` is, or resolves through links to, something inside one of `roots`.
-fn path_is_within_any(path: &Path, roots: &[PathBuf]) -> bool {
+pub(crate) fn path_is_within_any(path: &Path, roots: &[PathBuf]) -> bool {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     roots.iter().any(|root| {
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());

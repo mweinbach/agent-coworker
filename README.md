@@ -148,9 +148,11 @@ Supported provider auth:
 | LM Studio | local server, optional `LM_STUDIO_API_KEY`, optional `LM_STUDIO_BASE_URL` |
 | OpenCode Go | `OPENCODE_GO_API_KEY` or `OPENCODE_API_KEY` |
 | OpenCode Zen | `OPENCODE_ZEN_API_KEY` or `OPENCODE_API_KEY` |
-| Codex CLI | Sign in with ChatGPT in the browser |
-| Claude SDK | `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` |
-| Antigravity ACP | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or Google Cloud application default credentials |
+| Codex CLI | Existing Codex sign-in or ChatGPT browser sign-in |
+| Claude SDK | Existing Claude Code sign-in, `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY` |
+| Antigravity ACP | Existing Antigravity CLI sign-in, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or Google Cloud application default credentials |
+
+Cowork checks for existing sign-ins through installed clients during onboarding and provider refresh. The clients manage their own accounts. Cowork never imports their OAuth tokens. If you sign in or out while Cowork is open, select **Check again** on the provider card. A Cowork browser login, an explicit key or token, or configured Google Cloud ADC takes precedence over automatic detection.
 
 Open **Settings → Models** to manage connections and check a model’s support for tool search and programmatic tool calls. When you have a saved OpenCode Go or Zen key, the other OpenCode provider offers to reuse it. Cowork stores saved provider credentials under `~/.cowork/auth/connections.json`.
 

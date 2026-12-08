@@ -905,7 +905,7 @@ fn map_acp_auth_error(err: ProviderTransportError) -> ProviderTransportError {
     let lower = err.message.to_ascii_lowercase();
     if lower.contains("authentication required") || lower.contains("not authenticated") {
         return ProviderTransportError::protocol(
-            "Antigravity ACP is not authenticated. Add a Gemini API key (or configure Google Cloud ADC with AGY_ADC_AUTH=true). Cowork does not use Antigravity personal Google OAuth because Google's Antigravity Terms of Service prohibit third-party harnesses from accessing the service with it.",
+            "Sign in with Antigravity CLI and refresh providers, add a Gemini API key, or configure Google Cloud ADC.",
         );
     }
     err
@@ -1132,6 +1132,11 @@ impl ProviderTransport for AntigravityAcpTransport {
         let cw_home = cowork_home(&env);
 
         let cwd = native_runtime_cwd(&request.provider_options)?;
+        let api_key_present = request
+            .api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let client_login = !api_key_present && !antigravity_adc_requested(&env);
         let (command, mut args) = match &self.command_override {
             Some((cmd, a)) => (cmd.clone(), a.clone()),
             None => {
@@ -1180,30 +1185,22 @@ impl ProviderTransport for AntigravityAcpTransport {
         };
         let mcp_lookup = mcp_bridge.as_ref().map(HarnessMcpBridge::lookup);
 
-        let api_key_present = request
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|key| !key.is_empty());
-        let adc_auth = antigravity_adc_requested(&env);
-        if !api_key_present && !adc_auth {
-            return Err(ProviderTransportError::protocol(
-                "Antigravity ACP requires a Gemini API key or Google Cloud Application Default Credentials. Cowork does not use Antigravity personal Google OAuth because Google's Antigravity Terms of Service prohibit third-party harnesses from accessing the service with it.",
-            ));
-        }
-        let gemini_dir = prepare_antigravity_gemini_dir(&cw_home, api_key_present)
-            .map_err(ProviderTransportError::protocol)?;
-
         if !args.iter().any(|a| a == "acp") {
             args.push("acp".to_owned());
         }
         if !args.iter().any(|a| a == "--disable-telemetry") {
             args.push("--disable-telemetry".to_owned());
         }
-        if !args
+        if client_login {
+            // Let the official ACP process handle its own login. Never change settings
+            // in the user's profile or load its customizations into a Cowork turn.
+            args.push("--include-default-customizations=false".to_owned());
+        } else if !args
             .iter()
             .any(|a| a == "--gemini-dir" || a == "--gemini_dir")
         {
+            let gemini_dir = prepare_antigravity_gemini_dir(&cw_home, api_key_present)
+                .map_err(ProviderTransportError::protocol)?;
             args.push("--gemini-dir".to_owned());
             args.push(gemini_dir.to_string_lossy().into_owned());
         }

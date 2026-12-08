@@ -13,9 +13,9 @@
 //! 3. **Atomic locked promotion + single-flight**: concurrent installs serialize on an in-process
 //!    mutex plus cross-process `with_file_lock`, stage into `.staging/<uuid>`, promote into
 //!    `versions/<version>/` then `current/`, and prune old versions (keeping 3).
-//! 4. **Isolated auth & process groups**: each runtime gets its own `0700` home under
-//!    `~/.cowork/auth/<provider>`, strips inherited provider env vars, and spawns in its own
-//!    process group so cancellation/close cleans up all descendants.
+//! 4. **Authentication and process groups**: explicit credentials use a `0700` home under
+//!    `~/.cowork/auth/<provider>`. Client sign-ins use the owning CLI's profile. Both modes
+//!    strip inherited provider env vars and use a process group for descendant cleanup.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};

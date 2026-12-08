@@ -51,10 +51,10 @@ bun run start
 In **Settings → Desktop → Optional features**, turn on the tools you want. Each starts off by default.
 
 - **Tasks** adds a sidebar where you can start work from a brief, answer questions, and review versions of the files Cowork produces. Restart Cowork after changing this switch for open workspaces.
-- **Canvas** opens supported text, Markdown, and source files beside chat for editing. Save your changes or resolve a conflicting edit before switching documents.
+- **Canvas** opens supported text, Markdown, and source files directly in the editor beside chat. You can also choose **Edit** from a file preview when this setting is off. Save your changes or resolve a conflicting edit before switching documents.
 - **Remote access** makes the pairing page available. To connect a phone, open **Settings → Remote access**, choose **Enable remote access**, and scan the QR code in Cowork Mobile. Grant **Conversations** to read chats and **Turns** to send messages. You can change or revoke access for each phone. See the [pairing guide](./docs/mobile-remote-access.md).
 
-Use the file explorer to preview images, PDFs, Word documents, spreadsheets, and slide decks. The [preview guide](./docs/harness/office-conversion.md) explains which formats preserve the original layout and when the managed Office runtime is needed.
+In the file explorer, open a Word document (.docx) or PowerPoint deck (.pptx) and choose **Edit**. You can also edit cells in .xlsx and .csv files, or preview images and PDFs. The [preview guide](./docs/harness/office-conversion.md) explains which formats preserve the original layout and when the managed Office runtime is needed.
 
 See the [native desktop guide](./crates/cowork-desktop/README.md) for environment overrides, headless test scenes, and packaging.
 

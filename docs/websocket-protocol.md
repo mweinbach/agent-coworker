@@ -7,7 +7,7 @@ Cowork supports one live WebSocket protocol on `/ws`: JSON-RPC-lite. The canonic
 ## Connection
 
 - URL: `ws://127.0.0.1:{port}/ws`
-- Current protocol version: `7.50`
+- Current protocol version: `7.51`
 - WebSocket protocol mode: `jsonrpc`
 
 Loopback listeners (`127.0.0.1`, `localhost`, or `::1`) allow local non-browser clients to
@@ -203,7 +203,7 @@ the LibreOffice check and gated the rest on `workspaceSettings` alone.
 workspace-settings permission, because they materialize an attacker-selectable local or GitHub
 source (only the passive plugin/skill catalog/list/detail reads stay always-allowed). The workspace
 document surfaces `cowork/workspace/document/*` (which read and atomically mutate Canvas files
-under the server-owned workspace root), `cowork/workspace/presentation/preview` (which renders an
+under the server-owned workspace root), `cowork/workspace/office/*` (which read and edit DOCX and PPTX files in authorized workspaces), `cowork/workspace/presentation/preview` (which renders an
 exported PowerPoint deck under that workspace root), and `cowork/workspace/spreadsheet/*` (which read bounded CSV/XLSX content from a
 caller-selected `cwd` that is not confined to the active workspace) require the workspace-settings
 permission. `cowork/session/state/read` (workspace/session config, provider options,
@@ -318,6 +318,8 @@ must remain disabled after that fallback.
 - `cowork/workspace/spreadsheet/workbook`
 - `cowork/workspace/spreadsheet/version`
 - `cowork/workspace/spreadsheet/patch`
+- `cowork/workspace/office/open`
+- `cowork/workspace/office/save`
 - `cowork/workspace/presentation/preview`
 
 `thread/start` accepts optional `clientThreadId`. Clients that create local draft threads should pass a stable draft id so reconnect retries return the already-created live thread instead of creating a duplicate. `turn/start` and `turn/steer` also accept an optional `clientMessageId` string so JSON-RPC clients can correlate optimistic user UI state with the projected user message items. For `turn/start`, the key is idempotent within a thread: retrying the exact request returns the original turn with `replayed: true` on the `turn/start` result (never on the `turn/started` notification), including after a WebSocket reconnect or server restart, instead of appending another user message or starting another model run. The server retains the accepted key and payload fingerprint for the full retained thread journal horizon; reusing a key with different text, attachments, references, or `tools` mode is rejected.
@@ -749,9 +751,21 @@ The optional `provider` and `model` fields in `cowork/session/defaults/apply` mu
 
 XLSX column widths use one stable seven-pixel maximum-digit-width baseline for the canvas reader and writer. Non-null pixel widths are rounded to whole pixels, encoded as OOXML outer widths in 1/256 units, and limited to 1,785 pixels (255 width units); oversized requests fail without changing the file. Snapshot pixel widths do not depend on previously opened workbooks or a parser's font-width guess. Native spreadsheet applications may display different physical widths with other fonts, DPI, or scaling settings.
 
+Use `cowork/workspace/office/open` with `{ cwd?, path }` to read an editable Word document (`.docx`) or PowerPoint deck (`.pptx`). The server returns `{ ok: true, path, version, kind, pageCount, blocks }`. The canonical path stays within an authorized workspace. `version` contains `modifiedAtMs`, `changeTimeMs`, `size` and a SHA-256 fingerprint of the exact archive bytes. Word uses `kind: "word"` and a single continuous page. PowerPoint uses `kind: "slides"` and zero-based slide numbers in presentation order.
+
+Each block has an opaque revision-specific `id`, a zero-based `page`, a `label`, `text`, `bold`, `italic`, `underline`, and optional `style` and `ranges`. A slide text box may also include a normalized `rect` with `x`, `y`, `width` and `height`. For example, a client can open a file with the following request.
+
+```json
+{"id":"read-1","method":"cowork/workspace/office/open","params":{"path":"Review.docx"}}
+```
+
+Send `cowork/workspace/office/save` with `{ cwd?, path, expectedFileVersion, changes, slideOrder?, saveAs? }`. Pass the previous `version` unchanged as `expectedFileVersion`. Each change identifies one block by `id` and may set `text`, `bold`, `italic`, `underline`, a Word paragraph `style` (`Normal`, `Title`, `Heading1`, or `Heading2`), and `ranges`. Ranges set bold, italic or underline within a half-open interval `[start, end)` in UTF-8 bytes of the updated text. They must be sorted, disjoint and on character boundaries. To reorder slides, pass a permutation of the original slide indices as `slideOrder`. For example, `[1, 0]` swaps the two slides in a two-slide deck. Each save accepts up to 50,000 block changes and 10,000 slide indices.
+
+A successful save atomically replaces the file or creates a copy at `saveAs` with the same extension in an existing workspace folder. The response has the same shape as open. Replace local IDs and the version with those in the response. The server broadcasts `cowork/workspace/fileChanged` for the written path. On failure, `{ ok: false, error: { kind, message } }` describes `unsupported_format`, `not_found`, `outside_workspace`, `parse_error`, `conflict`, `write_error` or `too_large`. A stale fingerprint or an occupied Save As destination returns `conflict` without overwriting the file. The service limits archives to 100 MiB and encoded editor content to 32 MiB. Paired phones need the `workspaceSettings` permission for both methods.
+
 `cowork/workspace/presentation/preview` resolves an exported PowerPoint deck (`.pptx` or `.ppt`) inside the server-owned workspace boundary. Previewing never executes workspace JavaScript or reads guessed PNG caches. The server renders an immutable snapshot through the verified managed LibreOffice launcher and Poppler, with a 25-second overall deadline, bounded output, and an isolated temporary job directory. Successful results are `{ ok: true, dependencies, path, slides, version, renderingMode?, warnings? }`, where `path` is the canonical source path, `dependencies` contains that deck, and `version.fingerprint` is the SHA-256 of the exact source bytes. New servers always provide `renderingMode` (`rendered` or `text`) and `warnings`; clients must visibly identify `text` results as text-only previews that omit images, charts, layout, and styling. If native rendering is unavailable or fails, `.pptx` decks can return a complete text-only slide set with an explanation; partial native slide sets are never reported as successful renders. Legacy `.ppt` decks require the native renderer. JavaScript slide sources must be exported before previewing. Previews are limited to 100 MiB source files, 200 slides, 4 MiB per rendered PNG, and 16 MiB of rendered image data in total.
 
-`cowork/workspace/fileChanged` is a generic invalidation notification emitted for monitored external and agent changes plus successful Canvas, spreadsheet, and web filesystem mutations. Params are `{ cwd, kind: "changed", path, version }` for a changed file or directory and `{ cwd, kind: "deleted", path, version: null }` for a deleted path. Clients should invalidate resources whose requested, canonical, alias, or declared dependency path matches `path`; receiving the same version again is a no-op. A paired mobile (H3) device receives it only after its `initialize`/`initialized` handshake and only with the `workspaceSettings` permission, because it carries workspace file paths.
+`cowork/workspace/fileChanged` is a generic invalidation notification emitted for monitored external and agent changes plus successful Canvas, Office, spreadsheet, and web filesystem mutations. Params are `{ cwd, kind: "changed", path, version }` for a changed file or directory and `{ cwd, kind: "deleted", path, version: null }` for a deleted path. Clients should invalidate resources whose requested, canonical, alias, or declared dependency path matches `path`; receiving the same version again is a no-op. A paired mobile (H3) device receives it only after its `initialize`/`initialized` handshake and only with the `workspaceSettings` permission, because it carries workspace file paths.
 
 `cowork/session/agent/wait` is compact by default: the `agent_wait_result` event returns child summaries, `readyAgentIds`, and `erroredAgentIds`. Clients may set `includeFinalMessage: true` and/or `includeReport: true`; when either flag is set, the wait result includes an `inspections` array for the returned child summaries, including children that remain running when a wait times out. `includeFinalMessage` adds each child's full latest assistant text. `includeReport` adds parsed `<agent_report>` data plus report status fields (`reportRequired`, `reportFound`, `reportValid`, `reportBlockCount`, and `reportDiagnostic`).
 
@@ -1084,6 +1098,9 @@ The remainder of this document describes the JSON-RPC method and notification pa
 - [Session event payload shapes](#session-event-payload-shapes)
 
 ## Protocol v7 Notes
+
+Changes in `7.51`:
+- `cowork/workspace/office/open` and `cowork/workspace/office/save` add versioned DOCX and PPTX editing and non-overwriting Save As.
 
 Changes in `7.50`:
 - Threads add project membership, custom sections, and a persistent manual unread marker.

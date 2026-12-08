@@ -31,8 +31,10 @@ Use **Settings → Desktop → Optional features** in development and packaged b
 | Switch | Environment variable | How to use it |
 | --- | --- | --- |
 | Tasks | `COWORK_ENABLE_TASKS` | Restart Cowork for existing workspace servers, then choose **Tasks → New task**. Task conversations stay separate from regular chats. |
-| Canvas | `COWORK_ENABLE_CANVAS` | Open a supported text, Markdown, or source file from the explorer to edit it alongside chat. |
+| Canvas | `COWORK_ENABLE_CANVAS` | Open supported text, Markdown, and source files directly in Canvas beside chat. **Edit** is also available from a preview when Canvas is off. |
 | Remote access | `COWORK_ENABLE_REMOTE_ACCESS` | Open **Settings → Remote access** to start pairing. See [phone permissions and pairing](../../docs/mobile-remote-access.md). Stop the session before hiding this page. |
+
+Open a .docx or .pptx and choose **Edit** in the preview header. Use **Save** or Cmd/Ctrl+S to write changes, **Save As** to create a separate file, and **Done** to return to the preview. To edit a .csv or .xlsx, select a cell and type.
 
 Use **Settings → Chats** to preview and import local conversation history. **Settings → Backups** manages workspace checkpoints. **Tool Access** handles plugin and skill installation, updates, and imports. **Profile & Memory** holds advanced memory and skill improvement controls, including backups of changed skills. The [document preview guide](../../docs/harness/office-conversion.md) covers file formats and rendering limits.
 

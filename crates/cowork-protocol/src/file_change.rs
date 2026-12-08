@@ -8,7 +8,7 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(not(unix))]
 use std::time::UNIX_EPOCH;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileChangeVersion {
     pub modified_at_ms: f64,

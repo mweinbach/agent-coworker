@@ -486,15 +486,15 @@ pub(crate) fn active_canvas_target_key_ref(s: &AppState) -> Option<ActiveCanvasK
             path: fx.path.as_str(),
         });
     }
-    if !s.feature_flags.get("canvas").copied().unwrap_or(false) {
-        return None;
-    }
     if let Some(ref doc) = s.canvas_document {
         return Some(ActiveCanvasKeyRef::Session {
             workspace_id: doc.workspace_id.as_str(),
             document_id: doc.document_id.as_str(),
             generation: doc.generation,
         });
+    }
+    if !s.is_canvas_enabled() {
+        return None;
     }
     let preview = s.active_file_preview.as_ref()?;
     if preview.is_binary {
@@ -692,6 +692,13 @@ fn handle_thread_menu_shortcut(s: &mut AppState, ev: &KeyEvent) -> bool {
 }
 
 fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Escape
+        && !has_blocking_overlay_or_focused_input(s)
+        && s.route().view != ViewId::Settings
+        && crate::views::preview::office::handle_key(s, ev, tx)
+    {
+        return true;
+    }
     if handle_thread_menu_shortcut(s, ev) {
         return true;
     }
@@ -853,7 +860,7 @@ fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
-    if route_active_presentation_key(s, ev, tx) {
+    if s.preview_ui.office.is_none() && route_active_presentation_key(s, ev, tx) {
         return true;
     }
 
@@ -1103,6 +1110,10 @@ pub fn handle_escape(s: &mut AppState) -> bool {
     }
     if s.chat_ui.image_viewer.is_open() {
         s.chat_ui.image_viewer.close();
+        return true;
+    }
+    if s.preview_ui.office.is_some() {
+        crate::views::preview::office::escape(s);
         return true;
     }
     if s.active_file_preview.is_some() || s.canvas_document.is_some() {

@@ -1842,6 +1842,7 @@ dependencies = [
  "quick-xml 0.42.0",
  "regex",
  "reqwest",
+ "roxmltree 0.20.0",
  "rusqlite",
  "serde",
  "serde-saphyr",

@@ -295,6 +295,7 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
         || method == "cowork/workspace/presentation/preview"
         || method.starts_with("cowork/workspace/document/")
         || method.starts_with("cowork/workspace/spreadsheet/")
+        || method.starts_with("cowork/workspace/office/")
     {
         return vec![MobilePermissionKey::WorkspaceSettings];
     }
@@ -650,6 +651,16 @@ mod tests {
 
     fn required(method: &str) -> Vec<MobilePermissionKey> {
         get_required_h3_permissions(&request(method, json!({})))
+    }
+
+    #[test]
+    fn office_reads_and_edits_require_workspace_settings() {
+        for method in [
+            "cowork/workspace/office/open",
+            "cowork/workspace/office/save",
+        ] {
+            assert_eq!(required(method), vec![WorkspaceSettings], "{method}");
+        }
     }
 
     #[test]

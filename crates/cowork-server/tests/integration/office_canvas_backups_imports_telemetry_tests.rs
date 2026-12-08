@@ -268,6 +268,242 @@ fn chat_sse_text(text: &str) -> String {
     )
 }
 
+const OFFICE_OPEN: &str = "cowork/workspace/office/open";
+const OFFICE_SAVE: &str = "cowork/workspace/office/save";
+
+fn office_test_docx() -> Vec<u8> {
+    build_zip(&[
+        ("word/document.xml", br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+            <w:p><w:r><w:t>Quarterly review</w:t></w:r></w:p>
+            <w:p><w:r><w:t>Unchanged</w:t></w:r></w:p>
+        </w:body></w:document>"#),
+        ("word/media/logo.png", TINY_PNG),
+    ])
+}
+
+#[tokio::test]
+async fn office_docx_save_validates_the_version_and_notifies_after_the_response() {
+    let iso = IsolatedServerEnv::new("cowork-office-save-");
+    let source = iso.workspace.join("Review.docx");
+    fs::write(&source, office_test_docx()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    let server = start_server(iso.server_options(false)).await.unwrap();
+    let mut ws = connect_ready_ws(server.ws_url()).await;
+    let mut events = Vec::new();
+    let open = ws_call_collecting(
+        &mut ws,
+        "a",
+        OFFICE_OPEN,
+        json!({"cwd":iso.workspace,"path":"Review.docx"}),
+        &mut events,
+    )
+    .await;
+    let doc = &open["result"];
+    assert_eq!(doc["kind"], "word", "{open}");
+    assert_eq!(doc["blocks"][0]["text"], "Quarterly review");
+    let request = json!({
+        "path":doc["path"], "expectedFileVersion":doc["version"],
+        "changes":[{"id":doc["blocks"][0]["id"], "text":"Café & reports", "style":"Title", "bold":true}]
+    });
+    let save = ws_call_collecting(&mut ws, "b", OFFICE_SAVE, request.clone(), &mut events).await;
+    let saved = &save["result"];
+    assert_eq!(saved["ok"], true, "{save}");
+    assert_ne!(
+        saved["version"]["fingerprint"],
+        doc["version"]["fingerprint"]
+    );
+    assert_eq!(saved["blocks"][0]["style"], "Title");
+    assert_eq!(saved["blocks"][0]["bold"], true);
+    assert_eq!(saved["blocks"][0]["text"], "Café & reports");
+    assert_eq!(saved["blocks"][1]["text"], "Unchanged");
+    let changed = |n: &Value| {
+        n["method"] == "cowork/workspace/fileChanged" && n["params"]["path"] == doc["path"]
+    };
+    assert!(!events.iter().any(changed));
+    collect_until(&mut ws, &mut events, 2000, |events| {
+        events.iter().any(changed)
+    })
+    .await;
+    assert!(events.iter().any(changed));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+    let bytes = fs::read(&source).unwrap();
+    let stale = ws_call_collecting(&mut ws, "c", OFFICE_SAVE, request, &mut events).await;
+    assert_eq!(stale["result"]["error"]["kind"], "conflict", "{stale}");
+    let loaded = ws_call_collecting(
+        &mut ws,
+        "d",
+        OFFICE_OPEN,
+        json!({"path":source}),
+        &mut events,
+    )
+    .await;
+    assert_eq!(loaded["result"]["blocks"], saved["blocks"]);
+    assert_eq!(
+        loaded["result"]["version"]["fingerprint"],
+        saved["version"]["fingerprint"]
+    );
+    let missing = ws_call_collecting(
+        &mut ws,
+        "e",
+        OFFICE_SAVE,
+        json!({"path":source, "changes":[]}),
+        &mut events,
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], -32602);
+    let failed = ws_call_collecting(&mut ws,"f",OFFICE_SAVE, json!({
+        "path":source, "expectedFileVersion":saved["version"],
+        "changes":[{"id":saved["blocks"][0]["id"],"text":"must not partially write"},{"id":"missing","text":"unknown"}]
+    }), &mut events).await;
+    assert_eq!(failed["result"]["error"]["kind"], "parse_error", "{failed}");
+    assert_eq!(bytes, fs::read(&source).unwrap());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn office_save_as_is_confined_and_never_clobbers_existing_files() {
+    let iso = IsolatedServerEnv::new("cowork-office-copy-");
+    let original = office_test_docx();
+    let source = iso.workspace.join("Review.docx");
+    let target = iso.workspace.join("Copy.docx");
+    let external = iso.base.join("Outside.docx");
+    fs::write(&source, &original).unwrap();
+    fs::write(&external, &original).unwrap();
+
+    let server = start_server(iso.server_options(false)).await.unwrap();
+    let mut ws = connect_ready_ws(server.ws_url()).await;
+    let mut events = Vec::new();
+    let open = ws_call_collecting(
+        &mut ws,
+        "a",
+        OFFICE_OPEN,
+        json!({"path":source}),
+        &mut events,
+    )
+    .await;
+    let doc = &open["result"];
+    let save_as = |path: &str| {
+        json!({
+            "path":"Review.docx", "expectedFileVersion":doc["version"], "saveAs":path,
+            "changes":[{"id":doc["blocks"][0]["id"], "text":"Saved copy"}]
+        })
+    };
+    let saved =
+        ws_call_collecting(&mut ws, "b", OFFICE_SAVE, save_as("Copy.docx"), &mut events).await;
+    assert_eq!(saved["result"]["path"], json!(target), "{saved}");
+    assert_eq!(saved["result"]["blocks"][0]["text"], "Saved copy");
+    let copy = fs::read(&target).unwrap();
+    for (name, expected) in [
+        ("Copy.docx", "conflict"),
+        ("Review.docx", "conflict"),
+        ("../Outside.docx", "outside_workspace"),
+        ("Copy.pptx", "unsupported_format"),
+    ] {
+        let rejected =
+            ws_call_collecting(&mut ws, "c", OFFICE_SAVE, save_as(name), &mut events).await;
+        assert_eq!(rejected["result"]["error"]["kind"], expected, "{rejected}");
+    }
+    let outside = ws_call_collecting(
+        &mut ws,
+        "d",
+        OFFICE_OPEN,
+        json!({"path":external}),
+        &mut events,
+    )
+    .await;
+    assert_eq!(outside["result"]["error"]["kind"], "outside_workspace");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&iso.base, iso.workspace.join("alias")).unwrap();
+        let result = ws_call_collecting(
+            &mut ws,
+            "e",
+            OFFICE_SAVE,
+            save_as("alias/out.docx"),
+            &mut events,
+        )
+        .await;
+        assert_eq!(result["result"]["error"]["kind"], "outside_workspace");
+        assert!(!iso.base.join("out.docx").exists());
+    }
+    assert_eq!(fs::read(source).unwrap(), original);
+    assert_eq!(fs::read(target).unwrap(), copy);
+    assert_eq!(fs::read(external).unwrap(), original);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn office_pptx_roundtrips_slide_order_and_text_without_a_renderer() {
+    let iso = IsolatedServerEnv::new("cowork-office-slides-");
+    let slide = |value: &str| {
+        format!(
+            r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{value}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        )
+    };
+    let pptx = build_zip(&[
+        ("ppt/presentation.xml",br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>"#),
+        ("ppt/_rels/presentation.xml.rels",br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+          <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+        </Relationships>"#),
+        ("ppt/slides/slide1.xml",slide("First").as_bytes()),
+        ("ppt/slides/slide2.xml",slide("Second").as_bytes()),
+        ("ppt/media/image1.png",TINY_PNG),
+    ]);
+    let source = iso.workspace.join("Pitch.pptx");
+    fs::write(&source, &pptx).unwrap();
+    let server = start_server(iso.server_options(false)).await.unwrap();
+    let mut ws = connect_ready_ws(server.ws_url()).await;
+    let mut events = Vec::new();
+    let open = ws_call_collecting(
+        &mut ws,
+        "a",
+        OFFICE_OPEN,
+        json!({"path":source}),
+        &mut events,
+    )
+    .await;
+    let doc = &open["result"];
+    assert_eq!(doc["kind"], "slides", "{open}");
+    assert_eq!(doc["pageCount"], 2);
+    let save = |order: [usize; 2]| {
+        json!({
+            "path":source, "expectedFileVersion":doc["version"], "slideOrder":order,
+            "changes":[{"id":doc["blocks"][0]["id"], "text":"Updated", "italic":true}]
+        })
+    };
+    let failed = ws_call_collecting(&mut ws, "b", OFFICE_SAVE, save([0, 0]), &mut events).await;
+    assert_eq!(failed["result"]["error"]["kind"], "parse_error");
+    assert_eq!(fs::read(&source).unwrap(), pptx);
+    let saved = ws_call_collecting(&mut ws, "c", OFFICE_SAVE, save([1, 0]), &mut events).await;
+    let reread = ws_call_collecting(
+        &mut ws,
+        "d",
+        OFFICE_OPEN,
+        json!({"path":source}),
+        &mut events,
+    )
+    .await;
+    let blocks = &reread["result"]["blocks"];
+    assert_eq!(saved["result"]["blocks"], *blocks, "{saved}");
+    assert_eq!(blocks[0]["text"], "Second");
+    assert_eq!(blocks[1]["text"], "Updated");
+    assert_eq!(blocks[1]["italic"], true);
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn websocket_ooxml_artifact_previews_diffs_canvas_spreadsheet_and_presentation_e2e() {
     let mut iso = IsolatedServerEnv::new("cowork-srv-ooxml-canvas-");

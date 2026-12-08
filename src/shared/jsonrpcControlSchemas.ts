@@ -2226,9 +2226,118 @@ const sessionDefaultsApplyRequestSchema = z
     message: "provider and model must be supplied together",
   });
 
+const officeVersionSchema = z
+  .object({
+    modifiedAtMs: z.number(),
+    changeTimeMs: z.number(),
+    size: z.number().int().nonnegative(),
+    fingerprint: nonEmptyTrimmedStringSchema,
+  })
+  .strict();
+
+const officeFormatting = {
+  bold: z.boolean().optional(),
+  italic: z.boolean().optional(),
+  underline: z.boolean().optional(),
+};
+const officeRangesSchema = z.array(
+  z
+    .object({
+      start: z.number().int().nonnegative(),
+      end: z.number().int().nonnegative(),
+      ...officeFormatting,
+    })
+    .strict(),
+);
+const officeOpenSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    path: nonEmptyTrimmedStringSchema,
+  })
+  .strict();
+const officeSaveSchema = officeOpenSchema.extend({
+  expectedFileVersion: officeVersionSchema,
+  changes: z
+    .array(
+      z
+        .object({
+          id: nonEmptyTrimmedStringSchema,
+          text: z.string().optional(),
+          style: z.enum(["Normal", "Title", "Heading1", "Heading2"]).optional(),
+          ...officeFormatting,
+          ranges: officeRangesSchema.optional(),
+        })
+        .strict(),
+    )
+    .max(50_000),
+  slideOrder: z
+    .array(z.number().int().nonnegative())
+    .max(10_000)
+    .refine((order) => new Set(order).size === order.length)
+    .optional(),
+  saveAs: optionalNonEmptyTrimmedStringSchema,
+});
+
+const officeResultSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      ok: z.literal(true),
+      path: nonEmptyTrimmedStringSchema,
+      version: officeVersionSchema,
+      kind: z.enum(["word", "slides"]),
+      pageCount: z.number().int().nonnegative(),
+      blocks: z.array(
+        z
+          .object({
+            id: nonEmptyTrimmedStringSchema,
+            page: z.number().int().nonnegative(),
+            label: z.string(),
+            text: z.string(),
+            style: z.string().optional(),
+            bold: z.boolean(),
+            italic: z.boolean(),
+            underline: z.boolean(),
+            ranges: officeRangesSchema.optional(),
+            rect: z
+              .object({
+                x: z.number(),
+                y: z.number(),
+                width: z.number(),
+                height: z.number(),
+              })
+              .strict()
+              .optional(),
+          })
+          .strict(),
+      ),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      error: z
+        .object({
+          kind: z.enum([
+            "unsupported_format",
+            "not_found",
+            "outside_workspace",
+            "parse_error",
+            "conflict",
+            "write_error",
+            "too_large",
+          ]),
+          message: z.string(),
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+
 // --- Control request/result registries ---
 
 export const jsonRpcControlRequestSchemas = {
+  "cowork/workspace/office/open": officeOpenSchema,
+  "cowork/workspace/office/save": officeSaveSchema,
   "cowork/provider/catalog/read": providerCatalogReadRequestSchema,
   "cowork/provider/authMethods/read": providerAuthMethodsReadRequestSchema,
   "cowork/provider/status/refresh": providerStatusRefreshRequestSchema,
@@ -2336,6 +2445,8 @@ export const jsonRpcControlRequestSchemas = {
 } as const;
 
 export const jsonRpcControlResultSchemas = {
+  "cowork/workspace/office/open": officeResultSchema,
+  "cowork/workspace/office/save": officeResultSchema,
   "cowork/provider/catalog/read": sessionEventEnvelope(providerCatalogEventSchema),
   "cowork/provider/authMethods/read": sessionEventEnvelope(providerAuthMethodsEventSchema),
   "cowork/provider/status/refresh": sessionEventEnvelope(providerStatusEventSchema),

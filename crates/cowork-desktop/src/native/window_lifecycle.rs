@@ -179,7 +179,7 @@ pub fn build_window_close_confirm_request(
     ConfirmDialogRequest {
         id: format!("{WINDOW_CLOSE_CONFIRM_PREFIX}{window_key}:{request_id}"),
         title: "Unsaved work in progress".to_string(),
-        message: "You have unsent messages or an active response running. Closing now may interrupt or discard them.".to_string(),
+        message: "You have unsaved edits, a draft, or work in progress. Closing now may interrupt or discard them.".to_string(),
         confirm_label: "Close Anyway".to_string(),
         cancel_label: "Keep Open".to_string(),
         destructive: true,
@@ -191,7 +191,7 @@ pub fn build_app_quit_confirm_request(request_id: &str) -> ConfirmDialogRequest 
     ConfirmDialogRequest {
         id: format!("{WINDOW_CLOSE_CONFIRM_PREFIX}main:{request_id}"),
         title: "Unsaved work in progress".to_string(),
-        message: "You have unsent messages or an active response running. Quitting now may interrupt or discard them.".to_string(),
+        message: "You have unsaved edits, a draft, or work in progress. Quitting now may interrupt or discard them.".to_string(),
         confirm_label: "Close Anyway".to_string(),
         cancel_label: "Keep Open".to_string(),
         destructive: true,

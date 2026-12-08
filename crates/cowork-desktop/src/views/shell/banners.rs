@@ -608,7 +608,24 @@ pub(crate) fn build_inline_file_preview(
     } else {
         preview.is_markdown.then_some("MD")
     };
-    if let Some(format) = format {
+    if s.preview_ui.office.is_some() {
+        header = header.action(
+            secondary_button("Done")
+                .control_size(ControlSize::Small)
+                .on_press(crate::views::preview::office::done)
+                .build(k)
+                .key("office-done"),
+        );
+    } else if crate::views::preview::office::editable(preview) {
+        header = header.action(
+            secondary_button("Edit")
+                .icon(&chat_icons::PENCIL)
+                .control_size(ControlSize::Small)
+                .on_press(crate::views::preview::office::start)
+                .build(k)
+                .key("file-preview-edit"),
+        );
+    } else if let Some(format) = format {
         header = header.action(soft_badge(k, t, format).mr(layout::SPACE_XS));
     }
     if can_split {
@@ -669,7 +686,9 @@ pub(crate) fn build_inline_file_preview(
         .help(preview.path.clone())
         .fill(t.panel_bg);
 
-    let body = if let Some(err) = preview.error.as_deref() {
+    let body = if let Some(editor) = s.preview_ui.office.as_deref() {
+        crate::views::preview::office::render(s, editor, k, t)
+    } else if let Some(err) = preview.error.as_deref() {
         el().w_full()
             .h_full()
             .padding(16.0)

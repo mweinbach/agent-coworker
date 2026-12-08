@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, Node, ParsingOptions};
 use zip::ZipArchive;
 
@@ -322,15 +322,38 @@ pub(crate) fn decode_docx(bytes: Vec<u8>) -> Result<(String, WordImages, bool)> 
     let header = section("header");
     let footer = section("footer");
     append_section(&mut package, header.as_deref(), &mut content, &mut embedded);
+    // IDs follow the source paragraph order used by the Office editing RPC.
+    // Keep only keys into the already bounded and decoded preview image cache.
+    let mut anchors = HashMap::new();
+    for (i, p) in body
+        .descendants()
+        .filter(|n| n.has_tag_name("p") && n.tag_name().namespace() == body.tag_name().namespace())
+        .enumerate()
+    {
+        let targets: Vec<_> = p
+            .descendants()
+            .filter_map(|n| attr(n, "embed"))
+            .filter_map(|id| main.get(id).cloned())
+            .collect();
+        if !targets.is_empty() {
+            anchors.insert(format!("w0-{i}"), targets);
+        }
+    }
     embedded.targets = main;
     let truncated = append_blocks(body, &mut content, &mut embedded)
         || append_section(&mut package, footer.as_deref(), &mut content, &mut embedded);
     if content.trim().is_empty() {
-        bail!("No readable paragraphs or tables were found.")
+        content.push_str("This document is empty. Choose Edit to start writing.");
     }
     let mut budget = MAX_MEDIA;
     let mut pictures = HashMap::new();
     let mut pixels = 0u64;
+    for list in anchors.values_mut() {
+        *list = list
+            .iter()
+            .filter_map(|target| embedded.keys.get(target).cloned())
+            .collect();
+    }
     for (target, key) in embedded.keys {
         let Ok(data) = read_part(&mut package, &target, budget) else {
             continue;
@@ -348,5 +371,5 @@ pub(crate) fn decode_docx(bytes: Vec<u8>) -> Result<(String, WordImages, bool)> 
             pictures.insert(key, img);
         }
     }
-    Ok((content, WordImages::new(pictures), truncated))
+    Ok((content, WordImages::new(pictures, anchors), truncated))
 }

@@ -16,11 +16,24 @@ use rune_kit::{ControlSize, Kit, Markdown};
 
 /// Embedded Word images are resolved on the same worker as the checked ZIP.
 #[derive(Clone, Debug)]
-pub struct WordImages(Arc<std::collections::HashMap<String, rune::Image>>);
+pub struct WordImages(
+    Arc<std::collections::HashMap<String, rune::Image>>,
+    Arc<std::collections::HashMap<String, Vec<String>>>,
+);
 
 impl WordImages {
-    pub(crate) fn new(images: std::collections::HashMap<String, rune::Image>) -> Self {
-        Self(Arc::new(images))
+    pub(crate) fn new(
+        images: std::collections::HashMap<String, rune::Image>,
+        anchors: std::collections::HashMap<String, Vec<String>>,
+    ) -> Self {
+        Self(Arc::new(images), Arc::new(anchors))
+    }
+    pub(super) fn for_block(&self, id: &str) -> impl Iterator<Item = &rune::Image> {
+        self.1
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| self.0.get(key))
     }
 }
 

@@ -4,10 +4,11 @@
 pub(super) mod editor;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell as SharedCell, RefCell};
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use rune::{Align, El, ScrollSpec, col, el, icon, memo, row, text};
@@ -171,36 +172,43 @@ fn spreadsheet_memo_version(
         s.preview_ui.table_rev,
     )
         .hash(&mut h);
-    for sheet in &data.sheets {
-        (
-            sheet.name.as_str(),
-            sheet.headers.len(),
-            sheet.rows.len(),
-            sheet.total_rows,
-            sheet.total_cols,
-            sheet.start_row,
-            sheet.start_col,
-            sheet.rows_truncated,
-            sheet.cols_truncated,
-            sheet.cells_truncated,
-        )
-            .hash(&mut h);
-    }
-    if let Some(sheet) = data.sheets.get(active_idx) {
-        sheet.headers.hash(&mut h);
-        sheet.col_widths.hash(&mut h);
-        for align in &sheet.col_alignments {
-            matches!(align, SpreadsheetCellAlign::Right).hash(&mut h);
+    // Native reads update table_rev whenever a worksheet snapshot is
+    // installed. Editing a formula is independent of the virtualized grid.
+    // A version also identifies in-place preview replacements from a watcher.
+    if let Some(version) = &data.file_version {
+        version.hash(&mut h);
+    } else {
+        for sheet in &data.sheets {
+            (
+                sheet.name.as_str(),
+                sheet.headers.len(),
+                sheet.rows.len(),
+                sheet.total_rows,
+                sheet.total_cols,
+                sheet.start_row,
+                sheet.start_col,
+                sheet.rows_truncated,
+                sheet.cols_truncated,
+                sheet.cells_truncated,
+            )
+                .hash(&mut h);
         }
-        let row_len = sheet.rows.len();
-        if row_len <= 16 {
-            for r in &sheet.rows {
-                r.hash(&mut h);
+        if let Some(sheet) = data.sheets.get(active_idx) {
+            sheet.headers.hash(&mut h);
+            sheet.col_widths.hash(&mut h);
+            for align in &sheet.col_alignments {
+                matches!(align, SpreadsheetCellAlign::Right).hash(&mut h);
             }
-        } else {
-            for step in 0..16 {
-                let idx = (step * (row_len - 1)) / 15;
-                sheet.rows[idx].hash(&mut h);
+            let row_len = sheet.rows.len();
+            if row_len <= 16 {
+                for r in &sheet.rows {
+                    r.hash(&mut h);
+                }
+            } else {
+                for step in 0..16 {
+                    let idx = (step * (row_len - 1)) / 15;
+                    sheet.rows[idx].hash(&mut h);
+                }
             }
         }
     }
@@ -529,6 +537,50 @@ fn render_spreadsheet_preview_inner(
     root
 }
 
+// Rune reveals a virtual row even before it mounts. On the horizontal axis
+// account for the frozen index and for columns outside the mounted window.
+fn reveal_cell(s: &AppState, (r, c): (usize, usize), tx: &mut rune::Tx) {
+    let table = format!("spreadsheet-preview-table-s{}", s.preview_ui.active_sheet);
+    tx.scroll_into_view_in(&table, format!("r{r}"));
+    let viewport = format!("{table}/viewport");
+    let view = Rc::new(SharedCell::new(None));
+    let capture = view.clone();
+    tx.read_layout(&viewport, move |_: &mut AppState, rect, _| {
+        capture.set(rect)
+    });
+    tx.read_layout(
+        format!("{viewport}/content"),
+        move |s: &mut AppState, rect, tx| {
+            let (Some([x, _, width, _]), Some([content_x, ..]), Some(sheet)) =
+                (view.get(), rect, active_sheet_on_app(s))
+            else {
+                return;
+            };
+            let table = &s.preview_ui.table;
+            let pinned = table
+                .laid_out_width(ROW_INDEX_COL_ID)
+                .unwrap_or(ROW_INDEX_WIDTH);
+            let column_width = |i: usize| {
+                let key = format!("c{i}");
+                table
+                    .laid_out_width(&key)
+                    .or_else(|| table.column_width(&key))
+                    .or_else(|| sheet.col_widths.get(i).copied().map(f32::from))
+                    .unwrap_or(110.)
+                    .clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH)
+            };
+            let start = (0..c).map(column_width).sum::<f32>();
+            let offset = x - content_x;
+            let end = start + column_width(c) + pinned;
+            if start < offset {
+                tx.scroll_to_x(viewport, start);
+            } else if end > offset + width {
+                tx.scroll_to_x(viewport, (end - width).min(start));
+            }
+        },
+    );
+}
+
 fn render_sheet_table(
     s: &AppState,
     sheet_idx: usize,
@@ -621,8 +673,9 @@ fn render_sheet_table(
         table = table.column(col_def);
     }
 
-    let (highlight, hover, color, ui, code) = (
+    let (highlight, accent, hover, color, ui, code) = (
         t.accent_soft,
+        t.accent,
         t.glass_hover,
         t.text_base,
         t.ui_small,
@@ -663,17 +716,19 @@ fn render_sheet_table(
             })
             .on_press_tx(move |s: &mut AppState, tx| {
                 editor::select(s, row_idx, col_idx, tx.mods().shift);
+                editor::focus_selection(s, tx);
                 tx.settle();
             });
         if numeric {
             cell = cell.justify_end();
         }
-        if s.preview_ui
-            .sheet_editor
-            .as_ref()
-            .is_some_and(|e| e.contains(row_idx, col_idx))
+        if let Some(e) = &s.preview_ui.sheet_editor
+            && e.contains(row_idx, col_idx)
         {
             cell = cell.fill(highlight);
+            if e.active(row_idx, col_idx) {
+                cell = cell.key("sheet-active-cell").outline(1.5, -1.5, accent);
+            }
         } else {
             cell = cell.hover_fill(hover);
         }

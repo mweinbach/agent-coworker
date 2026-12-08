@@ -91,7 +91,7 @@ struct PresentationCacheState {
     ready_gen: u64,
 }
 
-fn is_text_only_rendering_mode(mode: Option<&str>) -> bool {
+pub(super) fn is_text_only_rendering_mode(mode: Option<&str>) -> bool {
     matches!(mode, Some("text" | "text-fallback"))
 }
 
@@ -139,7 +139,7 @@ fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
 /// Small URIs (<= 4 KiB, e.g. SVG fallbacks and unit test fixtures) are hashed in full.
 /// Multi-megabyte rasterized PNG data URIs hash header, 4 interior windows, and tail
 /// (covering PNG headers, IDAT payload regions, and CRC/IEND chunks) in <1µs.
-fn uri_fingerprint(uri: &str) -> UriFingerprint {
+pub(super) fn uri_fingerprint(uri: &str) -> UriFingerprint {
     let bytes = uri.as_bytes();
     let len = bytes.len();
     let mut h1 = DefaultHasher::new();
@@ -216,7 +216,7 @@ impl PresentationCacheState {
 }
 
 /// Harvest the same requests that woke this window before computing the preview memo key.
-fn poll_pending_slide_visuals(s: &AppState) -> u64 {
+pub(super) fn poll_pending_slide_visuals(s: &AppState) -> u64 {
     PRESENTATION_IMAGE_CACHE.with(|slot| {
         let mut state = slot.borrow_mut();
         state.use_waker(s.services.waker.as_ref());
@@ -836,7 +836,7 @@ fn dispatch_reload_presentation(s: &mut AppState, workspace_id: &str, path: &str
     }));
 }
 
-fn presentation_theme_sig(s: &AppState, t: &ThemeTokens) -> u64 {
+pub(super) fn presentation_theme_sig(s: &AppState, t: &ThemeTokens) -> u64 {
     let mut h = DefaultHasher::new();
     (
         t.dark,
@@ -1291,7 +1291,7 @@ fn build_empty_view(k: &Kit, t: &ThemeTokens) -> El {
         )
 }
 
-fn visual_aspect_ratio(visual: &DecodedSlideVisual) -> f32 {
+pub(super) fn visual_aspect_ratio(visual: &DecodedSlideVisual) -> f32 {
     if let Some(px) = visual.pixels.as_ref()
         && let (w, h) = px.size()
         && w > 0
@@ -1355,7 +1355,7 @@ fn render_svg_text_overlay(overlay: &SvgTextOverlay, fit_w_pt: f32, is_thumb: bo
     layer
 }
 
-fn render_slide_frame_with_visual(
+pub(super) fn render_slide_frame_with_visual(
     visual: &DecodedSlideVisual,
     image_key: Option<&str>,
     fit_w_pt: f32,

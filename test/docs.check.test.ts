@@ -219,7 +219,9 @@ describe("docs checker parity", () => {
 
     expect(manifest.websocketProtocolVersion).toBe(WEBSOCKET_PROTOCOL_VERSION);
     expect(manifest.namespaces).toHaveLength(21);
-    expect(manifest.methods.requests.length).toBeGreaterThanOrEqual(172);
+    expect(manifest.methods.requests.length).toBeGreaterThanOrEqual(174);
+    expect(manifest.methods.requests).toContain("cowork/workspace/office/open");
+    expect(manifest.methods.requests).toContain("cowork/workspace/office/save");
     expect(manifest.methods.notifications.length).toBeGreaterThanOrEqual(35);
     expect(manifest.methods.serverRequests).toEqual([
       "item/tool/requestUserInput",

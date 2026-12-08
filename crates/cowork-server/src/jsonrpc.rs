@@ -1383,6 +1383,8 @@ async fn route_ready_request(
         | "cowork/workspace/spreadsheet/workbook"
         | "cowork/workspace/spreadsheet/version"
         | "cowork/workspace/spreadsheet/patch"
+        | "cowork/workspace/office/open"
+        | "cowork/workspace/office/save"
         | "cowork/workspace/presentation/preview" => {
             runtime
                 .handle_office_workspace_rpc(conn, method, req.params.as_ref())

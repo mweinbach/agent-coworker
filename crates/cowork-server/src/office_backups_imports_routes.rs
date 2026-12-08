@@ -1,6 +1,7 @@
 //! JSON-RPC route handlers for Milestone 3 extended surfaces:
 //! - Canvas documents (`cowork/workspace/document/{open,revision,save,saveAs,close}`)
 //! - Spreadsheets (`cowork/workspace/spreadsheet/{workbook,version,patch}`)
+//! - Word and PowerPoint editing (`cowork/workspace/office/{open,save}`)
 //! - Presentation previews (`cowork/workspace/presentation/preview`)
 //! - Opt-in workspace backups (`cowork/backups/workspace/{read,delta/read,checkpoint,restore,deleteCheckpoint,deleteEntry}`)
 //! - External skill & plugin importers (`cowork/import/{list,plugin,skill}`)
@@ -17,6 +18,7 @@ use cowork_config::{
 };
 use cowork_harness::ExtensionManager;
 use cowork_harness::backups::{BackupLifecycle, BackupTrigger, SessionLookupMetadata};
+use cowork_harness::canvas::office;
 use cowork_harness::canvas::{
     CANVAS_DOCUMENT_MAX_BYTES, CanvasDocumentOpenRequest, CanvasDocumentSaveAsRequest,
     CanvasDocumentSaveRequest, CanvasDocumentSaveResult, CanvasDocumentSessionRef,
@@ -38,6 +40,7 @@ use cowork_harness::skill_improvement::{
     ModelBackedSkillImprover, SkillImprovementService, SkillImprovementServiceDeps,
 };
 use cowork_mcp::read_mcp_servers_snapshot;
+use cowork_protocol::office::{OfficeOpenParams, OfficeSaveParams};
 use cowork_protocol::{JsonRpcLiteError, error_codes};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -725,6 +728,76 @@ impl ServerRuntimeState {
                 }
 
                 serde_json::to_value(res).map_err(|e| {
+                    JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, format!("{method}: {e}"))
+                })
+            }
+
+            "cowork/workspace/office/open" | "cowork/workspace/office/save" => {
+                let (requested_cwd, path, save) = if method == "cowork/workspace/office/save" {
+                    let mut req: OfficeSaveParams = parse_strict_required(method, raw_params)?;
+                    req.path = require_non_empty_trimmed(method, "path", &req.path)?;
+                    req.save_as =
+                        validate_optional_non_empty_trimmed(method, "saveAs", &req.save_as)?;
+                    require_non_empty_trimmed(
+                        method,
+                        "expectedFileVersion.fingerprint",
+                        &req.expected_file_version.fingerprint,
+                    )?;
+                    if req.changes.len() > MAX_BATCH_PATCH_OPERATIONS
+                        || req
+                            .slide_order
+                            .as_ref()
+                            .is_some_and(|s| s.len() > cowork_harness::ooxml::MAX_PPTX_SLIDES)
+                        || req.changes.iter().any(|c| c.id.trim().is_empty())
+                    {
+                        return Err(JsonRpcLiteError::new(
+                            error_codes::INVALID_PARAMS,
+                            format!("{method}: invalid change IDs or excessive batch size"),
+                        ));
+                    }
+                    (req.cwd.take(), req.path.clone(), Some(req))
+                } else {
+                    let req: OfficeOpenParams = parse_strict_required(method, raw_params)?;
+                    (
+                        req.cwd,
+                        require_non_empty_trimmed(method, "path", &req.path)?,
+                        None,
+                    )
+                };
+                let cwd_raw = validate_optional_non_empty_trimmed(method, "cwd", &requested_cwd)?;
+                let cwd = self
+                    .resolve_workspace_path(cwd_raw.as_deref(), method)
+                    .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, e))?;
+                let root = cwd.clone();
+                let service = self.canvas_documents.clone();
+                let (result, changed) = tokio::task::spawn_blocking(move || {
+                    let outcome = match &save {
+                        Some(req) => office::save(&service, &root, req),
+                        None => office::open(&root, &path),
+                    };
+                    match outcome {
+                        Ok(snapshot) => {
+                            let changed = save
+                                .as_ref()
+                                .filter(|req| {
+                                    !req.changes.is_empty()
+                                        || req.slide_order.is_some()
+                                        || req.save_as.is_some()
+                                })
+                                .map(|_| (PathBuf::from(&snapshot.path), snapshot.version.clone()));
+                            (serde_json::to_value(snapshot), changed)
+                        }
+                        Err(error) => (Ok(json!({"ok": false, "error": error})), None),
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, format!("{method}: {e}"))
+                })?;
+                if let Some((path, version)) = changed {
+                    defer_workspace_file_changed(conn, &cwd, &path, version);
+                }
+                result.map_err(|e| {
                     JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, format!("{method}: {e}"))
                 })
             }

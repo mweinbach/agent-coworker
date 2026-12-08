@@ -3709,7 +3709,7 @@ impl AppState {
         {
             return true;
         }
-        self.has_unsaved_canvas_edits()
+        self.has_unsaved_canvas_edits() || self.office_has_edits() || self.sheet_has_edits()
     }
 
     pub(crate) fn has_unsaved_canvas_edits(&self) -> bool {
@@ -4045,6 +4045,7 @@ impl AppState {
             .and_then(|p| p.presentation.as_deref());
         self.preview_ui
             .sync_for_all_previews(preview_path, spreadsheet, presentation);
+        self.sync_sheet_selection();
     }
 
     fn workspace_paths_match(&self, workspace_id: &str, lhs: &str, rhs: &str) -> bool {
@@ -5095,34 +5096,40 @@ impl AppState {
         }
     }
 
+    pub(crate) fn refresh_editor_preview(&mut self, workspace_id: &str, path: &str) {
+        let Some(root) = self.workspace_path(workspace_id) else {
+            return;
+        };
+        if is_presentation_preview_path(path) {
+            self.request_presentation_preview(workspace_id.to_string(), root, path.to_string());
+        } else {
+            let request_id = self.next_tag("preview");
+            self.active_file_preview_request_id = Some(request_id.clone());
+            self.send_native(NativeCommand::ReadFilePreview {
+                request_id,
+                workspace_id: workspace_id.to_string(),
+                workspace_root: root,
+                path: path.to_owned(),
+            });
+        }
+    }
+
     fn apply_workspace_file_changed(&mut self, workspace_id: &str, params: &Value) {
         let Some(changed_path) = params.get("path").and_then(Value::as_str) else {
             return;
         };
 
-        if let Some((preview_ws, preview_path, is_pres)) =
-            self.active_file_preview.as_ref().map(|p| {
-                (
-                    p.workspace_id.clone(),
-                    p.path.clone(),
-                    p.presentation.is_some() || is_presentation_preview_path(&p.path),
-                )
-            })
-            && preview_ws == workspace_id
-            && self.workspace_paths_match(workspace_id, changed_path, &preview_path)
-            && let Some(root) = self.workspace_path(workspace_id)
+        if let Some(preview) = self.active_file_preview.as_ref()
+            && preview.workspace_id == workspace_id
+            && self.workspace_paths_match(workspace_id, changed_path, &preview.path)
+            && !self.sheet_has_edits()
         {
-            if is_pres {
-                self.request_presentation_preview(workspace_id.to_string(), root, preview_path);
+            // Office drafts keep the revision they opened. A subsequent save
+            // checks it on the server, even if this notification arrived late.
+            if let Some(editor) = self.preview_ui.office.as_deref_mut() {
+                editor.preview_changed();
             } else {
-                let request_id = self.next_tag("preview");
-                self.active_file_preview_request_id = Some(request_id.clone());
-                self.send_native(NativeCommand::ReadFilePreview {
-                    request_id,
-                    workspace_id: workspace_id.to_string(),
-                    workspace_root: root,
-                    path: preview_path,
-                });
+                self.refresh_editor_preview(workspace_id, &preview.path.clone());
             }
         }
 
@@ -6947,6 +6954,9 @@ impl AppState {
 
     /// Synchronous state transition entrypoint called by views, keyboard shortcuts, and tests.
     pub fn dispatch(&mut self, action: Action) {
+        if self.defer_editor_navigation(&action) {
+            return;
+        }
         if !matches!(
             action,
             Action::Navigate(_) | Action::Shell(ShellAction::SetWindowMode(_))
@@ -14203,6 +14213,7 @@ impl AppState {
 
         if self.handle_provider_response(workspace_id, request_id, method, &payload)
             || self.handle_spreadsheet_response(workspace_id, request_id, method, Ok(&payload))
+            || self.handle_office_response(workspace_id, request_id, method, Ok(&payload))
         {
             return true;
         }
@@ -15093,6 +15104,7 @@ impl AppState {
     ) {
         if self.handle_provider_error(workspace_id, request_id, method, &err.message)
             || self.handle_spreadsheet_response(workspace_id, request_id, method, Err(&err.message))
+            || self.handle_office_response(workspace_id, request_id, method, Err(&err.message))
         {
             return;
         }

@@ -18,6 +18,7 @@ pub mod envelope;
 pub mod file_change;
 pub mod methods;
 pub mod notifications;
+pub mod office;
 pub mod projector;
 pub mod schemas;
 pub mod spreadsheet_csv;
@@ -82,7 +83,7 @@ pub use schemas::{
 };
 
 /// Current Cowork WebSocket protocol version (`docs/websocket-protocol.md`).
-pub const WEBSOCKET_PROTOCOL_VERSION: &str = "7.50";
+pub const WEBSOCKET_PROTOCOL_VERSION: &str = "7.51";
 
 /// Current JSON-RPC-lite wire envelope version.
 pub const JSONRPC_PROTOCOL_VERSION: &str = "0.1";
@@ -123,7 +124,7 @@ mod tests {
 
     #[test]
     fn protocol_constants_match_wire_contract() {
-        assert_eq!(WEBSOCKET_PROTOCOL_VERSION, "7.50");
+        assert_eq!(WEBSOCKET_PROTOCOL_VERSION, "7.51");
         assert_eq!(JSONRPC_PROTOCOL_VERSION, "0.1");
         assert_eq!(WEBSOCKET_SUBPROTOCOL, "cowork.jsonrpc.v1");
         assert_eq!(error_codes::PARSE_ERROR, -32700);

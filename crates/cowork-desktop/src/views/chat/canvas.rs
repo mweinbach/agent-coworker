@@ -1,6 +1,6 @@
 //! Right-rail Canvas document workspace pane (`Canvas.tsx` port).
 //!
-//! Supports Markdown Document view (`desktop_markdown`) and monospace Source editing,
+//! Supports Markdown preview (`desktop_markdown`), direct text and code editing,
 //! Markdown formatting toolbar, dirty/save/conflict/truncation states, native Save As
 //! dialog, external reload confirmation, and `<canvas_request>` collaborative edits.
 
@@ -17,7 +17,8 @@ use rune::{
     el, icon, memo, row, spacer, text, text_input,
 };
 use rune_kit::{
-    ControlSize, Dialog, IconButton, IconButtonVariant, Kit, SegmentedControl, Spinner, State,
+    CodeEditor, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, SegmentedControl, Spinner,
+    State,
 };
 
 use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
@@ -36,6 +37,8 @@ use super::model::{
 };
 use super::resolve_cached_tokens;
 use super::state::{CanvasLifecycleKind, CanvasTab, CanvasUiState};
+
+mod editing;
 
 /// Document file categories rendered inside the Canvas pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,12 +61,15 @@ impl CanvasFileKind {
 pub enum MarkdownFormatKind {
     Bold,
     Italic,
+    InlineCode,
+    Link,
     H1,
     H2,
     H3,
     Normal,
     BulletList,
     NumberedList,
+    TaskList,
 }
 
 /// Output of applying a Markdown formatting operation to a source buffer and selection.
@@ -79,7 +85,6 @@ struct MarkdownFormatStep {
     replace_start: usize,
     replace_end: usize,
     replacement: String,
-    next: String,
     selection_start: usize,
     selection_end: usize,
 }
@@ -230,7 +235,7 @@ fn strip_markdown_line_prefix(line: &str) -> &str {
         .or_else(|| trimmed.strip_prefix("* "))
         .or_else(|| trimmed.strip_prefix("+ "))
     {
-        return rest;
+        return editing::without_checkbox(rest);
     }
     // Numbered lists: `1. ` / `12) `
     let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -255,70 +260,17 @@ fn compute_markdown_format(
     let b = clamp_char_boundary(value, start.max(end));
 
     match kind {
-        MarkdownFormatKind::Bold | MarkdownFormatKind::Italic => {
-            let marker = if kind == MarkdownFormatKind::Bold {
-                "**"
-            } else {
-                "*"
-            };
-            let m = marker.len();
-            let selected = &value[a..b];
-            if a == b {
-                let replacement = format!("{marker}{marker}");
-                let mut next = String::with_capacity(value.len() + replacement.len());
-                next.push_str(&value[..a]);
-                next.push_str(&replacement);
-                next.push_str(&value[b..]);
-                return MarkdownFormatStep {
-                    replace_start: a,
-                    replace_end: b,
-                    replacement,
-                    next,
-                    selection_start: a + m,
-                    selection_end: a + m,
-                };
-            }
-            let already_wrapped = selected.len() > 2 * m
-                && selected.starts_with(marker)
-                && selected.ends_with(marker)
-                && (kind != MarkdownFormatKind::Italic
-                    || (!selected.starts_with("**") && !selected.ends_with("**")));
-            if already_wrapped {
-                let inner = &selected[m..selected.len() - m];
-                let replacement = inner.to_string();
-                let mut next = String::with_capacity(value.len() - 2 * m);
-                next.push_str(&value[..a]);
-                next.push_str(&replacement);
-                next.push_str(&value[b..]);
-                return MarkdownFormatStep {
-                    replace_start: a,
-                    replace_end: b,
-                    replacement,
-                    next,
-                    selection_start: a,
-                    selection_end: a + inner.len(),
-                };
-            }
-            let replacement = format!("{marker}{selected}{marker}");
-            let mut next = String::with_capacity(value.len() + 2 * m);
-            next.push_str(&value[..a]);
-            next.push_str(&replacement);
-            next.push_str(&value[b..]);
-            MarkdownFormatStep {
-                replace_start: a,
-                replace_end: b,
-                replacement,
-                next,
-                selection_start: a + m,
-                selection_end: b + m,
-            }
+        MarkdownFormatKind::Bold | MarkdownFormatKind::Italic | MarkdownFormatKind::InlineCode => {
+            editing::inline_format(value, a, b, kind)
         }
+        MarkdownFormatKind::Link => editing::insert_link(value, a, b),
         MarkdownFormatKind::H1
         | MarkdownFormatKind::H2
         | MarkdownFormatKind::H3
         | MarkdownFormatKind::Normal
         | MarkdownFormatKind::BulletList
-        | MarkdownFormatKind::NumberedList => {
+        | MarkdownFormatKind::NumberedList
+        | MarkdownFormatKind::TaskList => {
             // Do not bleed onto the next line when a block selection ends right on `\n`.
             let effective_end = if b > a && value.as_bytes().get(b - 1) == Some(&b'\n') {
                 b - 1
@@ -334,6 +286,7 @@ fn compute_markdown_format(
             let lines: Vec<&str> = block.split('\n').collect();
             let mut formatted_lines = Vec::with_capacity(lines.len());
             for (idx, line) in lines.into_iter().enumerate() {
+                let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
                 let body = strip_markdown_line_prefix(line);
                 let out = match kind {
                     MarkdownFormatKind::H1 => format!("# {body}"),
@@ -342,24 +295,27 @@ fn compute_markdown_format(
                     MarkdownFormatKind::Normal => body.to_string(),
                     MarkdownFormatKind::BulletList => format!("- {body}"),
                     MarkdownFormatKind::NumberedList => format!("{}. {body}", idx + 1),
-                    MarkdownFormatKind::Bold | MarkdownFormatKind::Italic => unreachable!(),
+                    MarkdownFormatKind::TaskList => format!("- [ ] {body}"),
+                    _ => unreachable!(),
                 };
-                formatted_lines.push(out);
+                formatted_lines.push(format!("{indent}{out}"));
             }
             let replacement = formatted_lines.join("\n");
-            let mut next = String::with_capacity(
-                value.len().saturating_sub(line_end - line_start) + replacement.len(),
-            );
-            next.push_str(&value[..line_start]);
-            next.push_str(&replacement);
-            next.push_str(&value[line_end..]);
-            let selection_end = line_start + replacement.len();
+            // A collapsed caret stays with the same body text, even on an empty
+            // line. Selecting the new heading here would erase it on the next key.
+            let (selection_start, selection_end) = if a == b {
+                let body_len = strip_markdown_line_prefix(block).len();
+                let body_offset = a.saturating_sub(line_end - body_len);
+                let pos = line_start + replacement.len() - body_len + body_offset;
+                (pos, pos)
+            } else {
+                (line_start, line_start + replacement.len())
+            };
             MarkdownFormatStep {
                 replace_start: line_start,
                 replace_end: line_end,
                 replacement,
-                next,
-                selection_start: line_start,
+                selection_start,
                 selection_end,
             }
         }
@@ -375,8 +331,10 @@ pub fn apply_markdown_format(
     kind: MarkdownFormatKind,
 ) -> MarkdownFormatResult {
     let step = compute_markdown_format(value, start, end, kind);
+    let mut next = value.to_owned();
+    next.replace_range(step.replace_start..step.replace_end, &step.replacement);
     MarkdownFormatResult {
-        next: step.next,
+        next,
         selection_start: step.selection_start,
         selection_end: step.selection_end,
     }
@@ -386,9 +344,11 @@ pub fn apply_markdown_format(
 pub fn apply_format_to_text_edit(edit: &mut TextEdit, kind: MarkdownFormatKind) {
     let (start, end) = edit.range();
     let step = compute_markdown_format(&edit.text, start, end, kind);
-    edit.set_selection(step.replace_start, step.replace_end);
-    edit.insert(&step.replacement);
-    edit.set_selection(step.selection_start, step.selection_end);
+    edit.undo_group(|edit| {
+        edit.set_selection(step.replace_start, step.replace_end);
+        edit.insert(&step.replacement);
+        edit.set_selection(step.selection_start, step.selection_end);
+    });
 }
 
 fn escape_xml(raw: &str) -> String {
@@ -561,12 +521,7 @@ fn resolve_active_canvas_doc(s: &AppState) -> Option<Rc<ResolvedCanvasDoc>> {
         }));
     }
 
-    // Electron parity (#110): Canvas activates when `feature_flags["canvas"] == true`
-    // and the opened file preview is an editable markdown/text/code document.
-    if !s.is_canvas_enabled() {
-        return None;
-    }
-
+    // Explicit Edit sessions remain usable when automatic Canvas previews are off.
     if let Some(ref doc) = s.canvas_document {
         let (lifecycle, error_message) = match &doc.status {
             CanvasDocumentStatus::Loading => (CanvasLifecycleKind::Loading, None),
@@ -622,6 +577,9 @@ fn resolve_active_canvas_doc(s: &AppState) -> Option<Rc<ResolvedCanvasDoc>> {
         }));
     }
 
+    if !s.is_canvas_enabled() {
+        return None;
+    }
     let preview = s.active_file_preview.as_ref()?;
     if preview.is_binary {
         return None;
@@ -667,6 +625,22 @@ fn ensure_canvas_synced(ui: &mut CanvasUiState, doc: &ResolvedCanvasDoc, force_r
         doc.live_session.is_some(),
         force_reset,
     );
+}
+
+/// A direct Edit request opens the editor even while the file is loading.
+/// Session identity survives the loading-to-ready transition and keeps this choice.
+pub(crate) fn start_editing(s: &mut AppState) {
+    let Some(doc) = resolve_active_canvas_doc(s) else {
+        return;
+    };
+    if doc.live_session.is_none() || doc.truncated {
+        return;
+    }
+    let ui = &mut s.chat_ui.canvas;
+    ensure_canvas_synced(ui, &doc, false);
+    ui.active_tab = CanvasTab::Source;
+    ui.source_edit.focused = true;
+    ui.source_edit.set_caret(0);
 }
 
 fn sync_live_draft(s: &mut AppState, doc: &ResolvedCanvasDoc) {
@@ -948,7 +922,7 @@ struct CanvasDocTabMemoInputs<'a> {
 }
 
 /// Renders the right-rail (or maximized) Canvas document pane when a supported document is active
-/// and the `"canvas"` feature flag (or a headless Canvas fixture) is enabled.
+/// or a user opened a text file explicitly for editing.
 pub fn canvas_pane(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> Option<SubviewOutput> {
     let doc = resolve_active_canvas_doc(s)?;
     let dark = s.effective_dark(cx.system_dark());
@@ -1229,7 +1203,12 @@ fn build_toolbar_row(
         CanvasLifecycleKind::Loading | CanvasLifecycleKind::LoadError
     );
 
-    let mut seg = SegmentedControl::new(&["Document", "Source"], Some(tab_idx))
+    let tabs = if doc.truncated {
+        ["Preview", "Source"]
+    } else {
+        ["Preview", "Edit"]
+    };
+    let mut seg = SegmentedControl::new(&tabs, Some(tab_idx))
         .label("Canvas view")
         .fit();
     if disabled_tabs {
@@ -1238,7 +1217,11 @@ fn build_toolbar_row(
             .segment_state(1, State::Disabled);
     } else {
         seg = seg.on_pick(move |s: &mut AppState, idx, tx| {
+            let was_synced = canvas_view_synced(&s.chat_ui.canvas, &doc_tabs);
             ensure_canvas_synced(&mut s.chat_ui.canvas, &doc_tabs, false);
+            if !was_synced {
+                s.chat_ui.canvas.source_edit.set_caret(0);
+            }
             s.chat_ui.canvas.active_tab = if idx == 0 {
                 CanvasTab::Document
             } else {
@@ -1247,6 +1230,8 @@ fn build_toolbar_row(
             if s.chat_ui.canvas.active_tab == CanvasTab::Source {
                 s.chat_ui.canvas.source_edit.focused = true;
                 tx.focus("canvas-source-input", false);
+            } else {
+                s.chat_ui.canvas.source_edit.focused = false;
             }
         });
     }
@@ -1256,14 +1241,14 @@ fn build_toolbar_row(
             .child(base::segmented_control(seg, k)),
     );
 
-    if doc.kind == CanvasFileKind::Markdown && active_tab == CanvasTab::Source {
+    if doc.kind == CanvasFileKind::Markdown && active_tab == CanvasTab::Source && !doc.truncated {
         let formatting_on = s.chat_ui.canvas.show_formatting_bar;
         let doc_fmt = Rc::clone(doc);
         left_group = left_group.child(
             if formatting_on {
-                base::secondary_button("Styling")
+                base::secondary_button("Format")
             } else {
-                base::ghost_button("Styling")
+                base::ghost_button("Format")
             }
             .control_size(ControlSize::Small)
             .disabled(disabled_tabs || doc.truncated)
@@ -1289,7 +1274,9 @@ fn build_toolbar_row(
     let can_save_as = !doc.truncated
         && !matches!(
             doc.lifecycle,
-            CanvasLifecycleKind::Loading | CanvasLifecycleKind::LoadError
+            CanvasLifecycleKind::Loading
+                | CanvasLifecycleKind::LoadError
+                | CanvasLifecycleKind::Saving
         );
     let doc_save = Rc::clone(doc);
     let doc_save_as = Rc::clone(doc);
@@ -1327,9 +1314,9 @@ fn build_toolbar_row(
                 .icon(&icons::FILE_PLUS)
                 .disabled(!can_save_as)
                 .help(if doc.truncated {
-                    "Save As is disabled because this document is truncated"
+                    "Save As is disabled because this document is truncated".to_owned()
                 } else {
-                    "Save a copy in workspace"
+                    format!("Save a copy ({})", crate::shortcut_label("Cmd+Shift+S"))
                 })
                 .on_press_tx(move |s: &mut AppState, tx| {
                     trigger_save_as_dialog(s, tx, &doc_save_as);
@@ -1368,7 +1355,7 @@ fn format_icon_btn(
         .label(help.clone())
         .help(help)
         .on_press_tx(move |s: &mut AppState, tx| {
-            apply_canvas_format_action(s, &doc_cb, kind, Some(tx));
+            apply_canvas_format_action(s, &doc_cb, kind, tx);
         })
         .build(k)
         .key(key)
@@ -1379,7 +1366,7 @@ fn format_text_btn(
     doc: &Rc<ResolvedCanvasDoc>,
     key: &'static str,
     label: &'static str,
-    help: &'static str,
+    help: impl Into<String>,
     kind: MarkdownFormatKind,
 ) -> El {
     let doc_cb = Rc::clone(doc);
@@ -1387,7 +1374,7 @@ fn format_text_btn(
         .control_size(ControlSize::Mini)
         .help(help)
         .on_press_tx(move |s: &mut AppState, tx| {
-            apply_canvas_format_action(s, &doc_cb, kind, Some(tx));
+            apply_canvas_format_action(s, &doc_cb, kind, tx);
         })
         .build(k)
         .key(key)
@@ -1397,7 +1384,7 @@ fn apply_canvas_format_action(
     s: &mut AppState,
     doc: &ResolvedCanvasDoc,
     kind: MarkdownFormatKind,
-    tx: Option<&mut Tx>,
+    tx: &mut Tx,
 ) {
     if doc.truncated || doc.kind != CanvasFileKind::Markdown {
         return;
@@ -1408,9 +1395,7 @@ fn apply_canvas_format_action(
     s.chat_ui.canvas.source_edit.focused = true;
     s.chat_ui.canvas.local_error = None;
     sync_live_draft(s, doc);
-    if let Some(tx) = tx {
-        tx.focus("canvas-source-input", false);
-    }
+    tx.focus("canvas-source-input", false);
 }
 
 fn build_formatting_bar(k: &Kit, t: &ThemeTokens, doc: &Rc<ResolvedCanvasDoc>) -> El {
@@ -1446,6 +1431,22 @@ fn build_formatting_bar(k: &Kit, t: &ThemeTokens, doc: &Rc<ResolvedCanvasDoc>) -
             &icons::ITALIC,
             format!("Italic ({})", crate::shortcut_label("Cmd+I")),
             MarkdownFormatKind::Italic,
+        ))
+        .child(format_text_btn(
+            k,
+            doc,
+            "canvas-fmt-code",
+            "<>",
+            "Inline code",
+            MarkdownFormatKind::InlineCode,
+        ))
+        .child(format_text_btn(
+            k,
+            doc,
+            "canvas-fmt-link",
+            "Link",
+            format!("Insert link ({})", crate::shortcut_label("Cmd+K")),
+            MarkdownFormatKind::Link,
         ))
         .child(sep())
         .child(format_text_btn(
@@ -1496,6 +1497,14 @@ fn build_formatting_bar(k: &Kit, t: &ThemeTokens, doc: &Rc<ResolvedCanvasDoc>) -
             &icons::LIST_ORDERED,
             "Numbered list",
             MarkdownFormatKind::NumberedList,
+        ))
+        .child(format_icon_btn(
+            k,
+            doc,
+            "canvas-fmt-checklist",
+            &icons::CHECKLIST,
+            "Checklist",
+            MarkdownFormatKind::TaskList,
         ))
 }
 
@@ -2000,7 +2009,7 @@ fn build_document_tab(
 
     let rendered = memo("canvas-doc-body", body_ver, || {
         let inner = if live_text.trim().is_empty() {
-            text("This document is empty. Switch to Source to start writing.")
+            text("This document is empty. Choose Edit to start writing.")
                 .font(t.body)
                 .color(t.text_faint)
                 .wrap()
@@ -2091,62 +2100,112 @@ fn build_source_tab(
     synced: bool,
     live_text: &str,
 ) -> El {
-    let fallback_edit;
+    let read_only = doc.truncated || doc.lifecycle == CanvasLifecycleKind::Loading;
+    let mut fallback_edit;
     let edit_ref = if synced {
         &s.chat_ui.canvas.source_edit
     } else {
+        // Focus the first ready frame. After mounting, the live editor owns
+        // focus so saves and unrelated updates never move the caret back.
         fallback_edit = TextEdit::new(doc.draft_content.as_ref());
+        fallback_edit.set_caret(0);
+        fallback_edit.focused = !read_only;
         &fallback_edit
     };
-    let read_only = doc.truncated || doc.lifecycle == CanvasLifecycleKind::Loading;
     let doc_edit = Rc::clone(doc);
     let doc_change = Rc::clone(doc);
     let doc_key = Rc::clone(doc);
 
-    let mut field = text_input(
-        edit_ref,
-        TextStyle {
-            line_height: 19.0,
-            ..t.code
-        },
-    )
-    .key("canvas-source-input")
-    .label("Canvas document source")
-    .color(t.text_base)
-    .w_full()
-    .min_h(220.0)
-    .placeholder("Write Markdown or plain text...", t.text_faint)
-    .caret(t.accent, t.selection_bg)
-    .disabled(read_only);
-
-    if let Some(spans) = crate::views::preview::documents::source_spans(&doc.path, live_text, k) {
-        field = field.spans(spans);
-    }
-    if !read_only {
-        field = field
-            .on_edit(move |state: &mut AppState| {
-                ensure_canvas_synced(&mut state.chat_ui.canvas, &doc_edit, false);
-                &mut state.chat_ui.canvas.source_edit
+    // Highlighting a large source file on the input thread can dominate a keystroke.
+    // Preview uses a separate rendering budget.
+    const LIVE_HIGHLIGHT_LIMIT: usize = 8 * 1024;
+    // Rune measures all unwrapped lines for a horizontal scrollbar. Large
+    // buffers use its incremental wrapped layout and skip the measured gutter.
+    const LARGE_CODE_BYTES: usize = 16 * 1024;
+    let large_code = live_text.len() >= LARGE_CODE_BYTES;
+    let language = rune_kit::syntax::lang_for_path(&doc.path)
+        .or_else(|| rune_kit::syntax::lang_for_path(&doc.path.to_ascii_lowercase()));
+    let code = doc.kind == CanvasFileKind::Text && language.is_some();
+    let style = TextStyle {
+        line_height: if code { 20.0 } else { 23.0 },
+        ..if code { t.code } else { t.body }
+    };
+    let field = if code {
+        let mut input = CodeEditor::new(edit_ref)
+            .label("Source code")
+            .plain()
+            .style(style)
+            .language_opt(
+                language
+                    .filter(|_| live_text.len() <= LIVE_HIGHLIGHT_LIMIT)
+                    .map(str::to_owned),
+            )
+            .rows(10)
+            .scroll_bar(!large_code)
+            .line_numbers(!large_code)
+            .highlight_active_line(!large_code)
+            .wrap(large_code)
+            .wrap_anywhere(large_code)
+            .read_only(read_only)
+            .reveal_caret_on_focus(true)
+            .caret_color(t.accent)
+            .selection_color(t.selection_bg)
+            .on_edit(move |state: &mut AppState| source_edit_for_input(state, &doc_edit));
+        if !read_only {
+            input = input
+                .on_change(move |state: &mut AppState, _| {
+                    state.chat_ui.canvas.local_error = None;
+                    sync_live_draft(state, &doc_change);
+                })
+                .on_key(move |state: &mut AppState, ev, tx| {
+                    handle_source_editor_key(state, &doc_key, ev, tx, true)
+                });
+        }
+        input.build(k)
+    } else {
+        let mut input = text_input(edit_ref, style)
+            .label(if doc.kind == CanvasFileKind::Markdown {
+                "Markdown"
+            } else {
+                "Document text"
             })
-            .on_input_change(move |state: &mut AppState, _| {
-                state.chat_ui.canvas.local_error = None;
-                sync_live_draft(state, &doc_change);
-            })
-            .on_input_key(move |state: &mut AppState, ev: &KeyEvent, tx| {
-                handle_source_editor_key(state, &doc_key, ev, tx)
-            });
+            .color(t.text_base)
+            .w_full()
+            .wrap_anywhere()
+            .min_h(220.0)
+            .placeholder("Start writing…", t.text_faint)
+            .caret(t.accent, t.selection_bg)
+            .reveal_caret_on_focus(true)
+            .spellcheck(true)
+            .read_only(read_only)
+            .on_edit(move |state: &mut AppState| source_edit_for_input(state, &doc_edit));
+        if doc.kind == CanvasFileKind::Markdown
+            && live_text.len() <= LIVE_HIGHLIGHT_LIMIT
+            && let Some(spans) =
+                crate::views::preview::documents::source_spans(&doc.path, live_text, k)
+        {
+            input = input.spans(spans);
+        }
+        if !read_only {
+            input = input
+                .on_input_change(move |state: &mut AppState, _| {
+                    state.chat_ui.canvas.local_error = None;
+                    sync_live_draft(state, &doc_change);
+                })
+                .on_input_key(move |state: &mut AppState, ev, tx| {
+                    handle_source_editor_key(state, &doc_key, ev, tx, false)
+                });
+        }
+        input
     }
+    .key("canvas-source-input");
 
     let char_count = if live_text.is_ascii() {
         live_text.len()
     } else {
         live_text.chars().count()
     };
-    let line_count = if live_text.is_empty() {
-        1
-    } else {
-        live_text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1
-    };
+    let line_count = live_text.matches('\n').count() + 1;
     let char_unit = if char_count == 1 { "char" } else { "chars" };
     let line_unit = if line_count == 1 { "line" } else { "lines" };
     let border_col = if edit_ref.focused && !read_only {
@@ -2164,14 +2223,23 @@ fn build_source_tab(
         .radius(layout::RADIUS_MD)
         .fill(t.input_bg)
         .border(1.0, border_col)
-        .padding(12.0)
+        .padding(if code { 0.0 } else { 14.0 })
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
         .scroll_edge_fade(12.0)
         .child(field);
+    if !synced {
+        // An already focused field need not invoke on_edit until the first
+        // keystroke. Hydrate the real buffer before shortcuts or toolbar actions.
+        let opening_doc = Rc::clone(doc);
+        editor_card = editor_card.on_mount(move |state: &mut AppState, _| {
+            source_edit_for_input(state, &opening_doc).focused = !read_only;
+        });
+    }
     if !read_only {
-        editor_card = editor_card.on_press_tx(|_: &mut AppState, tx| {
+        editor_card = editor_card.on_press_tx(|state: &mut AppState, tx| {
+            state.chat_ui.canvas.source_edit.focused = true;
             tx.focus("canvas-source-input", false);
         });
     }
@@ -2190,6 +2258,7 @@ fn build_source_tab(
                 .w_full()
                 .items_center()
                 .justify_between()
+                .gap(8.0)
                 .px(2.0)
                 .child(
                     text(source_shortcut_hint(doc.kind, read_only))
@@ -2205,6 +2274,18 @@ fn build_source_tab(
                     .color(t.text_muted),
                 ),
         )
+}
+
+// Rune can request the live buffer during layout, before the editor mounts.
+// Apply the opening caret to that real buffer as well as the first-frame snapshot.
+fn source_edit_for_input<'a>(s: &'a mut AppState, doc: &ResolvedCanvasDoc) -> &'a mut TextEdit {
+    let ui = &mut s.chat_ui.canvas;
+    let opening = ui.synced_session_key.as_deref() != Some(doc.session_key.as_str());
+    ensure_canvas_synced(ui, doc, false);
+    if opening {
+        ui.source_edit.set_caret(0);
+    }
+    &mut ui.source_edit
 }
 
 fn source_shortcut_hint_for_platform(
@@ -2231,21 +2312,48 @@ fn source_shortcut_hint(kind: CanvasFileKind, read_only: bool) -> String {
 
 fn handle_source_editor_key(
     s: &mut AppState,
-    doc: &ResolvedCanvasDoc,
+    doc: &Rc<ResolvedCanvasDoc>,
     ev: &KeyEvent,
     tx: &mut Tx,
+    code: bool,
 ) -> bool {
-    if ev.is_command('s') {
-        trigger_save(s, doc);
+    if ev.is_command('s') && !ev.mods.alt {
+        if ev.mods.shift {
+            if doc.lifecycle != CanvasLifecycleKind::Saving {
+                trigger_save_as_dialog(s, tx, doc);
+            }
+        } else {
+            trigger_save(s, doc);
+        }
+        return true;
+    }
+    if s.chat_ui.canvas.source_edit.is_composing() {
+        return false;
+    }
+    // Rune's plain text_input submits on Return. Editors insert a line
+    // instead. CodeEditor handles its own autoindent and tab stops.
+    if !code && ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+        let edit = source_edit_for_input(s, doc);
+        if doc.kind == CanvasFileKind::Markdown && !ev.mods.shift {
+            editing::markdown_enter(edit);
+        } else {
+            edit.insert("\n");
+        }
+        s.chat_ui.canvas.local_error = None;
+        sync_live_draft(s, doc);
         return true;
     }
     if doc.kind == CanvasFileKind::Markdown && !ev.mods.shift && !ev.mods.alt {
         if ev.is_command('b') {
-            apply_canvas_format_action(s, doc, MarkdownFormatKind::Bold, Some(tx));
+            apply_canvas_format_action(s, doc, MarkdownFormatKind::Bold, tx);
             return true;
         }
         if ev.is_command('i') {
-            apply_canvas_format_action(s, doc, MarkdownFormatKind::Italic, Some(tx));
+            apply_canvas_format_action(s, doc, MarkdownFormatKind::Italic, tx);
+            return true;
+        }
+        if ev.is_command('k') {
+            apply_canvas_format_action(s, doc, MarkdownFormatKind::Link, tx);
             return true;
         }
     }
@@ -2298,9 +2406,6 @@ fn build_prompt_footer(
     if !read_only {
         prompt_field = prompt_field
             .on_edit(|state: &mut AppState| &mut state.chat_ui.canvas.prompt_edit)
-            .on_input_key(|_state: &mut AppState, ev: &KeyEvent, _| {
-                matches!(ev.key, Key::Enter) && (ev.mods.shift || ev.mods.alt)
-            })
             .on_submit(move |state: &mut AppState, _| {
                 submit_canvas_prompt(state, &doc_submit);
             });
@@ -2759,5 +2864,113 @@ mod tests {
         assert_eq!(clean_ui.synced_disk_content, "v2");
         assert!(!clean_ui.is_dirty());
         assert!(canvas_view_synced(&clean_ui, &external_v2));
+    }
+
+    fn editor_root(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let (kit, tokens) = crate::theme::build_kit(false, false, false);
+        cx.web_focus();
+        let doc =
+            resolve_active_canvas_doc(s).expect("explicit Edit session without Canvas opt-in");
+        if doc.lifecycle == CanvasLifecycleKind::Loading {
+            return col();
+        }
+        let synced = canvas_view_synced(&s.chat_ui.canvas, &doc);
+        build_source_tab(s, &kit, &tokens, &doc, synced, &doc.draft_content)
+    }
+
+    fn editor(path: &str, initial: &str) -> rune::Runtime<AppState> {
+        let mut state = AppState::default();
+        state.feature_flags.insert("canvas".into(), false);
+        state.dispatch(Action::Chat(ChatAction::OpenCanvasDocument {
+            workspace_id: "ws".into(),
+            path: path.to_owned(),
+        }));
+        start_editing(&mut state);
+        let mut rt = rune::Runtime::new(state, editor_root, (320., 640.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        rt.update(|s, _| {
+            let doc = s.canvas_document.as_mut().unwrap();
+            doc.status = CanvasDocumentStatus::Ready;
+            doc.disk_content = initial.into();
+            doc.draft_content = initial.into();
+        });
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        assert_eq!(rt.state.chat_ui.canvas.active_tab, CanvasTab::Source);
+        assert!(
+            rt.state.chat_ui.canvas.source_edit.focused,
+            "{path} did not receive focus on open"
+        );
+        assert_eq!(rt.state.chat_ui.canvas.source_edit.text, initial);
+        assert_eq!(rt.state.chat_ui.canvas.source_edit.range(), (0, 0));
+        let (rect, _) = rt.presented("canvas-source-input").expect("mounted editor");
+        assert!(
+            rect[0] >= 0. && rect[0] + rect[2] <= 320.5,
+            "{path}: {rect:?}"
+        );
+        rt
+    }
+
+    #[test]
+    fn edit_without_canvas_opt_in_focuses_after_loading_and_leaves_return_in_the_editor() {
+        for (path, line, after) in [
+            ("/project/brief.md", "- Check", "- Check\n- "),
+            ("/project/notes.txt", "Hello", "Hello\n"),
+            ("/project/example.rs", "fn test() {", "fn test() {\n    "),
+        ] {
+            let mut rt = editor(path, "existing");
+            rt.paste(line);
+            rt.frame(0.);
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+            assert_eq!(
+                rt.state.chat_ui.canvas.source_edit.text,
+                format!("{after}existing"),
+                "{path}"
+            );
+            assert_eq!(
+                rt.state.canvas_document.as_ref().unwrap().draft_content,
+                format!("{after}existing"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_shortcuts_edit_the_selection_before_shell_shortcuts() {
+        let mut rt = editor("/project/brief.md", "café");
+        rt.on_key = Some(|_, _, _| panic!("editor shortcut reached the shell"));
+        let command = |key| KeyEvent {
+            key: Key::Command(key),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        };
+        rt.key(command('a'));
+        rt.frame(0.);
+        rt.key(command('b'));
+        rt.frame(0.);
+        assert_eq!(rt.state.chat_ui.canvas.source_edit.text, "**café**");
+        assert_eq!(rt.state.chat_ui.canvas.source_edit.selected(), "café");
+        rt.key(command('z'));
+        rt.frame(0.);
+        assert_eq!(
+            rt.state.canvas_document.as_ref().unwrap().draft_content,
+            "café"
+        );
+        rt.key(command('k'));
+        rt.frame(0.);
+        assert_eq!(rt.state.chat_ui.canvas.source_edit.selected(), "https://");
+        rt.paste("https://example.org");
+        rt.frame(0.);
+        assert_eq!(
+            rt.state.canvas_document.as_ref().unwrap().draft_content,
+            "[café](https://example.org)"
+        );
     }
 }

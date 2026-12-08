@@ -243,6 +243,9 @@ impl PresentationPreviewData {
 
 /// Ephemeral UI state owned by `views/preview` and attached once on `AppState`.
 pub struct PreviewUiState {
+    pub(crate) office: Option<Box<super::office::OfficeEditor>>,
+    // Rune can finish a focus change just after a preview has been replaced.
+    pub(super) retired_field: rune::TextEdit,
     pub(super) sheet_editor: Option<super::spreadsheet::editor::SheetEditor>,
     pub active_path: String,
     pub active_sheet: usize,
@@ -258,6 +261,8 @@ pub struct PreviewUiState {
 impl Default for PreviewUiState {
     fn default() -> Self {
         Self {
+            office: None,
+            retired_field: rune::TextEdit::default(),
             sheet_editor: None,
             active_path: String::new(),
             active_sheet: 0,
@@ -295,6 +300,7 @@ impl PreviewUiState {
     fn reset_for_path(&mut self, path: Option<&str>) {
         if path != Some(self.active_path.as_str()) {
             self.sheet_editor = None;
+            self.office = None;
         }
         let Some(path) = path else {
             self.active_path.clear();
@@ -352,7 +358,7 @@ impl PreviewUiState {
             return;
         }
 
-        if let Some(pres) = data {
+        if let Some(pres) = data.filter(|p| !p.loading) {
             if pres.slides.is_empty() {
                 self.active_slide = 0;
             } else if self.active_slide >= pres.slides.len() {

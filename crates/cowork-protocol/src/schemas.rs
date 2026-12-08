@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::office::{OfficeOpenParams, OfficeSaveParams, OfficeSnapshot};
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1321,6 +1322,9 @@ pub fn export_protocol_schema_manifest() -> Value {
     insert_schema!(WorkspaceListParams);
     insert_schema!(WorkspaceSwitchParams);
     insert_schema!(WorkspaceBootstrapParams);
+    insert_schema!(OfficeOpenParams);
+    insert_schema!(OfficeSaveParams);
+    insert_schema!(OfficeSnapshot);
     insert_schema!(CommandListParams);
     insert_schema!(CommandExecuteParams);
     insert_schema!(CreationPreflightParams);

@@ -43,6 +43,7 @@ type CitationClickRef<'a> = &'a dyn Fn(&mut AppState, usize, &mut Tx);
 /// Optional interactive hooks supplied by parent chat rows (copy feedback & inline citation popovers).
 #[derive(Clone, Default)]
 pub struct MarkdownHooks {
+    pub(crate) charts: super::interactive_chart::Charts,
     /// Returns true when the given block copy key (`"{msg_key}:code:{idx}"`) recently copied.
     pub is_copied: Option<CopyStateCheck>,
     /// Currently active copied key, if any, used to scope block-level streaming memo invalidation.
@@ -916,6 +917,7 @@ fn desktop_markdown_with_depth(
                         copied,
                         image_decode_generation(),
                         raster_generation(),
+                        hooks.charts.revision,
                     );
                     // Give memo its own wrapper. Card and image keys belong to controls
                     // inside it, including the target that regains focus after zoom.
@@ -959,11 +961,16 @@ fn desktop_markdown_with_depth(
                     external_cache.clone(),
                 )
                 .mt(segment_gap(idx, Some(md), compact)),
-                Segment::Reference(id) => {
-                    visualization::embed(t, id, workspace_path, external_cache.as_deref())
-                        .key(key)
-                        .mt(segment_gap(idx, None, compact))
-                }
+                Segment::Reference(id) => visualization::embed(
+                    t,
+                    id,
+                    workspace_path,
+                    external_cache.as_deref(),
+                    &hooks.charts,
+                    &key,
+                )
+                .key(key)
+                .mt(segment_gap(idx, None, compact)),
             });
         }
         return stack;

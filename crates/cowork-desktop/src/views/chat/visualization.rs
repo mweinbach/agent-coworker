@@ -1,4 +1,4 @@
-//! A chat visualization is an immutable, workspace-local PNG. Never interpret its ID as a URL,
+//! A chat visualization is an immutable, workspace-local PNG or chart. Never interpret its ID as a URL,
 //! filename, or markup; the protocol derives the only permissible relative path.
 
 use std::cell::{OnceCell, RefCell};
@@ -155,7 +155,14 @@ pub(super) fn split(src: &str, streaming: bool) -> Option<Vec<Segment<'_>>> {
 struct CachedPreview {
     path: PathBuf,
     version: FileChangeVersion,
-    chart: Option<Rc<Chart>>,
+    chart: Option<Artifact>,
+}
+
+#[derive(Clone)]
+enum Artifact {
+    Image(Rc<Chart>),
+    Interactive(Rc<cowork_protocol::chart::Chart>),
+    Script(std::sync::Arc<cowork_visualization::Script>),
 }
 
 struct Chart {
@@ -198,7 +205,7 @@ fn chart_size(bytes: &[u8]) -> Option<[u32; 2]> {
         .then_some([w, h])
 }
 
-fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Rc<Chart>> {
+fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Artifact> {
     if !root.is_absolute() {
         return None;
     }
@@ -222,14 +229,25 @@ fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Rc<
         let chart = read_capped_file_preview(&path, VISUALIZATION_MAX_PNG_BYTES, Some(&path))
             .ok()
             .and_then(|file| {
+                if file.truncated || hex::encode(Sha256::digest(&file.bytes)) != id {
+                    return None;
+                }
+                if relative.ends_with(".json") {
+                    let script: cowork_visualization::Script =
+                        serde_json::from_slice(&file.bytes).ok()?;
+                    script.validate().ok()?;
+                    return Some(Artifact::Script(std::sync::Arc::new(script)));
+                }
+                if relative.ends_with(".html") {
+                    let data = cowork_protocol::chart::Chart::from_document(&file.bytes)?;
+                    return Some(Artifact::Interactive(Rc::new(data)));
+                }
                 let size = chart_size(&file.bytes)?;
-                (!file.truncated && hex::encode(Sha256::digest(&file.bytes)) == id).then(|| {
-                    Rc::new(Chart {
-                        image: cache.load_scaled_with_limits(file.bytes, 800.0, 2.0, LIMITS),
-                        size,
-                        transparent: OnceCell::new(),
-                    })
-                })
+                Some(Artifact::Image(Rc::new(Chart {
+                    image: cache.load_scaled_with_limits(file.bytes, 800.0, 2.0, LIMITS),
+                    size,
+                    transparent: OnceCell::new(),
+                })))
             });
         if entries.len() == 12 {
             entries.pop_back();
@@ -259,6 +277,8 @@ pub(super) fn embed(
     id: &str,
     workspace_path: Option<&str>,
     cache: Option<&ImageCache>,
+    charts: &super::interactive_chart::Charts,
+    key: &str,
 ) -> El {
     let note = |s: &'static str| {
         base::soft_well(
@@ -276,13 +296,27 @@ pub(super) fn embed(
     let Some(root) = workspace_path else {
         return note("Visualization workspace unavailable.");
     };
-    let Some(chart) = load(
-        Path::new(root),
-        &relative,
-        id,
-        cache.unwrap_or_else(|| shared_image_cache()),
-    ) else {
-        return note("Visualization unavailable in this workspace.");
+    let image_cache = cache.unwrap_or_else(|| shared_image_cache());
+    let root = Path::new(root);
+    let artifact = load(root, &relative, id, image_cache)
+        .or_else(|| load(root, &cowork_protocol::chart::path(id)?, id, image_cache))
+        .or_else(|| {
+            load(
+                root,
+                &cowork_visualization::Script::path(id)?,
+                id,
+                image_cache,
+            )
+        });
+    let chart = match artifact {
+        Some(Artifact::Script(script)) => {
+            return super::scripted::view(t, script, &format!("{key}:{id}"), charts, None);
+        }
+        Some(Artifact::Interactive(data)) => {
+            return super::interactive_chart::view(t, data, &format!("{key}:{id}"), charts, None);
+        }
+        Some(Artifact::Image(image)) => image,
+        None => return note("Visualization unavailable in this workspace."),
     };
     let image = &chart.image;
     if !image.is_ready() {
@@ -375,10 +409,9 @@ mod tests {
             (id, tmp.path().to_string_lossy().into_owned(), size),
             |s: &(String, String, [u32; 2]), _| {
                 let (_, t) = crate::theme::build_kit(true, false, false);
-                col()
-                    .w_full()
-                    .child(chart_frame(s.2).key("pending"))
-                    .child(embed(&t, &s.0, Some(&s.1), None).key("chart"))
+                col().w_full().child(chart_frame(s.2).key("pending")).child(
+                    embed(&t, &s.0, Some(&s.1), None, &Default::default(), "test").key("chart"),
+                )
             },
             (300.0, 650.0),
             Env::new(true, 1.0),

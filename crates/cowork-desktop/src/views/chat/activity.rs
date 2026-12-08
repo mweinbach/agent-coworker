@@ -1135,6 +1135,7 @@ fn activity_markdown_hooks(s: &AppState, copied_key: Option<&str>) -> MarkdownHo
             s.chat_ui.mark_copied(&key, s.now_secs);
         })),
         on_citation_click: None,
+        charts: s.chat_ui.charts.clone(),
         math_waker: s.services.waker.clone(),
         math_scale: Some((2.0 * s.ui_scale).clamp(2.0, 4.0)),
     }

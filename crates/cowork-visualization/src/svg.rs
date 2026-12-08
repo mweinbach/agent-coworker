@@ -28,7 +28,7 @@ static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
     Arc::new(db)
 });
 
-pub(super) fn render(html: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn rasterize(html: &str) -> Result<tiny_skia::Pixmap, String> {
     if html.len() > super::MAX_HTML_BYTES {
         return Err("Visualization markup exceeds 64 KiB".into());
     }
@@ -160,6 +160,14 @@ pub(super) fn render(html: &str) -> Result<Vec<u8>, String> {
         tiny_skia::Transform::identity(),
         &mut pixmap.as_mut(),
     );
+    Ok(pixmap)
+}
+
+pub fn render(html: &str) -> Result<Vec<u8>, String> {
+    encode(&rasterize(html)?)
+}
+
+pub(crate) fn encode(pixmap: &tiny_skia::Pixmap) -> Result<Vec<u8>, String> {
     let png = pixmap
         .encode_png()
         .map_err(|e| format!("Cannot encode chart: {e}"))?;
@@ -176,6 +184,20 @@ pub(super) fn render(html: &str) -> Result<Vec<u8>, String> {
 // not just canvas size: many overlapping, individually valid shapes still cost.
 fn paint_budget(group: &usvg::Group, remaining: &mut f64) -> Result<(), String> {
     for node in group.children() {
+        if let usvg::Node::Path(path) = node
+            && path.stroke().and_then(usvg::Stroke::dasharray).is_some()
+        {
+            // A path can repeatedly cross the same small box. The control polygon
+            // bounds its length, and each dash or gap is at least one unit long.
+            // Charge for the extra edges, including an allowance for closing paths.
+            let length: f64 = path
+                .data()
+                .points()
+                .windows(2)
+                .map(|p| f64::from(p[0].distance(p[1])))
+                .sum();
+            *remaining -= 2.0 * length * 128.0;
+        }
         if let usvg::Node::Text(text) = node {
             paint_budget(text.flattened(), remaining)?;
         }
@@ -378,6 +400,14 @@ fn property(name: &str, val: &str) -> bool {
         "color" | "stop-color" => val.parse::<svgtypes::Color>().is_ok(),
         "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity" => number(val, 0.0, 1.0),
         "stroke-width" => number(px(val), 0.0, 64.0),
+        "stroke-dasharray" => {
+            let mut lengths = NumberListParser::from(val).peekable();
+            val == "none"
+                || (lengths.peek().is_some()
+                    && lengths
+                        .enumerate()
+                        .all(|(i, n)| i < 16 && n.is_ok_and(|v| (1.0..=GEOMETRY).contains(&v))))
+        }
         "stroke-linecap" => matches!(val, "round" | "square" | "butt"),
         "stroke-linejoin" => matches!(val, "round" | "miter" | "bevel"),
         "fill-rule" => matches!(val, "evenodd" | "nonzero"),
@@ -544,6 +574,34 @@ mod tests {
             .count();
         assert!(ink > 100, "missing chart label: only {ink} dark pixels");
         assert_eq!(bytes, render(html).unwrap());
+    }
+
+    #[test]
+    fn dashed_budget_lines_render_from_css_and_attributes() {
+        let html = r#"<svg width="60" height="24">
+            <style>.budget { stroke: teal; stroke-width: 2; stroke-dasharray: 6 4; }</style>
+            <line class="budget" x1="0" y1="6" x2="60" y2="6"/>
+            <path d="M0 18H60" stroke="red" stroke-width="2" stroke-dasharray="6,4"/>
+        </svg>"#;
+        let pixels = tiny_skia::Pixmap::decode_png(&render(html).unwrap()).unwrap();
+        for y in [6, 18] {
+            assert_eq!(pixels.pixel(2, y).unwrap().alpha(), 255);
+            assert_eq!(pixels.pixel(8, y).unwrap().alpha(), 0);
+            assert_eq!(pixels.pixel(12, y).unwrap().alpha(), 255);
+        }
+        for invalid in [
+            "",
+            "0 0",
+            "1 -1",
+            "0.001 2",
+            "2px 4%",
+            "999999",
+            "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17",
+        ] {
+            assert!(render(&html.replace("6 4;", &format!("{invalid};"))).is_err());
+        }
+        let zigzag = "H4000H0".repeat(12);
+        assert!(render(&html.replace("M0 18H60", &format!("M0 18{zigzag}"))).is_err());
     }
 
     #[test]

@@ -13,6 +13,7 @@
 //! - **Schema & manifest codegen**: Deterministic `schemars` JSON Schema bundle export for
 //!   `cowork-server __export-jsonrpc-schema`.
 
+pub mod chart;
 pub mod envelope;
 pub mod methods;
 pub mod notifications;

@@ -305,6 +305,7 @@ fn build_assistant_message_row(
             },
         )),
         on_citation_click,
+        charts: s.chat_ui.charts.clone(),
         math_waker: s.services.waker.clone(),
         math_scale: Some((2.0 * s.ui_scale).clamp(2.0, 4.0)),
     };

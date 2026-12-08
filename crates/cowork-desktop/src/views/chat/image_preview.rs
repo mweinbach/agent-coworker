@@ -17,21 +17,30 @@ struct Picture {
 #[derive(Default)]
 pub(crate) struct ImageViewer {
     picture: Option<Picture>,
+    pub(super) chart: Option<super::interactive_chart::Expanded>,
     zoom: ImageZoom,
 }
 
 impl ImageViewer {
     pub(crate) fn is_open(&self) -> bool {
-        self.picture.is_some()
+        self.picture.is_some() || self.chart.is_some()
     }
 
     pub(crate) fn close(&mut self) {
+        self.chart = None;
         if self.picture.take().is_some() {
             self.zoom.reset();
         }
     }
 
     pub(crate) fn poll(&mut self, thread: Option<&str>, now: f64, tx: &mut Tx) -> bool {
+        if let Some(chart) = &self.chart {
+            if Some(chart.thread.as_str()) != thread {
+                self.close();
+                return true;
+            }
+            return false;
+        }
         let Some(picture) = &self.picture else {
             return false;
         };
@@ -49,6 +58,9 @@ impl ImageViewer {
         k: &Kit,
         t: &ThemeTokens,
     ) -> Option<El> {
+        if let Some(chart) = &self.chart {
+            return Some(chart.overlay(&s.chat_ui.charts, k, t, cx.window_size()));
+        }
         let picture = self.picture.as_ref()?;
         let [width, height] = picture.image.size()?;
         let (w, h) = cx.window_size();

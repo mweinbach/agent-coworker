@@ -197,6 +197,7 @@ impl FeedRows {
                 }
                 if item_has_images(item) {
                     super::attachments::image_decode_generation().hash(&mut h);
+                    s.chat_ui.charts.revision.hash(&mut h);
                 }
                 memo(key.as_str(), h.finish(), || {
                     build_feed_row(s, k, t, item, &ctx)
@@ -332,6 +333,7 @@ pub(super) fn compute_feed_surface_version(
     }
     super::math::raster_generation().hash(&mut h);
     super::attachments::image_decode_generation().hash(&mut h);
+    s.chat_ui.charts.revision.hash(&mut h);
     Some(h.finish())
 }
 

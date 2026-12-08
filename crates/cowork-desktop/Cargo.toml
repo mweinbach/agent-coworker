@@ -21,6 +21,7 @@ calamine.workspace = true
 chrono.workspace = true
 cowork-config.workspace = true
 cowork-protocol.workspace = true
+cowork-visualization.workspace = true
 csv.workspace = true
 dirs.workspace = true
 flate2.workspace = true

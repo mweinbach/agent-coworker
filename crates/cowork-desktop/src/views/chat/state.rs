@@ -62,6 +62,7 @@ impl FeedScroll {
 /// Local UI state for the chat view, landing composer, feed, tool cards, and chat dialogs.
 pub struct ChatUiState {
     pub(crate) comparison: Option<super::comparison::ComparisonView>,
+    pub(crate) charts: super::interactive_chart::Charts,
     pub(crate) image_viewer: super::image_preview::ImageViewer,
     /// Explicit open/closed overrides for grouped activity cards, keyed by group ID.
     pub expanded_activity_groups: HashMap<String, bool>,
@@ -152,6 +153,7 @@ impl Default for ChatUiState {
         Self {
             comparison: None,
             image_viewer: Default::default(),
+            charts: Default::default(),
             expanded_activity_groups: HashMap::new(),
             expanded_reasoning_sections: HashSet::new(),
             expanded_agent_prompts: HashSet::new(),

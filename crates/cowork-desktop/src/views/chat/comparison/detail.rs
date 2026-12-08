@@ -17,6 +17,7 @@ pub(crate) fn view(
     k: &Kit,
     t: &ThemeTokens,
     detail: &ComparisonView,
+    charts: &super::super::interactive_chart::Charts,
     cache: Option<&rune::ImageCache>,
 ) -> El {
     let spec = detail.spec.as_ref();
@@ -55,6 +56,8 @@ pub(crate) fn view(
             id,
             detail.workspace_path.as_deref(),
             cache,
+            charts,
+            &detail.thread_id,
         ));
     }
     report = report.child(criteria(k, t, detail));

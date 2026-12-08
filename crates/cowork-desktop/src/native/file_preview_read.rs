@@ -335,6 +335,7 @@ pub fn load_file_preview_state(
                     truncated,
                     error: None,
                     spreadsheet: Some(spreadsheet),
+                    image: None,
                     presentation: None,
                 })
             }
@@ -355,6 +356,7 @@ pub fn load_file_preview_state(
                     truncated: read.truncated,
                     error: Some(message),
                     spreadsheet: None,
+                    image: None,
                     presentation: None,
                 })
             }
@@ -381,11 +383,40 @@ pub fn load_file_preview_state(
                 "Rich preview for {label} documents is not available in the native app yet. Open it in your default app instead."
             )),
             spreadsheet: None,
+            image: None,
             presentation: None,
         });
     }
 
-    if matches!(kind, FilePreviewKind::Pdf | FilePreviewKind::Image) {
+    if kind == FilePreviewKind::Image {
+        let read = read_capped_file_preview(&safe_path, max_bytes, Some(&safe_path))?;
+        let mut preview = FilePreviewState {
+            workspace_id: workspace_id.to_owned(),
+            path: safe_path.to_string_lossy().into_owned(),
+            title,
+            is_binary: true,
+            truncated: read.truncated,
+            ..Default::default()
+        };
+        if read.truncated {
+            preview.error =
+                Some("Image is too large to preview. Open it in the default app.".into());
+        } else {
+            // The native reader runs off the UI thread. Decode only the bytes from
+            // this authorized read and keep a bounded, shared image across frames.
+            let image = crate::views::chat::attachments::shared_image_cache()
+                .load_scaled(read.bytes, 1024.0, 2.0);
+            if image.wait().is_ok() {
+                preview.image = Some(crate::state::PreviewImage(image));
+            } else {
+                preview.error =
+                    Some("Could not decode this image. Open it in the default app.".into());
+            }
+        }
+        return Ok(preview);
+    }
+
+    if kind == FilePreviewKind::Pdf {
         let (file, meta) = open_authorized_file(&safe_path, &safe_path)?;
         drop(file);
         return Ok(FilePreviewState {
@@ -396,8 +427,9 @@ pub fn load_file_preview_state(
             is_binary: true,
             is_markdown: false,
             truncated: meta.len() > max_bytes as u64,
-            error: Some("Previewing media/PDF files inline is unavailable here. Open it in your default app instead.".to_string()),
+            error: Some("Previewing PDF files inline is unavailable here. Open it in your default app instead.".to_string()),
             spreadsheet: None,
+            image: None,
             presentation: None,
         });
     }
@@ -414,6 +446,7 @@ pub fn load_file_preview_state(
             truncated: capped.truncated,
             error: None,
             spreadsheet: None,
+            image: None,
             presentation: None,
         })
     } else {
@@ -427,6 +460,7 @@ pub fn load_file_preview_state(
             truncated: capped.truncated,
             error: None,
             spreadsheet: None,
+            image: None,
             presentation: None,
         })
     }
@@ -479,6 +513,29 @@ mod tests {
         assert!(preview.truncated);
         assert_eq!(preview.content.as_deref(), Some("# Hello\n\n"));
         assert!(preview.error.is_none());
+    }
+
+    #[test]
+    fn image_preview_keeps_the_authorized_pixels_and_rejects_incomplete_images() {
+        let tmp = tempdir().unwrap();
+        let roots = &[tmp.path().to_owned()];
+        let file = tmp.path().join("chart.svg");
+        fs::write(
+            &file,
+            include_bytes!("../../examples/release-check/Cool.svg"),
+        )
+        .unwrap();
+        let read = |limit| load_file_preview_state(roots, "ws", &file, limit).unwrap();
+        let preview = read(DEFAULT_PREVIEW_MAX_BYTES);
+        let capped = read(64);
+        assert!(capped.truncated && capped.image.is_none() && capped.error.is_some());
+        fs::write(&file, b"not an image").unwrap();
+        let corrupt = read(DEFAULT_PREVIEW_MAX_BYTES);
+        assert!(corrupt.image.is_none() && corrupt.error.is_some());
+        assert_eq!(
+            preview.image.unwrap().0.intrinsic_size(),
+            Some([480.0, 256.0])
+        );
     }
 
     #[test]

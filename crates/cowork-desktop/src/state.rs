@@ -1144,6 +1144,18 @@ pub struct WorkspaceFileEntry {
     pub git_status: Option<String>,
 }
 
+/// Content-addressed handle to a decoded preview. It never needs to reopen the file.
+#[derive(Clone, Debug)]
+pub struct PreviewImage(pub rune::Image);
+
+impl PartialEq for PreviewImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id() == other.0.id()
+    }
+}
+
+impl Eq for PreviewImage {}
+
 /// File preview modal payload.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1158,6 +1170,8 @@ pub struct FilePreviewState {
     pub error: Option<String>,
     #[serde(default)]
     pub spreadsheet: Option<crate::views::preview::SpreadsheetPreviewData>,
+    #[serde(skip)]
+    pub image: Option<PreviewImage>,
     #[serde(default)]
     pub presentation: Option<Box<crate::views::preview::PresentationPreviewData>>,
 }
@@ -12370,8 +12384,25 @@ impl AppState {
             .values()
             .map(|pending| pending.thread_id.clone())
             .collect();
+        // A workspace refresh can return a list taken before thread/start. The
+        // draft already has its server id by then, but its first turn may still
+        // be waiting for config/set. Don't navigate away mid-send or mid-reply.
+        let busy_chat = self
+            .nav
+            .current()
+            .active_thread_id
+            .as_deref()
+            .filter(|&id| {
+                self.pending_thread_messages
+                    .get(id)
+                    .is_some_and(|q| !q.is_empty())
+                    || self.thread_runtime_by_id.get(id).is_some_and(|rt| {
+                        rt.sending_composer_message() || rt.streaming || rt.active_turn_id.is_some()
+                    })
+            });
         self.threads.retain(|thread| {
             if thread.draft
+                || busy_chat == Some(thread.id.as_str())
                 || thread.source_task_id.is_some()
                 || moving_thread_ids.contains(&thread.id)
             {
@@ -21462,6 +21493,9 @@ mod tests {
             json!("xhigh")
         );
 
+        state.apply_thread_list_response("ws-1", &json!({"threads": []}));
+        assert_eq!(state.composer_key(), "th-srv-effort");
+
         state.services.emitted_ws_commands.clear();
         state.apply_store_event(StoreEvent::WsResponse {
             workspace_id: "ws-1".to_string(),
@@ -21477,12 +21511,49 @@ mod tests {
             )
         }));
 
+        state.apply_thread_list_response("ws-1", &json!({"threads": []}));
+        assert_eq!(state.composer_key(), "th-srv-effort");
+
         // Google models use `providerOptions.google.thinkingConfig.thinkingLevel`.
         let google_patch = build_reasoning_effort_config_patch("google", "high");
         assert_eq!(
             google_patch["providerOptions"]["google"]["thinkingConfig"]["thinkingLevel"],
             json!("high")
         );
+    }
+
+    #[test]
+    fn refresh_preserves_the_open_stream_until_it_settles() {
+        let mut state = AppState::default();
+        state.active_workspace_id = Some("ws".into());
+        state.nav.update(NavigationPatch {
+            active_thread_id: Some(Some("live".into())),
+            ..Default::default()
+        });
+        for id in ["live", "old"] {
+            state.threads.push(ThreadRecord {
+                workspace_id: "ws".into(),
+                id: id.into(),
+                ..Default::default()
+            });
+        }
+        state
+            .thread_runtime_by_id
+            .entry("live".into())
+            .or_default()
+            .streaming = true;
+        state.apply_thread_list_response("ws", &json!({"threads": []}));
+        assert_eq!(state.threads.len(), 1);
+        assert_eq!(state.active_thread().unwrap().id, "live");
+
+        state
+            .thread_runtime_by_id
+            .get_mut("live")
+            .unwrap()
+            .streaming = false;
+        state.apply_thread_list_response("ws", &json!({"threads": []}));
+        assert!(state.threads.is_empty());
+        assert!(state.nav.current().active_thread_id.is_none());
     }
 
     #[test]
@@ -24332,6 +24403,7 @@ mod tests {
             truncated: false,
             error: None,
             spreadsheet: None,
+            image: None,
             presentation: None,
         };
 
@@ -27801,6 +27873,7 @@ mod tests {
             truncated: false,
             error: None,
             spreadsheet: None,
+            image: None,
             presentation: None,
         });
         state.services.emitted_native_commands.clear();

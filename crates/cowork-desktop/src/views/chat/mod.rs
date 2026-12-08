@@ -16,11 +16,13 @@ pub mod genui;
 pub mod icons;
 mod image_preview;
 pub mod interaction;
+mod interactive_chart;
 pub mod landing;
 pub mod markdown;
 mod math;
 pub mod model;
 mod row_version;
+mod scripted;
 pub mod state;
 pub(crate) mod visualization;
 
@@ -105,6 +107,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
                     k,
                     &t,
                     detail,
+                    &s.chat_ui.charts,
                     shared_waker_image_cache(s.services.waker.as_ref()).as_deref(),
                 ),
             };

@@ -670,6 +670,15 @@ pub(crate) fn build_inline_file_preview(
         crate::views::preview::render_spreadsheet_preview(s, preview, spreadsheet, k, t)
     } else if let Some(presentation) = preview.presentation.as_deref() {
         crate::views::preview::render_presentation_preview(s, preview, presentation, k, t)
+    } else if let Some(image) = &preview.image {
+        el().w_full().h_full().padding(16.0).child(
+            el().key("file-preview-image")
+                .role("image")
+                .label(title.to_owned())
+                .w_full()
+                .h_full()
+                .pixels_fit(image.0.pixels(), rune::SurfaceFit::Fit),
+        )
     } else if preview.is_binary {
         el().w_full().h_full().center().padding(16.0).child(
             text("Binary file preview is not supported inline. Use Open in default app.")

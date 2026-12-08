@@ -126,21 +126,56 @@ pub async fn generate_remote_session_title(
             })
             .collect::<Vec<_>>()
             .join(" ");
-        let sanitized = candidate
-            .trim()
-            .trim_matches(['"', '\'', '.'])
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !sanitized.is_empty() {
-            let bounded = if sanitized.chars().count() <= MAX_TITLE_CHARS {
-                sanitized
-            } else {
-                sanitized.chars().take(MAX_TITLE_CHARS).collect()
-            };
+        if let Some(bounded) = plain_title(&candidate) {
             return (bounded, SessionTitleSource::Model);
         }
     }
 
     (heuristic, SessionTitleSource::Heuristic)
+}
+
+// A provider can start answering the prompt even when asked only for a title.
+// Keep a leading heading, but fall back to the user prompt for a UI block.
+fn plain_title(candidate: &str) -> Option<String> {
+    let heading = candidate.split("```").next()?.trim().lines().next()?;
+    if heading
+        .trim_start_matches('>')
+        .trim_start()
+        .starts_with("[!")
+    {
+        return None;
+    }
+    let title = heading
+        .trim()
+        .trim_matches(['"', '\'', '.'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!title.is_empty()).then(|| title.chars().take(MAX_TITLE_CHARS).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_title_excludes_generated_code_and_follow_up_lines() {
+        for text in [
+            "Weekly Performance Brief\n\n```python\nimport pandas",
+            "Weekly Performance Brief ```python",
+            "Weekly Performance Brief\nMore detail",
+        ] {
+            assert_eq!(
+                plain_title(text).as_deref(),
+                Some("Weekly Performance Brief")
+            );
+        }
+        assert_eq!(plain_title("```python\nimport pandas"), None);
+        assert_eq!(plain_title("> [!STAT]\n> Total orders"), None);
+        assert_eq!(plain_title("[!NOTE] Summary"), None);
+        assert_eq!(
+            plain_title("  \"A    short title.\"  ").as_deref(),
+            Some("A short title")
+        );
+    }
 }

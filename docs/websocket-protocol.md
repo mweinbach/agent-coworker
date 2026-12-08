@@ -3134,7 +3134,29 @@ Message history response to `get_messages`.
 | `offset` | `number` | Start index of this slice |
 | `limit` | `number` | Requested limit |
 
-**Visualization references in assistant text.** A model can place `[## visualization <id>]` outside code fences at the point where a chart belongs. The same ID can be used as the optional `visualization` string on a desktop `handoff` UI block. This is a text convention, not a new RPC method. The built-in `visualize` tool returns the reference and a PNG preview; the ID is the 64-character lowercase SHA-256 digest of the rendered PNG bytes. Local clients resolve `visualizations/<id>.png` strictly inside the message's execution workspace, using their usual file confinement checks. Treat the ID as opaque: don't execute the tool's source markup, follow URLs, or substitute an arbitrary file path. Clients without that workspace or image support can keep the surrounding text and show the figure as unavailable.
+**Visualization references in assistant text.** A model can place `[## visualization <id>]` outside code fences at the point where a figure belongs. The same ID can be used as the optional `visualization` string on a desktop `handoff` UI block. The built-in `visualize` tool returns the reference and, for models with image input, a PNG preview. The ID is the 64-character lowercase SHA-256 digest of the saved file. Resolve every format strictly inside the message's execution workspace and verify the digest before rendering.
+
+- The `html` input accepts a self-contained SVG and saves a static `visualizations/<id>.png`. Its preview is the saved file.
+- The `chart` input accepts a title, `bar` or `line` kind, category labels, named numeric series, and an optional unit and target. It saves a portable `visualizations/<id>.html` with a separate PNG preview for the model. Native clients read and validate the JSON payload in the `cowork-chart` data element and draw their own interactive controls.
+- The `javascript` input saves a JSON object containing `title` and `javascript` in `visualizations/<id>.json`. Cowork runs the function body in a fresh QuickJS context on a worker thread. The model sees a PNG of the initial frame. The script receives `width` (720), `height` (360), `dark`, a mutable JSON object named `state` and an `event` object. Return a string of inner SVG elements or `{svg, caption, animate}`. The renderer owns the outer SVG and validates every frame. Set `animate` to true to offer native Play and Pause controls.
+
+  The first event is `init`. Pointer events are `move` and `click` with logical `x` and `y`, plus `leave`. A `key` event supplies an arrow key name such as `ArrowRight` or `Enter`. Playback supplies `tick` events with `dt` in seconds. Only `state` survives between events. Reset and reopening the application start a fresh session. Generated code has no DOM, filesystem, network, imports or tool bindings. The runtime allows 32 KiB of source, 16 KiB of JSON state, a 12 MiB JavaScript heap and a 100 ms JavaScript deadline per event. The VM runs inside the host process and provides no OS-level isolation.
+
+  This example moves a dot to the clicked position. It also responds to the left and right arrow keys after the drawing receives focus.
+
+  ```js
+  state.x ??= width / 2
+  if (event.type === "click") state.x = event.x
+  if (event.type === "key" && event.key === "ArrowLeft") state.x -= 10
+  if (event.type === "key" && event.key === "ArrowRight") state.x += 10
+  state.x = Math.max(16, Math.min(width - 16, state.x))
+  return {
+    svg: `<circle cx="${state.x}" cy="${height / 2}" r="16" fill="#0d9488"/>`,
+    caption: `Click or use the arrow keys to move the dot. X = ${Math.round(state.x)}`
+  }
+  ```
+
+Treat the ID as opaque. Never run scripts from HTML or SVG, follow URLs, or substitute an arbitrary path. Clients without the workspace or format support can keep the surrounding text and show the figure as unavailable.
 
 ---
 

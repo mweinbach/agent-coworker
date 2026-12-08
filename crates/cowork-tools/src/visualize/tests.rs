@@ -228,3 +228,104 @@ async fn byte_bounds_and_unknown_path_arguments_fail_without_writing() {
     }
     assert!(!ctx.working_directory.join("visualizations").exists());
 }
+
+#[tokio::test]
+async fn interactive_chart_saves_a_portable_document_and_returns_a_model_preview() {
+    let (_tmp, ctx) = setup();
+    let mut chart = json!({"kind":"bar","title":"Orders </script><em>","unit":"units","labels":["Monday","Tuesday"],"series":[{"name":"A & B","values":[-10.0,20.0]}],"target":15.0});
+    for kind in ["line", "bar"] {
+        chart["kind"] = json!(kind);
+        let ToolOutput::Content(parts) = run(&ctx, json!({"chart":chart})).await.unwrap() else {
+            panic!()
+        };
+        let [
+            ToolResultPart::Text { text },
+            ToolResultPart::Media {
+                source: MediaSource::Base64 { data, .. },
+                ..
+            },
+        ] = &parts[..]
+        else {
+            panic!()
+        };
+        assert!(
+            BASE64
+                .decode(data.as_bytes())
+                .unwrap()
+                .starts_with(b"\x89PNG")
+        );
+        let id = text
+            .strip_prefix("[## visualization ")
+            .unwrap()
+            .strip_suffix(']')
+            .unwrap();
+        let doc = fs::read(
+            ctx.working_directory
+                .join(cowork_protocol::chart::path(id).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&doc)), id);
+        assert!(!std::str::from_utf8(&doc).unwrap().contains("</script><em>"));
+        let parsed = cowork_protocol::chart::Chart::from_document(&doc).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), chart);
+    }
+    assert!(
+        run(&ctx, json!({"chart":chart,"html":FIGURE}))
+            .await
+            .is_err()
+    );
+    chart["series"][0]["values"] = json!([3]);
+    assert!(run(&ctx, json!({"chart":chart})).await.is_err());
+}
+
+#[tokio::test]
+async fn javascript_preview_and_reopened_interaction_use_the_same_renderer() {
+    let (_tmp, ctx) = setup();
+    let source = r#"if(event.type==='click') state.x=event.x; return {svg:'<circle cx="'+(state.x??360)+'" cy="180" r="40" fill="teal"/>',caption:'Click to move'};"#;
+    let input = json!({"javascript":source,"title":"Move the dot"});
+    let ToolOutput::Content(parts) = run(&ctx, input).await.unwrap() else {
+        panic!()
+    };
+    let [
+        ToolResultPart::Text { text },
+        ToolResultPart::Media {
+            source: MediaSource::Base64 { data, .. },
+            ..
+        },
+    ] = &parts[..]
+    else {
+        panic!()
+    };
+    let id = text
+        .lines()
+        .last()
+        .unwrap()
+        .strip_prefix("[## visualization ")
+        .unwrap()
+        .strip_suffix(']')
+        .unwrap();
+    let bytes = fs::read(ctx.working_directory.join(Script::path(id).unwrap())).unwrap();
+    assert_eq!(id, hex::encode(Sha256::digest(&bytes)));
+    let saved: Script = serde_json::from_slice(&bytes).unwrap();
+    let init = saved.frame(&json!({}), Event::Init, false).unwrap();
+    let preview = BASE64.decode(data.as_bytes()).unwrap();
+    assert_eq!(init.png().unwrap(), preview);
+    let moved = saved
+        .frame(&init.state, Event::Click { x: 90., y: 24. }, false)
+        .unwrap();
+    assert_ne!(moved.png().unwrap(), preview);
+    assert_eq!(moved.state["x"], 90.);
+    for args in [
+        json!({"javascript":source,"html":FIGURE}),
+        json!({"javascript":"return 3"}),
+        json!({"javascript":"while(true){}"}),
+    ] {
+        assert!(run(&ctx, args).await.is_err());
+    }
+    assert_eq!(
+        fs::read_dir(ctx.working_directory.join("visualizations"))
+            .unwrap()
+            .count(),
+        1
+    );
+}

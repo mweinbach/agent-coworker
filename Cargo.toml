@@ -9,6 +9,7 @@ members = [
   "crates/cowork-sandbox",
   "crates/cowork-env",
   "crates/cowork-tools",
+  "crates/cowork-visualization",
   "crates/cowork-mcp",
   "crates/cowork-js-vm",
   "crates/cowork-harness",
@@ -77,6 +78,13 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.read-fonts]
 opt-level = 2
+# JavaScript visualizations rasterize a new SVG for each interactive frame.
+[profile.dev.package.cowork-visualization]
+opt-level = 2
+[profile.dev.package.usvg]
+opt-level = 2
+[profile.dev.package.resvg]
+opt-level = 2
 [profile.dev.package.tiny-skia]
 opt-level = 2
 [profile.dev.package.tiny-skia-path]
@@ -106,6 +114,7 @@ cowork-inference = { path = "crates/cowork-inference" }
 cowork-providers = { path = "crates/cowork-providers" }
 cowork-js-vm = { path = "crates/cowork-js-vm" }
 cowork-mcp = { path = "crates/cowork-mcp" }
+cowork-visualization = { path = "crates/cowork-visualization" }
 cowork-tools = { path = "crates/cowork-tools" }
 cowork-harness = { path = "crates/cowork-harness" }
 cowork-server = { path = "crates/cowork-server" }
@@ -197,7 +206,7 @@ walkdir = "2"
 
 # Leave Rune's unused audio decoders (`audio-decode` and `ogg-audio`) and Linux `hunspell` off.
 # Debug builds include Rune tooling automatically. Release builds opt in via the desktop feature.
-rune = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "metal-backend", "native-file-dialog", "png", "svg", "wayland-csd-title"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "metal-backend", "native-file-dialog", "png", "svg", "wayland-csd-title", "x11"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed", features = ["markdown", "mermaid"] }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "0f1ef6ac35ff55374648a56e43db27f5ac0f7fed" }
 

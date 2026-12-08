@@ -5,7 +5,7 @@
 //! caching of its own), so it drops into `memo`'d sidebar subtrees unchanged. It sets the same
 //! keyboard contract as the kit's rows (focusable, `focus_selected`, list item role), so it
 //! works inside `rune_kit::shell::Sidebar`'s focus group. Rows that need the kit's drag
-//! reordering, inline rename or hover close button stay on `SidebarRow`: build them with
+//! reordering or inline rename stay on `SidebarRow`: build them with
 //! [`nav_kit`] and finish them with [`nav_selected_fill`] so they match.
 
 use rune::{Current, El, Icon, Tx, el, icon, row, text};

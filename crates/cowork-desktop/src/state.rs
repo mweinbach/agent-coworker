@@ -21524,8 +21524,10 @@ mod tests {
 
     #[test]
     fn refresh_preserves_the_open_stream_until_it_settles() {
-        let mut state = AppState::default();
-        state.active_workspace_id = Some("ws".into());
+        let mut state = AppState {
+            active_workspace_id: Some("ws".into()),
+            ..Default::default()
+        };
         state.nav.update(NavigationPatch {
             active_thread_id: Some(Some("live".into())),
             ..Default::default()

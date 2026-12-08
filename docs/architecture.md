@@ -120,7 +120,7 @@ Each tool implements `BuiltinTool` (`crates/cowork-tools/src/context.rs`) and ex
 - `on_todos_updated` — Update progress indicators
 - `is_cancelled()` — Cooperative turn cancellation signal
 
-### 4. Providers (`crates/cowork-providers/`)
+### 4. Providers (`crates/cowork-providers/`, `src/providers/catalog.ts`)
 
 The registered providers and their static metadata (display name, wire transport, discovery mode, API-key env vars, base URLs, default/title models, auth methods, canonical order) are listed in `config/providers.json`. Wire transports live in `crates/cowork-providers/src/` (one module per protocol; OpenAI-compatible providers share the Chat Completions transport), TypeScript clients read the generated `src/generated/providerSpecs.ts`, and model metadata is the embedded models.dev snapshot (`config/models-dev.json`, refreshed daily at runtime) with per-provider overlays under `config/models/<provider>/`.
 
@@ -181,7 +181,13 @@ Native Rust desktop app built on Rune (primary client):
 - Native menus, window chrome, and OS dialogs
 - Desktop notifications
 - Per-workspace server processes
-- Persistent workspace/thread state
+- Persistent workspace and thread state, local conversation imports, and workspace backup history
+- Optional Tasks, Canvas, and mobile pairing controls under [Desktop settings](harness/config.md#feature-flags)
+- Native [document previews](harness/office-conversion.md) and interactive charts and graphics
+
+### Mobile companion (`apps/mobile/`)
+
+The Expo app pairs through **Settings → Remote access**. It sends JSON-RPC over pinned HTTPS to the selected workspace server. Permissions are scoped to each phone. See [Mobile remote access](mobile-remote-access.md).
 
 ### CLI REPL (`crates/cowork-cli/`)
 
@@ -269,7 +275,7 @@ Configuration merges across three tiers (each overrides the previous):
 
 ### Adding a Provider
 
-Static provider metadata lives in `config/providers.json` (Rust: `crates/cowork-config/src/provider_specs.rs`; TypeScript: generated `src/generated/providerSpecs.ts`).
+Static provider metadata lives in `config/providers.json` (Rust: `crates/cowork-config/src/provider_specs.rs`; TypeScript: generated `src/generated/providerSpecs.ts` and the client catalog in `src/providers/catalog.ts`). TypeScript model overlays are registered in `src/models/registry.ts`.
 
 1. OpenAI-compatible Chat Completions provider: add a `config/providers.json` entry, the matching `ProviderName` variant in `crates/cowork-config/src/providers.rs`, `config/models/<provider>/*.json`, optional quirks in `crates/cowork-providers/src/chat_completions/quirks.rs`, and the id in the provider enums of `crates/cowork-protocol/src/ws_jsonrpc_schema.json`; then run `bun run providers:generate`.
 2. New wire protocol: additionally add a `ProviderWireProtocol` variant, a transport module in `crates/cowork-providers/src/` (see `anthropic_messages.rs` / `google_interactions.rs`), its branch in `select_provider_transport` (`crates/cowork-providers/src/connection.rs`, the single transport-selection point), and legacy replay conversion in `crates/cowork-inference/src/legacy_messages.rs` when it carries provider-specific state.

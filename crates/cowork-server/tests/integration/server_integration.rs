@@ -106,6 +106,9 @@ impl IsolatedServerEnv {
             host: "127.0.0.1".into(),
             port: 0,
             yolo: false,
+            mobile_h3: false,
+            mobile_h3_host: "127.0.0.1".into(),
+            mobile_h3_port: 0,
             homedir: Some(self.home_dir.clone()),
             built_in_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")),
             env: self.env.clone(),
@@ -1086,6 +1089,42 @@ async fn sidecar_reports_real_download_progress_without_delaying_server_listenin
             .unwrap()
             .success()
     );
+}
+
+#[tokio::test]
+async fn mobile_h3_trusted_devices_requires_admin_token() {
+    let iso = IsolatedServerEnv::new();
+    let mut opts = iso.server_options();
+    opts.mobile_h3 = true;
+    let handle = start_server(opts).await.unwrap();
+    let listening = handle.listening_event();
+    let h3 = listening.mobile_h3.expect("expected mobileH3 metadata");
+    assert!(h3.ticket.starts_with("cowork-pair://"));
+
+    let port = handle.port();
+    let base = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::new();
+
+    // /mobile-h3/trusted requires Bearer adminToken
+    let unauth_h3 = http
+        .get(format!("{base}/mobile-h3/trusted"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_h3.status(), 401);
+
+    let auth_h3: Value = http
+        .get(format!("{base}/mobile-h3/trusted"))
+        .bearer_auth(&h3.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auth_h3["trustedDevices"], json!([]));
+
+    handle.shutdown().await;
 }
 
 #[tokio::test]

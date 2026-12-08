@@ -1,5 +1,6 @@
 //! Unit tests for Settings navigation, gating, target resolution, and primitives.
 
+use super::conversation_import::build_import_source_params;
 use super::desktop::{
     DEFAULT_QUICK_CHAT_SHORTCUT_ACCELERATOR, format_quick_chat_shortcut_label,
     parse_quick_chat_accelerator, shortcut_to_accelerator,
@@ -22,6 +23,7 @@ use super::providers::{
 use super::providers_utils::{
     extract_rate_limit_hint, provider_status_badge, sort_and_filter_providers,
 };
+use super::remote_access::{parse_phone_permissions, update_phone_permission_string};
 use super::shell::{page_key, resolve_active_page, settings_groups};
 use super::updates::{is_allowed_release_link, updater_status_meta};
 use super::usage::{aggregate_usage, format_estimated_cost, format_token_count};
@@ -35,22 +37,24 @@ use crate::state::{
 use crate::views::base::Tone;
 
 #[test]
-fn settings_groups_gate_experiments() {
-    let minimal = settings_groups(false);
+fn settings_groups_gate_remote_access_and_experiments() {
+    let minimal = settings_groups(false, false);
     let ids: Vec<SettingsPageId> = minimal
         .iter()
         .flat_map(|g| g.pages.iter().map(|p| p.id))
         .collect();
+    assert!(!ids.contains(&SettingsPageId::RemoteAccess));
     assert!(!ids.contains(&SettingsPageId::Experiments));
-    assert_eq!(ids.len(), 11);
+    assert_eq!(ids.len(), 12);
 
-    let full = settings_groups(true);
+    let full = settings_groups(true, true);
     let full_ids: Vec<SettingsPageId> = full
         .iter()
         .flat_map(|g| g.pages.iter().map(|p| p.id))
         .collect();
+    assert!(full_ids.contains(&SettingsPageId::RemoteAccess));
     assert!(full_ids.contains(&SettingsPageId::Experiments));
-    assert_eq!(full_ids.len(), 12);
+    assert_eq!(full_ids.len(), 14);
 }
 
 #[test]
@@ -61,11 +65,16 @@ fn resolve_active_page_normalizes_legacy_and_gated_routes() {
     ))));
     assert_eq!(resolve_active_page(&state), SettingsPageId::Models);
 
-    state.is_packaged = true;
     state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
-        SettingsPageId::Experiments,
+        SettingsPageId::RemoteAccess,
     ))));
     assert_eq!(resolve_active_page(&state), SettingsPageId::Models);
+
+    state.dispatch(Action::Settings(SettingsAction::SetFeatureFlag {
+        flag_id: "remoteAccess".to_string(),
+        enabled: true,
+    }));
+    assert_eq!(resolve_active_page(&state), SettingsPageId::RemoteAccess);
 }
 
 #[test]
@@ -140,22 +149,22 @@ fn entity_icon_helpers_produce_stable_initials_and_buckets() {
 #[test]
 fn known_feature_flags_match_expected_defaults_and_keys() {
     let mut state = AppState::default();
-    let workflows = KNOWN_FEATURE_FLAGS
+    let remote = KNOWN_FEATURE_FLAGS
         .iter()
-        .find(|f| f.id == "workflows")
-        .expect("workflows flag must exist");
-    assert!(!resolve_flag_enabled(&state, workflows));
+        .find(|f| f.id == "remoteAccess")
+        .expect("remoteAccess flag must exist");
+    assert!(!resolve_flag_enabled(&state, remote));
 
     state.dispatch(Action::Settings(SettingsAction::SetFeatureFlag {
-        flag_id: "workflows".to_string(),
+        flag_id: "remoteAccess".to_string(),
         enabled: true,
     }));
-    assert!(resolve_flag_enabled(&state, workflows));
+    assert!(resolve_flag_enabled(&state, remote));
 
     assert_eq!(page_key(SettingsPageId::Providers), "models");
     assert_eq!(page_key(SettingsPageId::Developer), "diagnostics");
     assert!(is_flag_enabled(&state, "menuBar"));
-    assert!(is_flag_enabled(&state, "workflows"));
+    assert!(is_flag_enabled(&state, "remoteAccess"));
 }
 
 #[test]
@@ -513,16 +522,37 @@ fn aggregate_usage_attributes_providers_from_by_model_after_provider_switch() {
 }
 
 #[test]
-fn packaged_builds_ignore_flag_overrides_and_hide_experiments() {
+fn packaged_builds_use_resolved_optional_features_and_keep_experiments_hidden() {
     let mut state = AppState {
         is_packaged: true,
         ..Default::default()
     };
+    assert!(!is_flag_enabled(&state, "remoteAccess"));
+    state.feature_flags.insert("remoteAccess".to_string(), true);
     state
         .feature_flags
         .insert("workspacePicker".to_string(), false);
+
+    assert!(is_flag_enabled(&state, "remoteAccess"));
     assert!(is_flag_enabled(&state, "workspacePicker"));
 
+    let remote = KNOWN_FEATURE_FLAGS
+        .iter()
+        .find(|flag| flag.id == "remoteAccess")
+        .expect("remoteAccess metadata");
+    assert!(resolve_flag_enabled(&state, remote));
+
+    state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+        SettingsPageId::RemoteAccess,
+    ))));
+    assert_eq!(resolve_active_page(&state), SettingsPageId::RemoteAccess);
+    state
+        .feature_flags
+        .insert("remoteAccess".to_string(), false);
+    state.remote_access.running = true;
+    assert_eq!(resolve_active_page(&state), SettingsPageId::RemoteAccess);
+    state.remote_access.running = false;
+    assert_eq!(resolve_active_page(&state), SettingsPageId::Models);
     state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
         SettingsPageId::Experiments,
     ))));
@@ -739,6 +769,122 @@ fn providers_utils_sorting_filtering_and_status_badges() {
 }
 
 #[test]
+fn remote_access_permissions_parse_and_update_json_and_csv() {
+    let parsed_json =
+        parse_phone_permissions(r#"{"conversations":true,"turns":false,"backups":true}"#);
+    assert!(parsed_json.contains("conversations"));
+    assert!(parsed_json.contains("backups"));
+    assert!(!parsed_json.contains("turns"));
+
+    let updated_json =
+        update_phone_permission_string(r#"{"conversations":true,"turns":false}"#, "turns", true);
+    let reparsed = parse_phone_permissions(&updated_json);
+    assert!(reparsed.contains("conversations"));
+    assert!(reparsed.contains("turns"));
+
+    let parsed_csv = parse_phone_permissions("conversations, serverRequests; backups");
+    assert!(parsed_csv.contains("conversations"));
+    assert!(parsed_csv.contains("serverRequests"));
+    assert!(parsed_csv.contains("backups"));
+    let updated_csv = update_phone_permission_string("conversations,turns", "turns", false);
+    assert_eq!(updated_csv, "conversations");
+
+    // Removing the last grant renders as `"none"` (the display string, not a server patch).
+    assert_eq!(
+        update_phone_permission_string("conversations", "conversations", false),
+        "none"
+    );
+    assert!(parse_phone_permissions("none").is_empty());
+    assert!(parse_phone_permissions("read-only").is_empty());
+    assert_eq!(parse_phone_permissions("all").len(), 7);
+    assert_eq!(
+        update_phone_permission_string("none", "turns", true),
+        "turns"
+    );
+
+    let from_empty = update_phone_permission_string("", "backups", true);
+    let reparsed_empty = parse_phone_permissions(&from_empty);
+    assert!(reparsed_empty.contains("backups"));
+    assert!(!reparsed_empty.contains("turns"));
+}
+
+#[test]
+fn trusted_phone_toggles_never_resend_permissions_they_did_not_touch() {
+    use crate::state::{RemoteAccessState, TrustedPhoneSummary};
+
+    let phone = |permissions: &str| TrustedPhoneSummary {
+        id: "phone-1".into(),
+        name: "Phone".into(),
+        permissions: permissions.into(),
+        ..TrustedPhoneSummary::default()
+    };
+    let mut state = AppState {
+        remote_access: RemoteAccessState {
+            available: true,
+            running: true,
+            trusted_phones: vec![phone("turns, providerAuth, mcpAuth, conversations")],
+            ..RemoteAccessState::default()
+        },
+        ..AppState::default()
+    };
+    let toggle = |state: &mut AppState, key: &str| {
+        state.dispatch(Action::Settings(
+            SettingsAction::SetTrustedPhonePermission {
+                phone_id: "phone-1".into(),
+                key: key.into(),
+                enabled: false,
+            },
+        ));
+    };
+
+    // Revoke Turns, then Provider auth, before either request is acknowledged.
+    toggle(&mut state, "turns");
+    toggle(&mut state, "providerAuth");
+    assert_eq!(
+        parse_phone_permissions(&state.remote_access.trusted_phones[0].permissions),
+        ["mcpAuth", "conversations"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+
+    // The first acknowledgement reflects only the Turns revocation, so Provider auth
+    // briefly reads as granted again.
+    state.apply_store_event(crate::actions::StoreEvent::RemoteAccessChanged(
+        RemoteAccessState {
+            available: true,
+            running: true,
+            trusted_phones: vec![phone("providerAuth, mcpAuth, conversations")],
+            ..RemoteAccessState::default()
+        },
+    ));
+    // Revoking MCP auth now must not carry that stale Provider auth grant.
+    toggle(&mut state, "mcpAuth");
+
+    let sent: Vec<(String, String, bool)> = state
+        .services
+        .emitted_native_commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            NativeCommand::SetTrustedPhonePermission {
+                phone_id,
+                key,
+                enabled,
+            } => Some((phone_id.clone(), key.clone(), *enabled)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            ("phone-1".to_string(), "turns".to_string(), false),
+            ("phone-1".to_string(), "providerAuth".to_string(), false),
+            ("phone-1".to_string(), "mcpAuth".to_string(), false),
+        ]
+    );
+}
+
+#[test]
 fn providers_and_manage_models_helpers_filter_and_detect_connection() {
     let defaults = fallback_providers();
     assert!(defaults.iter().any(|p| p.id == "anthropic"));
@@ -854,6 +1000,47 @@ fn lmstudio_picker_rows_list_chat_models_then_hidden_ids_lm_studio_no_longer_rep
         ..lm
     };
     assert!(lmstudio_picker_model_rows(&no_models, &[]).is_empty());
+}
+
+#[test]
+fn chats_import_source_params_match_server_schema() {
+    let mut state = AppState::default();
+    state.settings_ui.import_selected_sources.clear();
+    state
+        .settings_ui
+        .import_selected_sources
+        .insert("codex".to_string());
+    state
+        .settings_ui
+        .import_selected_sources
+        .insert("chatgpt".to_string());
+
+    let default_params = build_import_source_params(&state);
+    assert_eq!(default_params["includeCodex"], serde_json::json!(true));
+    assert_eq!(
+        default_params["includeClaudeCode"],
+        serde_json::json!(false)
+    );
+    assert_eq!(default_params["includeCowork"], serde_json::json!(false));
+    assert!(default_params.get("coworkPath").is_none());
+    assert!(default_params.get("sources").is_none());
+
+    state
+        .settings_ui
+        .import_selected_sources
+        .insert("cowork".to_string());
+    state.settings_ui.import_path_edit = rune::TextEdit::new("/tmp/alt-cowork");
+    let path_params = build_import_source_params(&state);
+    let sources = path_params["sources"]
+        .as_array()
+        .expect("sources array emitted when alternate cowork path provided");
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0], serde_json::json!({ "source": "codex" }));
+    assert_eq!(
+        sources[1],
+        serde_json::json!({ "source": "cowork", "path": "/tmp/alt-cowork" })
+    );
+    assert!(path_params.get("coworkPath").is_none());
 }
 
 #[test]
@@ -1696,6 +1883,22 @@ fn build_layout_and_desktop_accent_picker_behave_cleanly() {
         );
     }
 
+    // Verify Backup keeps the invariant `settings-main-pane` key so pages do not crossfade/ghost.
+    let mut rt_backup = rune::Runtime::new(
+        make_state(SettingsPageId::Backup),
+        render_from_layout,
+        (1100.0, 820.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt_backup.frame(0.0);
+    assert!(
+        rt_backup
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("settings-main-pane")),
+        "Backup SettingsLayout.main must preserve invariant key `settings-main-pane`"
+    );
+
     // Verify Desktop Accent color segmented picker updates `desktop_settings.accent_palette`
     // and produces no unlabeled focusable button elements.
     let mut rt_desktop = rune::Runtime::new(
@@ -1904,6 +2107,268 @@ fn desktop_show_menu_bar_toggle_visibility_and_action() {
     }
 }
 
+fn conversation_import_fixture() -> AppState {
+    let mut s = AppState {
+        scene_mode: true,
+        workspaces: vec![
+            WorkspaceRecord::new("source", "Current", "/current", 1),
+            WorkspaceRecord::new("dest", "Destination", "/destination", 1),
+        ],
+        active_workspace_id: Some("source".into()),
+        ..Default::default()
+    };
+    s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+        SettingsPageId::Chats,
+    ))));
+    super::conversation_import::open(&mut s);
+    s
+}
+
+fn import_request(s: &AppState, method: &str) -> Option<(u64, serde_json::Value)> {
+    s.services
+        .emitted_ws_commands
+        .iter()
+        .rev()
+        .find_map(|cmd| match cmd {
+            crate::ws::WsCommand::SendRequest {
+                method: sent,
+                request_id,
+                params,
+                ..
+            } if sent == method => Some((*request_id, params.clone())),
+            _ => None,
+        })
+}
+
+fn import_response(
+    s: &mut AppState,
+    workspace: &str,
+    id: u64,
+    method: &str,
+    payload: serde_json::Value,
+) {
+    s.apply_store_event(crate::actions::StoreEvent::WsResponse {
+        workspace_id: workspace.into(),
+        request_id: id,
+        method: method.into(),
+        result: Ok(payload),
+    });
+}
+
+fn preview_seven() -> serde_json::Value {
+    serde_json::json!({"conversations": (0..7).map(|i| serde_json::json!({
+        "source": "codex", "fingerprint": format!("fp{i}"), "title": format!("Conversation {i}"),
+        "mapping": { "status": if i == 0 { "missing" } else { "matched" } },
+        "alreadyImportedThreadId": if (2..6).contains(&i) { Some("existing") } else { None },
+    })).collect::<Vec<_>>()})
+}
+
+#[test]
+fn conversation_import_selects_from_all_rows_and_requires_a_valid_destination() {
+    use super::conversation_import::{IMPORT, PREVIEW};
+    use crate::ws::WsConnectionState;
+    use rune::{El, Runtime};
+
+    fn render(s: &AppState, cx: &mut rune::Cx<AppState>) -> El {
+        let (kit, _) = crate::theme::build_kit_with_accent(
+            false,
+            false,
+            false,
+            s.desktop_settings.accent_palette,
+        );
+        let out = crate::views::settings::view(s, cx, &kit);
+        rune::el()
+            .w_full()
+            .h_full()
+            .child(rune_kit::root(out.content, out.overlays))
+    }
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    let mut s = conversation_import_fixture();
+    s.workspace_socket_by_id
+        .insert("dest".into(), WsConnectionState::Connected);
+    let (old, _) = import_request(&s, PREVIEW).unwrap();
+    let mut rt = Runtime::new(s, render, (1100.0, 820.0), rune::Env::new(true, 1.0));
+    rt.settle_all();
+    rt.frame(0.0);
+    click(&mut rt, "import-source-codex");
+    import_response(&mut rt.state, "source", old, PREVIEW, preview_seven());
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.find("import-check-fp0").is_none());
+    click(&mut rt, "import-source-codex");
+    rt.state
+        .dispatch(Action::Settings(SettingsAction::PreviewConversationImport));
+    let (id, _) = import_request(&rt.state, PREVIEW).unwrap();
+    let list_method = super::conversation_import::LIST_SOURCES;
+    let (discovery, selection) = import_request(&rt.state, list_method).unwrap();
+    assert_eq!(
+        selection,
+        serde_json::json!({"includeCodex":true, "includeClaudeCode":true, "includeCowork":false})
+    );
+    import_response(
+        &mut rt.state,
+        "source",
+        discovery,
+        list_method,
+        serde_json::json!({"sources":[
+            {"source":"codex", "available":true, "conversationCount":7},
+            {"source":"claude-code", "available":false}
+        ]}),
+    );
+    import_response(&mut rt.state, "source", id, PREVIEW, preview_seven());
+    rt.invalidate();
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.role == "checkbox" && e.label.as_deref() == Some("Conversation 6"))
+    );
+    click(&mut rt, "conversation-import-submit");
+    assert!(import_request(&rt.state, IMPORT).is_none());
+
+    click(&mut rt, "import-check-fp1");
+    click(&mut rt, "import-map-fp0");
+    click(&mut rt, "import-destination-fp0-item1");
+    click(&mut rt, "conversation-import-submit");
+    let (id, params) = import_request(&rt.state, IMPORT).expect("valid selection should submit");
+    assert_eq!(
+        params,
+        serde_json::json!({
+            "includeCodex": true, "includeClaudeCode": true, "includeCowork": false,
+            "selected": [{"source":"codex","fingerprint":"fp0"},{"source":"codex","fingerprint":"fp6"}],
+            "mappings": {"fp0":{"kind":"fallback","workspaceId":"dest"}}, "mode":"skip-existing"
+        })
+    );
+    let sent = rt.state.services.emitted_ws_commands.len();
+    rt.state
+        .dispatch(Action::Settings(SettingsAction::ExecuteConversationImport));
+    assert_eq!(rt.state.services.emitted_ws_commands.len(), sent);
+    import_response(
+        &mut rt.state,
+        "source",
+        id,
+        IMPORT,
+        serde_json::json!({
+            "imported":[{"fingerprint":"fp0","threadId":"new","workspaceId":"dest","workspacePath":"/destination"}],
+            "skipped":[], "failed":[{"fingerprint":"fp6","message":"Source file moved"}], "createdWorkspaces":[]
+        }),
+    );
+    assert!(rt.state.services.emitted_ws_commands.iter().any(|cmd| matches!(cmd,
+        crate::ws::WsCommand::SendRequest { method, workspace_id, .. } if method == "thread/list" && workspace_id == "dest")));
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Imported 1, skipped 0, failed 1."))
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Conversation 6 — Source file moved"))
+    );
+}
+
+#[test]
+fn conversation_import_discards_outdated_scans_and_closed_dialog_replies() {
+    use super::conversation_import::{IMPORT, PREVIEW};
+    let ready = serde_json::json!({"conversations":[{
+        "source":"codex","fingerprint":"stale","title":"Stale","mapping":{"status":"matched"}
+    }]});
+    let mut s = conversation_import_fixture();
+    let (first, _) = import_request(&s, PREVIEW).unwrap();
+    s.dispatch(Action::Settings(SettingsAction::PreviewConversationImport));
+    let (latest, _) = import_request(&s, PREVIEW).unwrap();
+    import_response(&mut s, "source", first, PREVIEW, ready.clone());
+    import_response(&mut s, "dest", latest, PREVIEW, ready.clone());
+    s.dispatch(Action::Settings(SettingsAction::ExecuteConversationImport));
+    assert!(import_request(&s, IMPORT).is_none());
+
+    s.dispatch(Action::Navigate(NavAction::SelectWorkspace("dest".into())));
+    super::conversation_import::open(&mut s);
+    import_response(&mut s, "source", latest, PREVIEW, ready.clone());
+    s.dispatch(Action::Settings(SettingsAction::ExecuteConversationImport));
+    assert!(import_request(&s, IMPORT).is_none());
+    let (dest_id, _) = import_request(&s, PREVIEW).unwrap();
+    import_response(
+        &mut s,
+        "dest",
+        dest_id,
+        PREVIEW,
+        serde_json::json!({"conversations":[{
+            "source":"codex","fingerprint":"fresh","title":"Current","mapping":{"status":"matched"}
+        }]}),
+    );
+    s.dispatch(Action::Settings(SettingsAction::ExecuteConversationImport));
+    let (_, params) = import_request(&s, IMPORT).unwrap();
+    assert_eq!(
+        params["selected"],
+        serde_json::json!([{"source":"codex","fingerprint":"fresh"}])
+    );
+}
+
+#[test]
+fn conversation_import_loads_new_destinations_after_leaving_settings() {
+    use super::conversation_import::{IMPORT, PREVIEW};
+    use crate::actions::StoreEvent;
+    use crate::router::ViewId;
+
+    let mut s = conversation_import_fixture();
+    let (id, _) = import_request(&s, PREVIEW).unwrap();
+    import_response(
+        &mut s,
+        "source",
+        id,
+        PREVIEW,
+        serde_json::json!({"conversations":[{
+            "source":"codex","fingerprint":"fp","title":"New project","mapping":{"status":"create"}
+        }]}),
+    );
+    s.dispatch(Action::Settings(SettingsAction::ExecuteConversationImport));
+    let (id, _) = import_request(&s, IMPORT).unwrap();
+    s.dispatch(Action::Navigate(NavAction::OpenView(ViewId::Chat)));
+    import_response(
+        &mut s,
+        "source",
+        id,
+        IMPORT,
+        serde_json::json!({
+            "imported":[{"workspaceId":"new-project","workspacePath":"/registered"}],
+            "createdWorkspaces":[{"workspaceId":"new-project","path":"/registered","name":"New project"}],
+            "skipped":[], "failed":[]
+        }),
+    );
+    assert!(s.workspaces.iter().all(|w| w.id != "new-project"));
+    assert!(
+        s.services
+            .emitted_native_commands
+            .iter()
+            .any(|cmd| matches!(
+                cmd, NativeCommand::LoadImportedWorkspaces(ids) if ids == &["new-project"]
+            ))
+    );
+    s.apply_store_event(StoreEvent::ImportedWorkspacesLoaded(vec![
+        WorkspaceRecord::new("new-project", "New project", "/registered", 1),
+    ]));
+    assert!(s.workspaces.iter().any(|w| w.id == "new-project"));
+    assert_eq!(s.active_workspace_id.as_deref(), Some("source"));
+    assert!(s.settings_ui.conversation_import.is_none());
+    assert!(s.services.emitted_native_commands.iter().any(|cmd| matches!(
+        cmd, NativeCommand::StartWorkspaceServer { workspace_id, path, .. } if workspace_id == "new-project" && path == "/registered"
+    )));
+}
+
 #[test]
 fn mcp_args_formatter_escapes_backslash_only_arguments_for_lossless_roundtrip() {
     use super::mcp_server_draft::{
@@ -1956,6 +2421,159 @@ fn mcp_args_formatter_escapes_backslash_only_arguments_for_lossless_roundtrip() 
             r"a\b",
             "cost $5",
         ]
+    );
+}
+
+#[test]
+fn backup_page_exposes_saved_checkpoints_and_dispatches_checkpoint_actions() {
+    use crate::state::{BackupCheckpointSummary, BackupSummary};
+    use crate::ws::WsCommand;
+    use rune::{El, Runtime};
+
+    fn render_backup(s: &AppState, cx: &mut rune::Cx<AppState>) -> El {
+        let (kit, tok) = crate::theme::build_kit_with_accent(
+            false,
+            false,
+            false,
+            s.desktop_settings.accent_palette,
+        );
+        let out = crate::views::settings::backup::view(s, &kit, &tok);
+        let _ = cx;
+        rune::el().w_full().h_full().child(rune_kit::root(
+            rune::col()
+                .w_full()
+                .h_full()
+                .child(rune::row().children(out.header_actions))
+                .child(out.body),
+            out.overlays,
+        ))
+    }
+
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    let mut s = AppState {
+        scene_mode: true,
+        workspaces: vec![WorkspaceRecord {
+            default_backups_enabled: true,
+            ..WorkspaceRecord::new("ws-1", "Alpha", "/tmp/alpha", 1)
+        }],
+        active_workspace_id: Some("ws-1".into()),
+        backups: vec![BackupSummary {
+            id: "sess-1".into(),
+            target_session_id: "sess-1".into(),
+            label: "Refactor".into(),
+            title: Some("Refactor".into()),
+            created_at: 1_763_000_000_000,
+            size_bytes: 4096,
+            original_snapshot_bytes: Some(2048),
+            checkpoints: vec![
+                BackupCheckpointSummary {
+                    id: "cp-1".into(),
+                    index: 1,
+                    created_at: "2026-11-20T10:00:00Z".into(),
+                    trigger: "auto".into(),
+                    changed: true,
+                    patch_bytes: 512,
+                },
+                BackupCheckpointSummary {
+                    id: "cp-2".into(),
+                    index: 2,
+                    created_at: "2026-11-20T11:00:00Z".into(),
+                    trigger: "manual".into(),
+                    changed: true,
+                    patch_bytes: 1024,
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+        SettingsPageId::Backup,
+    ))));
+
+    let mut rt = Runtime::new(s, render_backup, (1100.0, 820.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // Both saved checkpoints and the original snapshot are exposed with distinct IDs.
+    assert!(rt.find("backup-item-sess-1::cp-2").is_some());
+    assert!(rt.find("backup-item-sess-1::cp-1").is_some());
+    assert!(rt.find("backup-item-sess-1").is_some());
+
+    // Select cp-1 and verify Inspect delta, Restore checkpoint, and Delete snapshot carry cp-1.
+    click(&mut rt, "backup-item-sess-1::cp-1");
+    assert_eq!(
+        rt.state.settings_ui.backup_selected_id.as_deref(),
+        Some("sess-1::cp-1")
+    );
+
+    click(&mut rt, "backup-create-btn");
+    assert!(rt.state.services.emitted_ws_commands.iter().any(|cmd| matches!(cmd,
+        WsCommand::SendRequest { method, params, .. }
+            if method == "cowork/backups/workspace/checkpoint" && params["targetSessionId"] == "sess-1")));
+    click(&mut rt, "backup-inspect-btn");
+    assert!(
+        rt.state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .any(|cmd| matches!(
+                cmd,
+                WsCommand::SendRequest { method, params, .. }
+                    if method == "cowork/backups/workspace/delta/read"
+                        && params["targetSessionId"] == "sess-1"
+                        && params["checkpointId"] == "cp-1"
+            )),
+        "expected delta/read for selected checkpoint cp-1"
+    );
+
+    click(&mut rt, "backup-restore-btn");
+    assert!(rt.state.settings_ui.backup_restore_confirm_open);
+    click(&mut rt, "backup-restore-confirm-confirm");
+    assert!(
+        rt.state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .any(|cmd| matches!(
+                cmd,
+                WsCommand::SendRequest { method, params, .. }
+                    if method == "cowork/backups/workspace/restore"
+                        && params["targetSessionId"] == "sess-1"
+                        && params["checkpointId"] == "cp-1"
+            )),
+        "expected restore to pass checkpointId cp-1 instead of restoring original snapshot"
+    );
+
+    click(&mut rt, "backup-delete-btn");
+    assert_eq!(
+        rt.state.settings_ui.backup_delete_confirm_id.as_deref(),
+        Some("sess-1::cp-1")
+    );
+    click(&mut rt, "backup-delete-confirm-confirm");
+    assert!(
+        rt.state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .any(|cmd| matches!(
+                cmd,
+                WsCommand::SendRequest { method, params, .. }
+                    if method == "cowork/backups/workspace/deleteCheckpoint"
+                        && params["targetSessionId"] == "sess-1"
+                        && params["checkpointId"] == "cp-1"
+            )),
+        "expected deleteCheckpoint for selected checkpoint cp-1"
     );
 }
 

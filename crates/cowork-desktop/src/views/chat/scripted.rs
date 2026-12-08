@@ -122,10 +122,15 @@ impl Session {
             reply,
             wake: self.wake.clone(),
         };
-        match WORKER.as_ref().map(|worker| worker.try_send(job)) {
-            Ok(Ok(())) => self.response = Some(rx),
-            Ok(Err(mpsc::TrySendError::Full(_))) => self.pending.push_front(event),
-            _ => self.fail("Visualization worker unavailable".into()),
+        let Ok(worker) = WORKER.as_ref() else {
+            return self.fail("Visualization worker unavailable".into());
+        };
+        match worker.try_send(job) {
+            Ok(()) => self.response = Some(rx),
+            Err(mpsc::TrySendError::Full(_)) => self.pending.push_front(event),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.fail("Visualization worker stopped".into())
+            }
         }
     }
 

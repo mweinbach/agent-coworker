@@ -32,26 +32,31 @@ dashmap.workspace = true
 data-encoding.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+hyper-util.workspace = true
 libc.workspace = true
 notify.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
+rcgen.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 time.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
+x509-parser.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }

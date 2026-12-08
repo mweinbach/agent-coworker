@@ -20,7 +20,8 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::http_desktop::{
-    WorkspaceAction, handle_desktop_route, handle_http_workspaces, handle_workspace_lifecycle,
+    WorkspaceAction, handle_desktop_route, handle_http_workspaces, handle_mobile_h3_admin_route,
+    handle_workspace_lifecycle,
 };
 use crate::http_fs::{
     handle_fs_create_directory, handle_fs_list, handle_fs_open, handle_fs_preview, handle_fs_read,
@@ -195,6 +196,21 @@ async fn dispatch_http_or_ws(
             &state.runtime.homedir,
             state.runtime.desktop_service.as_deref(),
         );
+    }
+
+    if pathname.starts_with("/mobile-h3/trusted") {
+        let headers = req.headers().clone();
+        let Ok(body) = to_bytes(req.into_body(), MAX_HTTP_BODY_BYTES).await else {
+            return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
+        };
+        return handle_mobile_h3_admin_route(
+            method,
+            pathname,
+            &headers,
+            &body,
+            state.runtime.mobile_h3(),
+        )
+        .await;
     }
 
     if pathname.starts_with("/cowork/desktop/") {

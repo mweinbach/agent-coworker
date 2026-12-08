@@ -103,6 +103,18 @@ The session runtime path does not currently enforce raw-loop strict validation s
 
 ## Feature Flags
 
-Feature flags are defined in `crates/cowork-config/src/feature_flags.rs` (and mirrored in the native desktop client `crates/cowork-desktop/src/native/security.rs`). Resolution order is: build-time default (`defaultEnabled`) → env override → experimental-env gate → locally persisted override → packaged `forced-off`.
+The native desktop app resolves the switches in **Settings → Desktop → Optional features** in `crates/cowork-desktop/src/state.rs`. The UI and native worker use the same resolver. For each of these three switches, an explicit environment value wins over the saved desktop preference, followed by the default of off. This applies to packaged and development builds. Use `1` to enable a feature or `0` to disable it.
 
-- **Production builds ignore locally flipped overrides.** When `isPackaged` is true (packaged desktop app; surfaced to the server as `COWORK_IS_PACKAGED=true`), the persisted/config override layer is skipped entirely. Every flag resolves to its build-time default plus any env override. A flag flipped in development (via the dev-only Feature Flags settings page) therefore never leaks into a production build on the same machine. To change a flag's production value, change its compiled `defaultEnabled`.
+| Switch | Environment variable | Effect |
+| --- | --- | --- |
+| Tasks | `COWORK_ENABLE_TASKS` | Enables the Tasks sidebar and workspace server support for the task coordinator, `task/*` routes, and `createTask`. The desktop passes the setting when starting a workspace server. Restart Cowork after changing it for open workspaces. |
+| Canvas | `COWORK_ENABLE_CANVAS` | Opens supported Markdown, text, and source files in an editable pane beside chat. |
+| Remote access | `COWORK_ENABLE_REMOTE_ACCESS` | Makes the [phone pairing page](../mobile-remote-access.md) available. A separate action on that page starts the listener. |
+
+Other saved developer flag overrides apply only in development. The standalone server resolves its own flags in `crates/cowork-config/src/feature_flags.rs`. It reads environment overrides and skips local developer overrides when `COWORK_IS_PACKAGED=true`.
+
+## Advanced memory and skill improvement
+
+Configure these separately for a workspace in **Settings → Profile & Memory**. The `advancedMemory` switch enables memory generation and `memoryGenerationModel` selects an optional model. Choose **Generate memory from conversation** in a saved chat’s menu to request a run for that conversation.
+
+Set `skillImprovementEnabled` to queue maintenance after skill use. The optional `skillImprovementModel` selects a model, `skillImprovementScope` accepts `user` (default) or `all`, and `skillImprovementExcludedSkills` lists skills to skip. The settings page shows the queue, run history, and restore points created before skills change. Skill restore points are separate from workspace backup checkpoints.

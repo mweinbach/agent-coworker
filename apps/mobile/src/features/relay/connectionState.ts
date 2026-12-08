@@ -1,0 +1,44 @@
+import type { RelayTransportMode, SecureTransportSnapshot } from "./relayTypes";
+
+export function isWorkspaceConnectionReady(
+  state: Pick<SecureTransportSnapshot, "status" | "transportMode">,
+): boolean {
+  return state.status === "connected" && state.transportMode === "native";
+}
+
+export function describeTransportMode(mode: RelayTransportMode): string {
+  switch (mode) {
+    case "fallback":
+      return "Fallback demo";
+    case "unsupported":
+      return "Unsupported";
+    default:
+      return "Direct HTTP/3";
+  }
+}
+
+export function describeTransportStatus(
+  state: Pick<SecureTransportSnapshot, "status" | "transportMode">,
+): string {
+  if (state.transportMode === "fallback" && state.status === "connected") {
+    return "Fallback demo";
+  }
+  if (state.transportMode === "unsupported") {
+    return state.status === "error" ? "Unsupported" : "Unavailable";
+  }
+
+  switch (state.status) {
+    case "pairing":
+      return "Pairing";
+    case "connecting":
+      return "Connecting";
+    case "reconnecting":
+      return "Reconnecting";
+    case "connected":
+      return "Connected";
+    case "error":
+      return "Needs attention";
+    default:
+      return "Ready";
+  }
+}

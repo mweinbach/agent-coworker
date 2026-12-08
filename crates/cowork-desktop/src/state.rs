@@ -17,10 +17,11 @@ use cowork_protocol::{
     CommandExecuteParams, CommandInfo, CommandListParams, ConnectorsOpenAiNativeListParams,
     ConnectorsOpenAiNativeRefreshParams, ConnectorsOpenAiNativeSetEnabledParams,
     CreationPreflightParams, CreationPreflightResult, CreationRepairAction, InitializeResult,
-    JsonRpcLiteId, MemoryAdvancedDeleteParams, MemoryAdvancedListParams, MemoryDeleteParams,
-    MemoryListParams, MemoryUpsertParams, ProviderAuthAuthorizeParams, ProviderAuthCallbackParams,
-    ProviderAuthLogoutParams, ProviderAuthMethodsReadParams, ProviderAuthSetApiKeyParams,
-    ProviderAuthSetConfigParams, ProviderCatalogReadParams, ProviderCodexAppServerStatusParams,
+    JsonRpcLiteId, MemoryAdvancedDeleteParams, MemoryAdvancedGenerateParams,
+    MemoryAdvancedListParams, MemoryDeleteParams, MemoryListParams, MemoryUpsertParams,
+    ProviderAuthAuthorizeParams, ProviderAuthCallbackParams, ProviderAuthLogoutParams,
+    ProviderAuthMethodsReadParams, ProviderAuthSetApiKeyParams, ProviderAuthSetConfigParams,
+    ProviderCatalogReadParams, ProviderCodexAppServerStatusParams,
     ProviderCodexAppServerUpdateParams, ProviderCustomModelAddParams,
     ProviderCustomModelDeleteParams, ProviderLmStudioLocalStartParams,
     ProviderLmStudioLocalStatusParams, ProviderModelPreferencePatch,
@@ -42,12 +43,13 @@ use tokio::sync::mpsc;
 use crate::actions::{
     Action, ChatAction, ComposerInlineReadOutcome, ComposerModelRollbackSnapshot, NativeAction,
     NativeCommand, NavAction, SettingsAction, ShellAction, SidebarSectionKey, StoreEvent,
-    TranscriptLogEntry,
+    TaskAction, TranscriptLogEntry,
 };
 use crate::router::{
     NavigationHistory, NavigationPatch, NavigationSnapshot, SettingsPageId, ViewId,
 };
 use crate::theme::{self, AccentPalette, ThemePreference};
+use crate::views::settings::conversation_import;
 use crate::ws::{PendingRpcMeta, WsCommand, WsConnectionState, WsRpcError};
 
 pub const WINDOW_MAIN: &str = "main";
@@ -146,6 +148,9 @@ pub const DEFAULT_UI_SCALE: f32 = 1.0;
 pub const MIN_UI_SCALE: f32 = 0.5;
 pub const MAX_UI_SCALE: f32 = 2.5;
 pub const UI_SCALE_STEP: f32 = 0.1;
+pub const CANVAS_AUTOSAVE_DEBOUNCE_SECS: f64 = 0.6;
+pub const CANVAS_REVISION_POLL_SECS: f64 = 1.5;
+const CANVAS_LIVE_REVISION_POLL_SECS: f64 = 15.0;
 const PERSIST_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
 
 /// Pending OS window command executed on the Rune UI thread via `WINDOW_HUB`.
@@ -168,6 +173,67 @@ pub enum WindowCommand {
         open_new_chat_workspace: Option<String>,
         open_thread_id: Option<String>,
     },
+}
+
+/// Server-reported revision metadata for a Canvas document (`FileChangeVersion`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasDocumentRevision {
+    pub modified_at_ms: f64,
+    pub change_time_ms: f64,
+    pub size: u64,
+    pub fingerprint: String,
+}
+
+/// Lifecycle state of an active Canvas editing session.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CanvasDocumentStatus {
+    Loading,
+    Ready,
+    Saving,
+    LoadError {
+        kind: Option<String>,
+        message: String,
+    },
+    SaveError {
+        kind: Option<String>,
+        message: String,
+    },
+    Conflict {
+        message: String,
+        current_revision: Option<CanvasDocumentRevision>,
+    },
+}
+
+/// Client-side Canvas document session synced over `cowork/workspace/document/*`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasDocumentSession {
+    pub workspace_id: String,
+    pub document_id: String,
+    pub generation: u64,
+    pub path: String,
+    pub disk_content: String,
+    pub draft_content: String,
+    pub edit_revision: u64,
+    pub last_saved_edit_revision: u64,
+    pub truncated: bool,
+    pub revision: Option<CanvasDocumentRevision>,
+    pub status: CanvasDocumentStatus,
+    pub last_saved_at_secs: Option<f64>,
+    pub dirty_since_secs: Option<f64>,
+    pub last_poll_secs: f64,
+}
+
+impl CanvasDocumentSession {
+    pub fn dirty(&self) -> bool {
+        self.draft_content != self.disk_content
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingCanvasTransition {
+    Close,
+    OpenDocument { workspace_id: String, path: String },
 }
 
 /// A memory save sent from a Settings editor. The acknowledgement closes the editor only
@@ -202,10 +268,84 @@ pub(crate) struct PendingThreadProjectMove {
     pub previous_section_id: Option<String>,
 }
 
+/// A Canvas edit request waiting for the draft to reach disk. The prompt names the file
+/// path, so the agent must not start until the edits the user saw are saved.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingCanvasPrompt {
+    pub document_id: String,
+    pub generation: u64,
+    /// Draft revision at submit time; the request is sent once this revision is on disk.
+    pub required_edit_revision: u64,
+    pub thread_id: String,
+    /// The user's request as typed, so the field is cleared only if it still holds it.
+    pub request: String,
+    pub text: String,
+    pub busy_policy: ThreadBusyPolicy,
+    pub references: Vec<TurnReference>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingCanvasRpc {
+    pub document_id: String,
+    pub generation: u64,
+    pub edit_revision: u64,
+    pub target_path: Option<String>,
+    pub submitted_content: Option<String>,
+    pub preserved_draft: Option<PreservedCanvasDraft>,
+}
+
+/// An unsaved Canvas draft carried across a replacement `document/open` (rename reopen or a
+/// retry after a failed open). The new server session adopts whatever revision is on disk,
+/// so the client must decide whether the content it reads back is safe to save over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreservedCanvasDraft {
+    pub draft: String,
+    /// Disk content the draft was edited from.
+    pub baseline: String,
+    /// Content of our own saves that were still in flight when the session was replaced;
+    /// reading one of them back is not an external edit.
+    pub in_flight_saves: Vec<String>,
+    /// Set when the draft was already in conflict with an external edit.
+    pub conflict_message: Option<String>,
+}
+
+impl PreservedCanvasDraft {
+    /// Whether reopened `content` holds changes the draft was not based on, so saving the
+    /// draft would silently discard them.
+    fn conflicts_with(&self, content: &str) -> bool {
+        if self.draft == content {
+            return false;
+        }
+        self.conflict_message.is_some()
+            || (content != self.baseline && !self.in_flight_saves.iter().any(|s| s == content))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingPresentationRpc {
+    pub workspace_id: String,
+    pub path: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PendingWorkspaceDefaultsApply {
     pub params: SessionDefaultsApplyParams,
     pub generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingTaskArtifactRpc {
+    pub workspace_id: String,
+    pub task_id: String,
+    pub artifact_id: String,
+    pub version_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingTaskQuestionsRpc {
+    pub workspace_id: String,
+    pub task_id: String,
+    pub question_ids: Vec<String>,
 }
 
 /// Workspace record shown in the sidebar and connected to a local `cowork-server`.
@@ -236,6 +376,8 @@ pub struct WorkspaceRecord {
     #[serde(default)]
     pub default_enable_mcp: bool,
     #[serde(default)]
+    pub default_backups_enabled: bool,
+    #[serde(default)]
     pub provider_options: Option<Value>,
     #[serde(default)]
     pub user_name: Option<String>,
@@ -259,6 +401,8 @@ impl WorkspaceRecord {
             created_at: now_ms,
             last_opened_at: now_ms,
             default_enable_mcp: true,
+            // Backups are opt-in: a new workspace starts with them off, as the server does.
+            default_backups_enabled: false,
             defaults: Value::Object(Map::new()),
             ..Self::default()
         }
@@ -306,6 +450,7 @@ pub struct WorkspaceRuntime {
     pub effective_skills: Vec<Value>,
     pub skill_scopes: Vec<Value>,
     pub skills_loaded: bool,
+    pub skill_improvement_status: Option<Value>,
     pub agent_profiles_catalog: AgentProfilesCatalogState,
     pub agent_profiles_loaded: bool,
     pub subagents: Vec<SubagentProfile>,
@@ -314,6 +459,10 @@ pub struct WorkspaceRuntime {
     pub memories_loaded: bool,
     pub advanced_memories: Vec<Value>,
     pub advanced_memories_loaded: bool,
+    pub backups: Vec<BackupSummary>,
+    pub backups_loaded: bool,
+    pub backup_delta: Option<BackupDeltaView>,
+    pub last_backup_restore: Option<Value>,
     pub reconnecting: bool,
     pub reconnect_attempt: u32,
     pub last_error: Option<String>,
@@ -368,6 +517,8 @@ pub struct ThreadRecord {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub preview: Option<String>,
+    #[serde(default)]
+    pub message_count: u64,
     pub updated_at: i64,
     pub created_at: i64,
     pub source_task_id: Option<String>,
@@ -667,6 +818,15 @@ pub struct TranscriptDeliveryFailure {
     pub recoverable: bool,
 }
 
+/// Source-task lock banner metadata when a thread was spawned from a scheduled/background task.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceTaskLock {
+    pub task_id: String,
+    pub task_title: String,
+    pub read_only: bool,
+}
+
 /// Queued steer preview while a turn is active.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -785,6 +945,7 @@ pub struct ThreadRuntime {
     #[serde(default)]
     pub usage_warning_reached: bool,
     pub transcript_delivery_failure: Option<TranscriptDeliveryFailure>,
+    pub source_task: Option<SourceTaskLock>,
     pub read_only_notice: Option<ChatViewReadOnlyNotice>,
     pub last_error: Option<String>,
     #[serde(default)]
@@ -822,6 +983,7 @@ impl PartialEq for ThreadRuntime {
             && self.usage_warning_threshold == other.usage_warning_threshold
             && self.usage_warning_reached == other.usage_warning_reached
             && self.transcript_delivery_failure == other.transcript_delivery_failure
+            && self.source_task == other.source_task
             && self.read_only_notice == other.read_only_notice
             && self.last_error == other.last_error
             && self.last_event_seq == other.last_event_seq
@@ -1144,13 +1306,22 @@ pub struct WorkspaceFileEntry {
     pub git_status: Option<String>,
 }
 
-/// Content-addressed handle to a decoded preview. It never needs to reopen the file.
+/// Visual preview backed by an authorized file read.
 #[derive(Clone, Debug)]
-pub struct PreviewImage(pub rune::Image);
+pub enum PreviewImage {
+    Raster(rune::Image),
+    Pdf(crate::views::preview::documents::PdfPreview),
+    Word(crate::views::preview::documents::WordImages),
+}
 
 impl PartialEq for PreviewImage {
     fn eq(&self, other: &Self) -> bool {
-        self.0.id() == other.0.id()
+        match (self, other) {
+            (Self::Raster(a), Self::Raster(b)) => a.id() == b.id(),
+            (Self::Pdf(a), Self::Pdf(b)) => a == b,
+            (Self::Word(a), Self::Word(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -1174,6 +1345,12 @@ pub struct FilePreviewState {
     pub image: Option<PreviewImage>,
     #[serde(default)]
     pub presentation: Option<Box<crate::views::preview::PresentationPreviewData>>,
+}
+
+/// Returns `true` for PowerPoint deck paths backed by `cowork/workspace/presentation/preview`.
+pub fn is_presentation_preview_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    lower.ends_with(".pptx") || lower.ends_with(".ppt")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1544,6 +1721,100 @@ impl Default for AgentProfileUpsertInputWire {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TaskSummaryView {
+    pub id: String,
+    pub workspace_id: String,
+    #[serde(default)]
+    pub source_session_id: Option<String>,
+    pub title: String,
+    pub status: String,
+    pub schedule: Option<String>,
+    pub last_run_at: Option<i64>,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub pending_question_count: usize,
+    #[serde(default)]
+    pub blocking_question_count: usize,
+    #[serde(default)]
+    pub active_blocker_count: usize,
+    #[serde(default)]
+    pub completed_work_item_count: usize,
+    #[serde(default)]
+    pub total_work_item_count: usize,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl TaskSummaryView {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "completed" | "cancelled" | "failed" | "accepted"
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskArtifactView {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub work_item_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub latest_version_id: Option<String>,
+    #[serde(default)]
+    pub accepted_version_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskThreadView {
+    pub session_id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRecordView {
+    pub summary: TaskSummaryView,
+    pub prompt: String,
+    pub questions: Value,
+    pub artifacts: Vec<TaskArtifactView>,
+    pub runs: Vec<WorkflowRunView>,
+    #[serde(default)]
+    pub active_artifact_detail: Option<Value>,
+    #[serde(default)]
+    pub artifact_details_by_id: HashMap<String, Value>,
+    #[serde(default)]
+    pub artifact_previews_by_version_id: HashMap<String, Value>,
+    #[serde(default)]
+    pub selected_artifact_version_id: Option<String>,
+    #[serde(default)]
+    pub blockers: Value,
+    #[serde(default)]
+    pub work_items: Value,
+    #[serde(default)]
+    pub threads: Vec<TaskThreadView>,
+    #[serde(default)]
+    pub requirements: Value,
+    #[serde(default)]
+    pub activity: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkflowRunView {
     pub id: String,
     pub workflow_name: String,
@@ -1572,6 +1843,98 @@ pub struct ArchivedThreadSummary {
 /// before a backing `one_off_chat` workspace record exists on disk.
 pub const ONE_OFF_LANDING_SENTINEL: &str = "__one_off__";
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupCheckpointSummary {
+    pub id: String,
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub patch_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub target_session_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub lifecycle: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub working_directory: String,
+    #[serde(default)]
+    pub backup_directory: Option<String>,
+    #[serde(default)]
+    pub original_snapshot_kind: String,
+    #[serde(default)]
+    pub original_snapshot_bytes: Option<u64>,
+    #[serde(default)]
+    pub checkpoint_bytes_total: Option<u64>,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub checkpoints: Vec<BackupCheckpointSummary>,
+    #[serde(default)]
+    pub created_at_iso: String,
+    #[serde(default)]
+    pub updated_at_iso: String,
+    #[serde(default)]
+    pub closed_at_iso: Option<String>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupDeltaFileView {
+    pub path: String,
+    pub change: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupDeltaView {
+    pub target_session_id: String,
+    pub checkpoint_id: String,
+    #[serde(default)]
+    pub baseline_label: String,
+    #[serde(default)]
+    pub current_label: String,
+    #[serde(default)]
+    pub added: usize,
+    #[serde(default)]
+    pub modified: usize,
+    #[serde(default)]
+    pub deleted: usize,
+    #[serde(default)]
+    pub files: Vec<BackupDeltaFileView>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelUsageBreakdown {
@@ -1599,6 +1962,28 @@ pub struct UsageSummary {
     pub estimated_cost_usd: Option<f64>,
     #[serde(default)]
     pub by_model: HashMap<String, ModelUsageBreakdown>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedPhoneSummary {
+    pub id: String,
+    pub name: String,
+    pub paired_at: i64,
+    pub permissions: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAccessState {
+    pub available: bool,
+    pub running: bool,
+    pub pairing_url: Option<String>,
+    pub trusted_phones: Vec<TrustedPhoneSummary>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub relay_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1718,6 +2103,7 @@ impl Default for DesktopSettings {
             archived_chats_auto_delete_days: 0,
             sidebar_section_order: vec![
                 SidebarSectionKey::Pinned,
+                SidebarSectionKey::Tasks,
                 SidebarSectionKey::Chats,
                 SidebarSectionKey::Workspaces,
             ],
@@ -1764,9 +2150,17 @@ pub struct PersistedDesktopState {
 /// Feature flag metadata matching `src/shared/featureFlags.ts`.
 pub const FEATURE_FLAG_DEFINITIONS: &[(&str, bool, Option<&str>, bool)] = &[
     ("menuBar", true, None, false),
+    (
+        "remoteAccess",
+        false,
+        Some("COWORK_ENABLE_REMOTE_ACCESS"),
+        false,
+    ),
     ("workspacePicker", true, None, false),
     ("workspaceLifecycle", true, None, false),
     ("openAiNativeConnectors", false, None, false),
+    ("canvas", false, Some("COWORK_ENABLE_CANVAS"), false),
+    ("tasks", false, Some("COWORK_ENABLE_TASKS"), false),
     ("workflows", false, Some("COWORK_ENABLE_WORKFLOWS"), false),
 ];
 
@@ -1779,9 +2173,21 @@ fn parse_boolean_flag(value: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Resolves desktop feature flags matching `src/shared/featureFlags.ts::resolveFeatureFlags`.
-/// Packaged builds ignore persisted dev overrides and force `remoteAccess` off while
-/// preserving non-forced-off environment overrides (`COWORK_ENABLE_TASKS`, `COWORK_ENABLE_WORKFLOWS`).
+fn is_desktop_preference(id: &str) -> bool {
+    matches!(id, "tasks" | "canvas" | "remoteAccess")
+}
+
+/// Environment policy takes precedence over the switches in Settings → Desktop.
+pub(crate) fn desktop_feature_env_override(id: &str) -> Option<bool> {
+    if !is_desktop_preference(id) {
+        return None;
+    }
+    let key = FEATURE_FLAG_DEFINITIONS.iter().find(|def| def.0 == id)?.2?;
+    parse_boolean_flag(std::env::var(key).ok().as_deref())
+}
+
+/// Packaged builds accept stored choices only for the user-facing switches.
+/// Developer flags retain their existing development-only override precedence.
 pub fn resolve_feature_flags_with_env<F>(
     is_packaged: bool,
     overrides: &HashMap<String, bool>,
@@ -1790,27 +2196,24 @@ pub fn resolve_feature_flags_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut values = HashMap::new();
-    for &(id, default_enabled, env_key, _) in FEATURE_FLAG_DEFINITIONS {
-        let mut enabled = default_enabled;
-        if let Some(key) = env_key
-            && let Some(env_override) = parse_boolean_flag(env_var(key).as_deref())
-        {
-            enabled = env_override;
-        }
+    let mut values = if is_packaged {
+        HashMap::new()
+    } else {
+        overrides.clone()
+    };
+    for &(id, default_enabled, env_key, packaged_forced_off) in FEATURE_FLAG_DEFINITIONS {
+        let env = env_key.and_then(|key| parse_boolean_flag(env_var(key).as_deref()));
+        let saved = overrides.get(id).copied();
+        let enabled = if is_packaged && packaged_forced_off {
+            false
+        } else if is_desktop_preference(id) {
+            env.or(saved).unwrap_or(default_enabled)
+        } else if is_packaged {
+            env.unwrap_or(default_enabled)
+        } else {
+            saved.or(env).unwrap_or(default_enabled)
+        };
         values.insert(id.to_string(), enabled);
-    }
-    if !is_packaged {
-        for (id, enabled) in overrides {
-            values.insert(id.clone(), *enabled);
-        }
-    }
-    if is_packaged {
-        for &(id, _, _, packaged_forced_off) in FEATURE_FLAG_DEFINITIONS {
-            if packaged_forced_off {
-                values.insert(id.to_string(), false);
-            }
-        }
     }
     values
 }
@@ -1932,6 +2335,8 @@ pub struct AppState {
     pub preview_ui: crate::views::preview::PreviewUiState,
     pub toasts: Vec<NotificationRecord>,
     pub operations_by_key: HashMap<String, OperationState>,
+    pub tasks: Vec<TaskSummaryView>,
+    pub active_task: Option<TaskRecordView>,
     pub workflow_runs: Vec<WorkflowRunView>,
     pub explorer_entries_by_dir: HashMap<String, Vec<WorkspaceFileEntry>>,
     pub explorer_entries_by_workspace: HashMap<(String, String), Vec<WorkspaceFileEntry>>,
@@ -1966,6 +2371,9 @@ pub struct AppState {
     pub scoped_memories: Vec<ScopedMemoryEntry>,
     pub advanced_memories: Vec<Value>,
     pub archived_threads: Vec<ArchivedThreadSummary>,
+    pub backups: Vec<BackupSummary>,
+    pub backup_delta: Option<BackupDeltaView>,
+    pub last_backup_restore: Option<Value>,
     pub usage_summary: Option<UsageSummary>,
     pub usage_by_thread: HashMap<String, Value>,
     pub runtime_diagnostics: Option<RuntimeDiagnosticsReadResult>,
@@ -1978,6 +2386,7 @@ pub struct AppState {
     pub commands_by_workspace: HashMap<String, Vec<CommandInfo>>,
     pub attachment_previews_by_key: HashMap<String, Vec<AttachmentPreviewMeta>>,
     pub image_bytes_by_request: HashMap<String, (Option<String>, Vec<u8>)>,
+    pub remote_access: RemoteAccessState,
     pub updater: UpdaterState,
     pub pending_rpc_meta: HashMap<u64, PendingRpcMeta>,
     pub chat_ui: crate::views::chat::ChatUiState,
@@ -2016,26 +2425,39 @@ pub struct AppState {
     /// (virtual feed rows, scroll paint-keep) never see a newer second than the last commit did.
     pub(crate) live_clock_second: Option<i64>,
     pub ui_scale: f32,
+    pub canvas_document: Option<CanvasDocumentSession>,
+    pub pending_canvas_transition: Option<PendingCanvasTransition>,
+    pub(crate) pending_canvas_prompt: Option<PendingCanvasPrompt>,
+    /// Saved task-creation draft for a project other than the restored active one; kept
+    /// (and re-saved) until that project is selected.
+    pub(crate) deferred_task_creation_draft: Option<TaskCreationDraftState>,
+    pub canvas_discard_confirm: Option<PendingCanvasTransition>,
     pub product_analytics: Option<Value>,
-    /// The task-creation draft loaded from `state.json` (an unfinished brief from an earlier
-    /// app version). This app has no task form to edit or discard it, so every save writes it
-    /// back unchanged instead of replacing it with an empty draft.
-    pub(crate) persisted_task_creation_draft: TaskCreationDraftState,
     pub(crate) pending_launchable_open_path: Option<String>,
     pub(crate) last_launchable_window: WindowMode,
     pub(crate) pending_launchable_paths_by_window: HashMap<WindowMode, String>,
     pub(crate) pending_confirm_dialogs_by_window: HashMap<WindowMode, ConfirmDialogRequest>,
+    pub(crate) canvas_generation_seq: u64,
+    pub(crate) pending_canvas_rpcs: HashMap<u64, PendingCanvasRpc>,
+    pub(crate) pending_presentation_rpcs: HashMap<u64, PendingPresentationRpc>,
     pub(crate) pending_defaults_apply_by_workspace: HashMap<String, PendingWorkspaceDefaultsApply>,
     pub(crate) in_flight_defaults_apply_by_rpc_id: HashMap<u64, (String, u64)>,
+    pub(crate) pending_task_artifact_rpcs: HashMap<u64, PendingTaskArtifactRpc>,
+    pub(crate) pending_task_questions_rpcs: HashMap<u64, PendingTaskQuestionsRpc>,
     pub(crate) pending_workspace_list_rpcs: HashMap<u64, (String, u64)>,
     pub(crate) workspace_list_refresh_queued: HashSet<String>,
     pub(crate) workspace_mutation_seq: u64,
     pub(crate) pending_removed_workspace_ids: HashSet<String>,
+    pub(crate) pending_task_feedback_rpcs: HashMap<u64, (String, String)>,
+    pub(crate) pending_task_create_rpc: Option<(u64, String)>,
     pub(crate) pending_agent_profile_upsert_rpc: Option<(u64, String)>,
     pub(crate) pending_mcp_upsert_rpc: Option<(u64, String)>,
     pub(crate) pending_section_create_by_rpc_id: HashMap<u64, PendingThreadSectionCreate>,
     pub(crate) pending_project_move_by_rpc_id: HashMap<u64, PendingThreadProjectMove>,
     pub(crate) pending_memory_upsert_rpc: Option<PendingMemoryEditorSave>,
+    /// At most one manual generation per workspace. A missing request ID means
+    /// the workspace has yet to finish connecting.
+    pub(crate) pending_memory_generation: HashMap<String, (String, Option<u64>)>,
     pub(crate) pending_advanced_memory_upsert_rpc: Option<PendingMemoryEditorSave>,
     pub(crate) active_file_preview_request_id: Option<String>,
     pub(crate) pending_hydrate_threads_by_rpc_id: HashMap<u64, String>,
@@ -2050,6 +2472,7 @@ pub struct AppState {
     pub rekeyed_gen: u64,
     pub last_reconciled_rekeyed_gen: u64,
     pub(crate) latest_creation_preflight_rpc_id: Option<u64>,
+    pub(crate) notified_task_input_ids: HashSet<String>,
     pub(crate) shared_dirty: bool,
     pub threads_rev: u64,
     pub workspaces_rev: u64,
@@ -2115,6 +2538,8 @@ impl Default for AppState {
             preview_ui: crate::views::preview::PreviewUiState::default(),
             toasts: Vec::new(),
             operations_by_key: HashMap::new(),
+            tasks: Vec::new(),
+            active_task: None,
             workflow_runs: Vec::new(),
             explorer_entries_by_dir: HashMap::new(),
             explorer_entries_by_workspace: HashMap::new(),
@@ -2149,6 +2574,9 @@ impl Default for AppState {
             scoped_memories: Vec::new(),
             advanced_memories: Vec::new(),
             archived_threads: Vec::new(),
+            backups: Vec::new(),
+            backup_delta: None,
+            last_backup_restore: None,
             usage_summary: None,
             usage_by_thread: HashMap::new(),
             runtime_diagnostics: None,
@@ -2161,6 +2589,7 @@ impl Default for AppState {
             commands_by_workspace: HashMap::new(),
             attachment_previews_by_key: HashMap::new(),
             image_bytes_by_request: HashMap::new(),
+            remote_access: RemoteAccessState::default(),
             updater: UpdaterState::default(),
             pending_rpc_meta: HashMap::new(),
             chat_ui: crate::views::chat::ChatUiState::default(),
@@ -2184,23 +2613,35 @@ impl Default for AppState {
             app_elapsed_secs: 0.0,
             live_clock_second: None,
             ui_scale: DEFAULT_UI_SCALE,
+            canvas_document: None,
+            pending_canvas_transition: None,
+            pending_canvas_prompt: None,
+            deferred_task_creation_draft: None,
+            canvas_discard_confirm: None,
             product_analytics: None,
-            persisted_task_creation_draft: TaskCreationDraftState::default(),
             pending_launchable_open_path: None,
             last_launchable_window: WindowMode::Main,
             pending_launchable_paths_by_window: HashMap::new(),
             pending_confirm_dialogs_by_window: HashMap::new(),
+            canvas_generation_seq: 1,
+            pending_canvas_rpcs: HashMap::new(),
+            pending_presentation_rpcs: HashMap::new(),
             pending_defaults_apply_by_workspace: HashMap::new(),
             in_flight_defaults_apply_by_rpc_id: HashMap::new(),
+            pending_task_artifact_rpcs: HashMap::new(),
+            pending_task_questions_rpcs: HashMap::new(),
             pending_workspace_list_rpcs: HashMap::new(),
             workspace_list_refresh_queued: HashSet::new(),
             workspace_mutation_seq: 0,
             pending_removed_workspace_ids: HashSet::new(),
+            pending_task_feedback_rpcs: HashMap::new(),
+            pending_task_create_rpc: None,
             pending_agent_profile_upsert_rpc: None,
             pending_mcp_upsert_rpc: None,
             pending_section_create_by_rpc_id: HashMap::new(),
             pending_project_move_by_rpc_id: HashMap::new(),
             pending_memory_upsert_rpc: None,
+            pending_memory_generation: HashMap::new(),
             pending_advanced_memory_upsert_rpc: None,
             active_file_preview_request_id: None,
             pending_hydrate_threads_by_rpc_id: HashMap::new(),
@@ -2215,6 +2656,7 @@ impl Default for AppState {
             rekeyed_gen: 0,
             last_reconciled_rekeyed_gen: 0,
             latest_creation_preflight_rpc_id: None,
+            notified_task_input_ids: HashSet::new(),
             shared_dirty: false,
             threads_rev: 0,
             workspaces_rev: 0,
@@ -2583,6 +3025,7 @@ impl AppState {
         ws.default_preferred_child_model_ref = source.default_preferred_child_model_ref.clone();
         ws.default_allowed_child_model_refs = source.default_allowed_child_model_refs.clone();
         ws.default_enable_mcp = source.default_enable_mcp;
+        ws.default_backups_enabled = source.default_backups_enabled;
         ws.provider_options = source.provider_options.clone();
         ws.user_name = source.user_name.clone();
         ws.user_profile = source.user_profile.clone();
@@ -3097,6 +3540,17 @@ impl AppState {
         }
     }
 
+    pub fn is_canvas_enabled(&self) -> bool {
+        self.feature_flags.get("canvas").copied().unwrap_or(false)
+    }
+
+    /// Mirrors Electron `isCanvasSupportedFile` minus spreadsheets/OOXML decks handled natively.
+    /// Returns true when `feature_flags["canvas"]` is enabled AND `path` is a Canvas-editable
+    /// markdown/text/code document (keeping spreadsheets/OOXML decks/PDF/images on native preview).
+    pub fn should_open_in_canvas(&self, path: &str) -> bool {
+        self.is_canvas_enabled() && crate::views::chat::is_canvas_document_path(path)
+    }
+
     pub fn is_workspace_ws_connected(&self, workspace_id: &str) -> bool {
         self.workspace_socket_by_id
             .get(workspace_id)
@@ -3114,6 +3568,24 @@ impl AppState {
                 && !out.iter().any(|existing| existing.id == run.id)
             {
                 out.push(run.clone());
+            }
+        }
+        out
+    }
+
+    pub fn workflow_runs_for_task(&self, task: &TaskRecordView) -> Vec<WorkflowRunView> {
+        let mut out: Vec<WorkflowRunView> = task.runs.clone();
+        let linked_sessions: HashSet<&str> =
+            task.threads.iter().map(|t| t.session_id.as_str()).collect();
+        for sid in &linked_sessions {
+            for run in self.workflow_runs_for_thread(sid) {
+                let ws_ok = run
+                    .workspace_id
+                    .as_deref()
+                    .is_none_or(|ws| ws == task.summary.workspace_id);
+                if ws_ok && !out.iter().any(|existing| existing.id == run.id) {
+                    out.push(run);
+                }
             }
         }
         out
@@ -3139,6 +3611,13 @@ impl AppState {
     }
 
     pub fn workflow_runs_for_active_context(&self) -> Vec<WorkflowRunView> {
+        if self.route().view == ViewId::Task {
+            return self
+                .active_task
+                .as_ref()
+                .map(|task| self.workflow_runs_for_task(task))
+                .unwrap_or_default();
+        }
         if let Some(tid) = self.nav.current().active_thread_id.as_deref() {
             return self.workflow_runs_for_thread(tid);
         }
@@ -3230,7 +3709,21 @@ impl AppState {
         {
             return true;
         }
-        false
+        self.has_unsaved_canvas_edits()
+    }
+
+    pub(crate) fn has_unsaved_canvas_edits(&self) -> bool {
+        if let Some(doc) = self.canvas_document.as_ref() {
+            let matches_session = self.chat_ui.canvas.synced_doc_identity.as_deref()
+                == Some(&format!(
+                    "session\0{}\0{}",
+                    doc.workspace_id, doc.document_id
+                ));
+            return doc.dirty()
+                || matches!(doc.status, CanvasDocumentStatus::Saving)
+                || (matches_session && self.chat_ui.canvas.source_edit.text != doc.draft_content);
+        }
+        self.chat_ui.canvas.is_dirty()
     }
 
     fn clamp_ui_scale(scale: f32) -> f32 {
@@ -3462,6 +3955,84 @@ impl AppState {
         }
     }
 
+    fn effective_canvas_revision_poll_secs(&self) -> f64 {
+        if self.services.ws_tx.is_some() {
+            CANVAS_LIVE_REVISION_POLL_SECS
+        } else {
+            CANVAS_REVISION_POLL_SECS
+        }
+    }
+
+    /// Relative delay in seconds until the next Canvas autosave or revision poll (`tx.wake_at`).
+    pub fn next_canvas_wake_delay_secs(&self) -> Option<f64> {
+        self.next_canvas_wake_at()
+            .map(|due| (due - self.now_secs).max(0.0))
+    }
+
+    /// Next wall-clock instant (`now_secs` units) when Canvas autosave or revision polling is due.
+    pub fn next_canvas_wake_at(&self) -> Option<f64> {
+        let doc = self.canvas_document.as_ref()?;
+        if !matches!(
+            doc.status,
+            CanvasDocumentStatus::Ready | CanvasDocumentStatus::SaveError { .. }
+        ) {
+            return None;
+        }
+        let mut next: Option<f64> = None;
+        if !doc.truncated
+            && doc.dirty()
+            && !matches!(doc.status, CanvasDocumentStatus::SaveError { .. })
+        {
+            let autosave_at =
+                doc.dirty_since_secs.unwrap_or(self.now_secs) + CANVAS_AUTOSAVE_DEBOUNCE_SECS;
+            next = Some(autosave_at);
+        }
+        if self.is_workspace_ws_connected(&doc.workspace_id) {
+            let poll_at = doc.last_poll_secs + self.effective_canvas_revision_poll_secs();
+            next = Some(match next {
+                Some(existing) => existing.min(poll_at),
+                None => poll_at,
+            });
+        }
+        next
+    }
+
+    /// Runs debounced Canvas autosave (`0.6s`) and revision polling (`1.5s` in tests, `15s` fallback
+    /// when live WebSocket push notifications are connected).
+    pub fn tick_canvas_timers(&mut self) -> bool {
+        let Some(doc) = self.canvas_document.as_ref() else {
+            return false;
+        };
+        let status_ready = matches!(doc.status, CanvasDocumentStatus::Ready);
+        let status_pollable = matches!(
+            doc.status,
+            CanvasDocumentStatus::Ready | CanvasDocumentStatus::SaveError { .. }
+        );
+        if !status_pollable {
+            return false;
+        }
+        let should_autosave = status_ready
+            && !doc.truncated
+            && doc.dirty()
+            && doc
+                .dirty_since_secs
+                .is_some_and(|since| self.now_secs >= since + CANVAS_AUTOSAVE_DEBOUNCE_SECS);
+        if should_autosave {
+            self.request_canvas_save();
+            return true;
+        }
+        let poll_ws_ready =
+            self.is_workspace_ws_connected(&doc.workspace_id) || self.services.ws_tx.is_none();
+        let poll_interval = self.effective_canvas_revision_poll_secs();
+        let should_poll = poll_ws_ready && (self.now_secs >= doc.last_poll_secs + poll_interval);
+        if should_poll {
+            // Only touches poll bookkeeping (`last_poll_secs`, `pending_canvas_rpcs`) that no view
+            // reads; the response arrives as a store event and repaints then if anything changed.
+            self.request_canvas_revision();
+        }
+        false
+    }
+
     pub(crate) fn sync_preview_ui(&mut self) {
         let preview_path = self.active_file_preview.as_ref().map(|p| p.path.as_str());
         let spreadsheet = self
@@ -3505,29 +4076,1081 @@ impl AppState {
         }
     }
 
+    fn open_presentation_preview(
+        &mut self,
+        workspace_id: String,
+        workspace_root: String,
+        resolved_path: String,
+    ) {
+        if self.canvas_document.as_ref().is_some_and(|d| !d.dirty()) {
+            self.close_canvas_document();
+        }
+        self.shell_ui.right_overlay_open = false;
+        self.context_sidebar.set_open(false);
+        self.sync_watched_explorer_scope();
+        let title = resolved_path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&resolved_path)
+            .to_string();
+        self.active_file_preview_request_id = None;
+        self.active_file_preview = Some(FilePreviewState {
+            workspace_id: workspace_id.clone(),
+            path: resolved_path.clone(),
+            title,
+            content: None,
+            is_binary: true,
+            is_markdown: false,
+            truncated: false,
+            error: None,
+            spreadsheet: None,
+            image: None,
+            presentation: Some(Box::new(
+                crate::views::preview::PresentationPreviewData::loading(),
+            )),
+        });
+        self.request_presentation_preview(workspace_id, workspace_root, resolved_path);
+    }
+
+    fn request_presentation_preview(
+        &mut self,
+        workspace_id: String,
+        workspace_root: String,
+        resolved_path: String,
+    ) {
+        if let Some(preview) = self.active_file_preview.as_mut()
+            && preview.workspace_id == workspace_id
+            && preview.path == resolved_path
+        {
+            preview.error = None;
+            preview.presentation = Some(Box::new(
+                crate::views::preview::PresentationPreviewData::loading(),
+            ));
+        }
+        self.sync_preview_ui();
+        let req_id = self.send_ws_request(
+            &workspace_id,
+            "cowork/workspace/presentation/preview",
+            json!({
+                "cwd": workspace_root,
+                "path": resolved_path,
+            }),
+            false,
+        );
+        self.pending_presentation_rpcs.clear();
+        self.pending_presentation_rpcs.insert(
+            req_id,
+            PendingPresentationRpc {
+                workspace_id,
+                path: resolved_path,
+            },
+        );
+    }
+
+    fn apply_presentation_preview_response(&mut self, request_id: u64, payload: &Value) {
+        let Some(pending) = self.pending_presentation_rpcs.remove(&request_id) else {
+            return;
+        };
+        let Some(preview) = self.active_file_preview.as_mut() else {
+            return;
+        };
+        if preview.workspace_id != pending.workspace_id
+            || preview.path != pending.path
+            || preview.presentation.is_none()
+        {
+            return;
+        }
+        let parsed = crate::views::preview::PresentationPreviewData::from_rpc_payload(payload);
+        preview.error = None;
+        preview.presentation = Some(Box::new(parsed));
+        self.sync_preview_ui();
+    }
+
+    fn apply_presentation_preview_error(&mut self, request_id: u64, err: &WsRpcError) {
+        let Some(pending) = self.pending_presentation_rpcs.remove(&request_id) else {
+            return;
+        };
+        let Some(preview) = self.active_file_preview.as_mut() else {
+            return;
+        };
+        if preview.workspace_id != pending.workspace_id
+            || preview.path != pending.path
+            || preview.presentation.is_none()
+        {
+            return;
+        }
+        let message = if err.message.trim().is_empty() {
+            "Failed to render PowerPoint deck."
+        } else {
+            err.message.as_str()
+        };
+        preview.error = None;
+        preview.presentation = Some(Box::new(
+            crate::views::preview::PresentationPreviewData::from_error("compile_error", message),
+        ));
+        self.sync_preview_ui();
+    }
+
+    fn open_canvas_document(&mut self, workspace_id: String, path: String) {
+        let resolved_path = self.resolve_workspace_fs_path(&workspace_id, &path);
+        self.request_canvas_transition(PendingCanvasTransition::OpenDocument {
+            workspace_id,
+            path: resolved_path,
+        });
+    }
+
+    fn open_canvas_document_now(&mut self, workspace_id: String, resolved_path: String) {
+        self.force_close_canvas_document();
+        self.pending_presentation_rpcs.clear();
+        self.active_file_preview_request_id = None;
+        self.active_file_preview = None;
+        self.sync_preview_ui();
+        self.context_sidebar.set_open(true);
+        self.sync_watched_explorer_scope();
+        self.canvas_generation_seq += 1;
+        let generation = self.canvas_generation_seq;
+        let document_id = self.next_tag("canvas");
+        self.canvas_document = Some(CanvasDocumentSession {
+            workspace_id: workspace_id.clone(),
+            document_id: document_id.clone(),
+            generation,
+            path: resolved_path.clone(),
+            disk_content: String::new(),
+            draft_content: String::new(),
+            edit_revision: 0,
+            last_saved_edit_revision: 0,
+            truncated: false,
+            revision: None,
+            status: CanvasDocumentStatus::Loading,
+            last_saved_at_secs: None,
+            dirty_since_secs: None,
+            last_poll_secs: self.now_secs,
+        });
+        let req_id = self.send_ws_request(
+            &workspace_id,
+            "cowork/workspace/document/open",
+            json!({
+                "path": resolved_path,
+                "documentId": document_id,
+                "generation": generation,
+            }),
+            false,
+        );
+        self.pending_canvas_rpcs.insert(
+            req_id,
+            PendingCanvasRpc {
+                document_id,
+                generation,
+                edit_revision: 0,
+                target_path: None,
+                submitted_content: None,
+                preserved_draft: None,
+            },
+        );
+    }
+
+    fn request_canvas_transition(&mut self, transition: PendingCanvasTransition) {
+        if let PendingCanvasTransition::OpenDocument {
+            ref workspace_id,
+            ref path,
+        } = transition
+            && let Some(doc) = self.canvas_document.as_ref()
+            && doc.workspace_id == *workspace_id
+            && self.workspace_paths_match(workspace_id, &doc.path, path)
+        {
+            self.pending_canvas_transition = None;
+            self.canvas_discard_confirm = None;
+            self.context_sidebar.set_open(true);
+            return;
+        }
+
+        let Some(doc) = self.canvas_document.as_ref() else {
+            self.complete_canvas_transition(transition);
+            return;
+        };
+
+        if doc.truncated || (!doc.dirty() && !matches!(doc.status, CanvasDocumentStatus::Saving)) {
+            self.complete_canvas_transition(transition);
+            return;
+        }
+
+        match doc.status {
+            CanvasDocumentStatus::Saving | CanvasDocumentStatus::Loading => {
+                // Save (or rename reopen carrying a draft) is already in flight; complete once flushed.
+                self.pending_canvas_transition = Some(transition);
+                self.canvas_discard_confirm = None;
+            }
+            CanvasDocumentStatus::Conflict { .. } | CanvasDocumentStatus::SaveError { .. } => {
+                // Previous save failed or conflicted; require explicit user confirmation before discarding edits.
+                self.pending_canvas_transition = None;
+                self.canvas_discard_confirm = Some(transition);
+            }
+            CanvasDocumentStatus::Ready => {
+                // Flush pending edits immediately before closing or opening another document.
+                self.pending_canvas_transition = Some(transition);
+                self.canvas_discard_confirm = None;
+                self.request_canvas_save();
+            }
+            CanvasDocumentStatus::LoadError { .. } => {
+                // A failed rename reopen can still hold the user's preserved unsaved draft.
+                // Never treat that recoverable draft as safe to discard silently.
+                self.pending_canvas_transition = None;
+                self.canvas_discard_confirm = Some(transition);
+            }
+        }
+    }
+
+    fn complete_canvas_transition(&mut self, transition: PendingCanvasTransition) {
+        self.pending_canvas_transition = None;
+        self.canvas_discard_confirm = None;
+        match transition {
+            PendingCanvasTransition::Close => self.force_close_canvas_document(),
+            PendingCanvasTransition::OpenDocument { workspace_id, path } => {
+                self.open_canvas_document_now(workspace_id, path);
+            }
+        }
+    }
+
+    /// Captures `prev`'s unsaved draft together with what it needs to detect, after a
+    /// replacement open, that the file changed underneath it. Call before dropping `prev`'s
+    /// pending RPCs.
+    fn preserve_canvas_draft(&self, prev: &CanvasDocumentSession) -> PreservedCanvasDraft {
+        let in_flight_saves = self
+            .pending_canvas_rpcs
+            .values()
+            .filter(|pending| {
+                pending.generation == prev.generation && pending.document_id == prev.document_id
+            })
+            .filter_map(|pending| pending.submitted_content.clone())
+            .collect();
+        let conflict_message = match &prev.status {
+            CanvasDocumentStatus::Conflict { message, .. } => Some(message.clone()),
+            _ => None,
+        };
+        PreservedCanvasDraft {
+            draft: prev.draft_content.clone(),
+            baseline: prev.disk_content.clone(),
+            in_flight_saves,
+            conflict_message,
+        }
+    }
+
+    fn reopen_canvas_document_after_rename(&mut self, new_path: String) {
+        let Some(prev) = self.canvas_document.take() else {
+            return;
+        };
+        let preserved_draft = prev.dirty().then(|| self.preserve_canvas_draft(&prev));
+        let preserved_edit_revision = if preserved_draft.is_some() {
+            prev.edit_revision.max(1)
+        } else {
+            0
+        };
+        let preserved_dirty_since = preserved_draft
+            .as_ref()
+            .and_then(|_| prev.dirty_since_secs.or(Some(self.now_secs)));
+
+        let _ = self.send_ws_request(
+            &prev.workspace_id,
+            "cowork/workspace/document/close",
+            json!({
+                "documentId": prev.document_id,
+                "generation": prev.generation,
+            }),
+            false,
+        );
+        self.pending_canvas_rpcs
+            .retain(|_, pending| pending.generation != prev.generation);
+
+        let resolved_path = self.resolve_workspace_fs_path(&prev.workspace_id, &new_path);
+        self.canvas_generation_seq += 1;
+        let generation = self.canvas_generation_seq;
+        let workspace_id = prev.workspace_id;
+        let document_id = prev.document_id;
+        self.canvas_document = Some(CanvasDocumentSession {
+            workspace_id: workspace_id.clone(),
+            document_id: document_id.clone(),
+            generation,
+            path: resolved_path.clone(),
+            disk_content: prev.disk_content,
+            draft_content: preserved_draft
+                .as_ref()
+                .map(|p| p.draft.clone())
+                .unwrap_or_default(),
+            edit_revision: preserved_edit_revision,
+            last_saved_edit_revision: 0,
+            truncated: false,
+            revision: None,
+            status: CanvasDocumentStatus::Loading,
+            last_saved_at_secs: prev.last_saved_at_secs,
+            dirty_since_secs: preserved_dirty_since,
+            last_poll_secs: self.now_secs,
+        });
+        let req_id = self.send_ws_request(
+            &workspace_id,
+            "cowork/workspace/document/open",
+            json!({
+                "path": resolved_path,
+                "documentId": document_id,
+                "generation": generation,
+            }),
+            false,
+        );
+        self.pending_canvas_rpcs.insert(
+            req_id,
+            PendingCanvasRpc {
+                document_id,
+                generation,
+                edit_revision: preserved_edit_revision,
+                target_path: None,
+                submitted_content: None,
+                preserved_draft,
+            },
+        );
+    }
+
+    fn reload_canvas_document(&mut self) {
+        self.pending_canvas_transition = None;
+        self.canvas_discard_confirm = None;
+        let Some(prev) = self.canvas_document.take() else {
+            return;
+        };
+        let preserve_failed_open_draft =
+            matches!(prev.status, CanvasDocumentStatus::LoadError { .. }) && prev.dirty();
+        let preserved_draft = preserve_failed_open_draft.then(|| self.preserve_canvas_draft(&prev));
+        let preserved_edit_revision = if preserved_draft.is_some() {
+            prev.edit_revision.max(1)
+        } else {
+            0
+        };
+        let preserved_dirty_since = preserved_draft
+            .as_ref()
+            .and_then(|_| prev.dirty_since_secs.or(Some(self.now_secs)));
+        let preserved_disk_content = preserve_failed_open_draft.then(|| prev.disk_content.clone());
+        let _ = self.send_ws_request(
+            &prev.workspace_id,
+            "cowork/workspace/document/close",
+            json!({
+                "documentId": prev.document_id,
+                "generation": prev.generation,
+            }),
+            false,
+        );
+        self.pending_canvas_rpcs
+            .retain(|_, pending| pending.generation != prev.generation);
+
+        self.canvas_generation_seq += 1;
+        let generation = self.canvas_generation_seq;
+        let workspace_id = prev.workspace_id;
+        let document_id = prev.document_id;
+        let path = prev.path;
+        self.canvas_document = Some(CanvasDocumentSession {
+            workspace_id: workspace_id.clone(),
+            document_id: document_id.clone(),
+            generation,
+            path: path.clone(),
+            disk_content: preserved_disk_content.unwrap_or_default(),
+            draft_content: preserved_draft
+                .as_ref()
+                .map(|p| p.draft.clone())
+                .unwrap_or_default(),
+            edit_revision: preserved_edit_revision,
+            last_saved_edit_revision: 0,
+            truncated: false,
+            revision: None,
+            status: CanvasDocumentStatus::Loading,
+            last_saved_at_secs: prev.last_saved_at_secs,
+            dirty_since_secs: preserved_dirty_since,
+            last_poll_secs: self.now_secs,
+        });
+        let req_id = self.send_ws_request(
+            &workspace_id,
+            "cowork/workspace/document/open",
+            json!({
+                "path": path,
+                "documentId": document_id,
+                "generation": generation,
+            }),
+            false,
+        );
+        self.pending_canvas_rpcs.insert(
+            req_id,
+            PendingCanvasRpc {
+                document_id,
+                generation,
+                edit_revision: preserved_edit_revision,
+                target_path: None,
+                submitted_content: None,
+                preserved_draft,
+            },
+        );
+    }
+
+    fn close_canvas_document(&mut self) {
+        self.request_canvas_transition(PendingCanvasTransition::Close);
+    }
+
+    fn force_close_canvas_document(&mut self) {
+        self.pending_canvas_transition = None;
+        self.pending_canvas_prompt = None;
+        self.canvas_discard_confirm = None;
+        self.chat_ui.canvas.clear();
+        let Some(prev) = self.canvas_document.take() else {
+            return;
+        };
+        self.pending_canvas_rpcs
+            .retain(|_, pending| pending.generation != prev.generation);
+        let _ = self.send_ws_request(
+            &prev.workspace_id,
+            "cowork/workspace/document/close",
+            json!({
+                "documentId": prev.document_id,
+                "generation": prev.generation,
+            }),
+            false,
+        );
+    }
+
+    /// Starts a Canvas edit request. The prompt only names the file path, so any unsaved
+    /// draft is saved first and the request goes out after that save succeeds; when the
+    /// draft cannot be saved the request is not sent and the prompt stays in the field.
+    fn submit_canvas_edit_request(&mut self, mut pending: PendingCanvasPrompt) {
+        if self.pending_canvas_prompt.is_some() {
+            return;
+        }
+        let Some(doc) = self.canvas_document.as_ref() else {
+            self.dispatch_canvas_edit_request(pending);
+            return;
+        };
+        pending.document_id = doc.document_id.clone();
+        pending.generation = doc.generation;
+        pending.required_edit_revision = doc.edit_revision;
+        let dirty = doc.dirty();
+        match &doc.status {
+            CanvasDocumentStatus::Conflict { .. } => {
+                self.chat_ui.canvas.local_error = Some(
+                    "This document changed on disk while it has unsaved edits. Resolve the conflict before asking for edits."
+                        .to_string(),
+                );
+            }
+            CanvasDocumentStatus::LoadError { .. } if dirty => {
+                self.chat_ui.canvas.local_error = Some(
+                    "Your edits are not saved yet. Reload or save the document before asking for edits."
+                        .to_string(),
+                );
+            }
+            CanvasDocumentStatus::Saving | CanvasDocumentStatus::Loading => {
+                // A save (or reopen carrying the draft) is in flight; send once it lands.
+                self.chat_ui.canvas.local_error = None;
+                self.pending_canvas_prompt = Some(pending);
+            }
+            CanvasDocumentStatus::Ready | CanvasDocumentStatus::SaveError { .. } if dirty => {
+                self.chat_ui.canvas.local_error = None;
+                self.pending_canvas_prompt = Some(pending);
+                self.request_canvas_save();
+            }
+            _ => self.dispatch_canvas_edit_request(pending),
+        }
+    }
+
+    /// Sends a waiting Canvas edit request once its draft revision is on disk.
+    fn resume_pending_canvas_prompt(&mut self) {
+        let Some(pending) = self.pending_canvas_prompt.as_ref() else {
+            return;
+        };
+        let Some(doc) = self.canvas_document.as_ref() else {
+            self.pending_canvas_prompt = None;
+            return;
+        };
+        if doc.document_id != pending.document_id || doc.generation != pending.generation {
+            self.pending_canvas_prompt = None;
+            return;
+        }
+        if !matches!(doc.status, CanvasDocumentStatus::Ready) {
+            return;
+        }
+        if doc.dirty() && doc.last_saved_edit_revision < pending.required_edit_revision {
+            self.request_canvas_save();
+            return;
+        }
+        if let Some(pending) = self.pending_canvas_prompt.take() {
+            self.dispatch_canvas_edit_request(pending);
+        }
+    }
+
+    /// Drops a waiting Canvas edit request after its save failed, keeping the prompt text.
+    fn fail_pending_canvas_prompt(&mut self) {
+        if self.pending_canvas_prompt.take().is_some() {
+            self.chat_ui.canvas.local_error = Some(
+                "The document could not be saved, so the edit request was not sent. Fix the save problem and send again."
+                    .to_string(),
+            );
+        }
+    }
+
+    fn dispatch_canvas_edit_request(&mut self, pending: PendingCanvasPrompt) {
+        if self.chat_ui.canvas.prompt_edit.text.trim() == pending.request {
+            self.chat_ui.canvas.prompt_edit.clear();
+        }
+        self.chat_ui.canvas.local_error = None;
+        self.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some(pending.thread_id),
+            text: pending.text,
+            busy_policy: pending.busy_policy,
+            attachments: Vec::new(),
+            references: pending.references,
+        }));
+    }
+
+    fn request_canvas_save(&mut self) {
+        let Some(doc) = self.canvas_document.as_mut() else {
+            return;
+        };
+        // A conflict is resolved by Reload or Save As, never by saving over the file: after a
+        // rename reopen the server session already holds the external revision and would
+        // accept the overwrite.
+        if doc.truncated
+            || matches!(
+                doc.status,
+                CanvasDocumentStatus::Loading
+                    | CanvasDocumentStatus::Saving
+                    | CanvasDocumentStatus::LoadError { .. }
+                    | CanvasDocumentStatus::Conflict { .. }
+            )
+        {
+            return;
+        }
+        let workspace_id = doc.workspace_id.clone();
+        let document_id = doc.document_id.clone();
+        let generation = doc.generation;
+        let edit_revision = doc.edit_revision;
+        let content = doc.draft_content.clone();
+        doc.status = CanvasDocumentStatus::Saving;
+        doc.dirty_since_secs = None;
+        let req_id = self.send_ws_request(
+            &workspace_id,
+            "cowork/workspace/document/save",
+            json!({
+                "documentId": document_id,
+                "generation": generation,
+                "editRevision": edit_revision,
+                "content": content,
+            }),
+            false,
+        );
+        self.pending_canvas_rpcs.insert(
+            req_id,
+            PendingCanvasRpc {
+                document_id,
+                generation,
+                edit_revision,
+                target_path: None,
+                submitted_content: Some(content),
+                preserved_draft: None,
+            },
+        );
+    }
+
+    fn request_canvas_save_as(&mut self, path: String) {
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(doc) = self.canvas_document.as_mut() else {
+            return;
+        };
+        if doc.truncated
+            || matches!(
+                doc.status,
+                CanvasDocumentStatus::Loading
+                    | CanvasDocumentStatus::Saving
+                    | CanvasDocumentStatus::LoadError { .. }
+            )
+        {
+            return;
+        }
+        let workspace_id = doc.workspace_id.clone();
+        let document_id = doc.document_id.clone();
+        let generation = doc.generation;
+        let edit_revision = doc.edit_revision;
+        let content = doc.draft_content.clone();
+        doc.status = CanvasDocumentStatus::Saving;
+        doc.dirty_since_secs = None;
+        let req_id = self.send_ws_request(
+            &workspace_id,
+            "cowork/workspace/document/saveAs",
+            json!({
+                "documentId": document_id,
+                "generation": generation,
+                "editRevision": edit_revision,
+                "content": content,
+                "path": trimmed,
+            }),
+            false,
+        );
+        self.pending_canvas_rpcs.insert(
+            req_id,
+            PendingCanvasRpc {
+                document_id,
+                generation,
+                edit_revision,
+                target_path: Some(trimmed),
+                submitted_content: Some(content),
+                preserved_draft: None,
+            },
+        );
+    }
+
+    fn request_canvas_revision(&mut self) {
+        let Some(doc) = self.canvas_document.as_mut() else {
+            return;
+        };
+        let workspace_id = doc.workspace_id.clone();
+        let document_id = doc.document_id.clone();
+        let generation = doc.generation;
+        let edit_revision = doc.edit_revision;
+        doc.last_poll_secs = self.now_secs;
+        let req_id = self.send_ws_request(
+            &workspace_id,
+            "cowork/workspace/document/revision",
+            json!({
+                "documentId": document_id,
+                "generation": generation,
+            }),
+            false,
+        );
+        self.pending_canvas_rpcs.insert(
+            req_id,
+            PendingCanvasRpc {
+                document_id,
+                generation,
+                edit_revision,
+                target_path: None,
+                submitted_content: None,
+                preserved_draft: None,
+            },
+        );
+    }
+
+    fn apply_canvas_rpc_response(
+        &mut self,
+        request_id: u64,
+        method: &str,
+        payload: &Value,
+    ) -> bool {
+        let pending = self.pending_canvas_rpcs.remove(&request_id);
+        let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let resp_doc = payload.get("document");
+        let resp_doc_id = payload
+            .get("documentId")
+            .or_else(|| resp_doc.and_then(|d| d.get("documentId")))
+            .and_then(Value::as_str);
+        let resp_gen = payload
+            .get("generation")
+            .or_else(|| resp_doc.and_then(|d| d.get("generation")))
+            .and_then(Value::as_u64);
+
+        let expected_gen = resp_gen.or_else(|| pending.as_ref().map(|p| p.generation));
+        let expected_doc_id = resp_doc_id
+            .map(str::to_string)
+            .or_else(|| pending.as_ref().map(|p| p.document_id.clone()));
+
+        let Some(active_doc) = self.canvas_document.as_ref() else {
+            return false;
+        };
+        if expected_gen != Some(active_doc.generation)
+            || expected_doc_id
+                .as_deref()
+                .is_some_and(|id| id != active_doc.document_id)
+        {
+            return false;
+        }
+
+        match method {
+            "cowork/workspace/document/open" => {
+                let Some(doc) = self.canvas_document.as_mut() else {
+                    return false;
+                };
+                if ok && let Some(snap) = resp_doc {
+                    let path = snap
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&doc.path)
+                        .to_string();
+                    let content = snap
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let truncated = snap
+                        .get("truncated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let revision = snap.get("revision").and_then(|r| {
+                        serde_json::from_value::<CanvasDocumentRevision>(r.clone()).ok()
+                    });
+                    doc.path = path;
+                    doc.truncated = truncated;
+                    doc.revision = revision.clone();
+                    doc.last_poll_secs = self.now_secs;
+                    let preserved = pending.and_then(|p| p.preserved_draft);
+                    if let Some(preserved) =
+                        preserved.as_ref().filter(|p| p.conflicts_with(&content))
+                    {
+                        // The file changed under the unsaved draft. Hold the same conflict state an
+                        // ordinary revision poll produces: keep the draft's baseline so it stays
+                        // dirty, stop autosave, and let the user Reload or Save As.
+                        doc.disk_content = preserved.baseline.clone();
+                        doc.draft_content = preserved.draft.clone();
+                        doc.dirty_since_secs = None;
+                        doc.status = CanvasDocumentStatus::Conflict {
+                            message: preserved.conflict_message.clone().unwrap_or_else(|| {
+                                "The file changed on disk while you have unsaved edits.".to_string()
+                            }),
+                            current_revision: revision,
+                        };
+                        if let Some(transition) = self.pending_canvas_transition.take() {
+                            self.canvas_discard_confirm = Some(transition);
+                        }
+                        self.fail_pending_canvas_prompt();
+                        return true;
+                    }
+                    doc.disk_content = content.clone();
+                    if let Some(preserved) = preserved {
+                        doc.draft_content = preserved.draft;
+                        if doc.dirty() {
+                            doc.dirty_since_secs = doc.dirty_since_secs.or(Some(self.now_secs));
+                        } else {
+                            doc.last_saved_edit_revision = doc.edit_revision;
+                            doc.dirty_since_secs = None;
+                        }
+                    } else {
+                        doc.draft_content = content;
+                        doc.last_saved_edit_revision = doc.edit_revision;
+                        doc.dirty_since_secs = None;
+                    }
+                    doc.status = CanvasDocumentStatus::Ready;
+                    let still_dirty = doc.dirty();
+                    if self.pending_canvas_transition.is_some() {
+                        if still_dirty {
+                            self.request_canvas_save();
+                        } else if let Some(transition) = self.pending_canvas_transition.take() {
+                            self.complete_canvas_transition(transition);
+                        }
+                    }
+                    self.resume_pending_canvas_prompt();
+                } else {
+                    let kind = payload
+                        .get("error")
+                        .and_then(|e| e.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let message = payload
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Unable to open document.")
+                        .to_string();
+                    let still_dirty = doc.dirty();
+                    doc.status = CanvasDocumentStatus::LoadError { kind, message };
+                    if let Some(transition) = self.pending_canvas_transition.take() {
+                        if still_dirty {
+                            self.canvas_discard_confirm = Some(transition);
+                        } else {
+                            self.complete_canvas_transition(transition);
+                        }
+                    }
+                    self.fail_pending_canvas_prompt();
+                }
+                true
+            }
+            "cowork/workspace/document/revision" => {
+                let (dirty, in_flight) = self
+                    .canvas_document
+                    .as_ref()
+                    .map(|d| {
+                        (
+                            d.dirty(),
+                            matches!(
+                                d.status,
+                                CanvasDocumentStatus::Loading | CanvasDocumentStatus::Saving
+                            ),
+                        )
+                    })
+                    .unwrap_or((false, true));
+                if ok {
+                    let new_rev = payload.get("revision").and_then(|r| {
+                        serde_json::from_value::<CanvasDocumentRevision>(r.clone()).ok()
+                    });
+                    let Some(new_rev) = new_rev else {
+                        return false;
+                    };
+                    if in_flight {
+                        return false;
+                    }
+                    let changed = self
+                        .canvas_document
+                        .as_ref()
+                        .is_some_and(|d| d.revision.as_ref() != Some(&new_rev));
+                    if !changed {
+                        return false;
+                    }
+                    if !dirty {
+                        self.reload_canvas_document();
+                    } else if let Some(doc) = self.canvas_document.as_mut() {
+                        doc.status = CanvasDocumentStatus::Conflict {
+                            message: "The file changed on disk while you have unsaved edits."
+                                .to_string(),
+                            current_revision: Some(new_rev),
+                        };
+                        doc.dirty_since_secs = None;
+                    }
+                    true
+                } else {
+                    let kind = payload
+                        .get("error")
+                        .and_then(|e| e.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if kind.as_deref() == Some("session_not_found") && !in_flight {
+                        if !dirty {
+                            self.reload_canvas_document();
+                        } else if let Some(doc) = self.canvas_document.as_mut() {
+                            let message = payload
+                                .get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("Document session expired on server.")
+                                .to_string();
+                            doc.status = CanvasDocumentStatus::SaveError { kind, message };
+                        }
+                        return true;
+                    }
+                    false
+                }
+            }
+            "cowork/workspace/document/save" | "cowork/workspace/document/saveAs" => {
+                let save_as = method.ends_with("/saveAs");
+                let saved_edit_rev = payload
+                    .get("editRevision")
+                    .and_then(Value::as_u64)
+                    .or_else(|| pending.as_ref().map(|p| p.edit_revision))
+                    .unwrap_or(0);
+                let saved_path = payload
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| pending.as_ref().and_then(|p| p.target_path.clone()));
+                if ok {
+                    let status_str = payload
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("saved");
+                    let new_rev = payload.get("revision").and_then(|r| {
+                        serde_json::from_value::<CanvasDocumentRevision>(r.clone()).ok()
+                    });
+                    let Some(doc) = self.canvas_document.as_mut() else {
+                        return false;
+                    };
+                    if status_str == "saved" {
+                        if let Some(p) = saved_path {
+                            doc.path = p;
+                        }
+                        if let Some(rev) = new_rev {
+                            doc.revision = Some(rev);
+                        }
+                        let is_latest_save = saved_edit_rev >= doc.last_saved_edit_revision;
+                        doc.last_saved_edit_revision =
+                            doc.last_saved_edit_revision.max(saved_edit_rev);
+                        doc.last_saved_at_secs = Some(self.now_secs);
+                        if is_latest_save {
+                            if let Some(saved_content) =
+                                pending.as_ref().and_then(|p| p.submitted_content.as_ref())
+                            {
+                                doc.disk_content = saved_content.clone();
+                            } else if doc.edit_revision <= saved_edit_rev {
+                                doc.disk_content = doc.draft_content.clone();
+                            }
+                        }
+                        if doc.dirty() {
+                            // Newer edits or an undo arrived while this save was in-flight; keep dirty and debounce again.
+                            doc.dirty_since_secs = Some(self.now_secs);
+                        } else {
+                            doc.dirty_since_secs = None;
+                        }
+                        doc.status = CanvasDocumentStatus::Ready;
+                    } else {
+                        doc.status = CanvasDocumentStatus::Ready;
+                        if doc.dirty() {
+                            doc.dirty_since_secs = Some(self.now_secs);
+                        } else {
+                            doc.dirty_since_secs = None;
+                        }
+                    }
+                    let save_as_refresh = if save_as {
+                        Some((doc.workspace_id.clone(), doc.path.clone()))
+                    } else {
+                        None
+                    };
+                    if let Some((ws_id, doc_path)) = save_as_refresh {
+                        let parent_raw = Path::new(&doc_path)
+                            .parent()
+                            .and_then(|p| p.to_str())
+                            .unwrap_or(".");
+                        let dir = self.normalize_explorer_path(&ws_id, parent_raw);
+                        self.dispatch(Action::Native(NativeAction::ListWorkspaceFiles {
+                            workspace_id: ws_id,
+                            dir,
+                        }));
+                    }
+                    if self.pending_canvas_transition.is_some() {
+                        let still_dirty = self
+                            .canvas_document
+                            .as_ref()
+                            .is_some_and(CanvasDocumentSession::dirty);
+                        if still_dirty {
+                            // Newer edits arrived while the flush save was in flight; flush again before transitioning.
+                            self.request_canvas_save();
+                        } else if let Some(transition) = self.pending_canvas_transition.take() {
+                            self.complete_canvas_transition(transition);
+                        }
+                    }
+                    self.resume_pending_canvas_prompt();
+                } else {
+                    let kind = payload
+                        .get("error")
+                        .and_then(|e| e.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let message = payload
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Failed to save document.")
+                        .to_string();
+                    let current_revision = payload.get("currentRevision").and_then(|r| {
+                        serde_json::from_value::<CanvasDocumentRevision>(r.clone()).ok()
+                    });
+                    if let Some(doc) = self.canvas_document.as_mut() {
+                        doc.dirty_since_secs = None;
+                        if kind.as_deref() == Some("conflict") {
+                            doc.status = CanvasDocumentStatus::Conflict {
+                                message,
+                                current_revision,
+                            };
+                        } else {
+                            doc.status = CanvasDocumentStatus::SaveError { kind, message };
+                        }
+                    }
+                    if let Some(transition) = self.pending_canvas_transition.take() {
+                        self.canvas_discard_confirm = Some(transition);
+                    }
+                    self.fail_pending_canvas_prompt();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_canvas_rpc_error(&mut self, request_id: u64, method: &str, err: &WsRpcError) {
+        let Some(pending) = self.pending_canvas_rpcs.remove(&request_id) else {
+            return;
+        };
+        let Some(doc) = self.canvas_document.as_mut() else {
+            return;
+        };
+        if doc.document_id != pending.document_id || doc.generation != pending.generation {
+            return;
+        }
+        if method.ends_with("/save") || method.ends_with("/saveAs") {
+            doc.dirty_since_secs = None;
+            doc.status = CanvasDocumentStatus::SaveError {
+                kind: None,
+                message: err.message.clone(),
+            };
+            if let Some(transition) = self.pending_canvas_transition.take() {
+                self.canvas_discard_confirm = Some(transition);
+            }
+            self.fail_pending_canvas_prompt();
+        } else if method.ends_with("/open") {
+            let still_dirty = doc.dirty();
+            if still_dirty {
+                doc.dirty_since_secs = doc.dirty_since_secs.or(Some(self.now_secs));
+            } else {
+                doc.dirty_since_secs = None;
+            }
+            doc.status = CanvasDocumentStatus::LoadError {
+                kind: None,
+                message: err.message.clone(),
+            };
+            if let Some(transition) = self.pending_canvas_transition.take() {
+                if still_dirty {
+                    self.canvas_discard_confirm = Some(transition);
+                } else {
+                    self.complete_canvas_transition(transition);
+                }
+            }
+            self.fail_pending_canvas_prompt();
+        }
+    }
+
     fn apply_workspace_file_changed(&mut self, workspace_id: &str, params: &Value) {
         let Some(changed_path) = params.get("path").and_then(Value::as_str) else {
             return;
         };
 
-        if let Some((preview_ws, preview_path)) = self
-            .active_file_preview
-            .as_ref()
-            .map(|p| (p.workspace_id.clone(), p.path.clone()))
+        if let Some((preview_ws, preview_path, is_pres)) =
+            self.active_file_preview.as_ref().map(|p| {
+                (
+                    p.workspace_id.clone(),
+                    p.path.clone(),
+                    p.presentation.is_some() || is_presentation_preview_path(&p.path),
+                )
+            })
             && preview_ws == workspace_id
             && self.workspace_paths_match(workspace_id, changed_path, &preview_path)
             && let Some(root) = self.workspace_path(workspace_id)
         {
-            let request_id = self.next_tag("preview");
-            self.active_file_preview_request_id = Some(request_id.clone());
-            self.send_native(NativeCommand::ReadFilePreview {
-                request_id,
-                workspace_id: workspace_id.to_string(),
-                workspace_root: root,
-                path: preview_path,
-            });
+            if is_pres {
+                self.request_presentation_preview(workspace_id.to_string(), root, preview_path);
+            } else {
+                let request_id = self.next_tag("preview");
+                self.active_file_preview_request_id = Some(request_id.clone());
+                self.send_native(NativeCommand::ReadFilePreview {
+                    request_id,
+                    workspace_id: workspace_id.to_string(),
+                    workspace_root: root,
+                    path: preview_path,
+                });
+            }
         }
+
+        let Some(doc) = self.canvas_document.as_ref() else {
+            return;
+        };
+        if doc.workspace_id != workspace_id
+            || matches!(
+                doc.status,
+                CanvasDocumentStatus::Loading | CanvasDocumentStatus::Saving
+            )
+        {
+            return;
+        }
+        if !self.workspace_paths_match(workspace_id, changed_path, &doc.path) {
+            return;
+        }
+        // Ignore our own save echoes when server broadcasts matching revision.
+        if let Some(version) = params
+            .get("version")
+            .and_then(|v| serde_json::from_value::<CanvasDocumentRevision>(v.clone()).ok())
+            && doc.revision.as_ref() == Some(&version)
+        {
+            return;
+        }
+        self.request_canvas_revision();
     }
+
     fn iso_timestamp_now(&self) -> String {
         let millis = self.wall_clock_ms();
         chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis)
@@ -4356,6 +5979,9 @@ impl AppState {
             }
         }
         self.tick_persist_timer();
+        if self.tick_canvas_timers() {
+            changed = true;
+        }
         if changed {
             self.shared_dirty = true;
         }
@@ -4385,10 +6011,10 @@ impl AppState {
                 if let Some(dark) = system_dark {
                     self.system_dark_override = Some(dark);
                 }
+                let persisted_task_creation_draft = persisted.task_creation_draft;
                 self.desktop_settings = persisted.settings;
                 self.onboarding = persisted.onboarding;
                 self.product_analytics = persisted.product_analytics;
-                self.persisted_task_creation_draft = persisted.task_creation_draft;
                 self.feature_flag_overrides = persisted.feature_flags;
                 self.feature_flags =
                     resolve_feature_flags(is_packaged, &self.feature_flag_overrides);
@@ -4530,6 +6156,16 @@ impl AppState {
                     }
                     None => false,
                 };
+                if !persisted_task_creation_draft.is_empty() {
+                    let target = persisted_task_creation_draft.workspace_id.as_str();
+                    if target.is_empty() || self.active_workspace_id.as_deref() == Some(target) {
+                        self.apply_task_creation_draft(&persisted_task_creation_draft);
+                    } else if self.workspaces.iter().any(|w| w.id == target) {
+                        // The draft belongs to another project: keep it (and keep saving it)
+                        // until that project is selected, instead of dropping it.
+                        self.deferred_task_creation_draft = Some(persisted_task_creation_draft);
+                    }
+                }
                 self.composer_drafts = restored_drafts;
                 let active_composer_key = self.composer_key();
                 if let Some(draft) = self.composer_drafts.get(&active_composer_key)
@@ -4660,6 +6296,25 @@ impl AppState {
                     Err(err) => {
                         self.report_composer_attachment_error(&key, err);
                     }
+                }
+            }
+            StoreEvent::ImportedWorkspacesLoaded(workspaces) => {
+                let ids: Vec<_> = workspaces.iter().map(|ws| ws.id.clone()).collect();
+                for workspace in workspaces {
+                    if !self.workspaces.iter().any(|w| w.id == workspace.id) {
+                        self.workspace_order.push(workspace.id.clone());
+                        self.workspaces.push(workspace);
+                    }
+                }
+                if !ids.is_empty() {
+                    self.bump_workspaces_rev();
+                }
+                // Apply the merged, persisted registry to the host before starting its sidecars.
+                if !ids.is_empty() && !self.scene_mode {
+                    self.persist_state();
+                }
+                for id in ids {
+                    conversation_import::refresh_threads(self, &id);
                 }
             }
             StoreEvent::WorkspaceAdded(workspace) => {
@@ -4796,6 +6451,10 @@ impl AppState {
                 message,
             } => {
                 self.pending_workspace_server_starts.remove(&workspace_id);
+                self.fail_pending_memory_generation(
+                    &workspace_id,
+                    "The workspace server stopped. Reconnect and try again.",
+                );
                 let rt = self
                     .workspace_runtime_by_id
                     .entry(workspace_id.clone())
@@ -4820,6 +6479,15 @@ impl AppState {
                 }
                 self.workspace_ws_epoch_by_id
                     .insert(workspace_id.clone(), epoch);
+                if matches!(
+                    state,
+                    WsConnectionState::Failed { .. } | WsConnectionState::Exhausted { .. }
+                ) {
+                    self.fail_pending_memory_generation(
+                        &workspace_id,
+                        "Could not connect to the workspace. Reconnect and try again.",
+                    );
+                }
                 if !matches!(state, WsConnectionState::Connected) {
                     self.subscribed_threads_by_workspace.remove(&workspace_id);
                     let stale_resume_ids: Vec<u64> = self
@@ -4832,6 +6500,25 @@ impl AppState {
                         .collect();
                     for id in stale_resume_ids {
                         self.pending_resume_threads_by_rpc_id.remove(&id);
+                    }
+                    let cleared_feedback_tasks: Vec<(String, String)> = self
+                        .pending_task_feedback_rpcs
+                        .iter()
+                        .filter(|(_, (ws_id, _))| ws_id == &workspace_id)
+                        .map(|(_, key)| key.clone())
+                        .collect();
+                    self.pending_task_feedback_rpcs
+                        .retain(|_, (ws_id, _)| ws_id != &workspace_id);
+                    for key in cleared_feedback_tasks {
+                        self.shell_ui.task_feedback_submitting_tasks.remove(&key);
+                    }
+                    if self
+                        .pending_task_create_rpc
+                        .as_ref()
+                        .is_some_and(|(_, ws_id)| ws_id == &workspace_id)
+                    {
+                        self.pending_task_create_rpc = None;
+                        self.shell_ui.task_create_submitting = false;
                     }
                     if self
                         .pending_agent_profile_upsert_rpc
@@ -4855,6 +6542,8 @@ impl AppState {
                             "Connection dropped while saving connector; please retry.".to_string(),
                         );
                     }
+                    self.pending_task_questions_rpcs
+                        .retain(|_, pending| pending.workspace_id != workspace_id);
                     self.pending_workspace_list_rpcs
                         .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                     self.workspace_list_refresh_queued.remove(&workspace_id);
@@ -4927,6 +6616,18 @@ impl AppState {
                 method,
                 result,
             } => {
+                if matches!(
+                    method.as_str(),
+                    conversation_import::LIST_SOURCES
+                        | conversation_import::PREVIEW
+                        | conversation_import::IMPORT
+                ) && !self
+                    .pending_rpc_meta
+                    .get(&request_id)
+                    .is_some_and(|meta| meta.workspace_id == workspace_id && meta.method == method)
+                {
+                    return false;
+                }
                 self.pending_rpc_meta.remove(&request_id);
                 return self.apply_ws_response(&workspace_id, request_id, &method, result);
             }
@@ -4982,6 +6683,12 @@ impl AppState {
                     return false;
                 }
                 self.updater = updater;
+            }
+            StoreEvent::RemoteAccessChanged(remote) => {
+                if self.remote_access == remote {
+                    return false;
+                }
+                self.remote_access = remote;
             }
             StoreEvent::TelemetryStatusChanged(status) => {
                 if self.telemetry_status.as_ref() == Some(&status) {
@@ -5066,6 +6773,19 @@ impl AppState {
                             let page = parts.next().map(SettingsPageId::from_route_segment);
                             self.dispatch(Action::Navigate(NavAction::OpenSettings(page)));
                         }
+                        Some("tasks") => {
+                            if self.feature_flags.get("tasks").copied().unwrap_or(false) {
+                                if let Some(task_id) = parts.next() {
+                                    self.dispatch(Action::Navigate(NavAction::OpenTask(
+                                        task_id.to_string(),
+                                    )));
+                                } else {
+                                    self.dispatch(Action::Navigate(NavAction::OpenView(
+                                        ViewId::Task,
+                                    )));
+                                }
+                            }
+                        }
                         Some("chat") | Some("new") => {
                             self.dispatch(Action::Navigate(NavAction::OpenNewChat {
                                 workspace_id: None,
@@ -5110,6 +6830,25 @@ impl AppState {
                 }
                 if renamed_preview {
                     self.sync_preview_ui();
+                }
+                let renamed_canvas_path = self.canvas_document.as_ref().and_then(|doc| {
+                    if doc.workspace_id != workspace_id {
+                        return None;
+                    }
+                    if doc.path == old_path || doc.path == norm_old {
+                        return Some(new_path.clone());
+                    }
+                    let doc_p = Path::new(&doc.path);
+                    if let Ok(rel) = doc_p.strip_prefix(Path::new(&old_path)) {
+                        return Some(Path::new(&new_path).join(rel).to_string_lossy().to_string());
+                    }
+                    if let Ok(rel) = doc_p.strip_prefix(Path::new(&norm_old)) {
+                        return Some(Path::new(&new_path).join(rel).to_string_lossy().to_string());
+                    }
+                    None
+                });
+                if let Some(next_path) = renamed_canvas_path {
+                    self.reopen_canvas_document_after_rename(next_path);
                 }
             }
             StoreEvent::WorkspaceEntryRenameFailed { error, .. } => {
@@ -5218,8 +6957,12 @@ impl AppState {
             Action::Navigate(nav) => self.reduce_nav(nav),
             Action::Shell(shell) => self.reduce_shell(shell),
             Action::Chat(chat) => self.reduce_chat(chat),
+            Action::Task(task) => self.reduce_task(task),
             Action::Settings(settings) => self.reduce_settings(settings),
             Action::Native(native) => self.reduce_native(native),
+        }
+        if self.deferred_task_creation_draft.is_some() {
+            self.restore_deferred_task_creation_draft();
         }
     }
 
@@ -5261,6 +7004,7 @@ impl AppState {
 
     fn reduce_nav(&mut self, action: NavAction) {
         let prev_tid = self.nav.current().active_thread_id.clone();
+        let prev_task_id = self.nav.current().active_task_id.clone();
         let prev_view = self.nav.current().view;
         let prev_settings_page = self.nav.current().settings_page.canonical();
         let prev_ws = self.active_workspace_id.clone();
@@ -5279,6 +7023,11 @@ impl AppState {
             NavAction::SelectWorkspace(id) => Some(id.clone()),
             NavAction::OpenThread(thread_id) => self.workspace_for_thread(thread_id),
             NavAction::OpenNewChat { workspace_id } => workspace_id.clone(),
+            NavAction::OpenTask(task_id) => self
+                .tasks
+                .iter()
+                .find(|task| task.id == *task_id)
+                .map(|task| task.workspace_id.clone()),
             _ => None,
         };
         if let Some(ws_id) = nav_target_ws {
@@ -5296,6 +7045,15 @@ impl AppState {
         // Use the ordinary chat navigation paths so hydration and draft switching also
         // run when the user reaches a conversation by selecting its project.
         let action = match action {
+            NavAction::OpenView(ViewId::Chat)
+                if self
+                    .active_thread()
+                    .is_some_and(|thread| thread.source_task_id.is_some()) =>
+            {
+                NavAction::OpenNewChat {
+                    workspace_id: prev_ws.clone(),
+                }
+            }
             NavAction::SelectWorkspace(id) if prev_view == ViewId::Chat => {
                 let preferred = self
                     .threads
@@ -5316,19 +7074,40 @@ impl AppState {
 
         match action {
             NavAction::OpenView(view) => {
-                self.nav.update(NavigationPatch {
-                    view: Some(view),
-                    ..Default::default()
-                });
-                if view == ViewId::Chat && self.nav.current().active_thread_id.is_none() {
+                if view == ViewId::Task {
+                    self.active_task = None;
+                    let old_key = self.composer_key();
+                    self.nav.update(NavigationPatch {
+                        view: Some(view),
+                        active_task_id: Some(None),
+                        active_thread_id: Some(None),
+                        ..Default::default()
+                    });
+                    self.sync_composer_edit_across_switch(&old_key, &self.composer_key());
+                    if let Some(ws_id) = self.active_workspace_id.clone() {
+                        self.send_task_ws(&ws_id, "task/list", json!({}));
+                    }
                     self.refresh_creation_preflight();
+                } else {
+                    self.nav.update(NavigationPatch {
+                        view: Some(view),
+                        ..Default::default()
+                    });
+                    if view == ViewId::Chat && self.nav.current().active_thread_id.is_none() {
+                        self.refresh_creation_preflight();
+                    }
                 }
             }
             NavAction::OpenThread(thread_id) => {
                 let old_key = self.composer_key();
-                if let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) {
+                let record = self.threads.iter().find(|t| t.id == thread_id);
+                let task_id = record.and_then(|t| t.source_task_id.clone());
+                if let Some(thread) = record {
                     self.active_workspace_id = Some(thread.effective_project_id().to_string());
                     self.sync_active_explorer_dir();
+                }
+                if task_id.is_some() {
+                    self.shell_ui.task_conversation_open = true;
                 }
                 if let Some(rt) = self.thread_runtime_by_id.get_mut(&thread_id) {
                     rt.unread = false;
@@ -5349,11 +7128,27 @@ impl AppState {
                         );
                     }
                 }
-                self.nav.update(NavigationPatch {
-                    view: Some(ViewId::Chat),
-                    active_thread_id: Some(Some(thread_id.clone())),
-                    ..Default::default()
-                });
+                if self.route().view == ViewId::Task
+                    && task_id.is_some()
+                    && self.route().active_task_id == task_id
+                    && self.route().active_thread_id.is_none()
+                {
+                    // Hydrating the initial conversation completes the existing task location.
+                    let mut snapshot = self.route().clone();
+                    snapshot.active_thread_id = Some(thread_id.clone());
+                    self.nav.replace_current(snapshot);
+                } else {
+                    self.nav.update(NavigationPatch {
+                        view: Some(if task_id.is_some() {
+                            ViewId::Task
+                        } else {
+                            ViewId::Chat
+                        }),
+                        active_task_id: Some(task_id),
+                        active_thread_id: Some(Some(thread_id.clone())),
+                        ..Default::default()
+                    });
+                }
                 let new_key = self.composer_key();
                 let draft_persisted = self.sync_composer_edit_across_switch(&old_key, &new_key);
                 let target_changed = self.nav.current().active_thread_id != prev_tid
@@ -5393,12 +7188,41 @@ impl AppState {
                 }
                 self.nav.update(NavigationPatch {
                     view: Some(ViewId::Chat),
+                    active_task_id: Some(None),
                     active_thread_id: Some(None),
                     ..Default::default()
                 });
                 let new_key = self.composer_key();
                 self.sync_composer_edit_across_switch(&old_key, &new_key);
                 self.refresh_creation_preflight();
+            }
+            NavAction::OpenTask(task_id) => {
+                let old_key = self.composer_key();
+                if let Some(summary) = self.tasks.iter().find(|task| task.id == task_id) {
+                    self.active_workspace_id = Some(summary.workspace_id.clone());
+                    self.sync_active_explorer_dir();
+                }
+                let selected = self
+                    .active_thread()
+                    .filter(|thread| thread.source_task_id.as_deref() == Some(task_id.as_str()))
+                    .map(|thread| thread.id.clone());
+                if self
+                    .active_task
+                    .as_ref()
+                    .is_some_and(|t| t.summary.id != task_id)
+                {
+                    self.active_task = None;
+                }
+                self.nav.update(NavigationPatch {
+                    view: Some(ViewId::Task),
+                    active_task_id: Some(Some(task_id.clone())),
+                    active_thread_id: Some(selected),
+                    ..Default::default()
+                });
+                self.sync_composer_edit_across_switch(&old_key, &self.composer_key());
+                if let Some(ws_id) = self.active_workspace_id.clone() {
+                    self.send_task_ws(&ws_id, "task/read", json!({ "taskId": task_id }));
+                }
             }
             NavAction::OpenSettings(page) => {
                 let canonical = page.map(SettingsPageId::canonical);
@@ -5418,6 +7242,12 @@ impl AppState {
                 } else if canonical == Some(SettingsPageId::ProfileMemory) {
                     self.sync_active_workspace_memories();
                     self.refresh_active_workspace_memories();
+                } else if canonical == Some(SettingsPageId::Backup) {
+                    self.refresh_active_workspace_backups();
+                } else if canonical == Some(SettingsPageId::RemoteAccess)
+                    && self.remote_access.running
+                {
+                    self.send_native(NativeCommand::RefreshRemoteAccessTrustedDevices);
                 }
             }
             NavAction::OpenSettingsIntent {
@@ -5443,9 +7273,26 @@ impl AppState {
                 } else if canonical == SettingsPageId::ProfileMemory {
                     self.sync_active_workspace_memories();
                     self.refresh_active_workspace_memories();
+                } else if canonical == SettingsPageId::Backup {
+                    self.refresh_active_workspace_backups();
+                } else if canonical == SettingsPageId::RemoteAccess && self.remote_access.running {
+                    self.send_native(NativeCommand::RefreshRemoteAccessTrustedDevices);
                 }
             }
             NavAction::SelectWorkspace(workspace_id) => {
+                if prev_view == ViewId::Task && prev_ws.as_ref() != Some(&workspace_id) {
+                    let old_key = self.composer_key();
+                    self.nav.update(NavigationPatch {
+                        active_task_id: Some(None),
+                        active_thread_id: Some(None),
+                        ..Default::default()
+                    });
+                    self.active_task = None;
+                    self.sync_composer_edit_across_switch(&old_key, &self.composer_key());
+                    if self.is_workspace_ws_connected(&workspace_id) {
+                        self.send_task_ws(&workspace_id, "task/list", json!({}));
+                    }
+                }
                 self.active_workspace_id = Some(workspace_id);
                 self.sync_active_explorer_dir();
                 self.refresh_creation_preflight();
@@ -5513,10 +7360,32 @@ impl AppState {
                 }
             }
         }
+        if restore_task
+            && self.route().view == ViewId::Task
+            && let Some(id) = self.route().active_task_id.clone()
+            && self
+                .active_task
+                .as_ref()
+                .is_none_or(|task| task.summary.id != id)
+            && let Some(workspace_id) = self
+                .tasks
+                .iter()
+                .find(|task| task.id == id)
+                .map(|task| task.workspace_id.clone())
+                .or_else(|| self.active_workspace_id.clone())
+        {
+            self.active_workspace_id = Some(workspace_id.clone());
+            self.sync_active_explorer_dir();
+            self.send_task_ws(&workspace_id, "task/read", json!({ "taskId": id }));
+        }
         if self.route().view == ViewId::Settings
             && self.route().settings_page.canonical() == SettingsPageId::Models
         {
             self.ensure_provider_management_workspace();
+        }
+        if self.settings_ui.conversation_import.is_some() && !conversation_import::is_current(self)
+        {
+            self.settings_ui.conversation_import = None;
         }
         if self.active_workspace_id != prev_ws {
             self.sync_active_workspace_mcp_servers();
@@ -5524,6 +7393,7 @@ impl AppState {
             self.sync_active_workspace_skills();
             self.sync_active_workspace_agent_profiles();
             self.sync_active_workspace_memories();
+            self.sync_active_workspace_backups();
             if let Some(ws_id) = self.active_workspace_id.clone() {
                 self.ensure_workspace_server_started(&ws_id);
                 if self.is_workspace_ws_connected(&ws_id) {
@@ -5553,6 +7423,11 @@ impl AppState {
                     {
                         self.refresh_active_workspace_agent_profiles();
                     }
+                    if self.route().view == ViewId::Settings
+                        && self.route().settings_page.canonical() == SettingsPageId::Backup
+                    {
+                        self.refresh_workspace_backups(&ws_id);
+                    }
                 }
             }
         }
@@ -5565,6 +7440,7 @@ impl AppState {
         // `poll_app` as a fallback for non-handler navigations).
         if self.nav.current().view != prev_view
             || self.nav.current().active_thread_id != prev_tid
+            || self.nav.current().active_task_id != prev_task_id
             || (self.nav.current().view == ViewId::Settings
                 && self.nav.current().settings_page.canonical() != prev_settings_page)
         {
@@ -5690,11 +7566,13 @@ impl AppState {
                 self.persist_state();
             }
             ShellAction::OpenFilePreview(preview) => {
+                self.pending_presentation_rpcs.clear();
                 self.active_file_preview_request_id = None;
-                self.active_file_preview = Some(preview);
+                self.active_file_preview = Some(*preview);
                 self.sync_preview_ui();
             }
             ShellAction::CloseFilePreview => {
+                self.pending_presentation_rpcs.clear();
                 self.active_file_preview_request_id = None;
                 self.active_file_preview = None;
                 self.sync_preview_ui();
@@ -6100,6 +7978,365 @@ impl AppState {
             self.dispatch(Action::Navigate(NavAction::OpenNewChat {
                 workspace_id: (!ws_id.is_empty()).then_some(ws_id),
             }));
+        }
+    }
+
+    fn send_task_ws(&mut self, workspace_id: &str, method: &str, mut params: Value) -> Option<u64> {
+        let cwd = self.workspace_path(workspace_id);
+        inject_cwd(&mut params, cwd);
+        Some(self.send_ws_request(workspace_id, method, params, false))
+    }
+
+    fn reduce_task(&mut self, action: TaskAction) {
+        match action {
+            TaskAction::ListTasks { workspace_id } => {
+                self.send_task_ws(&workspace_id, "task/list", json!({}));
+            }
+            TaskAction::ReadTask {
+                workspace_id,
+                task_id,
+            } => {
+                self.send_task_ws(&workspace_id, "task/read", json!({ "taskId": task_id }));
+            }
+            TaskAction::CreateTask {
+                workspace_id,
+                title,
+                objective,
+                context,
+                review_required,
+                provider,
+                model,
+                idempotency_key,
+                requirements,
+                work_items,
+            } => {
+                let mut params = Map::new();
+                let key = idempotency_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(200).collect::<String>())
+                    .unwrap_or_else(|| {
+                        if self.shell_ui.task_create_open {
+                            self.shell_ui
+                                .ensure_task_create_idempotency_key(&workspace_id)
+                        } else {
+                            uuid::Uuid::new_v4().to_string()
+                        }
+                    });
+                if self.shell_ui.task_create_open {
+                    self.shell_ui.task_create_idempotency_key =
+                        Some((workspace_id.clone(), key.clone()));
+                }
+                let title_val: String = {
+                    let t = title.trim();
+                    let raw = if t.is_empty() { "Untitled task" } else { t };
+                    raw.chars().take(160).collect()
+                };
+                let obj_val = {
+                    let o = objective.trim();
+                    if o.is_empty() { title_val.as_str() } else { o }
+                };
+                let ctx_val = context
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(obj_val);
+                let reqs_val = if requirements.is_empty() {
+                    vec![json!({
+                        "kind": "acceptance_criterion",
+                        "text": format!("Deliver: {obj_val}"),
+                        "permanence": "fixed",
+                    })]
+                } else {
+                    requirements
+                };
+                let work_items_val = if work_items.is_empty() {
+                    let wi_title: String = title_val.chars().take(200).collect();
+                    vec![json!({
+                        "key": "wi-1",
+                        "title": wi_title,
+                        "description": obj_val,
+                        "expectedOutputs": ["Primary task deliverable"],
+                    })]
+                } else {
+                    work_items
+                };
+
+                params.insert("idempotencyKey".to_string(), json!(key));
+                params.insert("title".to_string(), json!(title_val));
+                params.insert("objective".to_string(), json!(obj_val));
+                params.insert("context".to_string(), json!(ctx_val));
+                params.insert("requirements".to_string(), json!(reqs_val));
+                params.insert("workItems".to_string(), json!(work_items_val));
+                if let Some(r) = review_required {
+                    params.insert("reviewRequired".to_string(), json!(r));
+                }
+                if let Some(p) = provider.filter(|s| !s.trim().is_empty()) {
+                    params.insert("provider".to_string(), json!(p));
+                }
+                if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                    params.insert("model".to_string(), json!(m));
+                }
+                if let Some(req_id) =
+                    self.send_task_ws(&workspace_id, "task/create", Value::Object(params))
+                {
+                    self.pending_task_create_rpc = Some((req_id, workspace_id));
+                    self.shell_ui.task_create_submitting = true;
+                }
+            }
+            TaskAction::UpdateBrief {
+                workspace_id,
+                task_id,
+                expected_revision,
+                title,
+                objective,
+            } => {
+                let mut params = Map::new();
+                params.insert("taskId".to_string(), json!(task_id));
+                params.insert("expectedRevision".to_string(), json!(expected_revision));
+                if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                    params.insert("title".to_string(), json!(t));
+                }
+                if let Some(o) = objective.filter(|s| !s.trim().is_empty()) {
+                    params.insert("objective".to_string(), json!(o));
+                }
+                self.send_task_ws(&workspace_id, "task/updateBrief", Value::Object(params));
+            }
+            TaskAction::ResolveQuestions {
+                workspace_id,
+                task_id,
+                expected_revision,
+                answers,
+            } => {
+                let question_ids: Vec<String> =
+                    answers.iter().map(|a| a.question_id.clone()).collect();
+                let params = json!({
+                    "taskId": task_id,
+                    "expectedRevision": expected_revision,
+                    "answers": answers,
+                });
+                if let Some(req_id) =
+                    self.send_task_ws(&workspace_id, "task/questions/resolve", params)
+                {
+                    self.pending_task_questions_rpcs.insert(
+                        req_id,
+                        PendingTaskQuestionsRpc {
+                            workspace_id,
+                            task_id,
+                            question_ids,
+                        },
+                    );
+                }
+            }
+            TaskAction::ReadArtifact {
+                workspace_id,
+                task_id,
+                artifact_id,
+            } => {
+                if let Some(req_id) = self.send_task_ws(
+                    &workspace_id,
+                    "task/artifact/read",
+                    json!({ "taskId": task_id, "artifactId": artifact_id }),
+                ) {
+                    self.pending_task_artifact_rpcs.insert(
+                        req_id,
+                        PendingTaskArtifactRpc {
+                            workspace_id,
+                            task_id,
+                            artifact_id,
+                            version_id: None,
+                        },
+                    );
+                }
+            }
+            TaskAction::PreviewArtifactVersion {
+                workspace_id,
+                task_id,
+                artifact_id,
+                version_id,
+            } => {
+                let mut already_cached = false;
+                if let Some(active) = self.active_task.as_mut()
+                    && active.summary.workspace_id == workspace_id
+                    && active.summary.id == task_id
+                {
+                    active.selected_artifact_version_id = Some(version_id.clone());
+                    already_cached = active
+                        .artifact_previews_by_version_id
+                        .get(&version_id)
+                        .is_some_and(|p| p.get("kind").and_then(Value::as_str) != Some("error"));
+                    if !already_cached {
+                        active.artifact_previews_by_version_id.remove(&version_id);
+                    }
+                }
+                if !already_cached {
+                    self.request_artifact_version_preview(
+                        &workspace_id,
+                        &task_id,
+                        &artifact_id,
+                        &version_id,
+                    );
+                }
+            }
+            TaskAction::AcceptArtifactVersion {
+                workspace_id,
+                task_id,
+                artifact_id,
+                version_id,
+                expected_revision,
+            } => {
+                let mut params = Map::new();
+                params.insert("taskId".to_string(), json!(task_id));
+                params.insert("artifactId".to_string(), json!(artifact_id));
+                params.insert("expectedRevision".to_string(), json!(expected_revision));
+                if let Some(v) = version_id.filter(|s| !s.trim().is_empty()) {
+                    params.insert("versionId".to_string(), json!(v));
+                }
+                if let Some(req_id) = self.send_task_ws(
+                    &workspace_id,
+                    "task/artifact/version/accept",
+                    Value::Object(params),
+                ) {
+                    self.pending_task_artifact_rpcs.insert(
+                        req_id,
+                        PendingTaskArtifactRpc {
+                            workspace_id,
+                            task_id,
+                            artifact_id,
+                            version_id: None,
+                        },
+                    );
+                }
+            }
+            TaskAction::RestoreArtifactVersion {
+                workspace_id,
+                task_id,
+                artifact_id,
+                version_id,
+                expected_revision,
+                change_summary,
+            } => {
+                let mut params = Map::new();
+                params.insert("taskId".to_string(), json!(task_id));
+                params.insert("artifactId".to_string(), json!(artifact_id));
+                params.insert("versionId".to_string(), json!(version_id));
+                params.insert("expectedRevision".to_string(), json!(expected_revision));
+                if let Some(s) = change_summary.filter(|s| !s.trim().is_empty()) {
+                    params.insert("changeSummary".to_string(), json!(s));
+                }
+                if let Some(req_id) = self.send_task_ws(
+                    &workspace_id,
+                    "task/artifact/version/restore",
+                    Value::Object(params),
+                ) {
+                    self.pending_task_artifact_rpcs.insert(
+                        req_id,
+                        PendingTaskArtifactRpc {
+                            workspace_id,
+                            task_id,
+                            artifact_id,
+                            version_id: None,
+                        },
+                    );
+                }
+            }
+            TaskAction::CreateTaskThread {
+                workspace_id,
+                task_id,
+                expected_revision,
+                title,
+                work_item_id,
+                provider,
+                model,
+            } => {
+                let mut params = Map::new();
+                params.insert("taskId".to_string(), json!(task_id));
+                params.insert("expectedRevision".to_string(), json!(expected_revision));
+                params.insert("title".to_string(), json!(title));
+                if let Some(w) = work_item_id.filter(|s| !s.trim().is_empty()) {
+                    params.insert("workItemId".to_string(), json!(w));
+                }
+                if let Some(p) = provider.filter(|s| !s.trim().is_empty()) {
+                    params.insert("provider".to_string(), json!(p));
+                }
+                if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                    params.insert("model".to_string(), json!(m));
+                }
+                self.send_task_ws(&workspace_id, "task/thread/create", Value::Object(params));
+            }
+            TaskAction::AcceptTask {
+                workspace_id,
+                task_id,
+                expected_revision,
+            } => {
+                self.send_task_ws(
+                    &workspace_id,
+                    "task/accept",
+                    json!({ "taskId": task_id, "expectedRevision": expected_revision }),
+                );
+            }
+            TaskAction::RequestChanges {
+                workspace_id,
+                task_id,
+                expected_revision,
+                feedback,
+            } => {
+                if let Some(req_id) = self.send_task_ws(
+                    &workspace_id,
+                    "task/requestChanges",
+                    json!({
+                        "taskId": task_id,
+                        "expectedRevision": expected_revision,
+                        "feedback": feedback,
+                    }),
+                ) {
+                    self.pending_task_feedback_rpcs
+                        .insert(req_id, (workspace_id.clone(), task_id.clone()));
+                    self.shell_ui
+                        .task_feedback_submitting_tasks
+                        .insert((workspace_id, task_id));
+                }
+            }
+            TaskAction::CancelTask {
+                workspace_id,
+                task_id,
+                expected_revision,
+                reason,
+            } => {
+                let mut params = Map::new();
+                params.insert("taskId".to_string(), json!(task_id));
+                params.insert("expectedRevision".to_string(), json!(expected_revision));
+                if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
+                    params.insert("reason".to_string(), json!(r));
+                }
+                self.send_task_ws(&workspace_id, "task/cancel", Value::Object(params));
+            }
+            TaskAction::ReopenTask {
+                workspace_id,
+                task_id,
+                expected_revision,
+                reason,
+            } => {
+                let mut params = Map::new();
+                params.insert("taskId".to_string(), json!(task_id));
+                params.insert("expectedRevision".to_string(), json!(expected_revision));
+                if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
+                    params.insert("reason".to_string(), json!(r));
+                }
+                self.send_task_ws(&workspace_id, "task/reopen", Value::Object(params));
+            }
+            TaskAction::RetryTask {
+                workspace_id,
+                task_id,
+                expected_revision,
+            } => {
+                self.send_task_ws(
+                    &workspace_id,
+                    "task/retry",
+                    json!({ "taskId": task_id, "expectedRevision": expected_revision }),
+                );
+            }
         }
     }
 
@@ -6783,7 +9020,11 @@ impl AppState {
                     let Some(rt) = self.thread_runtime_by_id.get_mut(&thread_id) else {
                         return;
                     };
-                    if rt.streaming || rt.usage_hard_cap_reached || rt.read_only_notice.is_some() {
+                    if rt.streaming
+                        || rt.usage_hard_cap_reached
+                        || rt.source_task.is_some()
+                        || rt.read_only_notice.is_some()
+                    {
                         return;
                     }
                     rt.composer_submission
@@ -6956,6 +9197,90 @@ impl AppState {
                     &params,
                     false,
                 );
+            }
+            ChatAction::OpenCanvasDocument { workspace_id, path } => {
+                self.open_canvas_document(workspace_id, path);
+            }
+            ChatAction::ReloadCanvasDocument => {
+                self.reload_canvas_document();
+            }
+            ChatAction::UpdateCanvasDraft {
+                document_id,
+                generation,
+                content,
+            } => {
+                if let Some(ref mut doc) = self.canvas_document
+                    && doc.document_id == document_id
+                    && doc.generation == generation
+                    && !doc.truncated
+                    && doc.draft_content != content
+                {
+                    doc.draft_content = content;
+                    doc.edit_revision += 1;
+                    if doc.dirty() {
+                        if doc.dirty_since_secs.is_none() {
+                            doc.dirty_since_secs = Some(self.now_secs);
+                        }
+                    } else {
+                        doc.dirty_since_secs = None;
+                    }
+                    if matches!(doc.status, CanvasDocumentStatus::SaveError { .. }) {
+                        doc.status = CanvasDocumentStatus::Ready;
+                    }
+                    self.canvas_discard_confirm = None;
+                }
+            }
+            ChatAction::SaveCanvasDocument => {
+                self.request_canvas_save();
+            }
+            ChatAction::SaveCanvasDocumentAs { path } => {
+                self.request_canvas_save_as(path);
+            }
+            ChatAction::CloseCanvasDocument => {
+                self.close_canvas_document();
+            }
+            ChatAction::ConfirmDiscardCanvasTransition => {
+                if let Some(transition) = self
+                    .canvas_discard_confirm
+                    .take()
+                    .or_else(|| self.pending_canvas_transition.take())
+                {
+                    self.complete_canvas_transition(transition);
+                }
+            }
+            ChatAction::CancelCanvasTransition => {
+                self.canvas_discard_confirm = None;
+                self.pending_canvas_transition = None;
+            }
+            ChatAction::SubmitCanvasEditRequest {
+                thread_id,
+                request,
+                text,
+                busy_policy,
+                references,
+            } => {
+                self.submit_canvas_edit_request(PendingCanvasPrompt {
+                    document_id: String::new(),
+                    generation: 0,
+                    required_edit_revision: 0,
+                    thread_id,
+                    request,
+                    text,
+                    busy_policy,
+                    references,
+                });
+            }
+            ChatAction::SendCanvasEditPrompt { prompt } => {
+                if !prompt.trim().is_empty() {
+                    let tid = self.nav.current().active_thread_id.clone();
+                    self.submit_chat_message(
+                        tid,
+                        prompt,
+                        ThreadBusyPolicy::Steer,
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
             }
         }
     }
@@ -7293,7 +9618,25 @@ impl AppState {
     }
 
     fn resolve_creation_preflight_request(&self) -> Option<(String, CreationPreflightParams)> {
+        let cur = self.nav.current();
         let landing_key = self.landing_composer_key();
+        if cur.view == ViewId::Task && cur.active_task_id.is_none() {
+            let ws = self
+                .active_workspace()
+                .or_else(|| self.resolve_landing_target_workspace())?;
+            let draft = self.composer_drafts.get(&landing_key);
+            let resolved = self.resolve_submission_model(None, draft, Some(ws));
+            return Some((
+                ws.id.clone(),
+                CreationPreflightParams {
+                    kind: "task".to_string(),
+                    cwd: Some(ws.path.clone()),
+                    provider: resolved.as_ref().map(|(p, _)| p.clone()),
+                    model: resolved.as_ref().map(|(_, m)| m.clone()),
+                },
+            ));
+        }
+
         let draft = self.composer_drafts.get(&landing_key);
         if self.landing_workspace_id.as_deref() == Some(ONE_OFF_LANDING_SENTINEL) {
             let transport_ws = self
@@ -7346,7 +9689,9 @@ impl AppState {
 
     fn refresh_creation_preflight_if_creation_route(&mut self) {
         let cur = self.nav.current();
-        if cur.view == ViewId::Chat && cur.active_thread_id.is_none() {
+        if (cur.view == ViewId::Chat && cur.active_thread_id.is_none())
+            || (cur.view == ViewId::Task && cur.active_task_id.is_none())
+        {
             self.refresh_creation_preflight();
         }
     }
@@ -9088,6 +11433,36 @@ impl AppState {
                     false,
                 );
             }
+            SettingsAction::RefreshSkillImprovementStatus { workspace_id } => {
+                let cwd = self.workspace_path(&workspace_id);
+                let _ = self.send_ws_request(
+                    &workspace_id,
+                    "cowork/skills/improvement/status",
+                    json!({ "cwd": cwd }),
+                    true,
+                );
+            }
+            SettingsAction::RunSkillImprovement { workspace_id } => {
+                let cwd = self.workspace_path(&workspace_id);
+                let _ = self.send_ws_request(
+                    &workspace_id,
+                    "cowork/skills/improvement/run",
+                    json!({ "cwd": cwd }),
+                    false,
+                );
+            }
+            SettingsAction::RestoreSkillImprovement {
+                workspace_id,
+                skill_name,
+            } => {
+                let cwd = self.workspace_path(&workspace_id);
+                let _ = self.send_ws_request(
+                    &workspace_id,
+                    "cowork/skills/improvement/restore",
+                    json!({ "cwd": cwd, "skillName": skill_name }),
+                    false,
+                );
+            }
             SettingsAction::RefreshPluginsAndSkills { workspace_id } => {
                 let cwd = self.workspace_path(&workspace_id);
                 let c = json!({ "cwd": cwd });
@@ -9380,11 +11755,16 @@ impl AppState {
                 self.settings_mutation_error = None;
             }
             SettingsAction::SetFeatureFlag { flag_id, enabled } => {
-                if self.is_packaged {
+                if (self.is_packaged && !is_desktop_preference(&flag_id))
+                    || desktop_feature_env_override(&flag_id).is_some()
+                    || (!enabled && flag_id == "canvas" && self.has_unsaved_canvas_edits())
+                    || (!enabled && flag_id == "remoteAccess" && self.remote_access.running)
+                {
                     return;
                 }
                 self.feature_flag_overrides.insert(flag_id, enabled);
-                self.feature_flags = resolve_feature_flags(false, &self.feature_flag_overrides);
+                self.feature_flags =
+                    resolve_feature_flags(self.is_packaged, &self.feature_flag_overrides);
                 self.bump_settings_rev();
                 self.persist_state();
             }
@@ -9427,6 +11807,137 @@ impl AppState {
                     offset: None,
                 };
                 let _ = self.send_ws_typed(&workspace_id, "thread/list", &params, true);
+            }
+            SettingsAction::ListBackups { workspace_id } => {
+                self.refresh_workspace_backups(&workspace_id);
+            }
+            SettingsAction::CreateBackup {
+                workspace_id,
+                target_session_id,
+            } => {
+                let cwd = self.workspace_path(&workspace_id);
+                let _ = self.send_ws_request(
+                    &workspace_id,
+                    "cowork/backups/workspace/checkpoint",
+                    json!({ "cwd": cwd, "targetSessionId": target_session_id }),
+                    false,
+                );
+            }
+            SettingsAction::InspectBackup {
+                workspace_id,
+                target_session_id,
+                checkpoint_id,
+            } => {
+                let cwd = self.workspace_path(&workspace_id);
+                let _ = self.send_ws_request(
+                    &workspace_id,
+                    "cowork/backups/workspace/delta/read",
+                    json!({ "cwd": cwd, "targetSessionId": target_session_id, "checkpointId": checkpoint_id }),
+                    true,
+                );
+            }
+            SettingsAction::DeleteBackup {
+                workspace_id,
+                target_session_id,
+                checkpoint_id,
+            } => {
+                let cwd = self.workspace_path(&workspace_id);
+                let _ = self.send_ws_request(
+                    &workspace_id,
+                    "cowork/backups/workspace/deleteCheckpoint",
+                    json!({ "cwd": cwd, "targetSessionId": target_session_id, "checkpointId": checkpoint_id }),
+                    false,
+                );
+            }
+            SettingsAction::DeleteBackupEntry {
+                workspace_id,
+                target_session_id,
+            } => {
+                let cwd = self.workspace_path(&workspace_id);
+                let _ = self.send_ws_request(
+                    &workspace_id,
+                    "cowork/backups/workspace/deleteEntry",
+                    json!({ "cwd": cwd, "targetSessionId": target_session_id }),
+                    false,
+                );
+            }
+            SettingsAction::RestoreBackup {
+                workspace_id,
+                backup_id,
+            } => {
+                let (target_session_id, checkpoint_id) = match backup_id.split_once("::") {
+                    Some((sid, cp)) => (sid.to_string(), Some(cp.to_string())),
+                    None => (backup_id, None),
+                };
+                self.dispatch(Action::Settings(SettingsAction::RestoreBackupCheckpoint {
+                    workspace_id,
+                    target_session_id,
+                    checkpoint_id,
+                }));
+            }
+            SettingsAction::RestoreBackupCheckpoint {
+                workspace_id,
+                target_session_id,
+                checkpoint_id,
+            } => {
+                let cwd = self.workspace_path(&workspace_id);
+                let mut params = Map::new();
+                params.insert("cwd".to_string(), json!(cwd));
+                params.insert("targetSessionId".to_string(), json!(target_session_id));
+                if let Some(cp) = checkpoint_id.filter(|s| !s.is_empty()) {
+                    params.insert("checkpointId".to_string(), json!(cp));
+                }
+                let _ = self.send_ws_request(
+                    &workspace_id,
+                    "cowork/backups/workspace/restore",
+                    Value::Object(params),
+                    false,
+                );
+            }
+            SettingsAction::PreviewConversationImport => conversation_import::scan(self),
+            SettingsAction::ExecuteConversationImport => conversation_import::submit(self),
+            SettingsAction::SetRemoteAccessEnabled(enabled) => {
+                self.send_native(NativeCommand::SetRemoteAccessEnabled(enabled));
+            }
+            SettingsAction::RotateRemoteAccessSession => {
+                self.send_native(NativeCommand::RotateRemoteAccessSession);
+            }
+            SettingsAction::RefreshRemoteAccess => {
+                self.send_native(NativeCommand::RefreshRemoteAccessTrustedDevices);
+            }
+            SettingsAction::SetTrustedPhonePermission {
+                phone_id,
+                key,
+                enabled,
+            } => {
+                if let Some(p) = self
+                    .remote_access
+                    .trusted_phones
+                    .iter_mut()
+                    .find(|p| p.id == phone_id)
+                {
+                    p.permissions =
+                        crate::views::settings::remote_access::update_phone_permission_string(
+                            &p.permissions,
+                            &key,
+                            enabled,
+                        );
+                }
+                self.send_native(NativeCommand::SetTrustedPhonePermission {
+                    phone_id,
+                    key,
+                    enabled,
+                });
+            }
+            SettingsAction::ForgetTrustedPhone { phone_id } => {
+                self.remote_access
+                    .trusted_phones
+                    .retain(|p| p.id != phone_id);
+                self.send_native(NativeCommand::ForgetTrustedPhone(phone_id));
+            }
+            SettingsAction::RevokeAllTrustedPhones => {
+                self.remote_access.trusted_phones.clear();
+                self.send_native(NativeCommand::RevokeAllTrustedPhones);
             }
             SettingsAction::UpdatePrivacyTelemetry(privacy) => {
                 self.desktop_settings.privacy_telemetry = privacy;
@@ -9553,6 +12064,7 @@ impl AppState {
                 self.sync_active_workspace_skills();
                 self.sync_active_workspace_agent_profiles();
                 self.sync_active_workspace_memories();
+                self.sync_active_workspace_backups();
                 self.sync_active_explorer_dir();
                 self.persist_state();
                 self.send_native(NativeCommand::StartWorkspaceServer {
@@ -9583,6 +12095,17 @@ impl AppState {
                         push_unique_id(&mut removed_thread_ids, &t.id);
                     }
                 }
+                let mut removed_task_ids: Vec<String> = Vec::new();
+                for task in &self.tasks {
+                    if task.workspace_id == workspace_id {
+                        push_unique_id(&mut removed_task_ids, &task.id);
+                    }
+                }
+                if let Some(active_task) = &self.active_task
+                    && active_task.summary.workspace_id == workspace_id
+                {
+                    push_unique_id(&mut removed_task_ids, &active_task.summary.id);
+                }
 
                 let before_len = self.workspaces.len();
                 self.workspaces.retain(|w| w.id != workspace_id);
@@ -9600,6 +12123,14 @@ impl AppState {
                 self.bump_threads_rev();
                 self.archived_threads
                     .retain(|t| t.workspace_id != workspace_id);
+                self.tasks.retain(|t| t.workspace_id != workspace_id);
+                if self
+                    .active_task
+                    .as_ref()
+                    .is_some_and(|t| t.summary.workspace_id == workspace_id)
+                {
+                    self.active_task = None;
+                }
                 self.workflow_runs.retain(|run| {
                     run.workspace_id.as_deref() != Some(workspace_id.as_str())
                         && run
@@ -9608,6 +12139,7 @@ impl AppState {
                             .is_none_or(|sid| !removed_thread_ids.iter().any(|id| id == sid))
                 });
                 self.workspace_runtime_by_id.remove(&workspace_id);
+                self.pending_memory_generation.remove(&workspace_id);
                 self.workspace_socket_by_id.remove(&workspace_id);
                 self.pending_workspace_server_starts.remove(&workspace_id);
                 self.subscribed_threads_by_workspace.remove(&workspace_id);
@@ -9616,6 +12148,36 @@ impl AppState {
                     .remove(&workspace_id);
                 self.in_flight_defaults_apply_by_rpc_id
                     .retain(|_, (ws_id, _)| ws_id != &workspace_id);
+                self.pending_task_artifact_rpcs
+                    .retain(|_, pending| pending.workspace_id != workspace_id);
+                self.pending_task_questions_rpcs
+                    .retain(|_, pending| pending.workspace_id != workspace_id);
+                self.shell_ui
+                    .task_question_answers
+                    .retain(|(tid, _), _| !removed_task_ids.iter().any(|id| id == tid));
+                self.shell_ui
+                    .task_question_reply_edits
+                    .retain(|(tid, _), _| !removed_task_ids.iter().any(|id| id == tid));
+                self.pending_task_feedback_rpcs
+                    .retain(|_, (ws_id, _)| ws_id != &workspace_id);
+                self.shell_ui
+                    .prune_task_feedback_for_workspace(&workspace_id);
+                if self
+                    .pending_task_create_rpc
+                    .as_ref()
+                    .is_some_and(|(_, ws_id)| ws_id == &workspace_id)
+                {
+                    self.pending_task_create_rpc = None;
+                    self.shell_ui.task_create_submitting = false;
+                }
+                if self
+                    .shell_ui
+                    .task_create_idempotency_key
+                    .as_ref()
+                    .is_some_and(|(ws_id, _)| ws_id == &workspace_id)
+                {
+                    self.shell_ui.task_create_idempotency_key = None;
+                }
                 for id in &removed_thread_ids {
                     self.thread_runtime_by_id.remove(id);
                     self.composer_drafts.remove(id);
@@ -9685,6 +12247,7 @@ impl AppState {
                     self.persisted_active_thread_id = None;
                 }
                 self.nav.clear_thread_ids(&removed_thread_ids);
+                self.nav.clear_task_ids(&removed_task_ids);
                 let new_composer_key = self.composer_key();
                 if old_composer_key == removed_landing_key
                     || removed_thread_ids.iter().any(|id| id == &old_composer_key)
@@ -9730,6 +12293,14 @@ impl AppState {
                 self.sync_active_workspace_skills();
                 self.sync_active_workspace_agent_profiles();
                 self.sync_active_workspace_memories();
+                self.sync_active_workspace_backups();
+                if self
+                    .canvas_document
+                    .as_ref()
+                    .is_some_and(|d| d.workspace_id == workspace_id)
+                {
+                    self.force_close_canvas_document();
+                }
                 self.sync_active_explorer_dir();
                 self.persist_state();
                 self.send_native(NativeCommand::StopWorkspaceServer {
@@ -9786,17 +12357,27 @@ impl AppState {
             NativeAction::LoadFilePreview { workspace_id, path } => {
                 if let Some(root) = self.workspace_path(&workspace_id) {
                     let resolved_path = self.resolve_workspace_fs_path(&workspace_id, &path);
-                    self.shell_ui.right_overlay_open = false;
-                    self.context_sidebar.set_open(false);
-                    self.sync_watched_explorer_scope();
-                    let request_id = self.next_tag("preview");
-                    self.active_file_preview_request_id = Some(request_id.clone());
-                    self.send_native(NativeCommand::ReadFilePreview {
-                        request_id,
-                        workspace_id,
-                        workspace_root: root,
-                        path: resolved_path,
-                    });
+                    if self.should_open_in_canvas(&resolved_path) {
+                        self.open_canvas_document(workspace_id, resolved_path);
+                    } else if is_presentation_preview_path(&resolved_path) {
+                        self.open_presentation_preview(workspace_id, root, resolved_path);
+                    } else {
+                        self.pending_presentation_rpcs.clear();
+                        if self.canvas_document.as_ref().is_some_and(|d| !d.dirty()) {
+                            self.close_canvas_document();
+                        }
+                        self.shell_ui.right_overlay_open = false;
+                        self.context_sidebar.set_open(false);
+                        self.sync_watched_explorer_scope();
+                        let request_id = self.next_tag("preview");
+                        self.active_file_preview_request_id = Some(request_id.clone());
+                        self.send_native(NativeCommand::ReadFilePreview {
+                            request_id,
+                            workspace_id,
+                            workspace_root: root,
+                            path: resolved_path,
+                        });
+                    }
                 }
             }
             NativeAction::FetchImageBytes { request_id, url } => {
@@ -9818,6 +12399,20 @@ impl AppState {
                 self.send_native(NativeCommand::OpenInDefaultApp {
                     path: resolved,
                     confirmed: false,
+                });
+            }
+            NativeAction::OpenArtifactPreview {
+                version_id,
+                filename,
+                mime_type,
+                data_url,
+            } => {
+                self.last_launchable_window = self.window_mode;
+                self.send_native(NativeCommand::OpenArtifactPreview {
+                    version_id,
+                    filename,
+                    mime_type,
+                    data_url,
                 });
             }
             NativeAction::TrashPath(path) => {
@@ -9870,6 +12465,8 @@ impl AppState {
         }
         self.in_flight_defaults_apply_by_rpc_id
             .retain(|_, (ws_id, _)| ws_id != workspace_id);
+        self.pending_task_artifact_rpcs
+            .retain(|_, pending| pending.workspace_id != workspace_id);
         self.pending_workspace_list_rpcs
             .retain(|_, (ws_id, _)| ws_id != workspace_id);
         self.workspace_list_refresh_queued.remove(workspace_id);
@@ -9884,6 +12481,8 @@ impl AppState {
 
         let cwd = self.workspace_path(workspace_id);
         self.flush_pending_workspace_defaults(workspace_id, true);
+        self.refresh_visible_backups_for(workspace_id);
+        self.flush_memory_generation(workspace_id);
         self.flush_pending_expired_archived_deletes(workspace_id);
         let list_params = ThreadListParams {
             cwd: cwd.clone(),
@@ -9894,6 +12493,11 @@ impl AppState {
         let _ = self.send_ws_typed(workspace_id, "thread/list", &list_params, true);
         self.request_workspace_list_refresh(workspace_id);
 
+        if self.route().view == ViewId::Task
+            && self.active_workspace_id.as_deref() == Some(workspace_id)
+        {
+            self.send_task_ws(workspace_id, "task/list", json!({}));
+        }
         self.refresh_creation_preflight();
         if self.latest_creation_preflight_rpc_id.is_none()
             && self.workspaces.iter().all(|w| w.id != workspace_id)
@@ -10179,6 +12783,86 @@ impl AppState {
                         obj.insert("type".to_string(), json!(event_type));
                     }
                     self.reduce_cowork_event(workspace_id, &normalized, now_ms);
+                }
+            }
+            "task/created" | "task/updated" => {
+                let task_val = params.get("task").unwrap_or(&params);
+                self.apply_task_record_update(workspace_id, task_val);
+            }
+            "task/activity" => {
+                if let (Some(task_id), Some(activity)) = (
+                    params.get("taskId").and_then(Value::as_str),
+                    params.get("activity").cloned(),
+                ) {
+                    if let Some(active) = self
+                        .active_task
+                        .as_mut()
+                        .filter(|t| t.summary.id == task_id)
+                    {
+                        let dup = activity
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|aid| {
+                                active
+                                    .activity
+                                    .iter()
+                                    .any(|a| a.get("id").and_then(Value::as_str) == Some(aid))
+                            });
+                        if !dup {
+                            active.activity.insert(0, activity.clone());
+                        }
+                    }
+
+                    // Notify the user when any task requests blocking input, regardless of whether
+                    // that task is currently open in the main view.
+                    if activity.get("kind").and_then(Value::as_str) == Some("input_requested") {
+                        let summary = self
+                            .active_task
+                            .as_ref()
+                            .filter(|t| t.summary.id == task_id)
+                            .map(|t| &t.summary)
+                            .or_else(|| self.tasks.iter().find(|t| t.id == task_id));
+                        let has_blocking = summary.is_none_or(|s| s.blocking_question_count > 0);
+                        let activity_id = activity
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let dedup_key = activity_id.map(|aid| format!("task-input:{aid}"));
+                        let already_notified = dedup_key
+                            .as_ref()
+                            .is_some_and(|key| self.notified_task_input_ids.contains(key));
+                        if has_blocking && !already_notified {
+                            if let Some(key) = dedup_key.clone() {
+                                self.notified_task_input_ids.insert(key);
+                            }
+                            let task_title = summary
+                                .map(|s| s.title.trim())
+                                .filter(|title| !title.is_empty())
+                                .unwrap_or("Task");
+                            let title = format!("{task_title} needs input");
+                            let body = activity
+                                .get("summary")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .unwrap_or("A task is waiting for your input.")
+                                .to_string();
+                            self.toasts.push(NotificationRecord {
+                                key: dedup_key
+                                    .unwrap_or_else(|| format!("task-input:{task_id}:{now_ms}")),
+                                title: title.clone(),
+                                description: Some(body.clone()),
+                                tone: NotificationTone::Info,
+                                created_at_secs: (now_ms.max(0) as u64) / 1000,
+                                link: None,
+                            });
+                            self.send_native(NativeCommand::ShowDesktopNotification {
+                                title,
+                                body,
+                            });
+                        }
+                    }
                 }
             }
             "cowork/workspace/fileChanged" => {
@@ -11314,6 +13998,16 @@ impl AppState {
             "session_config" => {
                 self.apply_session_config_event_inner(workspace_id, evt, true, false);
             }
+            "workspace_backups" => {
+                if let Some(arr) = evt
+                    .get("entries")
+                    .or_else(|| evt.get("backups"))
+                    .and_then(Value::as_array)
+                {
+                    let parsed = arr.iter().filter_map(parse_backup_summary).collect();
+                    self.apply_workspace_backups_snapshot(workspace_id, parsed, false);
+                }
+            }
             "session_deleted" => {
                 if let Some(target_id) = evt
                     .get("targetSessionId")
@@ -11439,6 +14133,53 @@ impl AppState {
         method: &str,
         result: Result<Value, WsRpcError>,
     ) -> bool {
+        if method == "cowork/memory/advanced/generate" {
+            if !self
+                .pending_memory_generation
+                .get(workspace_id)
+                .is_some_and(|(_, pending)| *pending == Some(request_id))
+            {
+                return false;
+            }
+            self.pending_memory_generation.remove(workspace_id);
+            match result {
+                Ok(payload) => {
+                    let event = payload.get("event").unwrap_or(&payload);
+                    self.apply_advanced_memory_list_event(workspace_id, event);
+                    self.memory_generation_notice(
+                        workspace_id,
+                        NotificationTone::Success,
+                        "Memory generation complete",
+                        "Review saved memories in Profile & Memory.",
+                    );
+                }
+                Err(error) => self.memory_generation_notice(
+                    workspace_id,
+                    NotificationTone::Error,
+                    "Could not generate memory",
+                    &error.message,
+                ),
+            }
+            return true;
+        }
+        if crate::views::settings::tool_access::receive(
+            self,
+            workspace_id,
+            request_id,
+            method,
+            &result,
+        ) {
+            return true;
+        }
+        if matches!(
+            method,
+            conversation_import::LIST_SOURCES
+                | conversation_import::PREVIEW
+                | conversation_import::IMPORT
+        ) {
+            conversation_import::receive(self, workspace_id, request_id, method, result);
+            return true;
+        }
         if matches!(method, "turn/start" | "command/execute")
             || (matches!(
                 method,
@@ -11459,6 +14200,12 @@ impl AppState {
                 return true;
             }
         };
+
+        if self.handle_provider_response(workspace_id, request_id, method, &payload)
+            || self.handle_spreadsheet_response(workspace_id, request_id, method, Ok(&payload))
+        {
+            return true;
+        }
 
         if method == "cowork/memory/upsert"
             && let Some(pending) = self
@@ -11664,6 +14411,8 @@ impl AppState {
                     } else {
                         self.pending_defaults_apply_by_workspace.remove(&ws_id);
                         self.apply_session_config_event(workspace_id, target);
+                        self.refresh_visible_backups_for(workspace_id);
+                        self.flush_memory_generation(workspace_id);
                     }
                 } else {
                     self.apply_session_config_event(workspace_id, target);
@@ -11969,6 +14718,42 @@ impl AppState {
                     self.marketplaces = arr.clone();
                 }
             }
+            "cowork/skills/improvement/status"
+            | "cowork/skills/improvement/run"
+            | "cowork/skills/improvement/restore" => {
+                self.workspace_runtime_by_id
+                    .entry(workspace_id.to_string())
+                    .or_default()
+                    .skill_improvement_status = Some(payload);
+            }
+            "cowork/backups/workspace/read"
+            | "cowork/backups/workspace/checkpoint"
+            | "cowork/backups/workspace/deleteCheckpoint"
+            | "cowork/backups/workspace/deleteEntry"
+            | "cowork/backups/workspace/restore" => {
+                let target = payload.get("event").unwrap_or(&payload);
+                if let Some(arr) = target
+                    .get("entries")
+                    .or_else(|| target.get("backups"))
+                    .and_then(Value::as_array)
+                {
+                    let parsed = arr.iter().filter_map(parse_backup_summary).collect();
+                    self.apply_workspace_backups_snapshot(
+                        workspace_id,
+                        parsed,
+                        method == "cowork/backups/workspace/deleteEntry",
+                    );
+                }
+                if method == "cowork/backups/workspace/restore" {
+                    self.apply_workspace_backup_restore(workspace_id, payload);
+                }
+            }
+            "cowork/backups/workspace/delta/read" => {
+                let target = payload.get("event").unwrap_or(&payload);
+                if let Some(delta) = parse_backup_delta(target) {
+                    self.apply_workspace_backup_delta(workspace_id, delta);
+                }
+            }
             "workspace/list" => {
                 let pending = self.pending_workspace_list_rpcs.remove(&request_id);
                 let stale = pending
@@ -11981,6 +14766,243 @@ impl AppState {
                 if (stale || queued) && self.workspaces.iter().any(|w| w.id == workspace_id) {
                     self.request_workspace_list_refresh(workspace_id);
                 }
+            }
+            "task/list" => {
+                if let Some(arr) = payload.get("tasks").and_then(Value::as_array) {
+                    self.tasks.retain(|task| task.workspace_id != workspace_id);
+                    self.tasks.extend(
+                        arr.iter()
+                            .filter_map(|v| parse_task_summary(v, workspace_id)),
+                    );
+                    self.reconcile_source_task_locks_for_workspace(workspace_id);
+                }
+            }
+            "task/read"
+            | "task/create"
+            | "task/updateBrief"
+            | "task/questions/resolve"
+            | "task/accept"
+            | "task/requestChanges"
+            | "task/cancel"
+            | "task/reopen"
+            | "task/retry"
+            | "task/thread/create" => {
+                let task_val = payload.get("task").unwrap_or(&payload);
+                if method == "task/create" {
+                    if self
+                        .pending_task_create_rpc
+                        .as_ref()
+                        .is_none_or(|(id, _)| *id == request_id)
+                    {
+                        self.pending_task_create_rpc = None;
+                        self.shell_ui.reset_task_create_draft();
+                    }
+                    if let Some(tid) = task_val.get("id").and_then(Value::as_str) {
+                        let old_key = self.composer_key();
+                        self.nav.update(NavigationPatch {
+                            view: Some(ViewId::Task),
+                            active_task_id: Some(Some(tid.to_string())),
+                            active_thread_id: Some(None),
+                            ..Default::default()
+                        });
+                        self.sync_composer_edit_across_switch(&old_key, &self.composer_key());
+                    }
+                }
+                if method == "task/questions/resolve"
+                    && let Some(pending) = self.pending_task_questions_rpcs.remove(&request_id)
+                {
+                    for qid in &pending.question_ids {
+                        let key = (pending.task_id.clone(), qid.clone());
+                        self.shell_ui.task_question_answers.remove(&key);
+                        self.shell_ui.task_question_reply_edits.remove(&key);
+                    }
+                }
+                if method == "task/requestChanges" {
+                    if let Some((fb_ws_id, fb_task_id)) =
+                        self.pending_task_feedback_rpcs.remove(&request_id)
+                    {
+                        self.shell_ui.clear_task_feedback(&fb_ws_id, &fb_task_id);
+                    } else if let Some(tid) = task_val.get("id").and_then(Value::as_str) {
+                        self.shell_ui.clear_task_feedback(workspace_id, tid);
+                    }
+                }
+                self.apply_task_record_update(workspace_id, task_val);
+                if matches!(method, "task/read" | "task/create" | "task/thread/create")
+                    && self.route().view == ViewId::Task
+                    && let Some(task) = self.active_task.as_ref()
+                    && self.route().active_task_id.as_deref() == Some(task.summary.id.as_str())
+                    && task_val.get("id").and_then(Value::as_str) == Some(task.summary.id.as_str())
+                {
+                    let selected = if method == "task/thread/create" {
+                        payload
+                            .get("thread")
+                            .and_then(|v| v.get("id"))
+                            .and_then(Value::as_str)
+                    } else {
+                        self.route().active_thread_id.as_deref()
+                    };
+                    let next = task
+                        .threads
+                        .iter()
+                        .find(|t| Some(t.session_id.as_str()) == selected)
+                        .or_else(|| task.threads.first());
+                    if let Some(thread) = next
+                        && (self.route().active_thread_id.as_ref() != Some(&thread.session_id)
+                            || method == "task/thread/create")
+                    {
+                        self.dispatch(Action::Navigate(NavAction::OpenThread(
+                            thread.session_id.clone(),
+                        )));
+                    }
+                }
+            }
+            "task/artifact/read"
+            | "task/artifact/version/accept"
+            | "task/artifact/version/restore" => {
+                let pending = self.pending_task_artifact_rpcs.remove(&request_id);
+                let detail = payload.get("detail").cloned().unwrap_or(payload.clone());
+                let artifact_id = detail
+                    .get("artifact")
+                    .and_then(|a| a.get("id"))
+                    .or_else(|| detail.get("id").or_else(|| detail.get("artifactId")))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| pending.as_ref().map(|p| p.artifact_id.clone()));
+                let response_task_id = detail
+                    .get("artifact")
+                    .and_then(|a| a.get("taskId"))
+                    .or_else(|| detail.get("taskId"))
+                    .or_else(|| payload.get("task").and_then(|t| t.get("id")))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let preview_version_id = detail
+                    .get("latestVersionId")
+                    .or_else(|| detail.get("currentVersionId"))
+                    .or_else(|| {
+                        detail.get("artifact").and_then(|a| {
+                            a.get("latestVersionId")
+                                .or_else(|| a.get("currentVersionId"))
+                        })
+                    })
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        detail
+                            .get("versions")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.last())
+                            .and_then(|v| v.get("id"))
+                            .and_then(Value::as_str)
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                if let Some(task_val) = payload.get("task") {
+                    self.apply_task_record_update_inner(
+                        workspace_id,
+                        task_val,
+                        artifact_id.as_deref(),
+                    );
+                }
+                let mut preview_to_fetch: Option<(String, String, String)> = None;
+                if let Some(active) = self.active_task.as_mut() {
+                    let nav_matches = self
+                        .nav
+                        .current()
+                        .active_task_id
+                        .as_deref()
+                        .is_none_or(|nav_tid| nav_tid == active.summary.id);
+                    let ws_matches = active.summary.workspace_id == workspace_id
+                        && pending
+                            .as_ref()
+                            .is_none_or(|p| p.workspace_id == active.summary.workspace_id);
+                    let has_owner_identity = response_task_id.is_some() || pending.is_some();
+                    let task_matches = has_owner_identity
+                        && response_task_id
+                            .as_deref()
+                            .is_none_or(|tid| active.summary.id == tid)
+                        && pending
+                            .as_ref()
+                            .is_none_or(|p| active.summary.id == p.task_id);
+                    if nav_matches && ws_matches && task_matches {
+                        if let Some(aid) = artifact_id.as_ref() {
+                            reconcile_artifact_detail_into_list(
+                                &mut active.artifacts,
+                                aid,
+                                &detail,
+                            );
+                            active
+                                .artifact_details_by_id
+                                .insert(aid.clone(), detail.clone());
+                        }
+                        active.active_artifact_detail = Some(detail);
+                        active.selected_artifact_version_id = preview_version_id.clone();
+                        if let (Some(aid), Some(vid)) = (artifact_id, preview_version_id) {
+                            let has_valid_preview = active
+                                .artifact_previews_by_version_id
+                                .get(&vid)
+                                .is_some_and(|p| {
+                                    p.get("kind").and_then(Value::as_str) != Some("error")
+                                });
+                            if !has_valid_preview {
+                                active.artifact_previews_by_version_id.remove(&vid);
+                                preview_to_fetch = Some((active.summary.id.clone(), aid, vid));
+                            }
+                        }
+                    }
+                }
+                if let Some((tid, aid, vid)) = preview_to_fetch {
+                    self.request_artifact_version_preview(workspace_id, &tid, &aid, &vid);
+                }
+            }
+            "task/artifact/version/preview" => {
+                let Some(pending) = self.pending_task_artifact_rpcs.remove(&request_id) else {
+                    return false;
+                };
+                let response_version_id = payload
+                    .get("versionId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .or_else(|| pending.version_id.clone());
+                let Some(version_id) = response_version_id else {
+                    return false;
+                };
+                if let Some(expected_vid) = pending.version_id.as_deref()
+                    && expected_vid != version_id
+                {
+                    return false;
+                }
+                let Some(preview) = payload.get("preview").filter(|v| v.is_object()) else {
+                    return false;
+                };
+                if let Some(active) = self.active_task.as_mut() {
+                    let nav_matches = self
+                        .nav
+                        .current()
+                        .active_task_id
+                        .as_deref()
+                        .is_none_or(|nav_tid| nav_tid == active.summary.id);
+                    let ws_matches = active.summary.workspace_id == workspace_id
+                        && pending.workspace_id == active.summary.workspace_id;
+                    let task_matches = active.summary.id == pending.task_id;
+                    if nav_matches && ws_matches && task_matches {
+                        active
+                            .artifact_previews_by_version_id
+                            .insert(version_id, preview.clone());
+                    }
+                }
+            }
+            "cowork/workspace/document/open"
+            | "cowork/workspace/document/revision"
+            | "cowork/workspace/document/save"
+            | "cowork/workspace/document/saveAs" => {
+                return self.apply_canvas_rpc_response(request_id, method, &payload);
+            }
+            "cowork/workspace/document/close" => {
+                self.pending_canvas_rpcs.remove(&request_id);
+                return false;
+            }
+            "cowork/workspace/presentation/preview" => {
+                self.apply_presentation_preview_response(request_id, &payload);
             }
             _ => {}
         }
@@ -12069,6 +15091,11 @@ impl AppState {
         method: &str,
         err: WsRpcError,
     ) {
+        if self.handle_provider_error(workspace_id, request_id, method, &err.message)
+            || self.handle_spreadsheet_response(workspace_id, request_id, method, Err(&err.message))
+        {
+            return;
+        }
         if method == "thread/section/upsert"
             && let Some(pending) = self.pending_section_create_by_rpc_id.remove(&request_id)
         {
@@ -12078,6 +15105,36 @@ impl AppState {
             && let Some(pending) = self.pending_project_move_by_rpc_id.remove(&request_id)
         {
             self.roll_back_thread_project_move(pending);
+        }
+        if method.starts_with("cowork/backups/workspace/") {
+            // An earlier read can fail after the user has turned backups off.
+            if method == "cowork/backups/workspace/read" && !self.backups_enabled(workspace_id) {
+                return;
+            }
+            let name = self
+                .workspaces
+                .iter()
+                .find(|w| w.id == workspace_id)
+                .map(|w| w.name.as_str())
+                .unwrap_or(workspace_id);
+            let operation = match method {
+                "cowork/backups/workspace/read" => "load backups",
+                "cowork/backups/workspace/delta/read" => "inspect changes",
+                "cowork/backups/workspace/checkpoint" => "create checkpoint",
+                "cowork/backups/workspace/restore" => "restore backup",
+                _ => "delete backup",
+            };
+            self.dispatch(Action::Shell(ShellAction::PushToast {
+                key: format!("backup-error-{workspace_id}"),
+                title: format!("Could not {operation} for {name}"),
+                description: Some(err.message),
+                tone: NotificationTone::Error,
+            }));
+            return;
+        }
+        if method == "cowork/workspace/presentation/preview" {
+            self.apply_presentation_preview_error(request_id, &err);
+            return;
         }
         if let Some(draft_id) = self.pending_draft_threads_by_rpc_id.remove(&request_id) {
             let queued_cids: Vec<String> = self
@@ -12224,11 +15281,37 @@ impl AppState {
                 self.flush_pending_workspace_defaults(&ws_id, false);
             } else {
                 self.pending_defaults_apply_by_workspace.remove(&ws_id);
+                if matches!(self.pending_memory_generation.get(&ws_id), Some((_, None))) {
+                    self.fail_pending_memory_generation(&ws_id, "Could not apply workspace settings. Check your memory settings and try again.");
+                }
             }
         }
         if method == "workspace/list" {
             self.pending_workspace_list_rpcs.remove(&request_id);
             self.workspace_list_refresh_queued.remove(workspace_id);
+        }
+        if method == "task/questions/resolve" {
+            self.pending_task_questions_rpcs.remove(&request_id);
+        }
+        if method == "task/requestChanges"
+            && let Some(key) = self.pending_task_feedback_rpcs.remove(&request_id)
+        {
+            let still_pending = self
+                .pending_task_feedback_rpcs
+                .values()
+                .any(|other| other == &key);
+            if !still_pending {
+                self.shell_ui.task_feedback_submitting_tasks.remove(&key);
+            }
+        }
+        if method == "task/create"
+            && self
+                .pending_task_create_rpc
+                .as_ref()
+                .is_some_and(|(id, _)| *id == request_id)
+        {
+            self.pending_task_create_rpc = None;
+            self.shell_ui.task_create_submitting = false;
         }
         if method == "cowork/memory/upsert"
             && self
@@ -12266,6 +15349,37 @@ impl AppState {
             self.settings_ui.mcp_editor_saving = false;
             self.settings_ui.mcp_editor_error = Some(err.message.clone());
         }
+        if matches!(
+            method,
+            "task/artifact/read"
+                | "task/artifact/version/preview"
+                | "task/artifact/version/accept"
+                | "task/artifact/version/restore"
+        ) && let Some(pending) = self.pending_task_artifact_rpcs.remove(&request_id)
+            && method == "task/artifact/version/preview"
+            && let Some(version_id) = pending.version_id
+            && let Some(active) = self.active_task.as_mut()
+        {
+            let nav_matches = self
+                .nav
+                .current()
+                .active_task_id
+                .as_deref()
+                .is_none_or(|nav_tid| nav_tid == active.summary.id);
+            if nav_matches
+                && active.summary.workspace_id == workspace_id
+                && pending.workspace_id == active.summary.workspace_id
+                && active.summary.id == pending.task_id
+            {
+                active.artifact_previews_by_version_id.insert(
+                    version_id,
+                    json!({
+                        "kind": "error",
+                        "error": err.message.clone(),
+                    }),
+                );
+            }
+        }
         if method == "thread/resume" {
             self.pending_resume_threads_by_rpc_id.remove(&request_id);
         }
@@ -12285,6 +15399,9 @@ impl AppState {
             if !already_hydrated {
                 self.request_local_transcript(&tid);
             }
+        }
+        if method.starts_with("cowork/workspace/document/") {
+            self.apply_canvas_rpc_error(request_id, method, &err);
         }
         if method == "cowork/provider/lmstudio/local/status"
             || method == "cowork/provider/lmstudio/local/start"
@@ -12495,6 +15612,7 @@ impl AppState {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .or_else(|| prev_reasoning_effort.get(id).cloned()),
+                message_count: v.get("messageCount").and_then(Value::as_u64).unwrap_or(0),
                 preview: v
                     .get("lastMessagePreview")
                     .or_else(|| v.get("preview"))
@@ -12716,6 +15834,10 @@ impl AppState {
                 .map(str::to_string),
             reasoning_effort: server_reasoning_effort.or_else(|| draft_reasoning_effort.clone()),
             preview: None,
+            message_count: thread_val
+                .get("messageCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             updated_at: parse_timestamp_ms(thread_val.get("updatedAt")),
             created_at: parse_timestamp_ms(thread_val.get("createdAt")),
             source_task_id: None,
@@ -12840,6 +15962,10 @@ impl AppState {
                 .get("reasoningEffort")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            message_count: thread_val
+                .get("messageCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             preview: thread_val
                 .get("lastMessagePreview")
                 .or_else(|| thread_val.get("preview"))
@@ -13489,6 +16615,166 @@ impl AppState {
         }
     }
 
+    fn memory_generation_notice(
+        &mut self,
+        workspace_id: &str,
+        tone: NotificationTone,
+        title: &str,
+        description: &str,
+    ) {
+        self.dispatch(Action::Shell(ShellAction::PushToast {
+            key: format!("memory-generation-{workspace_id}"),
+            title: title.into(),
+            description: Some(description.into()),
+            tone,
+        }));
+    }
+
+    pub(crate) fn can_generate_memory_for_thread(&self, thread: &ThreadRecord) -> bool {
+        // A freshly sent message can precede the next thread/list snapshot.
+        thread.is_standard_chat()
+            && !thread.draft
+            && (thread.message_count > 0
+                || thread
+                    .preview
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || self.thread_runtime_by_id.get(&thread.id).is_some_and(|rt| {
+                    rt.feed.iter().any(|item| {
+                        matches!(
+                            item,
+                            FeedItem::Message {
+                                role: FeedMessageRole::User | FeedMessageRole::Assistant,
+                                ..
+                            }
+                        )
+                    })
+                }))
+    }
+
+    pub(crate) fn generate_memory_for_thread(&mut self, thread_id: &str) {
+        let Some(thread) = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id && self.can_generate_memory_for_thread(t))
+        else {
+            return;
+        };
+        // A display-only move to another sidebar project never changes the
+        // execution workspace or memory folder of the original conversation.
+        let workspace_id = thread.workspace_id.clone();
+        if self.pending_memory_generation.contains_key(&workspace_id) {
+            return;
+        }
+        let Some(workspace) = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id && !w.archived)
+        else {
+            return;
+        };
+        // The server intentionally treats disabled advanced memory as a no-op.
+        // Explain how to enable it without changing the user's settings.
+        if !crate::views::settings::memory::is_advanced_memory_enabled(workspace) {
+            self.memory_generation_notice(
+                &workspace_id,
+                NotificationTone::Info,
+                "Advanced memory is off",
+                "Enable advanced memory in Profile & Memory for this workspace first.",
+            );
+            return;
+        }
+        self.pending_memory_generation
+            .insert(workspace_id.clone(), (thread_id.into(), None));
+        self.memory_generation_notice(
+            &workspace_id,
+            NotificationTone::Info,
+            "Generating memory",
+            "Reviewing the selected conversation.",
+        );
+        if self.is_workspace_ws_connected(&workspace_id) {
+            self.flush_memory_generation(&workspace_id);
+        } else {
+            self.ensure_workspace_server_started(&workspace_id);
+        }
+    }
+
+    fn fail_pending_memory_generation(&mut self, workspace_id: &str, reason: &str) {
+        if self
+            .pending_memory_generation
+            .remove(workspace_id)
+            .is_some()
+        {
+            self.memory_generation_notice(
+                workspace_id,
+                NotificationTone::Error,
+                "Could not generate memory",
+                reason,
+            );
+        }
+    }
+
+    fn flush_memory_generation(&mut self, workspace_id: &str) {
+        let Some((thread_id, None)) = self.pending_memory_generation.get(workspace_id) else {
+            return;
+        };
+        // Generation can otherwise be silently skipped while an enable or model
+        // change is still in flight. The final defaults acknowledgment flushes it.
+        if self
+            .pending_defaults_apply_by_workspace
+            .contains_key(workspace_id)
+        {
+            return;
+        }
+        let Some(workspace) = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id && !w.archived)
+        else {
+            self.pending_memory_generation.remove(workspace_id);
+            return;
+        };
+        if !self.threads.iter().any(|t| {
+            t.id == *thread_id
+                && t.workspace_id == workspace_id
+                && self.can_generate_memory_for_thread(t)
+        }) || !crate::views::settings::memory::is_advanced_memory_enabled(workspace)
+        {
+            self.pending_memory_generation.remove(workspace_id);
+            self.memory_generation_notice(
+                workspace_id,
+                NotificationTone::Warning,
+                "Memory generation canceled",
+                "Check the conversation and this workspace’s memory settings.",
+            );
+            return;
+        }
+        let params = MemoryAdvancedGenerateParams {
+            cwd: Some(workspace.path.clone()),
+            thread_id: thread_id.clone(),
+        };
+        // Never retry a possibly completed model request automatically.
+        let request_id = self.send_ws_typed_with_timeout(
+            workspace_id,
+            "cowork/memory/advanced/generate",
+            &params,
+            Some(180_000),
+            false,
+        );
+        if let Some(request_id) = request_id {
+            self.pending_memory_generation
+                .insert(workspace_id.into(), (params.thread_id, Some(request_id)));
+        } else {
+            self.pending_memory_generation.remove(workspace_id);
+            self.memory_generation_notice(
+                workspace_id,
+                NotificationTone::Error,
+                "Could not generate memory",
+                "Unable to prepare the request.",
+            );
+        }
+    }
+
     fn apply_advanced_memory_list_event(&mut self, workspace_id: &str, evt: &Value) {
         let Some(entries) = evt
             .get("memories")
@@ -13980,6 +17266,163 @@ impl AppState {
             json!({ "cwd": cwd }),
             true,
         );
+    }
+
+    pub fn backups_for_workspace(&self, workspace_id: &str) -> &[BackupSummary] {
+        if let Some(rt) = self.workspace_runtime_by_id.get(workspace_id)
+            && rt.backups_loaded
+        {
+            return &rt.backups;
+        }
+        if self
+            .workspace_runtime_by_id
+            .values()
+            .all(|rt| !rt.backups_loaded)
+            && self.is_active_or_sole_workspace(workspace_id)
+        {
+            return &self.backups;
+        }
+        &[]
+    }
+
+    pub fn backup_delta_for_workspace(&self, workspace_id: &str) -> Option<&BackupDeltaView> {
+        if let Some(rt) = self.workspace_runtime_by_id.get(workspace_id)
+            && (rt.backups_loaded || rt.backup_delta.is_some())
+        {
+            return rt.backup_delta.as_ref();
+        }
+        if self
+            .workspace_runtime_by_id
+            .values()
+            .all(|rt| !rt.backups_loaded && rt.backup_delta.is_none())
+            && self.is_active_or_sole_workspace(workspace_id)
+        {
+            return self.backup_delta.as_ref();
+        }
+        None
+    }
+
+    fn sync_active_workspace_backups(&mut self) {
+        self.settings_ui.backup_selected_id = None;
+        self.settings_ui.backup_delete_confirm_id = None;
+        self.settings_ui.backup_restore_confirm_open = false;
+        if let Some(ws_id) = self.active_workspace_id.as_deref() {
+            if let Some(rt) = self.workspace_runtime_by_id.get(ws_id) {
+                self.backups = if rt.backups_loaded {
+                    rt.backups.clone()
+                } else {
+                    Vec::new()
+                };
+                self.backup_delta = rt.backup_delta.clone();
+                self.last_backup_restore = rt.last_backup_restore.clone();
+            } else {
+                self.backups.clear();
+                self.backup_delta = None;
+                self.last_backup_restore = None;
+            }
+        } else {
+            self.backups.clear();
+            self.backup_delta = None;
+            self.last_backup_restore = None;
+        }
+    }
+
+    fn backups_enabled(&self, workspace_id: &str) -> bool {
+        self.workspaces
+            .iter()
+            .any(|w| w.id == workspace_id && !w.archived && w.default_backups_enabled)
+    }
+
+    fn refresh_active_workspace_backups(&mut self) {
+        if let Some(ws_id) = self.resolve_management_workspace_id().map(str::to_string) {
+            self.refresh_workspace_backups(&ws_id);
+        }
+    }
+
+    fn refresh_visible_backups_for(&mut self, workspace_id: &str) {
+        if self.route().view == ViewId::Settings
+            && self.route().settings_page.canonical() == SettingsPageId::Backup
+            && self.resolve_management_workspace_id() == Some(workspace_id)
+        {
+            self.refresh_workspace_backups(workspace_id);
+        }
+    }
+
+    fn refresh_workspace_backups(&mut self, workspace_id: &str) {
+        // Reads require the workspace opt-in on the server. Wait for defaults/apply
+        // before requesting a snapshot after enabling backups or reconnecting.
+        if !self.backups_enabled(workspace_id)
+            || self
+                .pending_defaults_apply_by_workspace
+                .contains_key(workspace_id)
+        {
+            return;
+        }
+        if !self.is_workspace_ws_connected(workspace_id) {
+            self.ensure_workspace_server_started(workspace_id);
+            return;
+        }
+        let cwd = self.workspace_path(workspace_id);
+        self.send_ws_request(
+            workspace_id,
+            "cowork/backups/workspace/read",
+            json!({ "cwd": cwd }),
+            true,
+        );
+    }
+
+    fn apply_workspace_backups_snapshot(
+        &mut self,
+        workspace_id: &str,
+        entries: Vec<BackupSummary>,
+        clear_orphan_delta: bool,
+    ) {
+        let next_delta = {
+            let rt = self
+                .workspace_runtime_by_id
+                .entry(workspace_id.to_string())
+                .or_default();
+            rt.backups = entries.clone();
+            rt.backups_loaded = true;
+            if clear_orphan_delta
+                && let Some(ref delta) = rt.backup_delta
+                && !rt
+                    .backups
+                    .iter()
+                    .any(|b| b.target_session_id == delta.target_session_id)
+            {
+                rt.backup_delta = None;
+            }
+            rt.backup_delta.clone()
+        };
+        if self.is_active_or_sole_workspace(workspace_id) {
+            self.backups = entries;
+            if clear_orphan_delta {
+                self.backup_delta = next_delta;
+            }
+        }
+    }
+
+    fn apply_workspace_backup_delta(&mut self, workspace_id: &str, delta: BackupDeltaView) {
+        let rt = self
+            .workspace_runtime_by_id
+            .entry(workspace_id.to_string())
+            .or_default();
+        rt.backup_delta = Some(delta.clone());
+        if self.is_active_or_sole_workspace(workspace_id) {
+            self.backup_delta = Some(delta);
+        }
+    }
+
+    fn apply_workspace_backup_restore(&mut self, workspace_id: &str, payload: Value) {
+        let rt = self
+            .workspace_runtime_by_id
+            .entry(workspace_id.to_string())
+            .or_default();
+        rt.last_backup_restore = Some(payload.clone());
+        if self.is_active_or_sole_workspace(workspace_id) {
+            self.last_backup_restore = Some(payload);
+        }
     }
 
     fn apply_session_usage_event(&mut self, evt: &Value) {
@@ -14944,6 +18387,74 @@ impl AppState {
         self.flush_persist_state_now();
     }
 
+    /// Loads a saved task-creation draft into the (shared) task form.
+    fn apply_task_creation_draft(&mut self, draft: &TaskCreationDraftState) {
+        self.shell_ui.task_create_open = true;
+        self.shell_ui.task_create_title_edit = TextEdit::new(&draft.title);
+        self.shell_ui.task_create_objective_edit = TextEdit::new(&draft.objective);
+        if !draft.idempotency_key.trim().is_empty() {
+            self.shell_ui.task_create_idempotency_key =
+                Some((draft.workspace_id.clone(), draft.idempotency_key.clone()));
+        }
+    }
+
+    /// Restores a draft saved for another project once that project becomes active, as long
+    /// as the task form is not already holding a different draft.
+    fn restore_deferred_task_creation_draft(&mut self) {
+        let Some(draft) = self.deferred_task_creation_draft.as_ref() else {
+            return;
+        };
+        if self.active_workspace_id.as_deref() != Some(draft.workspace_id.as_str()) {
+            return;
+        }
+        let form_empty = self.shell_ui.task_create_title_edit.text.trim().is_empty()
+            && self
+                .shell_ui
+                .task_create_objective_edit
+                .text
+                .trim()
+                .is_empty();
+        if !form_empty {
+            return;
+        }
+        if let Some(draft) = self.deferred_task_creation_draft.take() {
+            self.apply_task_creation_draft(&draft);
+        }
+    }
+
+    fn current_task_creation_draft(&self) -> TaskCreationDraftState {
+        let title = self.shell_ui.task_create_title_edit.text.trim().to_owned();
+        let objective = self
+            .shell_ui
+            .task_create_objective_edit
+            .text
+            .trim()
+            .to_owned();
+        let (workspace_id, idempotency_key) = self
+            .shell_ui
+            .task_create_idempotency_key
+            .clone()
+            .unwrap_or_else(|| {
+                (
+                    self.active_workspace_id.clone().unwrap_or_default(),
+                    String::new(),
+                )
+            });
+        let draft = TaskCreationDraftState {
+            workspace_id,
+            title,
+            objective,
+            idempotency_key,
+        };
+        if !draft.is_empty() {
+            draft
+        } else if let Some(deferred) = self.deferred_task_creation_draft.as_ref() {
+            deferred.clone()
+        } else {
+            TaskCreationDraftState::default()
+        }
+    }
+
     fn flush_persist_state_now(&mut self) {
         self.persist_dirty_since = None;
         let raw_active_tid = if self.window_mode == WindowMode::Main {
@@ -14973,7 +18484,7 @@ impl AppState {
             feature_flags: self.feature_flag_overrides.clone(),
             product_analytics: self.product_analytics.clone(),
             composer_drafts: self.persistable_composer_drafts(),
-            task_creation_draft: self.persisted_task_creation_draft.clone(),
+            task_creation_draft: self.current_task_creation_draft(),
             legacy_research_draft: None,
             preserve_unlisted_workspaces: true,
             removed_workspace_ids: self.pending_removed_workspace_ids.drain().collect(),
@@ -15039,6 +18550,278 @@ impl AppState {
             }
         }
     }
+
+    pub fn skill_improvement_status_for_workspace(&self, workspace_id: &str) -> Option<&Value> {
+        self.workspace_runtime_by_id
+            .get(workspace_id)
+            .and_then(|rt| rt.skill_improvement_status.as_ref())
+    }
+
+    fn reconcile_source_task_locks_for_workspace(&mut self, workspace_id: &str) {
+        let mut active_locks: HashMap<String, SourceTaskLock> = HashMap::new();
+        for task in self
+            .tasks
+            .iter()
+            .filter(|t| t.workspace_id == workspace_id && !t.is_terminal())
+        {
+            let Some(src_sid) = task
+                .source_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let lock = SourceTaskLock {
+                task_id: task.id.clone(),
+                task_title: task.title.clone(),
+                read_only: true,
+            };
+            active_locks.insert(src_sid.to_string(), lock.clone());
+            // Also key by local thread ID when a thread's canonical session_id differs.
+            for thread in self.threads.iter().filter(|th| {
+                th.workspace_id == workspace_id
+                    && (th.id == src_sid || th.session_id.as_deref() == Some(src_sid))
+            }) {
+                active_locks.insert(thread.id.clone(), lock.clone());
+            }
+        }
+
+        let ws_thread_ids: HashSet<String> = self
+            .threads
+            .iter()
+            .filter(|th| th.workspace_id == workspace_id)
+            .map(|th| th.id.clone())
+            .collect();
+        let ws_task_ids: HashSet<String> = self
+            .tasks
+            .iter()
+            .filter(|t| t.workspace_id == workspace_id)
+            .map(|t| t.id.clone())
+            .collect();
+
+        for (tid, rt) in self.thread_runtime_by_id.iter_mut() {
+            if let Some(lock) = active_locks.get(tid) {
+                rt.source_task = Some(lock.clone());
+            } else if rt.source_task.as_ref().is_some_and(|existing| {
+                ws_thread_ids.contains(tid) || ws_task_ids.contains(&existing.task_id)
+            }) {
+                rt.source_task = None;
+            }
+        }
+
+        for (tid, lock) in active_locks {
+            self.thread_runtime_by_id
+                .entry(tid)
+                .or_default()
+                .source_task = Some(lock);
+        }
+    }
+
+    fn upsert_task_summary(&mut self, summary: TaskSummaryView) {
+        if let Some(existing) = self.tasks.iter_mut().find(|t| t.id == summary.id) {
+            *existing = summary;
+        } else {
+            self.tasks.insert(0, summary);
+        }
+    }
+
+    fn apply_task_record_update(&mut self, workspace_id: &str, val: &Value) {
+        self.apply_task_record_update_inner(workspace_id, val, None);
+    }
+
+    fn apply_task_record_update_inner(
+        &mut self,
+        workspace_id: &str,
+        val: &Value,
+        skip_artifact_refresh_id: Option<&str>,
+    ) {
+        let Some(mut task) = parse_task_record(val, workspace_id) else {
+            return;
+        };
+        if val
+            .get("questions")
+            .is_some_and(|q| q.is_array() || q.is_object())
+            && !self.pending_task_questions_rpcs.values().any(|pending| {
+                pending.workspace_id == workspace_id && pending.task_id == task.summary.id
+            })
+        {
+            let open_qids: HashSet<String> =
+                crate::views::shell::tasks::extract_task_questions(&task.questions)
+                    .into_iter()
+                    .map(|q| q.id)
+                    .collect();
+            self.shell_ui
+                .task_question_answers
+                .retain(|(tid, qid), _| tid != &task.summary.id || open_qids.contains(qid));
+            self.shell_ui
+                .task_question_reply_edits
+                .retain(|(tid, qid), _| tid != &task.summary.id || open_qids.contains(qid));
+        }
+        let mut stale_artifact_ids_to_refresh: Vec<String> = Vec::new();
+        if let Some(existing) = self
+            .active_task
+            .as_ref()
+            .filter(|t| t.summary.id == task.summary.id)
+        {
+            if task.runs.is_empty() && !existing.runs.is_empty() {
+                task.runs = existing.runs.clone();
+            }
+            let revision_changed = task.summary.revision != existing.summary.revision;
+            for (vid, preview) in &existing.artifact_previews_by_version_id {
+                task.artifact_previews_by_version_id
+                    .entry(vid.clone())
+                    .or_insert_with(|| preview.clone());
+            }
+            if !revision_changed {
+                if task.active_artifact_detail.is_none() {
+                    task.active_artifact_detail = existing.active_artifact_detail.clone();
+                }
+                if task.selected_artifact_version_id.is_none() {
+                    task.selected_artifact_version_id =
+                        existing.selected_artifact_version_id.clone();
+                }
+                for (k, v) in &existing.artifact_details_by_id {
+                    task.artifact_details_by_id
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+                for (aid, detail) in &task.artifact_details_by_id {
+                    if task
+                        .artifacts
+                        .iter()
+                        .find(|art| art.id == *aid)
+                        .is_some_and(|art| {
+                            art.latest_version_id.is_none() && art.accepted_version_id.is_none()
+                        })
+                    {
+                        reconcile_artifact_detail_into_list(&mut task.artifacts, aid, detail);
+                    }
+                }
+            } else {
+                // Task revision changed (for example after `capture_artifact_version` or a remote
+                // update): invalidate cached artifact details so stale `acceptedVersionId` /
+                // `latestVersionId` are never treated as authoritative, and re-fetch them.
+                let mut to_refresh: Vec<String> = existing
+                    .artifact_details_by_id
+                    .keys()
+                    .filter(|aid| task.artifacts.iter().any(|art| art.id == **aid))
+                    .cloned()
+                    .collect();
+                if let Some(active_aid) = existing
+                    .active_artifact_detail
+                    .as_ref()
+                    .and_then(|d| {
+                        d.get("artifact")
+                            .and_then(|a| a.get("id"))
+                            .or_else(|| d.get("id").or_else(|| d.get("artifactId")))
+                            .and_then(Value::as_str)
+                    })
+                    .filter(|aid| task.artifacts.iter().any(|art| art.id == *aid))
+                    && !to_refresh
+                        .iter()
+                        .any(|existing_id| existing_id == active_aid)
+                {
+                    to_refresh.push(active_aid.to_string());
+                }
+                to_refresh.sort();
+                to_refresh.retain(|aid| Some(aid.as_str()) != skip_artifact_refresh_id);
+                stale_artifact_ids_to_refresh = to_refresh;
+            }
+        }
+        self.upsert_task_summary(task.summary.clone());
+        self.reconcile_source_task_locks_for_workspace(workspace_id);
+        // The server deliberately leaves these sessions out of ordinary thread/list responses.
+        let mut linked_threads_changed = false;
+        for linked in &task.threads {
+            if let Some(thread) = self
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == linked.session_id)
+            {
+                if thread.source_task_id.as_deref() != Some(task.summary.id.as_str()) {
+                    thread.source_task_id = Some(task.summary.id.clone());
+                    linked_threads_changed = true;
+                }
+                if thread.title != linked.title {
+                    thread.title.clone_from(&linked.title);
+                    linked_threads_changed = true;
+                }
+            } else {
+                self.threads.push(ThreadRecord {
+                    id: linked.session_id.clone(),
+                    session_id: Some(linked.session_id.clone()),
+                    workspace_id: workspace_id.to_owned(),
+                    source_task_id: Some(task.summary.id.clone()),
+                    title: linked.title.clone(),
+                    ..Default::default()
+                });
+                linked_threads_changed = true;
+            }
+        }
+        if linked_threads_changed {
+            self.bump_threads_rev();
+        }
+        let viewing_this_task = match self.nav.current().active_task_id.as_deref() {
+            Some(nav_tid) => nav_tid == task.summary.id,
+            None => self
+                .active_task
+                .as_ref()
+                .is_some_and(|t| t.summary.id == task.summary.id),
+        };
+        let task_id_for_refresh = task.summary.id.clone();
+        if viewing_this_task {
+            self.active_task = Some(task);
+            for artifact_id in stale_artifact_ids_to_refresh {
+                if let Some(req_id) = self.send_task_ws(
+                    workspace_id,
+                    "task/artifact/read",
+                    json!({
+                        "taskId": task_id_for_refresh,
+                        "artifactId": artifact_id,
+                    }),
+                ) {
+                    self.pending_task_artifact_rpcs.insert(
+                        req_id,
+                        PendingTaskArtifactRpc {
+                            workspace_id: workspace_id.to_string(),
+                            task_id: task_id_for_refresh.clone(),
+                            artifact_id,
+                            version_id: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn request_artifact_version_preview(
+        &mut self,
+        workspace_id: &str,
+        task_id: &str,
+        artifact_id: &str,
+        version_id: &str,
+    ) {
+        if let Some(req_id) = self.send_task_ws(
+            workspace_id,
+            "task/artifact/version/preview",
+            json!({
+                "taskId": task_id,
+                "artifactId": artifact_id,
+                "versionId": version_id,
+            }),
+        ) {
+            self.pending_task_artifact_rpcs.insert(
+                req_id,
+                PendingTaskArtifactRpc {
+                    workspace_id: workspace_id.to_string(),
+                    task_id: task_id.to_string(),
+                    artifact_id: artifact_id.to_string(),
+                    version_id: Some(version_id.to_string()),
+                },
+            );
+        }
+    }
 }
 
 fn merge_session_defaults_apply_params(
@@ -15079,6 +18862,12 @@ fn merge_session_defaults_apply_params(
                 }
                 "memoryGenerationModel" => {
                     dst_cfg.remove("clearMemoryGenerationModel");
+                }
+                "clearSkillImprovementModel" => {
+                    dst_cfg.remove("skillImprovementModel");
+                }
+                "skillImprovementModel" => {
+                    dst_cfg.remove("clearSkillImprovementModel");
                 }
                 "clearUserProfile" => {
                     dst_cfg.remove("userProfile");
@@ -16012,6 +19801,230 @@ fn parse_estimated_cost_usd(val: &Value, has_tokens: bool) -> Option<f64> {
     }
 }
 
+fn parse_task_summary(val: &Value, fallback_workspace_id: &str) -> Option<TaskSummaryView> {
+    if let Ok(mut parsed) = serde_json::from_value::<TaskSummaryView>(val.clone()) {
+        if parsed.workspace_id.is_empty() {
+            parsed.workspace_id = fallback_workspace_id.to_string();
+        }
+        parsed.source_session_id = parsed
+            .source_session_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        return Some(parsed);
+    }
+    let id = val
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let workspace_id = val
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_workspace_id)
+        .to_string();
+    Some(TaskSummaryView {
+        id,
+        workspace_id,
+        source_session_id: val
+            .get("sourceSessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        title: val
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        status: val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        schedule: val
+            .get("schedule")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        last_run_at: val.get("lastRunAt").and_then(Value::as_i64),
+        revision: val.get("revision").and_then(Value::as_i64).unwrap_or(0),
+        objective: val
+            .get("objective")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        pending_question_count: val
+            .get("pendingQuestionCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        blocking_question_count: val
+            .get("blockingQuestionCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        active_blocker_count: val
+            .get("activeBlockerCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        completed_work_item_count: val
+            .get("completedWorkItemCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        total_work_item_count: val
+            .get("totalWorkItemCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        updated_at: val
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+fn reconcile_artifact_detail_into_list(
+    artifacts: &mut [TaskArtifactView],
+    artifact_id: &str,
+    detail: &Value,
+) {
+    let Some(art) = artifacts.iter_mut().find(|art| art.id == artifact_id) else {
+        return;
+    };
+    if let Some(latest_val) = detail.get("latestVersionId") {
+        art.latest_version_id = latest_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    if let Some(accepted_val) = detail.get("acceptedVersionId") {
+        art.accepted_version_id = accepted_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+}
+
+fn parse_task_artifact(val: &Value) -> Option<TaskArtifactView> {
+    if let Ok(mut parsed) = serde_json::from_value::<TaskArtifactView>(val.clone()) {
+        if parsed.title.is_empty() {
+            parsed.title = parsed.name.clone();
+        }
+        return Some(parsed);
+    }
+    let id = val
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let title = val
+        .get("title")
+        .or_else(|| val.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let path = val
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let name = val
+        .get("name")
+        .or_else(|| val.get("title"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
+    Some(TaskArtifactView {
+        id,
+        name,
+        path,
+        mime_type: val
+            .get("mimeType")
+            .or_else(|| val.get("mediaType"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        title,
+        kind: val
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        work_item_id: val
+            .get("workItemId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        thread_id: val
+            .get("threadId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        latest_version_id: val
+            .get("latestVersionId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        accepted_version_id: val
+            .get("acceptedVersionId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+fn parse_task_record(val: &Value, fallback_workspace_id: &str) -> Option<TaskRecordView> {
+    if val.get("summary").is_some_and(Value::is_object)
+        && let Ok(parsed) = serde_json::from_value::<TaskRecordView>(val.clone())
+    {
+        return Some(parsed);
+    }
+    let summary = parse_task_summary(val, fallback_workspace_id)?;
+    let prompt = val
+        .get("prompt")
+        .or_else(|| val.get("objective"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let artifacts = val
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_task_artifact).collect())
+        .unwrap_or_default();
+    let runs = val
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| serde_json::from_value::<WorkflowRunView>(v.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let activity = val
+        .get("activity")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Some(TaskRecordView {
+        summary,
+        prompt,
+        questions: val.get("questions").cloned().unwrap_or(Value::Null),
+        artifacts,
+        runs,
+        active_artifact_detail: val.get("activeArtifactDetail").cloned(),
+        artifact_details_by_id: HashMap::new(),
+        artifact_previews_by_version_id: HashMap::new(),
+        selected_artifact_version_id: None,
+        blockers: val.get("blockers").cloned().unwrap_or(Value::Null),
+        work_items: val.get("workItems").cloned().unwrap_or(Value::Null),
+        threads: val
+            .get("threads")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|thread| serde_json::from_value(thread.clone()).ok())
+            .collect(),
+        requirements: val.get("requirements").cloned().unwrap_or(Value::Null),
+        activity,
+    })
+}
+
 fn upsert_workflow_run_progress(
     runs: &mut Vec<WorkflowRunView>,
     evt: &Value,
@@ -16282,7 +20295,7 @@ struct ClearableDefaultKey {
     clear_server_key: &'static str,
 }
 
-const CLEARABLE_DEFAULT_KEYS: [ClearableDefaultKey; 4] = [
+const CLEARABLE_DEFAULT_KEYS: [ClearableDefaultKey; 5] = [
     ClearableDefaultKey {
         desktop_key: "defaultToolOutputOverflowChars",
         server_key: "toolOutputOverflowChars",
@@ -16294,6 +20307,12 @@ const CLEARABLE_DEFAULT_KEYS: [ClearableDefaultKey; 4] = [
         server_key: "memoryGenerationModel",
         clear_desktop_key: "clearDefaultMemoryGenerationModel",
         clear_server_key: "clearMemoryGenerationModel",
+    },
+    ClearableDefaultKey {
+        desktop_key: "defaultSkillImprovementModel",
+        server_key: "skillImprovementModel",
+        clear_desktop_key: "clearDefaultSkillImprovementModel",
+        clear_server_key: "clearSkillImprovementModel",
     },
     ClearableDefaultKey {
         desktop_key: "defaultToolCalling",
@@ -16323,7 +20342,9 @@ fn apply_defaults_obj_to_workspace(
         ws.defaults = json!({});
     }
     let is_authoritative_snapshot = from_session_config
-        && (obj.contains_key("toolOutputOverflowChars") || obj.contains_key("advancedMemory"));
+        && (obj.contains_key("toolOutputOverflowChars")
+            || obj.contains_key("advancedMemory")
+            || obj.contains_key("skillImprovementEnabled"));
     if let Some(dst) = ws.defaults.as_object_mut() {
         for (k, v) in obj {
             if from_session_config && k == "toolOutputOverflowChars" {
@@ -16333,6 +20354,12 @@ fn apply_defaults_obj_to_workspace(
         }
         for (desktop_key, server_key) in [
             ("defaultAdvancedMemory", "advancedMemory"),
+            ("defaultSkillImprovementEnabled", "skillImprovementEnabled"),
+            ("defaultSkillImprovementScope", "skillImprovementScope"),
+            (
+                "defaultSkillImprovementExcludedSkills",
+                "skillImprovementExcludedSkills",
+            ),
             (
                 "defaultWorkflowMaxConcurrentAgents",
                 "workflowMaxConcurrentAgents",
@@ -16388,8 +20415,11 @@ fn apply_defaults_obj_to_workspace(
                 .get(spec.desktop_key)
                 .or_else(|| obj.get(spec.server_key))
             {
-                let empty_override = (spec.server_key == "memoryGenerationModel"
-                    && (val.is_null() || val.as_str().is_some_and(|s| s.trim().is_empty())))
+                let empty_override = (matches!(
+                    spec.server_key,
+                    "memoryGenerationModel" | "skillImprovementModel"
+                ) && (val.is_null()
+                    || val.as_str().is_some_and(|s| s.trim().is_empty())))
                     || (spec.server_key == "providerOptions" && val.is_null());
                 if empty_override {
                     dst.remove(spec.desktop_key);
@@ -16401,7 +20431,10 @@ fn apply_defaults_obj_to_workspace(
                 dst.remove(spec.clear_desktop_key);
                 dst.remove(spec.clear_server_key);
             } else if is_authoritative_snapshot
-                && matches!(spec.server_key, "memoryGenerationModel" | "providerOptions")
+                && matches!(
+                    spec.server_key,
+                    "memoryGenerationModel" | "skillImprovementModel" | "providerOptions"
+                )
             {
                 // `build_session_config_event` omits optional overrides when unset; clear
                 // obsolete local overrides on full authoritative snapshots while preserving no-op
@@ -16479,6 +20512,13 @@ fn apply_defaults_obj_to_workspace(
         .and_then(Value::as_bool)
     {
         ws.default_enable_mcp = mcp;
+    }
+    if let Some(b) = obj
+        .get("defaultBackupsEnabled")
+        .or_else(|| obj.get("backupsEnabled"))
+        .and_then(Value::as_bool)
+    {
+        ws.default_backups_enabled = b;
     }
     if let Some(un) = obj.get("userName").and_then(Value::as_str) {
         ws.user_name = (!un.trim().is_empty()).then(|| un.to_string());
@@ -16657,6 +20697,8 @@ fn build_inherited_defaults_apply_params(
         raw.entry("defaultAllowedChildModelRefs".to_string())
             .or_insert_with(|| json!(ws.default_allowed_child_model_refs));
     }
+    raw.entry("defaultBackupsEnabled".to_string())
+        .or_insert_with(|| json!(ws.default_backups_enabled));
     if let Some(ref v) = ws.user_name {
         raw.entry("userName".to_string())
             .or_insert_with(|| json!(v));
@@ -16737,12 +20779,19 @@ fn build_session_defaults_config_map(raw: &Map<String, Value>) -> Map<String, Va
         ("defaultChildModelRoutingMode", "childModelRoutingMode"),
         ("defaultPreferredChildModelRef", "preferredChildModelRef"),
         ("defaultAllowedChildModelRefs", "allowedChildModelRefs"),
+        ("defaultBackupsEnabled", "backupsEnabled"),
         (
             "defaultWorkflowMaxConcurrentAgents",
             "workflowMaxConcurrentAgents",
         ),
         ("defaultAdvancedMemory", "advancedMemory"),
         ("advancedMemoryEnabled", "advancedMemory"),
+        ("defaultSkillImprovementEnabled", "skillImprovementEnabled"),
+        ("defaultSkillImprovementScope", "skillImprovementScope"),
+        (
+            "defaultSkillImprovementExcludedSkills",
+            "skillImprovementExcludedSkills",
+        ),
     ] {
         if let Some(val) = map.remove(desktop_key)
             && !map.contains_key(server_key)
@@ -17296,6 +21345,169 @@ fn parse_skill_summary(v: &Value) -> Option<SkillSummary> {
         update_available,
         error,
         installation_id,
+    })
+}
+
+fn parse_backup_summary(v: &Value) -> Option<BackupSummary> {
+    let target_session_id = v
+        .get("targetSessionId")
+        .or_else(|| v.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let id = v
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| target_session_id.clone());
+    let title = v.get("title").and_then(Value::as_str).map(str::to_string);
+    let label = v
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| target_session_id.clone());
+    let created_at = parse_timestamp_ms(v.get("createdAt"));
+    let created_at_iso = v
+        .get("createdAtIso")
+        .or_else(|| v.get("createdAt"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let updated_at_iso = v
+        .get("updatedAtIso")
+        .or_else(|| v.get("updatedAt"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let closed_at_iso = v
+        .get("closedAtIso")
+        .or_else(|| v.get("closedAt"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let original_snapshot_bytes = v.get("originalSnapshotBytes").and_then(Value::as_u64);
+    let checkpoint_bytes_total = v.get("checkpointBytesTotal").and_then(Value::as_u64);
+    let total_bytes = v.get("totalBytes").and_then(Value::as_u64);
+    let size_bytes = v
+        .get("sizeBytes")
+        .and_then(Value::as_u64)
+        .or(total_bytes)
+        .or(original_snapshot_bytes)
+        .unwrap_or(0);
+    let checkpoints = v
+        .get("checkpoints")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| serde_json::from_value::<BackupCheckpointSummary>(c.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(BackupSummary {
+        id,
+        label,
+        created_at,
+        size_bytes,
+        target_session_id,
+        title,
+        provider: v
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        model: v.get("model").and_then(Value::as_str).map(str::to_string),
+        lifecycle: v
+            .get("lifecycle")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        status: v
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        working_directory: v
+            .get("workingDirectory")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        backup_directory: v
+            .get("backupDirectory")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        original_snapshot_kind: v
+            .get("originalSnapshotKind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        original_snapshot_bytes,
+        checkpoint_bytes_total,
+        total_bytes,
+        checkpoints,
+        created_at_iso,
+        updated_at_iso,
+        closed_at_iso,
+        failure_reason: v
+            .get("failureReason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+fn parse_backup_delta(v: &Value) -> Option<BackupDeltaView> {
+    let target_session_id = v
+        .get("targetSessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let checkpoint_id = v
+        .get("checkpointId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let counts = v.get("counts");
+    let count_field = |k: &str| {
+        counts
+            .and_then(|c| c.get(k))
+            .and_then(Value::as_u64)
+            .or_else(|| v.get(k).and_then(Value::as_u64))
+            .unwrap_or(0) as usize
+    };
+    let files = v
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| serde_json::from_value::<BackupDeltaFileView>(f.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(BackupDeltaView {
+        target_session_id,
+        checkpoint_id,
+        baseline_label: v
+            .get("baselineLabel")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        current_label: v
+            .get("currentLabel")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        added: count_field("added"),
+        modified: count_field("modified"),
+        deleted: count_field("deleted"),
+        files,
+        truncated: v.get("truncated").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -18826,6 +23038,329 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_section_collapse_persists_and_reloads() {
+        let mut state = AppState::default();
+        state.dispatch(Action::Shell(ShellAction::ToggleSidebarSectionCollapsed(
+            crate::actions::SidebarSectionKey::Tasks,
+        )));
+        assert!(
+            state
+                .collapsed_sidebar_sections
+                .contains(&crate::actions::SidebarSectionKey::Tasks)
+        );
+        let saved = match state.services.emitted_native_commands.last() {
+            Some(NativeCommand::SavePersistedState(snapshot)) => (**snapshot).clone(),
+            other => panic!("expected SavePersistedState, got {other:?}"),
+        };
+        assert_eq!(
+            saved.collapsed_sidebar_sections,
+            vec![crate::actions::SidebarSectionKey::Tasks]
+        );
+
+        let mut reloaded = AppState::default();
+        reloaded.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(saved),
+            is_packaged: false,
+            system_dark: Some(false),
+        });
+        assert!(
+            reloaded
+                .collapsed_sidebar_sections
+                .contains(&crate::actions::SidebarSectionKey::Tasks)
+        );
+    }
+
+    #[test]
+    fn task_actions_and_server_payloads_reduce_cleanly() {
+        let mut state = AppState::default();
+        state.workspaces.push(WorkspaceRecord {
+            id: "ws-1".to_string(),
+            name: "Repo".to_string(),
+            path: "/tmp/repo".to_string(),
+            ..Default::default()
+        });
+        state.active_workspace_id = Some("ws-1".to_string());
+
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: 10,
+            method: "task/list".to_string(),
+            result: Ok(json!({
+                "tasks": [{
+                    "id": "task-1",
+                    "workspacePath": "/tmp/repo",
+                    "title": "Audit desktop",
+                    "objective": "Verify task sync",
+                    "status": "blocked",
+                    "revision": 2,
+                    "pendingQuestionCount": 1,
+                    "blockingQuestionCount": 1,
+                    "updatedAt": "2026-11-14T00:00:00Z"
+                }],
+                "total": 1
+            })),
+        });
+        assert_eq!(state.tasks.len(), 1);
+        assert_eq!(state.tasks[0].id, "task-1");
+        assert_eq!(state.tasks[0].workspace_id, "ws-1");
+        assert_eq!(state.tasks[0].revision, 2);
+
+        state.dispatch(Action::Navigate(NavAction::OpenTask("task-1".to_string())));
+        let read_cmd = state.services.emitted_ws_commands.last().unwrap();
+        match read_cmd {
+            WsCommand::SendRequest { method, params, .. } => {
+                assert_eq!(method, "task/read");
+                assert_eq!(params["cwd"], "/tmp/repo");
+                assert_eq!(params["taskId"], "task-1");
+            }
+            other => panic!("expected SendRequest, got {other:?}"),
+        }
+
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: 11,
+            method: "task/read".to_string(),
+            result: Ok(json!({
+                "task": {
+                    "id": "task-1",
+                    "workspacePath": "/tmp/repo",
+                    "title": "Audit desktop",
+                    "objective": "Verify task sync",
+                    "status": "blocked",
+                    "revision": 3,
+                    "questions": [{ "id": "q-1", "prompt": "Proceed?" }],
+                    "artifacts": [{
+                        "id": "art-1",
+                        "title": "Plan.md",
+                        "path": "docs/plan.md",
+                        "kind": "document"
+                    }],
+                    "activity": [{ "id": "act-1", "kind": "created" }]
+                }
+            })),
+        });
+        let active = state.active_task.as_ref().unwrap();
+        assert_eq!(active.summary.revision, 3);
+        assert_eq!(active.artifacts[0].name, "Plan.md");
+
+        state.dispatch(Action::Task(TaskAction::ResolveQuestions {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-1".to_string(),
+            expected_revision: 3,
+            answers: vec![crate::actions::TaskQuestionAnswerParam {
+                question_id: "q-1".to_string(),
+                option_id: Some("opt-yes".to_string()),
+                text: None,
+            }],
+        }));
+        match state.services.emitted_ws_commands.last().unwrap() {
+            WsCommand::SendRequest { method, params, .. } => {
+                assert_eq!(method, "task/questions/resolve");
+                assert_eq!(params["expectedRevision"], 3);
+                assert_eq!(params["answers"][0]["questionId"], "q-1");
+                assert_eq!(params["answers"][0]["optionId"], "opt-yes");
+            }
+            other => panic!("expected SendRequest, got {other:?}"),
+        }
+
+        state.dispatch(Action::Task(TaskAction::ReadArtifact {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-1".to_string(),
+            artifact_id: "art-1".to_string(),
+        }));
+        let read_req_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "task/artifact/read" => Some(*request_id),
+                _ => None,
+            })
+            .expect("expected task/artifact/read request");
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: read_req_id,
+            method: "task/artifact/read".to_string(),
+            result: Ok(json!({
+                "detail": {
+                    "artifact": { "id": "art-1", "taskId": "task-1", "title": "Plan.md" },
+                    "latestVersionId": "v-2"
+                }
+            })),
+        });
+        assert_eq!(
+            state
+                .active_task
+                .as_ref()
+                .and_then(|t| t.artifact_details_by_id.get("art-1"))
+                .and_then(|d| d.get("latestVersionId"))
+                .and_then(Value::as_str),
+            Some("v-2")
+        );
+
+        state.dispatch(Action::Navigate(NavAction::OpenView(ViewId::Task)));
+        assert!(state.active_task.is_none());
+        assert_eq!(state.nav.current().active_task_id, None);
+    }
+
+    #[test]
+    fn create_task_emits_server_valid_payload() {
+        let mut state = AppState::default();
+        state.workspaces.push(WorkspaceRecord {
+            id: "ws-1".to_string(),
+            name: "Repo".to_string(),
+            path: "/tmp/repo".to_string(),
+            ..Default::default()
+        });
+        state.active_workspace_id = Some("ws-1".to_string());
+
+        state.dispatch(Action::Task(TaskAction::CreateTask {
+            workspace_id: "ws-1".to_string(),
+            title: "Ship parity".to_string(),
+            objective: "Implement full schema alignment".to_string(),
+            context: None,
+            review_required: Some(true),
+            provider: Some("anthropic".to_string()),
+            model: None,
+            idempotency_key: None,
+            requirements: Vec::new(),
+            work_items: Vec::new(),
+        }));
+
+        match state.services.emitted_ws_commands.last().unwrap() {
+            WsCommand::SendRequest { method, params, .. } => {
+                assert_eq!(method, "task/create");
+                assert_eq!(params["cwd"], "/tmp/repo");
+                assert!(!params["idempotencyKey"].as_str().unwrap_or("").is_empty());
+                assert_eq!(params["title"], "Ship parity");
+                assert_eq!(params["objective"], "Implement full schema alignment");
+                assert_eq!(params["context"], "Implement full schema alignment");
+                assert_eq!(params["reviewRequired"], true);
+                assert_eq!(params["provider"], "anthropic");
+                let req = &params["requirements"][0];
+                assert_eq!(req["kind"], "acceptance_criterion");
+                assert!(!req["text"].as_str().unwrap_or("").is_empty());
+                assert_eq!(req["permanence"], "fixed");
+                let wi = &params["workItems"][0];
+                assert_eq!(wi["key"], "wi-1");
+                assert!(!wi["expectedOutputs"][0].as_str().unwrap_or("").is_empty());
+            }
+            other => panic!("expected SendRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_protocol_payloads_match_server_schemas() {
+        let mut state = AppState::default();
+        state.workspaces.push(WorkspaceRecord {
+            id: "ws-1".to_string(),
+            name: "Repo".to_string(),
+            path: "/tmp/repo".to_string(),
+            ..Default::default()
+        });
+
+        state.dispatch(Action::Settings(SettingsAction::CopyAgentProfile {
+            workspace_id: "ws-1".to_string(),
+            id: "global:reviewer".to_string(),
+            target_scope: "workspace".to_string(),
+        }));
+        match state.services.emitted_ws_commands.last().unwrap() {
+            WsCommand::SendRequest { method, params, .. } => {
+                assert_eq!(method, "cowork/agentProfiles/copy");
+                assert_eq!(params["copy"]["sourceRef"], "global:reviewer");
+                assert_eq!(params["copy"]["targetScope"], "workspace");
+                assert!(params.get("id").is_none());
+            }
+            other => panic!("expected SendRequest, got {other:?}"),
+        }
+
+        state.dispatch(Action::Settings(SettingsAction::RestoreSkillImprovement {
+            workspace_id: "ws-1".to_string(),
+            skill_name: "code-review".to_string(),
+        }));
+        match state.services.emitted_ws_commands.last().unwrap() {
+            WsCommand::SendRequest { method, params, .. } => {
+                assert_eq!(method, "cowork/skills/improvement/restore");
+                assert_eq!(params["skillName"], "code-review");
+                assert!(params.get("backupId").is_none());
+            }
+            other => panic!("expected SendRequest, got {other:?}"),
+        }
+
+        let before = state.services.emitted_ws_commands.len();
+        state.dispatch(Action::Settings(SettingsAction::RefreshPluginsAndSkills {
+            workspace_id: "ws-1".to_string(),
+        }));
+        let refresh_methods: Vec<String> = state.services.emitted_ws_commands[before..]
+            .iter()
+            .filter_map(|cmd| match cmd {
+                WsCommand::SendRequest { method, .. } => Some(method.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!refresh_methods.contains(&"cowork/plugins/read".to_string()));
+        assert!(refresh_methods.contains(&"cowork/plugins/catalog/read".to_string()));
+        assert!(refresh_methods.contains(&"cowork/skills/list".to_string()));
+
+        state.dispatch(Action::Settings(SettingsAction::SetSkillEnabled {
+            workspace_id: "ws-1".to_string(),
+            name: "alpha".to_string(),
+            enabled: false,
+        }));
+        match state.services.emitted_ws_commands.last().unwrap() {
+            WsCommand::SendRequest { method, params, .. } => {
+                assert_eq!(method, "cowork/skills/disable");
+                assert_eq!(params["skillName"], "alpha");
+                assert!(params.get("name").is_none());
+            }
+            other => panic!("expected SendRequest, got {other:?}"),
+        }
+
+        state.dispatch(Action::Settings(SettingsAction::DeleteSkill {
+            workspace_id: "ws-1".to_string(),
+            name: "beta".to_string(),
+        }));
+        match state.services.emitted_ws_commands.last().unwrap() {
+            WsCommand::SendRequest { method, params, .. } => {
+                assert_eq!(method, "cowork/skills/delete");
+                assert_eq!(params["skillName"], "beta");
+            }
+            other => panic!("expected SendRequest, got {other:?}"),
+        }
+
+        state.dispatch(Action::Settings(SettingsAction::AddMarketplace {
+            workspace_id: "ws-1".to_string(),
+            url: "owner/repo".to_string(),
+        }));
+        match state.services.emitted_ws_commands.last().unwrap() {
+            WsCommand::SendRequest { method, params, .. } => {
+                assert_eq!(method, "cowork/marketplaces/add");
+                assert_eq!(params["sourceInput"], "owner/repo");
+                assert!(params.get("source").is_none());
+            }
+            other => panic!("expected SendRequest, got {other:?}"),
+        }
+
+        state.dispatch(Action::Settings(SettingsAction::CompleteMcpOAuthCallback {
+            workspace_id: "ws-1".to_string(),
+            name: "linear".to_string(),
+            source: "workspace".to_string(),
+            callback_url: "http://127.0.0.1/cb?code=abc".to_string(),
+        }));
+        match state.services.emitted_ws_commands.last().unwrap() {
+            WsCommand::SendRequest { method, params, .. } => {
+                assert_eq!(method, "cowork/mcp/server/auth/callback");
+                assert_eq!(params["code"], "http://127.0.0.1/cb?code=abc");
+                assert!(params.get("callbackUrl").is_none());
+            }
+            other => panic!("expected SendRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn explorer_entries_are_workspace_scoped_and_normalized() {
         let mut state = AppState::default();
         state.workspaces.push(WorkspaceRecord {
@@ -18918,6 +23453,90 @@ mod tests {
         assert_eq!(
             state.explorer_entries_by_dir.get(".").unwrap()[0].name,
             "README.md"
+        );
+    }
+
+    #[test]
+    fn resolve_feature_flags_and_packaged_gating() {
+        let mut overrides = HashMap::new();
+        overrides.insert("remoteAccess".to_string(), true);
+        overrides.insert("canvas".to_string(), true);
+
+        let dev_flags = resolve_feature_flags_with_env(false, &overrides, |key| match key {
+            "COWORK_ENABLE_TASKS" => Some("1".to_string()),
+            _ => None,
+        });
+        assert_eq!(dev_flags.get("remoteAccess"), Some(&true));
+        assert_eq!(dev_flags.get("canvas"), Some(&true));
+        assert_eq!(dev_flags.get("tasks"), Some(&true));
+        assert_eq!(dev_flags.get("menuBar"), Some(&true));
+
+        let pkg_flags = resolve_feature_flags_with_env(true, &overrides, |key| match key {
+            "COWORK_ENABLE_REMOTE_ACCESS" => Some("true".to_string()),
+            "COWORK_ENABLE_CANVAS" => Some("1".to_string()),
+            "COWORK_ENABLE_TASKS" => Some("on".to_string()),
+            _ => None,
+        });
+        assert_eq!(pkg_flags.get("remoteAccess"), Some(&true));
+        assert_eq!(pkg_flags.get("canvas"), Some(&true));
+        assert_eq!(pkg_flags.get("tasks"), Some(&true));
+        let defaults = resolve_feature_flags_with_env(true, &HashMap::new(), |_| None);
+        overrides.insert("tasks".into(), true);
+        overrides.insert("menuBar".into(), false);
+        overrides.insert("unknown".into(), true);
+        let stored = resolve_feature_flags_with_env(true, &overrides, |_| None);
+        for key in ["remoteAccess", "canvas", "tasks"] {
+            assert_eq!(defaults.get(key), Some(&false));
+            assert_eq!(stored.get(key), Some(&true));
+            for packaged in [true, false] {
+                let forced_off =
+                    resolve_feature_flags_with_env(packaged, &overrides, |_| Some("0".into()));
+                assert_eq!(forced_off.get(key), Some(&false));
+            }
+        }
+        assert_eq!(stored.get("menuBar"), Some(&true));
+        assert!(!stored.contains_key("unknown"));
+
+        let mut persisted = PersistedDesktopState::default();
+        persisted.feature_flags.insert("canvas".to_string(), true);
+        let mut state = AppState::default();
+        state.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(persisted),
+            is_packaged: true,
+            system_dark: None,
+        });
+        assert_eq!(
+            state.feature_flags.get("canvas").copied(),
+            Some(desktop_feature_env_override("canvas").unwrap_or(true))
+        );
+        assert_eq!(state.feature_flag_overrides.get("canvas"), Some(&true));
+
+        state.dispatch(Action::Settings(SettingsAction::SetFeatureFlag {
+            flag_id: "canvas".to_string(),
+            enabled: false,
+        }));
+        assert_eq!(
+            state.feature_flag_overrides.get("canvas").copied(),
+            Some(desktop_feature_env_override("canvas").is_some())
+        );
+        assert_eq!(
+            state.feature_flags.get("canvas").copied(),
+            Some(desktop_feature_env_override("canvas").unwrap_or(false))
+        );
+        state.dispatch(Action::Settings(SettingsAction::SetFeatureFlag {
+            flag_id: "menuBar".to_string(),
+            enabled: false,
+        }));
+        assert!(!state.feature_flag_overrides.contains_key("menuBar"));
+        assert_eq!(state.feature_flags.get("menuBar"), Some(&true));
+
+        state.apply_store_event(StoreEvent::DeepLink(
+            "cowork://settings/toolAccess".to_string(),
+        ));
+        assert_eq!(state.nav.current().view, ViewId::Settings);
+        assert_eq!(
+            state.nav.current().settings_page,
+            crate::router::SettingsPageId::ToolAccess
         );
     }
 
@@ -19106,6 +23725,118 @@ mod tests {
         assert_eq!(parsed.status.status, "available");
         assert_eq!(parsed.status.smoke.as_ref().map(|s| s.ok), Some(true));
         assert!(state.libreoffice_status.is_some());
+    }
+
+    #[test]
+    fn backup_entries_delta_delete_entry_and_restore_round_trip() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: 1,
+            method: "cowork/backups/workspace/read".to_string(),
+            result: Ok(json!({
+                "event": {
+                    "entries": [{
+                        "targetSessionId": "sess-1",
+                        "title": "Refactor store",
+                        "lifecycle": "active",
+                        "status": "ready",
+                        "workingDirectory": "/tmp/demo",
+                        "originalSnapshotKind": "tar",
+                        "totalBytes": 4096,
+                        "createdAt": "2026-11-15T00:00:00Z",
+                        "updatedAt": "2026-11-15T00:05:00Z",
+                        "checkpoints": [{
+                            "id": "cp-1",
+                            "index": 1,
+                            "createdAt": "2026-11-15T00:05:00Z",
+                            "trigger": "turn_end",
+                            "changed": true,
+                            "patchBytes": 512
+                        }]
+                    }]
+                }
+            })),
+        });
+        assert_eq!(state.backups.len(), 1);
+        assert_eq!(state.backups[0].target_session_id, "sess-1");
+        assert_eq!(state.backups[0].label, "Refactor store");
+        assert_eq!(state.backups[0].size_bytes, 4096);
+        assert_eq!(state.backups[0].checkpoints.len(), 1);
+        assert_eq!(state.backups[0].checkpoints[0].id, "cp-1");
+
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: 2,
+            method: "cowork/backups/workspace/delta/read".to_string(),
+            result: Ok(json!({
+                "event": {
+                    "targetSessionId": "sess-1",
+                    "checkpointId": "cp-1",
+                    "baselineLabel": "Baseline",
+                    "currentLabel": "Checkpoint #1",
+                    "counts": { "added": 1, "modified": 2, "deleted": 0 },
+                    "files": [
+                        { "path": "src/main.rs", "change": "modified", "kind": "file" }
+                    ],
+                    "truncated": false
+                }
+            })),
+        });
+        let delta = state.backup_delta.as_ref().expect("expected backup delta");
+        assert_eq!(delta.added, 1);
+        assert_eq!(delta.modified, 2);
+        assert_eq!(delta.files.len(), 1);
+
+        state.dispatch(Action::Settings(SettingsAction::DeleteBackupEntry {
+            workspace_id: "ws-1".to_string(),
+            target_session_id: "sess-1".to_string(),
+        }));
+        let delete_req = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id: id,
+                    method,
+                    params,
+                    ..
+                } if method == "cowork/backups/workspace/deleteEntry" => {
+                    Some((*id, params.clone()))
+                }
+                _ => None,
+            });
+        let (del_id, del_params) = delete_req.expect("expected deleteEntry request");
+        assert_eq!(del_params["targetSessionId"], "sess-1");
+
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: del_id,
+            method: "cowork/backups/workspace/deleteEntry".to_string(),
+            result: Ok(json!({ "event": { "entries": [] } })),
+        });
+        assert!(state.backups.is_empty());
+        assert!(state.backup_delta.is_none());
+
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: 99,
+            method: "cowork/backups/workspace/restore".to_string(),
+            result: Ok(json!({ "restoredCount": 3 })),
+        });
+        assert_eq!(
+            state
+                .last_backup_restore
+                .as_ref()
+                .and_then(|v| v.get("restoredCount")),
+            Some(&json!(3))
+        );
     }
 
     #[test]
@@ -19513,6 +24244,81 @@ mod tests {
     }
 
     #[test]
+    fn restore_backup_checkpoint_and_diagnostics_actions_emit_expected_commands() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+
+        state.dispatch(Action::Settings(SettingsAction::RestoreBackupCheckpoint {
+            workspace_id: "ws-1".to_string(),
+            target_session_id: "sess-1".to_string(),
+            checkpoint_id: None,
+        }));
+        let restore_params = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest { method, params, .. }
+                    if method == "cowork/backups/workspace/restore" =>
+                {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(restore_params["targetSessionId"], "sess-1");
+        assert!(restore_params.get("checkpointId").is_none());
+
+        let bundle = DiagnosticsBundleState {
+            path: "/tmp/diag.json".to_string(),
+            created_at: "2026-11-15T00:00:00Z".to_string(),
+            summary: "ok".to_string(),
+            upload_configured: true,
+            upload_enabled: true,
+            ..Default::default()
+        };
+        state.apply_store_event(StoreEvent::DiagnosticsBundleUpdated(Some(bundle.clone())));
+        assert_eq!(state.diagnostics_bundle, Some(bundle));
+
+        state.dispatch(Action::Settings(SettingsAction::OpenLogsFolder));
+        state.dispatch(Action::Settings(SettingsAction::UploadDiagnosticsBundle {
+            path: None,
+            confirmed: true,
+        }));
+        state.dispatch(Action::Settings(SettingsAction::RevokeAllTrustedPhones));
+        assert!(
+            state
+                .services
+                .emitted_native_commands
+                .iter()
+                .any(|c| matches!(c, NativeCommand::OpenLogsFolder))
+        );
+        assert!(
+            state
+                .services
+                .emitted_native_commands
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    NativeCommand::UploadDiagnosticsBundle {
+                        path: Some(p),
+                        confirmed: true,
+                    } if p == "/tmp/diag.json"
+                ))
+        );
+        assert!(
+            state
+                .services
+                .emitted_native_commands
+                .iter()
+                .any(|c| matches!(c, NativeCommand::RevokeAllTrustedPhones))
+        );
+    }
+
+    #[test]
     fn agent_profiles_and_memory_schemas_match_server() {
         let mut state = AppState::default();
         state
@@ -19909,6 +24715,335 @@ mod tests {
         assert_eq!(mcp_upsert["source"], "user");
         assert_eq!(mcp_upsert["previousName"], "github");
         assert_eq!(mcp_upsert["server"]["name"], "github-enterprise");
+    }
+
+    #[test]
+    fn child_routing_defaults_subagent_colon_delimiter_and_partial_catalogs() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state
+            .workspace_socket_by_id
+            .insert("ws-1".to_string(), WsConnectionState::Connected);
+
+        // 1. UpdateWorkspaceDefaults syncs child model routing fields + remaps server keys.
+        state.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+            workspace_id: "ws-1".to_string(),
+            defaults: json!({
+                "defaultChildModelRoutingMode": "custom",
+                "defaultPreferredChildModel": "claude-haiku-4-5",
+                "defaultPreferredChildModelRef": "anthropic:claude-haiku-4-5",
+                "defaultAllowedChildModelRefs": ["anthropic:claude-haiku-4-5", "openai:gpt-4.1-mini"],
+                "defaultBackupsEnabled": false
+            }),
+        }));
+        let (defaults_rpc_id, params) = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == "cowork/session/defaults/apply" => {
+                    Some((*request_id, params.clone()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(params["config"]["childModelRoutingMode"], "custom");
+        assert_eq!(params["config"]["preferredChildModel"], "claude-haiku-4-5");
+        assert_eq!(
+            params["config"]["preferredChildModelRef"],
+            "anthropic:claude-haiku-4-5"
+        );
+        assert_eq!(
+            params["config"]["allowedChildModelRefs"],
+            json!(["anthropic:claude-haiku-4-5", "openai:gpt-4.1-mini"])
+        );
+        assert_eq!(params["config"]["backupsEnabled"], false);
+        assert!(
+            params["config"]
+                .get("defaultPreferredChildModelRef")
+                .is_none()
+        );
+        let ws = state.workspaces.iter().find(|w| w.id == "ws-1").unwrap();
+        assert_eq!(
+            ws.default_child_model_routing_mode.as_deref(),
+            Some("custom")
+        );
+        assert_eq!(
+            ws.default_preferred_child_model.as_deref(),
+            Some("claude-haiku-4-5")
+        );
+        assert_eq!(
+            ws.default_preferred_child_model_ref.as_deref(),
+            Some("anthropic:claude-haiku-4-5")
+        );
+        assert_eq!(
+            ws.default_allowed_child_model_refs,
+            vec![
+                "anthropic:claude-haiku-4-5".to_string(),
+                "openai:gpt-4.1-mini".to_string()
+            ]
+        );
+        assert!(!ws.default_backups_enabled);
+
+        // Acknowledge the initial defaults mutation before testing a subsequent server push.
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: defaults_rpc_id,
+            method: "cowork/session/defaults/apply".to_string(),
+            result: Ok(json!({
+                "event": {
+                    "type": "session_config",
+                    "config": {
+                        "childModelRoutingMode": "custom",
+                        "preferredChildModel": "claude-haiku-4-5",
+                        "preferredChildModelRef": "anthropic:claude-haiku-4-5",
+                        "allowedChildModelRefs": ["anthropic:claude-haiku-4-5", "openai:gpt-4.1-mini"],
+                        "backupsEnabled": false
+                    }
+                }
+            })),
+        });
+
+        // Incoming session_config syncs updated defaults back onto WorkspaceRecord.
+        state.apply_store_event(StoreEvent::WsNotification {
+            workspace_id: "ws-1".to_string(),
+            method: "cowork/control/event".to_string(),
+            params: json!({
+                "type": "session_config",
+                "config": {
+                    "childModelRoutingMode": "inherit",
+                    "preferredChildModel": "gpt-4.1",
+                    "preferredChildModelRef": "openai:gpt-4.1",
+                    "allowedChildModelRefs": ["openai:gpt-4.1"],
+                    "backupsEnabled": true
+                }
+            }),
+        });
+        let ws = state.workspaces.iter().find(|w| w.id == "ws-1").unwrap();
+        assert_eq!(
+            ws.default_child_model_routing_mode.as_deref(),
+            Some("inherit")
+        );
+        assert_eq!(ws.default_preferred_child_model.as_deref(), Some("gpt-4.1"));
+        assert_eq!(
+            ws.default_preferred_child_model_ref.as_deref(),
+            Some("openai:gpt-4.1")
+        );
+        assert_eq!(
+            ws.default_allowed_child_model_refs,
+            vec!["openai:gpt-4.1".to_string()]
+        );
+        assert!(ws.default_backups_enabled);
+
+        // 2. Colon provider delimiter parsing + UpsertSubagent preservation of existing fields.
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: 21,
+            method: "cowork/agentProfiles/catalog/read".to_string(),
+            result: Ok(json!({
+                "event": {
+                    "type": "agent_profiles_catalog",
+                    "catalog": {
+                        "profiles": [
+                            {
+                                "scope": "workspace",
+                                "builtIn": false,
+                                "locked": false,
+                                "effective": true,
+                                "shadowed": false,
+                                "profile": {
+                                    "version": 1,
+                                    "id": "reviewer",
+                                    "displayName": "Reviewer",
+                                    "description": "Review code",
+                                    "enabled": false,
+                                    "baseRole": "reviewer",
+                                    "prompt": "Old prompt",
+                                    "allowedBuiltInTools": ["read_file"],
+                                    "allowedMcpServers": ["github"],
+                                    "skillNames": ["rust-audit"],
+                                    "model": "anthropic:claude-sonnet-4-5"
+                                }
+                            },
+                            {
+                                "scope": "workspace",
+                                "effective": true,
+                                "shadowed": false,
+                                "profile": {
+                                    "version": 1,
+                                    "id": "local-ollama",
+                                    "displayName": "Local",
+                                    "description": "",
+                                    "enabled": true,
+                                    "baseRole": "worker",
+                                    "prompt": "",
+                                    "allowedBuiltInTools": [],
+                                    "allowedMcpServers": [],
+                                    "skillNames": [],
+                                    "model": "llama3:8b"
+                                }
+                            }
+                        ]
+                    }
+                }
+            })),
+        });
+        assert_eq!(state.subagents[0].provider.as_deref(), Some("anthropic"));
+        assert_eq!(state.subagents[1].provider, None);
+
+        let mut updated = state.subagents[0].clone();
+        updated.system_prompt = "New prompt".to_string();
+        state.dispatch(Action::Settings(SettingsAction::UpsertSubagent {
+            workspace_id: "ws-1".to_string(),
+            profile: updated,
+        }));
+        let subagent_upsert = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest { method, params, .. }
+                    if method == "cowork/agentProfiles/upsert" =>
+                {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(subagent_upsert["profile"]["enabled"], false);
+        assert_eq!(
+            subagent_upsert["profile"]["allowedMcpServers"],
+            json!(["github"])
+        );
+        assert_eq!(
+            subagent_upsert["profile"]["skillNames"],
+            json!(["rust-audit"])
+        );
+
+        // 3. Partial marketplace responses preserve un-installed entries.
+        state.available_plugins = vec![json!({ "id": "plug-a" }), json!({ "id": "plug-keep" })];
+        state.available_skills = vec![
+            json!({ "name": "skill-a" }),
+            json!({ "name": "skill-keep" }),
+        ];
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: 22,
+            method: "cowork/plugins/install".to_string(),
+            result: Ok(json!({
+                "events": [
+                    {
+                        "type": "plugins_catalog",
+                        "availablePluginsPartial": true,
+                        "catalog": {
+                            "plugins": [{ "id": "plug-a", "name": "plug-a" }],
+                            "availablePlugins": [],
+                            "warnings": []
+                        }
+                    },
+                    {
+                        "type": "skills_catalog",
+                        "availableSkillsPartial": true,
+                        "catalog": {
+                            "scopes": [],
+                            "installations": [{ "installationId": "i1", "name": "skill-a" }],
+                            "effectiveSkills": [],
+                            "availableSkills": []
+                        }
+                    }
+                ]
+            })),
+        });
+        assert_eq!(state.available_plugins, vec![json!({ "id": "plug-keep" })]);
+        assert_eq!(
+            state.available_skills,
+            vec![json!({ "name": "skill-keep" })]
+        );
+
+        // 4. Clearing memory/skill/toolCalling defaults strips both desktop & server keys.
+        state.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+            workspace_id: "ws-1".to_string(),
+            defaults: json!({
+                "memoryGenerationModel": "openai:gpt-4.1-mini",
+                "skillImprovementModel": "anthropic:claude-sonnet-4-5",
+                "defaultToolCalling": { "enabled": true }
+            }),
+        }));
+        {
+            let ws = state.workspaces.iter().find(|w| w.id == "ws-1").unwrap();
+            assert_eq!(ws.defaults["memoryGenerationModel"], "openai:gpt-4.1-mini");
+            assert_eq!(
+                ws.defaults["defaultMemoryGenerationModel"],
+                "openai:gpt-4.1-mini"
+            );
+            assert_eq!(
+                ws.defaults["skillImprovementModel"],
+                "anthropic:claude-sonnet-4-5"
+            );
+            assert_eq!(ws.defaults["toolCalling"]["enabled"], true);
+        }
+        state.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+            workspace_id: "ws-1".to_string(),
+            defaults: json!({
+                "clearMemoryGenerationModel": true,
+                "clearSkillImprovementModel": true,
+                "clearToolCalling": true
+            }),
+        }));
+        {
+            let ws = state.workspaces.iter().find(|w| w.id == "ws-1").unwrap();
+            for cleared_key in [
+                "memoryGenerationModel",
+                "defaultMemoryGenerationModel",
+                "clearMemoryGenerationModel",
+                "skillImprovementModel",
+                "defaultSkillImprovementModel",
+                "clearSkillImprovementModel",
+                "toolCalling",
+                "defaultToolCalling",
+                "clearToolCalling",
+            ] {
+                assert!(
+                    ws.defaults.get(cleared_key).is_none(),
+                    "expected {cleared_key} cleared from ws.defaults"
+                );
+            }
+        }
+        let clear_defaults_req = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest { method, params, .. }
+                    if method == "cowork/session/defaults/apply" =>
+                {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            clear_defaults_req["config"]["clearMemoryGenerationModel"],
+            json!(true)
+        );
+        assert_eq!(
+            clear_defaults_req["config"]["clearSkillImprovementModel"],
+            json!(true)
+        );
+        assert_eq!(
+            clear_defaults_req["config"]["clearToolCalling"],
+            json!(true)
+        );
     }
 
     #[test]
@@ -20489,6 +25624,817 @@ mod tests {
     }
 
     #[test]
+    fn wave2_zoom_window_commands_and_shared_core_swap() {
+        let mut main_state = AppState::default();
+        assert!((main_state.ui_scale - DEFAULT_UI_SCALE).abs() < f32::EPSILON);
+
+        for _ in 0..20 {
+            main_state.dispatch(Action::Shell(ShellAction::ZoomIn));
+        }
+        assert!((main_state.ui_scale - MAX_UI_SCALE).abs() < f32::EPSILON);
+
+        for _ in 0..25 {
+            main_state.apply_store_event(StoreEvent::MenuInvoked("zoom_out".to_string()));
+        }
+        assert!((main_state.ui_scale - MIN_UI_SCALE).abs() < f32::EPSILON);
+
+        main_state.apply_store_event(StoreEvent::MenuInvoked("reset_zoom".to_string()));
+        assert!((main_state.ui_scale - DEFAULT_UI_SCALE).abs() < f32::EPSILON);
+
+        assert_eq!(
+            main_state.desktop_settings.quick_chat_shortcut,
+            "CommandOrControl+Shift+Space"
+        );
+
+        main_state.apply_store_event(StoreEvent::QuickChatToggled);
+        main_state.apply_store_event(StoreEvent::MenuInvoked("open_quick_chat".to_string()));
+        main_state.apply_store_event(StoreEvent::MenuInvoked("open_utility".to_string()));
+        main_state.apply_store_event(StoreEvent::MenuInvoked("tray_click".to_string()));
+        assert_eq!(
+            main_state.services.emitted_window_commands,
+            vec![
+                WindowCommand::ToggleQuickChat,
+                WindowCommand::OpenQuickChat,
+                WindowCommand::OpenUtility,
+                WindowCommand::ToggleUtility,
+            ]
+        );
+
+        let mut quick_state = AppState {
+            window_mode: WindowMode::QuickChat,
+            nav: NavigationHistory::default(),
+            ..Default::default()
+        };
+        quick_state.composer_edit = TextEdit::new("local draft");
+        quick_state.now_secs = 42.0;
+
+        main_state.workspaces.push(WorkspaceRecord {
+            id: "ws-shared".to_string(),
+            name: "Shared".to_string(),
+            path: "/tmp/shared".to_string(),
+            ..Default::default()
+        });
+        main_state.dispatch(Action::Shell(ShellAction::ZoomIn));
+        main_state.swap_shared_core(&mut quick_state);
+
+        assert_eq!(quick_state.window_mode, WindowMode::QuickChat);
+        assert_eq!(quick_state.composer_edit.text, "local draft");
+        assert_eq!(quick_state.now_secs, 42.0);
+        assert_eq!(quick_state.workspaces.len(), 1);
+        assert!((quick_state.ui_scale - 1.1).abs() < 1e-5);
+        assert!(main_state.workspaces.is_empty());
+
+        let initial_quick_snap = quick_state.nav.current().clone();
+        quick_state.dispatch(Action::Shell(ShellAction::FocusMainWindow {
+            open_new_chat_workspace: Some("ws-shared".to_string()),
+            open_thread_id: None,
+        }));
+        assert_eq!(quick_state.nav.current(), &initial_quick_snap);
+        let focus_target = match quick_state.services.emitted_window_commands.last().cloned() {
+            Some(WindowCommand::FocusMain {
+                open_new_chat_workspace,
+                open_thread_id,
+            }) => (open_new_chat_workspace, open_thread_id),
+            other => panic!("expected WindowCommand::FocusMain, got {other:?}"),
+        };
+        assert_eq!(focus_target.0.as_deref(), Some("ws-shared"));
+        assert_eq!(focus_target.1, None);
+
+        quick_state.swap_shared_core(&mut main_state);
+        assert_eq!(main_state.window_mode, WindowMode::Main);
+        assert_eq!(main_state.workspaces.len(), 1);
+        main_state.apply_main_focus_nav(focus_target.0, focus_target.1);
+        assert_eq!(main_state.nav.current().view, ViewId::Chat);
+    }
+
+    #[test]
+    fn review127_should_open_in_canvas_matches_markdown_text_config_and_excludes_spreadsheets() {
+        let mut state = AppState::default();
+        assert!(!state.should_open_in_canvas("notes.markdown"));
+
+        state.feature_flags.insert("canvas".to_string(), true);
+        for path in [
+            "notes.markdown",
+            "README.md",
+            ".env",
+            ".gitignore",
+            "Makefile",
+            "src/main.rs",
+        ] {
+            assert!(
+                state.should_open_in_canvas(path),
+                "expected Canvas support for {path}"
+            );
+        }
+        for path in [
+            "budget.xlsx",
+            "sheet.xls",
+            "deck.pptx",
+            "scan.pdf",
+            "img.png",
+        ] {
+            assert!(
+                !state.should_open_in_canvas(path),
+                "expected native preview (not Canvas) for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn review127_canvas_revision_rpc_guards_in_flight_transient_errors_and_session_expiry() {
+        let rev1 = CanvasDocumentRevision {
+            modified_at_ms: 100.0,
+            change_time_ms: 100.0,
+            size: 12,
+            fingerprint: "fp-1".to_string(),
+        };
+        let rev2 = CanvasDocumentRevision {
+            modified_at_ms: 200.0,
+            change_time_ms: 200.0,
+            size: 15,
+            fingerprint: "fp-2".to_string(),
+        };
+        let make_doc =
+            |generation: u64, draft: &str, status: CanvasDocumentStatus| CanvasDocumentSession {
+                workspace_id: "ws-1".to_string(),
+                document_id: "doc-1".to_string(),
+                generation,
+                path: "/tmp/note.md".to_string(),
+                disk_content: "initial".to_string(),
+                draft_content: draft.to_string(),
+                edit_revision: 1,
+                last_saved_edit_revision: 0,
+                truncated: false,
+                revision: Some(rev1.clone()),
+                status,
+                last_saved_at_secs: None,
+                dirty_since_secs: Some(10.0),
+                last_poll_secs: 10.0,
+            };
+
+        // 1. Transport error on `/revision` must preserve dirty_since_secs and Ready status.
+        let mut state = AppState {
+            canvas_document: Some(make_doc(1, "edited", CanvasDocumentStatus::Ready)),
+            ..Default::default()
+        };
+        state.pending_canvas_rpcs.insert(
+            7,
+            PendingCanvasRpc {
+                document_id: "doc-1".to_string(),
+                generation: 1,
+                edit_revision: 1,
+                target_path: None,
+                submitted_content: None,
+                preserved_draft: None,
+            },
+        );
+        state.apply_canvas_rpc_error(
+            7,
+            "cowork/workspace/document/revision",
+            &WsRpcError {
+                code: -32000,
+                message: "timeout".to_string(),
+                data: None,
+            },
+        );
+        let doc = state.canvas_document.as_ref().expect("doc kept");
+        assert_eq!(doc.dirty_since_secs, Some(10.0));
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
+
+        // 2. Transient `ok: false` response on `/revision` leaves doc intact (not LoadError/Conflict).
+        state.apply_canvas_rpc_response(
+            8,
+            "cowork/workspace/document/revision",
+            &json!({
+                "ok": false,
+                "documentId": "doc-1",
+                "generation": 1,
+                "error": { "kind": "io_error", "message": "temporary stat failure" }
+            }),
+        );
+        let doc = state.canvas_document.as_ref().expect("doc kept");
+        assert_eq!(doc.dirty_since_secs, Some(10.0));
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
+
+        // 3. `ok: true` with newer revision must be ignored while `Saving` (in_flight guard).
+        state.canvas_document = Some(make_doc(1, "edited", CanvasDocumentStatus::Saving));
+        state.apply_canvas_rpc_response(
+            9,
+            "cowork/workspace/document/revision",
+            &json!({
+                "ok": true,
+                "documentId": "doc-1",
+                "generation": 1,
+                "revision": rev2,
+            }),
+        );
+        assert_eq!(
+            state.canvas_document.as_ref().expect("doc kept").status,
+            CanvasDocumentStatus::Saving
+        );
+
+        // 4. `session_not_found` sets SaveError when dirty, or triggers reload when clean.
+        state.canvas_document = Some(make_doc(1, "edited", CanvasDocumentStatus::Ready));
+        state.apply_canvas_rpc_response(
+            10,
+            "cowork/workspace/document/revision",
+            &json!({
+                "ok": false,
+                "documentId": "doc-1",
+                "generation": 1,
+                "error": { "kind": "session_not_found", "message": "expired" }
+            }),
+        );
+        assert!(matches!(
+            state.canvas_document.as_ref().expect("doc kept").status,
+            CanvasDocumentStatus::SaveError {
+                kind: Some(ref k),
+                ..
+            } if k == "session_not_found"
+        ));
+
+        state.canvas_document = Some(make_doc(1, "initial", CanvasDocumentStatus::Ready));
+        state.apply_canvas_rpc_response(
+            11,
+            "cowork/workspace/document/revision",
+            &json!({
+                "ok": false,
+                "documentId": "doc-1",
+                "generation": 1,
+                "error": { "kind": "session_not_found", "message": "expired" }
+            }),
+        );
+        let reloaded = state.canvas_document.as_ref().expect("doc reloaded");
+        assert!(reloaded.generation > 1);
+        assert_eq!(reloaded.status, CanvasDocumentStatus::Loading);
+    }
+
+    #[test]
+    fn review127_focus_main_window_routes_once_across_quick_chat_and_main() {
+        let mut quick = AppState {
+            window_mode: WindowMode::QuickChat,
+            ..Default::default()
+        };
+        let mut main = AppState {
+            window_mode: WindowMode::Main,
+            ..Default::default()
+        };
+        main.workspaces.push(WorkspaceRecord {
+            id: "ws-1".to_string(),
+            name: "One".to_string(),
+            path: "/tmp/one".to_string(),
+            ..Default::default()
+        });
+        main.threads.push(ThreadRecord {
+            id: "t-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "Thread".to_string(),
+            ..Default::default()
+        });
+
+        main.swap_shared_core(&mut quick);
+        let snap_before = quick.nav.current().clone();
+        let len_before = quick.nav.len();
+
+        quick.dispatch(Action::Shell(ShellAction::FocusMainWindow {
+            open_new_chat_workspace: None,
+            open_thread_id: Some("t-1".to_string()),
+        }));
+        assert_eq!(quick.nav.current(), &snap_before);
+        assert_eq!(quick.nav.len(), len_before);
+
+        let (ws_id, thread_id) = match quick.services.emitted_window_commands.pop() {
+            Some(WindowCommand::FocusMain {
+                open_new_chat_workspace,
+                open_thread_id,
+            }) => (open_new_chat_workspace, open_thread_id),
+            other => panic!("expected FocusMain, got {other:?}"),
+        };
+
+        quick.swap_shared_core(&mut main);
+        main.apply_main_focus_nav(ws_id, thread_id);
+        assert_eq!(main.nav.current().view, ViewId::Chat);
+        assert_eq!(main.nav.current().active_thread_id.as_deref(), Some("t-1"));
+        assert_eq!(main.active_workspace_id.as_deref(), Some("ws-1"));
+    }
+
+    #[test]
+    fn review127_per_window_confirm_dialogs_and_scoped_close_guards() {
+        let mut main = AppState {
+            window_mode: WindowMode::Main,
+            ..Default::default()
+        };
+        let mut quick = AppState {
+            window_mode: WindowMode::QuickChat,
+            ..Default::default()
+        };
+
+        let quick_dialog = ConfirmDialogRequest {
+            id: "launchable-open:quick".to_string(),
+            title: "Open Script".to_string(),
+            message: "Confirm launch".to_string(),
+            confirm_label: "Open".to_string(),
+            cancel_label: "Cancel".to_string(),
+            destructive: true,
+        };
+        main.set_confirm_dialog_for_window(WindowMode::QuickChat, quick_dialog.clone());
+        assert!(main.pending_confirm_dialog.is_none());
+        assert_eq!(
+            main.services.emitted_window_commands,
+            vec![WindowCommand::OpenQuickChat]
+        );
+
+        main.swap_shared_core(&mut quick);
+        assert!(quick.sync_pending_confirm_dialog_for_window());
+        assert_eq!(quick.pending_confirm_dialog.as_ref(), Some(&quick_dialog));
+        assert!(!quick.sync_pending_confirm_dialog_for_window());
+
+        // Scoped close guard: streaming/dirty Canvas on Main must not block hiding Utility.
+        main.thread_runtime_by_id.insert(
+            "t-busy".to_string(),
+            ThreadRuntime {
+                streaming: true,
+                ..Default::default()
+            },
+        );
+        assert!(!main.has_unsaved_or_busy_work_for(WINDOW_UTILITY, false));
+        assert!(!main.has_unsaved_or_busy_work_for(WINDOW_QUICK_CHAT, false));
+        assert!(main.has_unsaved_or_busy_work_for("main", false));
+        assert!(main.has_unsaved_or_busy_work_for(WINDOW_UTILITY, true));
+
+        quick.composer_edit = TextEdit::new("quick draft");
+        assert!(quick.has_unsaved_or_busy_work_for(WINDOW_QUICK_CHAT, false));
+
+        // #131: Clean Canvas autosave must clear `has_unsaved_or_busy_work()` even before
+        // `chat_ui.canvas` re-syncs, and `CloseCanvasDocument` clears `chat_ui.canvas`.
+        main.thread_runtime_by_id.clear();
+        main.canvas_document = Some(CanvasDocumentSession {
+            workspace_id: "ws-1".to_string(),
+            document_id: "doc-1".to_string(),
+            generation: 1,
+            path: "/tmp/note.md".to_string(),
+            disk_content: "saved".to_string(),
+            draft_content: "saved".to_string(),
+            edit_revision: 1,
+            last_saved_edit_revision: 1,
+            truncated: false,
+            revision: None,
+            status: CanvasDocumentStatus::Ready,
+            last_saved_at_secs: Some(12.0),
+            dirty_since_secs: None,
+            last_poll_secs: 12.0,
+        });
+        main.chat_ui.canvas.sync_session(
+            "session\0ws-1\0doc-1",
+            "session\0ws-1\0doc-1\x001\0ready",
+            1,
+            "before-autosave",
+            "saved",
+            true,
+            true,
+            false,
+        );
+        assert!(main.chat_ui.canvas.is_dirty());
+        assert!(!main.has_unsaved_or_busy_work());
+
+        main.chat_ui
+            .canvas
+            .source_edit
+            .replace_text("unsynced edit");
+        assert!(main.has_unsaved_or_busy_work());
+        main.feature_flags.insert("canvas".into(), true);
+        main.dispatch(Action::Settings(SettingsAction::SetFeatureFlag {
+            flag_id: "canvas".into(),
+            enabled: false,
+        }));
+        assert!(main.is_canvas_enabled());
+        main.dispatch(Action::Chat(ChatAction::CloseCanvasDocument));
+        assert!(main.canvas_document.is_none());
+        assert!(main.chat_ui.canvas.synced_doc_identity.is_none());
+        assert!(!main.has_unsaved_or_busy_work());
+    }
+
+    #[test]
+    fn wave2_launchable_confirm_and_window_close_guard_flows() {
+        let mut state = AppState::default();
+        assert!(!state.has_unsaved_or_busy_work());
+
+        state.composer_edit = TextEdit::new("unsent text");
+        assert!(state.has_unsaved_or_busy_work());
+        state.composer_edit = TextEdit::new("");
+        assert!(!state.has_unsaved_or_busy_work());
+
+        state.thread_runtime_by_id.insert(
+            "t-busy".to_string(),
+            ThreadRuntime {
+                streaming: true,
+                ..Default::default()
+            },
+        );
+        assert!(state.has_unsaved_or_busy_work());
+        state.thread_runtime_by_id.clear();
+
+        state.dispatch(Action::Native(NativeAction::OpenInDefaultApp(
+            "/tmp/script.sh".to_string(),
+        )));
+        assert!(matches!(
+            state.services.emitted_native_commands.last(),
+            Some(NativeCommand::OpenInDefaultApp {
+                path,
+                confirmed: false,
+            }) if path == "/tmp/script.sh"
+        ));
+
+        state.apply_store_event(StoreEvent::LaunchableFileConfirmRequired {
+            path: "/tmp/script.sh".to_string(),
+            file_name: "script.sh".to_string(),
+        });
+        let launch_id = state
+            .pending_confirm_dialog
+            .as_ref()
+            .expect("launchable confirm dialog should open")
+            .id
+            .clone();
+        state.dispatch(Action::Shell(ShellAction::ResolveConfirmDialog {
+            id: launch_id,
+            confirmed: true,
+        }));
+        assert!(matches!(
+            state.services.emitted_native_commands.last(),
+            Some(NativeCommand::OpenInDefaultApp {
+                path,
+                confirmed: true,
+            }) if path == "/tmp/script.sh"
+        ));
+
+        state.apply_store_event(StoreEvent::ConfirmWindowClose {
+            window_id: "main".to_string(),
+            request_id: "req-1".to_string(),
+            title: "Unsaved changes".to_string(),
+            message: "Close?".to_string(),
+        });
+        let close_id = state
+            .pending_confirm_dialog
+            .as_ref()
+            .expect("close confirm dialog should open")
+            .id
+            .clone();
+        state.dispatch(Action::Shell(ShellAction::ResolveConfirmDialog {
+            id: close_id,
+            confirmed: false,
+        }));
+        assert!(matches!(
+            state.services.emitted_native_commands.last(),
+            Some(NativeCommand::ResolveWindowClose {
+                window_id,
+                request_id,
+                confirmed: false,
+            }) if window_id == "main" && request_id == "req-1"
+        ));
+    }
+
+    #[test]
+    fn wave2_canvas_routing_lifecycle_debounce_poll_conflict_and_self_echo() {
+        let mut state = AppState {
+            now_secs: 100.0,
+            ..Default::default()
+        };
+        state.workspaces.push(WorkspaceRecord {
+            id: "ws-1".to_string(),
+            name: "Repo".to_string(),
+            path: "/tmp/repo".to_string(),
+            ..Default::default()
+        });
+        state
+            .workspace_socket_by_id
+            .insert("ws-1".to_string(), crate::ws::WsConnectionState::Connected);
+
+        // Canvas feature flag defaults to false -> Explorer routes markdown to FilePreview.
+        assert!(!state.should_open_in_canvas("README.md"));
+        state.dispatch(Action::Native(NativeAction::LoadFilePreview {
+            workspace_id: "ws-1".to_string(),
+            path: "README.md".to_string(),
+        }));
+        assert!(state.canvas_document.is_none());
+        assert!(matches!(
+            state.services.emitted_native_commands.last(),
+            Some(NativeCommand::ReadFilePreview { path, .. }) if path == "/tmp/repo/README.md"
+        ));
+
+        // Enable Canvas flag: text/markdown opens in Canvas, spreadsheets & PDF stay out.
+        state.feature_flags.insert("canvas".to_string(), true);
+        assert!(state.should_open_in_canvas("README.md"));
+        assert!(state.should_open_in_canvas("src/main.rs"));
+        assert!(!state.should_open_in_canvas("sheet.xlsx"));
+        assert!(!state.should_open_in_canvas("data.csv"));
+        assert!(!state.should_open_in_canvas("manual.pdf"));
+
+        // Stale open drops when document closed before response arrives.
+        state.dispatch(Action::Native(NativeAction::LoadFilePreview {
+            workspace_id: "ws-1".to_string(),
+            path: "README.md".to_string(),
+        }));
+        let Some(WsCommand::SendRequest {
+            request_id: stale_open_id,
+            method,
+            ..
+        }) = state.services.emitted_ws_commands.last().cloned()
+        else {
+            panic!("expected document/open request");
+        };
+        assert_eq!(method, "cowork/workspace/document/open");
+        state.dispatch(Action::Chat(ChatAction::CloseCanvasDocument));
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: stale_open_id,
+            method: "cowork/workspace/document/open".to_string(),
+            result: Ok(json!({
+                "ok": true,
+                "document": { "path": "README.md", "content": "stale", "truncated": false }
+            })),
+        });
+        assert!(state.canvas_document.is_none());
+
+        // Fresh open -> Ready with initial revision.
+        state.dispatch(Action::Chat(ChatAction::OpenCanvasDocument {
+            workspace_id: "ws-1".to_string(),
+            path: "README.md".to_string(),
+        }));
+        let Some(WsCommand::SendRequest {
+            request_id: open_id,
+            ..
+        }) = state.services.emitted_ws_commands.last().cloned()
+        else {
+            panic!("expected document/open request");
+        };
+        let doc_id = state.canvas_document.as_ref().unwrap().document_id.clone();
+        let doc_gen = state.canvas_document.as_ref().unwrap().generation;
+        let rev1 = json!({ "modifiedAtMs": 1000.0, "changeTimeMs": 1000.0, "size": 5, "fingerprint": "fp-1" });
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: open_id,
+            method: "cowork/workspace/document/open".to_string(),
+            result: Ok(json!({
+                "ok": true,
+                "document": {
+                    "path": "/tmp/repo/README.md",
+                    "content": "hello",
+                    "truncated": false,
+                    "revision": rev1,
+                }
+            })),
+        });
+        assert_eq!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Ready
+        );
+        assert!(!state.has_unsaved_or_busy_work());
+
+        // Self-echo fileChanged with matching revision does NOT schedule a poll.
+        let before_cmds = state.services.emitted_ws_commands.len();
+        state.apply_store_event(StoreEvent::WsNotification {
+            workspace_id: "ws-1".to_string(),
+            method: "cowork/workspace/fileChanged".to_string(),
+            params: json!({
+                "path": "/tmp/repo/README.md",
+                "version": rev1,
+            }),
+        });
+        assert_eq!(state.services.emitted_ws_commands.len(), before_cmds);
+
+        // Draft edit sets dirty + schedules 0.6s debounce autosave + marks busy work.
+        state.dispatch(Action::Chat(ChatAction::UpdateCanvasDraft {
+            document_id: doc_id.clone(),
+            generation: doc_gen,
+            content: "hello world".to_string(),
+        }));
+        assert!(state.canvas_document.as_ref().unwrap().dirty());
+        assert!(state.has_unsaved_or_busy_work());
+        let wake = state.next_canvas_wake_at().expect("wake_at scheduled");
+        assert!((wake - (100.0 + CANVAS_AUTOSAVE_DEBOUNCE_SECS)).abs() < 1e-6);
+
+        state.now_secs = 100.0 + CANVAS_AUTOSAVE_DEBOUNCE_SECS;
+        assert!(state.drain_events());
+        let Some(WsCommand::SendRequest {
+            request_id: save_id,
+            method: save_method,
+            ..
+        }) = state.services.emitted_ws_commands.last().cloned()
+        else {
+            panic!("expected document/save request");
+        };
+        assert_eq!(save_method, "cowork/workspace/document/save");
+        let rev2 = json!({ "modifiedAtMs": 2000.0, "changeTimeMs": 2000.0, "size": 11, "fingerprint": "fp-2" });
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: save_id,
+            method: "cowork/workspace/document/save".to_string(),
+            result: Ok(json!({
+                "ok": true,
+                "editRevision": 1,
+                "document": {
+                    "path": "/tmp/repo/README.md",
+                    "content": "hello world",
+                    "revision": rev2,
+                }
+            })),
+        });
+        assert!(!state.canvas_document.as_ref().unwrap().dirty());
+        assert_eq!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Ready
+        );
+
+        // SaveAs switches path and triggers workspace file listing refresh.
+        state.dispatch(Action::Chat(ChatAction::SaveCanvasDocumentAs {
+            path: "/tmp/repo/README-copy.md".to_string(),
+        }));
+        let Some(WsCommand::SendRequest {
+            request_id: save_as_id,
+            method: save_as_method,
+            ..
+        }) = state.services.emitted_ws_commands.last().cloned()
+        else {
+            panic!("expected document/saveAs request");
+        };
+        assert_eq!(save_as_method, "cowork/workspace/document/saveAs");
+        let rev3 = json!({ "modifiedAtMs": 3000.0, "changeTimeMs": 3000.0, "size": 11, "fingerprint": "fp-3" });
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: save_as_id,
+            method: "cowork/workspace/document/saveAs".to_string(),
+            result: Ok(json!({
+                "ok": true,
+                "editRevision": 1,
+                "document": {
+                    "path": "/tmp/repo/README-copy.md",
+                    "content": "hello world",
+                    "revision": rev3,
+                }
+            })),
+        });
+        assert_eq!(
+            state.canvas_document.as_ref().unwrap().path,
+            "/tmp/repo/README-copy.md"
+        );
+
+        // Revision poll at +1.5s detects external change while dirty -> Conflict.
+        state.dispatch(Action::Chat(ChatAction::UpdateCanvasDraft {
+            document_id: doc_id,
+            generation: doc_gen,
+            content: "local unsaved edit".to_string(),
+        }));
+        state.now_secs = 100.0 + CANVAS_AUTOSAVE_DEBOUNCE_SECS + CANVAS_REVISION_POLL_SECS + 0.1;
+        // Simulate save error recovery or pre-autosave dirty conflict by setting status Ready with later dirty_since
+        if let Some(doc) = state.canvas_document.as_mut() {
+            doc.dirty_since_secs = Some(state.now_secs);
+            doc.last_poll_secs = state.now_secs - CANVAS_REVISION_POLL_SECS;
+        }
+        // The poll only sends the request; nothing a view reads changes until the response.
+        assert!(!state.drain_events());
+        let Some(WsCommand::SendRequest {
+            request_id: rev_id,
+            method: rev_method,
+            ..
+        }) = state.services.emitted_ws_commands.last().cloned()
+        else {
+            panic!("expected document/revision request");
+        };
+        assert_eq!(rev_method, "cowork/workspace/document/revision");
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: rev_id,
+            method: "cowork/workspace/document/revision".to_string(),
+            result: Ok(json!({
+                "ok": true,
+                "revision": { "modifiedAtMs": 9999.0, "changeTimeMs": 9999.0, "size": 99, "fingerprint": "fp-99" }
+            })),
+        });
+        assert!(matches!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Conflict { .. }
+        ));
+    }
+
+    #[test]
+    fn wave2_offline_transcript_replay_and_analytics_roundtrip() {
+        let mut state = AppState {
+            now_secs: 1_700_000_000.0,
+            ..Default::default()
+        };
+        let ws = WorkspaceRecord {
+            id: "ws-a".to_string(),
+            name: "Alpha".to_string(),
+            path: "/tmp/alpha".to_string(),
+            ..Default::default()
+        };
+        state.apply_store_event(StoreEvent::WorkspaceAdded(ws));
+        assert!(matches!(
+            state.services.emitted_native_commands.last(),
+            Some(NativeCommand::TrackAnalyticsEvent { name, properties })
+                if name == "workspace_added"
+                    && properties.get("workspaceCount") == Some(&json!(1))
+                    && properties.get("eventSource") == Some(&json!("renderer"))
+        ));
+
+        state.threads.push(ThreadRecord {
+            id: "t-1".to_string(),
+            workspace_id: "ws-a".to_string(),
+            title: "Offline thread".to_string(),
+            session_id: Some("sess-1".to_string()),
+            ..Default::default()
+        });
+
+        // Disconnected HydrateThread falls back to local JSONL transcript read.
+        state.dispatch(Action::Chat(ChatAction::HydrateThread("t-1".to_string())));
+        let req_id = match state.services.emitted_native_commands.last() {
+            Some(NativeCommand::ReadLocalTranscript {
+                request_id,
+                thread_id,
+                candidate_ids,
+            }) => {
+                assert_eq!(thread_id, "t-1");
+                assert_eq!(
+                    candidate_ids,
+                    &vec!["t-1".to_string(), "sess-1".to_string()]
+                );
+                request_id.clone()
+            }
+            other => panic!("expected ReadLocalTranscript, got {other:?}"),
+        };
+
+        state.apply_store_event(StoreEvent::LocalTranscriptLoaded {
+            request_id: req_id,
+            thread_id: "t-1".to_string(),
+            result: Ok(vec![
+                TranscriptLogEntry {
+                    ts: "2026-01-01T00:00:00Z".to_string(),
+                    thread_id: "t-1".to_string(),
+                    direction: "client".to_string(),
+                    payload: json!({
+                        "type": "user_message",
+                        "clientMessageId": "cm-1",
+                        "text": "hello offline",
+                    }),
+                },
+                TranscriptLogEntry {
+                    ts: "2026-01-01T00:00:01Z".to_string(),
+                    thread_id: "t-1".to_string(),
+                    direction: "server".to_string(),
+                    payload: json!({
+                        "type": "assistant_message",
+                        "text": "cached answer",
+                    }),
+                },
+            ]),
+        });
+        let rt = &state.thread_runtime_by_id["t-1"];
+        assert!(rt.hydrated);
+        assert!(rt.transcript_only);
+        assert_eq!(rt.feed.len(), 2);
+
+        // Live snapshot clears transcript_only.
+        state.apply_thread_snapshot_response(
+            "ws-a",
+            &json!({ "coworkSnapshot": { "sessionId": "t-1", "title": "Live", "lastEventSeq": 1, "events": [] } }),
+        );
+        assert!(!state.thread_runtime_by_id["t-1"].transcript_only);
+
+        // Analytics state updates & persists in NativeReady / SavePersistedState.
+        let analytics_payload = json!({ "distinctId": "anon-1", "optedOut": false });
+        state.apply_store_event(StoreEvent::ProductAnalyticsStateUpdated(Some(
+            analytics_payload.clone(),
+        )));
+        assert_eq!(state.product_analytics, Some(analytics_payload.clone()));
+
+        state.dispatch(Action::Native(NativeAction::RemoveWorkspace(
+            "ws-a".to_string(),
+        )));
+        assert!(matches!(
+            state
+                .services
+                .emitted_native_commands
+                .iter()
+                .rev()
+                .find(|c| matches!(c, NativeCommand::TrackAnalyticsEvent { .. })),
+            Some(NativeCommand::TrackAnalyticsEvent { name, properties })
+                if name == "workspace_removed"
+                    && properties.get("workspaceCount") == Some(&json!(0))
+                    && properties.get("eventSource") == Some(&json!("renderer"))
+        ));
+        assert!(matches!(
+            state
+                .services
+                .emitted_native_commands
+                .iter()
+                .rev()
+                .find(|c| matches!(c, NativeCommand::SavePersistedState(_))),
+            Some(NativeCommand::SavePersistedState(persisted))
+                if persisted.product_analytics == Some(analytics_payload)
+        ));
+    }
+
+    #[test]
     fn skip_and_complete_onboarding_preserve_distinct_states() {
         let mut state = AppState::default();
         state.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
@@ -20579,6 +26525,53 @@ mod tests {
     }
 
     #[test]
+    fn wall_clock_timestamps_avoid_epoch_zero_while_wake_delay_stays_relative() {
+        let mut state = AppState::default();
+        // Even before poll_app initializes `now_secs`, timestamps use system wall clock, not 1970.
+        let ms = state.wall_clock_ms();
+        assert!(
+            ms > 1_700_000_000_000,
+            "expected Unix epoch ms > 2023, got {ms}"
+        );
+        let iso = state.iso_timestamp_now();
+        assert!(
+            !iso.starts_with("1970-"),
+            "timestamp must not land on 1970-01-01: {iso}"
+        );
+
+        state.now_secs = 1_750_000_000.0;
+        state.app_elapsed_secs = 12.5;
+        state
+            .workspace_socket_by_id
+            .insert("ws-1".to_string(), WsConnectionState::Connected);
+        state.canvas_document = Some(CanvasDocumentSession {
+            workspace_id: "ws-1".to_string(),
+            document_id: "doc-1".to_string(),
+            generation: 1,
+            path: "README.md".to_string(),
+            disk_content: "a".to_string(),
+            draft_content: "ab".to_string(),
+            edit_revision: 1,
+            last_saved_edit_revision: 0,
+            truncated: false,
+            revision: None,
+            status: CanvasDocumentStatus::Ready,
+            last_saved_at_secs: None,
+            dirty_since_secs: Some(1_750_000_000.0),
+            last_poll_secs: 1_750_000_000.0,
+        });
+        let due = state.next_canvas_wake_at().expect("wake scheduled");
+        assert!(due > 1_750_000_000.0);
+        let delay = state
+            .next_canvas_wake_delay_secs()
+            .expect("relative delay scheduled");
+        assert!(
+            (delay - CANVAS_REVISION_POLL_SECS.min(CANVAS_AUTOSAVE_DEBOUNCE_SECS)).abs() < 1e-6,
+            "delay must stay small/relative for tx.wake_at: {delay}"
+        );
+    }
+
+    #[test]
     fn landing_send_resolves_catalog_model_and_blocks_unconfigured_catalog() {
         let mut state = AppState::default();
         state.workspaces.push(WorkspaceRecord::new(
@@ -20657,6 +26650,692 @@ mod tests {
             .expect("thread/start emitted");
         assert_eq!(start_params.get("provider"), Some(&json!("openai")));
         assert_eq!(start_params.get("model"), Some(&json!("gpt-5.4")));
+    }
+
+    #[test]
+    fn load_file_preview_non_canvas_closes_context_sidebar() {
+        let mut state = AppState::default();
+        state.workspaces.push(WorkspaceRecord::new(
+            "ws-1",
+            "Demo",
+            "/tmp/demo",
+            1_700_000_000_000,
+        ));
+        state.context_sidebar.set_open(true);
+        state.shell_ui.right_overlay_open = true;
+
+        state.dispatch(Action::Native(NativeAction::LoadFilePreview {
+            workspace_id: "ws-1".to_string(),
+            path: "report.pdf".to_string(),
+        }));
+        assert!(!state.context_sidebar.is_open());
+        assert!(!state.shell_ui.right_overlay_open);
+    }
+
+    #[test]
+    fn defect1_multiwindow_draft_rekey_preserves_main_nav_and_restart_hydrates_active_thread() {
+        let mut main_state = AppState::default();
+        let ws = WorkspaceRecord::new("ws-1", "Workspace", "/tmp/ws-1", 1);
+        main_state.workspaces.push(ws.clone());
+        main_state.active_workspace_id = Some("ws-1".to_string());
+        main_state.provider_catalog = vec![ProviderSummary {
+            id: "openai".to_string(),
+            name: "OpenAI".to_string(),
+            configured: true,
+            models: vec![ProviderModelSummary {
+                id: "gpt-5.4".to_string(),
+                name: "GPT-5.4".to_string(),
+                enabled: true,
+                custom: false,
+                supports_reasoning: true,
+                reasoning_efforts: vec![],
+            }],
+            ..ProviderSummary::default()
+        }];
+        main_state
+            .default_model_by_provider
+            .insert("openai".to_string(), "gpt-5.4".to_string());
+
+        // Main submits from landing -> creates optimistic __draft-1 in Main.nav.
+        main_state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: None,
+            text: "Hello from landing".to_string(),
+            busy_policy: ThreadBusyPolicy::Steer,
+            attachments: Vec::new(),
+            references: Vec::new(),
+        }));
+        let draft_id = main_state
+            .nav
+            .current()
+            .active_thread_id
+            .clone()
+            .expect("draft active_thread_id on Main");
+        assert!(draft_id.starts_with("__draft-"));
+        let start_rpc_id = main_state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "thread/start" => Some(*request_id),
+                _ => None,
+            })
+            .expect("thread/start emitted");
+
+        // Even if another window shares core during thread/start response + persist,
+        // reconciling on Main must promote Main.nav to server id and keep activeThreadId persisted.
+        let mut quick_state = AppState {
+            window_mode: WindowMode::QuickChat,
+            ..Default::default()
+        };
+        main_state.swap_shared_core(&mut quick_state);
+        quick_state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: start_rpc_id,
+            method: "thread/start".to_string(),
+            result: Ok(json!({
+                "thread": {
+                    "id": "th-srv-1",
+                    "title": "New session"
+                }
+            })),
+        });
+        // Secondary window persist must NOT wipe persisted_active_thread_id to None.
+        quick_state.dispatch(Action::Shell(ShellAction::SetTheme(ThemePreference::Dark)));
+        let persisted_after_quick = quick_state
+            .services
+            .emitted_native_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                NativeCommand::SavePersistedState(p) => Some(p.clone()),
+                _ => None,
+            })
+            .expect("SavePersistedState emitted");
+
+        quick_state.swap_shared_core(&mut main_state);
+        assert!(main_state.reconcile_rekeyed_thread_ids());
+        assert_eq!(
+            main_state.nav.current().active_thread_id.as_deref(),
+            Some("th-srv-1")
+        );
+        assert_eq!(
+            main_state.active_thread().map(|t| t.id.as_str()),
+            Some("th-srv-1")
+        );
+
+        // Quick window theme persist kept None until Main persisted, now Main persists th-srv-1.
+        assert_eq!(persisted_after_quick.active_thread_id, None);
+        main_state.dispatch(Action::Navigate(NavAction::OpenNewChat {
+            workspace_id: Some("ws-1".to_string()),
+        }));
+        main_state.dispatch(Action::Navigate(NavAction::OpenThread(
+            "th-srv-1".to_string(),
+        )));
+        let persisted_after_main_open = main_state
+            .services
+            .emitted_native_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                NativeCommand::SavePersistedState(p) => Some(p.clone()),
+                _ => None,
+            })
+            .expect("SavePersistedState after OpenThread");
+        assert_eq!(
+            persisted_after_main_open.active_thread_id.as_deref(),
+            Some("th-srv-1")
+        );
+
+        // Simulated restart restores active_thread_id and triggers thread/hydrate on WsInitialized.
+        let mut restarted = AppState::default();
+        restarted.apply_store_event(StoreEvent::NativeReady {
+            persisted: persisted_after_main_open,
+            is_packaged: false,
+            system_dark: None,
+        });
+        assert_eq!(
+            restarted.nav.current().active_thread_id.as_deref(),
+            Some("th-srv-1")
+        );
+        assert_eq!(restarted.active_workspace_id.as_deref(), Some("ws-1"));
+        let init_res: InitializeResult = serde_json::from_value(json!({
+            "protocolVersion": "1",
+            "serverInfo": { "name": "cowork-server" },
+            "capabilities": { "experimentalApi": true },
+            "transport": { "type": "websocket", "protocolMode": "jsonrpc-lite" }
+        }))
+        .unwrap();
+        restarted.apply_store_event(StoreEvent::WsStateChanged {
+            epoch: 0,
+            workspace_id: "ws-1".to_string(),
+            state: WsConnectionState::Connected,
+        });
+        restarted.apply_store_event(StoreEvent::WsInitialized {
+            epoch: 0,
+            workspace_id: "ws-1".to_string(),
+            result: Box::new(init_res),
+        });
+        assert!(restarted.services.emitted_ws_commands.iter().any(|c| {
+            matches!(
+                c,
+                WsCommand::SendRequest { method, params, .. }
+                    if method == "thread/hydrate" && params.get("threadId") == Some(&json!("th-srv-1"))
+            )
+        }));
+    }
+
+    #[test]
+    fn defect2_creation_preflight_requeries_on_provider_catalog_model_and_workspace_changes() {
+        let mut state = AppState::default();
+        let mut ws_a = WorkspaceRecord::new("ws-a", "Alpha", "/tmp/alpha", 1);
+        ws_a.default_provider = Some("anthropic".to_string());
+        ws_a.default_model = Some("claude-sonnet-4-5".to_string());
+        let ws_b = WorkspaceRecord::new("ws-b", "Beta", "/tmp/beta", 1);
+        state.workspaces = vec![ws_a, ws_b];
+        state.active_workspace_id = Some("ws-a".to_string());
+
+        let init_res: InitializeResult = serde_json::from_value(json!({
+            "protocolVersion": "1",
+            "serverInfo": { "name": "cowork-server" },
+            "capabilities": { "experimentalApi": true },
+            "transport": { "type": "websocket", "protocolMode": "jsonrpc-lite" }
+        }))
+        .unwrap();
+        state.apply_store_event(StoreEvent::WsStateChanged {
+            epoch: 0,
+            workspace_id: "ws-a".to_string(),
+            state: WsConnectionState::Connected,
+        });
+        state.apply_store_event(StoreEvent::WsInitialized {
+            epoch: 0,
+            workspace_id: "ws-a".to_string(),
+            result: Box::new(init_res),
+        });
+        let first_preflight_id = state.latest_creation_preflight_rpc_id.expect("initial rpc");
+
+        // Catalog update marks OpenAI connected -> automatically re-queries preflight with openai!
+        state.apply_provider_catalog_event(&json!({
+            "connected": ["openai"],
+            "default": { "openai": "gpt-5.4" },
+            "all": [{
+                "id": "openai",
+                "name": "OpenAI",
+                "models": [{ "id": "gpt-5.4", "name": "GPT-5.4", "enabled": true }]
+            }]
+        }));
+        let second_preflight_id = state.latest_creation_preflight_rpc_id.expect("updated rpc");
+        assert!(second_preflight_id > first_preflight_id);
+
+        // Selecting a different model on landing draft re-queries with that model.
+        state.dispatch(Action::Chat(ChatAction::SetComposerDraftModel {
+            key: "__new__".to_string(),
+            provider: "openai".to_string(),
+            model: "gpt-5.4".to_string(),
+        }));
+        let third_preflight_id = state.latest_creation_preflight_rpc_id.expect("model rpc");
+        assert!(third_preflight_id > second_preflight_id);
+        let third_params = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == "cowork/creation/preflight" && *request_id == third_preflight_id => {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .expect("third preflight emitted");
+        assert_eq!(third_params.get("provider"), Some(&json!("openai")));
+        assert_eq!(third_params.get("model"), Some(&json!("gpt-5.4")));
+        assert_eq!(third_params.get("kind"), Some(&json!("chat")));
+        assert_eq!(third_params.get("cwd"), Some(&json!("/tmp/alpha")));
+
+        // Stale response from first request must NOT overwrite newer readiness result.
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-a".to_string(),
+            request_id: third_preflight_id,
+            method: "cowork/creation/preflight".to_string(),
+            result: Ok(json!({ "ready": true, "checks": [] })),
+        });
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-a".to_string(),
+            request_id: first_preflight_id,
+            method: "cowork/creation/preflight".to_string(),
+            result: Ok(json!({
+                "ready": false,
+                "checks": [{ "id": "provider_auth", "status": "blocked", "message": "Stale" }]
+            })),
+        });
+        assert!(
+            state
+                .workspace_creation_preflight
+                .as_ref()
+                .is_some_and(|p| p.ready)
+        );
+
+        // Switching to Quick Chat landing and Task creation re-queries with expected params.
+        state.dispatch(Action::Shell(ShellAction::SelectLandingQuickChat));
+        let quick_params = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest { method, params, .. }
+                    if method == "cowork/creation/preflight" =>
+                {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .expect("quick preflight");
+        assert!(quick_params.get("cwd").is_none() || quick_params["cwd"].is_null());
+
+        state.dispatch(Action::Navigate(NavAction::OpenView(ViewId::Task)));
+        let task_params = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest { method, params, .. }
+                    if method == "cowork/creation/preflight" =>
+                {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .expect("task preflight");
+        assert_eq!(task_params.get("kind"), Some(&json!("task")));
+
+        // Successful provider auth mutation triggers catalog + status refresh.
+        let before_cmds = state.services.emitted_ws_commands.len();
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-a".to_string(),
+            request_id: 901,
+            method: "cowork/provider/auth/setApiKey".to_string(),
+            result: Ok(json!({ "ok": true })),
+        });
+        assert!(state.services.emitted_ws_commands[before_cmds..]
+            .iter()
+            .any(|c| matches!(c, WsCommand::SendRequest { method, .. } if method == "cowork/provider/catalog/read")));
+    }
+
+    #[test]
+    fn defect4_command_palette_toggle_and_set_open_resets_query_and_selection() {
+        let mut state = AppState {
+            command_palette_query: "stale query".to_string(),
+            command_palette_edit: TextEdit::new("stale query"),
+            ..Default::default()
+        };
+        state.shell_ui.command_palette_selected = 4;
+
+        state.dispatch(Action::Shell(ShellAction::ToggleCommandPalette));
+        assert!(state.command_palette_open);
+        assert!(state.command_palette_query.is_empty());
+        assert!(state.command_palette_edit.text.is_empty());
+        assert!(state.command_palette_edit.focused);
+        assert_eq!(state.shell_ui.command_palette_selected, 0);
+
+        state.command_palette_query = "another".to_string();
+        state.command_palette_edit = TextEdit::new("another");
+        state.shell_ui.command_palette_selected = 2;
+        state.dispatch(Action::Shell(ShellAction::SetCommandPaletteOpen(false)));
+        assert!(!state.command_palette_open);
+        assert!(state.command_palette_query.is_empty());
+        assert!(state.command_palette_edit.text.is_empty());
+        assert!(!state.command_palette_edit.focused);
+        assert_eq!(state.shell_ui.command_palette_selected, 0);
+    }
+
+    #[test]
+    fn defect5_live_escalation_hydration_preserves_user_order_and_parses_snapshot_tool_fields() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "Bash thread".to_string(),
+            ..ThreadRecord::default()
+        });
+        state.provider_catalog = vec![ProviderSummary {
+            id: "openai".to_string(),
+            name: "OpenAI".to_string(),
+            configured: true,
+            models: vec![ProviderModelSummary {
+                id: "gpt-5.4".to_string(),
+                name: "GPT-5.4".to_string(),
+                enabled: true,
+                custom: false,
+                supports_reasoning: true,
+                reasoning_efforts: vec![],
+            }],
+            ..ProviderSummary::default()
+        }];
+        state
+            .default_model_by_provider
+            .insert("openai".to_string(), "gpt-5.4".to_string());
+        state.dispatch(Action::Navigate(NavAction::OpenThread("th-1".to_string())));
+
+        state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some("th-1".to_string()),
+            text: "Run pwd".to_string(),
+            busy_policy: ThreadBusyPolicy::Steer,
+            attachments: Vec::new(),
+            references: Vec::new(),
+        }));
+        // Simulate server projector item/started without clientMessageId, followed by tool & snapshot.
+        state.apply_store_event(StoreEvent::WsNotification {
+            workspace_id: "ws-1".to_string(),
+            method: "item/started".to_string(),
+            params: json!({
+                "threadId": "th-1",
+                "turnId": "turn-1",
+                "item": {
+                    "id": "u-srv-1",
+                    "type": "userMessage",
+                    "content": [{ "type": "text", "text": "Run pwd" }]
+                }
+            }),
+        });
+        state.apply_thread_snapshot_response(
+            "ws-1",
+            &json!({
+                "coworkSnapshot": {
+                    "sessionId": "th-1",
+                    "lastEventSeq": 0,
+                    "feed": [
+                        {
+                            "id": "u-srv-1",
+                            "kind": "message",
+                            "role": "user",
+                            "ts": "2026-11-15T12:00:00Z",
+                            "text": "Run pwd"
+                        },
+                        {
+                            "id": "tool-1",
+                            "kind": "tool",
+                            "ts": "2026-11-15T12:00:01Z",
+                            "name": "bash",
+                            "state": "output-available",
+                            "args": { "command": "pwd" },
+                            "result": { "stdout": "/tmp/demo" }
+                        },
+                        {
+                            "id": "tool-2",
+                            "kind": "tool",
+                            "ts": "2026-11-15T12:00:02Z",
+                            "name": "write_file",
+                            "state": "approval-requested",
+                            "args": { "path": "a.txt" }
+                        },
+                        {
+                            "id": "a-srv-1",
+                            "kind": "message",
+                            "role": "assistant",
+                            "ts": "2026-11-15T12:00:03Z",
+                            "text": "/tmp/demo"
+                        }
+                    ]
+                }
+            }),
+        );
+
+        let feed = &state.thread_runtime_by_id["th-1"].feed;
+        assert_eq!(feed.len(), 4, "confirmed user message must not duplicate");
+        assert!(matches!(
+            &feed[0],
+            FeedItem::Message {
+                role: FeedMessageRole::User,
+                content,
+                ..
+            } if content == "Run pwd"
+        ));
+        assert!(matches!(
+            &feed[1],
+            FeedItem::Tool {
+                tool_name,
+                status: ToolRunStatus::Completed,
+                streaming: false,
+                input,
+                output: Some(out),
+                ..
+            } if tool_name == "bash" && input["command"] == "pwd" && out["stdout"] == "/tmp/demo"
+        ));
+        assert!(matches!(
+            &feed[2],
+            FeedItem::Tool {
+                tool_name,
+                status: ToolRunStatus::Pending,
+                streaming: false,
+                ..
+            } if tool_name == "write_file"
+        ));
+        assert!(matches!(
+            parse_snapshot_feed_item(&json!({
+                "id": "tool-err",
+                "kind": "tool",
+                "name": "bash",
+                "state": "output-error",
+                "args": { "command": "false" },
+                "result": { "error": "exit 1" }
+            })),
+            Some(FeedItem::Tool {
+                status: ToolRunStatus::Failed,
+                error: Some(err),
+                ..
+            }) if err == "exit 1"
+        ));
+        assert!(matches!(
+            parse_snapshot_feed_item(&json!({
+                "id": "tool-den",
+                "kind": "tool",
+                "name": "bash",
+                "state": "output-denied"
+            })),
+            Some(FeedItem::Tool {
+                status: ToolRunStatus::Declined,
+                ..
+            })
+        ));
+
+        // Sending the exact same prompt a second time while an older snapshot (with only the
+        // first confirmed "Run pwd") arrives must keep the unpersisted second optimistic message.
+        state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some("th-1".to_string()),
+            text: "Run pwd".to_string(),
+            busy_policy: ThreadBusyPolicy::Steer,
+            attachments: Vec::new(),
+            references: Vec::new(),
+        }));
+        state.apply_thread_snapshot_response(
+            "ws-1",
+            &json!({
+                "coworkSnapshot": {
+                    "sessionId": "th-1",
+                    "lastEventSeq": 0,
+                    "feed": [
+                        {
+                            "id": "u-srv-1",
+                            "kind": "message",
+                            "role": "user",
+                            "ts": "2026-11-15T12:00:00Z",
+                            "text": "Run pwd"
+                        },
+                        {
+                            "id": "a-srv-1",
+                            "kind": "message",
+                            "role": "assistant",
+                            "ts": "2026-11-15T12:00:03Z",
+                            "text": "/tmp/demo"
+                        }
+                    ]
+                }
+            }),
+        );
+        let feed = &state.thread_runtime_by_id["th-1"].feed;
+        assert_eq!(
+            feed.len(),
+            3,
+            "repeat optimistic user prompt must be preserved"
+        );
+        assert!(matches!(
+            &feed[2],
+            FeedItem::Message {
+                id,
+                role: FeedMessageRole::User,
+                content,
+                client_message_id: Some(_),
+                ..
+            } if id.starts_with("optimistic-") && content == "Run pwd"
+        ));
+    }
+
+    #[test]
+    fn load_presentation_preview_routes_via_rpc_handles_stale_and_file_changed() {
+        let mut state = AppState::default();
+        state.workspaces.push(WorkspaceRecord {
+            id: "ws-1".to_string(),
+            name: "Repo".to_string(),
+            path: "/ws".to_string(),
+            ..Default::default()
+        });
+
+        // 1) Loading a .pptx deck sets loading presentation state and emits JSON-RPC request.
+        state.dispatch(Action::Native(NativeAction::LoadFilePreview {
+            workspace_id: "ws-1".to_string(),
+            path: "slides/deck.pptx".to_string(),
+        }));
+        assert!(
+            state
+                .services
+                .emitted_native_commands
+                .iter()
+                .all(|cmd| !matches!(cmd, NativeCommand::ReadFilePreview { .. })),
+            "presentations must not fall back to native ReadFilePreview"
+        );
+        let (req_1, method_1, params_1) = match state.services.emitted_ws_commands.last() {
+            Some(WsCommand::SendRequest {
+                request_id,
+                method,
+                params,
+                ..
+            }) => (*request_id, method.clone(), params.clone()),
+            other => panic!("expected SendRequest, got {other:?}"),
+        };
+        assert_eq!(method_1, "cowork/workspace/presentation/preview");
+        assert_eq!(
+            params_1,
+            json!({ "cwd": "/ws", "path": "/ws/slides/deck.pptx" })
+        );
+        let preview = state.active_file_preview.as_ref().expect("preview opened");
+        assert_eq!(preview.title, "deck.pptx");
+        assert!(preview.error.is_none());
+        assert!(preview.presentation.as_ref().is_some_and(|p| p.loading));
+
+        // 2) Switching to another .ppt deck before req_1 finishes ignores late req_1 response.
+        state.dispatch(Action::Native(NativeAction::LoadFilePreview {
+            workspace_id: "ws-1".to_string(),
+            path: "/ws/other.ppt".to_string(),
+        }));
+        let req_2 = match state.services.emitted_ws_commands.last() {
+            Some(WsCommand::SendRequest { request_id, .. }) => *request_id,
+            other => panic!("expected second SendRequest, got {other:?}"),
+        };
+        assert_ne!(req_1, req_2);
+
+        state.apply_ws_response(
+            "ws-1",
+            req_1,
+            "cowork/workspace/presentation/preview",
+            Ok(json!({
+                "ok": true,
+                "slides": [{ "slideIndex": 0, "pngBase64": "data:image/png;base64,AAA=" }],
+                "renderingMode": "rendered",
+                "warnings": []
+            })),
+        );
+        let current = state.active_file_preview.as_ref().expect("still active");
+        assert_eq!(current.path, "/ws/other.ppt");
+        assert!(current.presentation.as_ref().is_some_and(|p| p.loading));
+
+        // 3) Valid response for req_2 hydrates presentation slides cleanly.
+        state.apply_ws_response(
+            "ws-1",
+            req_2,
+            "cowork/workspace/presentation/preview",
+            Ok(json!({
+                "ok": true,
+                "slides": [
+                    { "slideIndex": 0, "title": "Intro", "pngBase64": "data:image/png;base64,BBB=" },
+                    { "slideIndex": 1, "title": "End", "pngBase64": "data:image/png;base64,CCC=" }
+                ],
+                "renderingMode": "text",
+                "warnings": ["Text-only fallback"]
+            })),
+        );
+        let current = state.active_file_preview.as_ref().expect("still active");
+        let pres = current.presentation.as_ref().expect("presentation data");
+        assert!(!pres.loading);
+        assert_eq!(pres.slides.len(), 2);
+        assert_eq!(pres.rendering_mode.as_deref(), Some("text"));
+        assert!(current.error.is_none());
+
+        // 4) Matching cowork/workspace/fileChanged re-fetches presentation preview.
+        let before_cmds = state.services.emitted_ws_commands.len();
+        state.apply_workspace_file_changed("ws-1", &json!({ "path": "other.ppt" }));
+        assert_eq!(state.services.emitted_ws_commands.len(), before_cmds + 1);
+        let req_3 = match state.services.emitted_ws_commands.last() {
+            Some(WsCommand::SendRequest {
+                request_id, method, ..
+            }) if method == "cowork/workspace/presentation/preview" => *request_id,
+            other => panic!("expected refresh SendRequest, got {other:?}"),
+        };
+        assert!(
+            state
+                .active_file_preview
+                .as_ref()
+                .and_then(|p| p.presentation.as_ref())
+                .is_some_and(|p| p.loading)
+        );
+
+        // 5) Offline / transport error populates presentation error without workspace/settings noise.
+        state.apply_ws_response(
+            "ws-1",
+            req_3,
+            "cowork/workspace/presentation/preview",
+            Err(WsRpcError {
+                code: -32000,
+                message: "Workspace socket offline".to_string(),
+                data: None,
+            }),
+        );
+        let current = state.active_file_preview.as_ref().expect("preview kept");
+        assert!(current.error.is_none());
+        let pres = current.presentation.as_ref().expect("error presentation");
+        assert!(!pres.loading);
+        assert_eq!(
+            pres.error_message.as_deref(),
+            Some("Workspace socket offline")
+        );
+        assert!(state.settings_mutation_error.is_none());
+        assert!(
+            state
+                .workspace_runtime_by_id
+                .get("ws-1")
+                .is_none_or(|rt| rt.last_error.is_none())
+        );
     }
 
     #[test]
@@ -20917,6 +27596,341 @@ mod tests {
                         && params.get("afterSeq").is_none_or(Value::is_null)
             )
         }));
+    }
+
+    #[test]
+    fn an_empty_saved_task_draft_does_not_open_the_task_form() {
+        // The previous app saved `creationDrafts.task` for every profile, with a fresh retry key
+        // and no project, even when the form was empty.
+        let mut state = AppState::default();
+        let persisted = PersistedDesktopState {
+            workspaces: vec![WorkspaceRecord::new("ws-a", "Alpha", "/tmp/alpha", 1)],
+            active_workspace_id: Some("ws-a".to_string()),
+            task_creation_draft: TaskCreationDraftState {
+                workspace_id: String::new(),
+                title: String::new(),
+                objective: String::new(),
+                idempotency_key: "8f1d2c3e-legacy".to_string(),
+            },
+            ..PersistedDesktopState::default()
+        };
+        state.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(persisted),
+            is_packaged: false,
+            system_dark: None,
+        });
+        assert!(!state.shell_ui.task_create_open);
+        assert!(state.shell_ui.task_create_idempotency_key.is_none());
+        assert!(state.current_task_creation_draft().is_empty());
+    }
+
+    #[test]
+    fn task_draft_for_another_project_survives_restore_and_returns_when_selected() {
+        let mut state = AppState::default();
+        let draft = TaskCreationDraftState {
+            workspace_id: "ws-a".to_string(),
+            title: "Audit migrations".to_string(),
+            objective: "Check every persisted field".to_string(),
+            idempotency_key: "key-a".to_string(),
+        };
+        let persisted = PersistedDesktopState {
+            workspaces: vec![
+                WorkspaceRecord::new("ws-a", "Alpha", "/tmp/alpha", 1),
+                WorkspaceRecord::new("ws-b", "Beta", "/tmp/beta", 2),
+            ],
+            active_workspace_id: Some("ws-b".to_string()),
+            task_creation_draft: draft.clone(),
+            ..PersistedDesktopState::default()
+        };
+        state.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(persisted),
+            is_packaged: false,
+            system_dark: None,
+        });
+        assert_eq!(state.active_workspace_id.as_deref(), Some("ws-b"));
+        // Not shown in project B's form...
+        assert!(state.shell_ui.task_create_title_edit.text.is_empty());
+        // ...but the next save keeps it instead of overwriting it with the empty form.
+        assert_eq!(state.current_task_creation_draft(), draft);
+
+        state.dispatch(Action::Navigate(NavAction::SelectWorkspace(
+            "ws-a".to_string(),
+        )));
+        assert_eq!(state.active_workspace_id.as_deref(), Some("ws-a"));
+        assert!(state.shell_ui.task_create_open);
+        assert_eq!(
+            state.shell_ui.task_create_title_edit.text,
+            "Audit migrations"
+        );
+        assert_eq!(
+            state.shell_ui.task_create_objective_edit.text,
+            "Check every persisted field"
+        );
+        assert_eq!(
+            state.shell_ui.task_create_idempotency_key,
+            Some(("ws-a".to_string(), "key-a".to_string()))
+        );
+        assert!(state.deferred_task_creation_draft.is_none());
+        assert_eq!(state.current_task_creation_draft(), draft);
+    }
+
+    #[test]
+    fn legacy_task_brief_for_another_project_is_kept_and_shown_when_selected() {
+        // A draft saved by the old task form, for project A, with sections the native form has
+        // no field for.
+        let legacy = crate::native::persistence::core_state_from_document(&json!({
+            "creationDrafts": { "task": {
+                "workspaceId": "ws-a",
+                "title": "Audit migrations",
+                "objective": "Check every persisted field",
+                "context": "Users upgrade from the old app.",
+                "acceptanceCriteria": "No field is lost",
+                "idempotencyKey": "key-a"
+            }}
+        }))
+        .task_creation_draft;
+        let folded = "Check every persisted field\n\n\
+            Context:\nUsers upgrade from the old app.\n\n\
+            Acceptance criteria:\nNo field is lost";
+        assert_eq!(legacy.objective, folded);
+
+        let mut state = AppState::default();
+        let persisted = PersistedDesktopState {
+            workspaces: vec![
+                WorkspaceRecord::new("ws-a", "Alpha", "/tmp/alpha", 1),
+                WorkspaceRecord::new("ws-b", "Beta", "/tmp/beta", 2),
+            ],
+            active_workspace_id: Some("ws-b".to_string()),
+            task_creation_draft: legacy.clone(),
+            ..PersistedDesktopState::default()
+        };
+        state.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(persisted),
+            is_packaged: false,
+            system_dark: None,
+        });
+        // Held back from project B's form, but saved with its whole brief.
+        assert!(state.shell_ui.task_create_objective_edit.text.is_empty());
+        assert_eq!(state.current_task_creation_draft(), legacy);
+
+        state.dispatch(Action::Navigate(NavAction::SelectWorkspace(
+            "ws-a".to_string(),
+        )));
+        assert_eq!(state.shell_ui.task_create_objective_edit.text, folded);
+        assert_eq!(state.current_task_creation_draft(), legacy);
+    }
+
+    fn canvas_test_state(status: CanvasDocumentStatus, draft: &str) -> AppState {
+        let mut state = AppState {
+            now_secs: 10.0,
+            canvas_document: Some(CanvasDocumentSession {
+                workspace_id: "ws-1".to_string(),
+                document_id: "doc-1".to_string(),
+                generation: 1,
+                path: "notes.md".to_string(),
+                disk_content: "A".to_string(),
+                draft_content: draft.to_string(),
+                edit_revision: 1,
+                last_saved_edit_revision: 0,
+                truncated: false,
+                revision: None,
+                status,
+                last_saved_at_secs: None,
+                dirty_since_secs: Some(9.0),
+                last_poll_secs: 10.0,
+            }),
+            ..AppState::default()
+        };
+        // A draft thread queues sent messages, which makes a dispatched request observable.
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            draft: true,
+            ..ThreadRecord::default()
+        });
+        state.chat_ui.canvas.prompt_edit = TextEdit::new("tighten the intro");
+        state
+    }
+
+    fn submit_canvas_request(state: &mut AppState) {
+        state.dispatch(Action::Chat(ChatAction::SubmitCanvasEditRequest {
+            thread_id: "th-1".to_string(),
+            request: "tighten the intro".to_string(),
+            text: "<canvas>notes.md</canvas> tighten the intro".to_string(),
+            busy_policy: ThreadBusyPolicy::Queue,
+            references: Vec::new(),
+        }));
+    }
+
+    fn canvas_request_sent(state: &AppState) -> bool {
+        state
+            .pending_thread_messages
+            .get("th-1")
+            .is_some_and(|q| q.iter().any(|m| m.text.contains("tighten the intro")))
+    }
+
+    fn last_canvas_save_rpc(state: &AppState) -> u64 {
+        state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "cowork/workspace/document/save" => Some(*request_id),
+                _ => None,
+            })
+            .expect("canvas save rpc")
+    }
+
+    #[test]
+    fn canvas_edit_request_waits_for_unsaved_draft_to_save() {
+        let mut state = canvas_test_state(CanvasDocumentStatus::Ready, "B");
+        submit_canvas_request(&mut state);
+
+        // The agent would read the stale file, so nothing is sent until the draft is saved.
+        assert!(!canvas_request_sent(&state));
+        assert!(matches!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Saving
+        ));
+        assert_eq!(state.chat_ui.canvas.prompt_edit.text, "tighten the intro");
+
+        let save_rpc = last_canvas_save_rpc(&state);
+        state.apply_canvas_rpc_response(
+            save_rpc,
+            "cowork/workspace/document/save",
+            &json!({ "ok": true, "documentId": "doc-1", "generation": 1, "editRevision": 1, "status": "saved" }),
+        );
+        assert!(canvas_request_sent(&state));
+        assert!(state.pending_canvas_prompt.is_none());
+        assert!(state.chat_ui.canvas.prompt_edit.text.is_empty());
+    }
+
+    #[test]
+    fn canvas_edit_request_is_kept_when_the_flush_save_fails() {
+        let mut state = canvas_test_state(CanvasDocumentStatus::Ready, "B");
+        submit_canvas_request(&mut state);
+        let save_rpc = last_canvas_save_rpc(&state);
+        state.apply_canvas_rpc_response(
+            save_rpc,
+            "cowork/workspace/document/save",
+            &json!({
+                "ok": false,
+                "documentId": "doc-1",
+                "generation": 1,
+                "error": { "kind": "conflict", "message": "changed on disk" }
+            }),
+        );
+        assert!(!canvas_request_sent(&state));
+        assert!(state.pending_canvas_prompt.is_none());
+        assert_eq!(state.chat_ui.canvas.prompt_edit.text, "tighten the intro");
+        assert!(state.chat_ui.canvas.local_error.is_some());
+
+        // While the conflict stands, a new attempt is refused outright.
+        submit_canvas_request(&mut state);
+        assert!(!canvas_request_sent(&state));
+        assert!(state.pending_canvas_prompt.is_none());
+    }
+
+    #[test]
+    fn canvas_edit_request_retries_a_failed_save_and_sends_clean_documents_immediately() {
+        let mut state = canvas_test_state(
+            CanvasDocumentStatus::SaveError {
+                kind: None,
+                message: "disk full".to_string(),
+            },
+            "B",
+        );
+        submit_canvas_request(&mut state);
+        assert!(
+            !canvas_request_sent(&state),
+            "a failed save must be retried first"
+        );
+        let save_rpc = last_canvas_save_rpc(&state);
+        state.apply_canvas_rpc_response(
+            save_rpc,
+            "cowork/workspace/document/save",
+            &json!({ "ok": true, "documentId": "doc-1", "generation": 1, "editRevision": 1, "status": "saved" }),
+        );
+        assert!(canvas_request_sent(&state));
+
+        // Nothing unsaved: the request goes out right away.
+        let mut clean = canvas_test_state(CanvasDocumentStatus::Ready, "A");
+        submit_canvas_request(&mut clean);
+        assert!(canvas_request_sent(&clean));
+    }
+
+    #[test]
+    fn canvas_save_advances_disk_baseline_when_user_undoes_while_save_in_flight() {
+        let mut state = AppState {
+            now_secs: 10.0,
+            canvas_document: Some(CanvasDocumentSession {
+                workspace_id: "ws-1".to_string(),
+                document_id: "doc-1".to_string(),
+                generation: 1,
+                path: "notes.md".to_string(),
+                disk_content: "A".to_string(),
+                draft_content: "B".to_string(),
+                edit_revision: 1,
+                last_saved_edit_revision: 0,
+                truncated: false,
+                revision: None,
+                status: CanvasDocumentStatus::Ready,
+                last_saved_at_secs: None,
+                dirty_since_secs: Some(9.0),
+                last_poll_secs: 10.0,
+            }),
+            ..AppState::default()
+        };
+
+        // Start saving "B".
+        state.request_canvas_save();
+        let save_rpc_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "cowork/workspace/document/save" => Some(*request_id),
+                _ => None,
+            })
+            .expect("canvas save rpc");
+
+        // Before the save response returns, user undoes back to "A".
+        {
+            let doc = state.canvas_document.as_mut().unwrap();
+            doc.draft_content = "A".to_string();
+            doc.edit_revision = 2;
+        }
+
+        // Server confirms "B" was written to disk.
+        state.now_secs = 10.5;
+        state.apply_canvas_rpc_response(
+            save_rpc_id,
+            "cowork/workspace/document/save",
+            &json!({
+                "ok": true,
+                "status": "saved",
+                "documentId": "doc-1",
+                "generation": 1,
+                "editRevision": 1,
+                "revision": { "mtimeMs": 1234.0, "size": 1 }
+            }),
+        );
+
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.disk_content, "B");
+        assert_eq!(doc.draft_content, "A");
+        assert!(
+            doc.dirty(),
+            "undo back to A must remain dirty against disk B"
+        );
+        assert_eq!(doc.dirty_since_secs, Some(10.5));
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
     }
 
     #[test]
@@ -21524,8 +28538,10 @@ mod tests {
 
     #[test]
     fn refresh_preserves_the_open_stream_until_it_settles() {
-        let mut state = AppState::default();
-        state.active_workspace_id = Some("ws".into());
+        let mut state = AppState {
+            active_workspace_id: Some("ws".into()),
+            ..Default::default()
+        };
         state.nav.update(NavigationPatch {
             active_thread_id: Some(Some("live".into())),
             ..Default::default()
@@ -22466,6 +29482,29 @@ mod tests {
     }
 
     #[test]
+    fn a_project_added_to_a_fresh_profile_does_not_turn_backups_on() {
+        // Nothing has enabled backups, and the first project's server has not reported its
+        // configuration yet, so a second project has no opt-in to inherit.
+        let mut state = AppState::default();
+        state.desktop_settings.per_workspace_settings = false;
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-first", "First", "/tmp/first", 1));
+        state.active_workspace_id = Some("ws-first".to_string());
+
+        state.dispatch(Action::Native(NativeAction::AddWorkspace {
+            path: std::path::PathBuf::from("/tmp/second"),
+            name: Some("Second".to_string()),
+        }));
+        let added = state
+            .workspaces
+            .iter()
+            .find(|w| w.path == "/tmp/second")
+            .expect("added workspace");
+        assert!(!added.default_backups_enabled);
+    }
+
+    #[test]
     fn adding_workspace_and_quick_chat_inherit_shared_defaults() {
         let mut state = AppState::default();
         state.desktop_settings.per_workspace_settings = false;
@@ -22477,6 +29516,7 @@ mod tests {
         source.default_preferred_child_model_ref = Some("anthropic:claude-haiku-4-5".to_string());
         source.default_allowed_child_model_refs = vec!["anthropic:claude-haiku-4-5".to_string()];
         source.default_enable_mcp = false;
+        source.default_backups_enabled = false;
         source.yolo = true;
         source.user_name = Some("Ada".to_string());
         source.defaults = json!({ "provider": "anthropic", "model": "claude-sonnet-4-6" });
@@ -22511,6 +29551,7 @@ mod tests {
             vec!["anthropic:claude-haiku-4-5".to_string()]
         );
         assert!(!added.default_enable_mcp);
+        assert!(!added.default_backups_enabled);
         assert!(added.yolo);
         assert_eq!(added.user_name.as_deref(), Some("Ada"));
 
@@ -23277,19 +30318,6 @@ mod tests {
         type_in_composer(s, text);
     }
 
-    fn last_saved_snapshot(state: &AppState) -> PersistedDesktopState {
-        state
-            .services
-            .emitted_native_commands
-            .iter()
-            .rev()
-            .find_map(|cmd| match cmd {
-                NativeCommand::SavePersistedState(snap) => Some(snap.as_ref().clone()),
-                _ => None,
-            })
-            .expect("expected SavePersistedState")
-    }
-
     fn saved_draft_text(hub: &AppState, key: &str) -> Option<String> {
         last_saved_snapshot(hub)
             .composer_drafts
@@ -23529,6 +30557,211 @@ mod tests {
         state.reconcile_deleted_thread("ws-1", "th-1");
         let deleted_doc = save(&mut state, archived_doc);
         assert!(deleted_doc["composerDrafts"].get("thread:th-1").is_none());
+    }
+
+    /// An upgraded profile whose only unfinished prompt is the old app's
+    /// `creationDrafts.research`, optionally next to native `composerDrafts`.
+    fn legacy_research_profile(composer_drafts: Option<Value>, research: Value) -> Value {
+        let mut doc = json!({
+            "version": 2,
+            "workspaces": [{
+                "id": "ws-1",
+                "name": "Alpha",
+                "path": "/tmp/alpha",
+                "workspaceKind": "project",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "lastOpenedAt": "2026-01-01T00:00:00Z"
+            }],
+            "threads": [],
+            "activeWorkspaceId": "ws-1",
+            "creationDrafts": { "research": research }
+        });
+        if let Some(drafts) = composer_drafts {
+            doc["composerDrafts"] = drafts;
+        }
+        doc
+    }
+
+    fn legacy_research_value(attachments: Value) -> Value {
+        json!({
+            "revision": 2,
+            "generation": 0,
+            "updatedAt": "2026-01-02T00:00:00.000Z",
+            "text": "draft from the old app",
+            "attachments": attachments,
+            "references": [],
+            "provider": null,
+            "model": null,
+            "reasoningEffort": null
+        })
+    }
+
+    fn hydrate_from_doc(doc: &Value) -> AppState {
+        let mut state = AppState::default();
+        state.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(crate::native::persistence::core_state_from_document(doc)),
+            is_packaged: false,
+            system_dark: None,
+        });
+        state
+    }
+
+    fn last_saved_snapshot(state: &AppState) -> PersistedDesktopState {
+        state
+            .services
+            .emitted_native_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                NativeCommand::SavePersistedState(snap) => Some(snap.as_ref().clone()),
+                _ => None,
+            })
+            .expect("expected SavePersistedState")
+    }
+
+    #[test]
+    fn legacy_research_draft_restores_into_landing_composer_once() {
+        let legacy_doc = legacy_research_profile(
+            None,
+            legacy_research_value(json!([{
+                "filename": "notes.txt",
+                "mimeType": "text/plain",
+                "size": 5,
+                "contentBase64": "aGVsbG8="
+            }])),
+        );
+        let state = hydrate_from_doc(&legacy_doc);
+        assert_eq!(state.composer_key(), "new:project:ws-1");
+        assert_eq!(state.composer_edit.text, "draft from the old app");
+        let draft = state.composer_drafts.get("new:project:ws-1").unwrap();
+        assert_eq!(draft.attachments.len(), 1);
+        assert!(
+            !state
+                .toasts
+                .iter()
+                .any(|t| t.key == "legacy-draft-attachments")
+        );
+
+        // The migration is saved right away and the legacy entry is gone from that save.
+        let saved_doc = crate::native::persistence::merge_core_snapshot_into_document(
+            legacy_doc,
+            &last_saved_snapshot(&state),
+        );
+        assert!(saved_doc["creationDrafts"].get("research").is_none());
+        assert_eq!(
+            saved_doc["composerDrafts"]["new:project:ws-1"]["text"],
+            json!("draft from the old app")
+        );
+
+        // A second launch restores the same single draft and has nothing left to migrate.
+        let reloaded_core = crate::native::persistence::core_state_from_document(&saved_doc);
+        assert!(reloaded_core.legacy_research_draft.is_none());
+        let reloaded = hydrate_from_doc(&saved_doc);
+        assert_eq!(reloaded.composer_edit.text, "draft from the old app");
+        let new_chat_drafts: Vec<&String> = reloaded
+            .composer_drafts
+            .keys()
+            .filter(|k| k.starts_with("new:"))
+            .collect();
+        assert_eq!(new_chat_drafts, vec!["new:project:ws-1"]);
+        assert_eq!(
+            reloaded.composer_drafts.get("new:project:ws-1"),
+            Some(draft)
+        );
+    }
+
+    #[test]
+    fn newer_native_new_chat_draft_wins_over_legacy_research_draft() {
+        let legacy_doc = legacy_research_profile(
+            Some(json!({
+                "new:project:ws-1": {
+                    "text": "typed in the native app",
+                    "attachments": [],
+                    "references": []
+                }
+            })),
+            legacy_research_value(json!([{ "filename": "lost.pdf" }])),
+        );
+        let state = hydrate_from_doc(&legacy_doc);
+        assert_eq!(state.composer_edit.text, "typed in the native app");
+        assert_eq!(
+            state
+                .composer_drafts
+                .get("new:project:ws-1")
+                .map(|d| (d.text.as_str(), d.attachments.len())),
+            Some(("typed in the native app", 0))
+        );
+        // The superseded legacy draft is not announced either.
+        assert!(
+            !state
+                .toasts
+                .iter()
+                .any(|t| t.key == "legacy-draft-attachments")
+        );
+
+        let saved_doc = crate::native::persistence::merge_core_snapshot_into_document(
+            legacy_doc,
+            &last_saved_snapshot(&state),
+        );
+        assert!(saved_doc["creationDrafts"].get("research").is_none());
+        assert_eq!(
+            saved_doc["composerDrafts"]["new:project:ws-1"]["text"],
+            json!("typed in the native app")
+        );
+    }
+
+    #[test]
+    fn sent_or_cleared_legacy_research_draft_leaves_nothing_to_resurrect() {
+        let legacy_doc = legacy_research_profile(None, legacy_research_value(json!([])));
+        let mut state = hydrate_from_doc(&legacy_doc);
+        assert_eq!(state.composer_edit.text, "draft from the old app");
+        // What a send (or clearing the composer) leaves behind for the landing composer.
+        state.composer_drafts.remove("new:project:ws-1");
+        state.composer_edit = TextEdit::new("");
+        state.persist_state_for_shutdown();
+
+        // Even against the on-disk document that still holds the legacy entry.
+        let saved_doc = crate::native::persistence::merge_core_snapshot_into_document(
+            legacy_doc,
+            &last_saved_snapshot(&state),
+        );
+        assert!(saved_doc["creationDrafts"].get("research").is_none());
+        assert!(saved_doc.get("composerDrafts").is_none());
+        let reloaded = hydrate_from_doc(&saved_doc);
+        assert!(reloaded.composer_edit.text.is_empty());
+        assert!(!reloaded.composer_drafts.contains_key("new:project:ws-1"));
+    }
+
+    #[test]
+    fn legacy_research_draft_names_attachments_it_could_not_restore() {
+        let legacy_doc = legacy_research_profile(
+            None,
+            legacy_research_value(json!([
+                { "filename": "kept.txt", "mimeType": "text/plain", "contentBase64": "aGk=" },
+                { "filename": "missing.pdf", "mimeType": "application/pdf", "size": 2048 }
+            ])),
+        );
+        let state = hydrate_from_doc(&legacy_doc);
+        assert_eq!(state.composer_edit.text, "draft from the old app");
+        assert_eq!(
+            state
+                .composer_drafts
+                .get("new:project:ws-1")
+                .map(|d| d.attachments.clone()),
+            Some(vec![TurnAttachmentInputPart::InlineFile {
+                filename: "kept.txt".to_string(),
+                content_base64: "aGk=".to_string(),
+                mime_type: "text/plain".to_string(),
+            }])
+        );
+        let toast = state
+            .toasts
+            .iter()
+            .find(|t| t.key == "legacy-draft-attachments")
+            .expect("user is told which attachments were left out");
+        let description = toast.description.as_deref().unwrap_or_default();
+        assert!(description.contains("missing.pdf"), "{description}");
+        assert!(!description.contains("kept.txt"), "{description}");
     }
 
     #[test]
@@ -24445,6 +31678,372 @@ mod tests {
     }
 
     #[test]
+    fn canvas_rename_reopens_harness_session_and_preserves_unsaved_edits() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.open_canvas_document("ws-1".to_string(), "/tmp/demo/notes.md".to_string());
+        let open_req_1 = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "cowork/workspace/document/open" => Some(*request_id),
+                _ => None,
+            })
+            .unwrap();
+        let initial_gen = state.canvas_document.as_ref().unwrap().generation;
+        state.apply_canvas_rpc_response(
+            open_req_1,
+            "cowork/workspace/document/open",
+            &json!({
+                "ok": true,
+                "document": {
+                    "documentId": state.canvas_document.as_ref().unwrap().document_id,
+                    "generation": initial_gen,
+                    "path": "/tmp/demo/notes.md",
+                    "content": "original",
+                    "truncated": false
+                }
+            }),
+        );
+        // Simulate unsaved user edit before renaming the file.
+        {
+            let doc = state.canvas_document.as_mut().unwrap();
+            doc.draft_content = "unsaved edits".to_string();
+            doc.edit_revision += 1;
+            doc.dirty_since_secs = Some(10.0);
+        }
+        let cmds_before = state.services.emitted_ws_commands.len();
+
+        state.apply_store_event(StoreEvent::WorkspaceEntryRenamed {
+            workspace_id: "ws-1".to_string(),
+            old_path: "/tmp/demo/notes.md".to_string(),
+            new_path: "/tmp/demo/renamed.md".to_string(),
+        });
+
+        let new_cmds = &state.services.emitted_ws_commands[cmds_before..];
+        assert!(new_cmds.iter().any(|c| matches!(
+            c,
+            WsCommand::SendRequest { method, params, .. }
+                if method == "cowork/workspace/document/close"
+                    && params["generation"] == json!(initial_gen)
+        )));
+        let (reopen_req_id, reopen_gen) = new_cmds
+            .iter()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == "cowork/workspace/document/open"
+                    && params["path"] == json!("/tmp/demo/renamed.md") =>
+                {
+                    Some((*request_id, params["generation"].as_u64().unwrap()))
+                }
+                _ => None,
+            })
+            .expect("rename must reopen canvas session at new path");
+        assert!(reopen_gen > initial_gen);
+
+        state.apply_canvas_rpc_response(
+            reopen_req_id,
+            "cowork/workspace/document/open",
+            &json!({
+                "ok": true,
+                "document": {
+                    "documentId": state.canvas_document.as_ref().unwrap().document_id,
+                    "generation": reopen_gen,
+                    "path": "/tmp/demo/renamed.md",
+                    "content": "original",
+                    "truncated": false
+                }
+            }),
+        );
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.path, "/tmp/demo/renamed.md");
+        assert_eq!(doc.generation, reopen_gen);
+        assert_eq!(doc.disk_content, "original");
+        assert_eq!(doc.draft_content, "unsaved edits");
+        assert!(doc.dirty());
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
+
+        // Saving now targets the reopened generation.
+        state.request_canvas_save();
+        assert!(state.services.emitted_ws_commands.iter().rev().any(|c| {
+            matches!(
+                c,
+                WsCommand::SendRequest { method, params, .. }
+                    if method == "cowork/workspace/document/save"
+                        && params["generation"] == json!(reopen_gen)
+                        && params["content"] == json!("unsaved edits")
+            )
+        }));
+    }
+
+    /// Opens `/tmp/demo/notes.md` holding `content` at revision `fp-1` and returns the state.
+    fn canvas_rename_fixture(content: &str) -> AppState {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.now_secs = 100.0;
+        state.open_canvas_document("ws-1".to_string(), "/tmp/demo/notes.md".to_string());
+        let open_req = last_canvas_request(&state, "cowork/workspace/document/open")
+            .expect("open request")
+            .0;
+        let (document_id, generation) = {
+            let doc = state.canvas_document.as_ref().unwrap();
+            (doc.document_id.clone(), doc.generation)
+        };
+        state.apply_canvas_rpc_response(
+            open_req,
+            "cowork/workspace/document/open",
+            &json!({
+                "ok": true,
+                "document": {
+                    "documentId": document_id,
+                    "generation": generation,
+                    "path": "/tmp/demo/notes.md",
+                    "content": content,
+                    "truncated": false,
+                    "revision": { "modifiedAtMs": 1000.0, "changeTimeMs": 1000.0, "size": 8, "fingerprint": "fp-1" }
+                }
+            }),
+        );
+        assert_eq!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Ready
+        );
+        state
+    }
+
+    fn last_canvas_request(state: &AppState, wanted: &str) -> Option<(u64, Value)> {
+        state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == wanted => Some((*request_id, params.clone())),
+                _ => None,
+            })
+    }
+
+    fn edit_canvas_draft(state: &mut AppState, content: &str) {
+        let (document_id, generation) = {
+            let doc = state.canvas_document.as_ref().unwrap();
+            (doc.document_id.clone(), doc.generation)
+        };
+        state.dispatch(Action::Chat(ChatAction::UpdateCanvasDraft {
+            document_id,
+            generation,
+            content: content.to_string(),
+        }));
+    }
+
+    /// Renames the open document and answers the reopen with `disk_content` at revision `fp-2`.
+    fn rename_and_reopen_canvas(state: &mut AppState, disk_content: &str) {
+        state.apply_store_event(StoreEvent::WorkspaceEntryRenamed {
+            workspace_id: "ws-1".to_string(),
+            old_path: "/tmp/demo/notes.md".to_string(),
+            new_path: "/tmp/demo/renamed.md".to_string(),
+        });
+        let (reopen_req, params) = last_canvas_request(state, "cowork/workspace/document/open")
+            .filter(|(_, params)| params["path"] == json!("/tmp/demo/renamed.md"))
+            .expect("rename must reopen the canvas session at the new path");
+        state.apply_canvas_rpc_response(
+            reopen_req,
+            "cowork/workspace/document/open",
+            &json!({
+                "ok": true,
+                "document": {
+                    "documentId": params["documentId"],
+                    "generation": params["generation"],
+                    "path": "/tmp/demo/renamed.md",
+                    "content": disk_content,
+                    "truncated": false,
+                    "revision": { "modifiedAtMs": 2000.0, "changeTimeMs": 2000.0, "size": 14, "fingerprint": "fp-2" }
+                }
+            }),
+        );
+    }
+
+    fn canvas_save_count(state: &AppState) -> usize {
+        state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .filter(|c| {
+                matches!(c, WsCommand::SendRequest { method, .. }
+                    if method == "cowork/workspace/document/save")
+            })
+            .count()
+    }
+
+    #[test]
+    fn canvas_rename_reopen_keeps_known_conflict_and_never_autosaves_over_external_edits() {
+        let mut state = canvas_rename_fixture("original");
+        edit_canvas_draft(&mut state, "my edits");
+        // A revision poll reports an external edit while the draft is unsaved.
+        let (document_id, generation) = {
+            let doc = state.canvas_document.as_ref().unwrap();
+            (doc.document_id.clone(), doc.generation)
+        };
+        state.apply_canvas_rpc_response(
+            900,
+            "cowork/workspace/document/revision",
+            &json!({
+                "ok": true,
+                "documentId": document_id,
+                "generation": generation,
+                "revision": { "modifiedAtMs": 2000.0, "changeTimeMs": 2000.0, "size": 14, "fingerprint": "fp-2" }
+            }),
+        );
+        assert!(matches!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Conflict { .. }
+        ));
+        let saves_before = canvas_save_count(&state);
+
+        rename_and_reopen_canvas(&mut state, "external edits");
+
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.path, "/tmp/demo/renamed.md");
+        assert_eq!(doc.draft_content, "my edits");
+        assert!(doc.dirty());
+        assert!(
+            matches!(doc.status, CanvasDocumentStatus::Conflict { .. }),
+            "a conflicted draft must stay in conflict after the rename reopen, got {:?}",
+            doc.status
+        );
+        state.now_secs += 60.0;
+        state.drain_events();
+        // An explicit save (Cmd+S) must not slip past the conflict either: the reopened server
+        // session already holds the external revision, so it would accept the overwrite.
+        state.dispatch(Action::Chat(ChatAction::SaveCanvasDocument));
+        assert_eq!(
+            canvas_save_count(&state),
+            saves_before,
+            "no save may overwrite the external edits"
+        );
+        // The ordinary conflict choices still apply: Reload from disk discards the draft.
+        state.dispatch(Action::Chat(ChatAction::ReloadCanvasDocument));
+        let (reload_req, params) =
+            last_canvas_request(&state, "cowork/workspace/document/open").unwrap();
+        state.apply_canvas_rpc_response(
+            reload_req,
+            "cowork/workspace/document/open",
+            &json!({
+                "ok": true,
+                "document": {
+                    "documentId": params["documentId"],
+                    "generation": params["generation"],
+                    "path": "/tmp/demo/renamed.md",
+                    "content": "external edits",
+                    "truncated": false
+                }
+            }),
+        );
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
+        assert_eq!(doc.draft_content, "external edits");
+        assert!(!doc.dirty());
+    }
+
+    #[test]
+    fn canvas_rename_reopen_flags_external_edit_the_dirty_draft_was_not_based_on() {
+        let mut state = canvas_rename_fixture("original");
+        edit_canvas_draft(&mut state, "my edits");
+        // No poll has seen the external edit yet; the reopen is the first read of it.
+        assert_eq!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Ready
+        );
+        let saves_before = canvas_save_count(&state);
+
+        rename_and_reopen_canvas(&mut state, "external edits");
+
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.draft_content, "my edits");
+        assert!(
+            matches!(doc.status, CanvasDocumentStatus::Conflict { .. }),
+            "reopened content that differs from the draft's baseline is a conflict, got {:?}",
+            doc.status
+        );
+        state.now_secs += 60.0;
+        state.drain_events();
+        assert_eq!(
+            canvas_save_count(&state),
+            saves_before,
+            "autosave must not overwrite the external edits"
+        );
+    }
+
+    #[test]
+    fn canvas_rename_reopen_with_unchanged_disk_autosaves_the_dirty_draft() {
+        let mut state = canvas_rename_fixture("original");
+        edit_canvas_draft(&mut state, "my edits");
+
+        rename_and_reopen_canvas(&mut state, "original");
+
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
+        assert_eq!(doc.draft_content, "my edits");
+        assert!(doc.dirty());
+        let reopen_gen = doc.generation;
+        state.now_secs += 60.0;
+        state.drain_events();
+        let (_, params) = last_canvas_request(&state, "cowork/workspace/document/save")
+            .expect("the preserved draft autosaves to the renamed file");
+        assert_eq!(params["generation"], json!(reopen_gen));
+        assert_eq!(params["content"], json!("my edits"));
+    }
+
+    #[test]
+    fn canvas_rename_reopen_reading_back_an_in_flight_save_is_not_a_conflict() {
+        let mut state = canvas_rename_fixture("original");
+        edit_canvas_draft(&mut state, "my edits v1");
+        state.dispatch(Action::Chat(ChatAction::SaveCanvasDocument));
+        assert_eq!(
+            state.canvas_document.as_ref().unwrap().status,
+            CanvasDocumentStatus::Saving
+        );
+        edit_canvas_draft(&mut state, "my edits v2");
+
+        // The rename lands before the save's response; the file now holds our own save.
+        rename_and_reopen_canvas(&mut state, "my edits v1");
+
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
+        assert_eq!(doc.draft_content, "my edits v2");
+        assert!(doc.dirty());
+    }
+
+    #[test]
+    fn canvas_rename_reopen_of_clean_document_loads_new_content_as_ready() {
+        let mut state = canvas_rename_fixture("original");
+
+        rename_and_reopen_canvas(&mut state, "external edits");
+
+        let doc = state.canvas_document.as_ref().unwrap();
+        assert_eq!(doc.status, CanvasDocumentStatus::Ready);
+        assert_eq!(doc.disk_content, "external edits");
+        assert_eq!(doc.draft_content, "external edits");
+        assert!(!doc.dirty());
+    }
+
+    #[test]
     fn canonical_idless_todo_entries_deserialize_in_live_events_and_snapshots() {
         let mut state = AppState::default();
         let canonical_todos = json!([
@@ -24816,6 +32415,327 @@ mod tests {
     }
 
     #[test]
+    fn enabling_shared_settings_copies_all_workspace_defaults_and_clears_inherited_overrides() {
+        use crate::views::settings::workspaces::sync_workspace_defaults_everywhere;
+
+        let mut state = AppState::default();
+        state.desktop_settings.per_workspace_settings = false;
+
+        let mut ws_a = WorkspaceRecord::new("ws-a", "Project A", "/tmp/a", 1);
+        ws_a.default_provider = Some("openai".to_string());
+        ws_a.default_model = Some("gpt-5".to_string());
+        ws_a.default_preferred_child_model = Some("gpt-5-mini".to_string());
+        ws_a.default_child_model_routing_mode = Some("cross-provider-allowlist".to_string());
+        ws_a.default_preferred_child_model_ref = Some("openai:gpt-5-mini".to_string());
+        ws_a.default_allowed_child_model_refs = vec![
+            "openai:gpt-5-mini".to_string(),
+            "anthropic:claude-sonnet-4-6".to_string(),
+        ];
+        ws_a.default_enable_mcp = false;
+        ws_a.default_backups_enabled = true;
+        ws_a.provider_options = Some(json!({ "openai": { "reasoningEffort": "high" } }));
+        ws_a.user_name = Some("Ada".to_string());
+        ws_a.user_profile = Some(json!({
+            "instructions": "Be concise",
+            "work": "Systems",
+            "details": ""
+        }));
+        // Project A sets workflow concurrency, advanced memory, and skill improvement,
+        // while inheriting overflow, tool calling, memory model, and skill improvement model.
+        ws_a.defaults = json!({
+            "defaultWorkflowMaxConcurrentAgents": 6,
+            "defaultAdvancedMemory": true,
+            "defaultSkillImprovementEnabled": true,
+            "defaultSkillImprovementScope": "global",
+            "defaultSkillImprovementExcludedSkills": ["noisy-skill"],
+            "reasoningEffort": "high"
+        });
+
+        let mut ws_b = WorkspaceRecord::new("ws-b", "Project B", "/tmp/b", 2);
+        ws_b.default_provider = Some("anthropic".to_string());
+        ws_b.default_model = Some("claude-sonnet-4-6".to_string());
+        ws_b.default_preferred_child_model = Some("claude-haiku-4-5".to_string());
+        ws_b.default_child_model_routing_mode = Some("same-provider".to_string());
+        ws_b.default_preferred_child_model_ref = Some("anthropic:claude-haiku-4-5".to_string());
+        ws_b.default_allowed_child_model_refs = vec!["google:gemini-2.5-flash".to_string()];
+        ws_b.default_enable_mcp = true;
+        ws_b.default_backups_enabled = false;
+        ws_b.provider_options = Some(json!({ "anthropic": { "thinking": true } }));
+        ws_b.defaults = json!({
+            "defaultToolOutputOverflowChars": 12000,
+            "toolOutputOverflowChars": 12000,
+            "defaultToolCalling": { "codeMode": true, "deferredToolSearch": true, "strategy": "harness" },
+            "toolCalling": { "codeMode": true, "deferredToolSearch": true, "strategy": "harness" },
+            "defaultMemoryGenerationModel": "anthropic:claude-haiku-4-5",
+            "memoryGenerationModel": "anthropic:claude-haiku-4-5",
+            "defaultSkillImprovementModel": "anthropic:claude-haiku-4-5",
+            "skillImprovementModel": "anthropic:claude-haiku-4-5",
+            "defaultWorkflowMaxConcurrentAgents": 2,
+            "workflowMaxConcurrentAgents": 2,
+            "defaultAdvancedMemory": false,
+            "advancedMemory": false,
+            "defaultSkillImprovementEnabled": false,
+            "skillImprovementEnabled": false,
+            "defaultSkillImprovementScope": "workspace",
+            "skillImprovementScope": "workspace",
+            "defaultSkillImprovementExcludedSkills": ["other-skill"],
+            "skillImprovementExcludedSkills": ["other-skill"],
+            "lmStudioEnabled": false
+        });
+
+        state.workspaces.push(ws_a);
+        state.workspaces.push(ws_b);
+        state
+            .workspace_socket_by_id
+            .insert("ws-a".to_string(), WsConnectionState::Connected);
+        state
+            .workspace_socket_by_id
+            .insert("ws-b".to_string(), WsConnectionState::Connected);
+        state.active_workspace_id = Some("ws-a".to_string());
+
+        sync_workspace_defaults_everywhere(&mut state, "ws-a");
+
+        // Desktop workspace B must now match A across all fields and have cleared inherited keys.
+        let b = state.workspaces.iter().find(|w| w.id == "ws-b").unwrap();
+        assert_eq!(b.default_provider.as_deref(), Some("openai"));
+        assert_eq!(b.default_model.as_deref(), Some("gpt-5"));
+        assert_eq!(
+            b.default_preferred_child_model.as_deref(),
+            Some("gpt-5-mini")
+        );
+        assert_eq!(
+            b.default_child_model_routing_mode.as_deref(),
+            Some("cross-provider-allowlist")
+        );
+        assert_eq!(
+            b.default_preferred_child_model_ref.as_deref(),
+            Some("openai:gpt-5-mini")
+        );
+        assert_eq!(
+            b.default_allowed_child_model_refs,
+            vec![
+                "openai:gpt-5-mini".to_string(),
+                "anthropic:claude-sonnet-4-6".to_string()
+            ]
+        );
+        assert_eq!(
+            b.provider_options,
+            Some(json!({ "openai": { "reasoningEffort": "high" } }))
+        );
+        assert_eq!(b.defaults["workflowMaxConcurrentAgents"], json!(6));
+        assert_eq!(b.defaults["advancedMemory"], json!(true));
+        assert_eq!(b.defaults["skillImprovementEnabled"], json!(true));
+        assert_eq!(b.defaults["skillImprovementScope"], json!("global"));
+        assert_eq!(
+            b.defaults["skillImprovementExcludedSkills"],
+            json!(["noisy-skill"])
+        );
+        assert_eq!(b.defaults["reasoningEffort"], json!("high"));
+        assert!(b.defaults.get("lmStudioEnabled").is_none());
+        assert!(b.defaults.get("defaultToolOutputOverflowChars").is_none());
+        assert!(b.defaults.get("toolOutputOverflowChars").is_none());
+        assert!(b.defaults.get("defaultToolCalling").is_none());
+        assert!(b.defaults.get("toolCalling").is_none());
+        assert!(b.defaults.get("defaultMemoryGenerationModel").is_none());
+        assert!(b.defaults.get("memoryGenerationModel").is_none());
+        assert!(b.defaults.get("defaultSkillImprovementModel").is_none());
+        assert!(b.defaults.get("skillImprovementModel").is_none());
+
+        // Harness RPC sent to ws-b must carry all fields AND explicit clear sentinels.
+        let b_rpcs: Vec<&Value> = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .filter_map(|c| match c {
+                WsCommand::SendRequest {
+                    workspace_id,
+                    method,
+                    params,
+                    ..
+                } if workspace_id == "ws-b" && method == "cowork/session/defaults/apply" => {
+                    Some(params)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            b_rpcs.len(),
+            1,
+            "expected exactly one defaults/apply RPC for ws-b"
+        );
+        let cfg = &b_rpcs[0]["config"];
+        assert_eq!(
+            cfg["childModelRoutingMode"],
+            json!("cross-provider-allowlist")
+        );
+        assert_eq!(cfg["preferredChildModel"], json!("gpt-5-mini"));
+        assert_eq!(cfg["preferredChildModelRef"], json!("openai:gpt-5-mini"));
+        assert_eq!(
+            cfg["allowedChildModelRefs"],
+            json!(["openai:gpt-5-mini", "anthropic:claude-sonnet-4-6"])
+        );
+        assert_eq!(cfg["workflowMaxConcurrentAgents"], json!(6));
+        assert_eq!(cfg["advancedMemory"], json!(true));
+        assert_eq!(cfg["skillImprovementEnabled"], json!(true));
+        assert_eq!(cfg["skillImprovementScope"], json!("global"));
+        assert_eq!(
+            cfg["skillImprovementExcludedSkills"],
+            json!(["noisy-skill"])
+        );
+        assert_eq!(
+            cfg["providerOptions"],
+            json!({ "openai": { "reasoningEffort": "high" } })
+        );
+        assert_eq!(cfg["clearToolOutputOverflowChars"], json!(true));
+        assert!(cfg.get("toolOutputOverflowChars").is_none());
+        assert_eq!(cfg["clearToolCalling"], json!(true));
+        assert!(cfg.get("toolCalling").is_none());
+        assert_eq!(cfg["clearMemoryGenerationModel"], json!(true));
+        assert!(cfg.get("memoryGenerationModel").is_none());
+        assert_eq!(cfg["clearSkillImprovementModel"], json!(true));
+        assert!(cfg.get("skillImprovementModel").is_none());
+
+        // Now clear provider options on Project A and re-share to Project B: both desktop state
+        // and the harness `cowork/session/defaults/apply` RPC must carry `clearProviderOptions: true`.
+        state
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == "ws-a")
+            .unwrap()
+            .provider_options = None;
+        state.services.emitted_ws_commands.clear();
+        sync_workspace_defaults_everywhere(&mut state, "ws-a");
+
+        let b_after_clear = state.workspaces.iter().find(|w| w.id == "ws-b").unwrap();
+        assert_eq!(b_after_clear.provider_options, None);
+        assert!(b_after_clear.defaults.get("providerOptions").is_none());
+        assert!(b_after_clear.defaults.get("clearProviderOptions").is_none());
+
+        let b_clear_rpc = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    workspace_id,
+                    method,
+                    params,
+                    ..
+                } if workspace_id == "ws-b" && method == "cowork/session/defaults/apply" => {
+                    Some(params)
+                }
+                _ => None,
+            })
+            .expect("expected defaults/apply RPC for ws-b after clearing providerOptions");
+        assert_eq!(b_clear_rpc["config"]["clearProviderOptions"], json!(true));
+        assert!(b_clear_rpc["config"].get("providerOptions").is_none());
+    }
+
+    #[test]
+    fn generate_memory_uses_the_conversation_workspace_and_waits_for_its_server() {
+        const METHOD: &str = "cowork/memory/advanced/generate";
+        let mut state = AppState {
+            workspaces: vec![
+                WorkspaceRecord::new("ws-a", "Project A", "/project-a", 1),
+                WorkspaceRecord::new("ws-b", "Project B", "/project-b", 1),
+            ],
+            active_workspace_id: Some("ws-b".into()),
+            ..Default::default()
+        };
+        state.threads.push(ThreadRecord {
+            id: "th-a".into(),
+            workspace_id: "ws-a".into(),
+            project_id: Some("ws-b".into()),
+            ..Default::default()
+        });
+
+        state.generate_memory_for_thread("th-a");
+        assert!(state.pending_memory_generation.is_empty());
+        assert!(state.toasts.is_empty());
+        state.threads[0].message_count = 1;
+        state.generate_memory_for_thread("th-a");
+        assert!(state.pending_memory_generation.is_empty());
+        assert_eq!(state.toasts.last().unwrap().title, "Advanced memory is off");
+        state.workspaces[0].defaults = json!({"defaultAdvancedMemory": true});
+        state.generate_memory_for_thread("th-a");
+        assert!(state.pending_memory_generation["ws-a"].1.is_none());
+        assert!(state.services.emitted_native_commands.iter().any(|cmd| matches!(
+            cmd, NativeCommand::StartWorkspaceServer { workspace_id, .. } if workspace_id == "ws-a"
+        )));
+        state
+            .workspace_socket_by_id
+            .insert("ws-a".into(), WsConnectionState::Connected);
+        state.apply_store_event(StoreEvent::WsInitialized {
+            workspace_id: "ws-a".into(),
+            epoch: 0,
+            result: Box::new(
+                serde_json::from_value(json!({
+                    "protocolVersion": "1",
+                    "serverInfo": { "name": "cowork-server" },
+                    "capabilities": { "experimentalApi": true },
+                    "transport": { "type": "websocket", "protocolMode": "jsonrpc-lite" }
+                }))
+                .unwrap(),
+            ),
+        });
+        let id = state.pending_memory_generation["ws-a"].1.unwrap();
+        assert!(state.services.emitted_ws_commands.iter().any(|cmd| matches!(
+            cmd, WsCommand::SendRequest { workspace_id, request_id, method, params, retry_on_disconnect: false, .. }
+                if workspace_id == "ws-a" && *request_id == id && method == METHOD
+                && params == &json!({"cwd": "/project-a", "threadId": "th-a"})
+        )));
+        let count = state.services.emitted_ws_commands.len();
+        state.generate_memory_for_thread("th-a");
+        assert_eq!(state.services.emitted_ws_commands.len(), count);
+        assert!(!state.apply_ws_response("ws-b", id, METHOD, Ok(json!({}))));
+        assert!(!state.apply_ws_response("ws-a", id + 1, METHOD, Ok(json!({}))));
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-a".into(),
+            request_id: id,
+            method: METHOD.into(),
+            result: Ok(
+                json!({"event": {"type": "advanced_memory_list", "memories": [{"slug": "notes"}]}}),
+            ),
+        });
+        assert!(state.pending_memory_generation.is_empty());
+        assert_eq!(
+            state.workspace_runtime_by_id["ws-a"].advanced_memories[0]["slug"],
+            "notes"
+        );
+        assert_eq!(state.toasts.last().unwrap().tone, NotificationTone::Success);
+
+        state.generate_memory_for_thread("th-a");
+        let retry = state.pending_memory_generation["ws-a"].1.unwrap();
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-a".into(),
+            request_id: retry,
+            method: METHOD.into(),
+            result: Err(WsRpcError {
+                code: -32000,
+                message: "Model unavailable".into(),
+                data: None,
+            }),
+        });
+        assert!(state.pending_memory_generation.is_empty());
+        let toast = state.toasts.last().unwrap();
+        assert_eq!(toast.tone, NotificationTone::Error);
+        assert_eq!(toast.description.as_deref(), Some("Model unavailable"));
+
+        state.workspace_socket_by_id.remove("ws-a");
+        state.generate_memory_for_thread("th-a");
+        assert!(state.pending_memory_generation["ws-a"].1.is_none());
+        state.apply_store_event(StoreEvent::WsStateChanged {
+            workspace_id: "ws-a".into(),
+            epoch: 1,
+            state: WsConnectionState::Exhausted {
+                reason: "Offline".into(),
+            },
+        });
+        assert!(state.pending_memory_generation.is_empty());
+        assert_eq!(state.toasts.last().unwrap().tone, NotificationTone::Error);
+    }
+
+    #[test]
     fn memory_upserts_keep_drafts_open_until_acknowledged() {
         let mut state = AppState::default();
         state
@@ -25006,6 +32926,239 @@ mod tests {
         let rpc_note = save_guide(&mut state);
         ack(&mut state, rpc_note, "cowork/memory/advanced/upsert");
         assert!(!state.settings_ui.advanced_memory_dialog_open);
+    }
+
+    #[test]
+    fn backup_reads_wait_for_workspace_opt_in_and_skip_late_disabled_errors() {
+        const READ: &str = "cowork/backups/workspace/read";
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-a", "Project A", "/tmp/a", 1));
+        state.active_workspace_id = Some("ws-a".into());
+        state
+            .workspace_socket_by_id
+            .insert("ws-a".into(), WsConnectionState::Connected);
+        state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+            SettingsPageId::Backup,
+        ))));
+        let requests = |state: &AppState, rpc: &str| {
+            state
+                .services
+                .emitted_ws_commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    WsCommand::SendRequest {
+                        request_id, method, ..
+                    } if method == rpc => Some(*request_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(requests(&state, READ).is_empty());
+        let set = |state: &mut AppState, enabled| {
+            state.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                workspace_id: "ws-a".into(),
+                defaults: json!({"defaultBackupsEnabled": enabled}),
+            }));
+        };
+        set(&mut state, true);
+        state.dispatch(Action::Settings(SettingsAction::ListBackups {
+            workspace_id: "ws-a".into(),
+        }));
+        assert!(requests(&state, READ).is_empty());
+        let apply = "cowork/session/defaults/apply";
+        let request_id = requests(&state, apply)[0];
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-a".into(),
+            request_id,
+            method: apply.into(),
+            result: Ok(json!({"event":{"type":"session_config","config":{"backupsEnabled":true}}})),
+        });
+        let read_ids = requests(&state, READ);
+        assert_eq!(read_ids.len(), 1);
+        set(&mut state, false);
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-a".into(),
+            request_id: read_ids[0],
+            method: READ.into(),
+            result: Err(WsRpcError {
+                code: -32600,
+                message: "Workspace backup APIs are disabled".into(),
+                data: None,
+            }),
+        });
+        assert!(state.settings_mutation_error.is_none());
+        assert!(
+            !state
+                .toasts
+                .iter()
+                .any(|toast| toast.key == "backup-error-ws-a")
+        );
+        state.apply_ws_response(
+            "ws-a",
+            124,
+            "cowork/backups/workspace/restore",
+            Err(WsRpcError {
+                code: -32600,
+                message: "Busy workspace".into(),
+                data: None,
+            }),
+        );
+        assert!(state.settings_mutation_error.is_none());
+        let toast = state.toasts.last().unwrap();
+        assert_eq!(toast.title, "Could not restore backup for Project A");
+        assert_eq!(toast.description.as_deref(), Some("Busy workspace"));
+    }
+
+    #[test]
+    fn backup_snapshots_and_deltas_stay_isolated_per_workspace() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-a", "Project A", "/tmp/a", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-b", "Project B", "/tmp/b", 2));
+        for ws in &mut state.workspaces {
+            ws.default_backups_enabled = true;
+        }
+        state.active_workspace_id = Some("ws-a".to_string());
+        state
+            .workspace_socket_by_id
+            .insert("ws-a".to_string(), WsConnectionState::Connected);
+        state
+            .workspace_socket_by_id
+            .insert("ws-b".to_string(), WsConnectionState::Connected);
+
+        state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+            SettingsPageId::Backup,
+        ))));
+        state.apply_ws_response(
+            "ws-a",
+            1,
+            "cowork/backups/workspace/read",
+            Ok(json!({
+                "entries": [{
+                    "targetSessionId": "sess-a",
+                    "sessionTitle": "Project A refactor",
+                    "createdAt": 1700000000000i64,
+                    "sizeBytes": 1024,
+                    "checkpoints": [{
+                        "id": "cp-a1",
+                        "label": "A checkpoint",
+                        "createdAt": 1700000001000i64
+                    }]
+                }]
+            })),
+        );
+        state.apply_ws_response(
+            "ws-a",
+            2,
+            "cowork/backups/workspace/delta/read",
+            Ok(json!({
+                "targetSessionId": "sess-a",
+                "checkpointId": "cp-a1",
+                "added": 1,
+                "modified": 2,
+                "deleted": 0,
+                "files": [{ "change": "modified", "path": "src/a.rs" }]
+            })),
+        );
+        assert_eq!(state.backups_for_workspace("ws-a").len(), 1);
+        assert!(state.backup_delta_for_workspace("ws-a").is_some());
+        assert!(state.backups_for_workspace("ws-b").is_empty());
+        assert!(state.backup_delta_for_workspace("ws-b").is_none());
+
+        // Switching to project B while on Backups clears active mirror, clears selected ID,
+        // and requests B's backup list.
+        state.settings_ui.backup_selected_id = Some("sess-a::cp-a1".to_string());
+        state.settings_ui.backup_delete_confirm_id = state.settings_ui.backup_selected_id.clone();
+        state.settings_ui.backup_restore_confirm_open = true;
+        let before_switch = state.services.emitted_ws_commands.len();
+        state.dispatch(Action::Navigate(NavAction::SelectWorkspace(
+            "ws-b".to_string(),
+        )));
+        assert!(state.backups.is_empty());
+        assert!(state.backup_delta.is_none());
+        assert!(state.settings_ui.backup_selected_id.is_none());
+        assert!(state.settings_ui.backup_delete_confirm_id.is_none());
+        assert!(!state.settings_ui.backup_restore_confirm_open);
+        assert!(state.backups_for_workspace("ws-b").is_empty());
+        assert!(
+            state.services.emitted_ws_commands[before_switch..]
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    WsCommand::SendRequest {
+                        workspace_id,
+                        method,
+                        ..
+                    } if workspace_id == "ws-b" && method == "cowork/backups/workspace/read"
+                ))
+        );
+
+        // A late response or delta from project A must NOT pollute project B's visible backups.
+        state.apply_ws_response(
+            "ws-a",
+            3,
+            "cowork/backups/workspace/read",
+            Ok(json!({
+                "entries": [{
+                    "targetSessionId": "sess-a-late",
+                    "sessionTitle": "Late A",
+                    "createdAt": 1700000005000i64,
+                    "sizeBytes": 512,
+                    "checkpoints": []
+                }]
+            })),
+        );
+        state.apply_ws_response(
+            "ws-a",
+            4,
+            "cowork/backups/workspace/delta/read",
+            Ok(json!({
+                "targetSessionId": "sess-a-late",
+                "checkpointId": "cp-late",
+                "added": 0,
+                "modified": 1,
+                "deleted": 0,
+                "files": []
+            })),
+        );
+        assert!(state.backups.is_empty());
+        assert!(state.backup_delta.is_none());
+        assert!(state.backups_for_workspace("ws-b").is_empty());
+        assert_eq!(
+            state.backups_for_workspace("ws-a")[0].target_session_id,
+            "sess-a-late"
+        );
+
+        // Project B's own snapshot populates B without affecting A.
+        state.apply_ws_response(
+            "ws-b",
+            5,
+            "cowork/backups/workspace/read",
+            Ok(json!({
+                "entries": [{
+                    "targetSessionId": "sess-b",
+                    "sessionTitle": "Project B work",
+                    "createdAt": 1700000010000i64,
+                    "sizeBytes": 2048,
+                    "checkpoints": []
+                }]
+            })),
+        );
+        assert_eq!(state.backups.len(), 1);
+        assert_eq!(state.backups[0].target_session_id, "sess-b");
+        assert_eq!(
+            state.backups_for_workspace("ws-b")[0].target_session_id,
+            "sess-b"
+        );
+        assert_eq!(
+            state.backups_for_workspace("ws-a")[0].target_session_id,
+            "sess-a-late"
+        );
     }
 
     #[test]
@@ -26327,6 +34480,40 @@ mod tests {
     }
 
     #[test]
+    fn truncated_canvas_document_blocks_save_as() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "App", "/tmp/app", 1));
+        state.active_workspace_id = Some("ws-1".to_string());
+        state.canvas_document = Some(CanvasDocumentSession {
+            workspace_id: "ws-1".to_string(),
+            document_id: "doc-1".to_string(),
+            generation: 1,
+            path: "large.txt".to_string(),
+            disk_content: "prefix...".to_string(),
+            draft_content: "prefix...".to_string(),
+            edit_revision: 1,
+            last_saved_edit_revision: 1,
+            truncated: true,
+            revision: None,
+            status: CanvasDocumentStatus::Ready,
+            last_saved_at_secs: None,
+            dirty_since_secs: None,
+            last_poll_secs: 0.0,
+        });
+        state.services.emitted_ws_commands.clear();
+
+        state.dispatch(Action::Chat(ChatAction::SaveCanvasDocumentAs {
+            path: "copy.txt".to_string(),
+        }));
+        assert!(
+            state.services.emitted_ws_commands.is_empty(),
+            "truncated Canvas document must not send document/saveAs"
+        );
+    }
+
+    #[test]
     fn lmstudio_local_status_response_reconciles_state_and_provider_status() {
         let mut state = AppState::default();
         state
@@ -26470,6 +34657,234 @@ mod tests {
         assert_eq!(state.route().active_thread_id.as_deref(), Some("th-b"));
         assert_eq!(state.active_workspace_id.as_deref(), Some("ws-b"));
         assert_eq!(state.skills[0].name, "beta-skill");
+    }
+
+    #[test]
+    fn task_artifact_accept_reconciles_version_ids_onto_list_and_survives_task_updates() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "App", "/tmp/app", 1));
+        state.active_workspace_id = Some("ws-1".to_string());
+        state.dispatch(Action::Navigate(NavAction::OpenTask("task-1".to_string())));
+
+        let canonical_task = json!({
+            "id": "task-1",
+            "title": "Ship report",
+            "status": "in_progress",
+            "revision": 2,
+            "artifacts": [{
+                "id": "art-1",
+                "title": "Report",
+                "path": "output/report.md",
+                "kind": "document"
+            }]
+        });
+        state.apply_task_record_update("ws-1", &canonical_task);
+        assert_eq!(
+            state.active_task.as_ref().unwrap().artifacts[0].accepted_version_id,
+            None
+        );
+
+        // `task/artifact/version/accept` returns canonical `task` (without version IDs on
+        // `TaskArtifact`) plus `detail` carrying `latestVersionId` and `acceptedVersionId`.
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: 21,
+            method: "task/artifact/version/accept".to_string(),
+            result: Ok(json!({
+                "task": canonical_task,
+                "detail": {
+                    "artifact": { "id": "art-1", "title": "Report", "path": "output/report.md" },
+                    "latestVersionId": "ver-2",
+                    "acceptedVersionId": "ver-2",
+                    "versions": [{ "id": "ver-2", "reviewStatus": "accepted" }]
+                }
+            })),
+        });
+        let art = &state.active_task.as_ref().unwrap().artifacts[0];
+        assert_eq!(art.latest_version_id.as_deref(), Some("ver-2"));
+        assert_eq!(art.accepted_version_id.as_deref(), Some("ver-2"));
+
+        // Same-revision canonical `task/updated` preserves reconciled acceptance state.
+        state.apply_task_record_update("ws-1", &canonical_task);
+        let art_same_rev = &state.active_task.as_ref().unwrap().artifacts[0];
+        assert_eq!(art_same_rev.latest_version_id.as_deref(), Some("ver-2"));
+        assert_eq!(art_same_rev.accepted_version_id.as_deref(), Some("ver-2"));
+
+        // Revision-bumping `task/updated` (e.g. after `capture_artifact_version`) invalidates
+        // stale cached details and triggers `task/artifact/read` so the new version is not
+        // mislabeled as Accepted.
+        state.services.emitted_ws_commands.clear();
+        state.apply_task_record_update(
+            "ws-1",
+            &json!({
+                "id": "task-1",
+                "title": "Ship report",
+                "status": "in_progress",
+                "revision": 3,
+                "artifacts": [{
+                    "id": "art-1",
+                    "title": "Report",
+                    "path": "output/report.md",
+                    "kind": "document"
+                }]
+            }),
+        );
+        let art_after_bump = &state.active_task.as_ref().unwrap().artifacts[0];
+        assert_eq!(art_after_bump.latest_version_id, None);
+        assert_eq!(art_after_bump.accepted_version_id, None);
+        assert!(
+            state
+                .active_task
+                .as_ref()
+                .unwrap()
+                .artifact_details_by_id
+                .is_empty()
+        );
+        let refresh_req_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == "task/artifact/read"
+                    && params["taskId"] == "task-1"
+                    && params["artifactId"] == "art-1" =>
+                {
+                    Some(*request_id)
+                }
+                _ => None,
+            })
+            .expect("expected task/artifact/read refresh");
+
+        // Applying the refreshed detail exposes the new unaccepted `ver-3`.
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: refresh_req_id,
+            method: "task/artifact/read".to_string(),
+            result: Ok(json!({
+                "detail": {
+                    "artifact": { "id": "art-1", "taskId": "task-1", "title": "Report", "path": "output/report.md" },
+                    "latestVersionId": "ver-3",
+                    "acceptedVersionId": "ver-2",
+                    "versions": [
+                        { "id": "ver-3", "reviewStatus": "pending" },
+                        { "id": "ver-2", "reviewStatus": "accepted" }
+                    ]
+                }
+            })),
+        });
+        let art_refreshed = &state.active_task.as_ref().unwrap().artifacts[0];
+        assert_eq!(art_refreshed.latest_version_id.as_deref(), Some("ver-3"));
+        assert_eq!(art_refreshed.accepted_version_id.as_deref(), Some("ver-2"));
+    }
+
+    #[test]
+    fn task_input_requested_activity_dispatches_background_desktop_notification_even_when_unopened()
+    {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "App", "/tmp/app", 1));
+        state.tasks.push(TaskSummaryView {
+            id: "task-bg".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "Quarterly audit".to_string(),
+            status: "blocked".to_string(),
+            blocking_question_count: 1,
+            ..Default::default()
+        });
+        assert!(state.active_task.is_none());
+
+        state.apply_ws_notification(
+            "ws-1",
+            "task/activity",
+            json!({
+                "taskId": "task-bg",
+                "activity": {
+                    "id": "act-101",
+                    "kind": "input_requested",
+                    "summary": "Confirm which fiscal quarter to include."
+                }
+            }),
+        );
+
+        let notifications: Vec<_> = state
+            .services
+            .emitted_native_commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                NativeCommand::ShowDesktopNotification { title, body } => {
+                    Some((title.clone(), body.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notifications,
+            vec![(
+                "Quarterly audit needs input".to_string(),
+                "Confirm which fiscal quarter to include.".to_string(),
+            )]
+        );
+        assert_eq!(state.toasts.len(), 1);
+        assert_eq!(state.toasts[0].key, "task-input:act-101");
+
+        // Duplicate activity delivery does not re-notify.
+        state.apply_ws_notification(
+            "ws-1",
+            "task/activity",
+            json!({
+                "taskId": "task-bg",
+                "activity": {
+                    "id": "act-101",
+                    "kind": "input_requested",
+                    "summary": "Confirm which fiscal quarter to include."
+                }
+            }),
+        );
+        let notif_count = state
+            .services
+            .emitted_native_commands
+            .iter()
+            .filter(|cmd| matches!(cmd, NativeCommand::ShowDesktopNotification { .. }))
+            .count();
+        assert_eq!(notif_count, 1);
+
+        // Non-blocking task (`blocking_question_count == 0`) does not emit a notification.
+        state.tasks.push(TaskSummaryView {
+            id: "task-opt".to_string(),
+            workspace_id: "ws-1".to_string(),
+            title: "Optional note".to_string(),
+            status: "working".to_string(),
+            blocking_question_count: 0,
+            ..Default::default()
+        });
+        state.apply_ws_notification(
+            "ws-1",
+            "task/activity",
+            json!({
+                "taskId": "task-opt",
+                "activity": {
+                    "id": "act-102",
+                    "kind": "input_requested",
+                    "summary": "Optional clarification."
+                }
+            }),
+        );
+        let notif_count_after = state
+            .services
+            .emitted_native_commands
+            .iter()
+            .filter(|cmd| matches!(cmd, NativeCommand::ShowDesktopNotification { .. }))
+            .count();
+        assert_eq!(notif_count_after, 1);
     }
 
     #[test]
@@ -26925,6 +35340,332 @@ mod tests {
     }
 
     #[test]
+    fn canvas_close_and_switch_flush_unsaved_edits_and_guard_save_failures() {
+        let mut state = AppState {
+            now_secs: 100.0,
+            ..Default::default()
+        };
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Repo", "/tmp/repo", 1));
+        state
+            .workspace_socket_by_id
+            .insert("ws-1".to_string(), crate::ws::WsConnectionState::Connected);
+        state.feature_flags.insert("canvas".to_string(), true);
+
+        // Open README.md and mark Ready.
+        state.dispatch(Action::Chat(ChatAction::OpenCanvasDocument {
+            workspace_id: "ws-1".to_string(),
+            path: "README.md".to_string(),
+        }));
+        let open_id = match state.services.emitted_ws_commands.last().cloned() {
+            Some(WsCommand::SendRequest { request_id, .. }) => request_id,
+            other => panic!("expected open request, got {other:?}"),
+        };
+        let doc_id = state.canvas_document.as_ref().unwrap().document_id.clone();
+        let doc_gen = state.canvas_document.as_ref().unwrap().generation;
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: open_id,
+            method: "cowork/workspace/document/open".to_string(),
+            result: Ok(json!({
+                "ok": true,
+                "document": {
+                    "path": "/tmp/repo/README.md",
+                    "content": "initial",
+                    "truncated": false
+                }
+            })),
+        });
+
+        // 1. Make an unsaved edit before debounce elapses and click Close: must flush via save first!
+        state.dispatch(Action::Chat(ChatAction::UpdateCanvasDraft {
+            document_id: doc_id.clone(),
+            generation: doc_gen,
+            content: "initial + unsaved edit".to_string(),
+        }));
+        state.services.emitted_ws_commands.clear();
+        state.dispatch(Action::Chat(ChatAction::CloseCanvasDocument));
+
+        assert!(
+            state.canvas_document.is_some(),
+            "dirty Canvas document must stay open while flushing edits"
+        );
+        assert_eq!(
+            state.pending_canvas_transition,
+            Some(PendingCanvasTransition::Close)
+        );
+        assert!(
+            !state
+                .services
+                .emitted_ws_commands
+                .iter()
+                .any(|c| matches!(c, WsCommand::SendRequest { method, .. } if method == "cowork/workspace/document/close")),
+            "document/close must not fire before flush save completes"
+        );
+        let save_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == "cowork/workspace/document/save" => {
+                    assert_eq!(params["content"], "initial + unsaved edit");
+                    Some(*request_id)
+                }
+                _ => None,
+            })
+            .expect("closing dirty Canvas must flush via cowork/workspace/document/save");
+
+        // Once the flush save succeeds, document closes cleanly.
+        let edit_rev = state.canvas_document.as_ref().unwrap().edit_revision;
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: save_id,
+            method: "cowork/workspace/document/save".to_string(),
+            result: Ok(json!({
+                "ok": true,
+                "status": "saved",
+                "editRevision": edit_rev,
+                "path": "/tmp/repo/README.md"
+            })),
+        });
+        assert!(state.canvas_document.is_none());
+        assert!(state.pending_canvas_transition.is_none());
+        assert!(state.services.emitted_ws_commands.iter().any(|c| matches!(
+            c,
+            WsCommand::SendRequest { method, .. } if method == "cowork/workspace/document/close"
+        )));
+
+        // 2. Reopen README.md, edit it, then request opening NOTES.md -> must flush README.md first,
+        // and if save fails with conflict, retain README.md draft and open discard confirmation.
+        state.dispatch(Action::Chat(ChatAction::OpenCanvasDocument {
+            workspace_id: "ws-1".to_string(),
+            path: "README.md".to_string(),
+        }));
+        let open2_id = match state.services.emitted_ws_commands.last().cloned() {
+            Some(WsCommand::SendRequest { request_id, .. }) => request_id,
+            other => panic!("expected open request, got {other:?}"),
+        };
+        let doc2_id = state.canvas_document.as_ref().unwrap().document_id.clone();
+        let doc2_gen = state.canvas_document.as_ref().unwrap().generation;
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: open2_id,
+            method: "cowork/workspace/document/open".to_string(),
+            result: Ok(json!({
+                "ok": true,
+                "document": {
+                    "path": "/tmp/repo/README.md",
+                    "content": "v1",
+                    "truncated": false
+                }
+            })),
+        });
+        state.dispatch(Action::Chat(ChatAction::UpdateCanvasDraft {
+            document_id: doc2_id,
+            generation: doc2_gen,
+            content: "v1 + precious draft".to_string(),
+        }));
+        state.services.emitted_ws_commands.clear();
+        state.dispatch(Action::Chat(ChatAction::OpenCanvasDocument {
+            workspace_id: "ws-1".to_string(),
+            path: "NOTES.md".to_string(),
+        }));
+
+        // Must flush README.md rather than opening NOTES.md immediately.
+        assert_eq!(
+            state.canvas_document.as_ref().unwrap().path,
+            "/tmp/repo/README.md"
+        );
+        let save2_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "cowork/workspace/document/save" => Some(*request_id),
+                _ => None,
+            })
+            .expect("switching from dirty Canvas doc must flush save first");
+        assert!(
+            !state
+                .services
+                .emitted_ws_commands
+                .iter()
+                .any(|c| matches!(c, WsCommand::SendRequest { method, .. } if method == "cowork/workspace/document/open")),
+            "second document must not open before first document flushes"
+        );
+
+        // Simulate save conflict: README.md and its draft stay open, and discard confirm opens.
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: save2_id,
+            method: "cowork/workspace/document/save".to_string(),
+            result: Ok(json!({
+                "ok": false,
+                "error": { "kind": "conflict", "message": "Changed externally on disk" }
+            })),
+        });
+        let kept = state.canvas_document.as_ref().unwrap();
+        assert_eq!(kept.path, "/tmp/repo/README.md");
+        assert_eq!(kept.draft_content, "v1 + precious draft");
+        assert!(matches!(kept.status, CanvasDocumentStatus::Conflict { .. }));
+        assert_eq!(
+            state.canvas_discard_confirm,
+            Some(PendingCanvasTransition::OpenDocument {
+                workspace_id: "ws-1".to_string(),
+                path: "/tmp/repo/NOTES.md".to_string(),
+            })
+        );
+
+        // Explicit discard confirmation completes the switch to NOTES.md.
+        state.dispatch(Action::Chat(ChatAction::ConfirmDiscardCanvasTransition));
+        assert!(state.canvas_discard_confirm.is_none());
+        assert_eq!(
+            state.canvas_document.as_ref().unwrap().path,
+            "/tmp/repo/NOTES.md"
+        );
+        assert!(state.services.emitted_ws_commands.iter().any(|c| matches!(
+            c,
+            WsCommand::SendRequest { method, params, .. }
+                if method == "cowork/workspace/document/open"
+                    && params["path"] == "/tmp/repo/NOTES.md"
+        )));
+    }
+
+    #[test]
+    fn dirty_canvas_load_error_requires_confirmation_and_retry_preserves_draft() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Repo", "/tmp/repo", 1));
+        state.active_workspace_id = Some("ws-1".to_string());
+        state.canvas_document = Some(CanvasDocumentSession {
+            workspace_id: "ws-1".to_string(),
+            document_id: "doc-1".to_string(),
+            generation: 1,
+            path: "/tmp/repo/README.md".to_string(),
+            disk_content: "initial".to_string(),
+            draft_content: "initial + precious draft".to_string(),
+            edit_revision: 3,
+            last_saved_edit_revision: 1,
+            truncated: false,
+            revision: None,
+            status: CanvasDocumentStatus::Ready,
+            last_saved_at_secs: None,
+            dirty_since_secs: Some(10.0),
+            last_poll_secs: 10.0,
+        });
+
+        // A Save As/rename reopen carries the dirty draft into the replacement open session.
+        state.reopen_canvas_document_after_rename("RENAMED.md".to_string());
+        let reopen_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "cowork/workspace/document/open" => Some(*request_id),
+                _ => None,
+            })
+            .expect("rename reopen request");
+        state.apply_canvas_rpc_error(
+            reopen_id,
+            "cowork/workspace/document/open",
+            &WsRpcError {
+                code: -32000,
+                message: "connection dropped".to_string(),
+                data: None,
+            },
+        );
+        let doc = state.canvas_document.as_ref().expect("document retained");
+        assert!(matches!(doc.status, CanvasDocumentStatus::LoadError { .. }));
+        assert!(doc.dirty());
+        assert_eq!(doc.draft_content, "initial + precious draft");
+
+        // Closing a dirty load-error session must ask before discarding the preserved edits.
+        let close_requests_before = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .filter(|cmd| {
+                matches!(cmd, WsCommand::SendRequest { method, .. } if method == "cowork/workspace/document/close")
+            })
+            .count();
+        state.dispatch(Action::Chat(ChatAction::CloseCanvasDocument));
+        assert_eq!(
+            state.canvas_discard_confirm,
+            Some(PendingCanvasTransition::Close)
+        );
+        assert!(state.canvas_document.is_some());
+        let close_requests_after = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .filter(|cmd| {
+                matches!(cmd, WsCommand::SendRequest { method, .. } if method == "cowork/workspace/document/close")
+            })
+            .count();
+        assert_eq!(close_requests_after, close_requests_before);
+        state.dispatch(Action::Chat(ChatAction::CancelCanvasTransition));
+
+        // Retry reopens the file but keeps the preserved draft pending instead of resetting it.
+        state.dispatch(Action::Chat(ChatAction::ReloadCanvasDocument));
+        let loading = state.canvas_document.as_ref().expect("retry document");
+        assert!(matches!(loading.status, CanvasDocumentStatus::Loading));
+        assert_eq!(loading.disk_content, "initial");
+        assert_eq!(loading.draft_content, "initial + precious draft");
+        assert!(loading.dirty());
+        let retry_open_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "cowork/workspace/document/open" => Some(*request_id),
+                _ => None,
+            })
+            .max()
+            .expect("retry open request");
+        assert_ne!(retry_open_id, reopen_id);
+        assert_eq!(
+            state
+                .pending_canvas_rpcs
+                .get(&retry_open_id)
+                .and_then(|pending| pending.preserved_draft.as_ref())
+                .map(|preserved| preserved.draft.as_str()),
+            Some("initial + precious draft")
+        );
+
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: retry_open_id,
+            method: "cowork/workspace/document/open".to_string(),
+            result: Ok(json!({
+                "ok": true,
+                "document": {
+                    "path": "/tmp/repo/RENAMED.md",
+                    "content": "initial",
+                    "truncated": false
+                }
+            })),
+        });
+        let reopened = state.canvas_document.as_ref().expect("reopened document");
+        assert!(matches!(reopened.status, CanvasDocumentStatus::Ready));
+        assert_eq!(reopened.disk_content, "initial");
+        assert_eq!(reopened.draft_content, "initial + precious draft");
+        assert!(reopened.dirty());
+    }
+
+    #[test]
     fn automatic_oauth_challenge_dispatches_callback_without_code_and_refreshes_on_success() {
         let mut state = AppState::default();
         state
@@ -27041,6 +35782,61 @@ mod tests {
     }
 
     #[test]
+    fn authoritative_session_config_snapshot_clears_omitted_optional_model_overrides() {
+        let mut state = AppState::default();
+        let mut ws = WorkspaceRecord::new("ws-1", "Repo", "/tmp/repo", 1);
+        ws.defaults = json!({
+            "memoryGenerationModel": "openai:gpt-4.1-mini",
+            "defaultMemoryGenerationModel": "openai:gpt-4.1-mini",
+            "skillImprovementModel": "anthropic:claude-sonnet-4-5",
+            "defaultSkillImprovementModel": "anthropic:claude-sonnet-4-5"
+        });
+        state.workspaces.push(ws);
+
+        // Partial user defaults patch omitting those keys must keep them intact.
+        state.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+            workspace_id: "ws-1".to_string(),
+            defaults: json!({ "advancedMemory": true }),
+        }));
+        {
+            let ws = &state.workspaces[0];
+            assert_eq!(ws.defaults["memoryGenerationModel"], "openai:gpt-4.1-mini");
+            assert_eq!(
+                ws.defaults["skillImprovementModel"],
+                "anthropic:claude-sonnet-4-5"
+            );
+        }
+
+        // Authoritative full `session_config` snapshot omitting both overrides (as emitted by
+        // `build_session_config_event` when cleared externally) must remove both desktop & server keys.
+        state.apply_session_config_event(
+            "ws-1",
+            &json!({
+                "type": "session_config",
+                "config": {
+                    "yolo": false,
+                    "advancedMemory": true,
+                    "skillImprovementEnabled": false,
+                    "toolOutputOverflowChars": 50000
+                }
+            }),
+        );
+        let ws = &state.workspaces[0];
+        for key in [
+            "memoryGenerationModel",
+            "defaultMemoryGenerationModel",
+            "skillImprovementModel",
+            "defaultSkillImprovementModel",
+        ] {
+            assert!(
+                ws.defaults.get(key).is_none(),
+                "authoritative snapshot omitting optional override must clear {key}, got {:?}",
+                ws.defaults
+            );
+        }
+    }
+
+    #[test]
     fn update_workspace_defaults_starts_disconnected_workspace_and_flushes_on_ws_initialized() {
         let mut state = AppState::default();
         state.desktop_settings.per_workspace_settings = false;
@@ -27094,15 +35890,13 @@ mod tests {
         // not clobber B's queued desktop defaults before the pending apply is acknowledged.
         state.apply_store_event(StoreEvent::WsNotification {
             workspace_id: "ws-b".to_string(),
-            method: "cowork/event".to_string(),
+            method: "cowork/control/event".to_string(),
             params: json!({
-                "event": {
-                    "type": "session_config",
-                    "config": {
-                        "advancedMemory": false,
-                        "enableMcp": true,
-                        "childModelRoutingMode": "inherit"
-                    }
+                "type": "session_config",
+                "config": {
+                    "advancedMemory": false,
+                    "enableMcp": true,
+                    "childModelRoutingMode": "inherit"
                 }
             }),
         });
@@ -27190,6 +35984,122 @@ mod tests {
     }
 
     #[test]
+    fn task_artifact_response_ignores_stale_or_mismatched_task_details() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Repo", "/tmp/repo", 1));
+        state.active_workspace_id = Some("ws-1".to_string());
+
+        // Open task A and request Review on artifact A.
+        state.dispatch(Action::Navigate(NavAction::OpenTask("task-a".to_string())));
+        state.apply_task_record_update(
+            "ws-1",
+            &json!({
+                "id": "task-a",
+                "title": "Task A",
+                "status": "in_progress",
+                "revision": 1,
+                "artifacts": [{ "id": "art-a", "title": "Spec A", "path": "a.md", "kind": "document" }]
+            }),
+        );
+        state.dispatch(Action::Task(TaskAction::ReadArtifact {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-a".to_string(),
+            artifact_id: "art-a".to_string(),
+        }));
+        let req_a = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "task/artifact/read" => Some(*request_id),
+                _ => None,
+            })
+            .expect("expected task/artifact/read for task-a");
+
+        // Before task A's artifact detail arrives, user opens task B.
+        state.dispatch(Action::Navigate(NavAction::OpenTask("task-b".to_string())));
+        state.apply_task_record_update(
+            "ws-1",
+            &json!({
+                "id": "task-b",
+                "title": "Task B",
+                "status": "in_progress",
+                "revision": 2,
+                "artifacts": [{ "id": "art-b", "title": "Spec B", "path": "b.md", "kind": "document" }]
+            }),
+        );
+
+        // Task A's late response arrives (even without taskId or with task-a taskId) and MUST NOT
+        // pollute task B's active_artifact_detail or artifact_details_by_id.
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: req_a,
+            method: "task/artifact/read".to_string(),
+            result: Ok(json!({
+                "detail": {
+                    "artifact": { "id": "art-a", "taskId": "task-a", "title": "Spec A" },
+                    "latestVersionId": "ver-a1",
+                    "versions": [{ "id": "ver-a1", "reviewStatus": "pending" }]
+                }
+            })),
+        });
+        let active_b = state.active_task.as_ref().expect("task-b active");
+        assert_eq!(active_b.summary.id, "task-b");
+        assert!(
+            active_b.active_artifact_detail.is_none(),
+            "stale task-a artifact detail must not overwrite task-b active_artifact_detail"
+        );
+        assert!(
+            !active_b.artifact_details_by_id.contains_key("art-a"),
+            "stale task-a artifact detail must not be inserted into task-b cache"
+        );
+
+        // Requesting and receiving task B's own artifact detail applies cleanly.
+        state.dispatch(Action::Task(TaskAction::ReadArtifact {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-b".to_string(),
+            artifact_id: "art-b".to_string(),
+        }));
+        let req_b = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "task/artifact/read" => Some(*request_id),
+                _ => None,
+            })
+            .expect("expected task/artifact/read for task-b");
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".to_string(),
+            request_id: req_b,
+            method: "task/artifact/read".to_string(),
+            result: Ok(json!({
+                "detail": {
+                    "artifact": { "id": "art-b", "taskId": "task-b", "title": "Spec B" },
+                    "latestVersionId": "ver-b1"
+                }
+            })),
+        });
+        let active_b = state.active_task.as_ref().unwrap();
+        assert_eq!(
+            active_b
+                .active_artifact_detail
+                .as_ref()
+                .and_then(|d| d["artifact"]["id"].as_str()),
+            Some("art-b")
+        );
+        assert!(active_b.artifact_details_by_id.contains_key("art-b"));
+    }
+
+    #[test]
     fn thread_list_refresh_preserves_saved_reasoning_effort_and_reconciles_from_session_config() {
         let mut state = AppState::default();
         state
@@ -27266,6 +36176,87 @@ mod tests {
     }
 
     #[test]
+    fn workflow_progress_stays_scoped_to_originating_session_and_task() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-a", "Alpha", "/tmp/a", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-b", "Beta", "/tmp/b", 2));
+        state.threads.push(ThreadRecord {
+            id: "th-a".to_string(),
+            workspace_id: "ws-a".to_string(),
+            title: "Chat A".to_string(),
+            session_id: Some("th-a".to_string()),
+            ..ThreadRecord::default()
+        });
+        state.threads.push(ThreadRecord {
+            id: "th-b".to_string(),
+            workspace_id: "ws-a".to_string(),
+            title: "Chat B".to_string(),
+            session_id: Some("th-b".to_string()),
+            ..ThreadRecord::default()
+        });
+        state.active_workspace_id = Some("ws-a".to_string());
+
+        // Workflow runs in conversation A.
+        state.apply_ws_notification(
+            "ws-a",
+            "cowork/session/workflowProgress",
+            json!({
+                "type": "workflow_progress",
+                "sessionId": "th-a",
+                "progress": {
+                    "runId": "wf-a",
+                    "name": "audit-a",
+                    "currentPhase": "scan",
+                    "outcome": null
+                }
+            }),
+        );
+
+        // Opening conversation A shows wf-a in context sidebar.
+        state.dispatch(Action::Navigate(NavAction::OpenThread("th-a".to_string())));
+        let runs_a = state.workflow_runs_for_active_context();
+        assert_eq!(runs_a.len(), 1);
+        assert_eq!(runs_a[0].id, "wf-a");
+
+        // Opening unrelated conversation B must NOT show A's workflow run.
+        state.dispatch(Action::Navigate(NavAction::OpenThread("th-b".to_string())));
+        assert!(
+            state.workflow_runs_for_active_context().is_empty(),
+            "unrelated conversation B must not display conversation A's workflow runs"
+        );
+
+        // Opening an unrelated task with empty task.runs must NOT fall back to A's workflow run.
+        state.dispatch(Action::Navigate(NavAction::OpenTask(
+            "task-unrelated".to_string(),
+        )));
+        state.apply_task_record_update(
+            "ws-a",
+            &json!({
+                "id": "task-unrelated",
+                "title": "Unrelated Task",
+                "status": "in_progress",
+                "revision": 1,
+                "threads": [{ "sessionId": "th-b", "title": "Chat B" }],
+                "runs": []
+            }),
+        );
+        let unrelated_task = state.active_task.as_ref().unwrap();
+        assert!(
+            state.workflow_runs_for_task(unrelated_task).is_empty(),
+            "task details must not leak runs from unrelated conversations"
+        );
+        assert!(state.workflow_runs_for_active_context().is_empty());
+
+        // Workspace B's tasks landing panel must not show Workspace A's workflow runs.
+        assert_eq!(state.workflow_runs_for_workspace("ws-a").len(), 1);
+        assert!(state.workflow_runs_for_workspace("ws-b").is_empty());
+    }
+
+    #[test]
     fn remove_workspace_clears_active_thread_nav_history_and_reconciles_composer() {
         let mut state = AppState::default();
         state
@@ -27338,6 +36329,688 @@ mod tests {
             .active_thread()
             .expect("sending from landing after workspace removal should create a new thread");
         assert_eq!(active.workspace_id, "ws-b");
+    }
+
+    #[test]
+    fn task_artifact_read_fetches_version_preview_and_guards_stale_preview_responses() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Alpha", "/tmp/a", 1));
+        state.active_workspace_id = Some("ws-1".to_string());
+        state.dispatch(Action::Navigate(NavAction::OpenTask("task-a".to_string())));
+        state.apply_task_record_update(
+            "ws-1",
+            &json!({
+                "id": "task-a",
+                "title": "Task A",
+                "status": "waiting_for_input",
+                "revision": 2,
+                "artifacts": [{
+                    "id": "art-1",
+                    "path": "reports/summary.md",
+                    "title": "Summary",
+                    "kind": "markdown"
+                }]
+            }),
+        );
+
+        // Inspect artifact: sends `task/artifact/read`.
+        state.dispatch(Action::Task(TaskAction::ReadArtifact {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-a".to_string(),
+            artifact_id: "art-1".to_string(),
+        }));
+        let read_req_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "task/artifact/read" => Some(*request_id),
+                _ => None,
+            })
+            .expect("expected task/artifact/read request");
+
+        // Canonical `TaskArtifactDetail` carries metadata & versions, not inline content.
+        state.apply_ws_response(
+            "ws-1",
+            read_req_id,
+            "task/artifact/read",
+            Ok(json!({
+                "artifact": {
+                    "id": "art-1",
+                    "taskId": "task-a",
+                    "path": "reports/summary.md",
+                    "title": "Summary",
+                    "kind": "markdown"
+                },
+                "versions": [
+                    { "id": "ver-1", "artifactId": "art-1", "version": 1, "changeSummary": "Draft" },
+                    { "id": "ver-2", "artifactId": "art-1", "version": 2, "changeSummary": "Final" }
+                ],
+                "latestVersionId": "ver-2",
+                "acceptedVersionId": null
+            })),
+        );
+
+        // Must automatically request `task/artifact/version/preview` for latestVersionId `ver-2`.
+        let (preview_req_id, preview_params) = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == "task/artifact/version/preview" => {
+                    Some((*request_id, params.clone()))
+                }
+                _ => None,
+            })
+            .expect("expected automatic task/artifact/version/preview request");
+        assert_eq!(preview_params["taskId"], "task-a");
+        assert_eq!(preview_params["artifactId"], "art-1");
+        assert_eq!(preview_params["versionId"], "ver-2");
+
+        state.apply_ws_response(
+            "ws-1",
+            preview_req_id,
+            "task/artifact/version/preview",
+            Ok(json!({
+                "versionId": "ver-2",
+                "preview": {
+                    "kind": "text",
+                    "filename": "summary.md",
+                    "mimeType": "text/markdown",
+                    "sizeBytes": 18,
+                    "sha256": "abc123",
+                    "warnings": [],
+                    "text": "# Final Summary\nOk",
+                    "encoding": "utf-8"
+                }
+            })),
+        );
+        let active = state.active_task.as_ref().unwrap();
+        assert_eq!(
+            active.selected_artifact_version_id.as_deref(),
+            Some("ver-2")
+        );
+        assert_eq!(
+            active
+                .artifact_previews_by_version_id
+                .get("ver-2")
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str),
+            Some("# Final Summary\nOk")
+        );
+
+        // Request preview of older version `ver-1`, then switch to `task-b` before reply arrives.
+        state.dispatch(Action::Task(TaskAction::PreviewArtifactVersion {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-a".to_string(),
+            artifact_id: "art-1".to_string(),
+            version_id: "ver-1".to_string(),
+        }));
+        let stale_preview_req_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    request_id,
+                    method,
+                    params,
+                    ..
+                } if method == "task/artifact/version/preview"
+                    && params["versionId"] == "ver-1" =>
+                {
+                    Some(*request_id)
+                }
+                _ => None,
+            })
+            .expect("expected task/artifact/version/preview for ver-1");
+
+        state.dispatch(Action::Navigate(NavAction::OpenTask("task-b".to_string())));
+        state.apply_task_record_update(
+            "ws-1",
+            &json!({
+                "id": "task-b",
+                "title": "Task B",
+                "status": "running",
+                "revision": 1,
+                "artifacts": []
+            }),
+        );
+        state.apply_ws_response(
+            "ws-1",
+            stale_preview_req_id,
+            "task/artifact/version/preview",
+            Ok(json!({
+                "versionId": "ver-1",
+                "preview": { "kind": "text", "text": "Stale draft from task-a" }
+            })),
+        );
+        assert!(
+            !state
+                .active_task
+                .as_ref()
+                .unwrap()
+                .artifact_previews_by_version_id
+                .contains_key("ver-1"),
+            "late preview response from task-a must not pollute task-b"
+        );
+    }
+
+    #[test]
+    fn task_request_changes_retains_feedback_on_failure_and_clears_on_success() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Alpha", "/tmp/a", 1));
+        state.active_workspace_id = Some("ws-1".to_string());
+        state.shell_ui.open_task_feedback("ws-1", "task-1");
+        *state.shell_ui.task_feedback_edit_mut("ws-1", "task-1") =
+            TextEdit::new("Add error handling for timeouts");
+
+        let feedback_text = state
+            .shell_ui
+            .task_feedback_edit("ws-1", "task-1")
+            .unwrap()
+            .text
+            .clone();
+        state.dispatch(Action::Task(TaskAction::RequestChanges {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-1".to_string(),
+            expected_revision: 3,
+            feedback: feedback_text,
+        }));
+        let req_1 = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "task/requestChanges" => Some(*request_id),
+                _ => None,
+            })
+            .expect("expected task/requestChanges request");
+        assert!(state.shell_ui.is_task_feedback_open("ws-1", "task-1"));
+        assert!(state.shell_ui.is_task_feedback_submitting("ws-1", "task-1"));
+        assert_eq!(
+            state
+                .shell_ui
+                .task_feedback_edit("ws-1", "task-1")
+                .unwrap()
+                .text,
+            "Add error handling for timeouts"
+        );
+
+        // Revision conflict or disconnect error must keep the editor open & preserve text for retry.
+        state.apply_ws_response(
+            "ws-1",
+            req_1,
+            "task/requestChanges",
+            Err(WsRpcError {
+                code: -32000,
+                message: "Revision conflict".to_string(),
+                data: None,
+            }),
+        );
+        assert!(state.shell_ui.is_task_feedback_open("ws-1", "task-1"));
+        assert!(!state.shell_ui.is_task_feedback_submitting("ws-1", "task-1"));
+        assert_eq!(
+            state
+                .shell_ui
+                .task_feedback_edit("ws-1", "task-1")
+                .unwrap()
+                .text,
+            "Add error handling for timeouts"
+        );
+
+        // Retry with updated revision succeeds -> closes and clears feedback editor.
+        let retry_text = state
+            .shell_ui
+            .task_feedback_edit("ws-1", "task-1")
+            .unwrap()
+            .text
+            .clone();
+        state.dispatch(Action::Task(TaskAction::RequestChanges {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-1".to_string(),
+            expected_revision: 4,
+            feedback: retry_text,
+        }));
+        let req_2 = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "task/requestChanges" => Some(*request_id),
+                _ => None,
+            })
+            .expect("expected retry task/requestChanges request");
+        state.apply_ws_response(
+            "ws-1",
+            req_2,
+            "task/requestChanges",
+            Ok(json!({
+                "task": {
+                    "id": "task-1",
+                    "title": "Task 1",
+                    "status": "in_progress",
+                    "revision": 5
+                }
+            })),
+        );
+        assert!(!state.shell_ui.is_task_feedback_open("ws-1", "task-1"));
+        assert!(!state.shell_ui.is_task_feedback_submitting("ws-1", "task-1"));
+        assert!(
+            state
+                .shell_ui
+                .task_feedback_edit("ws-1", "task-1")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn task_request_changes_drafts_are_scoped_per_task_across_navigation() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Alpha", "/tmp/a", 1));
+        state.active_workspace_id = Some("ws-1".to_string());
+
+        // User opens Request changes on task A and enters feedback.
+        state.shell_ui.open_task_feedback("ws-1", "task-a");
+        state.shell_ui.task_feedback_edit_mut("ws-1", "task-a").text =
+            "Fix regression in task A".to_string();
+
+        // Navigating to task B must NOT expose task A's open bar or draft text.
+        assert!(state.shell_ui.is_task_feedback_open("ws-1", "task-a"));
+        assert!(!state.shell_ui.is_task_feedback_open("ws-1", "task-b"));
+        assert!(
+            state
+                .shell_ui
+                .task_feedback_edit("ws-1", "task-b")
+                .is_none()
+        );
+
+        // Submitting task A while opening an independent draft on task B isolates both tasks.
+        state.dispatch(Action::Task(TaskAction::RequestChanges {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-a".to_string(),
+            expected_revision: 2,
+            feedback: "Fix regression in task A".to_string(),
+        }));
+        let req_a = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "task/requestChanges" => Some(*request_id),
+                _ => None,
+            })
+            .expect("expected task/requestChanges request for task-a");
+
+        state.shell_ui.open_task_feedback("ws-1", "task-b");
+        state.shell_ui.task_feedback_edit_mut("ws-1", "task-b").text =
+            "Refine summary in task B".to_string();
+        assert!(state.shell_ui.is_task_feedback_open("ws-1", "task-b"));
+        assert!(!state.shell_ui.is_task_feedback_open("ws-1", "task-a"));
+        assert!(state.shell_ui.is_task_feedback_submitting("ws-1", "task-a"));
+        assert!(!state.shell_ui.is_task_feedback_submitting("ws-1", "task-b"));
+
+        // Task A completing clears ONLY task A; task B's open draft stays untouched.
+        state.apply_ws_response(
+            "ws-1",
+            req_a,
+            "task/requestChanges",
+            Ok(json!({
+                "task": {
+                    "id": "task-a",
+                    "title": "Task A",
+                    "status": "in_progress",
+                    "revision": 3
+                }
+            })),
+        );
+        assert!(!state.shell_ui.is_task_feedback_submitting("ws-1", "task-a"));
+        assert!(
+            state
+                .shell_ui
+                .task_feedback_edit("ws-1", "task-a")
+                .is_none()
+        );
+        assert!(state.shell_ui.is_task_feedback_open("ws-1", "task-b"));
+        assert_eq!(
+            state
+                .shell_ui
+                .task_feedback_edit("ws-1", "task-b")
+                .map(|e| e.text.as_str()),
+            Some("Refine summary in task B")
+        );
+    }
+
+    #[test]
+    fn task_resolve_questions_retains_drafts_on_failure_and_clears_acknowledged_on_success() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Alpha", "/tmp/a", 1));
+        state.active_workspace_id = Some("ws-1".to_string());
+
+        let q1_key = ("task-1".to_string(), "q-1".to_string());
+        let q2_key = ("task-1".to_string(), "q-2".to_string());
+        let q3_key = ("task-1".to_string(), "q-3".to_string());
+        let other_task_key = ("task-2".to_string(), "q-1".to_string());
+
+        state
+            .shell_ui
+            .task_question_answers
+            .insert(q1_key.clone(), "opt-a".to_string());
+        state
+            .shell_ui
+            .task_question_reply_edits
+            .insert(q2_key.clone(), TextEdit::new("Use staging endpoint"));
+        state
+            .shell_ui
+            .task_question_reply_edits
+            .insert(q3_key.clone(), TextEdit::new("Unsent draft for q3"));
+        state
+            .shell_ui
+            .task_question_reply_edits
+            .insert(other_task_key.clone(), TextEdit::new("Other task draft"));
+
+        let answers = vec![
+            crate::actions::TaskQuestionAnswerParam {
+                question_id: "q-1".to_string(),
+                option_id: Some("opt-a".to_string()),
+                text: None,
+            },
+            crate::actions::TaskQuestionAnswerParam {
+                question_id: "q-2".to_string(),
+                option_id: None,
+                text: Some("Use staging endpoint".to_string()),
+            },
+        ];
+
+        state.dispatch(Action::Task(TaskAction::ResolveQuestions {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-1".to_string(),
+            expected_revision: 2,
+            answers: answers.clone(),
+        }));
+        let req_1 = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "task/questions/resolve" => Some(*request_id),
+                _ => None,
+            })
+            .expect("expected task/questions/resolve request");
+        assert!(state.pending_task_questions_rpcs.contains_key(&req_1));
+
+        // RPC failure must unlock submission while retaining all drafts for retry.
+        state.apply_ws_response(
+            "ws-1",
+            req_1,
+            "task/questions/resolve",
+            Err(WsRpcError {
+                code: -32000,
+                message: "Revision conflict".to_string(),
+                data: None,
+            }),
+        );
+        assert!(!state.pending_task_questions_rpcs.contains_key(&req_1));
+        assert_eq!(
+            state
+                .shell_ui
+                .task_question_answers
+                .get(&q1_key)
+                .map(String::as_str),
+            Some("opt-a")
+        );
+        assert_eq!(
+            state
+                .shell_ui
+                .task_question_reply_edits
+                .get(&q2_key)
+                .map(|e| e.text.as_str()),
+            Some("Use staging endpoint")
+        );
+
+        // Disconnecting mid-flight must also unlock submission while preserving drafts.
+        state.dispatch(Action::Task(TaskAction::ResolveQuestions {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-1".to_string(),
+            expected_revision: 3,
+            answers: answers.clone(),
+        }));
+        assert_eq!(state.pending_task_questions_rpcs.len(), 1);
+        state.apply_store_event(StoreEvent::WsStateChanged {
+            epoch: 0,
+            workspace_id: "ws-1".to_string(),
+            state: WsConnectionState::Reconnecting {
+                attempt: 1,
+                max_attempts: 5,
+                delay_ms: 1000,
+                reason: "dropped".to_string(),
+            },
+        });
+        assert!(state.pending_task_questions_rpcs.is_empty());
+        assert!(
+            state
+                .shell_ui
+                .task_question_reply_edits
+                .contains_key(&q2_key)
+        );
+
+        // Successful retry clears ONLY the acknowledged answers/replies while keeping open q-3 and task-2 drafts.
+        state.dispatch(Action::Task(TaskAction::ResolveQuestions {
+            workspace_id: "ws-1".to_string(),
+            task_id: "task-1".to_string(),
+            expected_revision: 3,
+            answers,
+        }));
+        let req_3 = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "task/questions/resolve" => Some(*request_id),
+                _ => None,
+            })
+            .expect("expected retry task/questions/resolve request");
+        state.apply_ws_response(
+            "ws-1",
+            req_3,
+            "task/questions/resolve",
+            Ok(json!({
+                "task": {
+                    "id": "task-1",
+                    "title": "Task 1",
+                    "status": "needs_input",
+                    "revision": 4,
+                    "questions": [{ "id": "q-3", "prompt": "Still open?" }]
+                }
+            })),
+        );
+        assert!(state.pending_task_questions_rpcs.is_empty());
+        assert!(!state.shell_ui.task_question_answers.contains_key(&q1_key));
+        assert!(
+            !state
+                .shell_ui
+                .task_question_reply_edits
+                .contains_key(&q2_key)
+        );
+        assert_eq!(
+            state
+                .shell_ui
+                .task_question_reply_edits
+                .get(&q3_key)
+                .map(|e| e.text.as_str()),
+            Some("Unsent draft for q3")
+        );
+        assert_eq!(
+            state
+                .shell_ui
+                .task_question_reply_edits
+                .get(&other_task_key)
+                .map(|e| e.text.as_str()),
+            Some("Other task draft")
+        );
+    }
+
+    #[test]
+    fn task_create_preserves_idempotency_key_across_disconnect_and_error_retries() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Alpha", "/tmp/a", 1));
+        state.active_workspace_id = Some("ws-1".to_string());
+        state.shell_ui.task_create_open = true;
+        state.shell_ui.task_create_title_edit = TextEdit::new("Audit dependencies");
+        state.shell_ui.task_create_objective_edit =
+            TextEdit::new("Check outdated crates and open follow-ups");
+
+        let make_action = || {
+            Action::Task(TaskAction::CreateTask {
+                workspace_id: "ws-1".to_string(),
+                title: "Audit dependencies".to_string(),
+                objective: "Check outdated crates and open follow-ups".to_string(),
+                context: None,
+                review_required: Some(true),
+                provider: None,
+                model: None,
+                idempotency_key: None,
+                requirements: Vec::new(),
+                work_items: Vec::new(),
+            })
+        };
+        let last_create_req = |state: &AppState| {
+            state
+                .services
+                .emitted_ws_commands
+                .iter()
+                .rev()
+                .find_map(|cmd| match cmd {
+                    WsCommand::SendRequest {
+                        request_id,
+                        method,
+                        params,
+                        ..
+                    } if method == "task/create" => Some((
+                        *request_id,
+                        params["idempotencyKey"].as_str().unwrap_or("").to_string(),
+                    )),
+                    _ => None,
+                })
+                .expect("expected task/create request")
+        };
+
+        state.dispatch(make_action());
+        let (_req_1, key_1) = last_create_req(&state);
+        assert!(!key_1.is_empty());
+        assert!(state.shell_ui.task_create_submitting);
+
+        // Lost response on disconnect unlocks retry while preserving the exact idempotency key.
+        state.apply_store_event(StoreEvent::WsStateChanged {
+            epoch: 0,
+            workspace_id: "ws-1".to_string(),
+            state: WsConnectionState::Reconnecting {
+                attempt: 1,
+                max_attempts: 5,
+                delay_ms: 1000,
+                reason: "dropped".to_string(),
+            },
+        });
+        assert!(!state.shell_ui.task_create_submitting);
+        assert!(state.shell_ui.task_create_open);
+
+        state.dispatch(make_action());
+        let (req_2, key_2) = last_create_req(&state);
+        assert_eq!(
+            key_2, key_1,
+            "retry after disconnect must reuse idempotencyKey"
+        );
+
+        // RPC error also unlocks retry while retaining the same idempotency key.
+        state.apply_ws_response(
+            "ws-1",
+            req_2,
+            "task/create",
+            Err(WsRpcError {
+                code: -32000,
+                message: "Temporary error".to_string(),
+                data: None,
+            }),
+        );
+        assert!(!state.shell_ui.task_create_submitting);
+        state.dispatch(make_action());
+        let (req_3, key_3) = last_create_req(&state);
+        assert_eq!(
+            key_3, key_1,
+            "retry after RPC error must reuse idempotencyKey"
+        );
+
+        // Server acknowledgement clears the draft and its idempotency key so the next task gets a fresh key.
+        state.apply_ws_response(
+            "ws-1",
+            req_3,
+            "task/create",
+            Ok(json!({
+                "task": {
+                    "id": "task-1",
+                    "title": "Audit dependencies",
+                    "status": "in_progress",
+                    "revision": 1
+                }
+            })),
+        );
+        assert!(!state.shell_ui.task_create_open);
+        assert!(!state.shell_ui.task_create_submitting);
+        assert!(state.shell_ui.task_create_idempotency_key.is_none());
+
+        state.shell_ui.task_create_open = true;
+        state.dispatch(make_action());
+        let (_req_4, key_4) = last_create_req(&state);
+        assert_ne!(
+            key_4, key_1,
+            "new draft after acknowledgement must get a fresh idempotencyKey"
+        );
+
+        // Explicit discard clears the draft and key so reopening starts with a fresh key.
+        state.shell_ui.reset_task_create_draft();
+        assert!(state.shell_ui.task_create_idempotency_key.is_none());
+        state.shell_ui.task_create_open = true;
+        state.dispatch(make_action());
+        let (_req_5, key_5) = last_create_req(&state);
+        assert_ne!(
+            key_5, key_4,
+            "draft after explicit cancel must get a fresh idempotencyKey"
+        );
     }
 
     #[test]
@@ -27556,6 +37229,153 @@ mod tests {
             .collect();
         assert!(!ws_ids_after_remove.contains(&"project-wt1"));
         assert!(ws_ids_after_remove.contains(&"project-wt2"));
+    }
+
+    #[test]
+    fn skill_improvement_status_stays_scoped_per_workspace() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-a", "Project A", "/tmp/a", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-b", "Project B", "/tmp/b", 2));
+        state.active_workspace_id = Some("ws-a".to_string());
+
+        state.apply_ws_response(
+            "ws-a",
+            1,
+            "cowork/skills/improvement/status",
+            Ok(json!({
+                "event": {
+                    "type": "skill_improvement_status",
+                    "excludedSkills": ["skill-a-excluded"],
+                    "skills": [{ "skillName": "skill-a-only", "writable": true }]
+                }
+            })),
+        );
+
+        assert!(
+            state
+                .skill_improvement_status_for_workspace("ws-a")
+                .is_some()
+        );
+        assert!(
+            state
+                .skill_improvement_status_for_workspace("ws-b")
+                .is_none(),
+            "Project A's skill improvement status must not leak into Project B"
+        );
+
+        // Late response from ws-a after switching to ws-b stays scoped to ws-a.
+        state.active_workspace_id = Some("ws-b".to_string());
+        state.apply_ws_response(
+            "ws-b",
+            2,
+            "cowork/skills/improvement/status",
+            Ok(json!({
+                "event": {
+                    "type": "skill_improvement_status",
+                    "excludedSkills": ["skill-b-excluded"],
+                    "skills": [{ "skillName": "skill-b-only", "writable": true }]
+                }
+            })),
+        );
+        assert_eq!(
+            state
+                .skill_improvement_status_for_workspace("ws-a")
+                .unwrap()["event"]["excludedSkills"],
+            json!(["skill-a-excluded"])
+        );
+        assert_eq!(
+            state
+                .skill_improvement_status_for_workspace("ws-b")
+                .unwrap()["event"]["excludedSkills"],
+            json!(["skill-b-excluded"])
+        );
+    }
+
+    #[test]
+    fn task_lifecycle_reconciles_and_clears_source_session_lock() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Alpha", "/tmp/a", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-src".to_string(),
+            session_id: Some("sess-src".to_string()),
+            workspace_id: "ws-1".to_string(),
+            title: "Original chat".to_string(),
+            ..ThreadRecord::default()
+        });
+
+        // Task promotion via `task/created` locks the source conversation (matched by sessionId).
+        state.apply_ws_notification(
+            "ws-1",
+            "task/created",
+            json!({
+                "task": {
+                    "id": "task-42",
+                    "title": "Migrate DB",
+                    "status": "in_progress",
+                    "revision": 1,
+                    "sourceSessionId": "sess-src"
+                }
+            }),
+        );
+        let lock = state
+            .thread_runtime_by_id
+            .get("th-src")
+            .and_then(|rt| rt.source_task.as_ref())
+            .expect("source thread must be locked after task promotion");
+        assert_eq!(lock.task_id, "task-42");
+        assert_eq!(lock.task_title, "Migrate DB");
+        assert!(lock.read_only);
+
+        // Terminal task update clears the source-session lock.
+        state.apply_ws_notification(
+            "ws-1",
+            "task/updated",
+            json!({
+                "task": {
+                    "id": "task-42",
+                    "title": "Migrate DB",
+                    "status": "completed",
+                    "revision": 2,
+                    "sourceSessionId": "sess-src"
+                }
+            }),
+        );
+        assert!(
+            state
+                .thread_runtime_by_id
+                .get("th-src")
+                .and_then(|rt| rt.source_task.as_ref())
+                .is_none(),
+            "terminal task must release source-session lock"
+        );
+
+        // `task/list` restores active lock and clears stale locks on refresh.
+        state.apply_ws_response(
+            "ws-1",
+            10,
+            "task/list",
+            Ok(json!({
+                "tasks": [{
+                    "id": "task-42",
+                    "title": "Migrate DB (reopened)",
+                    "status": "awaiting_review",
+                    "revision": 3,
+                    "sourceSessionId": "sess-src"
+                }]
+            })),
+        );
+        let restored = state
+            .thread_runtime_by_id
+            .get("th-src")
+            .and_then(|rt| rt.source_task.as_ref())
+            .expect("active task in task/list must lock source thread");
+        assert_eq!(restored.task_title, "Migrate DB (reopened)");
     }
 
     #[test]

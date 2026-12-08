@@ -356,14 +356,14 @@ fn projector_assigns_occurrence_ids_and_strips_retry_lineage_when_unsupported() 
 }
 
 #[test]
-fn schema_manifest_exports_all_17_namespaces_and_method_registries() {
+fn schema_manifest_exports_all_21_namespaces_and_method_registries() {
     use cowork_protocol::{
         NOTIFICATION_METHODS, REQUEST_METHODS, RESULT_METHODS, SERVER_REQUEST_METHODS,
         export_websocket_jsonrpc_schema,
     };
     use std::collections::BTreeSet;
 
-    assert_eq!(NAMESPACE_NAMES.len(), 17);
+    assert_eq!(NAMESPACE_NAMES.len(), 21);
     let manifest = export_protocol_schema_manifest();
     assert_eq!(manifest["protocolVersion"], JSONRPC_PROTOCOL_VERSION);
     assert_eq!(
@@ -371,7 +371,7 @@ fn schema_manifest_exports_all_17_namespaces_and_method_registries() {
         WEBSOCKET_PROTOCOL_VERSION
     );
     assert_eq!(manifest["subprotocol"], WEBSOCKET_SUBPROTOCOL);
-    assert_eq!(manifest["namespaces"].as_array().unwrap().len(), 17);
+    assert_eq!(manifest["namespaces"].as_array().unwrap().len(), 21);
 
     let ws_schema = export_websocket_jsonrpc_schema();
     let req_keys: BTreeSet<&str> = ws_schema["properties"]["requests"]["properties"]

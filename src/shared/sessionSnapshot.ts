@@ -278,6 +278,8 @@ const sessionLastTurnUsageSchema: z.ZodType<SessionLastTurnUsage> = z
   })
   .strict();
 
+export const sessionFeedItemSchema = feedItemSchema;
+
 export const sessionSnapshotSchema: z.ZodType<SessionSnapshot> = z
   .object({
     sessionId: z.string().trim().min(1),

@@ -15,10 +15,12 @@
 
 pub mod chart;
 pub mod envelope;
+pub mod file_change;
 pub mod methods;
 pub mod notifications;
 pub mod projector;
 pub mod schemas;
+pub mod spreadsheet_csv;
 
 pub use envelope::{
     EnvelopeParseError, JsonRpcLiteClientMessage, JsonRpcLiteClientResponse, JsonRpcLiteError,

@@ -24,6 +24,9 @@ pub enum SpreadsheetCellAlign {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpreadsheetSheetData {
+    /// Original formulas and multiline fields keyed by A1 address, before display formatting.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub raw_inputs: std::collections::BTreeMap<String, String>,
     pub name: String,
     pub headers: Vec<String>,
     pub rows: Vec<Vec<String>>,
@@ -56,6 +59,8 @@ impl SpreadsheetSheetData {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpreadsheetPreviewData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_version: Option<serde_json::Value>,
     pub format: String,
     pub sheets: Vec<SpreadsheetSheetData>,
     pub total_sheets: usize,
@@ -238,6 +243,7 @@ impl PresentationPreviewData {
 
 /// Ephemeral UI state owned by `views/preview` and attached once on `AppState`.
 pub struct PreviewUiState {
+    pub(super) sheet_editor: Option<super::spreadsheet::editor::SheetEditor>,
     pub active_path: String,
     pub active_sheet: usize,
     pub raw_csv_mode: bool,
@@ -252,6 +258,7 @@ pub struct PreviewUiState {
 impl Default for PreviewUiState {
     fn default() -> Self {
         Self {
+            sheet_editor: None,
             active_path: String::new(),
             active_sheet: 0,
             raw_csv_mode: false,
@@ -286,6 +293,9 @@ impl PreviewUiState {
     }
 
     fn reset_for_path(&mut self, path: Option<&str>) {
+        if path != Some(self.active_path.as_str()) {
+            self.sheet_editor = None;
+        }
         let Some(path) = path else {
             self.active_path.clear();
             self.active_sheet = 0;
@@ -364,6 +374,7 @@ impl PreviewUiState {
 
     /// Switches the visible worksheet tab and resets per-sheet table selection/column widths.
     pub fn select_sheet(&mut self, index: usize) {
+        self.sheet_editor = None;
         self.active_sheet = index;
         self.raw_csv_mode = false;
         self.table = TableState::new().key(format!("spreadsheet-preview-table-s{index}"));

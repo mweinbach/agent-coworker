@@ -7,19 +7,20 @@ use cowork_config::{ProviderName, SandboxConfig, SandboxMode, same_workspace_pat
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::error::{Result, StorageError, is_corruption_error};
 use crate::hardening::{ensure_private_directory, harden_sqlite_family, quarantine_corrupted_db};
 use crate::legacy_import::{create_legacy_session_snapshot, import_legacy_snapshots_from_dir};
 use crate::migrations::{bootstrap_session_db, get_applied_migration_versions};
 use crate::types::{
-    AgentExecutionState, ConversationImportPersistResult, PersistedExternalConversationImport,
-    PersistedExternalConversationImportMutation, PersistedSessionMutation, PersistedSessionRecord,
-    PersistedSessionSnapshotData, PersistedSessionSummary, PersistedThreadJournalEvent,
-    PersistedThreadJournalFailure, PersistedThreadMetadata, PersistedThreadMetadataPatch,
-    RootThreadListRow, RootThreadListing, SessionDbOptions, SessionKind, SessionPersistenceStatus,
-    SessionTitleSource, StartupReconciliationReport, ThreadJournalEventInput, ThreadSection,
-    UpsertThreadSectionInput,
+    AgentExecutionState, ConversationImportPersistResult, CreateTaskInput,
+    PersistedExternalConversationImport, PersistedExternalConversationImportMutation,
+    PersistedSessionMutation, PersistedSessionRecord, PersistedSessionSnapshotData,
+    PersistedSessionSummary, PersistedThreadJournalEvent, PersistedThreadJournalFailure,
+    PersistedThreadMetadata, PersistedThreadMetadataPatch, RootThreadListRow, RootThreadListing,
+    SessionDbOptions, SessionKind, SessionPersistenceStatus, SessionTitleSource,
+    StartupReconciliationReport, ThreadJournalEventInput, ThreadSection, UpsertThreadSectionInput,
 };
 use crate::write_coordinator::{
     SessionDbWriteCoordinator, SessionDbWriteCoordinatorOptions, SessionDbWriteLockDiagnostics,
@@ -1977,6 +1978,102 @@ impl SessionDb {
             .await
     }
 
+    pub async fn create_task(&self, input: CreateTaskInput) -> Result<()> {
+        self.write_coordinator
+            .run_exclusive("create_task", || async move {
+                self.with_rw_conn_mut(|conn| {
+                    let tx = conn.transaction()?;
+                    let now = input.thread.created_at.clone();
+                    tx.execute(
+                        "INSERT INTO tasks (
+                           task_id, workspace_path, title, objective, context,
+                           source_session_id, creation_origin, creation_idempotency_key,
+                           status, revision, review_required, review_rounds,
+                           created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13)",
+                        params![
+                            input.id,
+                            input.workspace_path,
+                            input.title,
+                            input.objective,
+                            input.context,
+                            input.source_session_id,
+                            input.creation_origin,
+                            input.creation_idempotency_key,
+                            input.initial_status,
+                            if input.review_required { 1_i64 } else { 0_i64 },
+                            input.review_rounds,
+                            now,
+                            now,
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO task_threads (
+                           thread_id, task_id, session_id, title, created_by, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            input.thread.id,
+                            input.id,
+                            input.thread.session_id,
+                            input.thread.title,
+                            input.thread.created_by,
+                            input.thread.created_at,
+                            input.thread.updated_at,
+                        ],
+                    )?;
+                    for wi in &input.work_items {
+                        let outputs_json = serde_json::to_string(&wi.expected_outputs)?;
+                        tx.execute(
+                            "INSERT INTO task_work_items (
+                               work_item_id, task_id, title, description, status,
+                               assigned_thread_id, expected_outputs_json, completion_evidence,
+                               position, created_at, updated_at
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL, ?7, ?8, ?9)",
+                            params![
+                                wi.id,
+                                input.id,
+                                wi.title,
+                                wi.description,
+                                wi.status,
+                                outputs_json,
+                                wi.position,
+                                wi.created_at,
+                                wi.updated_at,
+                            ],
+                        )?;
+                    }
+                    tx.execute(
+                        "INSERT INTO task_activity (
+                           activity_id, task_id, seq, thread_id, work_item_id,
+                           kind, summary, detail, created_at
+                         ) VALUES (?1, ?2, 1, ?3, NULL, 'task_created', ?4, NULL, ?5)",
+                        params![
+                            Uuid::new_v4().to_string(),
+                            input.id,
+                            input.thread.id,
+                            format!("Task created: {}", input.title),
+                            now,
+                        ],
+                    )?;
+                    tx.commit()?;
+                    Ok(())
+                })
+            })
+            .await
+    }
+
+    pub fn get_task_status(&self, task_id: &str) -> Result<Option<String>> {
+        self.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT status FROM tasks WHERE task_id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
     /// Startup crash-recovery reconciliation scoped optionally to a single workspace.
     ///
     /// - Transitions stale `sessions` (`execution_state IN ('running', 'pending_init')`) out of
@@ -2576,27 +2673,42 @@ fn reconcile_stale_execution_states_sync(
         }
     }
 
-    // Reconcile stale tasks (`working` / `planning`) in the target workspace whose backing
-    // sessions are not actively owned by another live process, releasing their work-item claims.
-    let task_candidates: Vec<(String, String, Option<String>)> = {
+    // Reconcile active tasks in ('working', 'planning') scoped to target workspace whose
+    // *primary* task thread crashed. The primary thread is the first thread in task order
+    // (`ORDER BY created_at, thread_id`, matching `get_task` / TS `getTask().threads[0]`).
+    // An errored secondary thread must not fail the task: `TaskCoordinator::fail_primary_task_run`
+    // and TS `reconcileFailedRuns` both ignore non-primary threads, and failing here would also
+    // drop every work-item claim and block in-progress items of a recoverable task.
+    let active_tasks: Vec<(String, String, String, Option<String>)> = {
         let mut stmt = tx.prepare(
-            "SELECT task_id, workspace_path, source_session_id
-             FROM tasks
-             WHERE status IN ('working', 'planning')",
+            "SELECT t.task_id, t.workspace_path, tt.thread_id, t.source_session_id
+             FROM tasks t
+             JOIN task_threads tt ON tt.thread_id = (
+                 SELECT first.thread_id
+                 FROM task_threads first
+                 WHERE first.task_id = t.task_id
+                 ORDER BY first.created_at, first.thread_id
+                 LIMIT 1
+             )
+             JOIN sessions s ON s.session_id = tt.session_id
+             WHERE t.status IN ('working', 'planning')
+               AND s.execution_state = 'errored'",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    for (task_id, task_ws, source_session_id) in task_candidates {
+    let mut tasks_reconciled = 0_usize;
+    for (task_id, ws_path, primary_thread_id, source_session_id) in active_tasks {
         if let Some(target_ws) = workspace_filter
-            && !same_workspace_path(&task_ws, target_ws)
+            && !same_workspace_path(&ws_path, target_ws)
         {
             continue;
         }
@@ -2624,7 +2736,7 @@ fn reconcile_stale_execution_states_sync(
         if live_owner {
             continue;
         }
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE tasks
              SET status = 'failed',
                  revision = revision + 1,
@@ -2633,16 +2745,34 @@ fn reconcile_stale_execution_states_sync(
                AND status IN ('working', 'planning')",
             params![task_id, now],
         )?;
-        tx.execute(
-            "DELETE FROM task_work_item_claims WHERE task_id = ?1",
-            params![task_id],
-        )?;
+        if changed > 0 {
+            // Same terminal side effects as `set_status_in_open_tx` (cancel active artifact
+            // revisions, log `status_changed`) before the crash-specific claim/item cleanup.
+            crate::tasks::record_startup_task_failure_in_open_tx(
+                &tx,
+                &task_id,
+                Some(&primary_thread_id),
+                &now,
+            )?;
+            tx.execute(
+                "DELETE FROM task_work_item_claims WHERE task_id = ?1",
+                params![task_id],
+            )?;
+            tx.execute(
+                "UPDATE task_work_items
+                 SET status = 'blocked', updated_at = ?2
+                 WHERE task_id = ?1 AND status = 'in_progress'",
+                params![task_id, now],
+            )?;
+            tasks_reconciled += changed;
+        }
     }
 
     tx.commit()?;
     Ok(StartupReconciliationReport {
         sessions_reconciled: reconciled_session_ids.len(),
         turns_interrupted,
+        tasks_reconciled,
     })
 }
 

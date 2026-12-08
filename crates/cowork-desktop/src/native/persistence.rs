@@ -1290,6 +1290,10 @@ pub fn merge_core_snapshot_into_document(base: Value, snapshot: &PersistedDeskto
             );
             map.insert("yolo".to_string(), json!(ws.yolo));
             map.insert("defaultEnableMcp".to_string(), json!(ws.default_enable_mcp));
+            map.insert(
+                "defaultBackupsEnabled".to_string(),
+                json!(ws.default_backups_enabled),
+            );
             set_or_remove_trimmed_str(&mut map, "defaultProvider", ws.default_provider.as_deref());
             set_or_remove_trimmed_str(&mut map, "defaultModel", ws.default_model.as_deref());
             set_or_remove_trimmed_str(
@@ -1468,7 +1472,7 @@ pub fn merge_core_snapshot_into_document(base: Value, snapshot: &PersistedDeskto
             );
             map.insert("lastEventSeq".to_string(), json!(th.last_event_seq));
             map.entry("messageCount".to_string())
-                .or_insert_with(|| json!(0));
+                .or_insert_with(|| json!(th.message_count));
             set_or_remove_trimmed_str(&mut map, "provider", th.provider.as_deref());
             if th.provider.is_none() {
                 map.remove("modelProvider");
@@ -2324,6 +2328,11 @@ fn sanitize_workspaces(raw: Option<&Vec<Value>>, one_off_root: &Path) -> Vec<Val
         } else {
             map.insert("defaultEnableMcp".to_string(), json!(true));
         }
+        if let Some(backups) = map.get("defaultBackupsEnabled").and_then(Value::as_bool) {
+            map.insert("defaultBackupsEnabled".to_string(), json!(backups));
+        } else {
+            map.insert("defaultBackupsEnabled".to_string(), json!(false));
+        }
         if let Some(yolo) = map.get("yolo").and_then(Value::as_bool) {
             map.insert("yolo".to_string(), json!(yolo));
         } else {
@@ -2952,6 +2961,13 @@ fn sync_lmstudio_hidden_models_into_document(doc: &mut Map<String, Value>, hidde
 const WORKSPACE_DEFAULT_KEY_PAIRS: &[(&str, &str)] = &[
     ("defaultAdvancedMemory", "advancedMemory"),
     ("defaultMemoryGenerationModel", "memoryGenerationModel"),
+    ("defaultSkillImprovementEnabled", "skillImprovementEnabled"),
+    ("defaultSkillImprovementModel", "skillImprovementModel"),
+    ("defaultSkillImprovementScope", "skillImprovementScope"),
+    (
+        "defaultSkillImprovementExcludedSkills",
+        "skillImprovementExcludedSkills",
+    ),
     ("defaultToolOutputOverflowChars", "toolOutputOverflowChars"),
     (
         "defaultWorkflowMaxConcurrentAgents",
@@ -3065,6 +3081,9 @@ pub(crate) fn core_workspace_from_value(value: &Value) -> Option<WorkspaceRecord
     if let Some(mcp) = map.get("defaultEnableMcp").and_then(Value::as_bool) {
         ws.default_enable_mcp = mcp;
     }
+    if let Some(backups) = map.get("defaultBackupsEnabled").and_then(Value::as_bool) {
+        ws.default_backups_enabled = backups;
+    }
 
     let mut defaults_map = map
         .get("defaults")
@@ -3138,6 +3157,7 @@ fn core_thread_from_value(value: &Value) -> Option<ThreadRecord> {
         model: non_empty_string(map.get("model")),
         reasoning_effort: non_empty_string(map.get("reasoningEffort")),
         preview: non_empty_string(map.get("preview").or_else(|| map.get("lastMessagePreview"))),
+        message_count: map.get("messageCount").and_then(Value::as_u64).unwrap_or(0),
         updated_at,
         created_at,
         source_task_id: safe_id_from_value(map.get("sourceTaskId").or_else(|| map.get("taskId"))),
@@ -4073,6 +4093,7 @@ mod tests {
         );
         ws.yolo = true;
         ws.default_enable_mcp = false;
+        ws.default_backups_enabled = true;
         ws.default_provider = Some("openai".to_string());
         ws.default_model = Some("gpt-5.4".to_string());
 
@@ -4082,6 +4103,7 @@ mod tests {
             collapsed_sidebar_sections: vec![
                 SidebarSectionKey::Workspaces,
                 SidebarSectionKey::Chats,
+                SidebarSectionKey::Tasks,
                 SidebarSectionKey::Workspaces,
             ],
             active_workspace_id: Some(ws.id.clone()),
@@ -4092,12 +4114,17 @@ mod tests {
         let loaded = service.load_core_state().unwrap();
         assert_eq!(
             loaded.collapsed_sidebar_sections,
-            vec![SidebarSectionKey::Workspaces, SidebarSectionKey::Chats]
+            vec![
+                SidebarSectionKey::Workspaces,
+                SidebarSectionKey::Chats,
+                SidebarSectionKey::Tasks
+            ]
         );
         assert_eq!(loaded.workspaces.len(), 1);
         let reloaded_ws = &loaded.workspaces[0];
         assert!(reloaded_ws.yolo);
         assert!(!reloaded_ws.default_enable_mcp);
+        assert!(reloaded_ws.default_backups_enabled);
         assert_eq!(reloaded_ws.default_provider.as_deref(), Some("openai"));
         assert_eq!(reloaded_ws.default_model.as_deref(), Some("gpt-5.4"));
 
@@ -4907,6 +4934,7 @@ mod tests {
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some("high".to_string()),
             preview: Some("Latest summary".to_string()),
+            message_count: 7,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_123_456,
             source_task_id: None,
@@ -4930,6 +4958,7 @@ mod tests {
             model: None,
             reasoning_effort: None,
             preview: None,
+            message_count: 0,
             created_at: 1_700_000_010_000,
             updated_at: 1_700_000_050_000,
             source_task_id: None,
@@ -5479,6 +5508,7 @@ mod tests {
         assert_ne!(settings, DesktopSettings::default());
 
         let ws = WorkspaceRecord {
+            default_backups_enabled: false,
             id: "ws-exhaustive".to_string(),
             name: "Exhaustive Workspace".to_string(),
             path: workspace_dir.to_string_lossy().into_owned(),

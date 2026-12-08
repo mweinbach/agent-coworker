@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Response, StatusCode, header};
@@ -21,6 +22,7 @@ use crate::desktop_transcript_inbox::{
     TranscriptInbox, TranscriptInboxError, TranscriptInboxEvent, is_valid_batch_id,
 };
 use crate::registry::ServerRuntimeState;
+use crate::startup::MobileH3AdminState;
 use crate::workspace_servers::WorkspaceServers;
 
 /// TS `fnv1a32`: FNV-1a over UTF-16 code units, zero-padded hex.
@@ -292,6 +294,92 @@ impl WebDesktopService {
 
     pub fn homedir(&self) -> &Path {
         &self.homedir
+    }
+
+    pub fn ensure_workspace_for_import(
+        &self,
+        target_path: &Path,
+        preferred_name: Option<&str>,
+        fallback_cwd: &Path,
+    ) -> Result<cowork_harness::importers::conversations::EnsuredWorkspaceOutcome, String> {
+        let canon = canonicalize_sync(target_path);
+        let canon_str = canon.to_string_lossy().into_owned();
+        // Work on the raw normalized state so every workspace keeps the fields
+        // the typed `PersistedWorkspaceEntry` does not model (TS spreads
+        // `...state` / `...item`).
+        self.update_state_json(fallback_cwd, |state| {
+            let raw_workspaces: Vec<Value> = state
+                .get("workspaces")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let field =
+                |w: &Value, key: &str| w.get(key).and_then(Value::as_str).map(str::to_owned);
+            if let Some(existing) = raw_workspaces.iter().find(|w| {
+                field(w, "path").is_some_and(|p| canonicalize_sync(Path::new(&p)) == canon)
+            }) {
+                return (
+                    cowork_harness::importers::conversations::EnsuredWorkspaceOutcome {
+                        workspace_id: field(existing, "id"),
+                        workspace_path: canon_str,
+                        name: field(existing, "name").unwrap_or_default(),
+                        created: false,
+                    },
+                    false,
+                );
+            }
+
+            let base_id = format!("import-{}", fnv1a32_hex(&canon_str));
+            let mut id = base_id.clone();
+            let mut suffix = 2_u32;
+            while raw_workspaces
+                .iter()
+                .any(|w| field(w, "id").as_deref() == Some(id.as_str()))
+            {
+                id = format!("{base_id}-{suffix}");
+                suffix += 1;
+            }
+            let name = preferred_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    canon
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| canon_str.clone());
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let kind = if is_path_inside_one_off_chats_root(&canon, &self.homedir) {
+                "oneOffChat"
+            } else {
+                "project"
+            };
+            let mut workspaces = raw_workspaces;
+            workspaces.push(json!({
+                "id": id,
+                "name": name,
+                "path": canon_str,
+                "workspaceKind": kind,
+                "createdAt": now,
+                "lastOpenedAt": now,
+                "defaultEnableMcp": true,
+                "defaultBackupsEnabled": false,
+                "yolo": false,
+            }));
+            state["workspaces"] = Value::Array(workspaces);
+            (
+                cowork_harness::importers::conversations::EnsuredWorkspaceOutcome {
+                    workspace_id: Some(id),
+                    workspace_path: canon_str,
+                    name,
+                    created: true,
+                },
+                true,
+            )
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// TS `readTranscript(threadId)`: projects pending inbox batches for the
@@ -830,4 +918,139 @@ fn handle_transcript_batch(
     let batch_id = batch_id.unwrap_or_else(legacy_batch_id);
     svc.transcript_inbox().append_batch(&events, &batch_id)?;
     Ok(no_content())
+}
+
+pub async fn handle_mobile_h3_admin_route(
+    method: &Method,
+    pathname: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    mobile_h3: Option<Arc<MobileH3AdminState>>,
+) -> Response<Body> {
+    let Some(h3) = mobile_h3 else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "Mobile H3 endpoint is not running." }),
+        );
+    };
+
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|s| {
+            (s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer ")).then(|| s[7..].trim())
+        })
+        .filter(|s| !s.is_empty());
+
+    let expected_token = h3.info.read().admin_token.clone();
+    if bearer != Some(expected_token.as_str()) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "Unauthorized." }),
+        );
+    }
+
+    if pathname == "/mobile-h3/trusted" {
+        if method == Method::GET {
+            let devices = h3.list_trusted_devices().await;
+            return json_response(StatusCode::OK, &json!({ "trustedDevices": devices }));
+        }
+        if method == Method::DELETE {
+            if let Err(err) = h3.revoke_trusted_devices().await {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": err.to_string() }),
+                );
+            }
+            return json_response(StatusCode::OK, &json!({ "ok": true }));
+        }
+    }
+
+    if let Some(rest) = pathname.strip_prefix("/mobile-h3/trusted/") {
+        if let Some(encoded_id) = rest.strip_suffix("/permissions")
+            && method == Method::PATCH
+        {
+            let Ok(decoded_cow) = percent_encoding::percent_decode_str(encoded_id).decode_utf8()
+            else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "Invalid device identifier." }),
+                );
+            };
+            let device_id = decoded_cow.trim();
+            if device_id.is_empty() {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "Invalid device identifier." }),
+                );
+            }
+            let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "Invalid permissions payload." }),
+                );
+            };
+            let Some(perms_obj) = parsed
+                .as_object()
+                .and_then(|o| o.get("permissions"))
+                .and_then(Value::as_object)
+            else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "Invalid permissions payload." }),
+                );
+            };
+            match h3
+                .update_trusted_device_permissions(device_id, perms_obj)
+                .await
+            {
+                Ok(Some(updated)) => {
+                    return json_response(StatusCode::OK, &json!({ "trustedDevice": updated }));
+                }
+                Ok(None) => {
+                    return json_response(
+                        StatusCode::NOT_FOUND,
+                        &json!({ "error": "Trusted device not found." }),
+                    );
+                }
+                Err(err) => {
+                    return json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": err.to_string() }),
+                    );
+                }
+            }
+        } else if method == Method::DELETE && !rest.contains('/') {
+            let Ok(decoded_cow) = percent_encoding::percent_decode_str(rest).decode_utf8() else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "Invalid device identifier." }),
+                );
+            };
+            let device_id = decoded_cow.trim();
+            if device_id.is_empty() {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "Invalid device identifier." }),
+                );
+            }
+            match h3.revoke_trusted_device(device_id).await {
+                Ok(removed) => {
+                    return json_response(
+                        StatusCode::OK,
+                        &json!({ "ok": true, "removed": removed }),
+                    );
+                }
+                Err(err) => {
+                    return json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": err.to_string() }),
+                    );
+                }
+            }
+        }
+    }
+
+    plain_response(StatusCode::NOT_FOUND, "Not found")
 }

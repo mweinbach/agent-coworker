@@ -823,6 +823,14 @@ fn expanded_provider_body(
                             .build(k),
                     ),
             );
+            if active_method.id == "api_key"
+                && saved_mask.is_none()
+                && key_empty
+                && let Some(ws) = active_ws
+                && let Some(control) = super::provider_checks::reuse(s, ws, &summary.id, k, t)
+            {
+                key_col = key_col.child(control);
+            }
             body = body.child(key_col);
         }
 

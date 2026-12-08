@@ -130,6 +130,24 @@ describe("repository architecture and config invariants", () => {
         : content.split("\n").map((text, idx) => ({ line: idx + 1, text: text.trim() }));
       for (const { line, text } of lines) {
         if (rel.endsWith(".ts") && (text.startsWith("//") || text.startsWith("*"))) continue;
+        // The importers discover conversation sources and extension roots. Keep the
+        // allowance at the expression level so auth/config paths still fail in these files.
+        if (
+          rel === "crates/cowork-harness/src/importers/conversations.rs" &&
+          [
+            'homedir.join(".codex").join("state_5.sqlite"),',
+            'homedir.join(".codex").join("sessions"),',
+            'homedir.join(".codex").join("archived_sessions"),',
+          ].includes(text)
+        ) {
+          continue;
+        }
+        if (
+          rel === "crates/cowork-harness/src/importers/external_extensions.rs" &&
+          text === 'Self::Codex => ".codex",'
+        ) {
+          continue;
+        }
         // `.codex-plugin` is a workspace/remote plugin manifest dir, not `~/.codex`.
         if (/(?:["'`/~\\])\.codex(?:\/|["'`])/.test(text)) {
           violations.push(`${rel}:${line}: ${text}`);

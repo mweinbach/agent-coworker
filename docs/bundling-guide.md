@@ -1,6 +1,6 @@
 # Bundling & Integration Guide
 
-This guide explains how to build custom applications on top of the cowork server. Whether you are building a native desktop app, a web frontend, a mobile companion, or a headless CI harness, the integration surface is the same: a WebSocket connection to the cowork server.
+Desktop, web, and headless clients can connect to the Cowork server using JSON-RPC over WebSocket. The [mobile companion](mobile-remote-access.md) uses the same server through a paired HTTPS connection.
 
 ## Architecture Recap
 
@@ -98,12 +98,17 @@ Parse this to discover the WebSocket URL. When binding to a non-loopback host su
 | `--port`, `-p` | Bind port (default: `7337`, use `0` for ephemeral) |
 | `--yolo`, `-y` | YOLO mode: no approval prompts, shell commands run outside the OS sandbox |
 | `--json`, `-j` | Emit machine-readable startup NDJSON to stdout |
+| `--mobile-h3` | Enable the optional mobile pairing gateway. See the [pairing protocol](quic-pairing.md). |
 
 ### Mode 2: Embedded Rust Library (In-Process)
 
 If your host application is written in Rust, depend on `crates/cowork-server` and call `cowork_server::start_server` directly on an ephemeral loopback port. This is how the standalone Rust CLI binary (`crates/cowork-cli/src/main.rs`) embeds the server in-process when `--url` is not provided, before connecting over WebSocket (`cowork.jsonrpc.v1`).
 
 ## Connecting a Client
+
+### TypeScript client
+
+[`JsonRpcSocket`](../src/client/jsonRpcSocket.ts) handles the WebSocket handshake, notifications, and optional reconnection. Pass the URL from `server_listening` and a client name. Call `connect()`, await `readyPromise`, and then issue typed requests. A reconnecting client can use `thread/resume` with the saved thread ID to resume a conversation.
 
 ### Raw WebSocket (Any Language)
 

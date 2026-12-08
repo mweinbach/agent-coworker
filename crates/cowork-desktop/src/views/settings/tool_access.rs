@@ -3,13 +3,17 @@
 //! Covers Plugins, Skills & Marketplaces, Custom Connectors (MCP), ChatGPT Apps
 //! (feature-gated `openAiNativeConnectors`), and Search provider configuration.
 
+mod extensions;
+use extensions::Kind;
+pub(crate) use extensions::{ExtensionUi, receive};
+
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rune::{El, TextEdit, col, el, row, text};
-use rune_kit::{ControlSize, Dialog, Kit, SegmentedControl, Select, TextArea, TextInput};
+use rune_kit::{ControlSize, Dialog, Kit, Select, TextInput};
 use serde_json::{Value, json};
 
 use crate::actions::{Action, NavAction, SettingsAction};
@@ -17,9 +21,8 @@ use crate::router::SettingsPageId;
 use crate::state::{AppState, PluginSummary, ProviderStatusSummary, SkillSummary, WorkspaceRecord};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    Banner, EmptyState, FilledField, FilledInput, Tone, danger_button, filled_select,
-    filled_text_area, ghost_button, primary_button, search_field, secondary_button,
-    segmented_control, settings_switch, status_badge,
+    Banner, EmptyState, FilledField, FilledInput, Tone, danger_button, filled_select, ghost_button,
+    primary_button, search_field, secondary_button, settings_switch, status_badge,
 };
 use crate::views::settings::primitives::{
     ConfirmDialogSpec, EntityIconSize, Section, cmp_ascii_ci, confirm_dialog, contains_ascii_ci,
@@ -245,7 +248,6 @@ fn resolve_target_workspace(s: &AppState) -> Option<&WorkspaceRecord> {
         .iter()
         .find(|w| !w.archived && !w.one_off_chat)
         .or_else(|| s.workspaces.iter().find(|w| !w.archived))
-        .or_else(|| s.workspaces.first())
 }
 
 fn workspace_provider_statuses<'a>(
@@ -713,7 +715,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     };
     children.push(tab_body);
 
-    let header_actions: Vec<El> = ws_id
+    let mut header_actions: Vec<El> = ws_id
         .map(|id| {
             let ws_refresh = id.to_string();
             let on_apps = effective_tab == ToolAccessTab::Connectors;
@@ -735,6 +737,18 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         })
         .into_iter()
         .collect();
+
+    if let Some(ws) = ws_id {
+        let kind = match effective_tab {
+            ToolAccessTab::Plugins => Some(Kind::Plugin),
+            ToolAccessTab::Skills | ToolAccessTab::Marketplaces => Some(Kind::Skill),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            header_actions.insert(0, extensions::import_button(ws, kind, k));
+            extensions::overlays(s, ws, k, t, &mut overlays);
+        }
+    }
 
     PageContent {
         header_actions,
@@ -800,10 +814,9 @@ fn plugins_tab_view(
             primary_button("Install plugin")
                 .icon(&icons::PLUS)
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| {
-                    s.settings_ui.install_target_edit = TextEdit::new("");
-                    s.settings_ui.plugin_install_scope = "user".to_string();
-                    s.settings_ui.install_plugin_open = true;
+                .on_press({
+                    let ws = ws_id.to_owned();
+                    move |s: &mut AppState| extensions::open_install(s, &ws, Kind::Plugin, "")
                 })
                 .build(k),
         );
@@ -825,10 +838,11 @@ fn plugins_tab_view(
                     .action(
                         primary_button("Install plugin")
                             .icon(&icons::PLUS)
-                            .on_press(|s: &mut AppState| {
-                                s.settings_ui.install_target_edit = TextEdit::new("");
-                                s.settings_ui.plugin_install_scope = "user".to_string();
-                                s.settings_ui.install_plugin_open = true;
+                            .on_press({
+                                let ws = ws_id.to_owned();
+                                move |s: &mut AppState| {
+                                    extensions::open_install(s, &ws, Kind::Plugin, "")
+                                }
                             })
                             .build(k),
                     )
@@ -886,7 +900,6 @@ fn plugins_tab_view(
         }
     }
 
-    append_install_plugin_dialog(s, ws_id, k, t, overlays);
     append_plugin_detail_dialog(s, ws_id, k, t, overlays);
     append_plugin_delete_confirm(s, ws_id, k, overlays);
 
@@ -963,22 +976,18 @@ fn plugins_tab_view(
 
         let action_btn = if let Some(src) = install_source {
             let ws_inst = ws_id.to_string();
-            secondary_button("Install")
+            secondary_button("Preview")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
-                    let params = plugin_install_params(&src, "user");
-                    s.dispatch(Action::Settings(SettingsAction::InstallPlugin {
-                        workspace_id: ws_inst.clone(),
-                        params,
-                    }));
+                    extensions::open_install(s, &ws_inst, Kind::Plugin, &src);
                 })
                 .build(k)
         } else {
             secondary_button("Install…")
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| {
-                    s.settings_ui.install_target_edit = TextEdit::new("");
-                    s.settings_ui.install_plugin_open = true;
+                .on_press({
+                    let ws = ws_id.to_owned();
+                    move |s: &mut AppState| extensions::open_install(s, &ws, Kind::Plugin, "")
                 })
                 .build(k)
         };
@@ -1063,6 +1072,7 @@ fn render_plugin_row(
         .role("button")
         .label(format!("Inspect plugin {display_label}"))
         .on_press(move |s: &mut AppState| {
+            s.settings_ui.extensions.reset_update();
             s.settings_ui.selected_plugin_id = Some(pid_open.clone());
             s.settings_ui.selected_plugin_scope = scope_open.clone();
         })
@@ -1121,6 +1131,7 @@ fn render_plugin_row(
                     let pid = plugin.id.clone();
                     let pscope = plugin.scope.clone();
                     move |s: &mut AppState| {
+                        s.settings_ui.extensions.reset_update();
                         s.settings_ui.selected_plugin_id = Some(pid.clone());
                         s.settings_ui.selected_plugin_scope = pscope.clone();
                     }
@@ -1153,106 +1164,6 @@ fn render_plugin_row(
                 .child(info_col),
         )
         .child(actions)
-}
-
-fn append_install_plugin_dialog(
-    s: &AppState,
-    ws_id: &str,
-    k: &Kit,
-    t: &ThemeTokens,
-    overlays: &mut Vec<El>,
-) {
-    if !s.settings_ui.install_plugin_open {
-        return;
-    }
-
-    let scope_idx = usize::from(s.settings_ui.plugin_install_scope == "workspace");
-    let scope_seg = segmented_control(
-        SegmentedControl::new(
-            &["Library (all projects)", "Workspace only"],
-            Some(scope_idx),
-        )
-        .label("Install plugin scope")
-        .fit()
-        .on_pick(|s: &mut AppState, idx, _tx| {
-            s.settings_ui.plugin_install_scope = if idx == 1 {
-                "workspace".to_string()
-            } else {
-                "user".to_string()
-            };
-        }),
-        k,
-    );
-
-    let ws_install = ws_id.to_string();
-    let can_install = !s.settings_ui.install_target_edit.text.trim().is_empty();
-
-    let body = col()
-        .w_full()
-        .min_w(0.0)
-        .px(16.0)
-        .pb(16.0)
-        .gap(12.0)
-        .child(
-            text("Install a plugin from a GitHub repo slug, repository URL, or local directory.")
-                .font(t.body)
-                .color(t.text_muted)
-                .wrap(),
-        )
-        .child(scope_seg)
-        .child(filled_text_area(
-            TextArea::new(&s.settings_ui.install_target_edit)
-                .label("Source")
-                .placeholder("owner/repo or https://github.com/owner/repo")
-                .rows(2)
-                .on_edit(|s: &mut AppState| &mut s.settings_ui.install_target_edit),
-            &s.settings_ui.install_target_edit,
-            k,
-            t,
-        ))
-        .child(
-            row()
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .pt(6.0)
-                .child(
-                    ghost_button("Cancel")
-                        .on_press(|s: &mut AppState| {
-                            s.settings_ui.install_plugin_open = false;
-                        })
-                        .build(k),
-                )
-                .child(
-                    primary_button("Install plugin")
-                        .disabled(!can_install)
-                        .on_press(move |s: &mut AppState| {
-                            let src = s.settings_ui.install_target_edit.text.trim().to_string();
-                            if !src.is_empty() {
-                                let params = plugin_install_params(
-                                    &src,
-                                    &s.settings_ui.plugin_install_scope,
-                                );
-                                s.dispatch(Action::Settings(SettingsAction::InstallPlugin {
-                                    workspace_id: ws_install.clone(),
-                                    params,
-                                }));
-                                s.settings_ui.install_plugin_open = false;
-                            }
-                        })
-                        .build(k),
-                ),
-        );
-
-    Dialog::new("install-plugin-dialog", "Install plugin")
-        .open(true)
-        .width(480.0)
-        .fit()
-        .on_close(|s: &mut AppState| {
-            s.settings_ui.install_plugin_open = false;
-        })
-        .child(body)
-        .build(k, overlays);
 }
 
 fn append_plugin_detail_dialog(
@@ -1333,6 +1244,8 @@ fn append_plugin_detail_dialog(
     }
 
     content = content.child(stats_row);
+    let (check, checked_update) = extensions::check_update(s, ws_id, Some(plugin), None, k, t);
+    content = content.child(check);
 
     if let Some(err) = plugin.error.as_deref().filter(|e| !e.trim().is_empty()) {
         content = content.child(Banner::new(Tone::Danger, err).build(k, t));
@@ -1347,6 +1260,7 @@ fn append_plugin_detail_dialog(
 
     let mut footer = row()
         .w_full()
+        .flex_wrap()
         .justify_between()
         .items_center()
         .gap(8.0)
@@ -1362,14 +1276,15 @@ fn append_plugin_detail_dialog(
                 .build(k),
         );
 
-    let mut right_actions = row().items_center().gap(8.0);
-    if plugin.update_available {
+    let mut right_actions = row().flex_wrap().items_center().gap(8.0);
+    if plugin.update_available || checked_update {
         let ws_upd = ws_id.to_string();
         let pid_upd = plugin.id.clone();
         let scope_upd = plugin.scope.clone();
         right_actions = right_actions.child(
             secondary_button("Update")
                 .on_press(move |s: &mut AppState| {
+                    s.settings_ui.extensions.reset_update();
                     s.dispatch(Action::Settings(SettingsAction::UpdatePluginScoped {
                         workspace_id: ws_upd.clone(),
                         id: pid_upd.clone(),
@@ -1513,10 +1428,9 @@ fn skills_tab_view(
             primary_button("Install skill")
                 .icon(&icons::PLUS)
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| {
-                    s.settings_ui.install_target_edit = TextEdit::new("");
-                    s.settings_ui.skill_install_scope = "global".to_string();
-                    s.settings_ui.install_skill_open = true;
+                .on_press({
+                    let ws = ws_id.to_owned();
+                    move |s: &mut AppState| extensions::open_install(s, &ws, Kind::Skill, "")
                 })
                 .build(k),
         );
@@ -1531,10 +1445,11 @@ fn skills_tab_view(
                     .action(
                         primary_button("Install skill")
                             .icon(&icons::PLUS)
-                            .on_press(|s: &mut AppState| {
-                                s.settings_ui.install_target_edit = TextEdit::new("");
-                                s.settings_ui.skill_install_scope = "global".to_string();
-                                s.settings_ui.install_skill_open = true;
+                            .on_press({
+                                let ws = ws_id.to_owned();
+                                move |s: &mut AppState| {
+                                    extensions::open_install(s, &ws, Kind::Skill, "")
+                                }
                             })
                             .build(k),
                     )
@@ -1649,6 +1564,7 @@ fn skills_tab_view(
                 .px(16.0)
                 .py(12.0)
                 .child(info)
+                .child(extensions::market_button(ws_id, mkt, k))
                 .child(
                     secondary_button("Remove")
                         .control_size(ControlSize::Small)
@@ -1684,7 +1600,6 @@ fn skills_tab_view(
         })
         .collect();
 
-    append_install_skill_dialog(s, ws_id, k, t, overlays);
     append_skill_detail_dialog(s, ws_id, &skills, k, t, overlays);
     append_skill_delete_confirm(s, ws_id, k, overlays);
     append_add_marketplace_dialog(s, ws_id, k, t, overlays);
@@ -1741,22 +1656,18 @@ fn skills_tab_view(
             }
             let install_action = if let Some(src) = install_source {
                 let ws_inst = ws_id.to_string();
-                secondary_button("Install")
+                secondary_button("Preview")
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut AppState| {
-                        let params = skill_install_params(&src, "global");
-                        s.dispatch(Action::Settings(SettingsAction::InstallSkill {
-                            workspace_id: ws_inst.clone(),
-                            params,
-                        }));
+                        extensions::open_install(s, &ws_inst, Kind::Skill, &src);
                     })
                     .build(k)
             } else {
                 secondary_button("Install…")
                     .control_size(ControlSize::Small)
-                    .on_press(|s: &mut AppState| {
-                        s.settings_ui.install_target_edit = TextEdit::new("");
-                        s.settings_ui.install_skill_open = true;
+                    .on_press({
+                        let ws = ws_id.to_owned();
+                        move |s: &mut AppState| extensions::open_install(s, &ws, Kind::Skill, "")
                     })
                     .build(k)
             };
@@ -1829,7 +1740,6 @@ fn render_skill_row(s: &AppState, sk: &SkillRowEntry, ws_id: &str, k: &Kit, t: &
         header = header.child(status_badge(k, t, "Update available", Tone::Warning));
     }
 
-    let skill_select = sk.key.clone();
     let mut info = col()
         .grow(1.0)
         .min_w(0.0)
@@ -1838,9 +1748,7 @@ fn render_skill_row(s: &AppState, sk: &SkillRowEntry, ws_id: &str, k: &Kit, t: &
         .hover(t.hover)
         .role("button")
         .label(format!("Inspect skill {}", sk.display_name))
-        .on_press(move |s: &mut AppState| {
-            s.settings_ui.selected_skill_id = Some(skill_select.clone());
-        })
+        .on_press(extensions::skill_reader(ws_id, sk))
         .child(header);
     if !sk.description.trim().is_empty() {
         info = info.child(
@@ -1903,12 +1811,7 @@ fn render_skill_row(s: &AppState, sk: &SkillRowEntry, ws_id: &str, k: &Kit, t: &
         .child(
             ghost_button("Details")
                 .control_size(ControlSize::Small)
-                .on_press({
-                    let sk_key = sk.key.clone();
-                    move |s: &mut AppState| {
-                        s.settings_ui.selected_skill_id = Some(sk_key.clone());
-                    }
-                })
+                .on_press(extensions::skill_reader(ws_id, sk))
                 .build(k),
         );
 
@@ -1955,103 +1858,6 @@ fn render_skill_row(s: &AppState, sk: &SkillRowEntry, ws_id: &str, k: &Kit, t: &
                 .child(info),
         )
         .child(actions)
-}
-
-fn append_install_skill_dialog(
-    s: &AppState,
-    ws_id: &str,
-    k: &Kit,
-    t: &ThemeTokens,
-    overlays: &mut Vec<El>,
-) {
-    if !s.settings_ui.install_skill_open {
-        return;
-    }
-
-    let scope_idx = usize::from(s.settings_ui.skill_install_scope == "project");
-    let scope_seg = segmented_control(
-        SegmentedControl::new(&["Cowork Library", "This workspace"], Some(scope_idx))
-            .label("Install skill scope")
-            .fit()
-            .on_pick(|s: &mut AppState, idx, _tx| {
-                s.settings_ui.skill_install_scope = if idx == 1 {
-                    "project".to_string()
-                } else {
-                    "global".to_string()
-                };
-            }),
-        k,
-    );
-
-    let ws_install = ws_id.to_string();
-    let can_install = !s.settings_ui.install_target_edit.text.trim().is_empty();
-
-    let body = col()
-        .w_full()
-        .min_w(0.0)
-        .px(16.0)
-        .pb(16.0)
-        .gap(12.0)
-        .child(
-            text("Install a skill from GitHub (owner/repo), a URL, or a local folder containing SKILL.md.")
-                .font(t.body)
-                .color(t.text_muted)
-                .wrap(),
-        )
-        .child(scope_seg)
-        .child(
-            filled_text_area(
-                TextArea::new(&s.settings_ui.install_target_edit)
-                .label("Source")
-                .placeholder("owner/repo or https://github.com/owner/repo")
-                .rows(2)
-                .on_edit(|s: &mut AppState| &mut s.settings_ui.install_target_edit),
-                &s.settings_ui.install_target_edit,
-                k,
-                t,
-            ),
-        )
-        .child(
-            row()
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .pt(6.0)
-                .child(
-                    ghost_button("Cancel")
-                        .on_press(|s: &mut AppState| {
-                            s.settings_ui.install_skill_open = false;
-                        })
-                        .build(k),
-                )
-                .child(
-                    primary_button("Install skill")
-                        .disabled(!can_install)
-                        .on_press(move |s: &mut AppState| {
-                            let src = s.settings_ui.install_target_edit.text.trim().to_string();
-                            if !src.is_empty() {
-                                let params =
-                                    skill_install_params(&src, &s.settings_ui.skill_install_scope);
-                                s.dispatch(Action::Settings(SettingsAction::InstallSkill {
-                                    workspace_id: ws_install.clone(),
-                                    params,
-                                }));
-                                s.settings_ui.install_skill_open = false;
-                            }
-                        })
-                        .build(k),
-                ),
-        );
-
-    Dialog::new("install-skill-dialog", "Install skill")
-        .open(true)
-        .width(480.0)
-        .fit()
-        .on_close(|s: &mut AppState| {
-            s.settings_ui.install_skill_open = false;
-        })
-        .child(body)
-        .build(k, overlays);
 }
 
 fn append_skill_detail_dialog(
@@ -2162,9 +1968,21 @@ fn append_skill_detail_dialog(
         );
     }
 
+    let (check, checked_update) = extensions::check_update(
+        s,
+        ws_id,
+        None,
+        sk.installation_id.as_deref().filter(|_| can_delete),
+        k,
+        t,
+    );
+    content = content
+        .child(check)
+        .child(extensions::skill_content(s, ws_id, sk, k, t));
     let inst_detail_id = sk.installation_id.clone();
     let mut footer = row()
         .w_full()
+        .flex_wrap()
         .justify_between()
         .items_center()
         .gap(8.0)
@@ -2188,15 +2006,16 @@ fn append_skill_detail_dialog(
         footer = footer.child(el());
     }
     let inst_toggle = inst_detail_id;
-    let mut right_actions = row().items_center().gap(8.0);
+    let mut right_actions = row().flex_wrap().items_center().gap(8.0);
     if can_delete
-        && sk.update_available
+        && (sk.update_available || checked_update)
         && let Some(inst_upd) = inst_toggle.clone()
     {
         let ws_upd = ws_id.to_string();
         right_actions = right_actions.child(
             secondary_button("Update")
                 .on_press(move |s: &mut AppState| {
+                    s.settings_ui.extensions.reset_update();
                     s.dispatch(Action::Settings(SettingsAction::UpdateSkillInstallation {
                         workspace_id: ws_upd.clone(),
                         installation_id: inst_upd.clone(),
@@ -2240,7 +2059,7 @@ fn append_skill_detail_dialog(
 
     Dialog::new("skill-detail-dialog", "Skill details")
         .open(true)
-        .width(480.0)
+        .width(560.0)
         .fit()
         .on_close(|s: &mut AppState| {
             s.settings_ui.selected_skill_id = None;

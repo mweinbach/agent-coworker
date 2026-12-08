@@ -10,6 +10,7 @@ use rune_kit::shell;
 use rune_kit::{ControlSize, Kit, Placement, Popover, Spinner};
 
 use crate::actions::{Action, ChatAction, NavAction, ShellAction};
+use crate::router::ViewId;
 use crate::state::{AppState, ThreadRuntime, UsageSummary};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
@@ -226,16 +227,23 @@ pub fn build_toolbar(
     let compact = s.shell_ui.layout_width() < COMPACT_BREAKPOINT;
     let mode = toolbar_mode(s, chrome.leading.max(cx.titlebar_inset()) + chrome.trailing);
 
-    let title: &str = s
-        .active_thread()
-        .map(|tr| {
-            if tr.title.trim().is_empty() {
-                "Untitled chat"
-            } else {
-                tr.title.as_str()
-            }
-        })
-        .unwrap_or("New chat");
+    let title: &str = match s.route().view {
+        ViewId::Task => s
+            .active_task
+            .as_ref()
+            .map(|task| task.summary.title.as_str())
+            .unwrap_or("Tasks"),
+        _ => s
+            .active_thread()
+            .map(|tr| {
+                if tr.title.trim().is_empty() {
+                    "Untitled chat"
+                } else {
+                    tr.title.as_str()
+                }
+            })
+            .unwrap_or("New chat"),
+    };
 
     let workspace_label = s
         .active_workspace()
@@ -396,11 +404,16 @@ pub fn build_toolbar(
     }
 
     let right_overlay_mode = super::state::right_rail_uses_overlay(s);
+    let canvas_active = super::state::has_active_canvas_target(s);
+    let canvas_max = canvas_active && crate::views::chat::is_canvas_maximized(s);
     let inspector_open = if right_overlay_mode {
         super::state::is_right_overlay_visible(s)
+    } else if canvas_active {
+        s.shell_ui.canvas_pane.is_open()
     } else {
         s.context_sidebar.is_open()
     };
+
     let trailing_ver = {
         let mut h = DefaultHasher::new();
         (
@@ -412,6 +425,8 @@ pub fn build_toolbar(
             s.effective_reduce_motion(),
             s.ui_scale.to_bits(),
             right_overlay_mode,
+            canvas_active,
+            canvas_max,
             inspector_open,
         )
             .hash(&mut h);
@@ -429,8 +444,14 @@ pub fn build_toolbar(
 
         // The pane toggle holds the soft pressed wash while its pane is shown (ref: Files).
         let inspector_btn = ToolbarButton::new(&shell::INSPECTOR, "Inspector")
-            .toggled(inspector_open)
-            .help(if inspector_open {
+            .toggled(inspector_open || canvas_max)
+            .help(if canvas_active {
+                if inspector_open || canvas_max {
+                    "Hide canvas"
+                } else {
+                    "Show canvas"
+                }
+            } else if inspector_open {
                 "Hide context sidebar"
             } else {
                 "Show context sidebar"

@@ -3,8 +3,9 @@
 use std::rc::Rc;
 
 use rune::{Cursor, El, Link, LinkPaint, Span, TextStyle, Tx, col, el, icon, rich, row, text};
-use rune_kit::Kit;
+use rune_kit::{ControlSize, Kit};
 
+use crate::actions::{Action, NavAction};
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{self, EmptyState, Tone};
@@ -340,6 +341,27 @@ pub fn transcript_only_banner(k: &Kit, t: &ThemeTokens) -> El {
         .description("Sending a message will continue in a new chat.")
         .inline()
         .build(k, t)
+}
+
+/// Bottom replacement bar when a thread belongs to an active background task.
+pub fn locked_task_bar(k: &Kit, t: &ThemeTokens, task_id: String, task_title: String) -> El {
+    notice_bar(
+        t,
+        base::Callout::new("This chat is locked while its task is active.")
+            .icon(&icons::LOCK)
+            .description(task_title)
+            .action(
+                base::primary_button("Open task")
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut AppState, tx| {
+                        s.dispatch_tx(Action::Navigate(NavAction::OpenTask(task_id.clone())), tx);
+                    })
+                    .build(k),
+            )
+            .inline()
+            .soft()
+            .build(k, t),
+    )
 }
 
 /// Bottom read-only bar rendered when a thread is archived/locked for viewing only.

@@ -36,6 +36,14 @@ pub const KNOWN_FEATURE_FLAGS: &[FeatureFlagMeta] = &[
         packaged_forced_off: false,
     },
     FeatureFlagMeta {
+        id: "remoteAccess",
+        label: "Remote access",
+        description: "Enable phone pairing and relay access while the desktop app is open.",
+        default_enabled: false,
+        restart_required: true,
+        packaged_forced_off: false,
+    },
+    FeatureFlagMeta {
         id: "workspacePicker",
         label: "Workspace picker",
         description: "Expose the workspace selector control across header and sidebar surfaces.",
@@ -60,6 +68,22 @@ pub const KNOWN_FEATURE_FLAGS: &[FeatureFlagMeta] = &[
         packaged_forced_off: false,
     },
     FeatureFlagMeta {
+        id: "canvas",
+        label: "Canvas",
+        description: "Allow interactive workspace canvas artifacts inside threads.",
+        default_enabled: false,
+        restart_required: false,
+        packaged_forced_off: false,
+    },
+    FeatureFlagMeta {
+        id: "tasks",
+        label: "Tasks",
+        description: "Organize project tasks, review work items and track artifact versions.",
+        default_enabled: false,
+        restart_required: true,
+        packaged_forced_off: false,
+    },
+    FeatureFlagMeta {
         id: "workflows",
         label: "Workflows",
         description: "Enable multi-step workflow execution and run inspection.",
@@ -71,7 +95,7 @@ pub const KNOWN_FEATURE_FLAGS: &[FeatureFlagMeta] = &[
 
 /// Resolves whether `flag_id` is currently enabled given `s.feature_flags` and `s.is_packaged`.
 pub fn resolve_flag_enabled(s: &AppState, meta: &FeatureFlagMeta) -> bool {
-    if s.is_packaged {
+    if s.is_packaged && !matches!(meta.id, "remoteAccess" | "canvas" | "tasks") {
         if meta.packaged_forced_off {
             return false;
         }
@@ -177,6 +201,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
         let known_rows: Vec<El> = KNOWN_FEATURE_FLAGS
             .iter()
+            // The Desktop page exposes these settings in both debug and packaged builds.
+            .filter(|meta| !matches!(meta.id, "remoteAccess" | "canvas" | "tasks"))
             .map(|meta| {
                 let overridden = !s.is_packaged && s.feature_flag_overrides.contains_key(meta.id);
                 let enabled = resolve_flag_enabled(s, meta);
@@ -198,6 +224,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             })
             .collect();
 
+        let visible_count = known_rows.len();
         let known_ids: BTreeSet<&str> = KNOWN_FEATURE_FLAGS.iter().map(|f| f.id).collect();
         let extra_keys: BTreeSet<String> = s
             .feature_flags
@@ -246,12 +273,9 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         } else {
             sections.push(
                 rune::el().child(
-                    text(format!(
-                        "{} experimental flags configured",
-                        KNOWN_FEATURE_FLAGS.len()
-                    ))
-                    .font(t.body)
-                    .color(t.text_faint),
+                    text(format!("{} experimental flags configured", visible_count))
+                        .font(t.body)
+                        .color(t.text_faint),
                 ),
             );
         }

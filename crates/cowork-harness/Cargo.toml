@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 publish = false
-description = "Agentic TurnStepRunner, SteerCoordinator, InteractionManager, AgentControl subagents, and skills/plugins."
+description = "Agentic TurnStepRunner, SteerCoordinator, InteractionManager, AgentControl subagents, TaskCoordinator, skills/plugins, OOXML, backups, and importers."
 
 [dependencies]
 anyhow.workspace = true
@@ -21,10 +21,12 @@ cowork-storage.workspace = true
 cowork-tools.workspace = true
 dashmap.workspace = true
 data-encoding.workspace = true
+flate2.workspace = true
 hex.workspace = true
 libc.workspace = true
 notify.workspace = true
 parking_lot.workspace = true
+quick-xml.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
@@ -32,6 +34,8 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+similar.workspace = true
+tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -39,6 +43,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

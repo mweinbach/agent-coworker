@@ -1,0 +1,67 @@
+{
+  "expo": {
+    "name": "Cowork Mobile",
+    "slug": "cowork-mobile",
+    "scheme": "cowork-mobile",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "icon": "./assets/icon.png",
+    "assetBundlePatterns": ["**/*"],
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "co.weinbach.cowork.mobile",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": false,
+          "NSAllowsLocalNetworking": true
+        },
+        "NSCameraUsageDescription": "Cowork Mobile uses the camera to scan remote access pairing QR codes.",
+        "NSLocalNetworkUsageDescription": "Cowork Mobile uses the local network to connect to your paired desktop after scanning its QR code.",
+        "UIApplicationSceneManifest": {
+          "UIApplicationSupportsMultipleScenes": false,
+          "UISceneConfigurations": {
+            "UIWindowSceneSessionRoleApplication": [
+              {
+                "UISceneConfigurationName": "Default Configuration",
+                "UISceneClassName": "UIWindowScene",
+                "UISceneDelegateClassName": "$(PRODUCT_MODULE_NAME).SceneDelegate"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "android": {
+      "package": "co.weinbach.cowork.mobile",
+      "softwareKeyboardLayoutMode": "resize",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#171d13"
+      },
+      "permissions": ["android.permission.CAMERA"]
+    },
+    "plugins": [
+      "expo-router",
+      "expo-dev-client",
+      ["expo-camera", { "microphonePermission": false, "recordAudioAndroid": false }],
+      ["expo-secure-store", { "faceIDPermission": false, "configureAndroidBackup": false }],
+      "expo-font",
+      "expo-image",
+      "./plugins/with-minimal-native-permissions",
+      "./plugins/with-ios-scene-lifecycle",
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#171d13",
+          "image": "./assets/icon.png",
+          "resizeMode": "contain"
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true,
+      "onDemandFilesystem": false
+    }
+  }
+}

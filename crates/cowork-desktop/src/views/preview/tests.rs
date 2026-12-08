@@ -24,7 +24,7 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 /// Builds a valid uncompressed (STORE) ZIP archive in memory for testing `.xlsx` parsing.
-fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central_dir = Vec::new();
 
@@ -337,7 +337,7 @@ fn preview_ui_state_syncs_and_selects_sheets() {
 
 const PREVIEW_VIEWPORT: (f32, f32) = (620.0, 480.0);
 
-fn render_preview_root(state: &AppState, cx: &mut Cx<AppState>) -> El {
+pub(super) fn render_preview_root(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let dark = state.effective_dark(cx.system_dark());
     let (kit, tokens) = theme::build_kit(dark, false, false);
     cx.foreground(tokens.text_base);
@@ -580,7 +580,11 @@ fn opening_a_wide_sheet_draws_the_first_and_last_columns_without_a_warmup_scroll
         s.desktop_settings.reduce_motion = true;
         let mut rt = Runtime::new(s, crate::root_view, (width, 720.), Env::new(false, 1.5));
         rt.frame(0.0);
-        rt.update(|s, _| s.dispatch(Action::Shell(ShellAction::OpenFilePreview(preview))));
+        rt.update(|s, _| {
+            s.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(
+                preview,
+            ))))
+        });
         rt.frame(0.016);
 
         let tree = rt.accessibility_tree();
@@ -698,6 +702,7 @@ fn wide_workbook_state() -> AppState {
     let mut sheet2 = sheet.clone();
     sheet2.name = "Second".to_string();
     let data = super::state::SpreadsheetPreviewData {
+        file_version: None,
         format: "XLSX".to_string(),
         sheets: vec![sheet, sheet2],
         total_sheets: 2,
@@ -745,7 +750,7 @@ fn encode_svg_slide_data_url(title: &str, subtitle: &str, accent_hex: &str) -> S
     )
 }
 
-fn encode_png_slide_data_url(width: u32, height: u32, top_rgb: [u8; 3]) -> String {
+pub(super) fn encode_png_slide_data_url(width: u32, height: u32, top_rgb: [u8; 3]) -> String {
     use base64::Engine as _;
 
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
@@ -1045,6 +1050,7 @@ fn render_test_presentation_root(s: &AppState, cx: &mut rune::Cx<AppState>) -> r
 #[test]
 fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_dark() {
     use super::state::{PresentationLayoutMode, PresentationPreviewData};
+    use crate::ws::WsCommand;
     use rune::{Key, KeyEvent, Mods};
 
     const PRES_VIEWPORT: (f32, f32) = (760.0, 560.0);
@@ -1485,6 +1491,34 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
             PRES_VIEWPORT,
             &rgba,
             2.0,
+        );
+        let retry_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("pptx-retry-btn"))
+            .unwrap()
+            .rect;
+        rt.pointer_down(
+            retry_rect[0] + retry_rect[2] * 0.5,
+            retry_rect[1] + retry_rect[3] * 0.5,
+        );
+        rt.pointer_up(
+            retry_rect[0] + retry_rect[2] * 0.5,
+            retry_rect[1] + retry_rect[3] * 0.5,
+        );
+        rt.frame(0.02);
+        assert!(matches!(
+            rt.state.services.emitted_ws_commands.last(),
+            Some(WsCommand::SendRequest { method, params, .. })
+                if method == "cowork/workspace/presentation/preview"
+                    && params.get("path").and_then(|v| v.as_str()) == Some("/ws/legacy.ppt")
+        ));
+        assert!(
+            rt.state
+                .active_file_preview
+                .as_ref()
+                .and_then(|p| p.presentation.as_deref())
+                .is_some_and(|p| p.loading)
         );
     }
 }

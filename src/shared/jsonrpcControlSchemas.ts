@@ -240,7 +240,7 @@ const sessionSettingsEventSchema = z
   })
   .passthrough();
 
-const sessionConfigEventSchema = z
+export const sessionConfigEventSchema = z
   .object({
     type: z.literal("session_config"),
     sessionId: nonEmptyTrimmedStringSchema,
@@ -811,6 +811,83 @@ const advancedMemoryListEventSchema = z
     folder: z.string(),
     folders: z.array(z.string()),
     memories: z.array(advancedMemoryEntrySchema),
+  })
+  .passthrough();
+
+const skillImprovementRunHistoryEntrySchema = z
+  .object({
+    id: z.string(),
+    skillName: z.string(),
+    status: z.enum(["completed", "failed", "skipped"]),
+    startedAt: z.string(),
+    finishedAt: z.string(),
+    message: z.string(),
+    usageCount: z.number().int().nonnegative(),
+    error: z.string().optional(),
+  })
+  .passthrough();
+
+const skillImprovementBackupRecordSchema = z
+  .object({
+    key: z.string(),
+    skillName: z.string(),
+    sourceRootDir: z.string(),
+    backupRootDir: z.string(),
+    createdAt: z.string(),
+    restoreMode: z.enum(["copy-back", "delete-shadow"]),
+    shadowRootDir: z.string().optional(),
+  })
+  .passthrough();
+
+const skillImprovementEligibilitySchema = z
+  .object({
+    skillName: z.string(),
+    installationId: z.string(),
+    scope: z.enum(["project", "user", "global", "built-in"]),
+    enabled: z.boolean(),
+    effective: z.boolean(),
+    eligible: z.boolean(),
+    included: z.boolean(),
+    excluded: z.boolean(),
+    writable: z.boolean(),
+    sourceKind: z.enum(["user", "marketplace", "plugin", "built-in", "invalid"]),
+    reason: z.string().optional(),
+    rootDir: z.string(),
+    skillPath: z.string(),
+    hasBackup: z.boolean(),
+    pluginName: z.string().optional(),
+  })
+  .passthrough();
+
+const skillImprovementPendingJobSchema = z
+  .object({
+    key: z.string(),
+    skillName: z.string(),
+    runAt: z.string(),
+    lastUsageAt: z.string(),
+    usageCount: z.number().int().nonnegative(),
+    status: z.enum(["pending", "running"]).optional(),
+    sources: z.array(z.enum(["skill-tool", "at-mention"])),
+    kinds: z.array(z.enum(["tool", "reference"])),
+  })
+  .passthrough();
+
+// --- Skill improvement events ---
+
+const skillImprovementStatusEventSchema = z
+  .object({
+    type: z.literal("skill_improvement_status"),
+    sessionId: nonEmptyTrimmedStringSchema.optional(),
+    enabled: z.boolean(),
+    model: z.string().optional(),
+    scope: skillImprovementScopeSchema,
+    excludedSkills: z.array(z.string()),
+    busy: z.boolean(),
+    blockReason: z.string().nullable(),
+    pendingJobs: z.array(skillImprovementPendingJobSchema),
+    runHistory: z.array(skillImprovementRunHistoryEntrySchema),
+    backups: z.array(skillImprovementBackupRecordSchema),
+    skills: z.array(skillImprovementEligibilitySchema),
   })
   .passthrough();
 
@@ -1385,6 +1462,103 @@ const pluginInstallResultEventSchema = z.union([
   pluginDetailEventSchema,
 ]);
 
+const importableItemSchema = z
+  .object({
+    kind: z.enum(["plugin", "skill"]),
+    source: z.enum(["claude", "codex"]),
+    id: z.string(),
+    displayName: z.string(),
+    description: z.string(),
+    version: z.string().optional(),
+    sourcePath: z.string(),
+    alreadyInstalledGlobal: z.boolean(),
+    alreadyInstalledWorkspace: z.boolean(),
+    diagnostics: z.array(z.object({ code: z.string(), message: z.string() }).passthrough()),
+    conversionRequired: z.boolean().optional(),
+  })
+  .passthrough();
+
+const importListEventSchema = z
+  .object({
+    type: z.literal("import_list"),
+    sessionId: nonEmptyTrimmedStringSchema.optional(),
+    source: z.enum(["claude", "codex"]),
+    kind: z.enum(["plugin", "skill"]),
+    homeExists: z.boolean(),
+    items: z.array(importableItemSchema),
+  })
+  .passthrough();
+
+const sessionBackupPublicCheckpointSchema = z
+  .object({
+    id: nonEmptyTrimmedStringSchema,
+    index: z.number().int().positive(),
+    createdAt: z.string(),
+    trigger: z.enum(["initial", "auto", "manual"]),
+    changed: z.boolean(),
+    patchBytes: z.number().int().nonnegative(),
+  })
+  .strict();
+
+const workspaceBackupEntrySchema = z
+  .object({
+    targetSessionId: nonEmptyTrimmedStringSchema,
+    title: z.string().nullable().optional(),
+    provider: z.string().nullable().optional(),
+    model: z.string().nullable().optional(),
+    lifecycle: z.enum(["active", "closed", "deleted"]),
+    status: z.enum(["initializing", "ready", "disabled", "failed"]),
+    workingDirectory: z.string(),
+    backupDirectory: z.string().nullable(),
+    originalSnapshotKind: z.enum(["pending", "directory", "tar_gz"]),
+    originalSnapshotBytes: z.number().int().nonnegative().nullable(),
+    checkpointBytesTotal: z.number().int().nonnegative().nullable(),
+    totalBytes: z.number().int().nonnegative().nullable(),
+    checkpoints: z.array(sessionBackupPublicCheckpointSchema),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+    closedAt: z.string().optional(),
+    failureReason: z.string().optional(),
+  })
+  .passthrough();
+
+const workspaceBackupsEventSchema = z
+  .object({
+    type: z.literal("workspace_backups"),
+    sessionId: nonEmptyTrimmedStringSchema.optional(),
+    workspacePath: z.string(),
+    backups: z.array(workspaceBackupEntrySchema),
+  })
+  .passthrough();
+
+const workspaceBackupDeltaFileSchema = z
+  .object({
+    path: z.string(),
+    change: z.enum(["added", "modified", "deleted"]),
+    kind: z.enum(["file", "directory", "symlink"]),
+  })
+  .strict();
+
+const workspaceBackupDeltaEventSchema = z
+  .object({
+    type: z.literal("workspace_backup_delta"),
+    sessionId: nonEmptyTrimmedStringSchema.optional(),
+    targetSessionId: nonEmptyTrimmedStringSchema,
+    checkpointId: nonEmptyTrimmedStringSchema,
+    baselineLabel: z.string(),
+    currentLabel: z.string(),
+    counts: z
+      .object({
+        added: z.number().int().nonnegative(),
+        modified: z.number().int().nonnegative(),
+        deleted: z.number().int().nonnegative(),
+      })
+      .strict(),
+    files: z.array(workspaceBackupDeltaFileSchema),
+    truncated: z.boolean(),
+  })
+  .passthrough();
+
 const providerCatalogReadRequestSchema = z
   .object({
     cwd: optionalNonEmptyTrimmedStringSchema,
@@ -1820,6 +1994,33 @@ const marketplacesRemoveRequestSchema = z
   })
   .strict();
 
+const importListRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    source: z.enum(["claude", "codex"]),
+    kind: z.enum(["plugin", "skill"]),
+  })
+  .strict();
+
+const importPluginRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    source: z.enum(["claude", "codex"]),
+    sourcePath: nonEmptyTrimmedStringSchema,
+    conversionRequired: z.boolean(),
+    targetScope: z.enum(["workspace", "user"]),
+  })
+  .strict();
+
+const importSkillRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    source: z.enum(["claude", "codex"]),
+    sourcePath: nonEmptyTrimmedStringSchema,
+    targetScope: z.enum(["workspace", "user"]),
+  })
+  .strict();
+
 const skillInstallationCopyRequestSchema = z
   .object({
     cwd: optionalNonEmptyTrimmedStringSchema,
@@ -1906,6 +2107,70 @@ const advancedMemoryFolderDeleteRequestSchema = advancedMemoryCurrentDeleteReque
 const advancedMemoryFolderGenerateRequestSchema = advancedMemoryCurrentGenerateRequestSchema
   .extend({
     folder: nonEmptyTrimmedStringSchema,
+  })
+  .strict();
+
+const workspaceBackupsReadRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+  })
+  .strict();
+
+const workspaceBackupsDeltaReadRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    targetSessionId: nonEmptyTrimmedStringSchema,
+    checkpointId: nonEmptyTrimmedStringSchema,
+  })
+  .strict();
+
+const workspaceBackupsCheckpointRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    targetSessionId: nonEmptyTrimmedStringSchema,
+  })
+  .strict();
+
+const workspaceBackupsRestoreRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    targetSessionId: nonEmptyTrimmedStringSchema,
+    checkpointId: z.string().optional(),
+  })
+  .strict();
+
+const workspaceBackupsDeleteCheckpointRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    targetSessionId: nonEmptyTrimmedStringSchema,
+    checkpointId: nonEmptyTrimmedStringSchema,
+  })
+  .strict();
+
+const workspaceBackupsDeleteEntryRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    targetSessionId: nonEmptyTrimmedStringSchema,
+  })
+  .strict();
+
+const skillImprovementStatusRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+  })
+  .strict();
+
+const skillImprovementRunRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    skillName: optionalNonEmptyTrimmedStringSchema,
+  })
+  .strict();
+
+const skillImprovementRestoreRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    skillName: nonEmptyTrimmedStringSchema,
   })
   .strict();
 
@@ -2036,6 +2301,9 @@ export const jsonRpcControlRequestSchemas = {
   "cowork/marketplaces/detail": marketplacesDetailRequestSchema,
   "cowork/marketplaces/add": marketplacesAddRequestSchema,
   "cowork/marketplaces/remove": marketplacesRemoveRequestSchema,
+  "cowork/import/list": importListRequestSchema,
+  "cowork/import/plugin": importPluginRequestSchema,
+  "cowork/import/skill": importSkillRequestSchema,
   "cowork/memory/list": memoryListRequestSchema,
   "cowork/memory/upsert": memoryUpsertRequestSchema,
   "cowork/memory/delete": memoryDeleteRequestSchema,
@@ -2047,6 +2315,15 @@ export const jsonRpcControlRequestSchemas = {
   "cowork/memory/advanced/folder/upsert": advancedMemoryFolderUpsertRequestSchema,
   "cowork/memory/advanced/folder/delete": advancedMemoryFolderDeleteRequestSchema,
   "cowork/memory/advanced/folder/generate": advancedMemoryFolderGenerateRequestSchema,
+  "cowork/backups/workspace/read": workspaceBackupsReadRequestSchema,
+  "cowork/backups/workspace/delta/read": workspaceBackupsDeltaReadRequestSchema,
+  "cowork/backups/workspace/checkpoint": workspaceBackupsCheckpointRequestSchema,
+  "cowork/backups/workspace/restore": workspaceBackupsRestoreRequestSchema,
+  "cowork/backups/workspace/deleteCheckpoint": workspaceBackupsDeleteCheckpointRequestSchema,
+  "cowork/backups/workspace/deleteEntry": workspaceBackupsDeleteEntryRequestSchema,
+  "cowork/skills/improvement/status": skillImprovementStatusRequestSchema,
+  "cowork/skills/improvement/run": skillImprovementRunRequestSchema,
+  "cowork/skills/improvement/restore": skillImprovementRestoreRequestSchema,
   "cowork/session/delete": z
     .object({
       cwd: optionalNonEmptyTrimmedStringSchema,
@@ -2137,6 +2414,9 @@ export const jsonRpcControlResultSchemas = {
   "cowork/marketplaces/detail": sessionEventEnvelope(marketplaceDetailEventSchema),
   "cowork/marketplaces/add": sessionEventEnvelope(marketplacesListEventSchema),
   "cowork/marketplaces/remove": sessionEventEnvelope(marketplacesListEventSchema),
+  "cowork/import/list": sessionEventEnvelope(importListEventSchema),
+  "cowork/import/plugin": sessionEventsEnvelope(pluginInstallResultEventSchema),
+  "cowork/import/skill": sessionEventEnvelope(skillsCatalogEventSchema),
   "cowork/memory/list": sessionEventEnvelope(memoryListEventSchema),
   "cowork/memory/upsert": sessionEventEnvelope(memoryListEventSchema),
   "cowork/memory/delete": sessionEventEnvelope(memoryListEventSchema),
@@ -2148,6 +2428,15 @@ export const jsonRpcControlResultSchemas = {
   "cowork/memory/advanced/folder/upsert": sessionEventEnvelope(advancedMemoryListEventSchema),
   "cowork/memory/advanced/folder/delete": sessionEventEnvelope(advancedMemoryListEventSchema),
   "cowork/memory/advanced/folder/generate": sessionEventEnvelope(advancedMemoryListEventSchema),
+  "cowork/backups/workspace/read": sessionEventEnvelope(workspaceBackupsEventSchema),
+  "cowork/backups/workspace/delta/read": sessionEventEnvelope(workspaceBackupDeltaEventSchema),
+  "cowork/backups/workspace/checkpoint": sessionEventEnvelope(workspaceBackupsEventSchema),
+  "cowork/backups/workspace/restore": sessionEventEnvelope(workspaceBackupsEventSchema),
+  "cowork/backups/workspace/deleteCheckpoint": sessionEventEnvelope(workspaceBackupsEventSchema),
+  "cowork/backups/workspace/deleteEntry": sessionEventEnvelope(workspaceBackupsEventSchema),
+  "cowork/skills/improvement/status": sessionEventEnvelope(skillImprovementStatusEventSchema),
+  "cowork/skills/improvement/run": sessionEventEnvelope(skillImprovementStatusEventSchema),
+  "cowork/skills/improvement/restore": sessionEventEnvelope(skillImprovementStatusEventSchema),
   "cowork/session/delete": sessionEventEnvelope(
     z.object({
       type: z.literal("session_deleted"),
@@ -2198,3 +2487,5 @@ const runtimeControlSchemas = pickJsonRpcControlSchemas([
 ]);
 
 export const jsonRpcRuntimeResultSchemas = runtimeControlSchemas.results;
+
+export type ProviderCapabilitiesCheckResult = z.infer<typeof providerCapabilitiesCheckResultSchema>;

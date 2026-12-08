@@ -563,7 +563,7 @@ async fn clear_and_inherit_sentinels_match_config_patch_store_contracts() {
 }
 
 #[test]
-fn feature_flags_evaluate_identically_including_packaged_forced_off() {
+fn feature_flags_allow_explicit_packaged_opt_ins() {
     // Dev defaults
     let dev_defaults = resolve_feature_flags(ResolveFeatureFlagsOptions {
         is_packaged: false,
@@ -600,20 +600,20 @@ fn feature_flags_evaluate_identically_including_packaged_forced_off() {
     assert!(dev_flipped.tasks);
     assert!(dev_flipped.workflows);
 
-    // Packaged mode ignores local dev overrides AND forces remoteAccess off even when env=1!
+    // Packaged builds honor explicit environment opt-ins and ignore dev-only overrides.
     let packaged = resolve_feature_flags(ResolveFeatureFlagsOptions {
         is_packaged: true,
         env: Some(&env),
         overrides: Some(FeatureFlagOverrides {
-            remote_access: Some(true),
+            remote_access: Some(false),
             canvas: Some(true),
             menu_bar: Some(false),
             ..Default::default()
         }),
     });
     assert!(packaged.menu_bar);
-    assert!(!packaged.remote_access); // forced-off!
-    assert!(!packaged.canvas); // dev override ignored!
+    assert!(packaged.remote_access);
+    assert!(packaged.canvas); // Saved feature preferences work in packaged builds.
     assert!(packaged.tasks); // env override allowed for normal packagedAvailability
     assert!(packaged.workflows);
 }

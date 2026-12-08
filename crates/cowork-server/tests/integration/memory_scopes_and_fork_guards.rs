@@ -8,10 +8,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use cowork_harness::tasks::{
+    TaskLockError, TaskLockErrorData, TaskLockKind, register_settling_terminal_session_lock,
+};
 use cowork_protocol::WEBSOCKET_SUBPROTOCOL;
 use cowork_server::memory_and_fork_routes::ServerThreadControlBridge;
 use cowork_server::{ServerHandle, ServerOptions, start_server};
-use cowork_storage::SessionKind;
+use cowork_storage::{SessionKind, TaskStatus};
 use cowork_tools::ThreadControlBridge;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -71,6 +74,9 @@ impl Iso {
             host: "127.0.0.1".into(),
             port: 0,
             yolo: false,
+            mobile_h3: false,
+            mobile_h3_host: "127.0.0.1".into(),
+            mobile_h3_port: 0,
             homedir: Some(self.home.clone()),
             built_in_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")),
             env: self.env.clone(),
@@ -194,6 +200,20 @@ fn root_thread_count(server: &ServerHandle) -> usize {
 fn assert_invalid_params(res: &Value, message: &str) {
     assert_eq!(res["error"]["code"], json!(-32602), "{res}");
     assert_eq!(res["error"]["message"], json!(message), "{res}");
+}
+
+fn test_lock(task_id: &str) -> TaskLockError {
+    TaskLockError {
+        message: format!("Thread is locked by task {task_id}"),
+        data: TaskLockErrorData {
+            category: "task_locked".to_owned(),
+            source: "session".to_owned(),
+            lock_kind: TaskLockKind::TerminalTaskThread,
+            task_id: task_id.to_owned(),
+            task_status: TaskStatus::Completed,
+            task_title: None,
+        },
+    }
 }
 
 #[tokio::test]
@@ -332,6 +352,59 @@ async fn fork_rejects_blank_prompt_without_creating_a_thread() {
     assert_invalid_params(&res, "fork_thread prompt must be non-empty when provided");
     assert_eq!(root_thread_count(&server), before);
     assert!(!notifs.iter().any(|n| n["method"] == "thread/started"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn fork_rejects_task_locked_threads_including_parent_locks() {
+    let iso = Iso::new("cowork-fork-task-lock-");
+    let server = start_server(iso.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let cwd = iso.cwd();
+    let locked = start_thread(&mut ws, &cwd, "openai", "gpt-5.4").await;
+    let mut notifs = Vec::new();
+
+    let lock = test_lock("task-fork-lock");
+    let mut guard = register_settling_terminal_session_lock(&locked, lock.clone());
+    let res = call(
+        &mut ws,
+        "f1",
+        "thread/fork",
+        json!({ "threadId": locked }),
+        &mut notifs,
+    )
+    .await;
+    assert_invalid_params(&res, &lock.message);
+
+    // A thread whose (live) parent is locked inherits the lock, and the lock is reported
+    // before the root-thread check.
+    let child = start_thread(&mut ws, &cwd, "openai", "gpt-5.4").await;
+    server
+        .runtime()
+        .get_live_thread(&child)
+        .unwrap()
+        .lock()
+        .parent_session_id = Some(locked.clone());
+    let res = call(
+        &mut ws,
+        "f2",
+        "thread/fork",
+        json!({ "threadId": child }),
+        &mut notifs,
+    )
+    .await;
+    assert_invalid_params(&res, &lock.message);
+
+    guard.release();
+    let res = call(
+        &mut ws,
+        "f3",
+        "thread/fork",
+        json!({ "threadId": locked }),
+        &mut notifs,
+    )
+    .await;
+    assert!(res.get("error").is_none(), "unlocked fork failed: {res}");
     server.shutdown().await;
 }
 

@@ -33,6 +33,23 @@ export function resolveRustBinaryPath(binName: "cowork-server" | "cowork"): stri
   );
 }
 
+type MobileTrustedDevice = {
+  deviceId: string;
+  fingerprint: string;
+  displayName: string | null;
+  lastPairedAt: string | null;
+  lastConnectedAt: string | null;
+  permissions: {
+    turns: boolean;
+    serverRequests: boolean;
+    providerAuth: boolean;
+    mcpAuth: boolean;
+    workspaceSettings: boolean;
+    backups: boolean;
+    conversations: boolean;
+  };
+};
+
 export type RustListeningEvent = {
   type: "server_listening";
   url: string;
@@ -45,12 +62,17 @@ export type RustListeningEvent = {
   browserAccessToken?: string | null;
   mobileH3?: {
     url: string;
-    host: string;
     port: number;
-    certSha256Base64Url: string;
-    pairingToken: string;
+    hostHints: string[];
     ticket: string;
-    protocol: string;
+    adminToken: string;
+    certSha256: string;
+    spkiSha256: string;
+    identityPub: string;
+    nonce: string;
+    expiresAt: number;
+    trustedDevice: MobileTrustedDevice | null;
+    trustedDevices: MobileTrustedDevice[];
   } | null;
 };
 

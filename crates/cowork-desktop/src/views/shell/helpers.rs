@@ -35,6 +35,8 @@ pub enum AdaptiveTier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RightRailKind {
     Context,
+    Task,
+    Canvas,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,9 +71,11 @@ pub fn resolve_adaptive_layout(
     };
 
     let (right_min, right_max): (f32, f32) = match right_kind {
+        RightRailKind::Canvas => (320.0, 900.0),
+        RightRailKind::Task => (360.0, 600.0),
         RightRailKind::Context => (200.0, 600.0),
     };
-    let right_overlay_allowed = false;
+    let right_overlay_allowed = right_kind != RightRailKind::Context;
     let left_overlay = tier == AdaptiveTier::Narrow;
     let right_overlay = has_right_rail && right_overlay_allowed && tier != AdaptiveTier::Full;
     let left_inline = !left_overlay && sidebar_open;
@@ -321,6 +325,11 @@ pub fn split_workspaces(s: &AppState) -> (Vec<&WorkspaceRecord>, HashSet<&str>, 
     (projects, one_off_ids, primary_one_off_id)
 }
 
+/// Whether durable Tasks surfaces are enabled (`feature_flags["tasks"] == true`, default `false`).
+pub fn tasks_feature_enabled(s: &AppState) -> bool {
+    s.feature_flags.get("tasks").copied().unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +352,13 @@ mod tests {
         assert!(full.right_inline);
         assert!(!full.left_overlay && !full.right_overlay);
         assert!(full.primary_width >= MIN_PRIMARY_WORKSPACE_WIDTH);
+
+        let compact_canvas =
+            resolve_adaptive_layout(900.0, true, 268.0, true, true, 400.0, RightRailKind::Canvas);
+        assert_eq!(compact_canvas.tier, AdaptiveTier::Compact);
+        assert!(compact_canvas.left_inline);
+        assert!(compact_canvas.right_overlay);
+        assert!(!compact_canvas.right_inline);
 
         let narrow = resolve_adaptive_layout(
             680.0,
@@ -443,5 +459,21 @@ mod tests {
             Some(RowStatus::Attention)
         ));
         assert_eq!(pending_input_count(&s), 1);
+    }
+
+    #[test]
+    fn tasks_feature_flag_uses_tasks_key_default_false() {
+        let mut s = AppState::default();
+        assert!(!tasks_feature_enabled(&s));
+
+        // Legacy/wrong key must not unlock Tasks.
+        s.feature_flags.insert("tasks_enabled".into(), true);
+        assert!(!tasks_feature_enabled(&s));
+
+        s.feature_flags.insert("tasks".into(), true);
+        assert!(tasks_feature_enabled(&s));
+
+        s.feature_flags.insert("tasks".into(), false);
+        assert!(!tasks_feature_enabled(&s));
     }
 }

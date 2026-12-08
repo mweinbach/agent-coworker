@@ -24,6 +24,18 @@ Relevant environment overrides:
 - `COWORK_DESKTOP_USER_DATA_DIR` — isolated user-data directory for dev/test runs (`state.json`, `logs/`, `diagnostics/`). Each user-data directory is open in one desktop process at a time: a second launch asks the running app to show its window and exits, so give a parallel dev run its own directory
 - `COWORK_DISABLE_RUNTIME=1` / `COWORK_RUNTIME_ALLOW_NETWORK=0` — disable managed runtime downloads in offline or mock-provider runs
 
+## Optional features
+
+Use **Settings → Desktop → Optional features** in development and packaged builds. Each switch starts off, and Cowork saves your choice in the desktop profile. An explicit process environment value (`1` or `0`) takes precedence and locks that switch while set.
+
+| Switch | Environment variable | How to use it |
+| --- | --- | --- |
+| Tasks | `COWORK_ENABLE_TASKS` | Restart Cowork for existing workspace servers, then choose **Tasks → New task**. Task conversations stay separate from regular chats. |
+| Canvas | `COWORK_ENABLE_CANVAS` | Open a supported text, Markdown, or source file from the explorer to edit it alongside chat. |
+| Remote access | `COWORK_ENABLE_REMOTE_ACCESS` | Open **Settings → Remote access** to start pairing. See [phone permissions and pairing](../../docs/mobile-remote-access.md). Stop the session before hiding this page. |
+
+Use **Settings → Chats** to preview and import local conversation history. **Settings → Backups** manages workspace checkpoints. **Tool Access** handles plugin and skill installation, updates, and imports. **Profile & Memory** holds advanced memory and skill improvement controls, including backups of changed skills. The [document preview guide](../../docs/harness/office-conversion.md) covers file formats and rendering limits.
+
 ## Headless Scenes & Tooling
 
 `crates/cowork-desktop` embeds named Rune scenes for offscreen rendering, element-tree inspection, and chrome checks without opening a window.
@@ -46,7 +58,8 @@ Registered scenes (`crates/cowork-desktop/src/lib.rs`):
 - `file-starters` and `handoff` — two moments in the same vendor review: picking a starter for a pair of quotes and inspecting the final comparison card. From the repo root, use `--scene handoff --snap /tmp/handoff.png` to see the card without a provider. To try the live flow, open [`examples/vendor-review`](examples/vendor-review) as a workspace, select `Alder.txt` and `Finch.txt` on the new-chat landing, and choose **Compare these**. Review the draft before sending. The included `Comparison.csv` is the sample scene’s deliverable.
 - `comparison` — the opened report. Enlarge the figure or select **Differences only** to hide matching rows. Use **Back to chat** or Escape to return to the conversation. In a live workspace you can also preview the original files.
   The offline `comparison-csv` scene opens the same report with [Comparison.csv](examples/vendor-review/Comparison.csv) loaded by the native preview reader. Widen the window to see both panes together.
-  To author your own figure, pass `html` to the `visualize` tool. [`Timeline.html`](examples/vendor-review/Timeline.html) is a complete example. Inspect the PNG in the tool result and place the returned marker on a line between chat paragraphs, or set a handoff's `visualization` string to the ID alone. The native viewer displays the PNG, not a live web page.
+  To author a static figure, pass `html` to the `visualize` tool. [`Timeline.html`](examples/vendor-review/Timeline.html) is a complete SVG example. Inspect the returned PNG and place the visualization marker on its own line in chat, or set a handoff’s `visualization` string to the ID alone.
+  For interactive figures, use `chart` for line and bar charts with point inspection and series toggles, or `javascript` for custom graphics. A script receives a 720 × 360 drawing area, theme, mutable JSON state, and pointer, keyboard, or animation events. It returns an SVG fragment or `{ svg, caption, animate }`. The viewer provides Play and Pause for animation. The isolated script runtime has no DOM, network, or host APIs.
 - `thread-window` — a focused chat in its popout shell.
 - `quick-chat` — compact Quick Chat shell (`WindowMode::QuickChat`)
 - `utility` — compact Menu Bar Utility shell (`WindowMode::Utility`)
@@ -111,6 +124,7 @@ Native desktop installers, signed archives, and updater feeds are built with `ca
   ```
 - **Packaging inputs**: [`crates/cowork-desktop/packaging/Packager.toml`](packaging/Packager.toml) (authoritative version source, shared identity `com.cowork.desktop`, product `Cowork`, min macOS `12.0`), `entitlements.mac.plist`, Windows NSIS template [`packaging/nsis/installer.nsi`](packaging/nsis/installer.nsi), and icons under `packaging/icons/`. Runtime staging pulls `dist/{prompts,config,skills,workflows}`, the target `cowork-server` sidecar + `cowork-server-manifest.json`, and `tray/icon.{png,ico}`. Windows sandboxing runs in-process via Microsoft Execution Containers (`mxc-sdk`), so no separate helper binaries or hash manifests are bundled.
 - **Release pipeline**: [`.github/workflows/desktop-rune-release.yml`](../../.github/workflows/desktop-rune-release.yml) builds all 6 targets (`macos-{aarch64,x86_64}`, `windows-{x86_64,aarch64}`, `linux-{x86_64,aarch64}`) on `v*` or `desktop-rune-v*` tags (and `workflow_dispatch`), Minisign-signs updater payloads, and assembles Rune's native `latest.json` feed via [`scripts/assemble_rune_release.ts`](../../scripts/assemble_rune_release.ts). Non-desktop release workflows (`cowork-server-release.yml`) explicitly set `make_latest: "false"` so they cannot displace the desktop `Latest` release.
+
 ### CI Secrets & Variables
 
 - **Updater feed (Minisign)**:

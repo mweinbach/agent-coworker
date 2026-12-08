@@ -102,6 +102,9 @@ impl Iso {
             host: "127.0.0.1".into(),
             port: 0,
             yolo: false,
+            mobile_h3: false,
+            mobile_h3_host: "127.0.0.1".into(),
+            mobile_h3_port: 0,
             homedir: Some(self.home.clone()),
             built_in_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")),
             env: self.env.clone(),
@@ -1016,6 +1019,7 @@ async fn workspace_rpcs_are_confined_to_authorized_workspaces() {
     for method in [
         "cowork/memory/upsert",
         "cowork/memory/delete",
+        "cowork/workspace/document/save",
         "thread/start",
     ] {
         assert!(

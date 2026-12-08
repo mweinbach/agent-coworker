@@ -26,7 +26,7 @@ const ATTACHMENT_THUMB: f32 = 32.0;
 static IMAGE_DECODE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic generation bumped whenever an async `ImageCache` decode completes and wakes the UI.
-pub(super) fn image_decode_generation() -> u64 {
+pub(crate) fn image_decode_generation() -> u64 {
     IMAGE_DECODE_GENERATION.load(Ordering::Acquire)
 }
 
@@ -153,7 +153,7 @@ fn base64_cache_key(s: &str) -> (u64, usize, u64) {
 /// Returns a thread-local waker-backed `Arc<ImageCache>` for live windows so image decoding
 /// runs off the UI thread without blocking on `img.wait()`. Returns `None` in headless/test mode
 /// where `waker` is absent so synchronous frame-0 readiness is preserved.
-pub(super) fn shared_waker_image_cache(
+pub(crate) fn shared_waker_image_cache(
     waker: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Option<Arc<ImageCache>> {
     let wake = waker?;
@@ -362,6 +362,12 @@ pub fn decode_image_from_uri(
     }
 
     None
+}
+
+/// Reuse the existing chat lightbox without opening a file from a document caption.
+pub(crate) fn expandable_document_image(frame: El, image: &Image, alt: &str) -> El {
+    let label = if alt.trim().is_empty() { "image" } else { alt };
+    super::image_preview::expandable(frame, image, label)
 }
 
 /// Clamp both dimensions together. A height cap alone leaves a stretched or cropped

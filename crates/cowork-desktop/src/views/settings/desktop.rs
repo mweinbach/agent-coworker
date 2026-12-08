@@ -9,7 +9,7 @@ use rune_kit::{Kit, SegmentedControl, ShortcutRecorder, ShortcutRecorderState};
 
 use crate::actions::{Action, SettingsAction, ShellAction};
 use crate::motion::MotionStyle;
-use crate::state::AppState;
+use crate::state::{AppState, desktop_feature_env_override};
 use crate::theme::{self, AccentPalette, ThemePreference, ThemeTokens};
 use crate::views::base::{
     Banner, SettingRow, Tone, ghost_button, secondary_button, segmented_groove, settings_switch,
@@ -123,6 +123,58 @@ fn toggle_quick_chat_icon(s: &mut AppState) {
     update_desktop_settings(s, |next| {
         next.quick_chat_icon_enabled = !next.quick_chat_icon_enabled;
     });
+}
+
+fn optional_features(s: &AppState, k: &Kit, t: &ThemeTokens) -> rune::El {
+    let features = [
+        (
+            "tasks",
+            "Tasks",
+            "Track work across conversations and review task results. Restart Cowork to apply changes to open workspaces.",
+        ),
+        (
+            "canvas",
+            "Canvas",
+            "Edit documents alongside your conversation.",
+        ),
+        (
+            "remoteAccess",
+            "Remote access",
+            "Show the Remote access page in Settings. Start pairing there when you want to connect a phone.",
+        ),
+    ];
+    Section::new()
+        .title("Optional features")
+        .children(features.into_iter().map(|(id, label, description)| {
+            let enabled = is_flag_enabled(s, id);
+            let blocked = if desktop_feature_env_override(id).is_some() {
+                Some("Controlled by an environment variable.")
+            } else if id == "remoteAccess" && s.remote_access.running {
+                Some("Stop the current session in Remote access before hiding this page.")
+            } else if id == "canvas" && s.has_unsaved_canvas_edits() {
+                Some("Save or discard your Canvas changes before turning it off.")
+            } else {
+                None
+            };
+            let toggle = settings_switch(enabled, label)
+                .disabled(blocked.is_some())
+                .on_toggle(move |s: &mut AppState| {
+                    s.dispatch(Action::Settings(SettingsAction::SetFeatureFlag {
+                        flag_id: id.to_owned(),
+                        enabled: !enabled,
+                    }));
+                })
+                .build(k)
+                .key(format!("desktop-feature-{id}"));
+            let mut row = SettingRow::new(label)
+                .description(description)
+                .control(toggle);
+            if let Some(reason) = blocked {
+                row = row.meta(reason);
+            }
+            row.build(k, t)
+        }))
+        .build(k, t)
 }
 
 /// Renders the Desktop settings page.
@@ -469,5 +521,6 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     PageContent::simple(settings_page(vec![
         quick_chat_section.build(k, t),
         appearance_el,
+        optional_features(s, k, t),
     ]))
 }

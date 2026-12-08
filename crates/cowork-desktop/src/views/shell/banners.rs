@@ -71,6 +71,7 @@ pub fn build_primary_content(
     }
     let on_creation_screen = match s.route().view {
         ViewId::Chat => s.route().active_thread_id.is_none(),
+        ViewId::Task => s.active_task.is_none(),
         ViewId::Settings => false,
     };
     if on_creation_screen
@@ -600,8 +601,15 @@ pub(crate) fn build_inline_file_preview(
     };
     let mut header =
         PaneHeader::new(title).leading(icon(glyph, layout::ICON_SM).color(t.text_muted));
-    if preview.is_markdown {
-        header = header.action(soft_badge(k, t, "MD").mr(layout::SPACE_XS));
+    let format = if preview.path.to_ascii_lowercase().ends_with(".docx") {
+        Some("DOCX")
+    } else if matches!(preview.image, Some(crate::state::PreviewImage::Pdf(_))) {
+        Some("PDF")
+    } else {
+        preview.is_markdown.then_some("MD")
+    };
+    if let Some(format) = format {
+        header = header.action(soft_badge(k, t, format).mr(layout::SPACE_XS));
     }
     if can_split {
         let (glyph, label) = if maximized {
@@ -670,14 +678,16 @@ pub(crate) fn build_inline_file_preview(
         crate::views::preview::render_spreadsheet_preview(s, preview, spreadsheet, k, t)
     } else if let Some(presentation) = preview.presentation.as_deref() {
         crate::views::preview::render_presentation_preview(s, preview, presentation, k, t)
-    } else if let Some(image) = &preview.image {
+    } else if let Some(crate::state::PreviewImage::Pdf(pdf)) = &preview.image {
+        crate::views::preview::documents::pdf_view(s, pdf, k, t)
+    } else if let Some(crate::state::PreviewImage::Raster(image)) = &preview.image {
         el().w_full().h_full().padding(16.0).child(
             el().key("file-preview-image")
                 .role("image")
                 .label(title.to_owned())
                 .w_full()
                 .h_full()
-                .pixels_fit(image.0.pixels(), rune::SurfaceFit::Fit),
+                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
         )
     } else if preview.is_binary {
         el().w_full().h_full().center().padding(16.0).child(
@@ -711,13 +721,9 @@ pub(crate) fn build_inline_file_preview(
                     .color(t.warning),
             );
         }
-        scroll_col.child(
-            text(content)
-                .font(t.code)
-                .color(t.text_base)
-                .wrap()
-                .w_full(),
-        )
+        scroll_col.child(crate::views::preview::documents::text_view(
+            s, preview, content, k, t,
+        ))
     } else {
         el().w_full()
             .h_full()

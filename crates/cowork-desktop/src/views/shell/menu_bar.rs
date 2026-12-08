@@ -1790,4 +1790,32 @@ mod tests {
             && e.focused
             && e.key.as_deref().is_some_and(|k| k.starts_with("menu-bar-"))));
     }
+
+    #[test]
+    fn chat_with_background_active_task_uses_context_rail_width_for_menu_bar() {
+        let mut rt = make_runtime(DesktopPlatformOverride::Linux, (860.0, 820.0), 0.0, |s| {
+            // `ViewId::Chat` with a background `active_task` and collapsed context sidebar:
+            // primary pane stays >= 520px wide (860 - 260 = 600px), so the toolbar stays inline.
+            s.dispatch(Action::Shell(ShellAction::SetSidebarOpen(true)));
+            s.dispatch(Action::Shell(ShellAction::SetContextSidebarOpen(false)));
+            s.active_task = Some(crate::state::TaskRecordView::default());
+        });
+
+        assert_eq!(rt.state.route().view, ViewId::Chat);
+        assert!(element_rect(&rt, MENU_STRIP_KEY).is_some());
+        assert!(element_rect(&rt, MENU_HAMBURGER_KEY).is_none());
+
+        // Keyboard F10 / Alt+V must match the wide inline strip rather than triggering narrow `"☰"` mode.
+        rt.key(KeyEvent {
+            key: Key::Text("v".to_string()),
+            mods: Mods {
+                alt: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(0.016);
+        assert!(!rt.state.shell_ui.menu_bar.narrow_menu_open);
+        assert_eq!(rt.state.shell_ui.menu_bar.open_menu_idx, Some(2));
+        assert!(element_rect(&rt, MENU_DROPDOWN_MODAL_KEY).is_some());
+    }
 }

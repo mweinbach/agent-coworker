@@ -1,16 +1,18 @@
-//! Capped, symlink-safe file preview reader and rich web-only document fallback
-//! matching `src/utils/filePreviewRead.ts` and `apps/desktop/src/lib/filePreviewKind.ts`.
+//! Capped, symlink-safe reader for workspace previews.
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
 use cowork_config::canonicalize_sync;
+pub use cowork_protocol::file_change::{
+    FileChangeVersion, file_change_version_from_metadata as file_change_version_from_meta,
+};
 
 use super::validation::assert_path_within_roots;
-use crate::state::FilePreviewState;
+use crate::state::{FilePreviewState, PreviewImage};
+use crate::views::preview::{documents::PdfPreview, word};
 
 pub const DEFAULT_PREVIEW_MAX_BYTES: usize = 15 * 1024 * 1024;
 
@@ -28,62 +30,12 @@ pub enum FilePreviewKind {
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileChangeVersion {
-    pub modified_ms: u128,
-    pub change_ms: u128,
-    pub size: u64,
-    pub fingerprint: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CappedFilePreview {
     pub path: PathBuf,
     pub bytes: Vec<u8>,
     pub truncated: bool,
     pub version: FileChangeVersion,
-}
-
-pub fn file_change_version_from_meta(meta: &Metadata) -> FileChangeVersion {
-    let modified_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    #[cfg(unix)]
-    let change_ms = {
-        use std::os::unix::fs::MetadataExt;
-        let secs = meta.ctime();
-        let nsec = meta.ctime_nsec();
-        if secs >= 0 && nsec >= 0 {
-            (secs as u128) * 1_000 + (nsec as u128) / 1_000_000
-        } else {
-            modified_ms
-        }
-    };
-    #[cfg(not(unix))]
-    let change_ms = modified_ms;
-
-    let size = meta.len();
-    #[cfg(unix)]
-    let fingerprint = {
-        use std::os::unix::fs::MetadataExt;
-        format!(
-            "{}:{}:{modified_ms}:{change_ms}:{size}",
-            meta.dev(),
-            meta.ino()
-        )
-    };
-    #[cfg(not(unix))]
-    let fingerprint = format!("{modified_ms}:{change_ms}:{size}");
-
-    FileChangeVersion {
-        modified_ms,
-        change_ms,
-        size,
-        fingerprint,
-    }
 }
 
 pub fn get_extension_lower(file_path: &Path) -> String {
@@ -104,7 +56,7 @@ pub fn classify_file_preview_kind(file_path: &Path) -> FilePreviewKind {
     let ext = get_extension_lower(file_path);
     match ext.as_str() {
         ".pdf" => FilePreviewKind::Pdf,
-        ".md" | ".mdx" => FilePreviewKind::Markdown,
+        ".md" | ".mdx" | ".markdown" => FilePreviewKind::Markdown,
         ".docx" => FilePreviewKind::Docx,
         ".doc" | ".odt" | ".rtf" => FilePreviewKind::Unsupported,
         ".csv" => FilePreviewKind::Csv,
@@ -124,11 +76,8 @@ pub fn classify_file_preview_kind(file_path: &Path) -> FilePreviewKind {
     }
 }
 
-pub fn is_web_only_rich_document(kind: FilePreviewKind) -> bool {
-    matches!(
-        kind,
-        FilePreviewKind::Docx | FilePreviewKind::Pptx | FilePreviewKind::Unsupported
-    )
+fn needs_external_reader(kind: FilePreviewKind) -> bool {
+    matches!(kind, FilePreviewKind::Pptx | FilePreviewKind::Unsupported)
 }
 
 pub fn mime_for_preview_kind(kind: FilePreviewKind, ext: &str) -> &'static str {
@@ -291,9 +240,8 @@ fn decode_utf8_preview(bytes: &[u8], truncated: bool) -> Option<String> {
 }
 
 /// Validates workspace path containment and builds a native [`FilePreviewState`].
-/// Decodes spreadsheet formats (`.csv`, `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`) into inline
-/// preview grids, while rich web-only document formats (`.pptx`, `.docx`, `.doc`, etc.) return a
-/// clean "open in default app" fallback.
+/// The caller runs this on a blocking worker. PowerPoint previews use the server
+/// presentation route instead, with this reader as a fallback if unavailable.
 pub fn load_file_preview_state(
     workspace_roots: &[PathBuf],
     workspace_id: &str,
@@ -321,7 +269,8 @@ pub fn load_file_preview_state(
             &read.bytes,
             read.truncated,
         ) {
-            Ok(spreadsheet) => {
+            Ok(mut spreadsheet) => {
+                spreadsheet.file_version = Some(serde_json::to_value(&read.version)?);
                 let truncated = read.truncated
                     || spreadsheet.sheets_truncated
                     || spreadsheet.sheets.iter().any(|s| s.is_truncated());
@@ -363,7 +312,41 @@ pub fn load_file_preview_state(
         };
     }
 
-    if is_web_only_rich_document(kind) {
+    if matches!(kind, FilePreviewKind::Pdf | FilePreviewKind::Docx) {
+        let read = read_authorized_preview_bytes(workspace_roots, &safe_path, max_bytes)?;
+        let mut preview = FilePreviewState {
+            workspace_id: workspace_id.into(),
+            path: safe_path.to_string_lossy().into_owned(),
+            title,
+            is_binary: true,
+            truncated: read.truncated,
+            ..Default::default()
+        };
+        if read.truncated {
+            preview.error =
+                Some("Document is too large to preview. Open it in the default app.".into());
+        } else if kind == FilePreviewKind::Pdf {
+            match PdfPreview::new(read.bytes) {
+                Ok(page) => preview.image = Some(PreviewImage::Pdf(page)),
+                Err(err) => preview.error = Some(format!("Cannot preview this PDF. {err}")),
+            }
+        } else {
+            match word::decode_docx(read.bytes) {
+                Ok((markdown, pictures, truncated)) => {
+                    preview.content = Some(markdown);
+                    preview.image = Some(PreviewImage::Word(pictures));
+                    preview.truncated = truncated;
+                    preview.is_markdown = true;
+                    preview.is_binary = false;
+                }
+                Err(err) => {
+                    preview.error = Some(format!("Cannot preview this Word document. {err}"))
+                }
+            }
+        }
+        return Ok(preview);
+    }
+    if needs_external_reader(kind) {
         let _ = open_authorized_file(&safe_path, &safe_path)?;
         let ext = get_extension_lower(&safe_path);
         let label = if ext.is_empty() {
@@ -407,31 +390,13 @@ pub fn load_file_preview_state(
             let image = crate::views::chat::attachments::shared_image_cache()
                 .load_scaled(read.bytes, 1024.0, 2.0);
             if image.wait().is_ok() {
-                preview.image = Some(crate::state::PreviewImage(image));
+                preview.image = Some(PreviewImage::Raster(image));
             } else {
                 preview.error =
                     Some("Could not decode this image. Open it in the default app.".into());
             }
         }
         return Ok(preview);
-    }
-
-    if kind == FilePreviewKind::Pdf {
-        let (file, meta) = open_authorized_file(&safe_path, &safe_path)?;
-        drop(file);
-        return Ok(FilePreviewState {
-            workspace_id: workspace_id.to_string(),
-            path: safe_path.to_string_lossy().into_owned(),
-            title,
-            content: None,
-            is_binary: true,
-            is_markdown: false,
-            truncated: meta.len() > max_bytes as u64,
-            error: Some("Previewing PDF files inline is unavailable here. Open it in your default app instead.".to_string()),
-            spreadsheet: None,
-            image: None,
-            presentation: None,
-        });
     }
 
     let capped = read_capped_file_preview(&safe_path, max_bytes, Some(&safe_path))?;
@@ -467,13 +432,14 @@ pub fn load_file_preview_state(
 }
 
 /// Result of a workspace-bounded raw byte preview read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AuthorizedPreviewRead {
     pub safe_path: PathBuf,
     pub kind: FilePreviewKind,
     pub bytes: Vec<u8>,
     pub truncated: bool,
     pub file_size: u64,
+    pub version: FileChangeVersion,
 }
 
 /// Reads up to `max_bytes` from an authorized regular file inside `workspace_roots`.
@@ -491,6 +457,7 @@ pub fn read_authorized_preview_bytes(
         bytes: capped.bytes,
         truncated: capped.truncated,
         file_size: capped.version.size,
+        version: capped.version,
     })
 }
 
@@ -532,10 +499,10 @@ mod tests {
         fs::write(&file, b"not an image").unwrap();
         let corrupt = read(DEFAULT_PREVIEW_MAX_BYTES);
         assert!(corrupt.image.is_none() && corrupt.error.is_some());
-        assert_eq!(
-            preview.image.unwrap().0.intrinsic_size(),
-            Some([480.0, 256.0])
-        );
+        let Some(PreviewImage::Raster(image)) = preview.image else {
+            panic!("missing authorized image");
+        };
+        assert_eq!(image.intrinsic_size(), Some([480.0, 256.0]));
     }
 
     #[test]
@@ -584,6 +551,11 @@ mod tests {
         assert!(preview.error.is_none());
         assert_eq!(preview.content.as_deref(), Some(csv_body));
         let sp = preview.spreadsheet.expect("spreadsheet grid should decode");
+        let expected = file_change_version_from_meta(&fs::metadata(&csv_path).unwrap());
+        assert_eq!(
+            sp.file_version,
+            Some(serde_json::to_value(expected).unwrap())
+        );
         assert_eq!(sp.format, "CSV");
         assert_eq!(sp.sheets.len(), 1);
         assert_eq!(sp.sheets[0].rows[1], vec!["Compute", "120.50"]);

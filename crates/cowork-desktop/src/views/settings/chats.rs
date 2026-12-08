@@ -1,4 +1,5 @@
-//! Chats & Archived Conversations page (`apps/desktop/src/ui/settings/pages/ArchivedChatsPage.tsx`).
+//! Chats & Archived Conversations page + Conversation Import dialog
+//! (`apps/desktop/src/ui/settings/pages/ArchivedChatsPage.tsx`, `import/ConversationImportDialog.tsx`).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -14,12 +15,12 @@ use crate::views::base::{
     Banner, EmptyState, SettingRow, Tone, filled_select, search_field, secondary_button,
     status_badge,
 };
-use crate::views::settings::icons;
 use crate::views::settings::primitives::{
     ConfirmDialogSpec, Section, confirm_dialog, contains_ascii_ci, format_timestamp_friendly,
     settings_page, update_desktop_settings,
 };
 use crate::views::settings::shell::PageContent;
+use crate::views::settings::{conversation_import, icons};
 
 const RETENTION_OPTIONS: &[(u32, &str)] = &[
     (0, "Never auto-delete"),
@@ -44,7 +45,7 @@ fn days_for_retention_label(label: &str) -> u32 {
         .unwrap_or(30)
 }
 
-/// Renders the Chats (Archived Conversations) settings page.
+/// Renders the Chats (Archived Conversations & Import) settings page.
 pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let active_ws_id = s.resolve_management_workspace_id();
 
@@ -54,6 +55,24 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     if let Some(err) = s.settings_mutation_error.as_deref() {
         blocks.push(Banner::new(Tone::Danger, err).build(k, t));
     }
+
+    // 1. Conversation import section
+    let import_section = Section::new()
+        .title("Import conversations")
+        .description("Import transcripts from Codex, Claude Code, or Cowork backups.")
+        .child(
+            SettingRow::new("Conversation importer")
+                .description("Scan local archives, review matching conversations, and skip already-imported threads.")
+                .control(
+                    secondary_button("Import conversations…")
+                        .disabled(active_ws_id.is_none())
+                        .on_press(conversation_import::open)
+                        .build(k),
+                )
+                .build(k, t),
+        )
+        .build(k, t);
+    blocks.push(import_section);
 
     // 2. Retention policy section
     let retention_days = s.desktop_settings.archived_chats_auto_delete_days;
@@ -314,6 +333,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         );
     }
     blocks.push(archived_section.build(k, t));
+
+    conversation_import::render(s, k, t, &mut overlays);
 
     if let Some(confirm_delete_id) = s.settings_ui.chats_confirm_delete_id.as_deref() {
         let delete_title = s

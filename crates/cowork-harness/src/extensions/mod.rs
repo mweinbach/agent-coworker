@@ -2031,19 +2031,51 @@ impl ExtensionManager {
         let (installed_plugins, _) = self.collect_installed_plugins(cfg);
         let installed_skills = self.collect_skill_installations(cfg);
 
+        // Discovery returns workspace copies first. Match the marketplace as well
+        // as the name so unrelated local plugins do not contribute connectors.
+        // Native installs record their source, legacy installs also record the
+        // marketplace name.
+        let mut connectors = Vec::new();
         let detail_plugins = plugins
             .into_iter()
             .map(|p| {
-                let inst = installed_plugins.iter().find(|ip| ip.name == p.name);
+                let installed = installed_plugins.iter().find(|plugin| {
+                    plugin.name == p.name
+                        && plugin.marketplace.as_ref().map_or_else(
+                            || {
+                                same_install_source(
+                                    plugin.install_source.as_deref(),
+                                    &p.install_source,
+                                )
+                            },
+                            |marketplace| marketplace.name == p.marketplace.name,
+                        )
+                });
+                if let Some(plugin) = installed {
+                    connectors.extend(plugin.mcp_servers.iter().map(|server| {
+                        json!({
+                            "name": server,
+                            "pluginName": plugin.id,
+                            "pluginDisplayName": plugin.display_name,
+                            "installed": true,
+                        })
+                    }));
+                }
                 MarketplaceDetailPluginEntry {
                     name: p.name,
                     display_name: p.display_name,
                     category: p.marketplace.category,
-                    installed: inst.is_some(),
-                    enabled: inst.map(|i| i.enabled),
-                    install_source: Some(p.install_source),
-                    skills: Vec::new(),
-                    mcp_servers: Vec::new(),
+                    installed: installed.is_some(),
+                    enabled: installed.map(|plugin| plugin.enabled),
+                    install_source: installed.is_none().then_some(p.install_source),
+                    skills: installed
+                        .into_iter()
+                        .flat_map(|plugin| &plugin.skills)
+                        .map(|skill| skill.raw_name.clone())
+                        .collect(),
+                    mcp_servers: installed
+                        .map(|plugin| plugin.mcp_servers.clone())
+                        .unwrap_or_default(),
                 }
             })
             .collect();
@@ -2051,14 +2083,27 @@ impl ExtensionManager {
         let detail_skills = skills
             .into_iter()
             .map(|s| {
-                let inst = installed_skills.iter().find(|is| is.name == s.name);
+                let installed = installed_skills.iter().find(|skill| {
+                    skill.plugin.is_none()
+                        && skill.name == s.name
+                        && skill.origin.as_ref().is_some_and(|origin| {
+                            origin
+                                .repo
+                                .as_deref()
+                                .is_some_and(|repo| repo.eq_ignore_ascii_case(&entry.repo))
+                                || same_install_source(
+                                    reconstruct_origin_source(origin).as_deref(),
+                                    &s.install_source,
+                                )
+                        })
+                });
                 MarketplaceDetailSkillEntry {
                     name: s.name,
                     display_name: s.display_name,
                     category: Some(s.category),
-                    installed: inst.is_some(),
-                    enabled: inst.map(|i| i.enabled),
-                    install_source: Some(s.install_source),
+                    installed: installed.is_some(),
+                    enabled: installed.map(|skill| skill.enabled),
+                    install_source: installed.is_none().then_some(s.install_source),
                 }
             })
             .collect();
@@ -2067,7 +2112,7 @@ impl ExtensionManager {
             source: entry,
             plugins: detail_plugins,
             skills: detail_skills,
-            connectors: Vec::new(),
+            connectors,
         })
     }
 
@@ -2952,6 +2997,12 @@ fn parse_marketplace_repo(raw: &str) -> Result<String, String> {
     Err(format!(
         "Invalid marketplace GitHub repo '{raw}'; expected 'owner/repo'."
     ))
+}
+
+fn same_install_source(installed: Option<&str>, advertised: &str) -> bool {
+    let expected = advertised.trim().trim_end_matches('/');
+    !expected.is_empty()
+        && installed.is_some_and(|actual| actual.trim().trim_end_matches('/') == expected)
 }
 
 fn resolve_marketplace_item_install_source(

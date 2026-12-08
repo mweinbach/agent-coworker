@@ -10,6 +10,7 @@
 //!   `--mobile-h3*`, and `__sandbox-exec`; emits NDJSON `server_startup_progress` and
 //!   `server_listening` (`<100ms` cold start) and shuts down cleanly within `<10s` on `stdin` EOF
 //!   when `COWORK_DESKTOP_PARENT_MANAGED=1`.
+//! - **Mobile TLS & OpenTunnel**: `--mobile-h3` `rustls` + `rcgen` pairing metadata and admin routes.
 
 pub mod default_global_skills;
 pub mod desktop_state_normalize;
@@ -23,12 +24,15 @@ pub mod jsonrpc_turn;
 mod mcp_icons;
 mod mcp_sampling;
 pub mod memory_and_fork_routes;
+pub mod mobile_h3;
 pub mod observability;
+pub mod office_backups_imports_routes;
 pub mod provider_routes;
 pub mod registry;
 pub mod security;
 pub mod send_queue;
 pub mod startup;
+pub mod task_routes;
 pub mod transport;
 pub mod workspace_file_monitor;
 mod workspace_servers;
@@ -57,8 +61,8 @@ pub use registry::{
 };
 pub use send_queue::{SendEnqueueOutcome, SendQueueStats, SendSinkOutcome, SocketSendQueue};
 pub use startup::{
-    RuntimeBootstrapProgress, ServerListeningEvent, ShutdownCoordinator, StartupProgressEvent,
-    resolve_listening_hints,
+    MobileH3AdminState, MobileH3ListeningInfo, RuntimeBootstrapProgress, ServerListeningEvent,
+    ShutdownCoordinator, StartupProgressEvent, resolve_listening_hints,
 };
 
 use http_desktop::{WebDesktopService, resolve_user_data_dir};
@@ -93,6 +97,9 @@ pub const DEFAULT_BIND_HOST: &str = "127.0.0.1";
 /// Default standalone port for `cowork-server` (`0` selects an ephemeral OS port).
 pub const DEFAULT_BIND_PORT: u16 = 7337;
 
+/// Default bind host for `--mobile-h3`.
+pub const DEFAULT_MOBILE_H3_HOST: &str = "0.0.0.0";
+
 /// Command-line interface for the `cowork-server` sidecar and standalone daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
@@ -120,6 +127,18 @@ pub struct ServerCli {
     /// Emit machine-readable NDJSON startup events (`server_listening`) on stdout.
     #[arg(short = 'j', long)]
     pub json: bool,
+
+    /// Enable the Mobile TLS pairing and RPC/SSE listener.
+    #[arg(long = "mobile-h3")]
+    pub mobile_h3: bool,
+
+    /// Bind host for the Mobile TLS listener.
+    #[arg(long = "mobile-h3-host", default_value = DEFAULT_MOBILE_H3_HOST)]
+    pub mobile_h3_host: String,
+
+    /// Bind port for the Mobile TLS listener (`0` selects an ephemeral port).
+    #[arg(long = "mobile-h3-port", default_value_t = 0)]
+    pub mobile_h3_port: u16,
 
     /// Internal self-exec subcommands.
     #[command(subcommand)]
@@ -152,6 +171,9 @@ pub struct ServerOptions {
     pub host: String,
     pub port: u16,
     pub yolo: bool,
+    pub mobile_h3: bool,
+    pub mobile_h3_host: String,
+    pub mobile_h3_port: u16,
     pub homedir: Option<PathBuf>,
     pub built_in_dir: Option<PathBuf>,
     pub env: HashMap<String, String>,
@@ -206,6 +228,7 @@ impl ServerHandle {
 
     pub fn listening_event(&self) -> ServerListeningEvent {
         let host_hints = resolve_listening_hints(&self.host);
+        let mobile_h3 = self.runtime.mobile_h3().map(|m| m.info.read().clone());
         ServerListeningEvent {
             event_type: "server_listening",
             url: self.ws_url.clone(),
@@ -219,6 +242,7 @@ impl ServerHandle {
                 .to_string_lossy()
                 .into_owned(),
             browser_access_token: self.browser_access_token.clone(),
+            mobile_h3,
         }
     }
 
@@ -338,6 +362,16 @@ async fn start_server_inner(
         None
     };
 
+    let mobile_h3_enabled =
+        opts.mobile_h3 || opts.env.get("COWORK_H3_MOBILE_PAIRING").map(String::as_str) == Some("1");
+    let mobile_h3_rotate_tls =
+        opts.env.get("COWORK_H3_ROTATE_TLS").map(String::as_str) == Some("1");
+    let mobile_h3_enable_h3 = opts
+        .env
+        .get("COWORK_H3_MOBILE_DISABLE_H3")
+        .map(String::as_str)
+        != Some("1");
+
     let network_exposed_listener = !is_loopback_host(&opts.host);
     let browser_access_token = opts
         .env
@@ -378,14 +412,35 @@ async fn start_server_inner(
         session_db,
         journal,
         desktop_service,
+        None,
         browser_access_token.clone(),
         network_exposed_listener,
         max_pending_requests,
     ));
+    runtime.init_task_coordinator().await;
     runtime.start_background_runtime_bootstrap(trusted_keys_override, on_runtime_progress);
 
     let workspace_file_monitor =
         workspace_file_monitor::start_for_runtime(&runtime, &reported_working_directory);
+
+    if mobile_h3_enabled {
+        let mobile_host_hints = resolve_listening_hints(&opts.mobile_h3_host);
+        let h3_server = crate::mobile_h3::server::start_mobile_h3_server(
+            crate::mobile_h3::server::StartMobileH3ServerOptions {
+                runtime: runtime.clone(),
+                hostname: opts.mobile_h3_host.clone(),
+                port: Some(opts.mobile_h3_port),
+                host_hints: mobile_host_hints,
+                store_root_path: ai_paths.root_dir.clone(),
+                enable_h3: mobile_h3_enable_h3,
+                rotate_tls: mobile_h3_rotate_tls,
+                sse_keepalive_interval: None,
+                open_tunnel: None,
+            },
+        )
+        .await?;
+        runtime.set_mobile_h3(Some(h3_server));
+    }
 
     let shutdown = ShutdownCoordinator::new();
     desktop_state_watcher::start_for_runtime(&runtime, &shutdown);
@@ -490,6 +545,9 @@ pub async fn run_from_cli_with_parent_flag(
             host: cli.host,
             port: cli.port,
             yolo: cli.yolo,
+            mobile_h3: cli.mobile_h3,
+            mobile_h3_host: cli.mobile_h3_host,
+            mobile_h3_port: cli.mobile_h3_port,
             homedir: None,
             built_in_dir: None,
             env,
@@ -539,6 +597,11 @@ pub async fn run_from_cli_with_parent_flag(
                 "[cowork-server] native client: COWORK_BROWSER_TOKEN={tok}"
             )?;
         }
+        if let Some(h3) = handle.runtime().mobile_h3() {
+            let info = h3.info.read().clone();
+            writeln!(out, "[cowork-server] mobile pairing: {}", info.url)?;
+            writeln!(out, "[cowork-server] mobile ticket: {}", info.ticket)?;
+        }
         out.flush()?;
     }
 
@@ -563,6 +626,11 @@ mod tests {
             "0",
             "-j",
             "-y",
+            "--mobile-h3",
+            "--mobile-h3-host",
+            "127.0.0.1",
+            "--mobile-h3-port",
+            "17443",
         ])
         .unwrap();
 
@@ -571,6 +639,9 @@ mod tests {
         assert_eq!(cli.port, 0);
         assert!(cli.json);
         assert!(cli.yolo);
+        assert!(cli.mobile_h3);
+        assert_eq!(cli.mobile_h3_host, "127.0.0.1");
+        assert_eq!(cli.mobile_h3_port, 17443);
         assert_eq!(MAX_OUTBOUND_QUEUE_CAPACITY, 500);
 
         let sandbox_cli = ServerCli::try_parse_from([

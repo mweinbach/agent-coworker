@@ -20,6 +20,7 @@ pub mod notifications;
 pub mod path_boundary;
 pub mod persistence;
 pub mod product_analytics;
+pub mod remote_access;
 pub mod security;
 pub mod server_manager;
 pub mod server_platform;
@@ -72,6 +73,7 @@ use persistence::{
     read_user_data_override_env, resolve_legacy_user_data_dir, resolve_user_data_dir,
 };
 use product_analytics::{ProductAnalyticsService, read_persisted_product_analytics_state};
+use remote_access::RemoteAccessBridge;
 use security::{
     AuthorizedUploadRegistry, WorkspaceRootsController, assert_allowed_external_url,
     resolve_effective_feature_flags,
@@ -81,7 +83,8 @@ use server_manager::{
 };
 use shell_ops::{
     DEFAULT_IMAGE_FETCH_MAX_BYTES, OpenInDefaultAppOutcome, fetch_image_bytes,
-    open_external_url_os, open_in_default_app, reveal_in_os, trash_workspace_entry,
+    open_artifact_preview_in_default_app, open_external_url_os, open_in_default_app, reveal_in_os,
+    trash_workspace_entry,
 };
 use shutdown::ShutdownCoordinator;
 use sidecar::resolve_dev_repo_root;
@@ -493,6 +496,9 @@ pub(crate) fn spawn_native_worker_with_wake_gate(
                 let initial_telemetry = runtime_ctx.compute_telemetry_status();
                 runtime_ctx.last_emitted_telemetry_status = Some(initial_telemetry.clone());
                 emit(StoreEvent::TelemetryStatusChanged(initial_telemetry));
+                emit(StoreEvent::RemoteAccessChanged(
+                    runtime_ctx.remote_access.current_state(),
+                ));
                 emit(StoreEvent::UpdaterChanged(runtime_ctx.updater.get_state()));
                 runtime_ctx.updater.start();
 
@@ -551,6 +557,7 @@ pub(crate) fn spawn_native_worker_with_wake_gate(
 async fn run_native_shutdown(runtime_ctx: &NativeWorkerContext, coordinator: &ShutdownCoordinator) {
     set_shared_analytics(None);
     set_shared_updater(None);
+    runtime_ctx.remote_access.stop_polling();
     runtime_ctx.updater.dispose();
     let _ = runtime_ctx.transcript_buffer.flush();
     runtime_ctx.tray.teardown_for_shutdown();
@@ -629,6 +636,7 @@ struct NativeWorkerContext {
     uploads: Arc<Mutex<AuthorizedUploadRegistry>>,
     renamer: FileEntryRenamer,
     server_manager: ServerManager,
+    remote_access: RemoteAccessBridge,
     watcher: WorkspaceDirectoryWatcher,
     notifications: DesktopNotificationService,
     updater: DesktopUpdaterService,
@@ -789,6 +797,13 @@ impl NativeWorkerContext {
         )
         .with_recent_report_ids_provider(Arc::new(move || diag_crash.recent_report_ids()));
         let tray = QuickChatTrayController::new(Some(logger.clone())).with_emitter(emit.clone());
+        let remote_access = RemoteAccessBridge::new(
+            server_manager.clone(),
+            Some(logger.clone()),
+            emit.clone(),
+            false,
+        )
+        .with_analytics(product_analytics.clone());
         let transcript_buffer =
             TranscriptWriteBuffer::new(persistence.clone(), Some(logger.clone()));
         if register_globals {
@@ -807,6 +822,7 @@ impl NativeWorkerContext {
             uploads,
             renamer: FileEntryRenamer::new(),
             server_manager,
+            remote_access,
             watcher: WorkspaceDirectoryWatcher::new(),
             notifications,
             updater,
@@ -827,8 +843,14 @@ impl NativeWorkerContext {
     }
 
     fn load_initial_state(&mut self) -> PersistedDesktopState {
-        let env = cowork_config::env_map_from_process();
-        match self.persistence.load_state_value() {
+        self.load_initial_state_with_env(&cowork_config::env_map_from_process())
+    }
+
+    fn load_initial_state_with_env(
+        &mut self,
+        env: &HashMap<String, String>,
+    ) -> PersistedDesktopState {
+        let (mut core, doc) = match self.persistence.load_state_value() {
             Ok(doc) => {
                 let approved = {
                     let mut guard = self.roots.lock().unwrap_or_else(|e| e.into_inner());
@@ -836,28 +858,7 @@ impl NativeWorkerContext {
                     guard.approved_roots()
                 };
                 self.logger.set_workspace_paths(approved);
-                let mut core = persistence::core_state_from_document(&doc);
-                core.feature_flags =
-                    resolve_effective_feature_flags(&core.feature_flags, &env, self.is_packaged);
-                core.product_analytics = self.product_analytics_value().or(core.product_analytics);
-                self.last_applied_workspace_roots = core
-                    .workspaces
-                    .iter()
-                    .map(|w| (w.id.clone(), w.path.clone()))
-                    .collect();
-                let _ = self.sync_runtime_caches_with_env(&core, &env, Some(&doc));
-                apply_desktop_state_with_env(
-                    &core,
-                    &self.roots,
-                    &self.logger,
-                    &self.appearance,
-                    &self.tray,
-                    current_app_handle().as_ref(),
-                    false,
-                    self.is_packaged,
-                    &env,
-                );
-                core
+                (persistence::core_state_from_document(&doc), Some(doc))
             }
             Err(err) => {
                 let meta = json!({ "error": err.to_string() });
@@ -868,32 +869,35 @@ impl NativeWorkerContext {
                     "failed to load persisted state",
                     Some(&meta),
                 );
-                let mut core = PersistedDesktopState {
-                    feature_flags: resolve_effective_feature_flags(
-                        &HashMap::new(),
-                        &env,
-                        self.is_packaged,
-                    ),
-                    ..PersistedDesktopState::default()
-                };
+                let mut core = PersistedDesktopState::default();
                 core.settings.theme = self.appearance.load_theme_preference();
-                core.product_analytics = self.product_analytics_value();
-                self.last_applied_workspace_roots.clear();
-                let _ = self.sync_runtime_caches_with_env(&core, &env, None);
-                apply_desktop_state_with_env(
-                    &core,
-                    &self.roots,
-                    &self.logger,
-                    &self.appearance,
-                    &self.tray,
-                    current_app_handle().as_ref(),
-                    false,
-                    self.is_packaged,
-                    &env,
-                );
-                core
+                (core, None)
             }
-        }
+        };
+        // Runtime services need effective values, while NativeReady carries only explicit
+        // preferences so the next save never turns a temporary environment flag into a choice.
+        let overrides = std::mem::take(&mut core.feature_flags);
+        core.feature_flags = resolve_effective_feature_flags(&overrides, env, self.is_packaged);
+        core.product_analytics = self.product_analytics_value().or(core.product_analytics);
+        self.last_applied_workspace_roots = core
+            .workspaces
+            .iter()
+            .map(|w| (w.id.clone(), w.path.clone()))
+            .collect();
+        let _ = self.sync_runtime_caches_with_env(&core, env, doc.as_ref());
+        apply_desktop_state_with_env(
+            &core,
+            &self.roots,
+            &self.logger,
+            &self.appearance,
+            &self.tray,
+            current_app_handle().as_ref(),
+            false,
+            self.is_packaged,
+            env,
+        );
+        core.feature_flags = overrides;
+        core
     }
 
     fn sync_runtime_caches_with_env(
@@ -907,6 +911,22 @@ impl NativeWorkerContext {
         self.show_hidden_files
             .store(state.settings.show_hidden_files, Ordering::Release);
 
+        let remote_available = self
+            .last_feature_flags
+            .get("remoteAccess")
+            .copied()
+            .unwrap_or(false);
+        let ws_targets: Vec<(String, PathBuf, bool)> = state
+            .workspaces
+            .iter()
+            .filter(|w| !w.archived)
+            .map(|w| (w.id.clone(), PathBuf::from(&w.path), w.yolo))
+            .collect();
+        self.remote_access.sync_catalog(
+            remote_available,
+            state.active_workspace_id.as_deref(),
+            &ws_targets,
+        );
         let analytics_changed =
             self.sync_telemetry_services_with_env(&state.settings.privacy_telemetry, env);
         let loaded_doc;
@@ -1108,6 +1128,34 @@ impl NativeWorkerContext {
 
     async fn handle_command(&mut self, cmd: NativeCommand) {
         match cmd {
+            NativeCommand::LoadImportedWorkspaces(ids) => {
+                let result = self.persistence.load_core_state().map(|state| {
+                    state
+                        .workspaces
+                        .into_iter()
+                        .filter(|w| ids.contains(&w.id) && !w.archived)
+                        .collect::<Vec<_>>()
+                });
+                match result {
+                    Ok(workspaces) => {
+                        if workspaces.len() != ids.len() {
+                            (self.emit)(StoreEvent::Toast {
+                                key: "import-workspaces-missing".into(),
+                                title: "Some import destinations are no longer available".into(),
+                                description: None,
+                                tone: NotificationTone::Warning,
+                            });
+                        }
+                        (self.emit)(StoreEvent::ImportedWorkspacesLoaded(workspaces));
+                    }
+                    Err(error) => (self.emit)(StoreEvent::Toast {
+                        key: "import-workspaces-error".into(),
+                        title: "Could not refresh imported workspaces".into(),
+                        description: Some(error.to_string()),
+                        tone: NotificationTone::Error,
+                    }),
+                }
+            }
             NativeCommand::StartWorkspaceServer {
                 workspace_id,
                 path,
@@ -1223,15 +1271,19 @@ impl NativeWorkerContext {
                     .await;
 
                 let mgr = self.server_manager.clone();
+                let remote = self.remote_access.clone();
                 let logger = self.logger.clone();
                 let emit = self.emit.clone();
                 let analytics = self.product_analytics.clone();
                 let crash = self.crash_reporting.clone();
+                let mobile_h3 = self.remote_access.desired_for_workspace(&workspace_id);
                 let opts = StartWorkspaceServerOptions {
                     workspace_id: workspace_id.clone(),
                     workspace_path: authorized_path,
                     yolo,
                     force_restart: false,
+                    mobile_h3: Some(mobile_h3),
+                    rotate_mobile_h3_tls: false,
                     feature_flags: self.server_feature_flags(),
                     privacy_telemetry: self.last_privacy.clone(),
                 };
@@ -1250,6 +1302,10 @@ impl NativeWorkerContext {
                                 "info",
                                 "workspace server started",
                                 Some(json!({ "workspaceId": started.workspace_id })),
+                            );
+                            remote.on_server_started(
+                                &started.workspace_id,
+                                started.mobile_h3.as_ref(),
                             );
                         }
                         Err(err) => {
@@ -1285,6 +1341,7 @@ impl NativeWorkerContext {
                                 "failed to start workspace server",
                                 Some(&meta),
                             );
+                            remote.on_server_exited(&workspace_id);
                             emit(StoreEvent::ServerExited {
                                 workspace_id,
                                 code: None,
@@ -1318,9 +1375,23 @@ impl NativeWorkerContext {
                         Some(&meta),
                     );
                 }
+                self.remote_access.on_server_exited(&workspace_id);
             }
             NativeCommand::SavePersistedState(snapshot) => {
                 let env = cowork_config::env_map_from_process();
+                if self.last_feature_flags.get("remoteAccess") == Some(&true)
+                    && resolve_effective_feature_flags(
+                        &snapshot.feature_flags,
+                        &env,
+                        self.is_packaged,
+                    )
+                    .get("remoteAccess")
+                        == Some(&false)
+                {
+                    self.remote_access
+                        .disable_feature(self.server_feature_flags(), self.last_privacy.clone())
+                        .await;
+                }
                 let (runtime_snapshot, saved_doc) =
                     self.save_persisted_state_with_env_and_doc(&snapshot, &env);
                 let next_roots: Vec<(String, String)> = runtime_snapshot
@@ -1715,6 +1786,24 @@ impl NativeWorkerContext {
                     self.emit.as_ref(),
                 );
             }
+            NativeCommand::OpenArtifactPreview {
+                version_id,
+                filename,
+                mime_type,
+                data_url,
+            } => {
+                handle_open_in_default_app_result(
+                    open_artifact_preview_in_default_app(
+                        self.persistence.user_data_dir(),
+                        &version_id,
+                        &filename,
+                        &mime_type,
+                        &data_url,
+                    ),
+                    &self.logger,
+                    self.emit.as_ref(),
+                );
+            }
             NativeCommand::TrashPath(path) => {
                 let roots = self.approved_roots_snapshot();
                 if let Err(err) = trash_workspace_entry(&roots, Path::new(&path)) {
@@ -1821,6 +1910,52 @@ impl NativeWorkerContext {
                 let telemetry = self.compute_telemetry_status();
                 self.last_emitted_telemetry_status = Some(telemetry.clone());
                 (self.emit)(StoreEvent::TelemetryStatusChanged(telemetry));
+            }
+            NativeCommand::SetRemoteAccessEnabled(enabled) => {
+                let remote = self.remote_access.clone();
+                let flags = self.server_feature_flags();
+                let privacy = self.last_privacy.clone();
+                tokio::spawn(async move {
+                    remote.set_enabled(enabled, flags, privacy).await;
+                });
+            }
+            NativeCommand::RotateRemoteAccessSession => {
+                let remote = self.remote_access.clone();
+                let flags = self.server_feature_flags();
+                let privacy = self.last_privacy.clone();
+                tokio::spawn(async move {
+                    remote.rotate_session(flags, privacy).await;
+                });
+            }
+            NativeCommand::RefreshRemoteAccessTrustedDevices => {
+                let remote = self.remote_access.clone();
+                tokio::spawn(async move {
+                    remote.refresh_trusted_devices().await;
+                });
+            }
+            NativeCommand::SetTrustedPhonePermission {
+                phone_id,
+                key,
+                enabled,
+            } => {
+                let remote = self.remote_access.clone();
+                // Queue synchronously so changes keep dispatch order; the task only drains.
+                remote.queue_trusted_phone_permission(&phone_id, &key, enabled);
+                tokio::spawn(async move {
+                    remote.apply_next_trusted_phone_permission().await;
+                });
+            }
+            NativeCommand::ForgetTrustedPhone(phone_id) => {
+                let remote = self.remote_access.clone();
+                tokio::spawn(async move {
+                    remote.forget_trusted_phone(&phone_id).await;
+                });
+            }
+            NativeCommand::RevokeAllTrustedPhones => {
+                let remote = self.remote_access.clone();
+                tokio::spawn(async move {
+                    remote.revoke_all_trusted_phones().await;
+                });
             }
             NativeCommand::OpenLogsFolder => {
                 let diagnostics = self.diagnostics.clone();
@@ -2788,6 +2923,42 @@ mod tests {
         assert_eq!(btree.get("workspaceCount"), Some(&json!(2)));
         assert_eq!(btree.get("eventSource"), Some(&json!("renderer")));
         assert!(json_properties_to_btree(&json!("not-an-object")).is_empty());
+    }
+
+    #[test]
+    fn startup_keeps_session_feature_overrides_out_of_saved_preferences() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = HashMap::from([
+            (
+                "HOME".to_string(),
+                tmp.path().join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                persistence::DESKTOP_USER_DATA_DIR_ENV.to_string(),
+                tmp.path().join("Cowork").to_string_lossy().into_owned(),
+            ),
+            ("COWORK_ENABLE_TASKS".to_string(), "0".to_string()),
+            ("COWORK_ENABLE_REMOTE_ACCESS".to_string(), "1".to_string()),
+        ]);
+        let mut ctx =
+            NativeWorkerContext::initialize_with_env(Arc::new(|_| {}), false, &env, false);
+        let mut saved = PersistedDesktopState::default();
+        saved.feature_flags.insert("tasks".to_string(), true);
+        ctx.persistence
+            .merge_and_save_core_snapshot(&saved)
+            .unwrap();
+
+        let loaded = ctx.load_initial_state_with_env(&env);
+        assert_eq!(loaded.feature_flags, saved.feature_flags);
+        assert!(!ctx.server_feature_flags().tasks);
+        assert!(ctx.remote_access.current_state().available);
+        assert!(!ctx.remote_access.current_state().running);
+
+        ctx.save_persisted_state_with_env(&loaded, &env);
+        assert_eq!(
+            ctx.persistence.load_core_state().unwrap().feature_flags,
+            saved.feature_flags
+        );
     }
 
     #[test]

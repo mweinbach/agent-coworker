@@ -4,12 +4,13 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 publish = false
-description = "SQLite sessions.db engine (migrations 1..28), ThreadJournal, memory.sqlite, and cross-process locks."
+description = "SQLite sessions.db engine (migrations 1..28), ThreadJournal, memory.sqlite, ArtifactVersionStore, and cross-process locks."
 
 [dependencies]
 chrono.workspace = true
 cowork-config.workspace = true
 hex.workspace = true
+icu_collator.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
 rusqlite.workspace = true

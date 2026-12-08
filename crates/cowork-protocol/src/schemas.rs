@@ -12,8 +12,8 @@ use crate::{
     WorkspaceListChangedNotification, error_codes,
 };
 
-/// Canonical 17 JSON-RPC-lite schema namespaces.
-pub const NAMESPACE_NAMES: [&str; 17] = [
+/// Canonical 21 JSON-RPC-lite schema namespaces (`src/server/jsonrpc/schema.ts` parity).
+pub const NAMESPACE_NAMES: [&str; 21] = [
     "core",
     "threadTurn",
     "threadManagement",
@@ -28,9 +28,13 @@ pub const NAMESPACE_NAMES: [&str; 17] = [
     "plugins",
     "skills",
     "marketplaces",
+    "import",
     "memory",
+    "backups",
+    "skillImprovement",
     "commands",
     "workspace",
+    "tasks",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

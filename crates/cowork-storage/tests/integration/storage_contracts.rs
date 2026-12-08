@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use cowork_config::{ProviderName, canonicalize_sync, get_ai_coworker_paths};
 use cowork_storage::{
-    AgentExecutionState, FileLockOptions, MemoryScope, MemoryStore, MemoryWriteMode,
-    PersistedSessionMutation, PersistedSessionSnapshotData, SessionDb, SessionDbOptions,
-    SessionDbWriteCoordinator, SessionDbWriteCoordinatorOptions, SessionKind,
-    SessionPersistenceStatus, SessionTitleSource, ThreadJournal, ThreadJournalEventInput,
-    file_lock_root_for_cowork_home, lock_database_path_for, with_file_lock, with_file_lock_sync,
+    AgentExecutionState, CreateTaskInput, FileLockOptions, MemoryScope, MemoryStore,
+    MemoryWriteMode, PersistedSessionMutation, PersistedSessionSnapshotData, SessionDb,
+    SessionDbOptions, SessionDbWriteCoordinator, SessionDbWriteCoordinatorOptions, SessionKind,
+    SessionPersistenceStatus, SessionTitleSource, TaskThreadInput, ThreadJournal,
+    ThreadJournalEventInput, WorkItemInput, file_lock_root_for_cowork_home, lock_database_path_for,
+    with_file_lock, with_file_lock_sync,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -512,12 +513,47 @@ async fn startup_reconciliation_transitions_stale_sessions_turns_and_tasks_per_w
     .await
     .unwrap();
 
+    db.create_task(CreateTaskInput {
+        id: "task-b-1".to_string(),
+        workspace_path: ws_b_str.clone(),
+        title: "Stale Task B".to_string(),
+        objective: "Verify crash reconciliation".to_string(),
+        context: String::new(),
+        source_session_id: None,
+        creation_origin: "manual".to_string(),
+        creation_idempotency_key: Some("idem-b-1".to_string()),
+        initial_status: "working".to_string(),
+        review_required: false,
+        review_rounds: 0,
+        thread: TaskThreadInput {
+            id: "tt-b-1".to_string(),
+            session_id: "b-running".to_string(),
+            title: "Primary".to_string(),
+            created_by: "system".to_string(),
+            created_at: "2026-04-17T12:00:00.000Z".to_string(),
+            updated_at: "2026-04-17T12:00:00.000Z".to_string(),
+        },
+        work_items: vec![WorkItemInput {
+            id: "wi-1".to_string(),
+            title: "Run".to_string(),
+            description: String::new(),
+            status: "in_progress".to_string(),
+            position: 0,
+            expected_outputs: vec!["done".to_string()],
+            created_at: "2026-04-17T12:00:00.000Z".to_string(),
+            updated_at: "2026-04-17T12:00:00.000Z".to_string(),
+        }],
+    })
+    .await
+    .unwrap();
+
     let report = db
         .reconcile_stale_execution_states(Some(&ws_b_str))
         .await
         .unwrap();
     assert_eq!(report.sessions_reconciled, 2);
     assert_eq!(report.turns_interrupted, 1);
+    assert_eq!(report.tasks_reconciled, 1);
 
     // Workspace A active session untouched!
     let a_rec = db.get_session_record("a-running").unwrap().unwrap();
@@ -542,6 +578,12 @@ async fn startup_reconciliation_transitions_stale_sessions_turns_and_tasks_per_w
     assert_eq!(journal_events[1].event_type, "turn/completed");
     assert_eq!(journal_events[1].payload["turn"]["status"], "interrupted");
 
+    // Stale task transitioned out of working!
+    assert_eq!(
+        db.get_task_status("task-b-1").unwrap().as_deref(),
+        Some("failed")
+    );
+
     // Idempotent second run.
     let second = db
         .reconcile_stale_execution_states(Some(&ws_b_str))
@@ -549,6 +591,7 @@ async fn startup_reconciliation_transitions_stale_sessions_turns_and_tasks_per_w
         .unwrap();
     assert_eq!(second.sessions_reconciled, 0);
     assert_eq!(second.turns_interrupted, 0);
+    assert_eq!(second.tasks_reconciled, 0);
     db.close();
 }
 

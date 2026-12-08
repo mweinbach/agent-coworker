@@ -218,9 +218,9 @@ describe("docs checker parity", () => {
     const manifest = loadRustProtocolSchemaManifest();
 
     expect(manifest.websocketProtocolVersion).toBe(WEBSOCKET_PROTOCOL_VERSION);
-    expect(manifest.namespaces).toHaveLength(17);
-    expect(manifest.methods.requests.length).toBeGreaterThanOrEqual(120);
-    expect(manifest.methods.notifications.length).toBeGreaterThanOrEqual(30);
+    expect(manifest.namespaces).toHaveLength(21);
+    expect(manifest.methods.requests.length).toBeGreaterThanOrEqual(172);
+    expect(manifest.methods.notifications.length).toBeGreaterThanOrEqual(35);
     expect(manifest.methods.serverRequests).toEqual([
       "item/tool/requestUserInput",
       "item/commandExecution/requestApproval",

@@ -343,6 +343,9 @@ async fn discovers_layered_skills_frames_untrusted_project_skills_and_installs_f
         .unwrap();
     assert_eq!(mp_detail.plugins.len(), 1);
     assert_eq!(mp_detail.skills.len(), 1);
+    assert!(!mp_detail.plugins[0].installed);
+    assert!(mp_detail.plugins[0].install_source.is_some());
+    assert!(mp_detail.connectors.is_empty());
 
     // Preview & install `sql-helper` from GitHub tree URL into `project` scope
     let skill_src = "https://github.com/acme/extensions/tree/main/skills/sql-helper";
@@ -394,6 +397,29 @@ async fn discovers_layered_skills_frames_untrusted_project_skills_and_installs_f
     ext.install_plugin(&cfg, plug_src, "workspace")
         .await
         .unwrap();
+    // Re-open the marketplace against the installed copy, including entries
+    // advertised in its local plugin manifest only.
+    let detail = ext
+        .read_marketplace_detail(&cfg, "acme/extensions")
+        .await
+        .unwrap();
+    let installed = &detail.plugins[0];
+    assert!(installed.installed);
+    assert!(installed.install_source.is_none());
+    assert_eq!(installed.skills, ["audit"]);
+    assert_eq!(installed.mcp_servers, ["acme-mcp"]);
+    assert_eq!(
+        detail.connectors,
+        [json!({
+            "name": "acme-mcp",
+            "pluginName": "acme-suite",
+            "pluginDisplayName": "acme-suite",
+            "installed": true,
+        })]
+    );
+    assert!(detail.skills[0].installed);
+    assert!(detail.skills[0].install_source.is_none());
+
     let disc_with_plugin = discover_skills_for_config(&cfg);
     assert!(
         disc_with_plugin.contains_key("acme-suite:audit"),

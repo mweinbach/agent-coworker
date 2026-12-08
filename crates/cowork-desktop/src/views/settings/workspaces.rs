@@ -195,6 +195,10 @@ pub(crate) fn build_shared_workspace_defaults_patch(
         "defaultEnableMcp".to_string(),
         Value::Bool(src.default_enable_mcp),
     );
+    patch.insert(
+        "defaultBackupsEnabled".to_string(),
+        Value::Bool(src.default_backups_enabled),
+    );
     patch.insert("yolo".to_string(), Value::Bool(src.yolo));
 
     patch.insert(
@@ -270,6 +274,26 @@ pub(crate) fn build_shared_workspace_defaults_patch(
         );
     }
 
+    // Clearable override 4: skill improvement model.
+    if let Some(skill_model) =
+        pick_default(&["defaultSkillImprovementModel", "skillImprovementModel"]).and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    {
+        patch.insert(
+            "defaultSkillImprovementModel".to_string(),
+            Value::String(skill_model),
+        );
+    } else {
+        patch.insert(
+            "clearDefaultSkillImprovementModel".to_string(),
+            Value::Bool(true),
+        );
+    }
+
     // Workflow concurrency (clear to inherit when unset in `src.defaults`).
     if let Some(concurrency) = pick_default(&[
         "defaultWorkflowMaxConcurrentAgents",
@@ -284,6 +308,19 @@ pub(crate) fn build_shared_workspace_defaults_patch(
             "defaultWorkflowMaxConcurrentAgents".to_string(),
             Value::Null,
         );
+    }
+
+    for (key, alias) in [
+        ("defaultSkillImprovementEnabled", "skillImprovementEnabled"),
+        ("defaultSkillImprovementScope", "skillImprovementScope"),
+        (
+            "defaultSkillImprovementExcludedSkills",
+            "skillImprovementExcludedSkills",
+        ),
+    ] {
+        if let Some(value) = pick_default(&[key, alias]) {
+            patch.insert(key.to_string(), value);
+        }
     }
 
     // Advanced memory override (clear to inherit when unset in `src.defaults`).
@@ -604,7 +641,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         )
         .child(dts_row.build(k, t))
         .child(ptc_row.build(k, t))
-        .child(strategy_row.build(k, t));
+        .child(strategy_row.build(k, t))
+        .child(super::provider_checks::endpoint(s, ws, &tc.strategy, k, t));
 
     if let Some(caps) = runtime.and_then(|rt| rt.capabilities.as_ref())
         && !caps.is_null()

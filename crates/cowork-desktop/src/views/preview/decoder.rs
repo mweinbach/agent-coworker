@@ -1,4 +1,4 @@
-//! Read-only spreadsheet preview decoder for `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`, and `.csv`.
+//! Bounded spreadsheet preview decoder for `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`, and `.csv`.
 //!
 //! File bytes must be supplied by `native::file_preview_read` after workspace path-boundary,
 //! canonical identity, and `O_NOFOLLOW` checks.
@@ -54,7 +54,23 @@ pub fn decode_spreadsheet_preview(
                 "Unable to preview sheet \"{name}\" ({err}). Open it in your default app instead."
             )
         })?;
-        sheets.push(extract_calamine_sheet(name, &range));
+        let mut sheet = extract_calamine_sheet(name, &range);
+        if ext == "xlsx"
+            && let Ok(formulas) = workbook.worksheet_formula(&sheet.name)
+        {
+            for r in sheet.start_row..sheet.start_row + sheet.rows.len() {
+                for c in sheet.start_col..sheet.start_col + sheet.headers.len() {
+                    if let Some(formula) = formulas
+                        .get_value((r as u32, c as u32))
+                        .filter(|f| !f.is_empty())
+                    {
+                        let address = format!("{}{}", excel_column_name(c), r + 1);
+                        sheet.raw_inputs.insert(address, format!("={formula}"));
+                    }
+                }
+            }
+        }
+        sheets.push(sheet);
     }
 
     let format = match ext.as_str() {
@@ -66,6 +82,7 @@ pub fn decode_spreadsheet_preview(
     };
 
     Ok(SpreadsheetPreviewData {
+        file_version: None,
         format,
         sheets,
         total_sheets,
@@ -125,32 +142,34 @@ fn decode_csv_preview(
         trimmed_bom
     };
 
-    let mut reader = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(csv_text.as_bytes());
-
+    let dialect = cowork_protocol::spreadsheet_csv::read_csv_dialect(csv_text);
     let mut parsed_rows: Vec<Vec<String>> = Vec::new();
     let mut total_rows: usize = 0;
     let mut total_cols: usize = 0;
-
-    for result in reader.records() {
-        let record = result.map_err(|err| format!("Unable to parse CSV preview: {err}"))?;
-        total_rows += 1;
-        total_cols = total_cols.max(record.len());
-
-        let capped_cols = total_cols.clamp(1, MAX_PREVIEW_COLS);
-        let max_kept_rows = MAX_PREVIEW_ROWS.min(MAX_PREVIEW_CELLS / capped_cols).max(1);
-        if parsed_rows.len() < max_kept_rows {
-            let row_vals = record
-                .iter()
-                .take(MAX_PREVIEW_COLS)
-                .map(normalize_cell_whitespace)
-                .collect();
-            parsed_rows.push(row_vals);
-        }
-    }
-
+    let mut raw_values = std::collections::BTreeMap::new();
+    cowork_protocol::spreadsheet_csv::visit_rows(
+        dialect.content,
+        dialect.delimiter,
+        MAX_PREVIEW_COLS,
+        |mut row, columns| {
+            total_rows += 1;
+            total_cols = total_cols.max(columns);
+            let capped_cols = total_cols.clamp(1, MAX_PREVIEW_COLS);
+            let max_kept_rows = MAX_PREVIEW_ROWS.min(MAX_PREVIEW_CELLS / capped_cols).max(1);
+            if parsed_rows.len() < max_kept_rows {
+                for (c, val) in row.iter_mut().enumerate() {
+                    if val.contains(['\r', '\n', '\t']) {
+                        let display = normalize_cell_whitespace(val);
+                        raw_values.insert(
+                            format!("{}{}", excel_column_name(c), total_rows),
+                            std::mem::replace(val, display),
+                        );
+                    }
+                }
+                parsed_rows.push(row);
+            }
+        },
+    );
     let col_count = total_cols.min(MAX_PREVIEW_COLS);
     let row_cap = MAX_PREVIEW_ROWS
         .min(MAX_PREVIEW_CELLS / col_count.max(1))
@@ -182,8 +201,10 @@ fn decode_csv_preview(
         .to_string();
 
     Ok(SpreadsheetPreviewData {
+        file_version: None,
         format: "CSV".to_string(),
         sheets: vec![SpreadsheetSheetData {
+            raw_inputs: raw_values,
             name: sheet_name,
             headers,
             rows: parsed_rows,
@@ -273,6 +294,7 @@ fn extract_calamine_sheet(name: String, range: &Range<Data>) -> SpreadsheetSheet
     });
 
     SpreadsheetSheetData {
+        raw_inputs: Default::default(),
         name,
         headers,
         rows,

@@ -203,6 +203,7 @@ static SCENES: &[SceneEntry] = &[
     ("quick-chat", scene_quick_chat),
     ("thread-window", scene_thread_window),
     ("utility", scene_utility),
+    ("tasks", scene_tasks),
 ];
 
 fn apply_scene_env_overrides(state: &mut AppState) {
@@ -256,6 +257,13 @@ fn scene_settings(state: &mut AppState) {
     state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
         SettingsPageId::from_route_segment(&requested),
     ))));
+}
+
+/// The Tasks view's landing, with the Tasks feature flag switched on so the surface exists.
+fn scene_tasks(state: &mut AppState) {
+    apply_scene_env_overrides(state);
+    state.feature_flags.insert("tasks".into(), true);
+    state.dispatch(Action::Navigate(NavAction::OpenView(ViewId::Task)));
 }
 
 fn scene_chat(state: &mut AppState) {
@@ -425,7 +433,9 @@ fn scene_comparison_csv(state: &mut AppState) {
     let root = std::path::PathBuf::from(&workspace.path);
     let path = root.join("Comparison.csv");
     match load_file_preview_state(&[root], &workspace.id, &path, DEFAULT_PREVIEW_MAX_BYTES) {
-        Ok(preview) => state.dispatch(Action::Shell(ShellAction::OpenFilePreview(preview))),
+        Ok(preview) => state.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(
+            preview,
+        )))),
         Err(err) => eprintln!("Could not load the sample spreadsheet: {err}"),
     }
 }
@@ -1469,6 +1479,9 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             native::menu::sync_application_menu(state);
+            if let Some(delay) = state.next_canvas_wake_delay_secs() {
+                tx.wake_at(state.app_elapsed_secs + delay);
+            }
             if let Some(delay) = state.next_persist_wake_delay_secs() {
                 tx.wake_at(state.app_elapsed_secs + delay);
             }
@@ -1507,7 +1520,12 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             }
         }
         if let Some(deadline) = mirror.inspector_anim_until.get() {
-            let closed = !state.context_sidebar.is_open();
+            let canvas_active = views::shell::state::has_active_canvas_target(state);
+            let closed = if canvas_active {
+                !state.shell_ui.canvas_pane.is_open()
+            } else {
+                !state.context_sidebar.is_open()
+            };
             if !deadline.is_active(now) {
                 mirror.inspector_anim_until.set(None);
                 if closed {

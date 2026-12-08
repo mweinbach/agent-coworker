@@ -101,6 +101,9 @@ impl Iso {
             host: "127.0.0.1".into(),
             port: 0,
             yolo,
+            mobile_h3: false,
+            mobile_h3_host: "127.0.0.1".into(),
+            mobile_h3_port: 0,
             homedir: Some(self.home.clone()),
             built_in_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")),
             env: self.env.clone(),
@@ -993,6 +996,208 @@ async fn child_direct_turn_and_parent_input_share_one_reservation() {
     assert_eq!(
         run_turn(&mut ws, "direct-after", &child, "DIRECT_AFTER").await,
         "completed"
+    );
+
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Task answers steered into a stopping turn
+// ---------------------------------------------------------------------------------------------
+
+const TASK_ANSWER: &str = "Yes, target the Rust 2024 edition.";
+
+/// A blocking task question stops the asking turn after its tool step, which rejects queued
+/// steers. An answer that arrives after the question was published but before that turn exits
+/// is admitted as a steer (`steered`); it must still reach the agent, through a follow-up turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_answer_steered_into_a_stopping_turn_is_still_delivered() {
+    let mut iso = Iso::new("cowork-task-answer-follow-up-");
+    iso.env.insert("COWORK_ENABLE_TASKS".into(), "1".into());
+
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let kickoff_done = Arc::new(AtomicBool::new(false));
+    let bodies_route = Arc::clone(&bodies);
+    let kickoff_route = Arc::clone(&kickoff_done);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: Bytes| {
+            let bodies = Arc::clone(&bodies_route);
+            let kickoff = Arc::clone(&kickoff_route);
+            async move {
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let model = req["model"].as_str().unwrap_or_default().to_owned();
+                if model.contains("mini") || model.contains("nano") {
+                    return sse_response(sse_text("Task Title"));
+                }
+                bodies.lock().unwrap().push(req.clone());
+                let messages = req["messages"].to_string();
+                let system = req["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                if system.contains("## Active Task") {
+                    // Kickoff step 0 (once): publish a blocking question, then keep the same
+                    // tool step busy so the answer arrives before the turn stops.
+                    if !kickoff.swap(true, Ordering::SeqCst) {
+                        let revision = system
+                            .lines()
+                            .find_map(|l| l.strip_prefix("- Revision: "))
+                            .and_then(|r| r.trim().parse::<i64>().ok())
+                            .unwrap_or(1);
+                        return sse_response(sse_tool_calls(&[
+                            (
+                                "call_pause_q",
+                                "taskUpdate",
+                                json!({
+                                    "idempotencyKey": "req-input-follow-up",
+                                    "type": "request_input",
+                                    "expectedRevision": revision,
+                                    "questions": [{
+                                        "header": "Target",
+                                        "question": "Should the deliverable target Rust 2024?",
+                                        "urgency": "now",
+                                        "blocking": true
+                                    }]
+                                }),
+                            ),
+                            (
+                                "call_busy",
+                                "bash",
+                                json!({ "command": "sleep 3", "description": "Wait" }),
+                            ),
+                        ]));
+                    }
+                } else if messages.contains("PROMOTE_THIS_CHAT_NOW")
+                    && !messages.contains("taskId")
+                {
+                    return sse_response(sse_tool_calls(&[(
+                        "call_create_task",
+                        "createTask",
+                        json!({
+                            "idempotencyKey": "follow-up-idem-1",
+                            "title": "Ship Deliverable",
+                            "objective": "Produce deliverable.md",
+                            "context": "Promoted from chat",
+                            "reviewRequired": false,
+                            "reviewRounds": 0,
+                            "requirements": [
+                                { "kind": "acceptance_criterion", "text": "Create deliverable.md" }
+                            ],
+                            "workItems": [
+                                { "key": "build", "title": "Write deliverable.md", "expectedOutputs": ["deliverable.md"] }
+                            ]
+                        }),
+                    )]));
+                }
+                sse_response(sse_text("Done"))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    iso.env
+        .insert("TOGETHER_API_KEY".into(), "together-test-key".into());
+    iso.env.insert(
+        "TOGETHER_BASE_URL".into(),
+        format!("http://127.0.0.1:{port}/v1"),
+    );
+    iso.write_user_config(json!({
+        "provider": "together",
+        "model": "deepseek-ai/DeepSeek-V3"
+    }));
+
+    let server = start_server(iso.options(true)).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let mut frames = Vec::new();
+    let started = call(
+        &mut ws,
+        "src-start",
+        "thread/start",
+        json!({ "cwd": iso.cwd() }),
+        &mut frames,
+    )
+    .await;
+    let source = started["result"]["thread"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread/start failed: {started}"))
+        .to_owned();
+    let promo = call(
+        &mut ws,
+        "src-turn",
+        "turn/start",
+        json!({ "threadId": source, "input": "PROMOTE_THIS_CHAT_NOW" }),
+        &mut frames,
+    )
+    .await;
+    assert!(
+        promo.get("error").is_none(),
+        "promotion turn failed: {promo}"
+    );
+
+    // The blocking question is published while the kickoff turn's tool step still runs.
+    let blocked = wait_for(&mut ws, &mut frames, Duration::from_secs(20), |f| {
+        f["method"] == "task/updated" && f["params"]["task"]["blockingQuestionCount"] == 1
+    })
+    .await
+    .unwrap_or_else(|| panic!("the blocking question was never published: {frames:?}"));
+    let task_id = blocked["params"]["task"]["id"].as_str().unwrap().to_owned();
+    let read = call(
+        &mut ws,
+        "t-read",
+        "task/read",
+        json!({ "taskId": task_id }),
+        &mut frames,
+    )
+    .await;
+    let revision = read["result"]["task"]["revision"].as_i64().unwrap();
+    let question_id = read["result"]["task"]["questions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let resolved = call(
+        &mut ws,
+        "t-resolve",
+        "task/questions/resolve",
+        json!({
+            "taskId": task_id,
+            "expectedRevision": revision,
+            "answers": [{ "questionId": question_id, "text": TASK_ANSWER }]
+        }),
+        &mut frames,
+    )
+    .await;
+    assert!(
+        resolved.get("error").is_none(),
+        "questions/resolve failed: {resolved}"
+    );
+    assert_eq!(
+        resolved["result"]["resumeStatus"], "steered",
+        "the answer must arrive while the asking turn is still running: {resolved}"
+    );
+
+    // The kickoff turn stops after its tool step and rejects the steer; the answer must still
+    // reach the model in a later request.
+    let mut delivered = false;
+    for _ in 0..300 {
+        if bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b["messages"].to_string().contains(TASK_ANSWER))
+        {
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        delivered,
+        "the steered task answer was acknowledged but never delivered to the agent"
     );
 
     server.shutdown().await;

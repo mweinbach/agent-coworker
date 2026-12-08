@@ -401,81 +401,21 @@ impl AuthorizedUploadRegistry {
     }
 }
 
-struct FeatureFlagSpec {
-    id: &'static str,
-    default_enabled: bool,
-    env_override: Option<&'static str>,
-    forced_off_when_packaged: bool,
-}
-
-const FEATURE_FLAG_SPECS: &[FeatureFlagSpec] = &[
-    FeatureFlagSpec {
-        id: "menuBar",
-        default_enabled: true,
-        env_override: None,
-        forced_off_when_packaged: false,
-    },
-    FeatureFlagSpec {
-        id: "workspacePicker",
-        default_enabled: true,
-        env_override: None,
-        forced_off_when_packaged: false,
-    },
-    FeatureFlagSpec {
-        id: "workspaceLifecycle",
-        default_enabled: true,
-        env_override: None,
-        forced_off_when_packaged: false,
-    },
-    FeatureFlagSpec {
-        id: "openAiNativeConnectors",
-        default_enabled: false,
-        env_override: None,
-        forced_off_when_packaged: false,
-    },
-    FeatureFlagSpec {
-        id: "workflows",
-        default_enabled: false,
-        env_override: Some("COWORK_ENABLE_WORKFLOWS"),
-        forced_off_when_packaged: false,
-    },
-];
-
-fn parse_boolean_flag(raw: Option<&String>) -> Option<bool> {
-    let normalized = raw?.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
-
-/// Resolves runtime desktop feature flags matching `src/shared/featureFlags.ts`:
-/// applies defaults, then env overrides, then persisted overrides (dev only), and
-/// enforces `packagedAvailability: "forced-off"` (such as `remoteAccess`) when packaged.
+/// Resolve the same flags as the UI, limiting the worker to known feature IDs.
 pub fn resolve_effective_feature_flags(
     persisted_overrides: &HashMap<String, bool>,
     env: &HashMap<String, String>,
     is_packaged: bool,
 ) -> HashMap<String, bool> {
-    let mut resolved = HashMap::with_capacity(FEATURE_FLAG_SPECS.len());
-
-    for spec in FEATURE_FLAG_SPECS {
-        let mut enabled = spec.default_enabled;
-        if let Some(env_key) = spec.env_override
-            && let Some(parsed) = parse_boolean_flag(env.get(env_key))
-        {
-            enabled = parsed;
-        }
-        if !is_packaged && let Some(&override_val) = persisted_overrides.get(spec.id) {
-            enabled = override_val;
-        }
-        if is_packaged && spec.forced_off_when_packaged {
-            enabled = false;
-        }
-        resolved.insert(spec.id.to_string(), enabled);
-    }
-
+    let mut resolved =
+        crate::state::resolve_feature_flags_with_env(is_packaged, persisted_overrides, |key| {
+            env.get(key).cloned()
+        });
+    resolved.retain(|id, _| {
+        crate::state::FEATURE_FLAG_DEFINITIONS
+            .iter()
+            .any(|spec| spec.0 == id)
+    });
     resolved
 }
 
@@ -654,23 +594,51 @@ mod tests {
     #[test]
     fn resolves_effective_feature_flags_with_packaged_enforcement() {
         let mut persisted = HashMap::new();
+        persisted.insert("remoteAccess".to_string(), true);
         persisted.insert("openAiNativeConnectors".to_string(), true);
+        persisted.insert("tasks".to_string(), true);
+        persisted.insert("canvas".to_string(), true);
         persisted.insert("unknownFlag".to_string(), true);
 
         let mut env = HashMap::new();
         env.insert("COWORK_ENABLE_WORKFLOWS".to_string(), "YES".to_string());
+        env.insert("COWORK_ENABLE_REMOTE_ACCESS".to_string(), "1".to_string());
 
         // Development builds honor env overrides and persisted overrides.
         let dev_flags = resolve_effective_feature_flags(&persisted, &env, false);
         assert_eq!(dev_flags.get("menuBar"), Some(&true));
+        assert_eq!(dev_flags.get("remoteAccess"), Some(&true));
         assert_eq!(dev_flags.get("openAiNativeConnectors"), Some(&true));
+        assert_eq!(dev_flags.get("tasks"), Some(&true));
         assert_eq!(dev_flags.get("workflows"), Some(&true));
+        assert_eq!(dev_flags.get("canvas"), Some(&true));
         assert!(!dev_flags.contains_key("unknownFlag"));
 
-        // Packaged builds ignore persisted dev overrides.
+        // Optional features start off, including in packaged installations.
+        let defaults = resolve_effective_feature_flags(&HashMap::new(), &HashMap::new(), true);
+        for id in [
+            "remoteAccess",
+            "openAiNativeConnectors",
+            "tasks",
+            "canvas",
+            "workflows",
+        ] {
+            assert_eq!(defaults.get(id), Some(&false), "{id}");
+        }
+        let saved = resolve_effective_feature_flags(&persisted, &HashMap::new(), true);
+        for id in ["remoteAccess", "tasks", "canvas"] {
+            assert_eq!(saved.get(id), Some(&true), "{id}");
+        }
+        assert_eq!(saved.get("openAiNativeConnectors"), Some(&false));
+        assert!(!saved.contains_key("unknownFlag"));
+
+        env.insert("COWORK_ENABLE_CANVAS".into(), "true".into());
+        env.insert("COWORK_ENABLE_TASKS".into(), "off".into());
         let pkg_flags = resolve_effective_feature_flags(&persisted, &env, true);
         assert_eq!(pkg_flags.get("menuBar"), Some(&true));
-        assert_eq!(pkg_flags.get("openAiNativeConnectors"), Some(&false));
+        assert_eq!(pkg_flags.get("remoteAccess"), Some(&true));
+        assert_eq!(pkg_flags.get("tasks"), Some(&false));
+        assert_eq!(pkg_flags.get("canvas"), Some(&true));
         assert_eq!(pkg_flags.get("workflows"), Some(&true));
     }
 }

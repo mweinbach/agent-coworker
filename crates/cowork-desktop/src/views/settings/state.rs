@@ -7,8 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use rune::TextEdit;
-use rune_kit::ShortcutRecorderState;
 use rune_kit::shell::PaneState;
+use rune_kit::{ShortcutRecorderState, TreeModel};
 use serde_json::Value;
 
 /// Time filter options on the Usage page.
@@ -124,6 +124,17 @@ pub struct SettingsUiState {
     pub chats_search_edit: TextEdit,
     pub chats_workspace_filter: Option<String>,
     pub chats_confirm_delete_id: Option<String>,
+    pub(crate) conversation_import: Option<super::conversation_import::ImportDialog>,
+    pub import_selected_sources: HashSet<String>,
+    pub import_path_edit: TextEdit,
+
+    // Backups page
+    pub backup_selected_id: Option<String>,
+    pub backup_file_query_edit: TextEdit,
+    pub backup_restore_confirm_open: bool,
+    pub backup_delete_confirm_id: Option<String>,
+    pub backup_file_tree: TreeModel<String>,
+
     // Models / Providers page & ManageModelsDialog
     pub expanded_provider_id: Option<String>,
     pub provider_draft_for: Option<String>,
@@ -174,7 +185,16 @@ pub struct SettingsUiState {
     pub memory_content_edit: TextEdit,
     pub advanced_memory_key_edit: TextEdit,
     pub advanced_memory_content_edit: TextEdit,
+    pub skill_improvement_expanded: bool,
+
+    // Remote Access page
+    pub forget_phone_id: Option<String>,
+    pub forget_all_phones_open: bool,
+    pub remote_access_copied_url: Option<String>,
+
     // Tool Access & MCP server editor
+    pub(crate) provider_checks: super::provider_checks::ProviderChecks,
+    pub(crate) extensions: super::tool_access::ExtensionUi,
     pub tool_access_tab: ToolAccessTab,
     pub tool_search_edit: TextEdit,
     pub mcp_search_edit: TextEdit,
@@ -248,6 +268,7 @@ pub struct SettingsUiState {
     pub advanced_memory_desc_edit: TextEdit,
     pub advanced_memory_delete_confirm_slug: Option<String>,
     pub expanded_advanced_memory_slugs: HashSet<String>,
+    pub skill_restore_confirm_name: Option<String>,
 
     // Slice 6 draft/confirm state (Tool Access, MCP Servers, Connectors)
     pub tool_access_synced_tab: Option<String>,
@@ -337,6 +358,17 @@ impl Default for SettingsUiState {
             chats_search_edit: TextEdit::new(""),
             chats_workspace_filter: None,
             chats_confirm_delete_id: None,
+            conversation_import: None,
+            import_selected_sources: HashSet::from([
+                "codex".to_string(),
+                "claude-code".to_string(),
+            ]),
+            import_path_edit: TextEdit::new(""),
+            backup_selected_id: None,
+            backup_file_query_edit: TextEdit::new(""),
+            backup_restore_confirm_open: false,
+            backup_delete_confirm_id: None,
+            backup_file_tree: TreeModel::new(),
             expanded_provider_id: None,
             provider_draft_for: None,
             provider_logout_confirm_id: None,
@@ -380,6 +412,12 @@ impl Default for SettingsUiState {
             memory_content_edit: TextEdit::new(""),
             advanced_memory_key_edit: TextEdit::new(""),
             advanced_memory_content_edit: TextEdit::new(""),
+            skill_improvement_expanded: false,
+            forget_phone_id: None,
+            forget_all_phones_open: false,
+            remote_access_copied_url: None,
+            provider_checks: Default::default(),
+            extensions: Default::default(),
             tool_access_tab: ToolAccessTab::Plugins,
             tool_search_edit: TextEdit::new(""),
             mcp_search_edit: TextEdit::new(""),
@@ -448,6 +486,7 @@ impl Default for SettingsUiState {
             advanced_memory_desc_edit: TextEdit::new(""),
             advanced_memory_delete_confirm_slug: None,
             expanded_advanced_memory_slugs: HashSet::new(),
+            skill_restore_confirm_name: None,
             tool_access_synced_tab: None,
             connectors_search_edit: TextEdit::new(""),
             connectors_enabled_only: false,

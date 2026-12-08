@@ -59,6 +59,7 @@ const TELEMETRY_CONSENT_ENV_KEYS: &[&str] = &[
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceServerFeatureFlags {
     pub open_ai_native_connectors: bool,
+    pub tasks: bool,
     pub workflows: bool,
 }
 
@@ -66,12 +67,13 @@ impl WorkspaceServerFeatureFlags {
     /// Stable fingerprint of env flags baked into a sidecar at spawn time.
     pub fn fingerprint(&self) -> String {
         format!(
-            "connectors={}|workflows={}",
+            "connectors={}|tasks={}|workflows={}",
             if self.open_ai_native_connectors {
                 "1"
             } else {
                 "0"
             },
+            if self.tasks { "1" } else { "0" },
             if self.workflows { "1" } else { "0" },
         )
     }
@@ -82,6 +84,7 @@ impl WorkspaceServerFeatureFlags {
                 .get("openAiNativeConnectors")
                 .copied()
                 .unwrap_or(false),
+            tasks: flags.get("tasks").copied().unwrap_or(false),
             workflows: flags.get("workflows").copied().unwrap_or(false),
         }
     }
@@ -93,6 +96,8 @@ pub struct StartWorkspaceServerOptions {
     pub workspace_path: PathBuf,
     pub yolo: bool,
     pub force_restart: bool,
+    pub mobile_h3: Option<bool>,
+    pub rotate_mobile_h3_tls: bool,
     pub feature_flags: WorkspaceServerFeatureFlags,
     pub privacy_telemetry: Option<PrivacyTelemetrySettings>,
 }
@@ -103,6 +108,7 @@ pub struct StartedWorkspaceServer {
     pub ws_url: String,
     pub port: u16,
     pub browser_access_token: Option<String>,
+    pub mobile_h3: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -162,6 +168,7 @@ pub enum ServerStdoutMessage {
         port: u16,
         cwd: String,
         browser_access_token: Option<String>,
+        mobile_h3: Option<Value>,
     },
     PlainText(String),
 }
@@ -228,11 +235,13 @@ pub fn parse_server_stdout_line(line: &str) -> ServerStdoutMessage {
                     .and_then(Value::as_str)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                let mobile_h3 = map.get("mobileH3").filter(|v| !v.is_null()).cloned();
                 return ServerStdoutMessage::Listening {
                     url,
                     port,
                     cwd,
                     browser_access_token: token,
+                    mobile_h3,
                 };
             }
             ServerStdoutMessage::PlainText(trimmed.to_string())
@@ -286,7 +295,7 @@ pub fn get_server_startup_timeout_ms(env: &HashMap<String, String>, is_packaged:
 }
 
 /// Constructs CLI spawn args matching Electron's `--dir <path> --host 127.0.0.1 --port 0 --json`.
-pub fn build_spawn_args(workspace_path: &Path, yolo: bool) -> Vec<String> {
+pub fn build_spawn_args(workspace_path: &Path, yolo: bool, mobile_h3: bool) -> Vec<String> {
     let mut args = vec![
         "--dir".to_string(),
         workspace_path.to_string_lossy().into_owned(),
@@ -296,6 +305,9 @@ pub fn build_spawn_args(workspace_path: &Path, yolo: bool) -> Vec<String> {
         "0".to_string(),
         "--json".to_string(),
     ];
+    if mobile_h3 {
+        args.push("--mobile-h3".to_string());
+    }
     if yolo {
         args.push("--yolo".to_string());
     }
@@ -309,6 +321,7 @@ pub fn build_server_env(
     builtin_dir: Option<&Path>,
     is_packaged: bool,
     feature_flags: &WorkspaceServerFeatureFlags,
+    rotate_mobile_h3_tls: bool,
     privacy: Option<&PrivacyTelemetrySettings>,
 ) -> HashMap<String, String> {
     build_server_env_with_analytics(
@@ -317,6 +330,7 @@ pub fn build_server_env(
         builtin_dir,
         is_packaged,
         feature_flags,
+        rotate_mobile_h3_tls,
         privacy,
         None,
     )
@@ -331,6 +345,7 @@ pub fn build_server_env_with_analytics(
     builtin_dir: Option<&Path>,
     is_packaged: bool,
     feature_flags: &WorkspaceServerFeatureFlags,
+    rotate_mobile_h3_tls: bool,
     privacy: Option<&PrivacyTelemetrySettings>,
     product_analytics_state: Option<&PersistedProductAnalyticsState>,
 ) -> HashMap<String, String> {
@@ -390,6 +405,8 @@ pub fn build_server_env_with_analytics(
             "COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP"
                 | "COWORK_ENABLE_TASKS"
                 | "COWORK_ENABLE_WORKFLOWS"
+                | "COWORK_H3_MOBILE_PAIRING"
+                | "COWORK_H3_ROTATE_TLS"
                 | "COWORK_EXPERIMENTAL_OPENAI_NATIVE_CONNECTORS"
         ) {
             continue;
@@ -431,8 +448,14 @@ pub fn build_server_env_with_analytics(
             "1".into(),
         );
     }
+    if feature_flags.tasks {
+        next.insert("COWORK_ENABLE_TASKS".into(), "1".into());
+    }
     if feature_flags.workflows {
         next.insert("COWORK_ENABLE_WORKFLOWS".into(), "1".into());
+    }
+    if rotate_mobile_h3_tls {
+        next.insert("COWORK_H3_ROTATE_TLS".into(), "1".into());
     }
 
     if allow_ai_trace {
@@ -484,8 +507,13 @@ pub fn should_reuse_existing_workspace_server(
     existing_yolo: bool,
     existing_fingerprint: &str,
     existing_privacy: &PrivacyTelemetrySettings,
+    requested_mobile_h3: Option<bool>,
+    existing_has_mobile_h3: bool,
 ) -> bool {
     if force_restart {
+        return false;
+    }
+    if requested_mobile_h3.is_some_and(|mode| mode != existing_has_mobile_h3) {
         return false;
     }
     if requested_workspace_path != existing_workspace_path {
@@ -509,6 +537,8 @@ struct RunningServerHandle {
     browser_access_token: Option<String>,
     workspace_path: PathBuf,
     yolo: bool,
+    has_mobile_h3: bool,
+    mobile_h3: Mutex<Option<Value>>,
     feature_flag_fingerprint: String,
     privacy_telemetry: PrivacyTelemetrySettings,
     suppressed_exit: Arc<AtomicBool>,
@@ -675,22 +705,32 @@ impl ServerManager {
 
         if let Some(existing) = existing_opt {
             if !existing.exited.load(Ordering::Acquire) {
-                if should_reuse_existing_workspace_server(
-                    opts.force_restart,
-                    &workspace_path,
-                    opts.yolo,
-                    &opts.feature_flags,
-                    &requested_privacy,
-                    &existing.workspace_path,
-                    existing.yolo,
-                    &existing.feature_flag_fingerprint,
-                    &existing.privacy_telemetry,
-                ) {
+                if !opts.rotate_mobile_h3_tls
+                    && should_reuse_existing_workspace_server(
+                        opts.force_restart,
+                        &workspace_path,
+                        opts.yolo,
+                        &opts.feature_flags,
+                        &requested_privacy,
+                        &existing.workspace_path,
+                        existing.yolo,
+                        &existing.feature_flag_fingerprint,
+                        &existing.privacy_telemetry,
+                        opts.mobile_h3,
+                        existing.has_mobile_h3,
+                    )
+                {
+                    let mobile_h3 = existing
+                        .mobile_h3
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     return Ok(StartedWorkspaceServer {
                         workspace_id: opts.workspace_id.clone(),
                         ws_url: existing.ws_url.clone(),
                         port: existing.port,
                         browser_access_token: existing.browser_access_token.clone(),
+                        mobile_h3,
                     });
                 }
 
@@ -770,7 +810,8 @@ impl ServerManager {
             })),
         );
 
-        let spawn_args = build_spawn_args(&workspace_path, opts.yolo);
+        let mobile_h3 = opts.mobile_h3.unwrap_or(false);
+        let spawn_args = build_spawn_args(&workspace_path, opts.yolo, mobile_h3);
         let analytics_state = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.product_analytics_state.clone()
@@ -781,6 +822,7 @@ impl ServerManager {
             builtin_dir.as_deref(),
             self.runtime.is_packaged,
             &opts.feature_flags,
+            opts.rotate_mobile_h3_tls,
             opts.privacy_telemetry.as_ref(),
             analytics_state.as_ref(),
         );
@@ -876,7 +918,7 @@ impl ServerManager {
             )
             .await;
 
-        let (listening_url, port, token) = match wait_res {
+        let (listening_url, port, token, mobile_h3_val) = match wait_res {
             Ok(ready) => ready,
             Err(err_msg) => {
                 drop(stdin);
@@ -932,6 +974,8 @@ impl ServerManager {
             browser_access_token: token.clone(),
             workspace_path: workspace_path.clone(),
             yolo: opts.yolo,
+            has_mobile_h3: mobile_h3_val.is_some(),
+            mobile_h3: Mutex::new(mobile_h3_val.clone()),
             feature_flag_fingerprint: opts.feature_flags.fingerprint(),
             privacy_telemetry: requested_privacy,
             suppressed_exit: Arc::new(AtomicBool::new(false)),
@@ -983,6 +1027,7 @@ impl ServerManager {
             ws_url: authed_ws_url,
             port,
             browser_access_token: token,
+            mobile_h3: mobile_h3_val,
         })
     }
 
@@ -994,7 +1039,7 @@ impl ServerManager {
         base_timeout: Duration,
         bootstrap_timeout: Duration,
         cancel_flag: &AtomicBool,
-    ) -> Result<(String, u16, Option<String>), String> {
+    ) -> Result<(String, u16, Option<String>, Option<Value>), String> {
         let mut reader = BufReader::new(stdout).lines();
         let mut recent_lines: Vec<String> = Vec::new();
         let mut active_timeout = base_timeout;
@@ -1024,7 +1069,7 @@ impl ServerManager {
                                     };
                                     deadline = Instant::now() + active_timeout;
                                 }
-                                ServerStdoutMessage::Listening { url, port, browser_access_token, .. } => {
+                                ServerStdoutMessage::Listening { url, port, browser_access_token, mobile_h3, .. } => {
                                     // Keep draining stdout asynchronously so the child never blocks on pipe writes.
                                     tokio::spawn(async move {
                                         while let Ok(Some(_)) = reader.next_line().await {}
@@ -1034,7 +1079,7 @@ impl ServerManager {
                                             "Workspace server exited immediately after startup JSON (status={status})"
                                         ));
                                     }
-                                    return Ok((url, port, browser_access_token));
+                                    return Ok((url, port, browser_access_token, mobile_h3));
                                 }
                                 ServerStdoutMessage::PlainText(text) => {
                                     if !text.is_empty() {
@@ -1226,6 +1271,44 @@ impl ServerManager {
         Ok(())
     }
 
+    /// Shuts down `workspace_id`'s server if it is still serving the mobile H3 endpoint.
+    ///
+    /// Turning Remote Access off normally restarts the server without the endpoint, but a
+    /// restart checks the workspace directory before it touches the running server, so it
+    /// fails while that directory is moved, deleted or unreachable. This never looks at the
+    /// directory: closing the endpoint must not depend on it.
+    ///
+    /// Returns `Ok(true)` when it shut a server down, `Ok(false)` when no live server for the
+    /// workspace serves the endpoint, and an error when the server is still running after the
+    /// shutdown attempt. A server that did not exit stays registered so a retry can find it.
+    pub async fn shut_down_mobile_h3_server(&self, workspace_id: &str) -> Result<bool, String> {
+        assert_safe_id(workspace_id, "workspaceId").map_err(|e| e.to_string())?;
+        let op_lock = self.workspace_lock(workspace_id);
+        let _op_guard = op_lock.lock().await;
+
+        let handle = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.servers.get(workspace_id) {
+                Some(h) if h.has_mobile_h3 && !h.exited.load(Ordering::Acquire) => h.clone(),
+                _ => return Ok(false),
+            }
+        };
+        handle.suppressed_exit.store(true, Ordering::Release);
+        Self::graceful_kill_handle(&handle).await;
+        if !handle.exited.load(Ordering::Acquire) {
+            return Err("The workspace server serving Remote Access did not stop.".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .servers
+            .get(workspace_id)
+            .is_some_and(|h| h.instance_id == handle.instance_id)
+        {
+            state.servers.remove(workspace_id);
+        }
+        Ok(true)
+    }
+
     /// Stops all active and pending workspace servers during application shutdown.
     pub async fn stop_all(&self) {
         let (locks, initial_handles): (
@@ -1376,6 +1459,454 @@ impl ServerManager {
         ServerManagerDiagnostics { workspaces }
     }
 
+    /// Whether a live server for `workspace_id` is serving the Remote Access endpoint.
+    pub fn has_live_mobile_h3_server(&self, workspace_id: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .servers
+            .get(workspace_id)
+            .is_some_and(|h| h.has_mobile_h3 && !h.exited.load(Ordering::Acquire))
+    }
+
+    /// Returns a currently running workspace target `(workspace_id, workspace_path, yolo)`,
+    /// preferring `preferred_workspace_id` when live, or falling back to the newest running server.
+    /// Returns the running server target for an exact `workspace_id` without falling back to
+    /// other running workspaces.
+    pub fn running_workspace_target(&self, workspace_id: &str) -> Option<(String, PathBuf, bool)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = state.servers.get(workspace_id)?;
+        if handle.exited.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((
+            workspace_id.to_string(),
+            handle.workspace_path.clone(),
+            handle.yolo,
+        ))
+    }
+
+    pub fn preferred_workspace_target(
+        &self,
+        preferred_workspace_id: Option<&str>,
+    ) -> Option<(String, PathBuf, bool)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(preferred) = preferred_workspace_id
+            && let Some(handle) = state.servers.get(preferred)
+            && !handle.exited.load(Ordering::Acquire)
+        {
+            return Some((
+                preferred.to_string(),
+                handle.workspace_path.clone(),
+                handle.yolo,
+            ));
+        }
+
+        state
+            .servers
+            .iter()
+            .filter(|(_, h)| !h.exited.load(Ordering::Acquire))
+            .max_by_key(|(_, h)| h.instance_id)
+            .map(|(id, h)| (id.clone(), h.workspace_path.clone(), h.yolo))
+    }
+
+    fn mobile_h3_admin_base(
+        &self,
+        workspace_id: &str,
+    ) -> Result<(Arc<RunningServerHandle>, String, Url), String> {
+        let handle = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.servers.get(workspace_id).cloned()
+        }
+        .ok_or_else(|| "Workspace server is not running.".to_string())?;
+
+        if handle.exited.load(Ordering::Acquire) {
+            return Err("Workspace server has exited.".to_string());
+        }
+
+        let admin_token = {
+            let guard = handle.mobile_h3.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .and_then(|v| v.get("adminToken"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        }
+        .ok_or_else(|| {
+            "Remote access admin token is unavailable; restart Remote Access and try again."
+                .to_string()
+        })?;
+
+        let base_http = to_http_server_request_url(&handle.ws_url, "/")?;
+        let mut list_url = Url::parse(&base_http).map_err(|err| err.to_string())?;
+        list_url.set_query(None);
+        list_url.set_path("/mobile-h3/trusted");
+
+        Ok((handle, admin_token, list_url))
+    }
+
+    fn mobile_h3_admin_request_context(
+        &self,
+        workspace_id: &str,
+        device_id: &str,
+        action_suffix: Option<&str>,
+    ) -> Result<(Arc<RunningServerHandle>, String, Url, Url), String> {
+        let trimmed_id = device_id.trim();
+        if trimmed_id.is_empty() {
+            return Err("Trusted phone identifier is empty.".into());
+        }
+
+        let (handle, admin_token, list_url) = self.mobile_h3_admin_base(workspace_id)?;
+        let mut device_url = list_url.clone();
+        {
+            let mut segs = device_url
+                .path_segments_mut()
+                .map_err(|()| "Invalid workspace HTTP URL".to_string())?;
+            segs.clear();
+            segs.push("mobile-h3");
+            segs.push("trusted");
+            segs.push(trimmed_id);
+            if let Some(suffix) = action_suffix {
+                segs.push(suffix);
+            }
+        }
+
+        Ok((handle, admin_token, device_url, list_url))
+    }
+
+    fn parse_mobile_h3_error_detail(
+        status: reqwest::StatusCode,
+        resp_json: Option<&Value>,
+    ) -> String {
+        resp_json
+            .and_then(|v| v.get("error"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()))
+    }
+
+    async fn fetch_mobile_h3_trusted_devices_list(
+        &self,
+        list_url: Url,
+        admin_token: &str,
+    ) -> Option<Vec<Value>> {
+        match self
+            .http_client
+            .get(list_url)
+            .bearer_auth(admin_token)
+            .send()
+            .await
+        {
+            Ok(list_resp) if list_resp.status().is_success() => list_resp
+                .bytes()
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v.get("trustedDevices").and_then(Value::as_array).cloned()),
+            _ => None,
+        }
+    }
+
+    /// Fetches the current trusted device list via `GET /mobile-h3/trusted` and updates the
+    /// cached `mobileH3` snapshot on the running workspace server.
+    pub async fn refresh_mobile_h3_trusted_devices(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<Value>, String> {
+        let (handle, admin_token, list_url) = self.mobile_h3_admin_base(workspace_id)?;
+        let resp = self
+            .http_client
+            .get(list_url)
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .map_err(|err| format!("Failed fetching trusted phones: {err}"))?;
+
+        let status = resp.status();
+        let resp_bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| format!("Failed reading trusted phones response: {err}"))?;
+        let resp_json: Option<Value> = serde_json::from_slice(&resp_bytes).ok();
+
+        if !status.is_success() {
+            return Err(Self::parse_mobile_h3_error_detail(
+                status,
+                resp_json.as_ref(),
+            ));
+        }
+
+        let devices = resp_json
+            .as_ref()
+            .and_then(|v| v.get("trustedDevices"))
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| "Trusted phones response missing trustedDevices array.".to_string())?;
+
+        let mut h3_guard = handle.mobile_h3.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Value::Object(map)) = h3_guard.as_mut() {
+            if let Some(first) = devices.first() {
+                map.insert("trustedDevice".to_string(), first.clone());
+            } else {
+                map.remove("trustedDevice");
+            }
+            map.insert("trustedDevices".to_string(), Value::Array(devices));
+        }
+        Ok(h3_guard.clone())
+    }
+
+    /// Updates a paired phone's permissions via `PATCH /mobile-h3/trusted/<id>/permissions`
+    /// and returns the refreshed `mobileH3` snapshot cached on the running workspace server.
+    pub async fn update_mobile_h3_trusted_device_permissions(
+        &self,
+        workspace_id: &str,
+        device_id: &str,
+        permissions: Value,
+    ) -> Result<Option<Value>, String> {
+        let (handle, admin_token, patch_url, list_url) =
+            self.mobile_h3_admin_request_context(workspace_id, device_id, Some("permissions"))?;
+
+        let body_bytes = serde_json::to_vec(&json!({ "permissions": permissions }))
+            .map_err(|e| e.to_string())?;
+        let resp = self
+            .http_client
+            .patch(patch_url)
+            .bearer_auth(&admin_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes)
+            .send()
+            .await
+            .map_err(|err| format!("Failed updating phone permissions: {err}"))?;
+
+        let status = resp.status();
+        let resp_bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| format!("Failed reading permissions response: {err}"))?;
+        let resp_json: Option<Value> = serde_json::from_slice(&resp_bytes).ok();
+
+        if !status.is_success() {
+            return Err(Self::parse_mobile_h3_error_detail(
+                status,
+                resp_json.as_ref(),
+            ));
+        }
+
+        // Refresh full trusted device list from GET /mobile-h3/trusted when available.
+        let refreshed_list = self
+            .fetch_mobile_h3_trusted_devices_list(list_url, &admin_token)
+            .await;
+
+        let updated_device = resp_json.and_then(|v| v.get("trustedDevice").cloned());
+        let mut h3_guard = handle.mobile_h3.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Value::Object(map)) = h3_guard.as_mut() {
+            if let Some(list) = refreshed_list {
+                map.insert("trustedDevices".to_string(), Value::Array(list));
+            } else if let Some(dev) = updated_device
+                && let Some(dev_id) = dev.get("deviceId").and_then(Value::as_str)
+            {
+                let mut devices = map
+                    .get("trustedDevices")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(slot) = devices
+                    .iter_mut()
+                    .find(|d| d.get("deviceId").and_then(Value::as_str) == Some(dev_id))
+                {
+                    *slot = dev.clone();
+                } else {
+                    devices.push(dev.clone());
+                }
+                map.insert("trustedDevices".to_string(), Value::Array(devices));
+                map.insert("trustedDevice".to_string(), dev);
+            }
+        }
+        Ok(h3_guard.clone())
+    }
+
+    async fn send_mobile_h3_admin_delete(
+        &self,
+        workspace_id: &str,
+        device_id: Option<&str>,
+        error_prefix: &str,
+    ) -> Result<Option<Value>, String> {
+        let (handle, admin_token, delete_url, list_url) = match device_id {
+            Some(id) => self.mobile_h3_admin_request_context(workspace_id, id, None)?,
+            None => {
+                let (handle, admin_token, list_url) = self.mobile_h3_admin_base(workspace_id)?;
+                (handle, admin_token, list_url.clone(), list_url)
+            }
+        };
+
+        let resp = self
+            .http_client
+            .delete(delete_url)
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .map_err(|err| format!("{error_prefix}: {err}"))?;
+
+        let status = resp.status();
+        let resp_bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| format!("{error_prefix} response: {err}"))?;
+        let resp_json: Option<Value> = serde_json::from_slice(&resp_bytes).ok();
+
+        if !status.is_success() {
+            return Err(Self::parse_mobile_h3_error_detail(
+                status,
+                resp_json.as_ref(),
+            ));
+        }
+
+        let refreshed_list = self
+            .fetch_mobile_h3_trusted_devices_list(list_url, &admin_token)
+            .await;
+
+        let trimmed_id = device_id.map(str::trim);
+        let mut h3_guard = handle.mobile_h3.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Value::Object(map)) = h3_guard.as_mut() {
+            if let Some(list) = refreshed_list {
+                map.insert("trustedDevices".to_string(), Value::Array(list));
+            } else if let Some(target_id) = trimmed_id {
+                if let Some(Value::Array(devices)) = map.get_mut("trustedDevices") {
+                    devices
+                        .retain(|d| d.get("deviceId").and_then(Value::as_str) != Some(target_id));
+                }
+            } else {
+                map.insert("trustedDevices".to_string(), Value::Array(Vec::new()));
+            }
+            if trimmed_id.is_none()
+                || map
+                    .get("trustedDevice")
+                    .and_then(|d| d.get("deviceId"))
+                    .and_then(Value::as_str)
+                    == trimmed_id
+            {
+                map.remove("trustedDevice");
+            }
+        }
+        Ok(h3_guard.clone())
+    }
+
+    /// Revokes a paired phone via `DELETE /mobile-h3/trusted/<id>` and refreshes `trustedDevices`.
+    pub async fn forget_mobile_h3_trusted_device(
+        &self,
+        workspace_id: &str,
+        device_id: &str,
+    ) -> Result<Option<Value>, String> {
+        self.send_mobile_h3_admin_delete(
+            workspace_id,
+            Some(device_id),
+            "Failed forgetting trusted phone",
+        )
+        .await
+    }
+
+    /// Revokes every paired phone via `DELETE /mobile-h3/trusted` and refreshes `trustedDevices`.
+    pub async fn revoke_all_mobile_h3_trusted_devices(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<Value>, String> {
+        self.send_mobile_h3_admin_delete(workspace_id, None, "Failed revoking trusted phones")
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_mobile_h3_handle(
+        &self,
+        workspace_id: &str,
+        port: u16,
+        mobile_h3: Value,
+    ) {
+        let (kill_tx, _kill_rx) = tokio::sync::oneshot::channel();
+        let handle = Arc::new(RunningServerHandle {
+            instance_id: 1,
+            workspace_path: PathBuf::from("/tmp/ws-test"),
+            stdin: Mutex::new(None),
+            kill_tx: Mutex::new(Some(kill_tx)),
+            ws_url: format!("ws://127.0.0.1:{port}/ws?coworkBrowserToken=tok-ws"),
+            port,
+            browser_access_token: Some("tok-ws".into()),
+            yolo: false,
+            has_mobile_h3: true,
+            mobile_h3: Mutex::new(Some(mobile_h3)),
+            feature_flag_fingerprint: WorkspaceServerFeatureFlags::default().fingerprint(),
+            privacy_telemetry: PrivacyTelemetrySettings::default(),
+            suppressed_exit: Arc::new(AtomicBool::new(false)),
+            exited: Arc::new(AtomicBool::new(false)),
+            exited_notify: Arc::new(Notify::new()),
+        });
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.servers.insert(workspace_id.to_string(), handle);
+    }
+
+    /// Registers a fake running server for `workspace_id` without spawning a process. Its
+    /// stdin is a real pipe, so the cooperative EOF shutdown reaches it; it exits on EOF only
+    /// when `exits_on_stdin_eof` is set, and never on the forced-kill signal.
+    #[cfg(test)]
+    pub(crate) fn insert_test_server_process(
+        &self,
+        workspace_id: &str,
+        workspace_path: PathBuf,
+        mobile_h3: Option<Value>,
+        exits_on_stdin_eof: bool,
+    ) -> TestServerProcess {
+        use std::io::Read;
+
+        let (mut reader, writer) = std::io::pipe().expect("create fake server stdin pipe");
+        #[cfg(unix)]
+        let std_stdin = std::process::ChildStdin::from(std::os::fd::OwnedFd::from(writer));
+        #[cfg(windows)]
+        let std_stdin =
+            std::process::ChildStdin::from(std::os::windows::io::OwnedHandle::from(writer));
+        let stdin = ChildStdin::from_std(std_stdin).expect("wrap fake server stdin");
+
+        let process = TestServerProcess {
+            exited: Arc::new(AtomicBool::new(false)),
+            exited_notify: Arc::new(Notify::new()),
+            saw_stdin_eof: Arc::new(AtomicBool::new(false)),
+        };
+        {
+            let process = process.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+                process.saw_stdin_eof.store(true, Ordering::Release);
+                if exits_on_stdin_eof {
+                    process.exit_now();
+                }
+            });
+        }
+
+        let (kill_tx, _kill_rx) = tokio::sync::oneshot::channel();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let instance_id = state.next_instance_id;
+        state.next_instance_id += 1;
+        let handle = Arc::new(RunningServerHandle {
+            instance_id,
+            workspace_path,
+            stdin: Mutex::new(Some(stdin)),
+            kill_tx: Mutex::new(Some(kill_tx)),
+            ws_url: "ws://127.0.0.1:9/ws?coworkBrowserToken=tok-ws".into(),
+            port: 9,
+            browser_access_token: Some("tok-ws".into()),
+            yolo: false,
+            has_mobile_h3: mobile_h3.is_some(),
+            mobile_h3: Mutex::new(mobile_h3),
+            feature_flag_fingerprint: WorkspaceServerFeatureFlags::default().fingerprint(),
+            privacy_telemetry: PrivacyTelemetrySettings::default(),
+            suppressed_exit: Arc::new(AtomicBool::new(false)),
+            exited: process.exited.clone(),
+            exited_notify: process.exited_notify.clone(),
+        });
+        state.servers.insert(workspace_id.to_string(), handle);
+        process
+    }
+
     async fn graceful_kill_handle(handle: &RunningServerHandle) {
         // Close private stdin pipe first so cowork-server shuts down cooperatively on EOF.
         {
@@ -1506,6 +2037,33 @@ fn redact_browser_token_query(raw: &str) -> String {
     out
 }
 
+/// Control side of a fake server registered with
+/// [`ServerManager::insert_test_server_process`].
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestServerProcess {
+    exited: Arc<AtomicBool>,
+    exited_notify: Arc<Notify>,
+    saw_stdin_eof: Arc<AtomicBool>,
+}
+
+#[cfg(test)]
+impl TestServerProcess {
+    pub(crate) fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn saw_stdin_eof(&self) -> bool {
+        self.saw_stdin_eof.load(Ordering::Acquire)
+    }
+
+    /// Makes the fake process exit now, as a stuck process that finally dies would.
+    pub(crate) fn exit_now(&self) {
+        self.exited.store(true, Ordering::Release);
+        self.exited_notify.notify_waiters();
+    }
+}
+
 fn with_recent_output(message: String, recent_lines: &[String]) -> String {
     if recent_lines.is_empty() {
         message
@@ -1518,6 +2076,49 @@ fn with_recent_output(message: String, recent_lines: &[String]) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn shutting_down_mobile_h3_server_ignores_workspace_directory_and_plain_servers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = ServerManager::new(
+            ServerManagerRuntime {
+                user_data_dir: tmp.path().to_path_buf(),
+                resources_dir: None,
+                current_exe_dir: None,
+                repo_root: None,
+                is_packaged: false,
+            },
+            None,
+            None,
+        );
+        let missing_dir = tmp.path().join("deleted");
+        let plain = manager.insert_test_server_process("ws-plain", missing_dir.clone(), None, true);
+        let h3 = manager.insert_test_server_process(
+            "ws-h3",
+            missing_dir,
+            Some(json!({ "url": "https://relay.example" })),
+            true,
+        );
+
+        assert_eq!(
+            manager.shut_down_mobile_h3_server("ws-plain").await,
+            Ok(false)
+        );
+        assert!(
+            !plain.saw_stdin_eof(),
+            "a server without the endpoint is left alone"
+        );
+        assert!(manager.running_workspace_target("ws-plain").is_some());
+
+        assert_eq!(manager.shut_down_mobile_h3_server("ws-h3").await, Ok(true));
+        assert!(h3.has_exited());
+        assert!(manager.running_workspace_target("ws-h3").is_none());
+        assert_eq!(manager.shut_down_mobile_h3_server("ws-h3").await, Ok(false));
+        assert_eq!(
+            manager.shut_down_mobile_h3_server("missing").await,
+            Ok(false)
+        );
+    }
+
     #[test]
     fn parses_listening_and_bootstrap_stdout_events() {
         let listening_line = r#"{"type":"server_listening","url":"ws://127.0.0.1:41234/ws","port":41234,"cwd":"/tmp/ws","browserAccessToken":"tok123"}"#;
@@ -1528,6 +2129,7 @@ mod tests {
                 port: 41234,
                 cwd: "/tmp/ws".into(),
                 browser_access_token: Some("tok123".into()),
+                mobile_h3: None,
             }
         );
 
@@ -1584,6 +2186,35 @@ mod tests {
     }
 
     #[test]
+    fn desktop_pairing_and_rotation_require_explicit_session_actions() {
+        let inherited = HashMap::from([
+            ("COWORK_H3_MOBILE_PAIRING".into(), "1".into()),
+            ("Cowork_H3_Rotate_Tls".into(), "1".into()),
+        ]);
+        for requested in [false, true] {
+            let path = Path::new("/tmp/workspace");
+            let env = build_server_env(
+                &inherited,
+                path,
+                None,
+                true,
+                &WorkspaceServerFeatureFlags::default(),
+                requested,
+                None,
+            );
+            assert!(!env.contains_key("COWORK_H3_MOBILE_PAIRING"));
+            assert!(!env.contains_key("Cowork_H3_Rotate_Tls"));
+            assert_eq!(env.contains_key("COWORK_H3_ROTATE_TLS"), requested);
+            assert_eq!(
+                build_spawn_args(path, false, requested)
+                    .iter()
+                    .any(|arg| arg == "--mobile-h3"),
+                requested,
+            );
+        }
+    }
+
+    #[test]
     fn server_env_scrubs_unconsented_telemetry_keys() {
         let mut parent = HashMap::new();
         parent.insert("PATH".into(), "/usr/bin".into());
@@ -1594,6 +2225,7 @@ mod tests {
 
         let flags = WorkspaceServerFeatureFlags {
             open_ai_native_connectors: false,
+            tasks: true,
             workflows: false,
         };
         let built = build_server_env(
@@ -1602,6 +2234,7 @@ mod tests {
             Some(Path::new("/tmp/builtin")),
             false,
             &flags,
+            false,
             None,
         );
 
@@ -1618,6 +2251,10 @@ mod tests {
                 .get("COWORK_CRASH_REPORTS_ENABLED")
                 .map(String::as_str),
             Some("false")
+        );
+        assert_eq!(
+            built.get("COWORK_ENABLE_TASKS").map(String::as_str),
+            Some("1")
         );
         assert!(!built.contains_key("COWORK_ENABLE_WORKFLOWS"));
         assert!(!built.get("COWORK_BROWSER_ACCESS_TOKEN").unwrap().is_empty());
@@ -1646,6 +2283,7 @@ mod tests {
             None,
             false,
             &WorkspaceServerFeatureFlags::default(),
+            false,
             None,
         );
 
@@ -1684,6 +2322,7 @@ mod tests {
     fn reuse_policy_checks_path_privacy_flags_yolo_and_force_restart() {
         let f1 = WorkspaceServerFeatureFlags {
             open_ai_native_connectors: false,
+            tasks: true,
             workflows: false,
         };
         let fp = f1.fingerprint();
@@ -1705,6 +2344,8 @@ mod tests {
             false,
             &fp,
             &privacy_off,
+            None,
+            false,
         ));
         assert!(!should_reuse_existing_workspace_server(
             true,
@@ -1716,6 +2357,8 @@ mod tests {
             false,
             &fp,
             &privacy_off,
+            None,
+            false,
         ));
         assert!(!should_reuse_existing_workspace_server(
             false,
@@ -1727,6 +2370,8 @@ mod tests {
             false,
             &fp,
             &privacy_off,
+            None,
+            false,
         ));
         assert!(!should_reuse_existing_workspace_server(
             false,
@@ -1738,6 +2383,8 @@ mod tests {
             false,
             &fp,
             &privacy_off,
+            None,
+            false,
         ));
         assert!(!should_reuse_existing_workspace_server(
             false,
@@ -1749,7 +2396,32 @@ mod tests {
             false,
             &fp,
             &privacy_on,
+            None,
+            false,
         ));
+        for (requested, existing, reuse) in [
+            (None, true, true),
+            (Some(true), false, false),
+            (Some(false), true, false),
+            (Some(true), true, true),
+        ] {
+            assert_eq!(
+                should_reuse_existing_workspace_server(
+                    false,
+                    path_a,
+                    false,
+                    &f1,
+                    &privacy_off,
+                    path_a,
+                    false,
+                    &fp,
+                    &privacy_off,
+                    requested,
+                    existing,
+                ),
+                reuse
+            );
+        }
         let f2 = WorkspaceServerFeatureFlags {
             workflows: true,
             ..f1
@@ -1764,7 +2436,169 @@ mod tests {
             false,
             &fp,
             &privacy_off,
+            None,
+            false,
         ));
+    }
+
+    #[tokio::test]
+    async fn patches_mobile_h3_permissions_with_bearer_admin_token() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            for idx in 0..6 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                    .await
+                    .unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let req_lower = req.to_ascii_lowercase();
+                assert!(req_lower.contains("authorization: bearer adm-secret"));
+                assert!(!req.contains("coworkBrowserToken"));
+
+                let body = match idx {
+                    0 => {
+                        assert!(req.starts_with("PATCH /mobile-h3/trusted/dev%2F1+2/permissions "));
+                        json!({
+                            "trustedDevice": {
+                                "deviceId": "dev/1+2",
+                                "displayName": "iPhone",
+                                "lastPairedAt": "2026-01-01T00:00:00Z",
+                                "permissions": { "turns": true, "backups": false }
+                            }
+                        })
+                        .to_string()
+                    }
+                    1 => {
+                        assert!(req.starts_with("GET /mobile-h3/trusted "));
+                        json!({
+                            "trustedDevices": [{
+                                "deviceId": "dev/1+2",
+                                "displayName": "iPhone",
+                                "lastPairedAt": "2026-01-01T00:00:00Z",
+                                "permissions": { "turns": true, "backups": false }
+                            }]
+                        })
+                        .to_string()
+                    }
+                    2 => {
+                        assert!(req.starts_with("DELETE /mobile-h3/trusted/dev%2F1+2 "));
+                        json!({ "ok": true, "removed": true }).to_string()
+                    }
+                    3 => {
+                        assert!(req.starts_with("GET /mobile-h3/trusted "));
+                        json!({
+                            "trustedDevices": [{
+                                "deviceId": "dev-2",
+                                "displayName": "iPad",
+                                "lastPairedAt": "2026-01-01T00:00:00Z",
+                                "permissions": { "turns": true }
+                            }]
+                        })
+                        .to_string()
+                    }
+                    4 => {
+                        assert!(req.starts_with("DELETE /mobile-h3/trusted "));
+                        json!({ "ok": true }).to_string()
+                    }
+                    _ => {
+                        assert!(req.starts_with("GET /mobile-h3/trusted "));
+                        json!({ "trustedDevices": [] }).to_string()
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = ServerManager::new(
+            ServerManagerRuntime {
+                user_data_dir: tmp.path().to_path_buf(),
+                resources_dir: None,
+                current_exe_dir: None,
+                repo_root: None,
+                is_packaged: false,
+            },
+            None,
+            None,
+        );
+
+        let (kill_tx, _kill_rx) = tokio::sync::oneshot::channel();
+        let handle = Arc::new(RunningServerHandle {
+            instance_id: 1,
+            workspace_path: tmp.path().to_path_buf(),
+            stdin: Mutex::new(None),
+            kill_tx: Mutex::new(Some(kill_tx)),
+            ws_url: format!(
+                "ws://127.0.0.1:{}/ws?coworkBrowserToken=tok-ws",
+                addr.port()
+            ),
+            port: addr.port(),
+            browser_access_token: Some("tok-ws".into()),
+            yolo: false,
+            has_mobile_h3: true,
+            mobile_h3: Mutex::new(Some(json!({
+                "url": "https://relay.example",
+                "ticket": "cowork://pair/123",
+                "adminToken": "adm-secret",
+                "trustedDevices": []
+            }))),
+            feature_flag_fingerprint: WorkspaceServerFeatureFlags::default().fingerprint(),
+            privacy_telemetry: PrivacyTelemetrySettings::default(),
+            suppressed_exit: Arc::new(AtomicBool::new(false)),
+            exited: Arc::new(AtomicBool::new(false)),
+            exited_notify: Arc::new(Notify::new()),
+        });
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.servers.insert("ws-1".to_string(), handle);
+        }
+
+        assert_eq!(
+            manager
+                .preferred_workspace_target(Some("ws-1"))
+                .map(|(id, _, _)| id),
+            Some("ws-1".to_string())
+        );
+
+        let updated = manager
+            .update_mobile_h3_trusted_device_permissions(
+                "ws-1",
+                "dev/1+2",
+                json!({ "turns": true, "backups": false }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            updated["trustedDevices"][0]["permissions"]["turns"],
+            json!(true)
+        );
+        let after_delete = manager
+            .forget_mobile_h3_trusted_device("ws-1", "dev/1+2")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_delete["trustedDevices"][0]["deviceId"],
+            json!("dev-2")
+        );
+        let after_revoke_all = manager
+            .revoke_all_mobile_h3_trusted_devices("ws-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_revoke_all["trustedDevices"], json!([]));
+        server_task.await.unwrap();
     }
 
     #[test]
@@ -1799,6 +2633,7 @@ mod tests {
             None,
             true,
             &WorkspaceServerFeatureFlags::default(),
+            false,
             Some(&opted_in),
             Some(&analytics_state),
         );
@@ -1845,6 +2680,7 @@ mod tests {
             None,
             true,
             &WorkspaceServerFeatureFlags::default(),
+            false,
             Some(&opted_in),
             Some(&analytics_state),
         );
@@ -2053,6 +2889,8 @@ mod tests {
             ws_url,
             port,
             browser_access_token: Some(secret.to_string()),
+            has_mobile_h3: false,
+            mobile_h3: Mutex::new(None),
             workspace_path: tmp.path().to_path_buf(),
             yolo: false,
             feature_flag_fingerprint: WorkspaceServerFeatureFlags::default().fingerprint(),

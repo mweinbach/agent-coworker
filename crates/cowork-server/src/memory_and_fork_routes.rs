@@ -631,6 +631,16 @@ impl ServerRuntimeState {
                 "fork_thread prompt must be non-empty when provided".to_owned(),
             ));
         }
+        // `loadForkSource`: task ownership, task locks (including a parent's), existence,
+        // busy state, then root-thread shape.
+        if self.task_coordinator.is_task_thread(src_id) {
+            return Err(invalid(
+                "Task-owned threads are not managed by thread-management tools".to_owned(),
+            ));
+        }
+        if let Some(lock) = self.get_session_task_lock(src_id) {
+            return Err(invalid(lock.message));
+        }
         let Some(src_arc) = self.load_thread(src_id) else {
             return Err(invalid(format!("Unknown thread: {src_id}")));
         };
@@ -1849,6 +1859,9 @@ impl ThreadControlBridge for ServerThreadControlBridge {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "threadId is required".to_owned())?;
+        if self.runtime.task_coordinator.is_task_thread(thread_id) {
+            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
+        }
         let opts = CompactReadOptions {
             include_outputs: args.get("includeOutputs").and_then(Value::as_bool) == Some(true),
             max_output_chars: clamp_positive_integer(
@@ -2085,6 +2098,12 @@ impl ThreadControlBridge for ServerThreadControlBridge {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "threadId is required".to_owned())?;
+        if self.runtime.task_coordinator.is_task_thread(thread_id) {
+            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
+        }
+        if let Some(lock) = self.runtime.get_session_task_lock(thread_id) {
+            return Err(lock.message);
+        }
         if self.runtime.load_thread(thread_id).is_none() {
             return Err(format!("Unknown thread: {thread_id}"));
         }
@@ -2148,6 +2167,9 @@ impl ThreadControlBridge for ServerThreadControlBridge {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "fork_thread requires threadId".to_owned())?;
+        if self.runtime.task_coordinator.is_task_thread(thread_id) {
+            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
+        }
         // TS `fork_thread` has no turn cutoff (its schema is strict): a fork always copies the
         // whole source history, so a requested cutoff must not silently fork everything.
         if args.get("fromTurnIndex").is_some_and(|v| !v.is_null()) {
@@ -2197,6 +2219,9 @@ impl ThreadControlBridge for ServerThreadControlBridge {
 
     async fn set_thread_title(&self, args: Value) -> Result<Value, String> {
         let thread_id = require_thread_id(&args, "set_thread_title")?;
+        if self.runtime.task_coordinator.is_task_thread(thread_id) {
+            return Err("Task-owned threads are not managed by thread-management tools".to_owned());
+        }
         let title = args
             .get("title")
             .and_then(Value::as_str)

@@ -7,13 +7,14 @@ use rune::{El, Icon, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{ControlSize, Kit, TextInput};
 
 use crate::actions::{Action, NativeAction, NavAction, ShellAction};
-use crate::router::SettingsPageId;
+use crate::router::{SettingsPageId, ViewId};
 use crate::state::AppState;
 use crate::theme::{ThemePreference, ThemeTokens, layout};
 use crate::views::base::{
     EmptyState, FilledInput, MenuRow, Tone, Trailing, dialog_sheet, ghost_button, hairline,
     menu_section_label, soft_badge,
 };
+use crate::views::chat::components::status_presentation;
 
 use super::icons;
 
@@ -150,6 +151,7 @@ pub fn build_command_palette(
     }
 
     let query = s.command_palette_query.trim().to_lowercase();
+    let tasks_enabled = super::helpers::tasks_feature_enabled(s);
     let items = collect_palette_items(s, &query);
     let selected_idx = s
         .shell_ui
@@ -158,6 +160,8 @@ pub fn build_command_palette(
 
     let placeholder = if s.shell_ui.layout_width() < super::helpers::NARROW_BREAKPOINT {
         "Search or run…"
+    } else if tasks_enabled {
+        "Search chats, projects, tasks, commands, or settings…"
     } else {
         "Search chats, projects, commands, or settings…"
     };
@@ -322,6 +326,7 @@ fn matches_query(query: &str, title: &str, subtitle: &str) -> bool {
 
 pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteItem> {
     let mut out = Vec::new();
+    let tasks_enabled = super::helpers::tasks_feature_enabled(s);
     let active_ws_id = s
         .active_workspace_id
         .as_deref()
@@ -368,6 +373,16 @@ pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteIte
             workspace_id: active_ws_id.map(str::to_owned),
         }),
     );
+    if tasks_enabled {
+        push_static(
+            &mut out,
+            "pal-act-new-task",
+            "New task",
+            "Create or inspect a structured workspace task",
+            &icons::CHECK_SQUARE,
+            Action::Navigate(NavAction::OpenView(ViewId::Task)),
+        );
+    }
     push_static(
         &mut out,
         "pal-act-quick-chat",
@@ -499,6 +514,26 @@ pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteIte
         }
     }
 
+    if tasks_enabled {
+        for task in s
+            .tasks
+            .iter()
+            .filter(|task| matches_query(query, &task.title, &task.status))
+            .take(6)
+        {
+            let status = status_presentation(&task.status);
+            out.push(PaletteItem {
+                key: format!("pal-task-{}", task.id),
+                section: "Tasks",
+                title: task.title.clone(),
+                subtitle: status.label,
+                icon_glyph: status.icon,
+                status_tone: Some(status.tone),
+                action: Action::Navigate(NavAction::OpenTask(task.id.clone())),
+            });
+        }
+    }
+
     for ws in s.workspaces.iter().filter(|w| !w.one_off_chat) {
         if matches_query(query, &ws.name, &ws.path) {
             out.push(PaletteItem {
@@ -514,6 +549,13 @@ pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteIte
     }
 
     for page in SettingsPageId::all_canonical() {
+        if (*page == SettingsPageId::RemoteAccess
+            && !s.remote_access.running
+            && !crate::views::settings::experiments::is_flag_enabled(s, "remoteAccess"))
+            || (*page == SettingsPageId::Experiments && s.is_packaged)
+        {
+            continue;
+        }
         let title = page.title();
         let desc = page.description();
         if matches_query(query, title, desc) {
@@ -566,6 +608,28 @@ pub(crate) fn collect_palette_items(s: &AppState, query: &str) -> Vec<PaletteIte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::TaskSummaryView;
+
+    #[test]
+    fn tasks_palette_entries_require_tasks_feature_flag() {
+        let mut s = AppState::default();
+        s.tasks.push(TaskSummaryView {
+            id: "task-1".into(),
+            workspace_id: "ws-1".into(),
+            title: "Build native shell".into(),
+            status: "running".into(),
+            ..Default::default()
+        });
+
+        let default_items = collect_palette_items(&s, "");
+        assert!(!default_items.iter().any(|i| i.key == "pal-act-new-task"));
+        assert!(!default_items.iter().any(|i| i.key == "pal-task-task-1"));
+
+        s.feature_flags.insert("tasks".into(), true);
+        let enabled_items = collect_palette_items(&s, "");
+        assert!(enabled_items.iter().any(|i| i.key == "pal-act-new-task"));
+        assert!(enabled_items.iter().any(|i| i.key == "pal-task-task-1"));
+    }
 
     #[test]
     fn zoom_palette_entries_are_searchable() {
@@ -575,6 +639,22 @@ mod tests {
         assert!(zoom_keys.contains(&"pal-act-zoom-in"));
         assert!(zoom_keys.contains(&"pal-act-zoom-out"));
         assert!(zoom_keys.contains(&"pal-act-zoom-reset"));
+    }
+
+    #[test]
+    fn packaged_palette_offers_only_available_settings_pages() {
+        let mut s = AppState {
+            is_packaged: true,
+            ..Default::default()
+        };
+        let items = collect_palette_items(&s, "");
+        assert!(!items.iter().any(|item| item.key == "pal-set-Experiments"));
+        assert!(!items.iter().any(|item| item.key == "pal-set-RemoteAccess"));
+        let setup = collect_palette_items(&s, "remote access");
+        assert!(setup.iter().any(|item| item.key == "pal-set-Desktop"));
+        s.feature_flags.insert("remoteAccess".into(), true);
+        let items = collect_palette_items(&s, "remote access");
+        assert!(items.iter().any(|item| item.key == "pal-set-RemoteAccess"));
     }
 
     #[test]

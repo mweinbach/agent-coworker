@@ -189,7 +189,7 @@ fn normalize_sidebar_order(order: &[SidebarSectionKey]) -> Vec<&'static str> {
         let mapped = match key {
             SidebarSectionKey::Workspaces => Some("projects"),
             SidebarSectionKey::Chats => Some("chats"),
-            SidebarSectionKey::Pinned => None,
+            SidebarSectionKey::Pinned | SidebarSectionKey::Tasks => None,
         };
         if let Some(entry) = mapped
             && !out.contains(&entry)

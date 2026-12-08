@@ -1907,7 +1907,7 @@ fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
     let spreadsheet = decode_spreadsheet_preview(Path::new(&csv_path), csv.as_bytes(), false)
         .expect("decode 500x20 csv fixture");
     samples.time(&mut h, |h| {
-        h.dispatch(Action::Shell(ShellAction::OpenFilePreview(
+        h.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(
             FilePreviewState {
                 workspace_id: PRIMARY_WS_ID.to_string(),
                 path: csv_path,
@@ -1916,7 +1916,7 @@ fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
                 spreadsheet: Some(spreadsheet),
                 ..Default::default()
             },
-        )));
+        ))));
         h.frame();
     });
     h.settle();
@@ -1958,7 +1958,7 @@ fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
         .to_string_lossy()
         .into_owned();
     samples.time(&mut h, |h| {
-        h.dispatch(Action::Shell(ShellAction::OpenFilePreview(
+        h.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(
             FilePreviewState {
                 workspace_id: PRIMARY_WS_ID.to_string(),
                 path: pres_path,
@@ -1972,7 +1972,7 @@ fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
                 })),
                 ..Default::default()
             },
-        )));
+        ))));
         h.frame();
     });
     h.settle();

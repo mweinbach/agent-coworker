@@ -9,7 +9,49 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
+pub type MobileH3AdminState = crate::mobile_h3::server::MobileH3Server;
+
 pub use cowork_env::{RuntimeBootstrapProgress, StartupProgressEvent};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileDevicePermissions {
+    pub turns: bool,
+    pub server_requests: bool,
+    pub provider_auth: bool,
+    pub mcp_auth: bool,
+    pub workspace_settings: bool,
+    pub backups: bool,
+    pub conversations: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileTrustedDevice {
+    pub device_id: String,
+    pub fingerprint: String,
+    pub display_name: Option<String>,
+    pub last_paired_at: Option<String>,
+    pub last_connected_at: Option<String>,
+    pub permissions: MobileDevicePermissions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileH3ListeningInfo {
+    pub url: String,
+    pub port: u16,
+    pub host_hints: Vec<String>,
+    pub ticket: String,
+    pub admin_token: String,
+    pub cert_sha256: String,
+    pub spki_sha256: String,
+    pub identity_pub: String,
+    pub nonce: String,
+    pub expires_at: i64,
+    pub trusted_device: Option<MobileTrustedDevice>,
+    pub trusted_devices: Vec<MobileTrustedDevice>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +66,7 @@ pub struct ServerListeningEvent {
     pub port: u16,
     pub cwd: String,
     pub browser_access_token: Option<String>,
+    pub mobile_h3: Option<MobileH3ListeningInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

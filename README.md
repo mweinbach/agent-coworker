@@ -10,12 +10,12 @@ It is built for everyday computer work, not just chat. Open a workspace, pick yo
 
 - **Work inside real folders.** Add a project or start a one-off chat, then let Cowork read, search, edit, and run commands in that workspace.
 - **Keep conversations connected to work.** Threads are saved locally and can be resumed after restarts, so a project can keep its history instead of becoming a pile of throwaway chats.
-- **Use the model you already prefer.** Cowork supports Google, OpenAI, Anthropic, Bedrock, Together, Fireworks, Fire Pass, MiniMax, NVIDIA, LM Studio, Baseten, OpenCode, and Codex CLI.
+- **Use the model you already prefer.** Cowork supports Google, OpenAI, Anthropic, Bedrock, Together, Fireworks, Fire Pass, MiniMax, NVIDIA, LM Studio, Baseten, OpenCode, Codex CLI, Claude SDK, and Antigravity ACP.
 - **Bring in tools and apps.** Skills, plugins, MCP servers, web search, file tools, shell tools, and subagents are part of the product surface.
 - **Delegate bigger jobs.** Ask Cowork to spawn focused helper agents for independent research, review, or implementation tasks.
 - **Stay in control.** Risky tool actions go through approval flows and shell commands run in an OS sandbox — unless you explicitly opt into YOLO mode (`--yolo` or the workspace toggle), which skips every prompt and runs commands unsandboxed.
 - **Use it from your desk or phone.** The desktop app is the main client, and the optional mobile app can pair directly to your desktop for remote access while the desktop app is running.
-- **Build on the same core.** The desktop app, CLI, mobile app, and custom clients all talk to the same WebSocket-first runtime.
+- **Build on the same core.** Desktop and CLI clients use WebSocket JSON-RPC. A paired phone accesses the same workspace server over pinned HTTPS.
 
 ## Product Tour
 
@@ -48,7 +48,15 @@ If you use a custom Cargo target directory, adjust the executable path or use th
 bun run start
 ```
 
-Existing users on supported packaged legacy Electron releases (macOS arm64/x64 and Windows x64/arm64) transition in place through their normal **Restart and Install** update action. Subsequent updates are delivered by Rune's Minisign-signed native updater feed (`latest.json`), while preserving local workspaces, auth, and chat history. See [crates/cowork-desktop/README.md](./crates/cowork-desktop/README.md) for packaging and release bridge details.
+In **Settings → Desktop → Optional features**, turn on the tools you want. Each starts off by default.
+
+- **Tasks** adds a sidebar where you can start work from a brief, answer questions, and review versions of the files Cowork produces. Restart Cowork after changing this switch for open workspaces.
+- **Canvas** opens supported text, Markdown, and source files beside chat for editing. Save your changes or resolve a conflicting edit before switching documents.
+- **Remote access** makes the pairing page available. To connect a phone, open **Settings → Remote access**, choose **Enable remote access**, and scan the QR code in Cowork Mobile. Grant **Conversations** to read chats and **Turns** to send messages. You can change or revoke access for each phone. See the [pairing guide](./docs/mobile-remote-access.md).
+
+Use the file explorer to preview images, PDFs, Word documents, spreadsheets, and slide decks. The [preview guide](./docs/harness/office-conversion.md) explains which formats preserve the original layout and when the managed Office runtime is needed.
+
+See the [native desktop guide](./crates/cowork-desktop/README.md) for environment overrides, headless test scenes, and packaging.
 
 ### CLI
 
@@ -127,10 +135,10 @@ Supported provider auth:
 
 | Provider | Auth |
 | --- | --- |
-| Google | `GOOGLE_GENERATIVE_AI_API_KEY` or `GOOGLE_API_KEY` |
+| Google | `GOOGLE_GENERATIVE_AI_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY` |
 | OpenAI | `OPENAI_API_KEY` |
-| Anthropic | `ANTHROPIC_API_KEY` |
-| Bedrock | AWS default credentials, profile, or explicit AWS env vars |
+| Anthropic | `ANTHROPIC_API_KEY` or `ANTHROPIC_OAUTH_TOKEN` |
+| Bedrock | AWS default credentials, profile, explicit access keys, or Bedrock API key |
 | Together | `TOGETHER_API_KEY` |
 | Fireworks | `FIREWORKS_API_KEY` |
 | Fire Pass | `FIREPASS_API_KEY` |
@@ -138,11 +146,13 @@ Supported provider auth:
 | NVIDIA | `NVIDIA_API_KEY` |
 | Baseten | `BASETEN_API_KEY` |
 | LM Studio | local server, optional `LM_STUDIO_API_KEY`, optional `LM_STUDIO_BASE_URL` |
-| OpenCode Go | `OPENCODE_API_KEY` |
-| OpenCode Zen | `OPENCODE_ZEN_API_KEY` |
-| Codex CLI | built-in OAuth or API key flow through Cowork |
+| OpenCode Go | `OPENCODE_GO_API_KEY` or `OPENCODE_API_KEY` |
+| OpenCode Zen | `OPENCODE_ZEN_API_KEY` or `OPENCODE_API_KEY` |
+| Codex CLI | Sign in with ChatGPT in the browser |
+| Claude SDK | `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` |
+| Antigravity ACP | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or Google Cloud application default credentials |
 
-Saved provider credentials live under `~/.cowork/auth/connections.json`.
+Open **Settings → Models** to manage connections and check a model’s support for tool search and programmatic tool calls. When you have a saved OpenCode Go or Zen key, the other OpenCode provider offers to reuse it. Cowork stores saved provider credentials under `~/.cowork/auth/connections.json`.
 
 ### 3. Start Working
 
@@ -199,7 +209,7 @@ Built-in tool IDs include:
 - `read`, `write`, `edit`
 - `glob`, `grep`
 - `webSearch`, `webFetch`
-- `visualize` — render a self-contained SVG/CSS figure, return its PNG for inspection, and embed it in chat or a comparison report
+- `visualize` — embed interactive line or bar charts, custom JavaScript graphics and animations, or static SVG diagrams in chat. The tool also returns a PNG for inspection.
 - `todoWrite`
 - `spawnAgent`
 - `skill`, `memory`
@@ -214,6 +224,10 @@ Skills are instruction bundles rooted in `SKILL.md`. Cowork discovers them from:
 2. `~/.cowork/skills`
 3. built-in `skills/`
 
+In **Settings → Tool Access**, browse marketplaces, inspect a skill’s instructions, check for updates, or import skills and plugins from Claude Code or Codex. Review what will be installed and choose the workspace or your library.
+
+In **Settings → Profile & Memory**, enable **Skill improvement (Beta)** to queue maintenance after skill use. Choose a model and scope, exclude individual skills, inspect recent runs, and restore a skill from its backup. Advanced memory is a separate setting. When you enable it, the conversation menu’s **Generate memory from conversation** action uses the original workspace, even if you moved the chat to a different sidebar project.
+
 MCP servers are configured in layers:
 
 1. `.cowork/mcp-servers.json`
@@ -226,7 +240,9 @@ MCP credentials are stored separately from config. See [docs/mcp-guide.md](./doc
 
 Cowork stores session state locally so threads can survive restarts. Desktop transcript JSONL files are renderer cache; the canonical session store is `~/.cowork/sessions.db`.
 
-Backup APIs are opt-in. Git workspaces should still use normal git checkpoints such as `git diff`, `git stash`, and worktrees.
+Use **Settings → Chats** to preview local Codex, Claude Code, or Cowork history, select conversations, and map missing workspace folders before importing. Cowork skips duplicates.
+
+Workspace backups are opt-in. **Settings → Backups** shows checkpoint history, changes between checkpoints, and actions to create, restore, or remove a checkpoint. Keep using Git for version history in Git workspaces.
 
 See [docs/session-storage-architecture.md](./docs/session-storage-architecture.md) for the storage model.
 
@@ -237,13 +253,12 @@ Cowork is also an agent runtime you can build on.
 The main design rule is simple: the server owns behavior; clients are thin.
 
 ```text
-Desktop / CLI / Mobile / Custom Client
-                |
-                v
-        JSON-RPC over WebSocket
-                |
-                v
-          Cowork server runtime
+Desktop / CLI / Custom Client        Paired phone
+                |                            |
+        JSON-RPC over WebSocket       Pinned HTTPS
+                |                            |
+                v                            v
+          Cowork workspace server runtime
  sessions | auth | MCP | persistence
  tools    | streaming | approvals
                 |
@@ -300,12 +315,13 @@ Repository map:
 | `crates/cowork-harness/` | Agent turn loop, subagents, workflows, and session runtime |
 | `crates/cowork-mcp/` | MCP config, auth, and client lifecycle |
 | `crates/cowork-harness/src/extensions/` | Skill, plugin, and marketplace discovery |
-| `src/` | Shared TypeScript client contracts, cost formatting, and platform/packaging helpers |
+| `src/` | TypeScript client, shared contracts, model catalog, cost formatting, and platform helpers |
+| `apps/mobile/` | Optional Expo mobile companion |
 | `packages/harness/` | Developer harness scripts and validation |
 | `config/` | Built-in defaults and provider model configs |
 | `skills/` | Bundled skills |
 | `prompts/` | System and subagent prompts |
-| `docs/` | Protocol, architecture, storage, MCP, and harness docs |
+| `docs/` | Protocol, architecture, storage, mobile, MCP, and harness docs |
 
 More docs:
 

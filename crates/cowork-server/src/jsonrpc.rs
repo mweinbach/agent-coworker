@@ -1375,6 +1375,64 @@ async fn route_ready_request(
             })
         }
 
+        "cowork/workspace/document/open"
+        | "cowork/workspace/document/revision"
+        | "cowork/workspace/document/save"
+        | "cowork/workspace/document/saveAs"
+        | "cowork/workspace/document/close"
+        | "cowork/workspace/spreadsheet/workbook"
+        | "cowork/workspace/spreadsheet/version"
+        | "cowork/workspace/spreadsheet/patch"
+        | "cowork/workspace/presentation/preview" => {
+            runtime
+                .handle_office_workspace_rpc(conn, method, req.params.as_ref())
+                .await
+        }
+
+        "cowork/backups/workspace/read"
+        | "cowork/backups/workspace/delta/read"
+        | "cowork/backups/workspace/checkpoint"
+        | "cowork/backups/workspace/restore"
+        | "cowork/backups/workspace/deleteCheckpoint"
+        | "cowork/backups/workspace/deleteEntry" => {
+            runtime
+                .handle_workspace_backups_rpc(&conn.connection_id, method, req.params.as_ref())
+                .await
+        }
+
+        "cowork/import/list" | "cowork/import/plugin" | "cowork/import/skill" => {
+            runtime
+                .handle_external_extension_import_rpc(
+                    &conn.connection_id,
+                    method,
+                    req.params.as_ref(),
+                )
+                .await
+        }
+
+        "cowork/conversationImport/sources/list"
+        | "cowork/conversationImport/preview"
+        | "cowork/conversationImport/workspaceMappings/validate"
+        | "cowork/conversationImport/import" => {
+            runtime
+                .handle_conversation_import_rpc(method, req.params.as_ref())
+                .await
+        }
+
+        "cowork/skills/improvement/status"
+        | "cowork/skills/improvement/run"
+        | "cowork/skills/improvement/restore" => {
+            runtime
+                .handle_skill_improvement_rpc(&conn.connection_id, method, req.params.as_ref())
+                .await
+        }
+
+        m if m.starts_with("task/") => {
+            runtime
+                .handle_task_rpc(conn, method, req.params.as_ref())
+                .await
+        }
+
         _ => Err(JsonRpcLiteError::new(
             error_codes::METHOD_NOT_FOUND,
             format!("Unknown method: {method}"),

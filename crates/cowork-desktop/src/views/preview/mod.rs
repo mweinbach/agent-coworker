@@ -1,9 +1,11 @@
-//! Native read-only file preview decoders and renderers owned by `@settings`.
+//! Native workspace file preview decoders and renderers.
 
 pub mod decoder;
+pub mod documents;
 pub mod presentation;
 pub mod spreadsheet;
 pub mod state;
+pub(crate) mod word;
 
 #[cfg(test)]
 mod tests;

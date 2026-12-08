@@ -100,6 +100,9 @@ async fn a_runtime_tampered_after_startup_is_dropped_from_the_tool_env() {
             host: "127.0.0.1".to_owned(),
             port: 0,
             yolo: false,
+            mobile_h3: false,
+            mobile_h3_host: "127.0.0.1".to_owned(),
+            mobile_h3_port: 0,
             homedir: Some(home),
             built_in_dir: None,
             env: HashMap::from([

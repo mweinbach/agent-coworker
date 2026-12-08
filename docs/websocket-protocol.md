@@ -102,6 +102,119 @@ transactionally cancels matching outbox batches before sending DELETE; stale in-
 events carry the older generation and are acknowledged without projection, so they cannot
 resurrect a deleted transcript.
 
+## Mobile direct HTTP/3 transport
+
+Cowork Mobile uses the same JSON-RPC schema through a direct local HTTPS/HTTP/3 listener
+started by the desktop sidecar. Pairing details are in
+[`docs/quic-pairing.md`](./quic-pairing.md).
+
+- `POST /pair` accepts a scanned `cowork-pair://` ticket, nonce, and mobile identity,
+  validates the full advertised endpoint material, then returns a bearer session token.
+- `POST /rpc` accepts one JSON-RPC-lite request/notification/response per body and returns
+  the JSON-RPC response payload.
+- `GET /events` streams JSON-RPC-lite notifications and server requests as Server-Sent Events.
+
+`/rpc` and `/events` require both `Authorization: Bearer <sessionToken>` and the paired
+`x-cowork-mobile-device-id` header. The H3 listener keeps one trusted-device record per mobile
+device id, and desktop-side per-device permissions gate JSON-RPC methods such as turns, provider
+auth, MCP auth, backups, workspace settings, and server-request responses. Reading thread history
+(`thread/list`, `thread/read`, `thread/hydrate`, and `thread/resume`, which streams a thread's live
+content) requires the `conversations` permission; only `thread/unsubscribe` (subscription teardown)
+stays always-allowed. Thread mutations (`thread/pinned/set` and `thread/archived/set`) require both
+the `turns` and `conversations` permissions because they expose and change persisted thread state. `thread/fork` requires both `turns`
+and `conversations`: it creates persisted state and copies the source conversation history.
+Newly paired devices
+default to no `conversations` access until it is granted; devices paired before this permission
+existed are grandfathered to preserve their prior read access.
+Task reads (`task/list`, `task/read`, `task/artifact/version/compare`, and
+`task/artifact/version/preview`) also require `conversations`. Task mutations, lifecycle operations,
+task thread creation, direct task creation, and artifact writes require both `conversations` and
+`turns`. `task/artifact/read` also requires both `conversations` and `turns` because active legacy
+artifact reads can lazily materialize the immutable baseline. Sub-agent execution
+(`cowork/session/agent/spawn`, `cowork/session/agent/input/send`, `cowork/session/agent/resume`,
+and `cowork/session/agent/close`) requires both `conversations` and `turns`, because child agents run
+model turns with workspace tools; `cowork/session/agent/list`, `cowork/session/agent/inspect`, and
+`cowork/session/agent/wait` require `conversations`. The MCP config surface
+(`cowork/mcp/servers/read`, `cowork/mcp/server/upsert`,
+`cowork/mcp/server/delete`, and `cowork/mcp/server/setEnabled`) requires the workspace-settings
+permission, because reads can expose configured transport env/headers. Anything that can connect to
+a configured server also requires `turns`, because connecting starts a stdio server's configured
+command (an unsandboxed, unapproved local subprocess): `cowork/mcp/server/validate` requires
+`workspaceSettings` and `turns`, and `cowork/mcp/server/auth/setApiKey` and
+`cowork/mcp/server/auth/callback` require `mcpAuth`, `workspaceSettings`, and `turns` (successful
+credential saves may validate the server). `cowork/mcp/server/auth/authorize` requires only the
+MCP-auth permission; any other `cowork/mcp/*` method fails closed to the strictest set. Paired
+devices may only edit workspace-scoped MCP servers, whatever their permissions: `upsert`/`delete`
+with `source: "user"` (or any source other than omitted/`"workspace"`) and `setEnabled` targeting
+the user layer (`source: "user"`, or `source: "plugin"` without `pluginScope: "workspace"`) are
+refused before dispatch with a JSON-RPC `-32600` error whose `data.reason` is
+`userMcpConfigReadOnly`. Because user-scoped plugins bundle MCP servers into that same layer,
+`cowork/plugins/install` and `cowork/import/plugin` require `targetScope: "workspace"`, and
+`cowork/plugins/update`, `cowork/plugins/enable`, `cowork/plugins/disable`, and
+`cowork/plugins/delete` require `scope: "workspace"` (an omitted scope can match a user plugin, so
+it is refused too); anything else gets the same `-32600` error with `data.reason`
+`userPluginConfigReadOnly`. Plugin and MCP configuration mutations also require an authorized workspace directory.
+Before dispatch, the server checks each destination for links and for overlap with user-level
+plugin, config, or credential directories. User-layer servers start in every workspace and skip the
+`trustWorkspaceMcp` gate, so changing them stays a desktop-only action. A user-scoped (`global`)
+skill is loaded as instructions into every workspace's turns, so `cowork/skills/install` and
+`cowork/skills/installation/copy` require `targetScope: "project"` and `cowork/import/skill`
+requires `targetScope: "workspace"`; anything else is refused with `data.reason`
+`userSkillConfigReadOnly`. Enabling, disabling, deleting, or updating an installed skill is not
+refused. User (`global`) agent profiles and user-scoped memory reach every workspace too, so
+`cowork/agentProfiles/upsert` requires `profile.scope: "workspace"`, `cowork/agentProfiles/delete`
+requires `scope: "workspace"`, and `cowork/agentProfiles/copy` requires `copy.targetScope:
+"workspace"` (otherwise `data.reason` `userAgentProfileConfigReadOnly`), and `cowork/memory/upsert`
+and `cowork/memory/delete` require `scope: "workspace"` (otherwise `data.reason`
+`userMemoryReadOnly`). Workspace-scoped skill, agent profile (including
+`cowork/agentProfiles/workspaceAvailability/set`), and memory writes need an authorized workspace
+directory whose destination is not, and does not lead into, the user skills (`~/.cowork/skills`,
+`~/.agents/skills`), agent profiles, or memory database, so they are refused when the workspace is
+the home directory itself. User-layer locations are resolved from the server's Cowork home and,
+when `COWORK_HOME_OVERRIDE` or `HOME` names a different home, from that one too. The `turns` requirement and the user-layer
+refusals are deliberately stricter than the TypeScript server, which gated the whole
+`cowork/mcp/*` and plugin surfaces on `workspaceSettings` alone. The `cowork/memory/*` surface (including the
+`cowork/memory/list` and `cowork/memory/advanced/*` reads) likewise requires the
+workspace-settings permission, because memory holds long-lived private user/project content.
+`cowork/skills/improvement/*` likewise requires workspace-settings access because it reads skill
+usage state, runs local skill-file edits, and can restore skill backups.
+Routes that start a local process or run a model job also require `turns`:
+`cowork/skills/improvement/run`, `cowork/skills/improvement/restore`,
+`cowork/provider/lmstudio/local/start` (starts the local LM Studio server),
+`cowork/provider/codexAppServer/update` (replaces the managed Codex app-server binary), and
+`cowork/provider/runtime/update` (installs/replaces a Cowork-managed provider runtime binary) require
+`workspaceSettings` and `turns`; `cowork/memory/advanced/generate` and
+`cowork/memory/advanced/folder/generate` (which also read the source thread's conversation)
+require `workspaceSettings`, `conversations`, and `turns`. `cowork/runtime/libreoffice/check` stays
+always-allowed, but with a `smoke` flag other than omitted/`null`/`false` (a headless conversion
+run) it requires `turns`. Persisted session state is gated like threads:
+`cowork/session/harnessContext/get` requires `conversations`, and `cowork/session/delete`,
+`cowork/session/title/set`, and `cowork/session/harnessContext/set` require `conversations` and
+`turns`. External conversation import reads transcripts outside the workspace, so
+`cowork/conversationImport/sources/list`, `cowork/conversationImport/preview`, and
+`cowork/conversationImport/workspaceMappings/validate` require `workspaceSettings` and
+`conversations`; `cowork/conversationImport/import` (and any other `cowork/conversationImport/*`
+method) requires `workspaceSettings`, `conversations`, and `turns`, and the import itself is then
+refused with `data.reason` `conversationImportDesktopOnly`, because it persists root threads and
+can register arbitrary existing host directories as workspaces. These grants are deliberately
+stricter than the TypeScript server, which always allowed `cowork/session/harnessContext/get` and
+the LibreOffice check and gated the rest on `workspaceSettings` alone.
+`cowork/plugins/install/preview` and `cowork/skills/install/preview` also require the
+workspace-settings permission, because they materialize an attacker-selectable local or GitHub
+source (only the passive plugin/skill catalog/list/detail reads stay always-allowed). The workspace
+document surfaces `cowork/workspace/document/*` (which read and atomically mutate Canvas files
+under the server-owned workspace root), `cowork/workspace/presentation/preview` (which renders an
+exported PowerPoint deck under that workspace root), and `cowork/workspace/spreadsheet/*` (which read bounded CSV/XLSX content from a
+caller-selected `cwd` that is not confined to the active workspace) require the workspace-settings
+permission. `cowork/session/state/read` (workspace/session config, provider options,
+userName/userProfile) also requires the workspace-settings permission, and
+`cowork/workspace/bootstrap` requires both the workspace-settings and conversations permissions
+because it returns that control state plus thread summaries. None of these are always-allowed
+defaults.
+
+The JSON-RPC handshake (`initialize`, then `initialized`) is still required before calling
+`thread/*`, `turn/*`, or `cowork/*`.
+
 ## Protocol negotiation
 
 Cowork negotiates JSON-RPC only. When multiple subprotocols are offered, the server selects `cowork.jsonrpc.v1` if present and rejects any unsupported subprotocol list that does not include it. The `?protocol=` query parameter and server-side protocol default override have been removed.
@@ -188,7 +301,24 @@ must remain disabled after that fallback.
 - `turn/interrupt`
 - `command/list`
 - `command/execute`
+- `task/create`
+- `task/list`
+- `task/read`
+- `task/questions/resolve`
+- `task/artifact/read`
+- `task/artifact/version/compare`
+- `task/artifact/version/preview`
+- `task/artifact/revision/start`
 - `cowork/workspace/bootstrap`
+- `cowork/workspace/document/open`
+- `cowork/workspace/document/revision`
+- `cowork/workspace/document/save`
+- `cowork/workspace/document/saveAs`
+- `cowork/workspace/document/close`
+- `cowork/workspace/spreadsheet/workbook`
+- `cowork/workspace/spreadsheet/version`
+- `cowork/workspace/spreadsheet/patch`
+- `cowork/workspace/presentation/preview`
 
 `thread/start` accepts optional `clientThreadId`. Clients that create local draft threads should pass a stable draft id so reconnect retries return the already-created live thread instead of creating a duplicate. `turn/start` and `turn/steer` also accept an optional `clientMessageId` string so JSON-RPC clients can correlate optimistic user UI state with the projected user message items. For `turn/start`, the key is idempotent within a thread: retrying the exact request returns the original turn with `replayed: true` on the `turn/start` result (never on the `turn/started` notification), including after a WebSocket reconnect or server restart, instead of appending another user message or starting another model run. The server retains the accepted key and payload fingerprint for the full retained thread journal horizon; reusing a key with different text, attachments, references, or `tools` mode is rejected.
 
@@ -406,6 +536,9 @@ Currently implemented `cowork/*` methods include:
   - `cowork/skills/installation/update`
   - `cowork/skills/installation/copy`
   - `cowork/skills/installation/checkUpdate`
+  - `cowork/skills/improvement/status`
+  - `cowork/skills/improvement/run`
+  - `cowork/skills/improvement/restore`
 - plugin controls
   - `cowork/plugins/catalog/read`
   - `cowork/plugins/read`
@@ -421,6 +554,14 @@ Currently implemented `cowork/*` methods include:
   - `cowork/marketplaces/detail`
   - `cowork/marketplaces/add`
   - `cowork/marketplaces/remove`
+- import controls (import plugins/skills already on disk from Claude Code `~/.claude` and Codex `~/.codex`)
+  - `cowork/import/list`
+  - `cowork/import/plugin`
+  - `cowork/import/skill`
+  - `cowork/conversationImport/sources/list`
+  - `cowork/conversationImport/preview`
+  - `cowork/conversationImport/workspaceMappings/validate`
+  - `cowork/conversationImport/import`
 - memory controls (legacy SQLite hot-cache memory)
   - `cowork/memory/list`
   - `cowork/memory/upsert` — params `{ cwd?, scope, id?, content, mode? }`, where
@@ -448,6 +589,41 @@ Currently implemented `cowork/*` methods include:
     explicit-folder delete route.
   - `cowork/memory/advanced/folder/generate` — params `{ cwd?, folder, threadId }`; administrative
     explicit-folder history-generation route.
+- skill improvement controls (beta; uses recent skill usage to update eligible local skills and
+  keeps restore backups before edits). Each result returns a `skill_improvement_status` event with
+  `{ enabled, model?, scope, excludedSkills, busy, blockReason, pendingJobs, runHistory, backups, skills }`.
+  `skills[]` reports eligibility/inclusion per installed skill; `pendingJobs[]` reports debounced
+  usage-driven jobs; `backups[]` are restorable pre-change copies. The `user` scope covers writable
+  user-installed skills; the `all` scope adds marketplace/plugin skills (improved in place after the
+  original is backed up) and bundled built-in skills (improved via a backed-up shadow copy under the
+  global skills directory). After background scheduler runs finish, the server also pushes a fresh
+  `skill_improvement_status` event to subscribed clients as a `cowork/control/event` notification.
+  - `cowork/skills/improvement/status` — params `{ cwd? }`; reads queue, history, backup, and
+    eligibility state.
+  - `cowork/skills/improvement/run` — params `{ cwd?, skillName? }`; with `skillName`, runs that
+    skill's queued job now (a skill with no recorded usage evidence records a `skipped` history
+    entry instead of running without evidence); without `skillName`, drains every queued job in
+    order. Busy-session and cross-process gates still apply; gated manual runs record a `skipped`
+    history entry and stay queued. Project-scope skills queue per workspace (the request `cwd`
+    selects among same-named jobs), and usage recorded while a run is in flight stays queued for
+    the next debounce window.
+  - `cowork/skills/improvement/restore` — params `{ cwd?, skillName }`; restores the pre-improvement
+    original for that skill (or deletes the shadow copy for built-ins) and removes the backup
+    record. Fails with a JSON-RPC error while a session is running or when no backup exists.
+  - Failed improvement runs roll back that run's changes from a pre-run snapshot, so earlier
+    improvements and manual edits survive; the `Restore` action always returns to the state before
+    the first improvement. Serialized turn transcripts for queued jobs are stored under
+    `~/.cowork/skill-improvement/` until the job runs; plugin updates overwrite in-place
+    improvements (the backup still restores the pre-improvement original).
+- advanced workspace backup controls (registered by default, active only when `backupsEnabled` is true)
+  - `cowork/backups/workspace/read`
+  - `cowork/backups/workspace/delta/read`
+  - `cowork/backups/workspace/checkpoint` (only for a `targetSessionId` that already has a backup
+    recorded for `cwd`; otherwise it fails with `Unknown workspace backup: <id>` and initializes
+    nothing)
+  - `cowork/backups/workspace/restore`
+  - `cowork/backups/workspace/deleteCheckpoint`
+  - `cowork/backups/workspace/deleteEntry`
 
 The desktop JSON-RPC path now uses this namespace so one workspace connection can drive:
 
@@ -490,6 +666,23 @@ Marketplace registry controls let a client configure additional marketplaces bey
 - `cowork/marketplaces/detail` — params `{ cwd?, id: string }`. Returns `{ event }` where `event.type` is `marketplace_detail` (see [marketplace_detail](#marketplace_detail)): everything the marketplace includes — its plugins, standalone skills, and connectors (MCP servers) from installed plugins — annotated with local installed/enabled state. An unknown id or a manifest fetch failure returns a standard error with the underlying message.
 - `cowork/marketplaces/add` — params `{ cwd?, sourceInput: string }`. `sourceInput` accepts owner/repo shorthand, `https://github.com/owner/repo`, or `https://github.com/owner/repo/tree/<ref>` (ref defaults to `main`). The server validates the source by fetching and parsing its manifest before persisting; on failure the request returns a standard error with the underlying fetch/parse message (duplicates — including the built-in marketplace — are rejected). On success the result returns the updated `marketplaces_list` event and the server refreshes the remote-inclusive plugin and skill catalogs so marketplace rows update immediately.
 - `cowork/marketplaces/remove` — params `{ cwd?, id: string }`. Removes a configured marketplace by id. Removing the built-in marketplace or an unknown id returns an error. On success the result returns the updated `marketplaces_list` event and the same catalog refreshes as `cowork/marketplaces/add`.
+
+The import controls let a client browse and copy plugins/skills that already exist on disk from other agent tools:
+
+- `cowork/import/list` — params `{ cwd?, source: "claude" | "codex", kind: "plugin" | "skill" }`. Returns an `import_list` event `{ source, kind, homeExists, items }`. Each `ImportableItem` has `{ kind, source, id, displayName, description, version?, sourcePath, alreadyInstalledGlobal, alreadyInstalledWorkspace, diagnostics, conversionRequired? }`. A non-empty `diagnostics` array means the item is surfaced but not importable. `conversionRequired` marks Claude `.claude-plugin` bundles that are converted on import. Discovery scans only `~/.claude/plugins/{cache,marketplaces}` + `~/.codex/plugins/cache` for plugin manifests, and `~/.{claude,codex}/skills` for `SKILL.md` bundles.
+- `cowork/import/plugin` — params `{ cwd?, source, sourcePath, conversionRequired, targetScope: "workspace" | "user" }`. Copies the plugin into the target scope (Claude bundles are converted first), reusing the standard install pipeline. Emits the same events as `cowork/plugins/install` (`plugins_catalog`, `plugin_detail`, `skills_catalog`, …).
+- `cowork/import/skill` — params `{ cwd?, source, sourcePath, targetScope: "workspace" | "user" }`. Copies a standalone `SKILL.md` bundle into the target scope (mapped to `global`/`project`) and emits `skills_catalog`.
+
+Conversation import controls let a client import historical chats as real Cowork threads while avoiding unsafe provider continuation reuse:
+
+- `cowork/conversationImport/sources/list` — params `{ sources?: Array<{ source: "codex" | "claude-code" | "cowork", path?: string }>, includeCodex?, includeClaudeCode?, includeCowork?, explicitPaths? }`. Omitting `sources` scans the default Codex and Claude Code homes. Codex discovery reads `~/.codex/state_5.sqlite`, `~/.codex/sessions`, and `~/.codex/archived_sessions` (never Cowork-owned `~/.cowork/auth/codex-cli` caches); Claude Code discovery reads `~/.claude/projects`; Cowork requires an explicit alternate `.cowork` directory or `sessions.db` path and rejects the current live Cowork DB. Returns `{ sources }`, where each source has `{ source, id, path, available, conversationCount?, warning? }`.
+- `cowork/conversationImport/preview` — params `{ sources?, includeCodex?, includeClaudeCode?, includeCowork?, explicitPaths?, limit?, includeArchived? }`. Returns `{ conversations }`. The limit applies across all selected sources, preferring unimported conversations; already-imported conversations fill any remaining slots. Each preview item has `{ source, sourceId, sourcePath, fingerprint, title, cwd, createdAt, updatedAt, originalProvider, originalModel, messageCount, toolCount, warnings, mapping, alreadyImportedThreadId }`. `mapping` is `{ status: "matched", workspaceId, workspacePath }`, `{ status: "create", workspacePath, name }`, or `{ status: "missing", originalPath, reason }`.
+- `cowork/conversationImport/workspaceMappings/validate` — params `{ mappings: Record<string, WorkspaceMappingInput> }`. Returns `{ valid, mappings, errors }` so clients can block import until every missing conversation fingerprint has a usable existing/fallback workspace or an existing path to create.
+- `cowork/conversationImport/import` — params `{ sources?, includeCodex?, includeClaudeCode?, includeCowork?, explicitPaths?, selected, mappings?, provider?, model?, defaultProvider?, defaultModel?, mode?: "skip-existing", includeArchived? }`, where `selected` is an array of `{ source, fingerprint }`. `mappings` is keyed by `fingerprint` or `${source}:${fingerprint}` and accepts `{ kind: "existing" | "fallback", workspaceId }` or `{ kind: "create", path, name? }`. Returns `{ imported, skipped, failed, createdWorkspaces }`; duplicate imports are reported in `skipped` with `reason: "already_imported"`. A `create` mapping (explicit or derived from a conversation's original `cwd`) must name an existing directory (nothing is created), and a directory inside the Cowork data root (`~/.cowork`, other than inside the managed one-off chat and worktree roots) is refused for that conversation, which is reported in `failed`.
+
+Imported conversations are persisted in `~/.cowork/sessions.db` with normal `sessions`, `session_state`, and `session_snapshots` rows plus an idempotency record keyed by `(source, fingerprint)`. The snapshot feed stores the reconstructed visible replay, including user/assistant messages and display-only tool cards. `session_state.provider_state_json` is always `NULL`, and model-facing history contains only a sanitized `<past_conversation>` summary; raw tool-call IDs, provider response/thread IDs, thinking signatures, encrypted reasoning, and hidden chain-of-thought are intentionally omitted. If import creates a new project workspace, the server emits `workspace/listChanged`.
+
+- opt-in workspace backups
 
 Agent profile controls let clients manage user-created subagent profiles without expanding the built-in child-agent role enum:
 
@@ -542,6 +735,22 @@ The optional `provider` and `model` fields in `cowork/session/defaults/apply` mu
 
 `cowork/session/file/upload` writes a file into the workspace uploads directory and returns a `file_uploaded` session event envelope. JSON-RPC clients can then reference that saved file from `turn/start` or `turn/steer` with an `uploadedFile` input part when the file is too large to send inline.
 
+`cowork/workspace/document/open` starts a Canvas persistence session for `{ path, documentId, generation, maxBytes? }`. Canvas methods do not accept `cwd`; the server binds the session to its own canonical workspace root, resolves the path inside that root, returns bounded UTF-8 content plus `{ modifiedAtMs, changeTimeMs, size, fingerprint }`, and permanently binds that `documentId`/`generation` pair to the resolved path. Clients must ignore a response whose generation is no longer current and should close stale successful sessions.
+
+`cowork/workspace/document/revision` reads the current on-disk revision for an open `{ documentId, generation }` session. `cowork/workspace/document/save` accepts `{ documentId, generation, editRevision, content }` without a mutable path: saves are serialized by session and resolved path, stale lower edit revisions return `status: "superseded"`, and commits run under a cross-process conditional transaction lock with canonical containment and fingerprint checks immediately before temporary-file creation and atomic replacement. A changed on-disk fingerprint returns `{ ok: false, error: { kind: "conflict", ... }, currentRevision? }` without overwriting either version. Successful writes return the revision fingerprint derived from the exact temporary-file inode committed, not a later pathname read.
+
+`cowork/workspace/document/saveAs` adds a destination `path`, revalidates its canonical parent before staging and commit, creates the new file atomically without replacing an existing destination, and rebinds the session to the returned path only after success. `cowork/workspace/document/close` waits behind pending session operations before retiring the session. Read, containment, write, and conflict failures are structured results so clients can preserve local content and offer Retry, Save As, or reload-from-disk recovery.
+
+`cowork/workspace/spreadsheet/workbook` reads a CSV or `.xlsx` file from the active workspace and returns a full workbook snapshot for spreadsheet editors such as the desktop Univer canvas. The result includes all sheets, sparse cells, formulas, styles, merged ranges, column widths, table metadata, chart metadata, the active sheet, and warnings. This is a read-only harness boundary: clients receive editor-ready data without parsing spreadsheet bytes, and `.xlsx` objects that the OSS editor cannot render fully (for example native Excel charts) remain preserved in the original file.
+
+`cowork/workspace/spreadsheet/version` returns a lightweight file-version fingerprint for a CSV or `.xlsx` file in the active workspace. Desktop spreadsheet canvases use this to auto-refresh when the source workbook changes on disk, including updates made by an agent, without reparsing the full workbook on every poll.
+
+`cowork/workspace/spreadsheet/patch` applies a bounded batch of spreadsheet mutations generated by an embedded editor. Each operation is one of `{ type: "cell", sheetName?, address, rawInput }`, `{ type: "format", sheetName?, range, style }`, `{ type: "merge", sheetName?, range, merged }`, or `{ type: "columnWidth", sheetName?, col, widthPx }`; `columnWidth.widthPx` is either a positive pixel width or `null` to clear a custom width. Empty batches are accepted as no-ops and non-empty batches are capped at 50,000 operations. Clients may pass `expectedFileVersion` from `cowork/workspace/spreadsheet/workbook` or `cowork/workspace/spreadsheet/version`; when present, the server rejects the patch if the on-disk fingerprint changed before writing. The server executes all operations as one atomic read-modify-write, stops on the first structured failure, and never rewrites the whole `.xlsx` package through a lossy writer. The result is `{ "ok": true }` or `{ "ok": false, "error": { "kind", "message" } }` (`kind` ∈ `unsupported_format | not_found | outside_workspace | parse_error | write_error`). Paths are resolved under the workspace root, symlink escapes return `outside_workspace`, and remote trusted devices require the `workspaceSettings` permission.
+
+XLSX column widths use one stable seven-pixel maximum-digit-width baseline for the canvas reader and writer. Non-null pixel widths are rounded to whole pixels, encoded as OOXML outer widths in 1/256 units, and limited to 1,785 pixels (255 width units); oversized requests fail without changing the file. Snapshot pixel widths do not depend on previously opened workbooks or a parser's font-width guess. Native spreadsheet applications may display different physical widths with other fonts, DPI, or scaling settings.
+
+`cowork/workspace/presentation/preview` resolves an exported PowerPoint deck (`.pptx` or `.ppt`) inside the server-owned workspace boundary. Previewing never executes workspace JavaScript or reads guessed PNG caches. The server renders an immutable snapshot through the verified managed LibreOffice launcher and Poppler, with a 25-second overall deadline, bounded output, and an isolated temporary job directory. Successful results are `{ ok: true, dependencies, path, slides, version, renderingMode?, warnings? }`, where `path` is the canonical source path, `dependencies` contains that deck, and `version.fingerprint` is the SHA-256 of the exact source bytes. New servers always provide `renderingMode` (`rendered` or `text`) and `warnings`; clients must visibly identify `text` results as text-only previews that omit images, charts, layout, and styling. If native rendering is unavailable or fails, `.pptx` decks can return a complete text-only slide set with an explanation; partial native slide sets are never reported as successful renders. Legacy `.ppt` decks require the native renderer. JavaScript slide sources must be exported before previewing. Previews are limited to 100 MiB source files, 200 slides, 4 MiB per rendered PNG, and 16 MiB of rendered image data in total.
+
 `cowork/workspace/fileChanged` is a generic invalidation notification emitted for monitored external and agent changes plus successful Canvas, spreadsheet, and web filesystem mutations. Params are `{ cwd, kind: "changed", path, version }` for a changed file or directory and `{ cwd, kind: "deleted", path, version: null }` for a deleted path. Clients should invalidate resources whose requested, canonical, alias, or declared dependency path matches `path`; receiving the same version again is a no-op. A paired mobile (H3) device receives it only after its `initialize`/`initialized` handshake and only with the `workspaceSettings` permission, because it carries workspace file paths.
 
 `cowork/session/agent/wait` is compact by default: the `agent_wait_result` event returns child summaries, `readyAgentIds`, and `erroredAgentIds`. Clients may set `includeFinalMessage: true` and/or `includeReport: true`; when either flag is set, the wait result includes an `inspections` array for the returned child summaries, including children that remain running when a wait times out. `includeFinalMessage` adds each child's full latest assistant text. `includeReport` adds parsed `<agent_report>` data plus report status fields (`reportRequired`, `reportFound`, `reportValid`, `reportBlockCount`, and `reportDiagnostic`).
@@ -572,6 +781,109 @@ OpenAI native connectors are workspace-scoped ChatGPT apps owned by `codex app-s
 
 Cowork no longer injects a direct streamable HTTP MCP server at the ChatGPT Codex apps endpoint. Connector execution, connector discovery, and app enablement are delegated to `codex app-server`.
 
+### Task mode JSON-RPC methods
+
+> **Feature flag.** The entire durable Tasks surface — every `task/*` method below and the model's
+> `createTask` tool — is gated behind the `tasks` feature flag, which defaults **off**. When disabled,
+> `task/*` methods are not registered and the router returns `methodNotFound` (`-32601`), and `createTask`
+> is absent from the tool set. Enable it in development via the `COWORK_ENABLE_TASKS=1` env var (the
+> desktop app passes this to its sidecar server when the dev-only `tasks` flag is toggled on). Packaged
+> production builds ignore locally flipped flag overrides and resolve every flag to its build-time
+> default, so a flag flipped in development never leaks into a production build.
+
+Task mode is an explicit, project-scoped work mode alongside standard chat. Creating a task creates a dedicated root session, but task-owned sessions are omitted from `thread/list` and workspace chat bootstrap results. Clients discover and open them through `task/*`; they may still use `thread/read`, `thread/resume`, and `turn/*` after obtaining a task thread's `sessionId` from the task record. Task-owned sessions must be preserved by clients outside ordinary chat-list reconciliation. Once a task reaches `completed`, `failed`, or `cancelled`, its task threads reject `turn/start` and `turn/steer` with `task_locked` until an explicit lifecycle operation (`task/reopen` or `task/retry`) moves it back into active work. That terminal rejection is server-authoritative and returned as a JSON-RPC error with code `-32600` plus `error.data: { "category": "task_locked", "source": "session", "lockKind": "terminal_task_thread", "taskId": string, "taskStatus": "completed" | "cancelled" | "failed" }`; clients should render the task read-only and offer only the matching lifecycle action. The model can create the same object with its one-shot `createTask` tool after collecting a complete brief. Successful chat promotion links the source session, locks that source chat until the task reaches `completed`, `failed`, or `cancelled`, and emits `task/created` so clients can switch to the task workspace. Active source-chat lock rejections use `error.data: { "category": "task_locked", "source": "session", "lockKind": "active_source_chat", "taskId": string, "taskStatus": TaskStatus, "taskTitle": string }`; clients should navigate to/open the active task instead of offering terminal Reopen/Retry actions.
+
+Task terminalization is visible only after the coordinator has closed new write admissions and the
+affected task-owned turns have settled. While that quiesce is pending, task-thread and source-chat
+write attempts fail closed with the same structured `task_locked` data rather than racing against
+the eventual terminal `task/updated` notification. A `turn/steer` request that was already accepted
+for an active turn can still be dropped asynchronously if a task lock closes before the steer is
+actually committed; in that case the request result stays accepted, but the conversation feed emits
+one projected `error` item with `code: "task_locked"`, the original `clientMessageId`, the stable
+`steerRequestId`, and the structured `data` described above. No
+queued user message, referenced plugin context, history append, or provider continuation is committed
+for that dropped steer batch.
+
+Task RPCs are authorized in the harness/server. Read-only task methods require the same
+conversation-history permission as `thread/list` and `thread/read`; mutating task methods require
+both conversation access and turn-start access. An omitted `cwd` resolves to the canonical active
+workspace, and a provided `cwd` must resolve to that same canonical active workspace or, in desktop
+relay mode, an exact desktop-persisted workspace path. In all cases, the resolved task workspace
+must have `workspaceKind` `project`. `oneOffChat` workspaces enter Task mode only through the
+ordinary chat-to-task promotion flow, which links and locks the source chat. Task RPCs reject
+outside directories, project-local chat aliases, symlink aliases, drive-relative inputs, and task or
+artifact IDs whose stored workspace does not match the authorized request context. Workspace-kind
+classification canonicalizes the configured home, global one-off chat root, and requested workspace
+path before applying the `~/.cowork/chats` rule, so filesystem aliases such as symlinked homes do
+not turn hidden one-off chat directories into generic project workspaces. Legacy desktop records
+whose `project` kind was defaulted from an omitted `workspaceKind` are still classified by path;
+only an explicitly persisted `workspaceKind: "project"` preserves an intentional promoted project
+under the one-off chat root.
+
+Every mutation after creation carries `expectedRevision`. A stale revision fails with a structured conflict containing the current task revision so clients can reload rather than overwrite concurrent work.
+
+Requests:
+
+- `task/create` — params `{ cwd?, idempotencyKey, title, objective, context, requirements, workItems, decisions?, reviewRequired?, reviewRounds?, provider?, model? }`; creates a validated full plan directly in `working` state and returns `{ task, thread }`. `reviewRounds` is the required minimum, accepts integers from 0–10, and defaults to 3. `requirements` must include an `acceptance_criterion`; work-item keys must be unique, dependencies must be acyclic, and at least one work item must declare an expected output. `cwd` must resolve to an authorized project workspace, and the request awaits startup readiness before creating anything — call `cowork/creation/preflight` with `kind: "task"` first to surface both as fixable preconditions.
+- `task/list` — params `{ cwd? }`; result `{ tasks, total }`
+- `task/read` — params `{ cwd?, taskId }`; result `{ task }`
+- `task/updateBrief` — params `{ cwd?, taskId, expectedRevision, title?, objective?, requirements? }`; result `{ task }`
+- `task/updateGraph` — params `{ cwd?, taskId, expectedRevision, workItems }`; reconciles the validated dependency graph by stable work-item IDs and returns `{ task }`; this is a trusted user/admin graph edit with no task-thread identity, so explicit `status` fields are accepted as operator overrides, compatible updates preserve ownership, evidence, artifact links, thread links, and active artifact revision rows, terminal statuses (`blocked`, `done`, `abandoned`) clear active work-item claims, status overrides do not complete the task or bypass the separate completion/review gates, and removing or rekeying active revision work rejects atomically
+- `task/workItem/claim` — params `{ cwd?, taskId, expectedRevision, workItemId, taskThreadId }`; atomically claims one work item for one task thread
+- `task/workItem/mark` — params `{ cwd?, taskId, expectedRevision, workItemId, status, completionEvidence? }`; result `{ task }`
+- `task/decision/record` — params `{ cwd?, taskId, expectedRevision, question, resolution, source?, scope?, confidence?, supersedes? }`; result `{ task }`
+- `task/questions/resolve` — params `{ cwd?, taskId, expectedRevision, answers }`, where `answers` contains 1–3 `{ questionId, optionId }` or `{ questionId, text }` entries; records the answers atomically and returns `{ task, resumeStatus }`, with `resumeStatus` equal to `queued`, `steered`, `not_needed`, or `failed`
+- `task/blocker/report` — params `{ cwd?, taskId, expectedRevision, description, blocking, workItemId? }`; result `{ task }`
+- `task/blocker/resolve` — params `{ cwd?, taskId, expectedRevision, blockerId }`; result `{ task }`
+- `task/artifact/register` — params `{ cwd?, taskId, expectedRevision, path, title, kind, artifactId?, baseVersionId?, changeSummary?, workItemId?, provenance? }`; captures immutable bytes from a workspace-contained path as a new logical artifact or version and returns `{ task }`; completed, cancelled, and failed tasks reject registration
+- `task/artifact/read` — params `{ cwd?, taskId, artifactId }`; lazily captures a baseline for legacy artifacts when necessary and returns `{ detail }`; requires both `conversations` and `turns`; completed, cancelled, and failed tasks remain readable but do not create new baselines
+- `task/artifact/version/capture` — params `{ cwd?, taskId, artifactId, expectedRevision, changeSummary? }`; explicitly captures externally edited live bytes and returns `{ task, detail }`; completed, cancelled, and failed tasks reject capture
+- `task/artifact/version/compare` — params `{ cwd?, taskId, artifactId, baseVersionId, targetVersionId }`; returns `{ comparison }` with bounded text, DOCX, PPTX, XLSX, or binary changes
+- `task/artifact/version/preview` — params `{ cwd?, taskId, artifactId, versionId }`; returns `{ versionId, preview }` from immutable historical bytes
+- `task/artifact/version/restore` — params `{ cwd?, taskId, artifactId, versionId, expectedRevision }`; verifies the live fingerprint, restores the selected bytes as a new draft version, and returns `{ task, detail }`; completed, cancelled, and failed tasks reject restore before file bytes change
+- `task/artifact/version/accept` — params `{ cwd?, taskId, artifactId, expectedRevision, versionId? }`; records the accepted version and returns `{ task, detail }`; completed, cancelled, and failed tasks reject accept
+- `task/artifact/revision/start` — params `{ cwd?, taskId, artifactId, baseVersionId, expectedRevision, instruction }`; creates one focused revision work item and task thread for the artifact and returns `{ task, detail, revision, thread }`; completed, cancelled, and failed tasks reject revision starts before artifact or thread state changes
+- `task/thread/create` — params `{ cwd?, taskId, expectedRevision, title, workItemId?, provider?, model? }`; result `{ task, thread }`; completed, cancelled, and failed tasks reject new thread creation until `task/reopen` or `task/retry` returns them to `working`
+- `task/proposeCompletion` — params `{ cwd?, taskId, expectedRevision, summary, caveats? }`; validates plan, evidence, live artifact files, required independent review rounds, and implemented feedback, then moves the task to `awaiting_review` when user review is required
+- `task/accept` — params `{ cwd?, taskId, expectedRevision }`; revalidates fresh independent review fingerprints against the current live delivery state when review rounds are required, bulk-accepts eligible latest artifact drafts, and completes an `awaiting_review` task
+- `task/requestChanges` — params `{ cwd?, taskId, expectedRevision, feedback }`; returns an `awaiting_review` task to working state and rejects every other lifecycle state; stale `expectedRevision` conflicts are reported before lifecycle-state validation
+- `task/cancel` — params `{ cwd?, taskId, expectedRevision, reason? }`; cancels the task and interrupts its live task threads
+- `task/reopen` — params `{ cwd?, taskId, expectedRevision, reason? }`; explicitly reopens a completed or cancelled task. If unresolved blocking questions or active blocking issues remain, the reopened task returns as `blocked` until those blockers are resolved.
+- `task/retry` — params `{ cwd?, taskId, expectedRevision }`; retries a failed task in its existing primary thread and returns `{ task, retryStatus }`, where `retryStatus` is `queued`, `steered`, or `failed`
+
+Task records contain the durable brief, requirements, task threads, dependency-aware work items, decisions, queued questions, logical artifacts, blockers, semantic activity, latest checkpoint, and `reviewRounds`. Summaries expose `pendingQuestionCount` and `blockingQuestionCount`; full records expose each question's urgency, options, default, provisional decision, answer, and resolution status. Artifact bytes are immutable, content-addressed objects under `~/.cowork/artifacts`; SQLite stores version lineage, independent review rows, provenance, and active revision ownership. The workspace path remains the live editable copy. The coordinator owns lifecycle transitions; an agent proposes changes through the task directive tool but cannot bypass revision, evidence, dependency, ownership, fingerprint, question, review, or artifact checks. Thread-scoped `update_plan` directives that carry status-bearing or otherwise mutated work items must come from a task member thread, cannot mutate, remove, or rekey work assigned or claimed by another thread, cannot remove incomplete dependencies from existing work, cannot advance dependency-gated statuses while prerequisites are incomplete, cannot mark work `done` without existing completion evidence, and reject atomically before writing activity or idempotency receipts. Artifact revision outcomes may close their revision row and update artifact/work-item state, but they advance the task only by reusing the ordinary coordinator completion gates for the exact current material. Late callbacks for closed or terminal revisions are inert snapshots, and a cancelled/failed/completed task stays terminal until `task/reopen` or `task/retry`. Plan updates are prevalidated and persisted atomically with compatible work items reconciled in place; invalid graphs or active-revision rekeys leave the brief, plan, revisions, activity, and task revision unchanged. Completed, cancelled, and failed tasks are read-only for fresh taskUpdate directives and server mutation routes; replaying an already-recorded directive idempotency key is accepted without mutation so in-flight retries remain safe. Fresh directives are serialized with lifecycle transitions, and automatic post-turn task checkpoints are skipped after terminal states unless they are part of the directive that finalized the task. `task/reopen` and `task/retry` are the only APIs that return terminal tasks to an active state; `task/reopen` may restore `blocked` when unresolved blocking input or issues still need user action. An error from the primary task thread moves an active task to `failed`; server startup also reconciles older `working` tasks whose persisted primary session already ended in an error. Retrying preserves the task brief, work graph, decisions, artifacts, and thread history.
+
+New tasks require a minimum of three independent model review rounds by default. In a task thread, the task-only `reviewTask` tool first captures the current material fingerprint from the coordinator, then spawns a fresh read-only `reviewer` agent using the configured preferred child model (or an explicitly requested model). Its briefing includes the authoritative objective, acceptance criteria, work evidence, artifacts, and prior review responses. The reviewer must inspect actual deliverables, probe for correctness and edge cases, identify shallow or placeholder work, run adversarial verification, and return `PASS`, `PARTIAL`, or `FAIL`. The tool carries the captured fingerprint through the internal `record_review` directive as `expectedMaterialFingerprint`; the coordinator rejects the review if the current material differs before the verdict is recorded, forcing a fresh reviewer pass over the changed state. Each accepted result is persisted in `task_reviews` with verdict, feedback, reviewer/provider/model provenance, round, reviewed task revision, and a deterministic material fingerprint/snapshot; task directive results include the durable review rows so task tools do not depend on the pruned activity projection. A matching `review_completed` activity row is still emitted for UI/audit display but is not the completion enforcement source. After the minimum is met, the task agent may run additional rounds when material findings, risky changes, or residual uncertainty warrant more assurance, up to a 10-round safety cap.
+
+The material review fingerprint is centralized in the coordinator policy and excludes volatile timestamps, checkpoints, and cosmetic activity. It binds completion eligibility to objective/context, active requirements and acceptance criteria, work-plan status/dependencies/evidence/expected outputs, active decisions/questions/blockers relevant to acceptance, each artifact's manifest plus current version/hash/revision state, and the current live workspace file for every registered artifact. Live artifact file evidence includes the workspace-confined canonical relative target, SHA-256, and byte size. Review recording, completion proposal, and final task acceptance all resolve artifact paths through the same workspace boundary checks and reject missing, unreadable, non-file, or symlink-escaped artifacts instead of treating old version rows as sufficient. `task/proposeCompletion` rechecks the material fingerprint before entering `awaiting_review`; `task/accept` revalidates reviewed material again before completion when independent rounds are required and returns stale reviewed tasks to `working` when possible so a fresh independent pass plus proposal can cover the new fingerprint. Legacy databases gain an empty `task_reviews` table during migration; historical `review_completed` activity is preserved for audit display but is not silently trusted as a current pass.
+
+`PARTIAL` and `FAIL` results block the next review round. The primary agent must implement and verify the findings, refresh affected artifacts, and submit the taskUpdate `address_review` directive with the review ID and concrete implementation evidence; this records the implementation response in `task_reviews` and persists `review_addressed` activity. Addressing feedback never converts the review to PASS. A new independent reviewer agent is then required for the next round. `task/proposeCompletion` rejects tasks until all configured rounds have fresh PASS rows on the exact current material fingerprint, no non-pass review feedback is unresolved, and the latest durable review for the task is a PASS for that fingerprint. Later optional FAIL/PARTIAL results block completion even after the minimum was previously met. Material task or artifact changes after a PASS invalidate the pass until the current fingerprint is reviewed again. `reviewRequired` remains the separate final user-acceptance gate; setting it to false does not disable independent review rounds. Set `reviewRounds` to `0` explicitly to disable the model review loop.
+
+Task-mode agents request durable input with the `taskUpdate` directive `request_input`; the synchronous chat `AskUserQuestion` tool is not exposed in task threads. One directive may bundle 1–3 related questions. A non-blocking question must include a reversible `defaultAction`; the coordinator records that default as a provisional agent decision and lets the current turn continue. A later user answer supersedes the provisional decision. If delivery is proposed before the user answers, remaining non-blocking questions resolve to their recorded defaults.
+
+A blocking question must use urgency `now`. Persisting it moves an active task to `blocked` and stops the model loop after the directive tool result has been saved. Partial answers remain valid, but the task stays blocked while any blocking question or explicit blocking issue remains. Resolving the final blocking question moves the task to `working` and automatically continues the primary task thread: an active turn is steered, while an idle thread receives a new visible continuation turn. Cancelling a task dismisses its pending questions; unresolved blocking questions prevent completion.
+
+If the automatic continuation fails, the answers and their decisions remain saved. The coordinator quiesces the task's live threads and transitions the task to `failed`, retaining `input_resume_failed` activity for audit. The corresponding `status_changed` activity has a JSON `detail` of `{ "kind": "input_resume_failed", "message": "..." }`. Clients can identify the current input-resume failure using `getTaskInputResumeFailure` from `src/shared/tasks.ts`: it reads only the most recent status change while the task is `failed`, so an earlier failure does not survive a retry or supersede a later unrelated failure. Retry through `task/retry` using the fresh revision; do not submit the resolved answers again. The retry continues the existing primary thread with the saved answers and authoritative task context. An immediate dispatch failure returns the fresh failed task with `resumeStatus: "failed"`; a failure after a `queued` response is delivered through `task/updated`.
+
+Artifact comparisons cap detailed changes at 10,000 while preserving aggregate counts. Unsupported or corrupt Office packages return a binary comparison or preview with explicit warnings instead of discarding either version. A live-file fingerprint conflict is returned as structured JSON-RPC error data with category `artifact_conflict`; clients must offer capture/reload rather than silently overwrite external edits.
+
+Notifications:
+
+- `cowork/workspace/fileChanged` — params `{ cwd, kind, path, version }`; invalidates versioned file resources after workspace mutations
+- `task/created` — params `{ cwd, task, sourceSessionId, takeover, workspaceDisposition }`; `workspaceDisposition` is `existing_project` or `promote_one_off`
+- `task/updated` — params `{ cwd, task }`
+- `task/activity` — params `{ cwd, taskId, activity }`
+- `task/checkpointCreated` — params `{ cwd, taskId, checkpoint }`
+
+Task notifications are fan-out filtered by workspace subscription and task read permission. A
+recipient without conversation access for that workspace receives no task existence, ID, summary,
+question, approval, artifact, thread, checkpoint, or workspace metadata through task
+notifications. A successful authorized request against a project task workspace subscribes that
+connection to task notifications for that workspace; these task subscriptions are additive and
+idempotent across multiple authorized project workspaces on the same connection, and disconnecting
+removes every membership. This is separate from `cowork/control/event`, whose workspace-control
+subscription remains scoped to the latest requested workspace and includes `agent_profiles_catalog` refreshes with `cwd`, `sessionId`, and `catalog`.
+
 ### Creation readiness
 
 Clients should call `cowork/creation/preflight` before creating a chat thread or a task. The method
@@ -590,15 +902,22 @@ For chat preflight, omitted `provider` and `model` use the server configuration 
 provider catalog, enabled model preferences, credentials, global startup state, and provider-specific
 runtime state are evaluated together.
 
+Task preflight runs the same checks as chat — a task turn executes through the same provider, model,
+and runtime — and adds no task-only check id. It differs in one place: `project_access` applies the
+same authorization `task/create` applies, so a `cwd` that is not an authorized *project* workspace
+(a one-off quick chat workspace, for example) is reported as `blocked` here instead of failing at
+`task/create`. Pass the same `provider`/`model` you intend to pass to `task/create`; omit both when
+you intend to let the server defaults apply.
+
 `ready` is true when no returned check is `blocked`. A blocked result is an expected, actionable
 product state and is returned as a successful JSON-RPC result rather than an error.
 
 `pending` is reserved for work the server finishes on its own, and never gates creation. Today the
 only pending check is `runtime_ready` while the server's startup bootstrap (Cowork runtime download
 and install, default skills, system prompt preload) is still running; its `message` names the
-current step, for example `Downloading the Cowork runtime — 62%.`. `turn/start`, `turn/steer`, and
-`command/execute` already await startup readiness before touching a session, so a
-client may start a chat during this window and the server queues the work. Clients should
+current step, for example `Downloading the Cowork runtime — 62%.`. `turn/start`, `turn/steer`,
+`command/execute`, and `task/create` already await startup readiness before touching a session, so a
+client may start a chat or a task during this window and the server queues the work. Clients should
 present pending checks as progress rather than as a failure, and re-poll until the check clears.
 
 ### Core JSON-RPC notifications currently available
@@ -626,6 +945,7 @@ present pending checks as progress rather than as a failure, and re-poll until t
 - `cowork/session/agentStatus`
 - `cowork/session/agentWaitResult`
 - `cowork/session/workflowProgress`
+- `cowork/session/backupState`
 - `cowork/agentProfiles/catalog`
 - `cowork/control/event`
 - `cowork/log`
@@ -633,6 +953,10 @@ present pending checks as progress rather than as a failure, and re-poll until t
 - `workspace/listChanged`
 - `cowork/workspace/fileChanged`
 - `error`
+- `task/created`
+- `task/updated`
+- `task/activity`
+- `task/checkpointCreated`
 
 ### Server-initiated JSON-RPC requests currently available
 
@@ -650,6 +974,9 @@ present pending checks as progress rather than as a failure, and re-poll until t
 - Resumed live streams preserve the active turn's assistant, reasoning, and tool occurrence IDs. Buffered cursorless replay and subsequent live events use their respective projection states; previous-turn answers are never used to seed a new turn.
 - `thread/unsubscribe` returns an unsubscribe status and emits `thread/closed` with `{ threadId }` after the connection is detached from a live subscription
 - `cowork/workspace/bootstrap` returns persisted and live threads for a workspace plus workspace control state; used by desktop/mobile clients on initial load
+- `cowork/workspace/spreadsheet/workbook` returns full workbook snapshots for embedded spreadsheet editors while preserving native workbook objects in the source file.
+- `cowork/workspace/spreadsheet/version` returns a cheap workbook file fingerprint so embedded editors can detect external file updates.
+- `cowork/workspace/spreadsheet/patch` batches editor value and formatting saves through the same lossless XLSX patch path.
 - Cowork persists canonical thread journal events in sqlite so reconnect / restart replay is no longer limited to an in-memory socket buffer
 
 ### Projected Conversation Contract
@@ -773,6 +1100,8 @@ Changes in `7.49`:
 - `cowork/control/event` now documents the `mcp_server_auth_result` broadcast.
 - `cowork/provider/auth/setApiKey` requires `methodId`; the undocumented `key` alias for
   `apiKey` is gone.
+- `task/create` and `task/decision/record` no longer require fields the server defaults
+  (`decisions`, `reviewRequired`, `reviewRounds`, `source`, and item-level defaults).
 - `cowork/skills/install` declares `selectedSkillNames`/`overwrite`, `cowork/session/agent/spawn`
   declares `systemPromptSuffix`, `thread/start` declares `creationKey`, and `turn/start` input
   parts declare the accepted `input_text`, `mention`, and path-only `file` variants.
@@ -848,14 +1177,20 @@ Changes in `7.39`:
 
 Changes in `7.38`:
 
+- Added `task/retry` to resume a failed task in its existing primary thread without discarding completed work or artifacts.
+- Primary task-thread errors now transition active tasks to `failed`, and persisted errored runs are reconciled on server startup so clients can offer retry.
 
 Changes in `7.37`:
 
 - Added the one-shot `createTask` model tool and bundled `/task` skill for chat-to-task promotion with a complete initial plan.
 - Added `command/list` and `command/execute` so thin clients invoke slash commands through the harness.
+- Added `task/created` takeover notifications, source-chat locking, and promotion of one-off chat workspaces into persistent projects.
 
 Changes in `7.36`:
 
+- Added explicit project Task mode with `task/*` lifecycle, brief, work-graph, decision, blocker, artifact, review, and task-thread controls.
+- Task-owned sessions are intentionally excluded from ordinary chat listings and workspace bootstrap thread lists. Standard chats are not auto-promoted or wrapped in task state.
+- Added semantic task notifications and coordinator checkpoints so clients can resume long-running work without replaying chat history.
 
 Changes in `7.35`:
 
@@ -886,6 +1221,9 @@ Changes in `7.32`:
 
 Changes in `7.31`:
 
+- Workspace/session backups now default to disabled and are treated as advanced opt-in APIs.
+- `cowork/backups/workspace/*` methods remain registered for compatibility, but return a `backup_error` when `backupsEnabled` is false instead of initializing backup state or scanning backup directories.
+- Automatic post-turn checkpoints are skipped unless backups are enabled. Git workspaces should use git-native checkpointing (`git diff`, `git stash`, `git worktree`) by default.
 
 Changes in `7.28`:
 

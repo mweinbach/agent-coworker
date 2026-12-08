@@ -1,4 +1,7 @@
-//! Read-only spreadsheet preview renderer powered by `rune_kit::Table`.
+//! Interactive spreadsheet preview renderer powered by `rune_kit::Table`.
+
+#[path = "sheet_editor.rs"]
+pub(super) mod editor;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -235,7 +238,7 @@ fn sheet_row_id(_s: &AppState, i: usize) -> Cow<'_, str> {
     Cow::Owned(format!("r{i}"))
 }
 
-/// Renders the read-only spreadsheet preview body inside `inline-file-preview`.
+/// Renders the spreadsheet preview body inside `inline-file-preview`.
 pub fn render_spreadsheet_preview(
     s: &AppState,
     preview: &FilePreviewState,
@@ -258,9 +261,24 @@ pub fn render_spreadsheet_preview(
     };
     let raw_csv_rev = raw_csv_cache.as_ref().map(|entry| entry.rev);
     let version = spreadsheet_memo_version(s, preview, data, active_idx, raw_csv_rev, t);
-    memo("spreadsheet-preview-root", version, || {
+    let grid = memo("spreadsheet-preview-root", version, || {
         render_spreadsheet_preview_inner(s, preview, data, active_idx, raw_csv_cache, k, t)
-    })
+    });
+    if !s.preview_ui.raw_csv_mode
+        && let Some(bar) = editor::toolbar(s, preview, data, k, t)
+    {
+        col()
+            .w_full()
+            .h_full()
+            .min_h(0.)
+            .grow(1.)
+            .shrink()
+            .child(bar)
+            .child(base::hairline(t))
+            .child(grid)
+    } else {
+        grid
+    }
 }
 
 fn render_spreadsheet_preview_inner(
@@ -329,6 +347,9 @@ fn render_spreadsheet_preview_inner(
                 .label("CSV view mode")
                 .fit()
                 .on_pick(|s: &mut AppState, idx, tx| {
+                    if !editor::can_change_selection(s) {
+                        return;
+                    }
                     s.preview_ui.raw_csv_mode = idx == 1;
                     tx.settle();
                 }),
@@ -457,7 +478,7 @@ fn render_spreadsheet_preview_inner(
                     .font(t.body)
                     .color(t.text_muted),
             ),
-        Some(sheet) => render_sheet_table(s, active_idx, sheet, k),
+        Some(sheet) => render_sheet_table(s, active_idx, sheet, k, t),
     };
 
     root = root.child(main_area);
@@ -482,7 +503,9 @@ fn render_spreadsheet_preview_inner(
             }
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut AppState| {
-                s.preview_ui.select_sheet(idx);
+                if editor::can_change_selection(s) {
+                    s.preview_ui.select_sheet(idx);
+                }
             })
             .build(k);
             tabs_row = tabs_row.child(el().key(format!("sheet-tab-{idx}")).child(btn));
@@ -506,7 +529,13 @@ fn render_spreadsheet_preview_inner(
     root
 }
 
-fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetData, k: &Kit) -> El {
+fn render_sheet_table(
+    s: &AppState,
+    sheet_idx: usize,
+    sheet: &SpreadsheetSheetData,
+    k: &Kit,
+    t: &ThemeTokens,
+) -> El {
     let mut style = TableStyle::from_kit(k);
     style.row_height = 30.0;
     style.header_height = 32.0;
@@ -592,7 +621,14 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
         table = table.column(col_def);
     }
 
-    table = table.cell(|s: &AppState, row_idx, col_id| {
+    let (highlight, hover, color, ui, code) = (
+        t.accent_soft,
+        t.glass_hover,
+        t.text_base,
+        t.ui_small,
+        t.code,
+    );
+    table = table.cell(move |s: &AppState, row_idx, col_id| {
         let Some(sheet) = active_sheet_on_app(s) else {
             return Cell::text("");
         };
@@ -610,19 +646,47 @@ fn render_sheet_table(s: &AppState, sheet_idx: usize, sheet: &SpreadsheetSheetDa
             .and_then(|r| r.get(col_idx))
             .map(String::as_str)
             .unwrap_or("");
-        if val.is_empty() {
-            return Cell::text("");
+        let numeric = sheet.col_alignments.get(col_idx) == Some(&SpreadsheetCellAlign::Right)
+            && looks_numeric_text(val);
+        let mut cell = row()
+            .w_full()
+            .h_full()
+            .center_y()
+            // Rune can deliver modifier-up and mouse-up in the same frame.
+            // Remember Shift as it was when the gesture began.
+            .on_drag(|s: &mut AppState, drag, _| {
+                if drag.phase == rune::Phase::Down
+                    && let Some(e) = &mut s.preview_ui.sheet_editor
+                {
+                    e.shift_pressed = drag.press_mods().shift;
+                }
+            })
+            .on_press_tx(move |s: &mut AppState, tx| {
+                editor::select(s, row_idx, col_idx, tx.mods().shift);
+                tx.settle();
+            });
+        if numeric {
+            cell = cell.justify_end();
         }
-        let align = sheet
-            .col_alignments
-            .get(col_idx)
-            .copied()
-            .unwrap_or_default();
-        if align == SpreadsheetCellAlign::Right && looks_numeric_text(val) {
-            Cell::text(val).mono()
+        if s.preview_ui
+            .sheet_editor
+            .as_ref()
+            .is_some_and(|e| e.contains(row_idx, col_idx))
+        {
+            cell = cell.fill(highlight);
         } else {
-            Cell::text(val)
+            cell = cell.hover_fill(hover);
         }
+        if !val.is_empty() {
+            cell = cell.child(
+                text(val.to_owned())
+                    .font(if numeric { code } else { ui })
+                    .color(color)
+                    .truncate()
+                    .help(val.to_owned()),
+            );
+        }
+        Cell::el(cell)
     });
 
     col()

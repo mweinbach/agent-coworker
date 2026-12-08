@@ -196,6 +196,9 @@ impl ActiveReplSession {
             host: "127.0.0.1".to_owned(),
             port: opts.port,
             yolo: opts.yolo,
+            mobile_h3: false,
+            mobile_h3_host: "127.0.0.1".to_owned(),
+            mobile_h3_port: 0,
             homedir: Some(homedir.clone()),
             built_in_dir: opts.built_in_dir.clone(),
             env: opts.env.clone(),
@@ -1533,6 +1536,19 @@ impl ActiveReplSession {
                             writeln!(out, "[error] {}", sanitize(message))?;
                             out.flush()?;
                         }
+                        "task/created" => {
+                            let Some((task_thread_id, title)) =
+                                task_takeover_thread(&params, &self.thread_id)
+                            else {
+                                continue;
+                            };
+                            if in_reasoning || in_agent_text {
+                                writeln!(out)?;
+                                in_reasoning = false;
+                                in_agent_text = false;
+                            }
+                            self.open_task_thread(&task_thread_id, &title, out).await?;
+                        }
                         "turn/completed" => {
                             let completed_tid = params
                                 .get("turn")
@@ -1586,6 +1602,37 @@ impl ActiveReplSession {
 
     fn is_event_for_active_turn(&self, params: Option<&Value>, turn_thread_id: &str) -> bool {
         event_matches_active_turn(params, &self.thread_id, turn_thread_id)
+    }
+
+    /// TS `task/created` notification handler + `openTaskThread`: the source chat was promoted
+    /// to a task (and is now locked), so switch the REPL to the task's primary thread and adopt
+    /// its descriptor.
+    async fn open_task_thread(
+        &mut self,
+        task_thread_id: &str,
+        title: &str,
+        out: &mut dyn Write,
+    ) -> anyhow::Result<()> {
+        self.thread_id = task_thread_id.to_owned();
+        writeln!(out, "Task mode: {}", sanitize(title))?;
+        match self
+            .rpc
+            .request("thread/resume", Some(json!({ "threadId": task_thread_id })))
+            .await
+        {
+            Ok(res) => {
+                self.apply_thread_descriptor(&res["thread"]);
+            }
+            Err(err) => {
+                writeln!(
+                    out,
+                    "Unable to open task thread: {}",
+                    sanitize(&err.to_string())
+                )?;
+            }
+        }
+        out.flush()?;
+        Ok(())
     }
 
     async fn handle_server_request(
@@ -1890,6 +1937,35 @@ impl ActiveReplSession {
             }
         }
     }
+}
+
+/// TS `task/created` handling: the task's first thread (`task.threads[0].sessionId`) and title
+/// (default `Task`). A notification for a task promoted from another chat (`sourceSessionId`
+/// naming a different thread) is ignored.
+fn task_takeover_thread(params: &Value, current_thread_id: &str) -> Option<(String, String)> {
+    if let Some(source) = params.get("sourceSessionId").and_then(Value::as_str)
+        && !source.is_empty()
+        && source != current_thread_id
+    {
+        return None;
+    }
+    let task = params.get("task").filter(|t| t.is_object())?;
+    let thread_id = task
+        .get("threads")
+        .and_then(Value::as_array)
+        .and_then(|threads| threads.first())
+        .and_then(|t| t.get("sessionId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let title = task
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Task")
+        .to_owned();
+    Some((thread_id, title))
 }
 
 /// Whether a command failure leaves the REPL usable: the server answered the request with a

@@ -51,7 +51,7 @@ impl Frame {
     pub fn into_rgba(self) -> (u32, u32, Vec<u8>) {
         let (w, h) = (self.pixmap.width(), self.pixmap.height());
         let mut pixels = self.pixmap.take();
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             let a = u16::from(px[3]);
             if a != 0 && a != 255 {
                 for c in &mut px[..3] {

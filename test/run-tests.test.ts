@@ -29,6 +29,22 @@ describe("project test runner", () => {
     });
   });
 
+  test.each(["win32", "linux", "darwin"] as const)(
+    "preloads the mobile harness on %s",
+    (platform) => {
+      for (const file of [
+        "test/mobile.app-button.test.tsx",
+        "test/fixtures/mobile-platform-contract.tsx",
+      ]) {
+        const invocation = buildTestInvocation({ platform, repoRoot, bunPath, args: [file] });
+        expect(invocation.command.slice(2, 4)).toEqual([
+          "--preload",
+          path.join(repoRoot, "test", "bun-test-ui-setup.ts"),
+        ]);
+      }
+    },
+  );
+
   test("runs macOS tests with the project bootstrap", () => {
     expect(
       buildTestInvocation({

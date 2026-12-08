@@ -115,6 +115,11 @@ export function buildTestInvocation(options: {
   const { platform, repoRoot, bunPath, args, junitOutfile } = options;
   // Full-suite workers own one file per process. Leave ad hoc Bun arguments untouched.
   const command = [bunPath, "test"];
+  // The mobile fixtures are separate test entry points. Share one React instance
+  // and load the native mocks before either a test or a fixture imports Expo.
+  if (args.some((arg) => /^mobile/i.test(path.basename(arg)))) {
+    command.push("--preload", path.join(repoRoot, "test", "bun-test-ui-setup.ts"));
+  }
   if (junitOutfile) {
     command.push("--max-concurrency=1", "--reporter=junit", `--reporter-outfile=${junitOutfile}`);
   }
@@ -242,32 +247,43 @@ if (import.meta.main) {
   const workers = Math.min(resolveTestWorkerCount(), files.length);
   const scratchDir = scratchRoots()[0];
   // Workers claim the next file synchronously. Keep failures in discovery order.
-  const remaining = files.entries();
+  const parallel = [];
+  const serial = [];
+  for (const item of files.entries()) {
+    // Avoid measuring a React frame budget under load from other test workers.
+    if (path.basename(item[1]) === "mobile.runtime-performance.test.ts") serial.push(item);
+    else parallel.push(item);
+  }
   const failures: (FailedTestFile | undefined)[] = [];
-  await Promise.all(
-    Array.from({ length: workers }, async (_, workerIndex) => {
-      const junitOutfile = path.join(
-        scratchDir,
-        `agent-coworker-tests-${process.pid}-w${workerIndex}.junit.xml`,
-      );
-      try {
-        for (const [index, file] of remaining) {
-          rmSync(junitOutfile, { force: true });
-          const invocation = buildTestInvocation({ ...runner, args: [file], junitOutfile });
-          const exitCode = await runTestInvocation(invocation, rustEnv, workers > 1);
-          if (exitCode !== 0) {
-            failures[index] = {
-              file: path.relative(repoRoot, file),
-              exitCode,
-              failures: parseJUnitFailures(readJUnitReport(junitOutfile)),
-            };
+  async function runQueue(queue: [number, string][], concurrency: number) {
+    const remaining = queue.values();
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, queue.length) }, async (_, workerIndex) => {
+        const junitOutfile = path.join(
+          scratchDir,
+          `agent-coworker-tests-${process.pid}-w${workerIndex}.junit.xml`,
+        );
+        try {
+          for (const [index, file] of remaining) {
+            rmSync(junitOutfile, { force: true });
+            const invocation = buildTestInvocation({ ...runner, args: [file], junitOutfile });
+            const exitCode = await runTestInvocation(invocation, rustEnv, workers > 1);
+            if (exitCode !== 0) {
+              failures[index] = {
+                file: path.relative(repoRoot, file),
+                exitCode,
+                failures: parseJUnitFailures(readJUnitReport(junitOutfile)),
+              };
+            }
           }
+        } finally {
+          rmSync(junitOutfile, { force: true });
         }
-      } finally {
-        rmSync(junitOutfile, { force: true });
-      }
-    }),
-  );
+      }),
+    );
+  }
+  await runQueue(parallel, workers);
+  await runQueue(serial, 1);
 
   const failedFiles = failures.filter((failure) => failure !== undefined);
   if (failedFiles.length > 0) {

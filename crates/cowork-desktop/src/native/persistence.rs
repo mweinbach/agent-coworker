@@ -1430,6 +1430,9 @@ pub fn merge_core_snapshot_into_document(base: Value, snapshot: &PersistedDeskto
             map.insert("id".to_string(), json!(th.id));
             map.insert("workspaceId".to_string(), json!(th.workspace_id));
             map.insert("title".to_string(), json!(title));
+            if let Some(source) = th.title_source {
+                map.insert("titleSource".to_string(), json!(source));
+            }
             map.insert(
                 "status".to_string(),
                 serde_json::to_value(th.status).unwrap_or_else(|_| json!("active")),
@@ -3143,6 +3146,9 @@ fn core_thread_from_value(value: &Value) -> Option<ThreadRecord> {
         id,
         workspace_id,
         title,
+        title_source: map
+            .get("titleSource")
+            .and_then(|source| serde_json::from_value(source.clone()).ok()),
         status,
         session_id: non_empty_string(map.get("sessionId")),
         legacy_transcript_id: safe_id_from_value(map.get("legacyTranscriptId")),
@@ -4920,6 +4926,7 @@ mod tests {
             id: "th-existing".to_string(),
             workspace_id: "ws-a".to_string(),
             title: "Renamed chat".to_string(),
+            title_source: Some(crate::state::ThreadTitleSource::Manual),
             status: ThreadStatus::Disconnected,
             session_id: Some("sess-existing".to_string()),
             legacy_transcript_id: None,
@@ -4944,6 +4951,7 @@ mod tests {
             id: "th-b".to_string(),
             workspace_id: "ws-b".to_string(),
             title: "Beta archived".to_string(),
+            title_source: Some(crate::state::ThreadTitleSource::Model),
             status: ThreadStatus::Active,
             session_id: Some("th-b".to_string()),
             legacy_transcript_id: None,
@@ -4998,6 +5006,7 @@ mod tests {
         assert_eq!(saved_doc["activeThreadId"], "th-existing");
         assert_eq!(threads_arr[0]["id"], "th-existing");
         assert_eq!(threads_arr[0]["titleSource"], "manual");
+        assert_eq!(threads_arr[1]["titleSource"], "model");
         assert_eq!(threads_arr[0]["sessionKind"], "root");
         assert_eq!(threads_arr[0]["messageCount"], 7);
         assert_eq!(threads_arr[0]["status"], "disconnected");

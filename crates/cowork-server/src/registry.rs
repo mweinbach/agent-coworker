@@ -3256,6 +3256,7 @@ impl ServerRuntimeState {
             } else {
                 SessionTitleSource::Manual
             };
+            live.title_model = None;
             live.updated_at = now;
             let changed = prev != (live.title.clone(), live.title_source);
             let event = json!({

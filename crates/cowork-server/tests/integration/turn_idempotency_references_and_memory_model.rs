@@ -326,6 +326,78 @@ async fn start_turn(ws: &mut WsStream, id: &str, params: Value, notifs: &mut Vec
     call_collecting(ws, id, "turn/start", params, notifs).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_turn_broadcasts_a_short_title_then_persists_the_model_title() {
+    let env = Env::new(vec![(0, chat_sse_text("The report is ready"))]).await;
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread(&mut ws, &env.workspace).await;
+    let mut notifs = Vec::new();
+    let res = start_turn(
+        &mut ws,
+        "first",
+        json!({
+            "threadId": thread_id, "input": "Can you please research the latest on NVIDIA?"
+        }),
+        &mut notifs,
+    )
+    .await;
+    let turn = res["result"]["turn"]["id"].as_str().unwrap();
+    await_turn_completed(&mut ws, turn, &mut notifs).await;
+
+    let is_title = |event: &Value| {
+        event["method"] == "cowork/session/info" && event["params"]["sessionId"] == thread_id
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !notifs
+            .iter()
+            .any(|e| is_title(e) && e["params"]["titleSource"] == "model")
+        {
+            if let WsMessage::Text(txt) = ws.next().await.unwrap().unwrap() {
+                notifs.push(serde_json::from_str(&txt).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("missing live title upgrade");
+    let titles: Vec<_> = notifs
+        .iter()
+        .filter(|e| is_title(e))
+        .map(|e| &e["params"])
+        .collect();
+    assert_eq!(titles[0]["titleSource"], "heuristic");
+    assert_eq!(titles[0]["title"], "Research the latest on NVIDIA");
+    assert_eq!(titles[1]["title"], "Generated title");
+    assert_eq!(titles[1]["titleSource"], "model");
+    assert_eq!(titles[1]["titleModel"], "nvidia/nemotron-3-super-120b-a12b");
+    drop(ws);
+    server.shutdown().await;
+
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let read = call(
+        &mut ws,
+        "read-title",
+        "thread/read",
+        json!({"threadId":thread_id}),
+    )
+    .await;
+    assert_eq!(read["result"]["thread"]["title"], "Generated title");
+    let rename = call(
+        &mut ws,
+        "rename",
+        "cowork/session/title/set",
+        json!({"threadId":thread_id, "title":"My notes"}),
+    )
+    .await;
+    let renamed = &rename["result"]["event"];
+    assert_eq!(renamed["title"], "My notes");
+    assert_eq!(renamed["titleSource"], "manual");
+    assert!(renamed["titleModel"].is_null());
+    drop(ws);
+    server.shutdown().await;
+}
+
 /// Evicted `clientMessageId`s replay from durable receipts, both live and after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn evicted_client_message_id_replays_the_original_turn_across_restart() {

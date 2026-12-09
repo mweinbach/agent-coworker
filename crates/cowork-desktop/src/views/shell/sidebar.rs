@@ -29,9 +29,9 @@ const MAX_THREADS_PER_WORKSPACE: usize = 5;
 const ROW_H: f32 = layout::NAV_ROW_HEIGHT;
 /// Space between sections, so each reads as its own group without dividers.
 const SECTION_GAP: f32 = 10.0;
-/// Where a nested chat's title starts: past its project's folder button, level with the
-/// project's name (and with a [`NavRow`]'s label after its icon slot).
-const NESTED_LABEL_X: f32 = layout::ROW_PX + layout::ROW_ICON + layout::ROW_GAP;
+/// Threads use one navigation indent. The folder keeps its full icon slot.
+const NESTED_LABEL_X: f32 = layout::ROW_PX + layout::NAV_INDENT;
+const PROJECT_LABEL_X: f32 = layout::ROW_PX + layout::ROW_ICON + layout::ROW_GAP;
 /// Left padding of a project's header row, so its 24 pt folder button centres its glyph where a
 /// [`NavRow`] centres its 18 pt icon.
 const PROJECT_HEADER_PL: f32 = layout::ROW_PX + (layout::ROW_ICON - 24.0) / 2.0;
@@ -439,7 +439,7 @@ fn hover_add_button(
 enum ThreadIndent {
     /// Label aligned with the section title, like the chats list.
     TopLevel,
-    /// Label aligned with its project's name (past the project's folder icon).
+    /// One indent under a project.
     UnderProject,
 }
 
@@ -914,7 +914,7 @@ fn build_workspaces_section(
         .min_w(0.0)
         // The folder button stands in for the icon slot; this lands the name where a nav row's
         // label starts.
-        .pl(NESTED_LABEL_X - PROJECT_HEADER_PL - 24.0)
+        .pl(PROJECT_LABEL_X - PROJECT_HEADER_PL - 24.0)
         .key(format!("ws-{}", ws.id));
 
         let mut ws_group = col()
@@ -1500,7 +1500,6 @@ fn build_thread_row(
     r = r.trailing(trailing.child(menu_button));
 
     let built = finish_kit_row(r.build(k), selected, t);
-    // Nested chats line their title up with the project name above them.
     let built = match indent {
         ThreadIndent::TopLevel => built,
         ThreadIndent::UnderProject => built.pl(NESTED_LABEL_X),
@@ -1564,7 +1563,8 @@ mod tests {
         assert!(rt.presented("thread-close-chosen").is_none());
         assert!(rt.presented("thread-status-mark").is_none());
         let title = rt.presented("thread-chosen/label").unwrap().0;
-        assert_eq!(title[0], rt.presented("ws-ws/label").unwrap().0[0]);
+        assert_eq!(title[0] - row[0], layout::ROW_PX + layout::NAV_INDENT);
+        assert!(title[0] < rt.presented("ws-ws/label").unwrap().0[0]);
         let x = action[0] + action[2] / 2.0;
         let y = action[1] + action[3] / 2.0;
         assert_eq!(y, row[1] + row[3] / 2.0);
@@ -1588,6 +1588,24 @@ mod tests {
         hover(&mut rt, 50.0, 20.0);
         assert_eq!(rt.presented("thread-actions-chosen").unwrap().1, 0.0);
         assert_eq!(rt.presented("projects-add-btn").unwrap().1, 1.0);
+
+        rt.update(|s, _| {
+            s.apply_store_event(crate::actions::StoreEvent::WsNotification {
+                workspace_id: "ws".into(),
+                method: "cowork/session/info".into(),
+                params: serde_json::json!({
+                    "type": "session_info", "sessionId": "chosen",
+                    "title": "NVIDIA news roundup", "titleSource": "model"
+                }),
+            });
+        });
+        hover(&mut rt, 1.0, 1.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.text.as_deref() == Some("NVIDIA news roundup"))
+        );
+        assert_eq!(rt.presented("thread-chosen/label").unwrap().0[0], title[0]);
 
         rt.update(|s, _| s.threads[0].unread = true);
         rt.frame(0.0);

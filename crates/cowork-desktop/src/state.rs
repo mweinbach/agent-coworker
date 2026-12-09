@@ -494,6 +494,23 @@ pub struct ThreadSection {
     pub position: i64,
 }
 
+/// Title precedence, from a placeholder through a user rename. Older clients and
+/// thread summaries can omit the source, so an unknown source stays distinct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadTitleSource {
+    Default,
+    Heuristic,
+    Model,
+    Manual,
+}
+
+impl ThreadTitleSource {
+    fn from_event(event: &Value) -> Option<Self> {
+        serde_json::from_value(event.get("titleSource")?.clone()).ok()
+    }
+}
+
 /// Sidebar thread metadata matching `apps/desktop/src/app/types.ts`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -501,6 +518,8 @@ pub struct ThreadRecord {
     pub id: String,
     pub workspace_id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_source: Option<ThreadTitleSource>,
     #[serde(default)]
     pub status: ThreadStatus,
     #[serde(default)]
@@ -533,6 +552,44 @@ pub struct ThreadRecord {
 }
 
 impl ThreadRecord {
+    // A list, snapshot or replay may predate a live title update. A summary without
+    // a source needs a newer timestamp to replace a title with a known origin.
+    fn accepts_title(
+        &self,
+        title: &str,
+        source: Option<ThreadTitleSource>,
+        updated_at: i64,
+    ) -> bool {
+        if title.trim().is_empty() || (updated_at > 0 && updated_at < self.updated_at) {
+            return false;
+        }
+        match (self.title_source, source) {
+            (Some(current), Some(next)) => next >= current,
+            (Some(_), None) => updated_at > self.updated_at,
+            (None, _) => true,
+        }
+    }
+
+    fn apply_title(
+        &mut self,
+        title: &str,
+        source: Option<ThreadTitleSource>,
+        updated_at: i64,
+    ) -> bool {
+        if !self.accepts_title(title, source, updated_at) {
+            return false;
+        }
+        let title = title.trim();
+        let source = source.or(self.title_source);
+        if self.title == title && self.title_source == source && updated_at <= self.updated_at {
+            return false;
+        }
+        self.title = title.to_owned();
+        self.title_source = source;
+        self.updated_at = self.updated_at.max(updated_at);
+        true
+    }
+
     pub fn effective_project_id(&self) -> &str {
         self.project_id.as_deref().unwrap_or(&self.workspace_id)
     }
@@ -8600,6 +8657,7 @@ impl AppState {
                 let mut changed = false;
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.title = title.clone();
+                    t.title_source = Some(ThreadTitleSource::Manual);
                     changed = !t.draft;
                     self.bump_threads_rev();
                 }
@@ -9611,6 +9669,7 @@ impl AppState {
                     id: draft_thread_id.clone(),
                     workspace_id: ws_id.clone(),
                     title,
+                    title_source: Some(ThreadTitleSource::Heuristic),
                     draft: true,
                     provider: chosen_provider.clone(),
                     model: chosen_model.clone(),
@@ -12746,21 +12805,14 @@ impl AppState {
             "item/completed" => self.reduce_item_completed(&params, now_ms),
             "serverRequest/resolved" => self.reduce_server_request_resolved(&params),
             "thread/name/updated" => {
-                if let (Some(tid), Some(title)) = (
-                    params.get("threadId").and_then(Value::as_str),
-                    params
-                        .get("title")
-                        .or_else(|| params.get("name"))
-                        .and_then(Value::as_str),
-                ) && let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
-                {
-                    t.title = title.to_string();
-                    let is_draft = t.draft;
-                    self.bump_threads_rev();
-                    if !is_draft && !self.scene_mode {
-                        self.persist_state();
-                    }
+                self.apply_thread_title(&params, Some(ThreadTitleSource::Manual));
+            }
+            "cowork/session/info" => {
+                let mut info = params.get("event").cloned().unwrap_or(params);
+                if let Some(obj) = info.as_object_mut() {
+                    obj.entry("type").or_insert_with(|| json!("session_info"));
                 }
+                self.reduce_cowork_event(workspace_id, &info, now_ms);
             }
             "thread/status/changed" => {
                 if let (Some(tid), Some(status)) = (
@@ -13753,6 +13805,41 @@ impl AppState {
         }
     }
 
+    fn apply_thread_title(&mut self, event: &Value, fallback: Option<ThreadTitleSource>) {
+        let Some(tid) = event
+            .get("sessionId")
+            .or_else(|| event.get("threadId"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        let Some(title) = event
+            .get("title")
+            .or_else(|| event.get("name"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        let source = ThreadTitleSource::from_event(event).or(fallback);
+        let updated_at = parse_timestamp_ms(event.get("updatedAt"));
+        if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == tid)
+            && thread.apply_title(title, source, updated_at)
+        {
+            let draft = thread.draft;
+            if let Some(archived) = self
+                .archived_threads
+                .iter_mut()
+                .find(|entry| entry.id == tid)
+            {
+                archived.title.clone_from(&thread.title);
+            }
+            self.bump_threads_rev();
+            if !draft && !self.scene_mode {
+                self.persist_state();
+            }
+        }
+    }
+
     fn reduce_cowork_event(&mut self, workspace_id: &str, evt: &Value, now_ms: i64) {
         let evt_type = evt.get("type").and_then(Value::as_str).unwrap_or_default();
         let tid = evt
@@ -14075,6 +14162,9 @@ impl AppState {
                     let provider = evt.get("provider").and_then(Value::as_str);
                     let model = evt.get("model").and_then(Value::as_str);
                     self.apply_thread_model_update(&id, provider, model);
+                }
+                if evt_type == "session_info" {
+                    self.apply_thread_title(evt, None);
                 }
             }
             _ => {}
@@ -14416,6 +14506,12 @@ impl AppState {
                         }
                     }
                 }
+            }
+            "cowork/session/title/set" => {
+                self.apply_thread_title(
+                    payload.get("event").unwrap_or(&payload),
+                    Some(ThreadTitleSource::Manual),
+                );
             }
             "cowork/session/delete" => {
                 let pending_tid = self.pending_delete_threads_by_rpc_id.remove(&request_id);
@@ -15661,7 +15757,8 @@ impl AppState {
             let mut record = ThreadRecord {
                 id: id.to_string(),
                 workspace_id: execution_workspace_id,
-                title: title.clone(),
+                title,
+                title_source: ThreadTitleSource::from_event(v),
                 status: ThreadStatus::Active,
                 session_id: Some(id.to_string()),
                 legacy_transcript_id: prev_legacy_ids.get(id).cloned(),
@@ -15706,27 +15803,32 @@ impl AppState {
                     .map(str::to_string),
                 last_event_seq: v.get("lastEventSeq").and_then(Value::as_u64).unwrap_or(0),
             };
-            if moving_thread_ids.contains(id)
-                && let Some(existing) = self.threads.iter().find(|thread| thread.id == id)
-            {
-                record.project_id = existing.project_id.clone();
-                record.section_id = existing.section_id.clone();
-            }
-            if section_creating_thread_ids.contains(id)
-                && let Some(existing) = self.threads.iter().find(|thread| thread.id == id)
-            {
-                record.section_id = existing.section_id.clone();
+            let existing = self.threads.iter_mut().find(|thread| thread.id == id);
+            if let Some(old) = existing.as_deref() {
+                if moving_thread_ids.contains(id) {
+                    record.project_id.clone_from(&old.project_id);
+                }
+                if moving_thread_ids.contains(id) || section_creating_thread_ids.contains(id) {
+                    record.section_id.clone_from(&old.section_id);
+                }
+                if !old.accepts_title(&record.title, record.title_source, updated_at) {
+                    record.title.clone_from(&old.title);
+                    record.title_source = old.title_source;
+                } else if record.title == old.title {
+                    record.title_source = record.title_source.or(old.title_source);
+                }
+                record.updated_at = updated_at.max(old.updated_at);
             }
             if is_archived {
                 archived.push(ArchivedThreadSummary {
                     id: id.to_string(),
                     workspace_id: record.workspace_id.clone(),
                     project_id: record.project_id.clone(),
-                    title,
+                    title: record.title.clone(),
                     archived_at: record.archived_at.unwrap_or(record.updated_at),
                 });
             }
-            if let Some(existing) = self.threads.iter_mut().find(|thread| thread.id == id) {
+            if let Some(existing) = existing {
                 *existing = record;
             } else {
                 self.threads.push(record);
@@ -15879,6 +15981,7 @@ impl AppState {
         let record = ThreadRecord {
             id: server_id.clone(),
             workspace_id: workspace_id.to_string(),
+            title_source: ThreadTitleSource::from_event(thread_val),
             title: thread_val
                 .get("title")
                 .and_then(Value::as_str)
@@ -15995,6 +16098,7 @@ impl AppState {
         let record = ThreadRecord {
             id: server_id.clone(),
             workspace_id: workspace_id.to_string(),
+            title_source: ThreadTitleSource::from_event(thread_val),
             title: thread_val
                 .get("title")
                 .and_then(Value::as_str)
@@ -16120,11 +16224,12 @@ impl AppState {
             .or_else(|| extract_reasoning_effort_from_config(snapshot, snapshot_provider));
         let mut metadata_changed = false;
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == session_id) {
-            if let Some(title) = snapshot.get("title").and_then(Value::as_str)
-                && t.title != title
-            {
-                t.title = title.to_string();
-                metadata_changed = true;
+            if let Some(title) = snapshot.get("title").and_then(Value::as_str) {
+                metadata_changed |= t.apply_title(
+                    title,
+                    ThreadTitleSource::from_event(snapshot),
+                    parse_timestamp_ms(snapshot.get("updatedAt")),
+                );
             }
             if let Some(p) = snapshot_provider
                 && t.provider.as_deref() != Some(p)
@@ -16157,6 +16262,8 @@ impl AppState {
             self.threads.push(ThreadRecord {
                 id: session_id.clone(),
                 workspace_id: workspace_id.to_string(),
+                title_source: ThreadTitleSource::from_event(snapshot),
+                updated_at: parse_timestamp_ms(snapshot.get("updatedAt")),
                 title: snapshot
                     .get("title")
                     .and_then(Value::as_str)
@@ -30860,6 +30967,81 @@ mod tests {
                 _ => None,
             })
             .expect("expected SavePersistedState")
+    }
+
+    #[test]
+    fn session_info_updates_and_saves_titles_without_undoing_a_rename() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Cowork", "/tmp/cowork", 1));
+        state.threads.push(ThreadRecord {
+            id: "chat".into(),
+            workspace_id: "ws-1".into(),
+            title: "New session".into(),
+            ..Default::default()
+        });
+        let info = |title: &str, source: &str, timestamp: i64| {
+            json!({
+                "type": "session_info", "sessionId": "chat", "title": title,
+                "titleSource": source, "provider": "codex-cli", "model": "helio-alpha",
+                "updatedAt": timestamp
+            })
+        };
+        let method = "cowork/session/info";
+        state.apply_ws_notification("ws-1", method, info("Research NVIDIA", "heuristic", 1000));
+        assert_eq!(state.threads[0].title, "Research NVIDIA");
+        assert_eq!(state.threads[0].model.as_deref(), Some("helio-alpha"));
+        let rev = state.threads_rev;
+        state.apply_ws_notification("ws-1", method, info("NVIDIA news roundup", "model", 2000));
+        assert!(state.threads_rev > rev);
+        let saved = last_saved_snapshot(&state);
+        assert_eq!(saved.threads[0].title, "NVIDIA news roundup");
+        assert_eq!(
+            saved.threads[0].title_source,
+            Some(ThreadTitleSource::Model)
+        );
+
+        state.apply_thread_list_response(
+            "ws-1",
+            &json!({"threads": [
+                {"id":"chat","title":"New session","updatedAt":1000}
+            ]}),
+        );
+        state.apply_thread_snapshot_response(
+            "ws-1",
+            &json!({
+                "coworkSnapshot": info("Research NVIDIA", "heuristic", 3000)
+            }),
+        );
+        state.apply_ws_notification("ws-1", method, info("Old title", "model", 1500));
+        state.apply_ws_notification("ws-1", method, info("  ", "model", 3000));
+        assert_eq!(state.threads[0].title, "NVIDIA news roundup");
+
+        state.dispatch(Action::Chat(ChatAction::RenameThread {
+            thread_id: "chat".into(),
+            title: "My notes".into(),
+        }));
+        // The acknowledgement repeats the optimistic title but advances its timestamp.
+        state.apply_ws_notification("ws-1", method, info("My notes", "manual", 3500));
+        state.apply_thread_list_response(
+            "ws-1",
+            &json!({"threads":[
+                {"id":"chat", "title":"NVIDIA news roundup", "updatedAt":3200}
+            ]}),
+        );
+        state.apply_ws_notification("ws-1", method, info("Late title", "model", 4000));
+        assert_eq!(state.threads[0].title, "My notes");
+        assert_eq!(
+            last_saved_snapshot(&state).threads[0].title_source,
+            Some(ThreadTitleSource::Manual)
+        );
+        state.apply_ws_notification(
+            "ws-1",
+            method,
+            json!({"event":info("Shared notes", "manual", 5000)}),
+        );
+        assert_eq!(state.threads[0].title, "Shared notes");
     }
 
     #[test]

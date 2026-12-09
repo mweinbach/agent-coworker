@@ -11,13 +11,14 @@ pub use connections::{
 };
 pub use custom_models::{
     CustomModelEntry, CustomModelStore, delete_custom_model, normalize_custom_model_id,
-    read_custom_model_store, read_custom_model_store_sync, upsert_custom_model,
+    read_custom_model_store, read_custom_model_store_sync, remove_provider_custom_models,
+    upsert_custom_model,
 };
 pub use discovery_cache::{
     CachedModelDiscoveryModel, CachedModelReasoning, DEFAULT_MODEL_DISCOVERY_CACHE_TTL_MS,
     ModelDiscoveryCacheFile, ModelDiscoveryResult, ModelDiscoverySource,
-    is_model_discovery_cache_fresh, model_discovery_cache_path, read_model_discovery_cache,
-    read_model_discovery_cache_sync, write_model_discovery_cache,
+    clear_model_discovery_cache, is_model_discovery_cache_fresh, model_discovery_cache_path,
+    read_model_discovery_cache, read_model_discovery_cache_sync, write_model_discovery_cache,
 };
 pub use model_preferences::{
     ModelPreferenceEntry, ModelPreferenceUpdate, ModelPreferencesStore,

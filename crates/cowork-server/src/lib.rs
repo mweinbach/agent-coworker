@@ -21,6 +21,8 @@ pub mod http_desktop;
 pub mod http_fs;
 pub mod jsonrpc;
 pub mod jsonrpc_turn;
+mod mcp_icons;
+mod mcp_sampling;
 pub mod memory_and_fork_routes;
 pub mod mobile_h3;
 pub mod observability;
@@ -57,7 +59,7 @@ pub use registry::{
     DEFAULT_IDLE_EVICTION_SWEEP_INTERVAL, DEFAULT_SESSION_IDLE_TIMEOUT, LiveSession,
     ServerRuntimeState,
 };
-pub use send_queue::{SendQueueStats, SendSinkOutcome, SocketSendQueue};
+pub use send_queue::{SendEnqueueOutcome, SendQueueStats, SendSinkOutcome, SocketSendQueue};
 pub use startup::{
     MobileH3AdminState, MobileH3ListeningInfo, RuntimeBootstrapProgress, ServerListeningEvent,
     ShutdownCoordinator, StartupProgressEvent, resolve_listening_hints,
@@ -322,6 +324,13 @@ async fn start_server_inner(
 
     let ai_paths = get_ai_coworker_paths(Some(&homedir), &opts.env);
     ensure_ai_coworker_home(&ai_paths)?;
+    // Install this home's accepted models.dev refresh cache (no network) before any model is
+    // resolved, so embedded servers (the CLI) know the same models as the binary.
+    let cache_paths = ai_paths.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        cowork_config::models_dev::ensure_models_dev_cache_loaded(&cache_paths)
+    })
+    .await;
 
     let session_db = Arc::new(
         SessionDb::open(SessionDbOptions {
@@ -410,6 +419,7 @@ async fn start_server_inner(
     ));
     runtime.init_task_coordinator().await;
     runtime.start_background_runtime_bootstrap(trusted_keys_override, on_runtime_progress);
+
     let workspace_file_monitor =
         workspace_file_monitor::start_for_runtime(&runtime, &reported_working_directory);
 
@@ -500,6 +510,7 @@ pub async fn run_from_cli_with_parent_flag(
     let mut env = env_map_from_process();
     env.remove(cowork_sandbox::PARENT_MANAGED_ENV_VAR);
 
+    let models_dev_env = env.clone();
     let shutdown = ShutdownCoordinator::new();
     shutdown.install_process_watchers(parent_managed);
 
@@ -549,6 +560,21 @@ pub async fn run_from_cli_with_parent_flag(
     if shutdown.is_triggered() {
         let _ = tokio::time::timeout(Duration::from_secs(9), handle.shutdown()).await;
         return Ok(());
+    }
+
+    // models.dev catalog (`cowork_config::models_dev`): `start_server_inner` already installed
+    // the cached refresh; once the server is listening, download a newer one in the background.
+    // Only the server binary downloads, so in-process servers (tests, embedders) never touch the
+    // network; the short delay keeps the refresh off the cold-start path.
+    {
+        let homedir = resolve_home_dir(&models_dev_env, cowork_config::host_platform());
+        let paths = get_ai_coworker_paths(Some(&homedir), &models_dev_env);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let outcome =
+                cowork_providers::refresh_models_dev_catalog(&paths, &models_dev_env).await;
+            tracing::debug!(?outcome, "models.dev catalog refresh");
+        });
     }
 
     if cli.json {

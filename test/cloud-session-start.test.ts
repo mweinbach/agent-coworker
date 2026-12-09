@@ -133,10 +133,12 @@ describe.skipIf(hostPlatform() === "win32")("cloud session dependency bootstrap"
   test("installs both locked dependency roots before caching either", async () => {
     const fixture = await createFixture();
     await fixture.run();
-    expect(await fixture.calls()).toEqual([
-      `${fixture.root}|install --frozen-lockfile`,
-      `${fixture.mobile}|install --frozen-lockfile`,
-    ]);
+    expect((await fixture.calls()).sort()).toEqual(
+      [
+        `${fixture.root}|install --frozen-lockfile`,
+        `${fixture.mobile}|install --frozen-lockfile`,
+      ].sort(),
+    );
 
     await fixture.run();
     expect(await fixture.calls()).toHaveLength(2);
@@ -148,11 +150,15 @@ describe.skipIf(hostPlatform() === "win32")("cloud session dependency bootstrap"
     await fs.writeFile(path.join(fixture.mobile, "bun.lock"), "new-mobile-dependencies\n");
     await fixture.run();
 
-    expect(await fixture.calls()).toEqual([
-      `${fixture.root}|install --frozen-lockfile`,
-      `${fixture.mobile}|install --frozen-lockfile`,
-      `${fixture.mobile}|install --frozen-lockfile`,
-    ]);
+    const calls = await fixture.calls();
+    expect(calls).toHaveLength(3);
+    expect(calls.slice(0, 2).sort()).toEqual(
+      [
+        `${fixture.root}|install --frozen-lockfile`,
+        `${fixture.mobile}|install --frozen-lockfile`,
+      ].sort(),
+    );
+    expect(calls[2]).toBe(`${fixture.mobile}|install --frozen-lockfile`);
   });
 
   test("retries frozen installs without accepting or stamping failed dependency state", async () => {

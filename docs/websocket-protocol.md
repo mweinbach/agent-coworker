@@ -7,8 +7,7 @@ Cowork supports one live WebSocket protocol on `/ws`: JSON-RPC-lite. The canonic
 ## Connection
 
 - URL: `ws://127.0.0.1:{port}/ws`
-- Session resume: `?resumeSessionId=<sessionId>`
-- Current protocol version: `7.48`
+- Current protocol version: `7.51`
 - WebSocket protocol mode: `jsonrpc`
 
 Loopback listeners (`127.0.0.1`, `localhost`, or `::1`) allow local non-browser clients to
@@ -181,8 +180,9 @@ workspace-settings permission, because memory holds long-lived private user/proj
 usage state, runs local skill-file edits, and can restore skill backups.
 Routes that start a local process or run a model job also require `turns`:
 `cowork/skills/improvement/run`, `cowork/skills/improvement/restore`,
-`cowork/provider/lmstudio/local/start` (starts the local LM Studio server), and
-`cowork/provider/codexAppServer/update` (replaces the managed Codex app-server binary) require
+`cowork/provider/lmstudio/local/start` (starts the local LM Studio server),
+`cowork/provider/codexAppServer/update` (replaces the managed Codex app-server binary), and
+`cowork/provider/runtime/update` (installs/replaces a Cowork-managed provider runtime binary) require
 `workspaceSettings` and `turns`; `cowork/memory/advanced/generate` and
 `cowork/memory/advanced/folder/generate` (which also read the source thread's conversation)
 require `workspaceSettings`, `conversations`, and `turns`. `cowork/runtime/libreoffice/check` stays
@@ -203,7 +203,7 @@ the LibreOffice check and gated the rest on `workspaceSettings` alone.
 workspace-settings permission, because they materialize an attacker-selectable local or GitHub
 source (only the passive plugin/skill catalog/list/detail reads stay always-allowed). The workspace
 document surfaces `cowork/workspace/document/*` (which read and atomically mutate Canvas files
-under the server-owned workspace root), `cowork/workspace/presentation/preview` (which renders an
+under the server-owned workspace root), `cowork/workspace/office/*` (which read and edit DOCX and PPTX files in authorized workspaces), `cowork/workspace/presentation/preview` (which renders an
 exported PowerPoint deck under that workspace root), and `cowork/workspace/spreadsheet/*` (which read bounded CSV/XLSX content from a
 caller-selected `cwd` that is not confined to the active workspace) require the workspace-settings
 permission. `cowork/session/state/read` (workspace/session config, provider options,
@@ -289,6 +289,11 @@ must remain disabled after that fallback.
 - `thread/fork`
 - `thread/pinned/set`
 - `thread/archived/set`
+- `thread/project/set`
+- `thread/unread/set`
+- `thread/section/set`
+- `thread/section/upsert`
+- `thread/section/delete`
 - `workspace/list`
 - `workspace/switch`
 - `turn/start`
@@ -313,6 +318,8 @@ must remain disabled after that fallback.
 - `cowork/workspace/spreadsheet/workbook`
 - `cowork/workspace/spreadsheet/version`
 - `cowork/workspace/spreadsheet/patch`
+- `cowork/workspace/office/open`
+- `cowork/workspace/office/save`
 - `cowork/workspace/presentation/preview`
 
 `thread/start` accepts optional `clientThreadId`. Clients that create local draft threads should pass a stable draft id so reconnect retries return the already-created live thread instead of creating a duplicate. `turn/start` and `turn/steer` also accept an optional `clientMessageId` string so JSON-RPC clients can correlate optimistic user UI state with the projected user message items. For `turn/start`, the key is idempotent within a thread: retrying the exact request returns the original turn with `replayed: true` on the `turn/start` result (never on the `turn/started` notification), including after a WebSocket reconnect or server restart, instead of appending another user message or starting another model run. The server retains the accepted key and payload fingerprint for the full retained thread journal horizon; reusing a key with different text, attachments, references, or `tools` mode is rejected.
@@ -320,6 +327,8 @@ must remain disabled after that fallback.
 A successful `turn/start` result acknowledges admission of that request's message, not completion of the full model turn. Concurrent requests receive independent admission results; a busy or rejected send cannot borrow another request's turn ID. This also applies when `clientMessageId` is omitted.
 
 For `turn/steer`, `clientMessageId` is an idempotency key for the active thread session. Retrying the exact turn id, text, attachments, input parts, and references replays `{ turnId, steerRequestId, replayed: true }` without admitting a second steer; changing that payload rejects the reused key. The first accepted result is `{ turnId, steerRequestId }`. `steerRequestId` remains stable through the accepted notification, projected user-message materialization, and any later projected dropped-steer error. If an accepted queued steer is dropped before materialization, the server releases its provisional claim so the client can retry the exact draft. Clients must retain the same key and payload until the steer materializes or reports a correlated error.
+
+A client can receive the steer's `userMessage` while the turn is still running. Codex forwards eligible steers as soon as its native turn is available and projects the message after native acknowledgement. A steer can redirect a streaming API answer within the same turn when another step is available. Active tools, required provider continuations, and SDK-managed loops finish before queued input is applied. Clear the pending indicator on the correlated user item or error, even if it arrives before the RPC response.
 
 `turn/interrupt` accepts `{ threadId, includeSubagents? }`. Omitting
 `includeSubagents`, or explicitly passing `false`, cancels only the thread's own active turn.
@@ -356,6 +365,10 @@ session-feed limit.
 
 `thread/fork` takes `{ threadId, environment?, title?, prompt?, model?, thinking? }` and returns `{ sourceThreadId, thread, forked, queued, environment }`. The optional environment is `{ type: "local" }` or `{ type: "worktree", ref?, branchName?, startingState? }`; managed worktrees are created under `~/.cowork/worktrees` from `HEAD` unless a safe explicit ref is supplied. `prompt`, when present, is queued as the first follow-up turn in the forked thread. `thread/pinned/set` takes `{ threadId, pinned }` and returns `{ thread }` with `pinned` / `pinnedAt` metadata. `thread/archived/set` takes `{ threadId, archived }` and returns `{ thread }` with `archived` / `archivedAt` metadata. These flags are persisted server-side and mirrored into desktop state when available.
 
+`thread/project/set` takes `{ threadId, projectId }` and returns `{ thread, previousProjectId }`. It changes sidebar project membership only: the chat keeps its execution `cwd`, sandbox, upload, memory, MCP, and tool authority. Moving a chat back to its cwd project clears the stored override. `thread/unread/set` takes `{ threadId, unread }` and persists the manual unread marker; opening a chat clears it without touching transient background-turn unread state. `thread/section/upsert` takes `{ cwd?, projectId, sectionId, name, position? }`, `thread/section/set` takes `{ threadId, sectionId }` (explicit `null` clears it), and `thread/section/delete` takes `{ cwd?, projectId, sectionId }`. Section IDs are client-generated safe strings, names are unique per project, and deleting a section clears its chat assignments.
+
+`thread/list` accepts an optional `projectId` alongside `cwd`. When supplied, the server lists chats whose effective project membership matches that project, even when their execution cwd differs, and returns `{ threads, total, projectId, sections }`. `cowork/workspace/bootstrap` accepts the same optional `projectId` and returns its project's `sections` alongside `threads` and `state`. Thread projections add optional `projectId`, optional `sectionId`, and boolean `unread`.
+
 `command/list` takes `{ threadId }` and returns the server-resolved slash command catalog, including enabled skills. `command/execute` takes `{ threadId, name, arguments?, clientMessageId? }`, expands the command or skill in the harness, and starts a normal projected turn. Clients should send `/task ...` through `command/execute` with `name: "task"` rather than treating it as ordinary message text.
 
 #### File attachments in `turn/start` and `turn/steer`
@@ -366,7 +379,7 @@ The `input` array accepts three part types:
 - `{ "type": "file", "filename": "image.png", "contentBase64": "iVBORw0KGgo...", "mimeType": "image/png" }` — an inline file attachment
 - `{ "type": "uploadedFile", "filename": "large-video.mov", "path": "/workspace/User Uploads/large-video.mov", "mimeType": "video/quicktime" }` — a previously uploaded file reference
 
-Inline `file` parts are capped at about `25MB` of decoded file content each, with a combined inline budget of about `25MB` per turn. All file attachments are surfaced to the model as hidden system notes containing the saved path in the workspace uploads directory.
+Inline `file` parts are capped at `25MB` of decoded file content each, with a combined inline budget of `25MB` per turn. The WebSocket frame limit is 40 MiB and the `POST /rpc` body limit is 140 MiB so those payloads fit after base64 encoding. All file attachments are surfaced to the model as hidden system notes containing the saved path in the workspace uploads directory.
 
 For inline `file` parts, models that support multimodal input (`supportsImageInput: true`) also receive image bytes directly. Google/Gemini sessions additionally receive inline audio, video, and PDF bytes when those parts are sent as inline `file` attachments. `uploadedFile` parts are path-only references and are not inlined into the provider payload.
 
@@ -376,7 +389,6 @@ Example request with an inline file attachment:
 
 ```json
 {
-  "jsonrpc": "2.0",
   "id": 5,
   "method": "turn/start",
   "params": {
@@ -393,7 +405,6 @@ Example request with a previously uploaded file path:
 
 ```json
 {
-  "jsonrpc": "2.0",
   "id": 6,
   "method": "turn/start",
   "params": {
@@ -431,7 +442,6 @@ Example request referencing a skill and a plugin:
 
 ```json
 {
-  "jsonrpc": "2.0",
   "id": 7,
   "method": "turn/start",
   "params": {
@@ -482,6 +492,8 @@ Currently implemented `cowork/*` methods include:
   - `cowork/provider/capabilities/check`
   - `cowork/provider/codexAppServer/status`
   - `cowork/provider/codexAppServer/update`
+  - `cowork/provider/runtime/status`
+  - `cowork/provider/runtime/update`
   - `cowork/provider/lmstudio/local/status`
   - `cowork/provider/lmstudio/local/start`
   - `cowork/provider/auth/authorize`
@@ -717,7 +729,7 @@ One-off chat thread workspaces must live under the global `~/.cowork/chats` dire
 
 `cowork/runtime/diagnostics/read` returns `{ diagnostics }` with `startup.ready`, optional `startup.error` and `startup.progress` (`phase`, `version`, `transferredBytes`, `totalBytes`, and `percent`), `sendQueue` counters (`queuedSends`, `droppedDeltas`, `droppedImportant`, serialization/send failures, max/current queue depth), `journal` counters (untrusted thread count, failed writes, dropped journal events, pending threads), and `dbLocks` counters (write-lock waits, timeouts, SQLite lock errors, stale lock recoveries). Clients should use these counters for support diagnostics and to decide whether a reconnect gap needs a full thread snapshot refresh. While `startup.ready` is false, thread list/read/hydrate traffic may continue, but new turn mutations are held until background startup finishes.
 
-`cowork/session/defaults/apply` remains the composite "apply provider/model, editable defaults, and MCP enablement" write. Supplying only `cwd` targets the workspace control session; supplying `threadId` as well applies the same composite write directly to that loaded thread session. Within `config`, `memoryGenerationModel` sets an explicit advanced-memory generation model; `clearMemoryGenerationModel: true` removes that workspace override so future generation inherits the session model. The two fields are mutually exclusive. Skill improvement defaults use `skillImprovementEnabled`, `skillImprovementModel`, `clearSkillImprovementModel`, `skillImprovementScope: "user" | "all"`, and `skillImprovementExcludedSkills: string[]`; `skillImprovementModel` and `clearSkillImprovementModel` are mutually exclusive. Tool-calling defaults use `toolCalling: { codeMode?, deferredToolSearch?, strategy? }` (`strategy` ∈ `"auto" | "native" | "harness"`) and `clearToolCalling: true` (mutually exclusive) to persist or clear workspace tool-calling overrides.
+`cowork/session/defaults/apply` remains the composite "apply provider/model, editable defaults, and MCP enablement" write. Supplying only `cwd` targets the workspace control session; supplying `threadId` as well applies the same composite write directly to that loaded thread session. Within `config`, `memoryGenerationModel` sets an explicit advanced-memory generation model; `clearMemoryGenerationModel: true` removes that workspace override so future generation inherits the session model. The two fields are mutually exclusive. Skill improvement defaults use `skillImprovementEnabled`, `skillImprovementModel`, `clearSkillImprovementModel`, `skillImprovementScope: "user" | "all"`, and `skillImprovementExcludedSkills: string[]`; `skillImprovementModel` and `clearSkillImprovementModel` are mutually exclusive. Tool-calling defaults use `toolCalling: { codeMode?, deferredToolSearch?, strategy? }` (`strategy` ∈ `"auto" | "native" | "harness"`) and `clearToolCalling: true` (mutually exclusive) to persist or clear workspace tool-calling overrides. Provider-specific editable defaults use `providerOptions` and `clearProviderOptions: true` (mutually exclusive) to persist or clear workspace provider-option overrides while preserving tool-calling toggles.
 
 `cowork/provider/capabilities/check` resolves native tool-search and programmatic tool-calling capabilities for `{ cwd?, threadId?, provider?, model?, baseUrl?, strategy?, refresh? }`, performing a bounded live `/v1/models/{id}` or `/models/{id}` probe (cached for 15 minutes unless `refresh: true` is set) and returning `{ provider, model, strategy, capabilities: { provider, modelId, endpointHost?, nativeToolSearch?, nativeProgrammaticToolCalling?, source, checkedAtMs?, detail? } }`. When the caller supplies a `baseUrl` override that differs from the configured provider base URL, saved API keys are omitted from the probe request.
 
@@ -741,9 +753,21 @@ The optional `provider` and `model` fields in `cowork/session/defaults/apply` mu
 
 XLSX column widths use one stable seven-pixel maximum-digit-width baseline for the canvas reader and writer. Non-null pixel widths are rounded to whole pixels, encoded as OOXML outer widths in 1/256 units, and limited to 1,785 pixels (255 width units); oversized requests fail without changing the file. Snapshot pixel widths do not depend on previously opened workbooks or a parser's font-width guess. Native spreadsheet applications may display different physical widths with other fonts, DPI, or scaling settings.
 
+Use `cowork/workspace/office/open` with `{ cwd?, path }` to read an editable Word document (`.docx`) or PowerPoint deck (`.pptx`). The server returns `{ ok: true, path, version, kind, pageCount, blocks }`. The canonical path stays within an authorized workspace. `version` contains `modifiedAtMs`, `changeTimeMs`, `size` and a SHA-256 fingerprint of the exact archive bytes. Word uses `kind: "word"` and a single continuous page. PowerPoint uses `kind: "slides"` and zero-based slide numbers in presentation order.
+
+Each block has an opaque revision-specific `id`, a zero-based `page`, a `label`, `text`, `bold`, `italic`, `underline`, and optional `style` and `ranges`. A slide text box may also include a normalized `rect` with `x`, `y`, `width` and `height`. For example, a client can open a file with the following request.
+
+```json
+{"id":"read-1","method":"cowork/workspace/office/open","params":{"path":"Review.docx"}}
+```
+
+Send `cowork/workspace/office/save` with `{ cwd?, path, expectedFileVersion, changes, slideOrder?, saveAs? }`. Pass the previous `version` unchanged as `expectedFileVersion`. Each change identifies one block by `id` and may set `text`, `bold`, `italic`, `underline`, a Word paragraph `style` (`Normal`, `Title`, `Heading1`, or `Heading2`), and `ranges`. Ranges set bold, italic or underline within a half-open interval `[start, end)` in UTF-8 bytes of the updated text. They must be sorted, disjoint and on character boundaries. To reorder slides, pass a permutation of the original slide indices as `slideOrder`. For example, `[1, 0]` swaps the two slides in a two-slide deck. Each save accepts up to 50,000 block changes and 10,000 slide indices.
+
+A successful save atomically replaces the file or creates a copy at `saveAs` with the same extension in an existing workspace folder. The response has the same shape as open. Replace local IDs and the version with those in the response. The server broadcasts `cowork/workspace/fileChanged` for the written path. On failure, `{ ok: false, error: { kind, message } }` describes `unsupported_format`, `not_found`, `outside_workspace`, `parse_error`, `conflict`, `write_error` or `too_large`. A stale fingerprint or an occupied Save As destination returns `conflict` without overwriting the file. The service limits archives to 100 MiB and encoded editor content to 32 MiB. Paired phones need the `workspaceSettings` permission for both methods.
+
 `cowork/workspace/presentation/preview` resolves an exported PowerPoint deck (`.pptx` or `.ppt`) inside the server-owned workspace boundary. Previewing never executes workspace JavaScript or reads guessed PNG caches. The server renders an immutable snapshot through the verified managed LibreOffice launcher and Poppler, with a 25-second overall deadline, bounded output, and an isolated temporary job directory. Successful results are `{ ok: true, dependencies, path, slides, version, renderingMode?, warnings? }`, where `path` is the canonical source path, `dependencies` contains that deck, and `version.fingerprint` is the SHA-256 of the exact source bytes. New servers always provide `renderingMode` (`rendered` or `text`) and `warnings`; clients must visibly identify `text` results as text-only previews that omit images, charts, layout, and styling. If native rendering is unavailable or fails, `.pptx` decks can return a complete text-only slide set with an explanation; partial native slide sets are never reported as successful renders. Legacy `.ppt` decks require the native renderer. JavaScript slide sources must be exported before previewing. Previews are limited to 100 MiB source files, 200 slides, 4 MiB per rendered PNG, and 16 MiB of rendered image data in total.
 
-`cowork/workspace/fileChanged` is a generic invalidation notification emitted for monitored external and agent changes plus successful Canvas, spreadsheet, and web filesystem mutations. Params are `{ cwd, kind: "changed", path, version }` for a changed file or directory and `{ cwd, kind: "deleted", path, version: null }` for a deleted path. Clients should invalidate resources whose requested, canonical, alias, or declared dependency path matches `path`; receiving the same version again is a no-op. A paired mobile (H3) device receives it only after its `initialize`/`initialized` handshake and only with the `workspaceSettings` permission, because it carries workspace file paths.
+`cowork/workspace/fileChanged` is a generic invalidation notification emitted for monitored external and agent changes plus successful Canvas, Office, spreadsheet, and web filesystem mutations. Params are `{ cwd, kind: "changed", path, version }` for a changed file or directory and `{ cwd, kind: "deleted", path, version: null }` for a deleted path. Clients should invalidate resources whose requested, canonical, alias, or declared dependency path matches `path`; receiving the same version again is a no-op. A paired mobile (H3) device receives it only after its `initialize`/`initialized` handshake and only with the `workspaceSettings` permission, because it carries workspace file paths.
 
 `cowork/session/agent/wait` is compact by default: the `agent_wait_result` event returns child summaries, `readyAgentIds`, and `erroredAgentIds`. Clients may set `includeFinalMessage: true` and/or `includeReport: true`; when either flag is set, the wait result includes an `inspections` array for the returned child summaries, including children that remain running when a wait times out. `includeFinalMessage` adds each child's full latest assistant text. `includeReport` adds parsed `<agent_report>` data plus report status fields (`reportRequired`, `reportFound`, `reportValid`, `reportBlockCount`, and `reportDiagnostic`).
 
@@ -938,11 +962,17 @@ present pending checks as progress rather than as a failure, and re-poll until t
 - `cowork/session/agentWaitResult`
 - `cowork/session/workflowProgress`
 - `cowork/session/backupState`
-- `cowork/session/harnessContext`
 - `cowork/agentProfiles/catalog`
 - `cowork/control/event`
 - `cowork/log`
 - `cowork/todos`
+- `workspace/listChanged`
+- `cowork/workspace/fileChanged`
+- `error`
+- `task/created`
+- `task/updated`
+- `task/activity`
+- `task/checkpointCreated`
 
 ### Server-initiated JSON-RPC requests currently available
 
@@ -1036,10 +1066,23 @@ Studio via `cowork/provider/lmstudio/local/start`, and re-issue `turn/start` wit
 Cowork reserves JSON-RPC error code `-32001` for bounded-queue overload handling:
 
 ```json
-{ "id": 42, "error": { "code": -32001, "message": "Server overloaded; retry later." } }
+{ "id": 42, "error": { "code": -32001, "message": "Too many in-flight JSON-RPC requests" } }
 ```
 
 Clients should treat this as retryable and use backoff with jitter.
+
+### Structured `error.data` categories
+
+Domain errors use the standard JSON-RPC codes plus a `category` in `error.data`:
+`task_locked`, `revision_conflict`, `artifact_conflict`, `permission_denied`,
+`interaction_response_not_found`, `interaction_response_conflict`,
+`interaction_response_invalid`, and `interaction_response_not_pending`. Task errors may also
+include `expectedRevision`/`currentRevision` or artifact digests.
+
+Client replies to server requests must be a JSON-RPC result. File-approval and command-approval
+prompts accept `{ "decision": "accept" | "decline" }`, `{ "approved": boolean }`, or a bare
+boolean; user-input prompts accept `{ "answer": string, "skipped"?: boolean }`. An `{"error": ...}`
+member is treated as a malformed reply and the prompt is re-issued.
 
 ## JSON-RPC method and notification reference
 
@@ -1057,6 +1100,47 @@ The remainder of this document describes the JSON-RPC method and notification pa
 - [Session event payload shapes](#session-event-payload-shapes)
 
 ## Protocol v7 Notes
+
+Changes in `7.51`:
+- `cowork/workspace/office/open` and `cowork/workspace/office/save` add versioned DOCX and PPTX editing and non-overwriting Save As.
+
+Changes in `7.50`:
+- Threads add project membership, custom sections, and a persistent manual unread marker.
+  `thread/project/set`, `thread/unread/set`, `thread/section/set`, `thread/section/upsert`,
+  and `thread/section/delete` are registered; project moves never change tool execution cwd.
+- `thread/list` and `cowork/workspace/bootstrap` accept optional `projectId` and return the
+  project's ordered `sections` and thread organization metadata.
+
+Changes in `7.49`:
+- `ping` and the legacy `cowork/mcp/list` alias are now registered methods. `ping` takes no
+  params and returns `{}`.
+- The `harnessContext` notification was removed from the notification list; it was declared
+  but never emitted. The `get` and `set` methods still return the event.
+- `cowork/control/event` now documents the `mcp_server_auth_result` broadcast.
+- `cowork/provider/auth/setApiKey` requires `methodId`; the undocumented `key` alias for
+  `apiKey` is gone.
+- `task/create` and `task/decision/record` no longer require fields the server defaults
+  (`decisions`, `reviewRequired`, `reviewRounds`, `source`, and item-level defaults).
+- `cowork/skills/install` declares `selectedSkillNames`/`overwrite`, `cowork/session/agent/spawn`
+  declares `systemPromptSuffix`, `thread/start` declares `creationKey`, and `turn/start` input
+  parts declare the accepted `input_text`, `mention`, and path-only `file` variants.
+- `turn/steer` and `turn/interrupt` validate the thread and subscribe the connection, matching
+  `turn/start`.
+- Frame limits are 40 MiB for WebSocket messages and 140 MiB for `POST /rpc` bodies, sized for the
+  25MB inline-attachment and 100MB upload budgets after base64 encoding.
+
+Changes in `7.48`:
+- `cowork/provider/runtime/status` for `antigravity-acp` reports `source: "system"` when a
+  compatible installed `agy` (>= 1.5.0) is used, and `pinnedVersion` is the Antigravity CLI
+  release pinned in this build. Managed installs take that release's version, archive URL, and
+  SHA-512 from the repository, never from the live update manifest, and verify the archive before
+  extraction or execution; a managed install newer than the pin is kept, never downgraded.
+  `COWORK_ANTIGRAVITY_ACP_RUNTIME=auto|system|managed` selects the source, and
+  `COWORK_ANTIGRAVITY_ACP_VERSION` may only name the pinned release (install the CLI yourself for
+  any other version). An operator-set `COWORK_ANTIGRAVITY_MANIFEST_BASE_URL` switches managed
+  installs to that manifest, which `checkLatest: true` then refreshes.
+- For a Gemini API key or Google Cloud Application Default Credentials (`AGY_ADC_AUTH=true`),
+  Cowork runs `agy` with an isolated `--gemini-dir`.
 
 Changes in `7.47`:
 - `turn/steer` now claims `clientMessageId` with an exact payload fingerprint and returns a stable
@@ -1149,6 +1233,7 @@ Changes in `7.32`:
 - Added JSON-RPC controls for the runtime-managed Codex app-server payload:
   - `cowork/provider/codexAppServer/status` returns `{ status }` with source, current version, app-pinned version, and whether the installed managed payload matches the app pin.
   - `cowork/provider/codexAppServer/update` downloads/promotes the app-pinned Cowork-managed Codex app-server under `~/.cowork/codex-app-server`; callers cannot select or pin arbitrary versions.
+  - `cowork/provider/runtime/status` (`{ cwd?, provider, checkLatest? }`) and `cowork/provider/runtime/update` (`{ cwd?, provider, force? }`) generalize managed runtime status and installation across `codex-cli`, `claude-sdk`, and `antigravity-acp`, returning `{ provider, status }`. Every managed binary is verified against repo-pinned SHA-256/SHA-512 checksums before extraction or execution and never resolved from `PATH`.
 - Desktop/runtime Codex app-server resolution now downloads and uses the app-pinned Cowork-managed release. Updating the desktop app can bump the code pin so the next runtime use downloads the replacement payload.
 - The current managed runtime pin is Codex app-server `0.160.0`. Release assets are SHA-256 verified for supported macOS, Linux, and Windows architectures before installation or execution.
 
@@ -1192,6 +1277,7 @@ Changes in `7.25`:
 - New server event: `session_snapshot`.
 - `list_sessions` now accepts optional `scope: "all" | "workspace"`; `"workspace"` filters persisted root sessions to the requester session's current `workingDirectory`.
 - Harness-owned session snapshots are now the authoritative desktop/thread hydration source. Renderer-local caches are warm-start only; `.cowork` plus websocket APIs remain canonical.
+- Gemini `providerOptions.google` now exposes the provider-executed Interactions API tool surface: `nativeWebSearchTypes`/`nativeImageSearch`, `nativeUrlContext`, `nativeFileSearch`, and `nativeGoogleMaps`, plus remote MCP servers (`nativeMcpServer`/`nativeMcpServers`). MCP servers carry an endpoint, headers and a credential, so they are read only from the user config file or built-in defaults: the session and workspace config RPCs never set or report them: `cowork/session/defaults/apply` rejects a patch that carries one, `cowork/session/config/set` drops it, and a workspace `.cowork/config.json` cannot add one. A configured server is declared to Gemini only when the session's MCP permissions allow it (the same `enableMcp`, read-only role and profile `allowedMcpServers` rules as Cowork's own MCP tools; an unnamed server never matches an allowlist), so child agents whose role or profile forbids MCP get none. File Search, Maps, and MCP servers are explicit opt-ins; Gemini `code_execution` remains disabled in favor of the harness shell, and `computer_use` is not auto-enabled because it requires a client-side action execution/confirmation loop. Image-search grounding is model-gated: text-oriented models such as `gemini-4-neon` use web search rather than receiving an unsupported `image_search` tool type.
 
 Changes in `7.24`:
 
@@ -1200,7 +1286,7 @@ Changes in `7.24`:
 Changes in `7.23`:
 
 - `set_config.config.providerOptions.google` and `session_config.config.providerOptions.google` now support `nativeWebSearch`.
-- Enabling `providerOptions.google.nativeWebSearch` switches Google/Gemini sessions to the Interactions API built-in `google_search` + `url_context` tools in place of the local `webSearch` and `webFetch` tools.
+- Enabling `providerOptions.google.nativeWebSearch` switches Google/Gemini sessions to the Interactions API built-in `google_search` tool (with `url_context` by default) in place of the local `webSearch` and `webFetch` tools.
 
 Changes in `7.22`:
 
@@ -1403,10 +1489,18 @@ JSON-RPC notifications and method results can also be validated client-side with
 
 Types referenced across multiple messages.
 
+### Thread authorization
+
+`turn/start`, `turn/steer`, and `turn/interrupt` validate that the thread exists and subscribe
+the calling connection. Other thread-targeting control methods (title/model/config setters,
+`thread/fork`) rely on transport-level trust: the local desktop connection, or a mobile H3 device
+holding the corresponding permission grant. Devices are not yet scoped per workspace, so a grant
+applies to every thread id the device can name.
+
 ### ProviderName
 
 ```
-"google" | "openai" | "anthropic" | "bedrock" | "baseten" | "together" | "fireworks" | "firepass" | "nvidia" | "lmstudio" | "opencode-go" | "opencode-zen" | "codex-cli" | "antigravity" | "minimax"
+"google" | "openai" | "anthropic" | "bedrock" | "baseten" | "together" | "fireworks" | "firepass" | "nvidia" | "lmstudio" | "minimax" | "opencode-go" | "opencode-zen" | "codex-cli" | "claude-sdk" | "antigravity-acp"
 ```
 
 ### PublicConfig
@@ -2305,7 +2399,7 @@ Layered MCP server snapshot with auth status, source attribution, and file diagn
 |-------|------|-------------|
 | `type` | `"mcp_servers"` | — |
 | `sessionId` | `string` | Session identifier |
-| `servers` | `Array<MCPServerConfig & { source, inherited, authMode, authScope, authMessage }>` | Effective servers with layer/auth metadata. `enabled: false` servers remain listed but are skipped when agent turns load MCP tools. `MCPServerConfig` accepts an optional `icon` (image URL or `data:` URI) that round-trips through `cowork/mcp/server/upsert`; plugin-provided servers fall back to the owning plugin's `composerIcon`/`logo` when no explicit icon is set. |
+| `servers` | `Array<MCPServerConfig & { source, inherited, authMode, authScope, authMessage }>` | Effective servers with layer/auth metadata. `enabled: false` servers remain listed but are skipped when agent turns load MCP tools. `MCPServerConfig` accepts an optional `icon` (image URL or `data:` URI) that round-trips through `cowork/mcp/server/upsert`; plugin-provided servers fall back to the owning plugin's `composerIcon`/`logo` when no explicit icon is set. Entries may also carry `serverIcons?: Array<{ src, mimeType?, sizes?, theme? }>`: the icons the server itself reported in its MCP `serverInfo` once Cowork has connected to or validated it, always as `data:image/...;base64,` URIs (the server fetches `https:` icons through its SSRF-safe fetcher, at most 128 KiB, image types only). `serverIcons` is read-only and never part of upserted config; prefer `icon` when both are present. |
 | `files` | `Array<{ source, path, exists, editable, legacy, parseError?, serverCount }>` | File-level diagnostics per layer |
 | `warnings` | `string[]` | Optional non-fatal parse warnings |
 
@@ -2342,6 +2436,7 @@ Result of `mcp_server_validate` (or best-effort auto-validation after save/auth 
 | `message` | `string` | Validation detail |
 | `toolCount` | `number?` | Tools discovered on success |
 | `latencyMs` | `number?` | Validation duration in milliseconds |
+| `serverIcons` | `Array<{ src, mimeType?, sizes?, theme? }>?` | Icons the server reported in its `serverInfo`, as `data:` URIs (see `mcp_servers`) |
 
 ---
 
@@ -2438,6 +2533,12 @@ Provider catalog metadata. Sent on connection and after model changes.
 | `all` | `ProviderCatalogEntry[]` | All available providers with their models |
 | `default` | `Record<string, string>` | Default model per provider (includes current session's selection) |
 | `connected` | `string[]` | Provider IDs that are currently usable. For local providers like LM Studio this can be based on reachability rather than stored auth |
+
+Provider discovery checks existing Codex, Claude Code, and Antigravity CLI sign-ins when no
+explicit credentials are configured. A detected client is listed in `connected` and reported
+by `cowork/provider/status/refresh` with `mode: "oauth"` and `methodId: "oauth_client"`.
+This status identifies a sign-in managed by the client. It is never a method for starting a
+Cowork login or signing out of the client. Antigravity uses its [official ACP interface](https://antigravity.google/docs/cli/acp/).
 
 Model entries may carry an optional `enabled` flag. When absent, the model is enabled. `"enabled": false` means the model should be hidden from model pickers, but an explicit selection of a disabled model is still honored at turn time — disabling is a visibility preference, not a hard block. Defaults: open-model aggregator providers (Together AI, NVIDIA, MiniMax, Baseten, Fireworks, Fire Pass, OpenCode) enable a curated cross-provider set — Nemotron 3 Ultra, MiniMax M3, GLM 5.2, Kimi K2.6, DeepSeek V4 Pro, and DeepSeek V4 Flash (matched by model ID, including provider-specific spellings such as `kimi-k2p6`) — falling back to the model registry when a catalog carries none of them. Other providers enable their registry models; user-added custom models and Codex app-server models are always enabled by default. Everything else starts disabled. Clients change preferences with `cowork/provider/model/setEnabled` (params: `cwd?`, `provider`, `models: [{ "id": string, "enabled": boolean }, ...]`) and clear a provider's overrides with `cowork/provider/model/resetEnabled` (params: `cwd?`, `provider`); both return the updated `provider_catalog` event as `{ "event": ... }`. LM Studio is excluded — its model visibility is a client-side concern.
 
@@ -3395,6 +3496,30 @@ Message history response to `get_messages`.
 | `offset` | `number` | Start index of this slice |
 | `limit` | `number` | Requested limit |
 
+**Visualization references in assistant text.** A model can place `[## visualization <id>]` outside code fences at the point where a figure belongs. The same ID can be used as the optional `visualization` string on a desktop `handoff` UI block. The built-in `visualize` tool returns the reference and, for models with image input, a PNG preview. The ID is the 64-character lowercase SHA-256 digest of the saved file. Resolve every format strictly inside the message's execution workspace and verify the digest before rendering.
+
+- The `html` input accepts a self-contained SVG and saves a static `visualizations/<id>.png`. Its preview is the saved file.
+- The `chart` input accepts a title, `bar` or `line` kind, category labels, named numeric series, and an optional unit and target. It saves a portable `visualizations/<id>.html` with a separate PNG preview for the model. Native clients read and validate the JSON payload in the `cowork-chart` data element and draw their own interactive controls.
+- The `javascript` input saves a JSON object containing `title` and `javascript` in `visualizations/<id>.json`. Cowork runs the function body in a fresh QuickJS context on a worker thread. The model sees a PNG of the initial frame. The script receives `width` (720), `height` (360), `dark`, a mutable JSON object named `state` and an `event` object. Return a string of inner SVG elements or `{svg, caption, animate}`. The renderer owns the outer SVG and validates every frame. Set `animate` to true to offer native Play and Pause controls.
+
+  The first event is `init`. Pointer events are `move` and `click` with logical `x` and `y`, plus `leave`. A `key` event supplies an arrow key name such as `ArrowRight` or `Enter`. Playback supplies `tick` events with `dt` in seconds. Only `state` survives between events. Reset and reopening the application start a fresh session. Generated code has no DOM, filesystem, network, imports or tool bindings. The runtime allows 32 KiB of source, 16 KiB of JSON state, a 12 MiB JavaScript heap and a 100 ms JavaScript deadline per event. The VM runs inside the host process and provides no OS-level isolation.
+
+  This example moves a dot to the clicked position. It also responds to the left and right arrow keys after the drawing receives focus.
+
+  ```js
+  state.x ??= width / 2
+  if (event.type === "click") state.x = event.x
+  if (event.type === "key" && event.key === "ArrowLeft") state.x -= 10
+  if (event.type === "key" && event.key === "ArrowRight") state.x += 10
+  state.x = Math.max(16, Math.min(width - 16, state.x))
+  return {
+    svg: `<circle cx="${state.x}" cy="${height / 2}" r="16" fill="#0d9488"/>`,
+    caption: `Click or use the arrow keys to move the dot. X = ${Math.round(state.x)}`
+  }
+  ```
+
+Treat the ID as opaque. Never run scripts from HTML or SVG, follow URLs, or substitute an arbitrary path. Clients without the workspace or format support can keep the surrounding text and show the figure as unavailable.
+
 ---
 
 ### sessions
@@ -3854,6 +3979,17 @@ Current runtime config. Sent on connection and after `set_config`.
       },
       "google": {
         "nativeWebSearch": true,
+        "nativeWebSearchTypes": ["web_search", "image_search"],
+        "nativeUrlContext": true,
+        "nativeFileSearch": {
+          "storeNames": ["fileSearchStores/example-store"],
+          "topK": 8
+        },
+        "nativeGoogleMaps": {
+          "enableWidget": true,
+          "latitude": 37.7749,
+          "longitude": -122.4194
+        },
         "thinkingConfig": {
           "thinkingLevel": "low"
         }
@@ -3887,7 +4023,7 @@ Current runtime config. Sent on connection and after `set_config`.
 | `config.allowedChildModelRefs` | `string[]` | Exact cross-provider child target refs allowed for this workspace |
 | `config.maxSteps` | `number` | Maximum steps per turn |
 | `config.toolCalling` | `{ codeMode: boolean, deferredToolSearch: boolean, strategy: "auto" \| "native" \| "harness" }` | Effective deferred tool-search, programmatic tool-calling (`codeMode`), and execution strategy settings |
-| `config.providerOptions` | `object?` | Editable provider options when configured |
+| `config.providerOptions` | `object?` | Editable provider options when configured. The editable sections are `openai`, `codex-cli`, `google`, `lmstudio`, `anthropic`, `bedrock`, `together`, `fireworks`, `firepass`, `opencode-go`, `opencode-zen`, `claude-sdk` and `antigravity-acp`; the same sections are written to the workspace config when a default is saved, and `clearProviderOptions: true` deletes them. Endpoint, header and credential overrides are never editable (except a loopback `lmstudio.baseUrl`) |
 | `config.userName` | `string` | Effective user name |
 | `config.userProfile` | `object` | Effective user profile metadata used for prompt injection |
 | `config.userProfile.instructions` | `string` | Effective profile instructions |
@@ -3904,14 +4040,24 @@ Current runtime config. Sent on connection and after `set_config`.
 | `config.providerOptions.codex-cli.webSearch.contextSize` | `"low" \| "medium" \| "high"` | Codex native web-search context size forwarded to Codex app-server as `tools.web_search.context_size` |
 | `config.providerOptions.codex-cli.webSearch.allowedDomains` | `string[]` | Codex native web-search allowed domains forwarded to Codex app-server as `tools.web_search.allowed_domains` |
 | `config.providerOptions.codex-cli.webSearch.location` | `{ country?, region?, city?, timezone? }` | Codex native web-search approximate location forwarded to Codex app-server as `tools.web_search.location` |
-| `config.providerOptions.google.nativeWebSearch` | `boolean` | Current Gemini built-in Search + URL Context toggle |
-| `config.providerOptions.google.thinkingConfig.thinkingLevel` | `"minimal" \| "low" \| "medium" \| "high"` | Current explicit Gemini `thinking_level` override when set. Omitted means the workspace is using Gemini's dynamic default |
+| `config.providerOptions.google.nativeWebSearch` | `boolean` | Current Gemini built-in Google Search toggle |
+| `config.providerOptions.google.nativeWebSearchTypes` | `Array<"web_search" \| "image_search">` | Optional explicit Gemini search grounding types; web search is the default, with image search added by default only for image models that support Google image-search grounding |
+| `config.providerOptions.google.nativeImageSearch` | `boolean` | Convenience image-search opt-out when `nativeWebSearchTypes` is not explicit; ignored on models that do not support image-search grounding |
+| `config.providerOptions.google.nativeUrlContext` | `boolean` | Gemini built-in URL Context toggle; defaults to the native-search setting when web access is authorized |
+| `config.providerOptions.google.nativeFileSearch` | `string[] \| { enabled?, storeNames?, fileSearchStoreNames?, topK?, metadataFilter? }` | Explicit Gemini File Search store configuration. At least one store name is required before the tool is sent |
+| `config.providerOptions.google.nativeGoogleMaps` | `boolean \| { enabled?, enableWidget?, latitude?, longitude? }` | Explicit Gemini Maps tool configuration. Coordinates are optional user-location context and are only sent when configured |
+| `config.providerOptions.google.nativeMcpServer(s)` | — | Not editable or reported here: a remote MCP server carries an endpoint, headers and a credential, so it is honored only from the user config or built-in defaults (never from a workspace `.cowork/config.json`); `cowork/session/defaults/apply` rejects it and `cowork/session/config/set` drops it |
+| `config.providerOptions.google.thinkingConfig.thinkingLevel` | `"minimal" \| "low" \| "medium" \| "high" \| "xhigh"` | Current explicit Gemini `thinking_level` override when set. Omitted means the workspace is using Gemini's dynamic default; unsupported levels are dropped or downgraded per model |
 | `config.providerOptions.google.responseFormat` | `unknown` | Optional Gemini Interactions `response_format` payload for structured responses |
 | `config.providerOptions.google.responseMimeType` | `string` | Optional Gemini Interactions `response_mime_type` such as application/json |
 | `config.providerOptions.lmstudio.baseUrl` | `string` | Current LM Studio base URL override |
 | `config.providerOptions.lmstudio.contextLength` | `number` | Current requested LM Studio context length override |
 | `config.providerOptions.lmstudio.autoLoad` | `boolean` | Current LM Studio eager-load toggle |
 | `config.providerOptions.lmstudio.reloadOnContextMismatch` | `boolean` | Current LM Studio reload-on-context-mismatch toggle |
+| `config.providerOptions.lmstudio.reasoningEffort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Current LM Studio reasoning effort |
+| `config.providerOptions.anthropic.effort` / `.reasoningEffort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Current Anthropic effort |
+| `config.providerOptions.anthropic.thinking` | `{ type?: "adaptive" \| "enabled" \| "disabled", budgetTokens?: number }` | Current Anthropic thinking mode and budget |
+| `config.providerOptions.<bedrock \| together \| fireworks \| firepass \| opencode-go \| opencode-zen \| claude-sdk \| antigravity-acp>.reasoningEffort` / `.effort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Current reasoning effort for that provider |
 
 ---
 

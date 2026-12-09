@@ -11,10 +11,11 @@ use serde_json::Value;
 /// Canonical minified JSON Schema bundle for the Cowork WebSocket JSON-RPC-lite wire protocol.
 const CANONICAL_WS_JSONRPC_SCHEMA_JSON: &str = include_str!("ws_jsonrpc_schema.json");
 
-/// All 163 client-to-server JSON-RPC-lite request/handshake methods across the 21 protocol namespaces.
+/// Client-to-server JSON-RPC-lite request/handshake methods across the protocol namespaces.
 pub const REQUEST_METHODS: &[&str] = &[
     "initialize",
     "initialized",
+    "ping",
     "thread/start",
     "thread/resume",
     "thread/list",
@@ -27,6 +28,11 @@ pub const REQUEST_METHODS: &[&str] = &[
     "thread/fork",
     "thread/pinned/set",
     "thread/archived/set",
+    "thread/project/set",
+    "thread/unread/set",
+    "thread/section/set",
+    "thread/section/upsert",
+    "thread/section/delete",
     "cowork/session/title/set",
     "cowork/session/state/read",
     "cowork/session/model/set",
@@ -59,6 +65,8 @@ pub const REQUEST_METHODS: &[&str] = &[
     "cowork/provider/capabilities/check",
     "cowork/provider/codexAppServer/status",
     "cowork/provider/codexAppServer/update",
+    "cowork/provider/runtime/status",
+    "cowork/provider/runtime/update",
     "cowork/provider/lmstudio/local/status",
     "cowork/provider/lmstudio/local/start",
     "cowork/provider/auth/authorize",
@@ -109,6 +117,7 @@ pub const REQUEST_METHODS: &[&str] = &[
     "cowork/marketplaces/detail",
     "cowork/marketplaces/add",
     "cowork/marketplaces/remove",
+    "cowork/mcp/list",
     "cowork/import/list",
     "cowork/import/plugin",
     "cowork/import/skill",
@@ -149,6 +158,8 @@ pub const REQUEST_METHODS: &[&str] = &[
     "cowork/workspace/spreadsheet/workbook",
     "cowork/workspace/spreadsheet/version",
     "cowork/workspace/spreadsheet/patch",
+    "cowork/workspace/office/open",
+    "cowork/workspace/office/save",
     "cowork/workspace/presentation/preview",
     "task/create",
     "task/list",
@@ -178,9 +189,10 @@ pub const REQUEST_METHODS: &[&str] = &[
     "task/retry",
 ];
 
-/// All 162 server-to-client JSON-RPC-lite result schemas (every request method except `initialized`).
+/// Server-to-client JSON-RPC-lite result schemas (every request method except `initialized`).
 pub const RESULT_METHODS: &[&str] = &[
     "initialize",
+    "ping",
     "thread/start",
     "thread/resume",
     "thread/list",
@@ -193,6 +205,11 @@ pub const RESULT_METHODS: &[&str] = &[
     "thread/fork",
     "thread/pinned/set",
     "thread/archived/set",
+    "thread/project/set",
+    "thread/unread/set",
+    "thread/section/set",
+    "thread/section/upsert",
+    "thread/section/delete",
     "cowork/session/title/set",
     "cowork/session/state/read",
     "cowork/session/model/set",
@@ -225,6 +242,8 @@ pub const RESULT_METHODS: &[&str] = &[
     "cowork/provider/capabilities/check",
     "cowork/provider/codexAppServer/status",
     "cowork/provider/codexAppServer/update",
+    "cowork/provider/runtime/status",
+    "cowork/provider/runtime/update",
     "cowork/provider/lmstudio/local/status",
     "cowork/provider/lmstudio/local/start",
     "cowork/provider/auth/authorize",
@@ -275,6 +294,7 @@ pub const RESULT_METHODS: &[&str] = &[
     "cowork/marketplaces/detail",
     "cowork/marketplaces/add",
     "cowork/marketplaces/remove",
+    "cowork/mcp/list",
     "cowork/import/list",
     "cowork/import/plugin",
     "cowork/import/skill",
@@ -315,6 +335,8 @@ pub const RESULT_METHODS: &[&str] = &[
     "cowork/workspace/spreadsheet/workbook",
     "cowork/workspace/spreadsheet/version",
     "cowork/workspace/spreadsheet/patch",
+    "cowork/workspace/office/open",
+    "cowork/workspace/office/save",
     "cowork/workspace/presentation/preview",
     "task/create",
     "task/list",
@@ -344,7 +366,7 @@ pub const RESULT_METHODS: &[&str] = &[
     "task/retry",
 ];
 
-/// All 36 server-to-client JSON-RPC-lite notification methods.
+/// Server-to-client JSON-RPC-lite notification methods.
 pub const NOTIFICATION_METHODS: &[&str] = &[
     "thread/started",
     "thread/closed",
@@ -365,7 +387,6 @@ pub const NOTIFICATION_METHODS: &[&str] = &[
     "cowork/session/budgetWarning",
     "cowork/session/budgetExceeded",
     "cowork/session/backupState",
-    "cowork/session/harnessContext",
     "cowork/session/agentList",
     "cowork/session/agentSpawned",
     "cowork/session/agentStatus",
@@ -384,7 +405,7 @@ pub const NOTIFICATION_METHODS: &[&str] = &[
     "cowork/workspace/fileChanged",
 ];
 
-/// All 2 server-to-client interactive JSON-RPC-lite request methods (`id` + `method`).
+/// Server-to-client interactive JSON-RPC-lite request methods (`id` + `method`).
 pub const SERVER_REQUEST_METHODS: &[&str] = &[
     "item/tool/requestUserInput",
     "item/commandExecution/requestApproval",

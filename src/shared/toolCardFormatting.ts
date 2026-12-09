@@ -9,7 +9,7 @@
 import { ASK_SKIP_TOKEN } from "./ask";
 import type { ToolFeedState } from "./toolFeedState";
 
-export type ToolCardDetailsRow = {
+type ToolCardDetailsRow = {
   label: string;
   value: string;
 };
@@ -47,7 +47,7 @@ export function getRecordValue(record: Record<string, unknown>, keys: string[]):
   return undefined;
 }
 
-export function recordStringArray(record: Record<string, unknown>, key: string): string[] {
+function recordStringArray(record: Record<string, unknown>, key: string): string[] {
   const value = record[key];
   if (!Array.isArray(value)) return [];
   return value.filter(
@@ -60,10 +60,20 @@ function firstStringArrayValue(record: Record<string, unknown>, key: string): st
   return values[0] ?? null;
 }
 
-function nativeGoogleToolKind(name: string): "web-search" | "url-context" | null {
+type NativeGoogleToolKind =
+  | "web-search"
+  | "url-context"
+  | "file-search"
+  | "google-maps"
+  | "mcp-server-tool";
+
+function nativeGoogleToolKind(name: string): NativeGoogleToolKind | null {
   const normalized = name.toLowerCase();
   if (normalized === "nativewebsearch") return "web-search";
   if (normalized === "nativeurlcontext") return "url-context";
+  if (normalized === "nativefilesearch") return "file-search";
+  if (normalized === "nativegooglemaps") return "google-maps";
+  if (normalized === "nativemcpservertool") return "mcp-server-tool";
   return null;
 }
 
@@ -76,6 +86,15 @@ export function humanizeToolName(name: string): string {
   if (nativeKind === "url-context") {
     return "URL Context";
   }
+  if (nativeKind === "file-search") {
+    return "File Search";
+  }
+  if (nativeKind === "google-maps") {
+    return "Google Maps";
+  }
+  if (nativeKind === "mcp-server-tool") {
+    return "MCP Tool";
+  }
   const compact = name.replace(/^tool[:._-]?/i, "");
   const withSpaces = compact.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ");
   const trimmed = withSpaces.trim();
@@ -83,7 +102,7 @@ export function humanizeToolName(name: string): string {
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
-export function nativeWebSearchAction(value: unknown): Record<string, unknown> | null {
+function nativeWebSearchAction(value: unknown): Record<string, unknown> | null {
   if (!isRecord(value)) return null;
   if (isRecord(value.action)) return value.action;
   const actionType = getRecordValue(value, ["type"]);
@@ -151,6 +170,22 @@ export function summarizeSharedToolArgs(
     if (urls.length > 1) return `Reading ${urls.length} URLs`;
     return "Reading URL context";
   }
+  if (nativeKind === "file-search") {
+    return "Searching files";
+  }
+  if (nativeKind === "google-maps") {
+    const queries = recordStringArray(args, "queries");
+    if (queries.length === 1 && queries[0]) return `Searching Maps: ${truncate(queries[0], 90)}`;
+    if (queries.length > 1) return `Searching Maps: ${queries.length} queries`;
+    return "Searching Google Maps";
+  }
+  if (nativeKind === "mcp-server-tool") {
+    const tool = getRecordValue(args, ["name", "toolName"]);
+    const server = getRecordValue(args, ["server_name", "serverName"]);
+    if (tool && server) return `${truncate(toText(tool), 48)} on ${truncate(toText(server), 48)}`;
+    if (tool) return truncate(toText(tool), 90);
+    return "Calling MCP tool";
+  }
 
   const base = name.toLowerCase();
   if (base === "websearch") {
@@ -205,11 +240,20 @@ function summarizeAskResult(result: unknown): string | null {
 }
 
 function summarizeNativeGoogleToolResult(
-  nativeKind: "web-search" | "url-context",
+  nativeKind: NativeGoogleToolKind,
   state: ToolFeedState,
   result: unknown,
 ): string {
-  const waitingLabel = nativeKind === "url-context" ? "Reading URL context" : "Searching the web";
+  const waitingLabel =
+    nativeKind === "url-context"
+      ? "Reading URL context"
+      : nativeKind === "file-search"
+        ? "Searching files"
+        : nativeKind === "google-maps"
+          ? "Searching Google Maps"
+          : nativeKind === "mcp-server-tool"
+            ? "Calling MCP tool"
+            : "Searching the web";
   if (state === "input-streaming" || state === "input-available") {
     return waitingLabel;
   }
@@ -223,11 +267,12 @@ function summarizeNativeGoogleToolResult(
         return truncate(`Error: ${toText(error)}`, 90);
       }
     }
-    return state === "output-denied"
-      ? "Denied"
-      : nativeKind === "url-context"
-        ? "URL context failed"
-        : "Web search failed";
+    if (state === "output-denied") return "Denied";
+    if (nativeKind === "url-context") return "URL context failed";
+    if (nativeKind === "file-search") return "File search failed";
+    if (nativeKind === "google-maps") return "Google Maps search failed";
+    if (nativeKind === "mcp-server-tool") return "MCP tool failed";
+    return "Web search failed";
   }
 
   if (!isRecord(result)) return "Completed";
@@ -239,6 +284,31 @@ function summarizeNativeGoogleToolResult(
     if (queries.length === 1 && queries[0]) return `Search: ${truncate(queries[0], 90)}`;
     if (queries.length > 1) return `Searches: ${queries.length}`;
     return "Completed";
+  }
+
+  if (nativeKind === "file-search") {
+    const retrievalCount = getRecordValue(result, ["retrievalCount"]);
+    if (typeof retrievalCount === "number" && retrievalCount > 0) {
+      return `Retrieved ${retrievalCount} chunks`;
+    }
+    const results = Array.isArray(result.results) ? result.results.length : 0;
+    return results > 0 ? `File results: ${results}` : "File search completed";
+  }
+  if (nativeKind === "google-maps") {
+    const placeCount = getRecordValue(result, ["placeCount"]);
+    if (typeof placeCount === "number" && placeCount > 0) {
+      return placeCount === 1 ? "1 place found" : `${placeCount} places found`;
+    }
+    const queries = recordStringArray(result, "queries");
+    if (queries.length > 0) return `Maps searches: ${queries.length}`;
+    return "Maps search completed";
+  }
+  if (nativeKind === "mcp-server-tool") {
+    const text = getRecordValue(result, ["text"]);
+    if (typeof text === "string" && text.trim()) return truncate(text.trim(), 90);
+    const tool = getRecordValue(result, ["name"]);
+    if (tool) return `${truncate(toText(tool), 60)} completed`;
+    return "MCP tool completed";
   }
 
   const urls = recordStringArray(result, "urls");

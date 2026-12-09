@@ -116,17 +116,74 @@ const providerOptionsCodexSchema = providerOptionsOpenAiSchema
   })
   .strict();
 
+const googleNativeFileSearchSchema = z.union([
+  z.array(z.string().trim().min(1)).min(1),
+  z
+    .object({
+      enabled: z.boolean().optional(),
+      storeNames: z.array(z.string().trim().min(1)).optional(),
+      fileSearchStoreNames: z.array(z.string().trim().min(1)).optional(),
+      topK: z.number().int().positive().optional(),
+      metadataFilter: z.string().trim().min(1).optional(),
+    })
+    .strict(),
+]);
+
+const googleNativeMapsSchema = z.union([
+  z.boolean(),
+  z
+    .object({
+      enabled: z.boolean().optional(),
+      enableWidget: z.boolean().optional(),
+      latitude: z.number().finite().optional(),
+      longitude: z.number().finite().optional(),
+    })
+    .strict(),
+]);
+
+// `nativeMcpServer`/`nativeMcpServers` are deliberately absent (and so rejected by `.strict()`):
+// a remote Gemini MCP server carries an endpoint, headers and a credential, so it is honored
+// only from the user config or built-in defaults, never set or reported over the session API.
 const providerOptionsGoogleSchema = z
   .object({
     nativeWebSearch: z.boolean().optional(),
+    nativeImageSearch: z.boolean().optional(),
+    nativeWebSearchTypes: z
+      .array(z.enum(["web_search", "image_search"]))
+      .min(1)
+      .optional(),
+    nativeUrlContext: z.boolean().optional(),
+    nativeFileSearch: googleNativeFileSearchSchema.optional(),
+    nativeGoogleMaps: googleNativeMapsSchema.optional(),
     thinkingConfig: z
       .object({
-        thinkingLevel: z.enum(GOOGLE_THINKING_LEVEL_VALUES).optional(),
+        thinkingLevel: z.enum([...GOOGLE_THINKING_LEVEL_VALUES, "dynamic"]).optional(),
       })
       .strict()
       .optional(),
     responseFormat: z.unknown().optional(),
     responseMimeType: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+const providerOptionsAnthropicSchema = z
+  .object({
+    effort: z.enum(OPENAI_REASONING_EFFORT_VALUES).optional(),
+    reasoningEffort: z.enum(OPENAI_REASONING_EFFORT_VALUES).optional(),
+    thinking: z
+      .object({
+        type: z.enum(["adaptive", "enabled", "disabled"]).optional(),
+        budgetTokens: z.number().int().positive().optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+const providerOptionsReasoningEffortSchema = z
+  .object({
+    reasoningEffort: z.enum(OPENAI_REASONING_EFFORT_VALUES).optional(),
+    effort: z.enum(OPENAI_REASONING_EFFORT_VALUES).optional(),
   })
   .strict();
 
@@ -136,6 +193,7 @@ const providerOptionsLmStudioSchema = z
     contextLength: z.number().int().positive().optional(),
     autoLoad: z.boolean().optional(),
     reloadOnContextMismatch: z.boolean().optional(),
+    reasoningEffort: z.enum(OPENAI_REASONING_EFFORT_VALUES).optional(),
   })
   .strict();
 
@@ -144,7 +202,16 @@ const editableProviderOptionsSchema = z
     openai: providerOptionsOpenAiSchema.optional(),
     "codex-cli": providerOptionsCodexSchema.optional(),
     google: providerOptionsGoogleSchema.optional(),
+    anthropic: providerOptionsAnthropicSchema.optional(),
+    bedrock: providerOptionsReasoningEffortSchema.optional(),
     lmstudio: providerOptionsLmStudioSchema.optional(),
+    together: providerOptionsReasoningEffortSchema.optional(),
+    fireworks: providerOptionsReasoningEffortSchema.optional(),
+    firepass: providerOptionsReasoningEffortSchema.optional(),
+    "opencode-go": providerOptionsReasoningEffortSchema.optional(),
+    "opencode-zen": providerOptionsReasoningEffortSchema.optional(),
+    "claude-sdk": providerOptionsReasoningEffortSchema.optional(),
+    "antigravity-acp": providerOptionsReasoningEffortSchema.optional(),
   })
   .strict();
 
@@ -233,7 +300,8 @@ const providerCatalogModelEntrySchema = z
     runtimeOverrides: z.record(z.string(), z.unknown()).optional(),
     enabled: z.boolean().optional(),
   })
-  .strict();
+  // Additive Rust fields must not throw away the whole catalog notification on older clients.
+  .passthrough();
 
 const providerCatalogEntrySchema = z
   .object({
@@ -375,6 +443,13 @@ const codexAppServerInstallStatusSchema = z
 
 const codexAppServerInstallStatusEnvelopeSchema = z
   .object({
+    status: codexAppServerInstallStatusSchema,
+  })
+  .strict();
+
+const providerRuntimeInstallStatusEnvelopeSchema = z
+  .object({
+    provider: providerNameSchema,
     status: codexAppServerInstallStatusSchema,
   })
   .strict();
@@ -1603,6 +1678,22 @@ const providerCodexAppServerUpdateRequestSchema = z
   })
   .strict();
 
+const providerRuntimeStatusRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    provider: providerNameSchema,
+    checkLatest: z.boolean().optional(),
+  })
+  .strict();
+
+const providerRuntimeUpdateRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    provider: providerNameSchema,
+    force: z.boolean().optional(),
+  })
+  .strict();
+
 const providerLmStudioLocalStatusRequestSchema = z
   .object({
     cwd: optionalNonEmptyTrimmedStringSchema,
@@ -2117,6 +2208,7 @@ const sessionDefaultsApplyRequestSchema = z
         allowedChildModelRefs: z.array(z.string()).optional(),
         workflowMaxConcurrentAgents: z.number().int().min(1).max(16).optional(),
         providerOptions: editableProviderOptionsSchema.optional(),
+        clearProviderOptions: z.boolean().optional(),
         userName: z.string().optional(),
         userProfile: userProfileSchema.optional(),
         featureFlags: z
@@ -2134,15 +2226,126 @@ const sessionDefaultsApplyRequestSchema = z
     message: "provider and model must be supplied together",
   });
 
+const officeVersionSchema = z
+  .object({
+    modifiedAtMs: z.number(),
+    changeTimeMs: z.number(),
+    size: z.number().int().nonnegative(),
+    fingerprint: nonEmptyTrimmedStringSchema,
+  })
+  .strict();
+
+const officeFormatting = {
+  bold: z.boolean().optional(),
+  italic: z.boolean().optional(),
+  underline: z.boolean().optional(),
+};
+const officeRangesSchema = z.array(
+  z
+    .object({
+      start: z.number().int().nonnegative(),
+      end: z.number().int().nonnegative(),
+      ...officeFormatting,
+    })
+    .strict(),
+);
+const officeOpenSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    path: nonEmptyTrimmedStringSchema,
+  })
+  .strict();
+const officeSaveSchema = officeOpenSchema.extend({
+  expectedFileVersion: officeVersionSchema,
+  changes: z
+    .array(
+      z
+        .object({
+          id: nonEmptyTrimmedStringSchema,
+          text: z.string().optional(),
+          style: z.enum(["Normal", "Title", "Heading1", "Heading2"]).optional(),
+          ...officeFormatting,
+          ranges: officeRangesSchema.optional(),
+        })
+        .strict(),
+    )
+    .max(50_000),
+  slideOrder: z
+    .array(z.number().int().nonnegative())
+    .max(10_000)
+    .refine((order) => new Set(order).size === order.length)
+    .optional(),
+  saveAs: optionalNonEmptyTrimmedStringSchema,
+});
+
+const officeResultSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      ok: z.literal(true),
+      path: nonEmptyTrimmedStringSchema,
+      version: officeVersionSchema,
+      kind: z.enum(["word", "slides"]),
+      pageCount: z.number().int().nonnegative(),
+      blocks: z.array(
+        z
+          .object({
+            id: nonEmptyTrimmedStringSchema,
+            page: z.number().int().nonnegative(),
+            label: z.string(),
+            text: z.string(),
+            style: z.string().optional(),
+            bold: z.boolean(),
+            italic: z.boolean(),
+            underline: z.boolean(),
+            ranges: officeRangesSchema.optional(),
+            rect: z
+              .object({
+                x: z.number(),
+                y: z.number(),
+                width: z.number(),
+                height: z.number(),
+              })
+              .strict()
+              .optional(),
+          })
+          .strict(),
+      ),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      error: z
+        .object({
+          kind: z.enum([
+            "unsupported_format",
+            "not_found",
+            "outside_workspace",
+            "parse_error",
+            "conflict",
+            "write_error",
+            "too_large",
+          ]),
+          message: z.string(),
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+
 // --- Control request/result registries ---
 
 export const jsonRpcControlRequestSchemas = {
+  "cowork/workspace/office/open": officeOpenSchema,
+  "cowork/workspace/office/save": officeSaveSchema,
   "cowork/provider/catalog/read": providerCatalogReadRequestSchema,
   "cowork/provider/authMethods/read": providerAuthMethodsReadRequestSchema,
   "cowork/provider/status/refresh": providerStatusRefreshRequestSchema,
   "cowork/provider/capabilities/check": providerCapabilitiesCheckRequestSchema,
   "cowork/provider/codexAppServer/status": providerCodexAppServerStatusRequestSchema,
   "cowork/provider/codexAppServer/update": providerCodexAppServerUpdateRequestSchema,
+  "cowork/provider/runtime/status": providerRuntimeStatusRequestSchema,
+  "cowork/provider/runtime/update": providerRuntimeUpdateRequestSchema,
   "cowork/provider/lmstudio/local/status": providerLmStudioLocalStatusRequestSchema,
   "cowork/provider/lmstudio/local/start": providerLmStudioLocalStartRequestSchema,
   "cowork/runtime/libreoffice/check": libreOfficeRuntimeCheckRequestSchema,
@@ -2242,12 +2445,16 @@ export const jsonRpcControlRequestSchemas = {
 } as const;
 
 export const jsonRpcControlResultSchemas = {
+  "cowork/workspace/office/open": officeResultSchema,
+  "cowork/workspace/office/save": officeResultSchema,
   "cowork/provider/catalog/read": sessionEventEnvelope(providerCatalogEventSchema),
   "cowork/provider/authMethods/read": sessionEventEnvelope(providerAuthMethodsEventSchema),
   "cowork/provider/status/refresh": sessionEventEnvelope(providerStatusEventSchema),
   "cowork/provider/capabilities/check": providerCapabilitiesCheckResultSchema,
   "cowork/provider/codexAppServer/status": codexAppServerInstallStatusEnvelopeSchema,
   "cowork/provider/codexAppServer/update": codexAppServerInstallStatusEnvelopeSchema,
+  "cowork/provider/runtime/status": providerRuntimeInstallStatusEnvelopeSchema,
+  "cowork/provider/runtime/update": providerRuntimeInstallStatusEnvelopeSchema,
   "cowork/provider/lmstudio/local/status": lmStudioLocalStatusEnvelopeSchema,
   "cowork/provider/lmstudio/local/start": lmStudioLocalStartEnvelopeSchema,
   "cowork/runtime/libreoffice/check": libreOfficeRuntimeDiagnosticEnvelopeSchema,
@@ -2392,6 +2599,4 @@ const runtimeControlSchemas = pickJsonRpcControlSchemas([
 
 export const jsonRpcRuntimeResultSchemas = runtimeControlSchemas.results;
 
-export type CodexAppServerInstallStatus = z.infer<typeof codexAppServerInstallStatusSchema>;
-export type LibreOfficeRuntimeDiagnostic = z.infer<typeof libreOfficeRuntimeDiagnosticSchema>;
 export type ProviderCapabilitiesCheckResult = z.infer<typeof providerCapabilitiesCheckResultSchema>;

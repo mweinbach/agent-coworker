@@ -134,16 +134,22 @@ impl WorkspaceTaskSubscribers {
             .into_owned()
     }
 
-    pub fn register(&self, connection_id: &str, cwd: &str, task_read_allowed: bool) {
+    fn register(&self, runtime: &ServerRuntimeState, connection_id: &str, cwd: &str) {
         if connection_id.is_empty() || connection_id == "internal" {
             return;
         }
         let key = Self::canonical_key(cwd);
         let mut st = self.inner.lock();
+        // Check current grants while holding the same lock as disconnect and revocation.
+        if runtime.is_connection_closed(connection_id)
+            || !runtime.is_task_read_allowed(connection_id)
+        {
+            return;
+        }
         st.subscribers
             .entry(key)
             .or_default()
-            .insert(connection_id.to_owned(), task_read_allowed);
+            .insert(connection_id.to_owned(), true);
     }
 
     pub fn begin_buffered_registration(
@@ -159,6 +165,11 @@ impl WorkspaceTaskSubscribers {
         let workspace_path = Self::canonical_key(cwd);
         {
             let mut st = self.inner.lock();
+            if runtime.is_connection_closed(connection_id)
+                || !runtime.is_task_read_allowed(connection_id)
+            {
+                return None;
+            }
             if st
                 .subscribers
                 .get(&workspace_path)
@@ -224,6 +235,12 @@ impl WorkspaceTaskSubscribers {
             pending_msgs
         };
 
+        if runtime.is_connection_closed(connection_id)
+            || !runtime.is_task_read_allowed(connection_id)
+        {
+            self.remove_connection(connection_id);
+            return;
+        }
         for (method, params) in flushed {
             runtime.send_to_connection(
                 connection_id,
@@ -325,6 +342,10 @@ impl WorkspaceTaskSubscribers {
             direct
         };
 
+        let direct_targets: Vec<_> = direct_targets
+            .into_iter()
+            .filter(|cid| runtime.is_task_read_allowed(cid) && !runtime.is_connection_closed(cid))
+            .collect();
         if direct_targets.is_empty() {
             return;
         }
@@ -332,8 +353,8 @@ impl WorkspaceTaskSubscribers {
             method: notification.method.to_owned(),
             params: Some(notification.params),
         });
-        for cid in direct_targets {
-            runtime.send_to_connection(&cid, &frame);
+        if let Ok(payload) = serde_json::to_value(&frame) {
+            runtime.broadcast_value_to_connections(&direct_targets, &payload);
         }
     }
 }
@@ -735,21 +756,6 @@ impl ServerRuntimeState {
         )
     }
 
-    pub(crate) fn interrupt_session_for_quiesce(&self, session_id: &str, reason: &str) {
-        self.interrupt_turn_setup(session_id);
-        if let Some(ctrl) = self.active_turns.get(session_id) {
-            ctrl.cancel.interrupt(reason);
-            ctrl.steer.interrupt_codex_if_bound();
-            ctrl.interactions.cancel_all_pending(reason);
-        }
-        if let Some(live_arc) = self.get_live_thread(session_id) {
-            let mut live = live_arc.lock();
-            live.provider_state = None;
-            live.has_pending_approval = false;
-            live.has_pending_ask = false;
-        }
-    }
-
     pub(crate) async fn create_unsubscribed_root_session(
         &self,
         cwd: &Path,
@@ -891,8 +897,7 @@ impl ServerRuntimeState {
             conn_ids.push(fallback_connection_id.to_owned());
         }
         for cid in conn_ids {
-            self.task_subscribers
-                .register(&cid, workspace_path, self.is_task_read_allowed(&cid));
+            self.task_subscribers.register(self, &cid, workspace_path);
         }
     }
 
@@ -1194,11 +1199,8 @@ impl ServerRuntimeState {
                 if let Some(guard) = pending_sub {
                     guard.commit();
                 } else {
-                    self.task_subscribers.register(
-                        &conn.connection_id,
-                        &workspace_path,
-                        conn.task_read_allowed(),
-                    );
+                    self.task_subscribers
+                        .register(self, &conn.connection_id, &workspace_path);
                 }
                 Ok(result)
             }
@@ -1938,6 +1940,11 @@ fn map_task_coordinator_error(err: TaskCoordinatorError) -> JsonRpcLiteError {
             lock.message,
             lock.data.to_json_value(),
         ),
+        // The `task/*` prefix is routed as a group; an unknown suffix is a missing method, not
+        // a malformed request.
+        TaskCoordinatorError::InvalidRequest(message) if message.starts_with("Unknown method") => {
+            JsonRpcLiteError::new(error_codes::METHOD_NOT_FOUND, message)
+        }
         other => JsonRpcLiteError::new(error_codes::INVALID_REQUEST, other.to_string()),
     }
 }

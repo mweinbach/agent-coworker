@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { jsonRpcControlResultSchemas } from "../src/shared/jsonrpcControlSchemas";
 import { connectRustJsonRpc, startRustTestServer } from "./helpers/rustServerHarness";
 import { buildMinimalXlsxBuffer } from "./helpers/zipFixture";
 
@@ -37,7 +38,7 @@ describe("Rust cowork-server skills, MCP, OOXML spreadsheet, backups, and import
 
       await rpc.request("cowork/mcp/server/upsert", {
         cwd: srv.workspaceDir,
-        scope: "workspace",
+        source: "workspace",
         server: {
           name: "echo-stdio",
           transport: {
@@ -54,7 +55,7 @@ describe("Rust cowork-server skills, MCP, OOXML spreadsheet, backups, and import
 
       await rpc.request("cowork/mcp/server/delete", {
         cwd: srv.workspaceDir,
-        scope: "workspace",
+        source: "workspace",
         name: "echo-stdio",
       });
       rpc.close();
@@ -109,12 +110,34 @@ describe("Rust cowork-server skills, MCP, OOXML spreadsheet, backups, and import
         cwd: srv.workspaceDir,
         targetSessionId: started.thread.id,
       });
-      expect(checkpoint).toBeDefined();
+      const created =
+        jsonRpcControlResultSchemas["cowork/backups/workspace/checkpoint"].parse(checkpoint);
+      const saved = created.event.backups.find((b) => b.targetSessionId === started.thread.id);
+      expect(saved?.status).toBe("ready");
+      expect(saved?.checkpoints.some((entry) => entry.trigger === "manual")).toBe(true);
 
       const backupsRead = await rpc.request("cowork/backups/workspace/read", {
         cwd: srv.workspaceDir,
       });
-      expect(backupsRead).toBeDefined();
+      const listed =
+        jsonRpcControlResultSchemas["cowork/backups/workspace/read"].parse(backupsRead);
+      expect(
+        listed.event.backups.find((b) => b.targetSessionId === started.thread.id)?.checkpoints,
+      ).toEqual(saved?.checkpoints);
+
+      const imports = jsonRpcControlResultSchemas["cowork/import/list"].parse(
+        await rpc.request("cowork/import/list", {
+          cwd: srv.workspaceDir,
+          source: "codex",
+          kind: "skill",
+        }),
+      );
+      expect(imports.event.items).toEqual([]);
+
+      const improvement = jsonRpcControlResultSchemas["cowork/skills/improvement/status"].parse(
+        await rpc.request("cowork/skills/improvement/status", { cwd: srv.workspaceDir }),
+      );
+      expect(improvement.event.pendingJobs).toEqual([]);
 
       // Conversation importer discovery
       const discovered = await rpc.request<{ sources: unknown[] }>(

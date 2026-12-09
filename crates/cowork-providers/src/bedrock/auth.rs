@@ -19,7 +19,7 @@ use cowork_config::{ConnectionMode, ConnectionStore, ProviderName};
 use cowork_inference::ProviderTransportError;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum BedrockAuthMethod {
     BearerToken {
         token: String,
@@ -31,7 +31,7 @@ pub enum BedrockAuthMethod {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BedrockAuthConfig {
     pub method_id: String,
     pub source: String,
@@ -39,6 +39,28 @@ pub struct BedrockAuthConfig {
     pub has_configured_region: bool,
     pub has_configured_profile: bool,
     pub auth: BedrockAuthMethod,
+}
+
+impl std::fmt::Debug for BedrockAuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BearerToken { .. } => f.write_str("BearerToken { token: \"<redacted>\" }"),
+            Self::SigV4 { .. } => f.write_str("SigV4 { credentials: \"<redacted>\" }"),
+        }
+    }
+}
+
+impl std::fmt::Debug for BedrockAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BedrockAuthConfig")
+            .field("method_id", &self.method_id)
+            .field("source", &self.source)
+            .field("region", &self.region)
+            .field("has_configured_region", &self.has_configured_region)
+            .field("has_configured_profile", &self.has_configured_profile)
+            .field("auth", &self.auth)
+            .finish()
+    }
 }
 
 /// The few profile fields Cowork reads itself: existence, region, and whether the profile names
@@ -168,7 +190,13 @@ struct CachedProfileCredentials {
     credentials: ProfileCredentials,
     /// Refresh after this instant (expiration minus a safety margin).
     refresh_at: Instant,
+    /// Insertion instant for oldest-first eviction when the cache reaches capacity.
+    inserted_at: Instant,
 }
+
+/// Maximum entries retained in [`PROFILE_CREDENTIALS_CACHE`] so edited `~/.aws` files do not
+/// accumulate stale secret keys indefinitely.
+const PROFILE_CREDENTIALS_CACHE_MAX_ENTRIES: usize = 32;
 
 /// Resolved profile credentials keyed by home dir, profile, STS region and a fingerprint of the
 /// `~/.aws` files, so edits to the profile take effect immediately while SSO / STS / process
@@ -177,6 +205,25 @@ static PROFILE_CREDENTIALS_CACHE: LazyLock<
     parking_lot::Mutex<HashMap<String, CachedProfileCredentials>>,
 > = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
+fn insert_cached_profile_credentials(
+    cache: &mut HashMap<String, CachedProfileCredentials>,
+    key: String,
+    entry: CachedProfileCredentials,
+    now: Instant,
+) {
+    cache.retain(|_, v| now < v.refresh_at);
+    while cache.len() >= PROFILE_CREDENTIALS_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+        let oldest_key = cache
+            .iter()
+            .min_by_key(|(_, v)| (v.inserted_at, v.refresh_at))
+            .map(|(k, _)| k.clone());
+        let Some(evict_key) = oldest_key else {
+            break;
+        };
+        cache.remove(&evict_key);
+    }
+    cache.insert(key, entry);
+}
 /// Upper bound for one profile resolution (credential_process, SSO, STS AssumeRole chains).
 const PROFILE_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// Refresh credentials this long before their reported expiration.
@@ -324,12 +371,15 @@ fn cache_resolved_credentials(
         secret_access_key: credentials.secret_access_key().to_owned(),
         session_token: credentials.session_token().map(ToOwned::to_owned),
     };
-    PROFILE_CREDENTIALS_CACHE.lock().insert(
+    insert_cached_profile_credentials(
+        &mut PROFILE_CREDENTIALS_CACHE.lock(),
         key,
         CachedProfileCredentials {
             credentials: resolved.clone(),
             refresh_at,
+            inserted_at: now,
         },
+        now,
     );
     Ok(resolved)
 }
@@ -606,6 +656,33 @@ fn try_resolve_bedrock_auth_config_inner(
                             secret_access_key: sk.to_string(),
                             session_token: env_trimmed(env, "AWS_SESSION_TOKEN")
                                 .map(ToOwned::to_owned),
+                        },
+                    }));
+                }
+                // Like the AWS SDK default chain, `AWS_PROFILE` selects the shared-config
+                // profile before `[default]`; an unusable selected profile is an error.
+                if let Some(profile_name) = env_trimmed(env, "AWS_PROFILE") {
+                    let ini = load_aws_profile_from_disk(homedir, profile_name).ok_or_else(|| {
+                        format!(
+                            "AWS_PROFILE is set to '{profile_name}', but that profile was not found in ~/.aws/config or ~/.aws/credentials."
+                        )
+                    })?;
+                    let region = explicit_region
+                        .clone()
+                        .or(ambient_region.clone())
+                        .or(ini.region.clone())
+                        .unwrap_or_else(|| "us-east-1".into());
+                    let creds = resolve_profile_credentials(homedir, profile_name, &ini, &region)?;
+                    return Ok(Some(BedrockAuthConfig {
+                        method_id: "aws_default".into(),
+                        source: "saved".into(),
+                        region,
+                        has_configured_region: has_configured_region || ini.region.is_some(),
+                        has_configured_profile: true,
+                        auth: BedrockAuthMethod::SigV4 {
+                            access_key_id: creds.access_key_id,
+                            secret_access_key: creds.secret_access_key,
+                            session_token: creds.session_token,
                         },
                     }));
                 }
@@ -1139,10 +1216,16 @@ pub fn mask_bedrock_field_values(values: &HashMap<String, String>) -> HashMap<St
                 }
             }
             _ => {
-                if trimmed.chars().count() <= 8 {
-                    "••••••••".to_string()
-                } else {
+                // Align secret redaction floor with `catalog::mask_api_key`:
+                // 20+ chars -> first4...last4, 12-19 chars -> ••••...last2, <12 -> fully redacted.
+                let chars: Vec<char> = trimmed.chars().collect();
+                if chars.len() >= 20 {
                     first_last_four(trimmed)
+                } else if chars.len() >= 12 {
+                    let tail: String = chars[chars.len() - 2..].iter().collect();
+                    format!("••••...{tail}")
+                } else {
+                    "••••••••".to_string()
                 }
             }
         };
@@ -1154,17 +1237,49 @@ pub fn mask_bedrock_field_values(values: &HashMap<String, String>) -> HashMap<St
 /// Percent-encodes a Bedrock `modelId` (including inference-profile or custom-deployment ARNs
 /// containing `:` and `/`) as a single URI path segment.
 pub fn percent_encode_bedrock_model_id(model_id: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(model_id.len() + 16);
-    for byte in model_id.as_bytes() {
+    for &byte in model_id.as_bytes() {
         let is_unreserved =
-            byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~');
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
         if is_unreserved {
-            out.push(*byte as char);
+            out.push(byte as char);
         } else {
-            out.push_str(&format!("%{:02X}", byte));
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
         }
     }
     out
+}
+
+/// True for AWS-owned API hosts (standard and China partitions).
+pub fn is_aws_owned_endpoint_host(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn")
+}
+
+/// The signing region of an AWS-owned Bedrock runtime endpoint:
+/// `bedrock-runtime[-fips].<region>.amazonaws.com[.cn]` or a VPC endpoint such as
+/// `vpce-0abc-xyz.bedrock-runtime.<region>.vpce.amazonaws.com`. `None` for other hosts.
+pub fn bedrock_region_from_endpoint(base_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(base_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !is_aws_owned_endpoint_host(&host) {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let idx = labels
+        .iter()
+        .position(|l| *l == "bedrock-runtime" || *l == "bedrock-runtime-fips")?;
+    // A region label always has a hyphen and a trailing digit (`us-west-2`), unlike the
+    // `amazonaws` label of a region-less host.
+    let region = labels
+        .get(idx + 1)
+        .filter(|r| r.contains('-') && r.ends_with(|c: char| c.is_ascii_digit()))?;
+    crate::bedrock::bedrock_host_region(region)
+        .ok()
+        .map(ToOwned::to_owned)
 }
 
 pub fn should_use_explicit_bedrock_endpoint(
@@ -1203,6 +1318,19 @@ pub fn should_use_explicit_bedrock_endpoint(
     true
 }
 
+/// Returns `true` only when `raw_url` uses HTTPS, has no embedded userinfo, and targets an
+/// AWS-owned endpoint host (`is_aws_owned_endpoint_host`). Required before sending raw Bedrock
+/// Bearer tokens anywhere.
+pub fn is_valid_bedrock_bearer_endpoint_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    parsed.scheme().eq_ignore_ascii_case("https")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.host_str().is_some_and(is_aws_owned_endpoint_host)
+}
+
 pub fn sign_bedrock_request(
     method: &str,
     url: &str,
@@ -1212,6 +1340,11 @@ pub fn sign_bedrock_request(
 ) -> Result<(), ProviderTransportError> {
     match &auth_cfg.auth {
         BedrockAuthMethod::BearerToken { token } => {
+            if !is_valid_bedrock_bearer_endpoint_url(url) {
+                return Err(ProviderTransportError::protocol(
+                    "Bedrock API-key authentication is only sent over HTTPS to amazonaws.com endpoints; configure AWS SigV4 credentials to use a custom Bedrock endpoint.",
+                ));
+            }
             let hv = HeaderValue::from_str(&format!("Bearer {}", token.trim())).map_err(|err| {
                 ProviderTransportError::protocol(format!("Invalid Bedrock bearer token: {err}"))
             })?;
@@ -1294,5 +1427,136 @@ pub fn sign_bedrock_request(
 
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_creds(id: &str) -> ProfileCredentials {
+        ProfileCredentials {
+            access_key_id: id.to_string(),
+            secret_access_key: format!("secret-{id}"),
+            session_token: None,
+        }
+    }
+
+    #[test]
+    fn percent_encodes_bedrock_arns_and_preserves_unreserved_chars() {
+        assert_eq!(
+            percent_encode_bedrock_model_id("anthropic.claude-sonnet-4-6-v1:0"),
+            "anthropic.claude-sonnet-4-6-v1%3A0"
+        );
+        assert_eq!(
+            percent_encode_bedrock_model_id(
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6"
+            ),
+            "arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4-6"
+        );
+        assert_eq!(
+            percent_encode_bedrock_model_id("A-Z_0.9~test"),
+            "A-Z_0.9~test"
+        );
+        assert_eq!(
+            percent_encode_bedrock_model_id("model with spaces/é"),
+            "model%20with%20spaces%2F%C3%A9"
+        );
+    }
+
+    #[test]
+    fn credential_cache_evicts_expired_and_caps_at_max_entries() {
+        let mut cache = HashMap::new();
+        let base = Instant::now();
+
+        // Insert an already-expired entry that should be purged on the next insert.
+        cache.insert(
+            "expired".to_string(),
+            CachedProfileCredentials {
+                credentials: dummy_creds("expired"),
+                refresh_at: base - Duration::from_secs(1),
+                inserted_at: base - Duration::from_secs(60),
+            },
+        );
+
+        for i in 0..PROFILE_CREDENTIALS_CACHE_MAX_ENTRIES {
+            let inserted_at = base + Duration::from_millis(i as u64);
+            insert_cached_profile_credentials(
+                &mut cache,
+                format!("k{i}"),
+                CachedProfileCredentials {
+                    credentials: dummy_creds(&format!("k{i}")),
+                    refresh_at: base + Duration::from_secs(600),
+                    inserted_at,
+                },
+                base,
+            );
+        }
+        assert!(!cache.contains_key("expired"));
+        assert_eq!(cache.len(), PROFILE_CREDENTIALS_CACHE_MAX_ENTRIES);
+
+        // Inserting one more must evict the oldest entry ("k0") and stay bounded at max entries.
+        insert_cached_profile_credentials(
+            &mut cache,
+            "overflow".to_string(),
+            CachedProfileCredentials {
+                credentials: dummy_creds("overflow"),
+                refresh_at: base + Duration::from_secs(600),
+                inserted_at: base + Duration::from_secs(10),
+            },
+            base,
+        );
+        assert_eq!(cache.len(), PROFILE_CREDENTIALS_CACHE_MAX_ENTRIES);
+        assert!(!cache.contains_key("k0"));
+        assert!(cache.contains_key("k1"));
+        assert!(cache.contains_key("overflow"));
+    }
+
+    #[test]
+    fn bedrock_bearer_endpoint_requires_https_and_aws_host_and_secret_masking_matches_floor() {
+        assert!(is_valid_bedrock_bearer_endpoint_url(
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+        ));
+        assert!(!is_valid_bedrock_bearer_endpoint_url(
+            "http://bedrock-runtime.us-east-1.amazonaws.com"
+        ));
+        assert!(!is_valid_bedrock_bearer_endpoint_url(
+            "https://proxy.example.com"
+        ));
+        assert!(!is_valid_bedrock_bearer_endpoint_url(
+            "https://user:pass@bedrock-runtime.us-east-1.amazonaws.com"
+        ));
+
+        let bearer_auth = BedrockAuthConfig {
+            method_id: "api_key".into(),
+            source: "test".into(),
+            region: "us-east-1".into(),
+            has_configured_region: true,
+            has_configured_profile: false,
+            auth: BedrockAuthMethod::BearerToken {
+                token: "ABSK-secret".into(),
+            },
+        };
+        let mut headers = HeaderMap::new();
+        assert!(
+            sign_bedrock_request(
+                "GET",
+                "http://bedrock.us-east-1.amazonaws.com/foundation-models",
+                &mut headers,
+                &[],
+                &bearer_auth,
+            )
+            .is_err()
+        );
+        assert!(headers.get(AUTHORIZATION).is_none());
+
+        let mut raw = HashMap::new();
+        raw.insert("secretAccessKey".into(), "abcdefghi".into()); // 9 chars
+        raw.insert("apiKey".into(), "123456789012".into()); // 12 chars
+        raw.insert("sessionToken".into(), "0123456789abcdefghij".into()); // 20 chars
+        let masked = mask_bedrock_field_values(&raw);
+        assert_eq!(masked["secretAccessKey"], "••••••••");
+        assert_eq!(masked["apiKey"], "••••...12");
+        assert_eq!(masked["sessionToken"], "0123...ghij");
     }
 }

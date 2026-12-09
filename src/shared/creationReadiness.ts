@@ -2,8 +2,6 @@ import { z } from "zod";
 
 import { PROVIDER_NAMES } from "../types";
 
-const COWORK_RUNTIME_STARTING_MESSAGE = "Cowork is finishing setup in the background.";
-
 // `task` runs the same dependency checks as `chat` — a task turn executes through
 // the same provider, model, and runtime — plus the one precondition that is
 // stricter for tasks: the workspace must be an authorized project workspace.
@@ -68,12 +66,3 @@ export const creationPreflightResultSchema = z
     checks: z.array(creationReadinessCheckSchema),
   })
   .strict();
-
-export type CreationRepairAction = z.infer<typeof creationRepairActionSchema>;
-type CreationReadinessCheck = z.infer<typeof creationReadinessCheckSchema>;
-export type CreationPreflightParams = z.infer<typeof creationPreflightParamsSchema>;
-export type CreationPreflightResult = z.infer<typeof creationPreflightResultSchema>;
-
-export const jsonRpcCreationResultSchemas = {
-  "cowork/creation/preflight": creationPreflightResultSchema,
-} as const;

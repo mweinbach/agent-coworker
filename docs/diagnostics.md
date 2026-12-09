@@ -6,12 +6,12 @@ Set `COWORK_DISABLE_NETWORK_TELEMETRY=1` to disable diagnostics uploads. Bundle 
 
 ## Local Logs
 
-Desktop logs live under Electron `userData/logs`:
+Desktop logs live under `<userData>/logs`:
 
 | File | Purpose |
 | --- | --- |
 | `server.log` | Workspace server lifecycle and startup diagnostics. |
-| `desktop-main.log` | Electron main-process lifecycle, crash-reporting, analytics, and diagnostics status. |
+| `desktop-main.log` | Native desktop process lifecycle, crash-reporting, analytics, and diagnostics status. |
 | `updater.log` | Auto-update checks, availability, download, and error status. |
 | `renderer.log` | Renderer-observed socket open/close/reconnect/exhausted events and sidecar startup/exit events. |
 

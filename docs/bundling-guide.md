@@ -1,6 +1,6 @@
 # Bundling & Integration Guide
 
-This guide explains how to build custom applications on top of the cowork server. Whether you are building a native desktop app, a web frontend, a mobile companion, or a headless CI harness, the integration surface is the same: a WebSocket connection to the cowork server.
+Desktop, web, and headless clients can connect to the Cowork server using JSON-RPC over WebSocket. The [mobile companion](mobile-remote-access.md) uses the same server through a paired HTTPS connection.
 
 ## Architecture Recap
 
@@ -30,14 +30,14 @@ There are two ways to run the server for your application.
 
 ### Mode 1: Sidecar Binary (Recommended for Native Apps)
 
-Compile the server to a standalone binary and ship it alongside your app. This is how the Electron desktop app works.
+Compile the server to a standalone binary and ship it alongside your app. This is how the native Rune desktop app (`crates/cowork-desktop/`) works.
 
 **Build the binary:**
 
 ```bash
 bun run build:server-binary
 # Output: dist/cowork-server (or dist/cowork-server.exe on Windows)
-# Also copies: dist/prompts/, dist/config/, dist/docs/
+# Also copies: dist/prompts/, dist/config/, dist/skills/, dist/workflows/
 
 # Cross-compile a native Windows ARM64 executable from another supported host:
 bun run build:server-binary -- \
@@ -46,7 +46,7 @@ bun run build:server-binary -- \
   --outfile dist/cowork-server-windows-arm64/cowork-server.exe
 ```
 
-The build script (`scripts/build_cowork_server_binary.ts`) compiles the native Rust `cowork-server` release binary via `cargo build --release --locked -p cowork-server` across macOS, Windows, and Linux x64/ARM64 targets and copies the required resource directories (`prompts/`, `config/`, `docs/`, `skills/`) next to the binary. Every target, including Windows ARM64, receives a native Rust executable; no Bun or Node runtime is needed on target machines. Use `--platform` / `--arch` or `COWORK_BUILD_PLATFORM` / `COWORK_BUILD_ARCH` to select a target triple.
+The build script (`scripts/build_cowork_server_binary.ts`) compiles the native Rust `cowork-server` release binary via `cargo build --release --locked -p cowork-server` across macOS, Windows, and Linux x64/ARM64 targets and copies the required resource directories (`prompts/`, `config/`, `skills/`, `workflows/`) next to the binary. Every target, including Windows ARM64, receives a native Rust executable; no Bun or Node runtime is needed on target machines. Use `--platform` / `--arch` or `COWORK_BUILD_PLATFORM` / `COWORK_BUILD_ARCH` to select a target triple.
 
 **Spawn as a subprocess:**
 
@@ -87,7 +87,7 @@ With `--json`, wait for `server_listening` to discover the bound listener. This 
 }
 ```
 
-Parse this to discover the WebSocket URL. When binding to a non-loopback host such as `0.0.0.0` (or when serving browser Origins), `browserAccessToken` must be sent to `/ws` as the `coworkBrowserToken` query parameter and to `/cowork/*` HTTP routes as the `X-Cowork-Browser-Token` header. See `apps/desktop/electron/services/serverManager.ts` for a production-grade implementation including startup timeout, `server_startup_progress` forwarding, stderr capture, and cooperative stdin-EOF shutdown.
+Parse this to discover the WebSocket URL. When binding to a non-loopback host such as `0.0.0.0` (or when serving browser Origins), `browserAccessToken` must be sent to `/ws` as the `coworkBrowserToken` query parameter and to `/cowork/*` HTTP routes as the `X-Cowork-Browser-Token` header. See `crates/cowork-desktop/src/native/server_manager.rs` for a production-grade implementation including startup timeout, `server_startup_progress` forwarding, stderr capture, and cooperative stdin-EOF shutdown.
 
 **Server CLI flags:**
 
@@ -98,7 +98,7 @@ Parse this to discover the WebSocket URL. When binding to a non-loopback host su
 | `--port`, `-p` | Bind port (default: `7337`, use `0` for ephemeral) |
 | `--yolo`, `-y` | YOLO mode: no approval prompts, shell commands run outside the OS sandbox |
 | `--json`, `-j` | Emit machine-readable startup NDJSON to stdout |
-| `--mobile-h3` | Enable self-signed TLS QR-pairing gateway for mobile companions |
+| `--mobile-h3` | Enable the optional mobile pairing gateway. See the [pairing protocol](quic-pairing.md). |
 
 ### Mode 2: Embedded Rust Library (In-Process)
 
@@ -106,49 +106,9 @@ If your host application is written in Rust, depend on `crates/cowork-server` an
 
 ## Connecting a Client
 
-### Using JsonRpcSocket (TypeScript/JavaScript)
+### TypeScript client
 
-The repo ships a production-ready JSON-RPC WebSocket client at `src/client/jsonRpcSocket.ts`:
-
-```typescript
-import { JsonRpcSocket } from "agent-coworker/src/client/jsonRpcSocket";
-
-const socket = new JsonRpcSocket({
-  url: "ws://127.0.0.1:54321/ws",
-  clientInfo: { name: "my-app", version: "1.0.0" },
-  onNotification(message) {
-    switch (message.method) {
-      case "thread/started":
-        console.log("Thread:", message.params);
-        break;
-      case "item/agentMessage/delta":
-        console.log("Agent delta:", message.params);
-        break;
-    }
-  },
-  onClose: (reason) => console.log("Disconnected:", reason),
-  autoReconnect: true,
-  maxReconnectAttempts: 10,
-});
-
-socket.connect();
-await socket.readyPromise;
-const { thread } = await socket.request("thread/start", { cwd: "/path/to/workspace" }) as {
-  thread: { id: string };
-};
-await socket.request("turn/start", {
-  threadId: thread.id,
-  input: [{ type: "text", text: "Refactor the login component to use hooks" }],
-});
-```
-
-**Key `JsonRpcSocket` features:**
-
-- **Automatic handshake**: Sends `initialize`, waits for the result, then sends `initialized`
-- **Thread resume**: Call `thread/resume` with a persisted `threadId`
-- **Auto-reconnect**: Exponential backoff with jitter (500ms base, 30s cap)
-- **Message queueing**: Messages sent during disconnection are queued and flushed on reconnect
-- **Custom WebSocket**: Pass `WebSocketImpl` to use a non-standard WebSocket (React Native, etc.)
+[`JsonRpcSocket`](../src/client/jsonRpcSocket.ts) handles the WebSocket handshake, notifications, and optional reconnection. Pass the URL from `server_listening` and a client name. Call `connect()`, await `readyPromise`, and then issue typed requests. A reconnecting client can use `thread/resume` with the saved thread ID to resume a conversation.
 
 ### Raw WebSocket (Any Language)
 
@@ -321,7 +281,7 @@ Clients can modify session config at runtime via `cowork/session/config/set`:
 }
 ```
 
-`backupsEnabled` is opt-in and should usually stay off for git workspaces that can use `git diff`, `git stash`, and `git worktree` for checkpointing. See `SessionConfigPatch` in `src/shared/protocolTypes.ts` and `crates/cowork-protocol/src/schemas.rs` for all available fields.
+`backupsEnabled` is opt-in and should usually stay off for git workspaces that can use `git diff`, `git stash`, and `git worktree` for checkpointing. See `SessionConfigSetParams` in `crates/cowork-protocol/src/schemas.rs` for all available fields.
 
 ## Server Lifecycle Management
 
@@ -335,25 +295,25 @@ For native apps that spawn the server as a sidecar, you need to handle:
 
 **Crash recovery**: If the server process exits unexpectedly, your app can restart it and reconnect clients via `thread/resume`. Sessions are persisted to SQLite, so state is not lost.
 
-See `apps/desktop/electron/services/serverManager.ts` for a complete reference implementation of sidecar lifecycle management.
+See `crates/cowork-desktop/src/native/server_manager.rs` for a complete reference implementation of sidecar lifecycle management.
 
 ## Reference Implementation: Desktop App
 
-The Electron desktop app (`apps/desktop/`) is the canonical example of a native app wrapping the cowork server. Key patterns to study:
+The native Rune desktop app (`crates/cowork-desktop/`) is the canonical example of a native app wrapping the cowork server. Key patterns to study:
 
 | Concern | File | Pattern |
 |---------|------|---------|
-| Sidecar spawn & lifecycle | `apps/desktop/electron/services/serverManager.ts` | Spawn Rust binary, parse startup NDJSON, stdin-EOF shutdown |
-| Socket management | `apps/desktop/src/app/store.helpers/controlSocket.ts` | Per-workspace control sockets |
-| Thread sockets | `apps/desktop/src/app/store.helpers/runtimeState.ts` | Per-thread `JsonRpcSocket` map |
-| Feed reduction | `apps/desktop/src/app/store.helpers/threadEventReducer.ts` | JSON-RPC notifications -> Zustand state |
-| State management | `apps/desktop/src/app/store.ts` | Zustand store with action namespaces |
-| IPC bridge | `apps/desktop/electron/ipc.ts` | Electron main <-> renderer communication |
+| Sidecar spawn & lifecycle | `crates/cowork-desktop/src/native/server_manager.rs` | Spawn Rust binary, parse startup NDJSON, stdin-EOF shutdown |
+| Sidecar binary resolution | `crates/cowork-desktop/src/native/sidecar.rs` | Resolve packaged sidecar manifest or Cargo workspace binary |
+| WebSocket JSON-RPC client | `crates/cowork-desktop/src/ws.rs` | Typed per-workspace and per-thread JSON-RPC sockets |
+| State & action dispatch | `crates/cowork-desktop/src/state.rs` | Thread feed reduction and acknowledged operation state |
+| Persistence & migration | `crates/cowork-desktop/src/native/persistence.rs` | Atomic `state.json` + JSONL transcript cache + legacy profile import |
+| Packaging & release | `crates/cowork-desktop/packaging/Packager.toml` | `cargo-packager` bundle inputs + native Rune updater feed (`scripts/assemble_rune_release.ts`) |
 
 ## Checklist: Building a New Client
 
 1. **Choose integration mode**: sidecar `cowork-server` binary (recommended for native/TS apps) or embedded `cowork_server::start_server` (for Rust apps)
-2. **Connect via WebSocket**: Use `JsonRpcSocket` (`src/client/jsonRpcSocket.ts`) or implement JSON-RPC-lite (`cowork.jsonrpc.v1`) directly
+2. **Connect via WebSocket**: Implement JSON-RPC-lite (`cowork.jsonrpc.v1`) over WebSocket
 3. **Handle the core event loop**: `initialize` / `initialized`, `thread/started`, `turn/started`, `item/*` deltas and completions, `item/tool/requestUserInput`, `item/commandExecution/requestApproval`, `turn/completed`
 4. **Implement ask/approval UX**: The agent blocks tool execution until the client responds with the matching JSON-RPC request `id`
 5. **Handle thread resume**: Store `threadId` + `lastSeq`, reconnect with `thread/resume`

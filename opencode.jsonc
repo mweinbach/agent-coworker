@@ -1,0 +1,46 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // MCP servers. V2 puts servers under mcp.servers; the old flat shape is deprecated.
+  // ChromeDevTools attaches to a Chrome started with --remote-debugging-port=9322
+  // (same server as .mcp.json and .cursor/mcp.json).
+  "mcp": {
+    "servers": {
+      "ChromeDevTools": {
+        "type": "local",
+        "command": ["bunx", "chrome-devtools-mcp@latest", "--browser-url=http://127.0.0.1:9322"]
+      }
+    }
+  },
+
+  // AGENTS.md: obtain authorization before unrequested publishing or destructive actions,
+  // and treat existing changes as user work. V2's base policy allows everything by default
+  // (only .env reads ask), so these rules add the guardrails. Rules are ordered; last match wins.
+  "permissions": [
+    // Publishing / external writes
+    { "action": "shell", "resource": "git push *", "effect": "ask" },
+    { "action": "shell", "resource": "cargo publish *", "effect": "ask" },
+    { "action": "shell", "resource": "npm publish *", "effect": "ask" },
+    { "action": "shell", "resource": "bun publish *", "effect": "ask" },
+    // Discarding work, untracked files, stashes, or branches
+    { "action": "shell", "resource": "git reset --hard *", "effect": "ask" },
+    { "action": "shell", "resource": "git clean *", "effect": "ask" },
+    { "action": "shell", "resource": "git checkout -- *", "effect": "ask" },
+    { "action": "shell", "resource": "git restore *", "effect": "ask" },
+    { "action": "shell", "resource": "git branch -D *", "effect": "ask" },
+    { "action": "shell", "resource": "git stash drop *", "effect": "ask" },
+    { "action": "shell", "resource": "git stash clear *", "effect": "ask" }
+  ],
+
+  // Format on write with the repo's own tools: Biome for JS/TS/JSON (via biome.json) and
+  // rustfmt for Rust. Invoked directly, rustfmt defaults to edition 2015 and rejects the
+  // async fn in most of crates/, so pass the workspace edition from Cargo.toml. Keep in sync.
+  "formatter": {
+    "rustfmt": { "command": ["rustfmt", "--edition", "2024", "$FILE"] }
+  },
+
+  // Keep filesystem watching off Rust build output and local Cowork runtime state.
+  "watcher": {
+    "ignore": ["target/**", ".cowork/**"]
+  }
+}

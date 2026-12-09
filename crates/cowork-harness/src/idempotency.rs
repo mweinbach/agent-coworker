@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use cowork_protocol::{JsonRpcLiteError, TurnAttachmentInputPart, TurnToolsMode, error_codes};
 use parking_lot::Mutex;
@@ -28,6 +28,9 @@ pub struct IdempotencyCheckOutcome {
 struct LedgerCache {
     /// Least recently used first.
     records: VecDeque<AcceptedTurnRecord>,
+    /// Keys already seen during hydration or acceptance, preserving first-acceptance
+    /// canonicality across >256 hydrated receipts even after LRU eviction.
+    seen_keys: HashSet<String>,
     /// The cache has dropped at least one accepted receipt, so a miss is not authoritative.
     evicted: bool,
 }
@@ -44,12 +47,36 @@ impl LedgerCache {
     }
 
     fn insert(&mut self, record: AcceptedTurnRecord) {
+        self.seen_keys.insert(record.client_message_id.clone());
         while self.records.len() >= MAX_IDEMPOTENCY_ENTRIES {
             self.records.pop_front();
             self.evicted = true;
         }
         self.records.push_back(record);
     }
+}
+
+fn parse_journal_payload(payload: &Value) -> Option<AcceptedTurnRecord> {
+    let cid = payload
+        .get("clientMessageId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let turn_id = payload
+        .get("turnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let fp = payload
+        .get("payloadFingerprint")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Some(AcceptedTurnRecord {
+        client_message_id: cid.to_owned(),
+        turn_id: turn_id.to_owned(),
+        payload_fingerprint: fp,
+    })
 }
 
 #[derive(Default)]
@@ -77,6 +104,19 @@ impl TurnIdempotencyLedger {
         attachments: &[TurnAttachmentInputPart],
         tools: Option<TurnToolsMode>,
     ) -> String {
+        Self::fingerprint_turn_input_with_context(text, attachments, tools, None, None)
+    }
+
+    /// Computes a turn idempotency fingerprint binding text, attachments, `tools` mode,
+    /// `references_key`, and `retry_key`. Produces the exact legacy hash when `tools`,
+    /// `references_key`, and `retry_key` are all `None` (or empty).
+    pub fn fingerprint_turn_input_with_context(
+        text: &str,
+        attachments: &[TurnAttachmentInputPart],
+        tools: Option<TurnToolsMode>,
+        references_key: Option<&str>,
+        retry_key: Option<&str>,
+    ) -> String {
         let mut hasher = Sha256::new();
         hasher.update(text.as_bytes());
         hasher.update([0u8]);
@@ -89,54 +129,57 @@ impl TurnIdempotencyLedger {
                 TurnToolsMode::None => hasher.update(b"tools:none"),
             }
         }
+        if let Some(refs) = references_key.filter(|s| !s.is_empty()) {
+            hasher.update([0u8]);
+            hasher.update(b"refs:");
+            hasher.update((refs.len() as u64).to_le_bytes());
+            hasher.update(refs.as_bytes());
+        }
+        if let Some(retry) = retry_key.filter(|s| !s.is_empty()) {
+            hasher.update([0u8]);
+            hasher.update(b"retry:");
+            hasher.update((retry.len() as u64).to_le_bytes());
+            hasher.update(retry.as_bytes());
+        }
         hex::encode(hasher.finalize())
     }
 
     pub fn hydrate_from_journal_payload(&self, payload: &Value) {
-        let Some(cid) = payload
-            .get("clientMessageId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(record) = parse_journal_payload(payload) else {
             return;
         };
-        let Some(turn_id) = payload
-            .get("turnId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return;
-        };
-        let fp = payload
-            .get("payloadFingerprint")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
         let mut guard = self.cache.lock();
-        // The first acceptance of a key is canonical.
-        if guard.records.iter().any(|r| r.client_message_id == cid) {
+        // The first acceptance of a key is canonical even if it was evicted from the LRU.
+        if guard.seen_keys.contains(&record.client_message_id)
+            || guard
+                .records
+                .iter()
+                .any(|r| r.client_message_id == record.client_message_id)
+        {
             return;
         }
-        guard.insert(AcceptedTurnRecord {
-            client_message_id: cid.to_owned(),
-            turn_id: turn_id.to_owned(),
-            payload_fingerprint: fp,
-        });
+        guard.insert(record);
     }
 
-    /// On a cache miss after eviction, loads the key's durable receipt (the
-    /// `internal/userMessageAccepted` journal payload) via `load_receipt` into the cache.
-    fn ensure_cached(&self, cid: &str, load_receipt: impl FnOnce(&str) -> Option<Value>) {
-        {
-            let guard = self.cache.lock();
-            if !guard.evicted || guard.records.iter().any(|r| r.client_message_id == cid) {
-                return;
-            }
+    /// On a cache miss after eviction, loads the key's canonical durable receipt (the
+    /// `internal/userMessageAccepted` journal payload) via `load_receipt` into the cache
+    /// while continuously holding `guard`.
+    fn ensure_cached_locked(
+        guard: &mut LedgerCache,
+        cid: &str,
+        load_receipt: impl FnOnce(&str) -> Option<Value>,
+    ) {
+        if !guard.evicted || guard.records.iter().any(|r| r.client_message_id == cid) {
+            return;
         }
-        if let Some(payload) = load_receipt(cid) {
-            self.hydrate_from_journal_payload(&payload);
+        if let Some(payload) = load_receipt(cid)
+            && let Some(record) = parse_journal_payload(&payload)
+            && !guard
+                .records
+                .iter()
+                .any(|r| r.client_message_id == record.client_message_id)
+        {
+            guard.insert(record);
         }
     }
 
@@ -200,13 +243,44 @@ impl TurnIdempotencyLedger {
         tools: Option<TurnToolsMode>,
         load_receipt: impl FnOnce(&str) -> Option<Value>,
     ) -> Result<Option<IdempotencyCheckOutcome>, JsonRpcLiteError> {
+        self.lookup_existing_turn_with_journal_and_context(
+            client_message_id,
+            text,
+            attachments,
+            tools,
+            None,
+            None,
+            load_receipt,
+        )
+    }
+
+    /// Like [`Self::lookup_existing_turn_with_journal`], also binding optional `references_key`
+    /// and `retry_key` into the idempotency fingerprint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_existing_turn_with_journal_and_context(
+        &self,
+        client_message_id: &str,
+        text: &str,
+        attachments: &[TurnAttachmentInputPart],
+        tools: Option<TurnToolsMode>,
+        references_key: Option<&str>,
+        retry_key: Option<&str>,
+        load_receipt: impl FnOnce(&str) -> Option<Value>,
+    ) -> Result<Option<IdempotencyCheckOutcome>, JsonRpcLiteError> {
         let cid = client_message_id.trim();
         if cid.is_empty() {
             return Ok(None);
         }
-        self.ensure_cached(cid, load_receipt);
-        let fp = Self::fingerprint_turn_input(text, attachments, tools);
-        let existing = self.cache.lock().find(cid);
+        let fp = Self::fingerprint_turn_input_with_context(
+            text,
+            attachments,
+            tools,
+            references_key,
+            retry_key,
+        );
+        let mut guard = self.cache.lock();
+        Self::ensure_cached_locked(&mut guard, cid, load_receipt);
+        let existing = guard.find(cid);
         existing
             .map(|existing| Self::classify(existing, cid, fp))
             .transpose()
@@ -261,8 +335,41 @@ impl TurnIdempotencyLedger {
         tools: Option<TurnToolsMode>,
         load_receipt: impl FnOnce(&str) -> Option<Value>,
     ) -> Result<IdempotencyCheckOutcome, JsonRpcLiteError> {
+        self.check_or_record_turn_with_journal_and_context(
+            client_message_id,
+            proposed_turn_id,
+            text,
+            attachments,
+            tools,
+            None,
+            None,
+            load_receipt,
+        )
+    }
+
+    /// Like [`Self::check_or_record_turn_with_journal`], also binding optional `references_key`
+    /// and `retry_key` into the idempotency fingerprint, and holding the cache lock continuously
+    /// across journal lookup and insertion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_or_record_turn_with_journal_and_context(
+        &self,
+        client_message_id: &str,
+        proposed_turn_id: &str,
+        text: &str,
+        attachments: &[TurnAttachmentInputPart],
+        tools: Option<TurnToolsMode>,
+        references_key: Option<&str>,
+        retry_key: Option<&str>,
+        load_receipt: impl FnOnce(&str) -> Option<Value>,
+    ) -> Result<IdempotencyCheckOutcome, JsonRpcLiteError> {
         let cid = client_message_id.trim();
-        let fp = Self::fingerprint_turn_input(text, attachments, tools);
+        let fp = Self::fingerprint_turn_input_with_context(
+            text,
+            attachments,
+            tools,
+            references_key,
+            retry_key,
+        );
         if cid.is_empty() {
             return Ok(IdempotencyCheckOutcome {
                 turn_id: proposed_turn_id.to_owned(),
@@ -270,9 +377,8 @@ impl TurnIdempotencyLedger {
                 was_duplicate: false,
             });
         }
-        self.ensure_cached(cid, load_receipt);
-
         let mut guard = self.cache.lock();
+        Self::ensure_cached_locked(&mut guard, cid, load_receipt);
         if let Some(existing) = guard.find(cid) {
             return Self::classify(existing, cid, fp);
         }

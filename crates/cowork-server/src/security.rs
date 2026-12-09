@@ -1,4 +1,5 @@
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use subtle::ConstantTimeEq;
 use url::Url;
 
 pub const EXPOSED_CORS_HEADERS: &str = "X-Cowork-File-Path, X-Cowork-Byte-Length, X-Cowork-Truncated, X-Cowork-File-Modified-At, X-Cowork-File-Change-Time, X-Cowork-File-Size, X-Cowork-File-Fingerprint";
@@ -38,12 +39,17 @@ pub fn is_file_browser_origin(origin: Option<&str>) -> bool {
     lower == "null" || lower.starts_with("file://")
 }
 
-/// True when an `Origin` header is present and is neither loopback nor `file://`/`"null"`.
+/// True when any `Origin` header is present and is non-ASCII or neither loopback nor `file://`/`"null"`.
 pub fn has_untrusted_browser_origin(headers: &HeaderMap) -> bool {
-    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    origin.is_some_and(|o| {
-        pick_loopback_origin(Some(o)).is_none() && !is_file_browser_origin(Some(o))
-    })
+    for val in headers.get_all(header::ORIGIN) {
+        let Ok(origin) = val.to_str() else {
+            return true;
+        };
+        if pick_loopback_origin(Some(origin)).is_none() && !is_file_browser_origin(Some(origin)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// True for server routes guarded by `browserAccessToken` (`/ws`, `/rpc`, `/cowork*`).
@@ -74,11 +80,16 @@ pub fn read_browser_access_token(headers: &HeaderMap, query: Option<&str>) -> Op
     None
 }
 
-/// Attaches loopback CORS response headers when `Origin` is an allowed loopback origin.
+/// Attaches loopback CORS response headers when there is a single valid loopback `Origin` header.
 pub fn apply_cors_headers(resp_headers: &mut HeaderMap, req_headers: &HeaderMap) {
-    let origin = req_headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok());
+    let mut origins = req_headers.get_all(header::ORIGIN).iter();
+    let Some(first) = origins.next() else {
+        return;
+    };
+    if origins.next().is_some() {
+        return;
+    }
+    let origin = first.to_str().ok();
     if let Some(allowed) = pick_loopback_origin(origin)
         && let Ok(val) = HeaderValue::from_str(&allowed)
     {
@@ -130,7 +141,10 @@ pub fn evaluate_security_gate(
             };
         };
         let provided = read_browser_access_token(headers, query);
-        if provided.as_deref() != Some(expected_token) {
+        let token_matches = provided
+            .as_deref()
+            .is_some_and(|p| bool::from(p.as_bytes().ct_eq(expected_token.as_bytes())));
+        if !token_matches {
             return SecurityGateDecision::Reject {
                 status: StatusCode::UNAUTHORIZED,
                 body: if has_browser_origin {

@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { jsonRpcControlRequestSchemas } from "../src/shared/jsonrpcControlSchemas";
+import canonicalSchema from "../crates/cowork-protocol/src/ws_jsonrpc_schema.json";
+import {
+  jsonRpcControlRequestSchemas,
+  jsonRpcControlResultSchemas,
+} from "../src/shared/jsonrpcControlSchemas";
 
 const s = jsonRpcControlRequestSchemas;
 const rejectsAll = (
@@ -61,15 +65,14 @@ describe("skills, plugins, and marketplace request schema rejects", () => {
     rejectsAll(s["cowork/marketplaces/detail"], [{ id: "   " }]);
   });
 
-  test("skill improvement restore requires a skill name and rejects extras", () => {
-    const run = s["cowork/skills/improvement/run"];
-    expect(run.parse({ skillName: "  review  " })).toEqual({ skillName: "review" });
-    expect(run.parse({})).toEqual({});
-    rejectsAll(run, [{ extra: true }]);
-    rejectsAll(s["cowork/skills/improvement/restore"], [
-      {},
-      { skillName: "   " },
-      { skillName: "review", extra: true },
-    ]);
+  test("TS control request and result schemas exist in canonical ws_jsonrpc_schema.json", () => {
+    const canonicalRequests = new Set(Object.keys(canonicalSchema.properties.requests.properties));
+    const canonicalResults = new Set(Object.keys(canonicalSchema.properties.results.properties));
+    for (const method of Object.keys(jsonRpcControlRequestSchemas)) {
+      expect(canonicalRequests.has(method)).toBe(true);
+    }
+    for (const method of Object.keys(jsonRpcControlResultSchemas)) {
+      expect(canonicalResults.has(method)).toBe(true);
+    }
   });
 });

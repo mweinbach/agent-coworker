@@ -80,16 +80,12 @@ fn marketplace_id_for_repo(repo: &str) -> String {
     repo.trim().to_lowercase()
 }
 
-/// TS `isValidRepoSlug`: `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`.
+/// TS `isValidRepoSlug`: `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$` excluding `.` and `..` segments.
 fn is_valid_marketplace_repo_slug(repo: &str) -> bool {
-    let valid_part = |part: &str| {
-        !part.is_empty()
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-    };
-    repo.split_once('/')
-        .is_some_and(|(owner, name)| valid_part(owner) && valid_part(name))
+    repo.split_once('/').is_some_and(|(owner, name)| {
+        remote_source::is_valid_github_segment(owner)
+            && remote_source::is_valid_github_segment(name)
+    })
 }
 
 fn non_empty_trimmed_str<'a>(
@@ -110,15 +106,20 @@ fn normalize_persisted_marketplace_entry(value: &Value) -> Option<StoredMarketpl
     if !is_valid_marketplace_repo_slug(repo) {
         return None;
     }
+    let git_ref = non_empty_trimmed_str(record, "ref").unwrap_or("main");
+    if remote_source::validate_git_ref(git_ref).is_err() {
+        return None;
+    }
+    let marketplace_path =
+        non_empty_trimmed_str(record, "marketplacePath").unwrap_or(DEFAULT_MARKETPLACE_PATH);
+    if remote_source::validate_relative_repo_path("marketplacePath", marketplace_path).is_err() {
+        return None;
+    }
     Some(StoredMarketplaceRecord {
         id: marketplace_id_for_repo(repo),
         repo: repo.to_owned(),
-        git_ref: non_empty_trimmed_str(record, "ref")
-            .unwrap_or("main")
-            .to_owned(),
-        marketplace_path: non_empty_trimmed_str(record, "marketplacePath")
-            .unwrap_or(DEFAULT_MARKETPLACE_PATH)
-            .to_owned(),
+        git_ref: git_ref.to_owned(),
+        marketplace_path: marketplace_path.to_owned(),
         built_in: false,
         added_at: Some(
             record
@@ -1065,6 +1066,7 @@ impl ExtensionManager {
                     &target_base,
                     &format!(".incoming-{}-{}", parsed.name, Uuid::new_v4()),
                 )?;
+                let mut staging_guard = StagingDirGuard::new(staging.clone());
                 copy_dir_confined(cand_dir, &staging)?;
 
                 let now = Utc::now().to_rfc3339();
@@ -1111,6 +1113,7 @@ impl ExtensionManager {
                     fs::remove_dir_all(&final_dir).map_err(|e| e.to_string())?;
                 }
                 fs::rename(&staging, &final_dir).map_err(|e| e.to_string())?;
+                staging_guard.disarm();
             }
             Ok(())
         })?;
@@ -1823,6 +1826,7 @@ impl ExtensionManager {
                     &target_base,
                     &format!(".incoming-{name}-{}", Uuid::new_v4()),
                 )?;
+                let mut staging_guard = StagingDirGuard::new(staging.clone());
                 copy_dir_confined(pdir, &staging)?;
 
                 let now = Utc::now().to_rfc3339();
@@ -1859,6 +1863,7 @@ impl ExtensionManager {
                     fs::remove_dir_all(&final_dir).map_err(|e| e.to_string())?;
                 }
                 fs::rename(&staging, &final_dir).map_err(|e| e.to_string())?;
+                staging_guard.disarm();
             }
             Ok(())
         })?;
@@ -2026,19 +2031,51 @@ impl ExtensionManager {
         let (installed_plugins, _) = self.collect_installed_plugins(cfg);
         let installed_skills = self.collect_skill_installations(cfg);
 
+        // Discovery returns workspace copies first. Match the marketplace as well
+        // as the name so unrelated local plugins do not contribute connectors.
+        // Native installs record their source, legacy installs also record the
+        // marketplace name.
+        let mut connectors = Vec::new();
         let detail_plugins = plugins
             .into_iter()
             .map(|p| {
-                let inst = installed_plugins.iter().find(|ip| ip.name == p.name);
+                let installed = installed_plugins.iter().find(|plugin| {
+                    plugin.name == p.name
+                        && plugin.marketplace.as_ref().map_or_else(
+                            || {
+                                same_install_source(
+                                    plugin.install_source.as_deref(),
+                                    &p.install_source,
+                                )
+                            },
+                            |marketplace| marketplace.name == p.marketplace.name,
+                        )
+                });
+                if let Some(plugin) = installed {
+                    connectors.extend(plugin.mcp_servers.iter().map(|server| {
+                        json!({
+                            "name": server,
+                            "pluginName": plugin.id,
+                            "pluginDisplayName": plugin.display_name,
+                            "installed": true,
+                        })
+                    }));
+                }
                 MarketplaceDetailPluginEntry {
                     name: p.name,
                     display_name: p.display_name,
                     category: p.marketplace.category,
-                    installed: inst.is_some(),
-                    enabled: inst.map(|i| i.enabled),
-                    install_source: Some(p.install_source),
-                    skills: Vec::new(),
-                    mcp_servers: Vec::new(),
+                    installed: installed.is_some(),
+                    enabled: installed.map(|plugin| plugin.enabled),
+                    install_source: installed.is_none().then_some(p.install_source),
+                    skills: installed
+                        .into_iter()
+                        .flat_map(|plugin| &plugin.skills)
+                        .map(|skill| skill.raw_name.clone())
+                        .collect(),
+                    mcp_servers: installed
+                        .map(|plugin| plugin.mcp_servers.clone())
+                        .unwrap_or_default(),
                 }
             })
             .collect();
@@ -2046,14 +2083,27 @@ impl ExtensionManager {
         let detail_skills = skills
             .into_iter()
             .map(|s| {
-                let inst = installed_skills.iter().find(|is| is.name == s.name);
+                let installed = installed_skills.iter().find(|skill| {
+                    skill.plugin.is_none()
+                        && skill.name == s.name
+                        && skill.origin.as_ref().is_some_and(|origin| {
+                            origin
+                                .repo
+                                .as_deref()
+                                .is_some_and(|repo| repo.eq_ignore_ascii_case(&entry.repo))
+                                || same_install_source(
+                                    reconstruct_origin_source(origin).as_deref(),
+                                    &s.install_source,
+                                )
+                        })
+                });
                 MarketplaceDetailSkillEntry {
                     name: s.name,
                     display_name: s.display_name,
                     category: Some(s.category),
-                    installed: inst.is_some(),
-                    enabled: inst.map(|i| i.enabled),
-                    install_source: Some(s.install_source),
+                    installed: installed.is_some(),
+                    enabled: installed.map(|skill| skill.enabled),
+                    install_source: installed.is_none().then_some(s.install_source),
                 }
             })
             .collect();
@@ -2062,7 +2112,7 @@ impl ExtensionManager {
             source: entry,
             plugins: detail_plugins,
             skills: detail_skills,
-            connectors: Vec::new(),
+            connectors,
         })
     }
 
@@ -2080,6 +2130,7 @@ impl ExtensionManager {
             .filter(|s| !s.is_empty())
             .unwrap_or("main")
             .to_owned();
+        remote_source::validate_git_ref(&git_ref)?;
         let mp_path = input
             .marketplace_path
             .as_deref()
@@ -2087,6 +2138,7 @@ impl ExtensionManager {
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_MARKETPLACE_PATH)
             .to_owned();
+        remote_source::validate_relative_repo_path("marketplacePath", &mp_path)?;
 
         let id = marketplace_id_for_repo(&repo);
         if id == marketplace_id_for_repo(BUILTIN_MARKETPLACE_ID) {
@@ -2425,6 +2477,28 @@ fn confined_install_path(base: &Path, child: &str) -> Result<PathBuf, String> {
         return Err(reject());
     }
     Ok(joined)
+}
+
+struct StagingDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 /// Copies `src` into a hidden `.incoming-*` sibling under `base`, writes `manifest` into it, then
@@ -2855,7 +2929,9 @@ fn reconstruct_origin_source(origin: &SkillOriginMetadata) -> Option<String> {
     }
     if let Some(ref repo) = origin.repo {
         // No recorded ref means the repository's default branch.
-        let git_ref = requested_origin_ref(origin).unwrap_or_else(|| "HEAD".to_owned());
+        let git_ref = remote_source::git_ref_url_segment(
+            &requested_origin_ref(origin).unwrap_or_else(|| "HEAD".to_owned()),
+        );
         return Some(match origin.subdir {
             Some(ref sub) => format!("https://github.com/{repo}/tree/{git_ref}/{sub}"),
             None => format!("https://github.com/{repo}/tree/{git_ref}"),
@@ -2923,12 +2999,19 @@ fn parse_marketplace_repo(raw: &str) -> Result<String, String> {
     ))
 }
 
+fn same_install_source(installed: Option<&str>, advertised: &str) -> bool {
+    let expected = advertised.trim().trim_end_matches('/');
+    !expected.is_empty()
+        && installed.is_some_and(|actual| actual.trim().trim_end_matches('/') == expected)
+}
+
 fn resolve_marketplace_item_install_source(
     repo: &str,
     git_ref: &str,
     source_val: Option<&Value>,
     default_subdir: &str,
 ) -> String {
+    let git_ref = remote_source::git_ref_url_segment(git_ref);
     if let Some(Value::String(s)) = source_val {
         let clean = s.trim_start_matches("./").trim_matches('/');
         if s.starts_with("http://") || s.starts_with("https://") {

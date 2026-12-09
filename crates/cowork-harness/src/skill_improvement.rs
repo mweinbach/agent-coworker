@@ -763,14 +763,8 @@ struct SkillImproverCodexToolHandler {
 impl DynamicToolHandler for SkillImproverCodexToolHandler {
     async fn call_tool(&self, name: &str, arguments: Map<String, Value>) -> DynamicToolCallOutput {
         match self.executor.execute(name, arguments).await {
-            Ok(text) => DynamicToolCallOutput {
-                text,
-                is_error: false,
-            },
-            Err(text) => DynamicToolCallOutput {
-                text,
-                is_error: true,
-            },
+            Ok(text) => DynamicToolCallOutput::text(text, false),
+            Err(text) => DynamicToolCallOutput::text(text, true),
         }
     }
 }

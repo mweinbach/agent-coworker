@@ -22,9 +22,9 @@ Each model step enforces a `300,000 ms` overall step budget across attempts, str
 
 The selected provider's `providerOptions` section can override `timeoutMs` (`1–600,000`), `stepTimeoutMs` (`1–1,800,000`), and `maxRetryDelayMs` (`0–60,000`). Cancellation and deadlines suppress late provider output and tear down active streams immediately.
 
-Direct tool execution in `crates/cowork-tools/src/catalog.rs` stays sequential (`ToolExecutionPolicy::Sequential`) unless a tool explicitly declares `ToolExecutionPolicy::ParallelRead` (currently `glob`). Consecutive `ParallelRead` calls execute in batches of at most `4` (`MAX_PARALLEL_READ_BATCH`) and commit results in deterministic call order; other calls act as ordering barriers.
+Direct tool execution in `crates/cowork-tools/src/catalog.rs` stays sequential (`ToolExecutionPolicy::Sequential`) unless a tool explicitly declares `ToolExecutionPolicy::ParallelRead` (read-only built-in tools such as `read`, `glob`, `grep`, `webFetch`, `webSearch`, memory recall/read tools, MCP read/discovery tools, and read-only session/agent inspection tools). Consecutive `ParallelRead` calls execute in batches of at most `4` (`MAX_PARALLEL_READ_BATCH`) and commit results in deterministic call order; other calls act as ordering barriers.
 
-Codex app-server (`crates/cowork-providers/src/codex_app_server/`) owns its own agent loop and native local execution tools under an isolated `~/.cowork/auth/codex-cli` home. Cowork supplies sandbox policy and bridges approval and `dynamicTools` requests. Native delegation is disabled so child agents run through Cowork's `AgentControl` lifecycle, scope, and budget controls. Because the pinned Codex wire protocol does not support `networkAccess: false` on `dangerFullAccess`, Cowork narrows network-disabled full-access/YOLO turns to `workspaceWrite` with explicit filtered scratch roots.
+Codex app-server (`crates/cowork-providers/src/codex_app_server/`) owns its own agent loop and native local execution tools using the Codex client profile when its sign-in is detected. Browser sign-in through Cowork uses an isolated `~/.cowork/auth/codex-cli` home. Cowork supplies sandbox policy and bridges approval and `dynamicTools` requests. Native delegation is disabled so child agents run through Cowork's `AgentControl` lifecycle, scope, and budget controls. Because the pinned Codex wire protocol does not support `networkAccess: false` on `dangerFullAccess`, Cowork narrows network-disabled full-access/YOLO turns to `workspaceWrite` with explicit filtered scratch roots.
 
 ## Tool Search and Programmatic Tool Calling (`toolCalling`)
 
@@ -44,7 +44,7 @@ Codex app-server (`crates/cowork-providers/src/codex_app_server/`) owns its own 
 
 - **`"auto"`** *(default)*: Uses provider-native wire primitives when the resolved `(provider, model, base_url)` supports them, and transparently falls back to Cowork's local harness implementation when unsupported or rejected.
 - **`"native"`**: Prefers provider-native wire envelopes even on custom/proxy base URLs unless the endpoint explicitly rejects the payload at runtime.
-- **`"harness"`**: Forces Cowork's provider-agnostic harness envelopes (`toolSearch` + `toolCall` and QuickJS `codeMode`) even on providers that offer native server tools.
+- **`"harness"`**: Forces Cowork's provider-agnostic harness envelopes (`toolSearch` + `toolCall` and psychoscript `codeMode`) even on providers that offer native server tools.
 
 ### 3-Layer Endpoint Capability Resolution & Fallback (`crates/cowork-providers/src/endpoint_capabilities.rs`)
 
@@ -68,19 +68,24 @@ Codex app-server (`crates/cowork-providers/src/codex_app_server/`) owns its own 
 ### Local Harness Primitives
 
 - **`deferredToolSearch`** (`crates/cowork-tools/src/catalog.rs`) replaces eager built-in tool schemas with compact `toolSearch({ query, limit?, offset? })` and `toolCall({ name, arguments })` envelopes across non-Codex providers when using the harness path. Search returns complete JSON Schemas, defaults to 5 matches, and supports pagination and `*` browsing.
-- **`codeMode`** (`crates/cowork-js-vm/` + `crates/cowork-tools/src/code_mode_tool.rs`) exposes `codeMode({ code })` on the harness path, stripping TypeScript syntax via `oxc` (`SemanticBuilder` + `Transformer`) and executing the script inside an isolated cross-platform `rquickjs` context across macOS, Linux, and Windows. Inside `codeMode`, scripts call `await tools.search(query)` and `await tools.call(name, arguments)` and return structured JSON.
+- **`codeMode`** (`crates/cowork-js-vm/src/code_mode.rs` + `crates/cowork-tools/src/code_mode_tool.rs`) exposes `codeMode({ code })` on the harness path. It strips TypeScript syntax via `oxc` (`SemanticBuilder` + `Transformer`) and runs the body on [psychoscript](https://github.com/anomalyco/psychoscript), a confined pure-Rust JavaScript bytecode VM with no ambient I/O, timers, `eval`, or module loader, on macOS, Linux, and Windows. Programs call each permitted tool directly as `await tools.<name>(input)` (bracket notation, `tools["server.tool"](input)`, for names that are not identifiers); `tools.call(name, input)` and `tools.search(query)` remain available. A tool whose only required input is one string also accepts that string (`tools.bash("ls")`), and an unknown name fails with a "Did you mean tools.x?" suggestion.
+- The `codeMode` tool description (`crates/cowork-tools/src/code_mode_prompt.rs`) lists every callable tool as a TypeScript-style signature rendered from its JSON Schema, e.g. `- tools.read({ filePath: string; offset?: number; limit?: number }) // Read a concrete file...`, followed by calling, concurrency, and await rules modelled on opencode's Code Mode instructions. Catalogs beyond a 16k-character budget list the remaining tools by name only. `tools.search` results add each match's `call` signature.
 
 Example `codeMode` body:
 
 ```ts
 const patterns: string[] = ["src/**/*.ts", "test/**/*.test.ts"];
-const files = await Promise.all(
-  patterns.map((pattern) => tools.call("glob", { pattern, maxResults: 20 })),
+const results = await Promise.allSettled(
+  patterns.map((pattern) => tools.glob({ pattern, maxResults: 20 })),
 );
-return patterns.map((pattern, index) => ({ pattern, files: files[index] }));
+return patterns.map((pattern, i) =>
+  results[i].status === "fulfilled"
+    ? { pattern, files: results[i].value }
+    : { pattern, error: String(results[i].reason.message) },
+);
 ```
 
-Keep dependent writes ordered with separate `await` expressions; completed side effects are not rolled back if a later call fails.
+Keep dependent writes ordered with separate `await` expressions; completed side effects are not rolled back if a later call fails. Tool calls the body starts but never awaits still finish before the run returns.
 
 ### Authority and VM Isolation
 
@@ -88,12 +93,12 @@ The tool catalog (both native and harness) is assembled **after** provider owner
 
 `crates/cowork-js-vm/` enforces:
 
-- **Zero external imports**: `import` / `export` / dynamic `import()` statements are rejected at compile time and by a rejecting module loader.
-- **Hard per-isolate heap cap**: `rquickjs::Runtime::set_memory_limit` (`64 MiB` default) deterministically halts runaway allocations on macOS, Linux, and Windows without crashing `cowork-server`.
-- **Wall-clock interrupt & call budgets**: `30s` wall-clock interrupt handler (halting `while (true) {}` loops), frozen JS intrinsics, bounded concurrency (`4`), call/search count caps (`64`), and transport/output byte caps.
+- **Zero external imports**: `import` / `export` / dynamic `import()` statements are rejected at compile time; in `codeMode`, psychoscript has no module loader (`require`/`import` only bind host globals, of which there are none beyond `tools` and `console`), and workflows install a rejecting QuickJS module loader.
+- **Hard per-run heap cap**: psychoscript's `max_heap_bytes` (`codeMode`, `64 MiB` default, `MemoryLimitExceeded`) and `rquickjs::Runtime::set_memory_limit` (workflows) halt runaway allocations without crashing `cowork-server`. Each `codeMode` run gets a fresh VM, so nothing (prototype changes included) carries over between runs.
+- **Wall-clock deadline & call budgets**: a `30s` deadline (halting `while (true) {}` loops), bounded concurrency (`4`), call/search count caps (`64`), and transport/output byte caps, all enforced host-side. The `codeMode` VM runs on its own thread, so the deadline and Stop return on time even if psychoscript is between its clock checks.
 - **Cascading cancellation**: `turn/interrupt` or `codeMode` timeout cancels nested in-flight tool calls via a derived cancellation channel.
 
-`toolCall` preserves underlying tool results and citation metadata. `read` and `skill` results remain exempt from `.cowork/.cowork-scratchpad` overflow spilling (`crates/cowork-tools/src/overflow.rs`) so full skill instructions and requested file slices stay inline.
+`toolCall` preserves underlying tool results and citation metadata. `read` and `skill` results remain exempt from `.cowork/.cowork-scratchpad` overflow spilling (`crates/cowork-tools/src/overflow.rs`) so full skill instructions and requested file slices stay inline. The same holds for an MCP server's `mcp_skill_load` and `mcp_skill_read_file` tools, called directly or through `mcpCall` / `toolCall`: neither takes an offset, so a cut-off result could not be read further.
 
 ## Verification
 

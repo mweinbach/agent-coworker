@@ -1,26 +1,30 @@
 import { createHash } from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { hostArch, hostPlatform } from "../src/platform/host";
 import {
   buildSidecarManifest,
   resolvePackagedSidecarFilename,
+  resolveStagedBinariesDir,
   SIDECAR_MANIFEST_NAME,
-} from "../apps/desktop/electron/services/sidecar";
-import { hostArch, hostPlatform } from "../src/platform/host";
+} from "../src/platform/sidecar";
 import { isNativeWindowsBinary } from "../src/platform/windowsBinary";
-import { WINDOWS_SANDBOX_HELPER_NAME } from "../src/platform/windowsSandboxHelper";
 import {
   copyDir,
+  parseFlagValue,
   pathExists,
   resolveBuildTarget,
   resolveRustCompileTarget,
   rmrf,
 } from "./releaseBuildUtils";
-import { buildWindowsRustCommandRunner, syncWindowsSandboxHelper } from "./windowsSandboxBundle";
-import { buildWorkspaceReleaseBinaries } from "./workspaceRustBinary";
+import {
+  buildWindowsRustCommandRunner,
+  buildWorkspaceReleaseBinaries,
+} from "./workspaceRustBinary";
 
-const CACHE_VERSION = 16;
+const CACHE_VERSION = 18;
 // Maintainer-only research notes that live next to the model prompts but are never loaded at runtime.
 const PROMPTS_EXCLUDED_PATHS = [path.join("system-models", ".research")];
 
@@ -33,7 +37,6 @@ type DesktopResourcesCache = {
   configFingerprint: string;
   skillsFingerprint: string;
   workflowsFingerprint: string;
-  windowsSandboxHelperFingerprint: string | null;
 };
 
 async function walkForFingerprint(
@@ -66,12 +69,6 @@ async function walkForFingerprint(
         continue;
       }
       const childPath = path.join(target, entry.name);
-      if (
-        entry.isDirectory() &&
-        path.relative(relativeTo, childPath) === path.join("crates", "cowork-win-sandbox")
-      ) {
-        continue;
-      }
       await walkForFingerprint(childPath, relativeTo, acc);
     }
     return;
@@ -120,9 +117,7 @@ async function loadCache(cachePath: string): Promise<DesktopResourcesCache | nul
       typeof parsed.promptsFingerprint !== "string" ||
       typeof parsed.configFingerprint !== "string" ||
       typeof parsed.skillsFingerprint !== "string" ||
-      typeof parsed.workflowsFingerprint !== "string" ||
-      (parsed.windowsSandboxHelperFingerprint !== null &&
-        typeof parsed.windowsSandboxHelperFingerprint !== "string")
+      typeof parsed.workflowsFingerprint !== "string"
     ) {
       return null;
     }
@@ -193,12 +188,52 @@ function resolveRustCompilerIdentity(): string {
   return "rustc:unknown";
 }
 
+const SIDECAR_EXCLUDED_CRATES = new Set(["cowork-desktop", "cowork-cli"]);
+
+function resolveSidecarCrateDirs(root: string): string[] {
+  const cratesDir = path.join(root, "crates");
+  try {
+    return fsSync
+      .readdirSync(cratesDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !SIDECAR_EXCLUDED_CRATES.has(entry.name))
+      .map((entry) => path.join(cratesDir, entry.name))
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [cratesDir];
+  }
+}
+
+function resolveSidecarInputs(root: string): string[] {
+  return [
+    path.join(root, "Cargo.toml"),
+    path.join(root, "Cargo.lock"),
+    path.join(root, "rust-toolchain.toml"),
+    ...resolveSidecarCrateDirs(root),
+    path.join(root, "config"),
+    path.join(root, "prompts"),
+    path.join(root, "src", "platform", "sidecar.ts"),
+    path.join(root, "scripts", "build_desktop_resources.ts"),
+    path.join(root, "scripts", "releaseBuildUtils.ts"),
+    path.join(root, "scripts", "workspaceRustBinary.ts"),
+  ];
+}
+
+function resolvePrebuiltSidecarBinary(
+  argv: readonly string[],
+  root: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const raw =
+    parseFlagValue(argv, "--sidecar-binary") ?? env.COWORK_PREBUILT_SIDECAR_BINARY?.trim() ?? null;
+  if (!raw) {
+    return null;
+  }
+  return path.isAbsolute(raw) ? raw : path.resolve(root, raw);
+}
+
 async function main() {
-  const rawArgs = process.argv.slice(2);
-  const forceWindowsSandboxBuild = rawArgs.includes("--force-windows-sandbox-build");
-  const target = resolveBuildTarget(
-    rawArgs.filter((arg) => arg !== "--force-windows-sandbox-build"),
-  );
+  const argv = process.argv.slice(2);
+  const target = resolveBuildTarget(argv);
   const { platform, arch } = target;
   const rustTarget = resolveRustCompileTarget(platform, arch);
   const root = path.resolve(import.meta.dirname, "..");
@@ -209,53 +244,34 @@ async function main() {
 
   const cache = await loadCache(cachePath);
 
-  const sidecarInputs = [
-    path.join(root, "Cargo.toml"),
-    path.join(root, "Cargo.lock"),
-    path.join(root, "crates"),
-    path.join(root, "config"),
-    path.join(root, "prompts"),
-    path.join(root, "apps", "desktop", "electron", "services", "sidecar.ts"),
-    path.join(root, "scripts", "build_desktop_resources.ts"),
-    path.join(root, "scripts", "releaseBuildUtils.ts"),
-    path.join(root, "scripts", "workspaceRustBinary.ts"),
-  ];
+  const sidecarInputs = resolveSidecarInputs(root);
   const promptsSrc = path.join(root, "prompts");
   const configSrc = path.join(root, "config");
   const skillsSrc = path.join(root, "skills");
   const workflowsSrc = path.join(root, "workflows");
-  const promptsFingerprint = await fingerprintInputs([promptsSrc], root);
-  const configFingerprint = await fingerprintInputs([configSrc], root);
-  const skillsFingerprint = await fingerprintInputs([skillsSrc], root);
-  const workflowsFingerprint = await fingerprintInputs([workflowsSrc], root);
-  const windowsSandboxHelperInputs =
-    platform === "win32"
-      ? [
-          path.join(root, "crates", "cowork-win-sandbox", "Cargo.toml"),
-          path.join(root, "crates", "cowork-win-sandbox", "Cargo.lock"),
-          path.join(root, "crates", "cowork-win-sandbox", "build.rs"),
-          path.join(root, "crates", "cowork-win-sandbox", "codex-windows-sandbox-setup.manifest"),
-          path.join(root, "crates", "cowork-win-sandbox", "src"),
-          path.join(root, "crates", "cowork-win-sandbox", "vendor"),
-        ]
-      : null;
-  const windowsSandboxHelperFingerprint = windowsSandboxHelperInputs
-    ? await fingerprintInputs(windowsSandboxHelperInputs, root)
-    : null;
-  const sidecarFingerprint = await fingerprintInputs(
-    sidecarInputs,
-    root,
-    resolveRustCompilerIdentity(),
-  );
+  const [
+    promptsFingerprint,
+    configFingerprint,
+    skillsFingerprint,
+    workflowsFingerprint,
+    sidecarFingerprint,
+  ] = await Promise.all([
+    fingerprintInputs([promptsSrc], root),
+    fingerprintInputs([configSrc], root),
+    fingerprintInputs([skillsSrc], root),
+    fingerprintInputs([workflowsSrc], root),
+    fingerprintInputs(sidecarInputs, root, resolveRustCompilerIdentity()),
+  ]);
 
-  const desktopBinariesDir = path.join(root, "apps", "desktop", "resources", "binaries");
+  const desktopBinariesDir = resolveStagedBinariesDir(root);
   const sidecarOutfile = path.join(
     desktopBinariesDir,
     resolvePackagedSidecarFilename(platform, arch),
   );
   const sidecarManifestPath = path.join(desktopBinariesDir, SIDECAR_MANIFEST_NAME);
-  const windowsSandboxHelperDest = path.join(desktopBinariesDir, WINDOWS_SANDBOX_HELPER_NAME);
+  const prebuiltSidecarPath = resolvePrebuiltSidecarBinary(argv, root);
   const sidecarNeedsBuild =
+    Boolean(prebuiltSidecarPath) ||
     cache?.platform !== platform ||
     cache?.arch !== arch ||
     cache?.sidecarFingerprint !== sidecarFingerprint ||
@@ -269,19 +285,27 @@ async function main() {
 
     const manifest = buildSidecarManifest(platform, arch);
     const runner = buildWindowsRustCommandRunner(rustTarget);
-    if (platform !== hostPlatform() || arch !== hostArch()) {
-      await runner(["rustup", "target", "add", rustTarget], {
-        cwd: root,
-        env: process.env,
-      });
-    }
+    let builtSidecarPath: string;
+    if (prebuiltSidecarPath) {
+      if (!(await pathExists(prebuiltSidecarPath))) {
+        throw new Error(`Missing prebuilt cowork-server sidecar at ${prebuiltSidecarPath}`);
+      }
+      builtSidecarPath = prebuiltSidecarPath;
+    } else {
+      if (platform !== hostPlatform() || arch !== hostArch()) {
+        await runner(["rustup", "target", "add", rustTarget], {
+          cwd: root,
+          env: process.env,
+        });
+      }
 
-    const [builtSidecarPath] = await buildWorkspaceReleaseBinaries(
-      root,
-      rustTarget,
-      ["cowork-server"],
-      runner,
-    );
+      [builtSidecarPath] = await buildWorkspaceReleaseBinaries(
+        root,
+        rustTarget,
+        ["cowork-server"],
+        runner,
+      );
+    }
 
     await fs.rm(sidecarOutfile, { force: true });
     await fs.copyFile(builtSidecarPath, sidecarOutfile);
@@ -299,7 +323,9 @@ async function main() {
         `Compiled desktop sidecar is not a native Windows ${arch} executable: ${sidecarOutfile}`,
       );
     }
-    console.log(`[resources] sidecar: rebuilt ${path.relative(root, sidecarOutfile)}`);
+    console.log(
+      `[resources] sidecar: ${prebuiltSidecarPath ? "staged prebuilt" : "rebuilt"} ${path.relative(root, sidecarOutfile)}`,
+    );
 
     await fs.writeFile(sidecarManifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   } else {
@@ -311,48 +337,37 @@ async function main() {
   const skillsDest = path.join(distDir, "skills");
   const workflowsDest = path.join(distDir, "workflows");
 
-  await syncCopiedDir({
-    label: "prompts",
-    src: promptsSrc,
-    dest: promptsDest,
-    previousFingerprint: cache?.promptsFingerprint ?? null,
-    nextFingerprint: promptsFingerprint,
-    excludePaths: PROMPTS_EXCLUDED_PATHS,
-  });
-
-  await syncCopiedDir({
-    label: "config",
-    src: configSrc,
-    dest: configDest,
-    previousFingerprint: cache?.configFingerprint ?? null,
-    nextFingerprint: configFingerprint,
-  });
-
-  await syncCopiedDir({
-    label: "skills",
-    src: skillsSrc,
-    dest: skillsDest,
-    previousFingerprint: cache?.skillsFingerprint ?? null,
-    nextFingerprint: skillsFingerprint,
-  });
-
-  await syncCopiedDir({
-    label: "workflows",
-    src: workflowsSrc,
-    dest: workflowsDest,
-    previousFingerprint: cache?.workflowsFingerprint ?? null,
-    nextFingerprint: workflowsFingerprint,
-  });
-
-  await syncWindowsSandboxHelper({
-    root,
-    dest: windowsSandboxHelperDest,
-    previousFingerprint: cache?.windowsSandboxHelperFingerprint ?? null,
-    nextFingerprint: windowsSandboxHelperFingerprint,
-    platform,
-    arch,
-    forceBuild: forceWindowsSandboxBuild,
-  });
+  await Promise.all([
+    syncCopiedDir({
+      label: "prompts",
+      src: promptsSrc,
+      dest: promptsDest,
+      previousFingerprint: cache?.promptsFingerprint ?? null,
+      nextFingerprint: promptsFingerprint,
+      excludePaths: PROMPTS_EXCLUDED_PATHS,
+    }),
+    syncCopiedDir({
+      label: "config",
+      src: configSrc,
+      dest: configDest,
+      previousFingerprint: cache?.configFingerprint ?? null,
+      nextFingerprint: configFingerprint,
+    }),
+    syncCopiedDir({
+      label: "skills",
+      src: skillsSrc,
+      dest: skillsDest,
+      previousFingerprint: cache?.skillsFingerprint ?? null,
+      nextFingerprint: skillsFingerprint,
+    }),
+    syncCopiedDir({
+      label: "workflows",
+      src: workflowsSrc,
+      dest: workflowsDest,
+      previousFingerprint: cache?.workflowsFingerprint ?? null,
+      nextFingerprint: workflowsFingerprint,
+    }),
+  ]);
 
   await writeCache(cachePath, {
     version: CACHE_VERSION,
@@ -363,7 +378,6 @@ async function main() {
     configFingerprint,
     skillsFingerprint,
     workflowsFingerprint,
-    windowsSandboxHelperFingerprint,
   });
 
   await pruneStaleDesktopBinaryArtifacts(desktopBinariesDir);
@@ -416,8 +430,9 @@ if (import.meta.main) {
 }
 
 export const __internal = {
+  resolveSidecarInputs,
+  resolvePrebuiltSidecarBinary,
   fingerprintInputs,
   clearDesktopSidecarArtifacts,
-  syncWindowsSandboxHelper,
   pruneStaleDesktopBinaryArtifacts,
 };

@@ -24,7 +24,6 @@ const REQUIREMENT_KINDS = ["requirement", "constraint", "acceptance_criterion"] 
 
 const TASK_CREATION_ORIGINS = ["manual", "chat_tool"] as const;
 
-const TASK_REVIEW_VERDICTS = ["pass", "partial", "fail"] as const;
 export const DEFAULT_TASK_REVIEW_ROUNDS = 3;
 export const MAX_TASK_REVIEW_ROUNDS = 10;
 
@@ -65,19 +64,9 @@ const TASK_ACTIVITY_KINDS = [
   "checkpoint_created",
 ] as const;
 
-export type TaskStatus = (typeof TASK_STATUSES)[number];
-type WorkItemStatus = (typeof WORK_ITEM_STATUSES)[number];
-type TaskRequirementKind = (typeof REQUIREMENT_KINDS)[number];
-type TaskCreationOrigin = (typeof TASK_CREATION_ORIGINS)[number];
-type TaskReviewVerdict = (typeof TASK_REVIEW_VERDICTS)[number];
-type TaskActivityKind = (typeof TASK_ACTIVITY_KINDS)[number];
-type TaskQuestionUrgency = (typeof TASK_QUESTION_URGENCIES)[number];
-
 const TASK_ARTIFACT_VERSION_REVIEW_STATUSES = ["draft", "accepted", "superseded"] as const;
 
 const TASK_ARTIFACT_REVISION_STATUSES = ["active", "completed", "cancelled", "error"] as const;
-
-type TaskArtifactRevisionStatus = (typeof TASK_ARTIFACT_REVISION_STATUSES)[number];
 
 const nonEmptyStringSchema = z.string().trim().min(1);
 const isoTimestampSchema = z.string().datetime({ offset: true });
@@ -108,7 +97,7 @@ const taskCreationDecisionInputSchema = z
   })
   .strict();
 
-export const taskCreationInputSchema = z
+const taskCreationInputSchema = z
   .object({
     idempotencyKey: nonEmptyStringSchema.max(200),
     title: nonEmptyStringSchema.max(160),
@@ -225,6 +214,30 @@ export const taskCreationToolInputSchema = z
     reviewRounds: z.number().int().min(0).max(MAX_TASK_REVIEW_ROUNDS).nullable().optional(),
   })
   .strict();
+
+export function parseTaskCreationToolInput(
+  input: z.input<typeof taskCreationToolInputSchema>,
+): z.output<typeof taskCreationInputSchema> {
+  return taskCreationInputSchema.parse({
+    ...input,
+    requirements: input.requirements.map((requirement) => ({
+      ...requirement,
+      permanence: requirement.permanence ?? undefined,
+    })),
+    workItems: input.workItems.map((workItem) => ({
+      ...workItem,
+      description: workItem.description ?? undefined,
+      dependsOn: workItem.dependsOn ?? undefined,
+      expectedOutputs: workItem.expectedOutputs ?? undefined,
+    })),
+    decisions: (input.decisions ?? []).map((decision) => ({
+      ...decision,
+      confidence: decision.confidence ?? undefined,
+    })),
+    reviewRequired: input.reviewRequired ?? undefined,
+    reviewRounds: input.reviewRounds ?? undefined,
+  });
+}
 
 const taskRequirementSchema = z
   .object({
@@ -349,7 +362,7 @@ const taskArtifactVersionSchema = z
   })
   .strict();
 
-export const taskArtifactRevisionSchema = z
+const taskArtifactRevisionSchema = z
   .object({
     id: nonEmptyStringSchema,
     taskId: nonEmptyStringSchema,
@@ -390,7 +403,7 @@ const taskBlockerSchema = z
   })
   .strict();
 
-export const taskActivitySchema = z
+const taskActivitySchema = z
   .object({
     id: nonEmptyStringSchema,
     seq: z.number().int().positive(),
@@ -404,7 +417,7 @@ export const taskActivitySchema = z
   })
   .strict();
 
-export const taskCheckpointSchema = z
+const taskCheckpointSchema = z
   .object({
     id: nonEmptyStringSchema,
     taskId: nonEmptyStringSchema,
@@ -428,7 +441,7 @@ export const taskCheckpointSchema = z
   })
   .strict();
 
-export const taskSummarySchema = z
+const taskSummarySchema = z
   .object({
     id: nonEmptyStringSchema,
     workspacePath: nonEmptyStringSchema,
@@ -452,7 +465,7 @@ export const taskSummarySchema = z
   })
   .strict();
 
-export const taskRecordSchema = taskSummarySchema
+const taskRecordSchema = taskSummarySchema
   .extend({
     requirements: z.array(taskRequirementSchema),
     threads: z.array(taskThreadSchema),
@@ -466,19 +479,7 @@ export const taskRecordSchema = taskSummarySchema
   })
   .strict();
 
-type TaskRequirement = z.infer<typeof taskRequirementSchema>;
-type TaskThread = z.infer<typeof taskThreadSchema>;
-export type WorkItem = z.infer<typeof workItemSchema>;
-type TaskDecision = z.infer<typeof taskDecisionSchema>;
-export type TaskQuestion = z.infer<typeof taskQuestionSchema>;
-export type TaskArtifact = z.infer<typeof taskArtifactSchema>;
-export type TaskArtifactVersion = z.infer<typeof taskArtifactVersionSchema>;
-export type TaskArtifactRevision = z.infer<typeof taskArtifactRevisionSchema>;
-export type TaskArtifactDetail = z.infer<typeof taskArtifactDetailSchema>;
-type TaskBlocker = z.infer<typeof taskBlockerSchema>;
 export type TaskActivity = z.infer<typeof taskActivitySchema>;
-type TaskCheckpoint = z.infer<typeof taskCheckpointSchema>;
-export type TaskSummary = z.infer<typeof taskSummarySchema>;
 export type TaskRecord = z.infer<typeof taskRecordSchema>;
 
 const taskInputResumeFailureDetailSchema = z.object({
@@ -510,191 +511,3 @@ export function getTaskInputResumeFailure(
     return null;
   }
 }
-
-type TaskReviewRecord = {
-  id: string;
-  taskId: string;
-  round: number;
-  verdict: TaskReviewVerdict;
-  feedback: string;
-  reviewerAgentId: string;
-  reviewerProvider: string;
-  reviewerModel: string;
-  taskRevision: number;
-  materialFingerprint: string;
-  materialSnapshot: Record<string, unknown>;
-  createdAt: string;
-  addressedAt: string | null;
-  implementationSummary: string | null;
-};
-
-type TaskContextSnapshot = Pick<
-  TaskRecord,
-  | "id"
-  | "title"
-  | "objective"
-  | "context"
-  | "sourceSessionId"
-  | "status"
-  | "revision"
-  | "requirements"
-  | "workItems"
-  | "decisions"
-  | "questions"
-  | "blockers"
-  | "artifacts"
-> & {
-  activeThreadId: string;
-  reviewRequired?: boolean;
-  reviewRounds?: number;
-  activity?: TaskActivity[];
-  reviews?: TaskReviewRecord[];
-};
-
-type TaskDirective =
-  | {
-      type: "update_plan";
-      idempotencyKey: string;
-      expectedRevision: number;
-      objective?: string;
-      requirements?: Array<{
-        kind: TaskRequirementKind;
-        text: string;
-        permanence?: "fixed" | "temporary";
-      }>;
-      workItems: Array<{
-        id?: string;
-        title: string;
-        description?: string;
-        status?: WorkItemStatus;
-        dependsOn?: string[];
-        expectedOutputs?: string[];
-      }>;
-    }
-  | {
-      type: "mark_work_item";
-      idempotencyKey: string;
-      expectedRevision: number;
-      workItemId: string;
-      status: WorkItemStatus;
-      completionEvidence?: string;
-    }
-  | {
-      type: "record_decision";
-      idempotencyKey: string;
-      expectedRevision: number;
-      question: string;
-      resolution: string;
-      confidence?: number;
-      scope?: "task" | "project";
-      supersedes?: string;
-    }
-  | {
-      type: "report_progress";
-      idempotencyKey: string;
-      summary: string;
-      detail?: string;
-      workItemId?: string;
-    }
-  | {
-      type: "report_blocker";
-      idempotencyKey: string;
-      expectedRevision: number;
-      description: string;
-      blocking: boolean;
-      workItemId?: string;
-    }
-  | {
-      type: "request_input";
-      idempotencyKey: string;
-      expectedRevision: number;
-      questions: Array<{
-        header: string;
-        question: string;
-        context?: string;
-        blocking: boolean;
-        urgency: TaskQuestionUrgency;
-        defaultAction?: string;
-        options?: Array<{
-          id: string;
-          label: string;
-          description?: string;
-        }>;
-        recommendedOptionId?: string;
-        workItemId?: string;
-        supersedes?: string;
-      }>;
-    }
-  | {
-      type: "register_artifact";
-      idempotencyKey: string;
-      expectedRevision: number;
-      path: string;
-      title: string;
-      kind: string;
-      artifactId?: string;
-      baseVersionId?: string;
-      changeSummary?: string;
-      workItemId?: string;
-      provenance?: Record<string, unknown>;
-    }
-  | {
-      type: "record_review";
-      idempotencyKey: string;
-      expectedRevision: number;
-      expectedMaterialFingerprint?: string;
-      reviewerAgentId: string;
-      reviewerProvider: string;
-      reviewerModel: string;
-      verdict: TaskReviewVerdict;
-      feedback: string;
-    }
-  | {
-      type: "address_review";
-      idempotencyKey: string;
-      expectedRevision: number;
-      reviewId: string;
-      implementationSummary: string;
-    }
-  | {
-      type: "propose_completion";
-      idempotencyKey: string;
-      expectedRevision: number;
-      summary: string;
-      caveats?: string[];
-    }
-  | {
-      type: "create_thread";
-      idempotencyKey: string;
-      expectedRevision: number;
-      title: string;
-      workItemId: string;
-    };
-
-type TaskDirectiveResultTask = TaskRecord & {
-  reviews?: TaskReviewRecord[];
-};
-
-type TaskReviewMaterialReference = {
-  fingerprint: string;
-};
-
-type TaskDirectiveResult = {
-  task: TaskDirectiveResultTask;
-  continuation: "continue" | "pause_for_input";
-};
-
-export type TaskQuestionAnswerInput = {
-  questionId: string;
-  optionId?: string;
-  text?: string;
-};
-
-export type TaskQuestionResumeStatus = "queued" | "steered" | "not_needed" | "failed";
-
-export type TaskCreationInput = z.input<typeof taskCreationInputSchema>;
-
-type TaskCreationResult = {
-  task: TaskRecord;
-  workspaceDisposition: "existing_project" | "promote_one_off";
-};

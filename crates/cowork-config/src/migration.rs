@@ -441,14 +441,51 @@ fn move_path_with(
     Ok(())
 }
 
-fn merge_directory_entries(source_dir: &Path, target_dir: &Path) -> Result<(usize, usize)> {
-    if !source_dir.exists() {
-        return Ok((0, 0));
+fn merge_directory_entries(
+    source_dir: &Path,
+    target_dir: &Path,
+    confine_root: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Result<(usize, usize)> {
+    match fs::symlink_metadata(source_dir) {
+        Ok(meta) => {
+            if let Some(root) = confine_root
+                && (!is_confined_below(root, source_dir) || !is_confined_below(root, target_dir))
+            {
+                warnings.push(format!(
+                    "Skipped directory migration: {} or {} is a link or resolves outside {}",
+                    source_dir.display(),
+                    target_dir.display(),
+                    root.display()
+                ));
+                return Ok((0, 0));
+            }
+            if !meta.file_type().is_dir() {
+                return Ok((0, 0));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: source_dir.to_path_buf(),
+                source,
+            });
+        }
     }
     fs::create_dir_all(target_dir).map_err(|source| ConfigError::Io {
         path: target_dir.to_path_buf(),
         source,
     })?;
+    if let Some(root) = confine_root
+        && !is_confined_below(root, target_dir)
+    {
+        warnings.push(format!(
+            "Skipped directory migration: {} is a link or resolves outside {}",
+            target_dir.display(),
+            root.display()
+        ));
+        return Ok((0, 0));
+    }
     let mut imported = 0;
     let mut skipped = 0;
     let entries = fs::read_dir(source_dir).map_err(|source| ConfigError::Io {
@@ -462,7 +499,18 @@ fn merge_directory_entries(source_dir: &Path, target_dir: &Path) -> Result<(usiz
         })?;
         let src_path = entry.path();
         let dst_path = target_dir.join(entry.file_name());
-        if dst_path.exists() {
+        if let Some(root) = confine_root
+            && (!is_confined_below(root, &src_path) || !is_confined_below(root, &dst_path))
+        {
+            warnings.push(format!(
+                "Skipped entry migration: {} or {} is a link or resolves outside {}",
+                src_path.display(),
+                dst_path.display(),
+                root.display()
+            ));
+            continue;
+        }
+        if fs::symlink_metadata(&dst_path).is_ok() {
             skipped += 1;
             continue;
         }
@@ -561,6 +609,8 @@ fn migrate_scope(paths: ScopePaths) -> Result<AgentConfigMigrationScopeResult> {
         let (imp, skip) = merge_directory_entries(
             &paths.source_dir.join(dir_name),
             &paths.target_dir.join(dir_name),
+            paths.confine_root.as_deref(),
+            &mut res.warnings,
         )?;
         res.entries_imported += imp;
         res.entries_skipped_conflicts += skip;
@@ -569,10 +619,28 @@ fn migrate_scope(paths: ScopePaths) -> Result<AgentConfigMigrationScopeResult> {
     for file_name in ["AGENT.md", crate::paths::MEMORY_DB_FILE_NAME] {
         let src_file = paths.source_dir.join(file_name);
         let dst_file = paths.target_dir.join(file_name);
-        if !src_file.exists() {
+        match fs::symlink_metadata(&src_file) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: src_file,
+                    source,
+                });
+            }
+        }
+        if let Some(root) = &paths.confine_root
+            && (!is_confined_below(root, &src_file) || !is_confined_below(root, &dst_file))
+        {
+            res.warnings.push(format!(
+                "Skipped file migration: {} or {} is a link or resolves outside {}",
+                src_file.display(),
+                dst_file.display(),
+                root.display()
+            ));
             continue;
         }
-        if dst_file.exists() {
+        if fs::symlink_metadata(&dst_file).is_ok() {
             res.entries_skipped_conflicts += 1;
             continue;
         }
@@ -625,8 +693,19 @@ pub async fn migrate_agent_config(
         target_dir: user_target,
     };
 
-    let ws_res = migrate_scope(workspace_paths)?;
-    let user_res = migrate_scope(user_paths)?;
+    // When `cwd` IS the user's home directory, `~/.agent` belongs to user-tier config
+    // (`~/.cowork/config/{config,mcp-servers}.json`). Migrate user-tier first so the workspace
+    // pass cannot move `~/.agent/config.json` to the wrong `~/.cowork/config.json` path and
+    // archive `~/.agent` before user-tier migration runs.
+    let (ws_res, user_res) = if crate::paths::same_path(&cwd, &homedir, host_platform()) {
+        let user_res = migrate_scope(user_paths)?;
+        let ws_res = migrate_scope(workspace_paths)?;
+        (ws_res, user_res)
+    } else {
+        let ws_res = migrate_scope(workspace_paths)?;
+        let user_res = migrate_scope(user_paths)?;
+        (ws_res, user_res)
+    };
 
     Ok(AgentConfigMigrationResult {
         scopes: vec![ws_res, user_res],

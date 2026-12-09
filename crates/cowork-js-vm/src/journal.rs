@@ -132,8 +132,85 @@ pub fn digest_agent_call(args_hash: &str, prompt: &str, opts: &Value) -> String 
     hex::encode(hasher.finalize())
 }
 
+fn is_symlink_or_reparse_point(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Ok(true);
+                }
+            }
+            Ok(meta.file_type().is_symlink())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "failed inspecting workflow path {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+/// Ensures neither `project_cowork_dir` (e.g. `<workspace>/.cowork`) nor any component below it
+/// up to `target` traverses a symbolic link or reparse point, and verifies canonical containment
+/// whenever `project_cowork_dir` exists.
+pub fn ensure_unlinked_cowork_path(project_cowork_dir: &Path, target: &Path) -> Result<(), String> {
+    let refuse = |what: &Path| {
+        format!(
+            "refusing to follow symbolic link in workflow path {} (at {})",
+            target.display(),
+            what.display()
+        )
+    };
+    let relative = target.strip_prefix(project_cowork_dir).map_err(|_| {
+        format!(
+            "workflow path {} escapes {}",
+            target.display(),
+            project_cowork_dir.display()
+        )
+    })?;
+
+    let mut current = project_cowork_dir.to_path_buf();
+    if is_symlink_or_reparse_point(&current)? {
+        return Err(refuse(&current));
+    }
+    for component in relative.components() {
+        match component {
+            Component::Normal(_) => current.push(component),
+            _ => return Err(refuse(target)),
+        }
+        if is_symlink_or_reparse_point(&current)? {
+            return Err(refuse(&current));
+        }
+    }
+
+    if let Ok(root_canon) = fs::canonicalize(project_cowork_dir) {
+        // Walk up to the deepest existing ancestor of `target` and verify canonical containment.
+        let mut probe = target.to_path_buf();
+        while !probe.exists() {
+            if !probe.pop() || probe == project_cowork_dir {
+                break;
+            }
+        }
+        if let Ok(probe_canon) = fs::canonicalize(&probe)
+            && !probe_canon.starts_with(&root_canon)
+        {
+            return Err(format!(
+                "workflow path {} resolves outside {}",
+                target.display(),
+                project_cowork_dir.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Append-only run journal backing `resumeFromRunId` order-independent multiset replay.
 pub struct WorkflowJournal {
+    project_cowork_dir: Option<PathBuf>,
     file_path: Option<PathBuf>,
     cached: Mutex<HashMap<String, VecDeque<WorkflowJournalEntry>>>,
     write_lock: tokio::sync::Mutex<()>,
@@ -143,30 +220,42 @@ impl WorkflowJournal {
     pub async fn open(opts: WorkflowJournalOpenOptions) -> Result<Self, String> {
         if !opts.persist {
             return Ok(Self {
+                project_cowork_dir: None,
                 file_path: None,
                 cached: Mutex::new(HashMap::new()),
                 write_lock: tokio::sync::Mutex::new(()),
             });
         }
-        let dir = workflow_run_dir(&opts.project_cowork_dir, &opts.run_id)?;
+        let project_cowork_dir = opts.project_cowork_dir;
+        let dir = workflow_run_dir(&project_cowork_dir, &opts.run_id)?;
         let prior_dir = match opts.resume_from_run_id.as_deref() {
-            Some(resume_id) => Some(workflow_run_dir(&opts.project_cowork_dir, resume_id)?),
+            Some(resume_id) => Some(workflow_run_dir(&project_cowork_dir, resume_id)?),
             None => None,
         };
+        let cowork_dir_for_blocking = project_cowork_dir.clone();
 
         let (file_path, prior_entries) =
             tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let journal_file = dir.join("journal.jsonl");
+                ensure_unlinked_cowork_path(&cowork_dir_for_blocking, &journal_file)?;
+                if let Some(ref pdir) = prior_dir {
+                    ensure_unlinked_cowork_path(
+                        &cowork_dir_for_blocking,
+                        &pdir.join("journal.jsonl"),
+                    )?;
+                }
                 fs::create_dir_all(&dir).map_err(|e| {
                     format!(
                         "failed creating workflow run directory {}: {e}",
                         dir.display()
                     )
                 })?;
+                ensure_unlinked_cowork_path(&cowork_dir_for_blocking, &journal_file)?;
                 let entries = match prior_dir {
                     Some(ref pdir) => read_journal_entries(&pdir.join("journal.jsonl")),
                     None => Vec::new(),
                 };
-                Ok((dir.join("journal.jsonl"), entries))
+                Ok((journal_file, entries))
             })
             .await
             .map_err(|e| format!("workflow journal open join error: {e}"))??;
@@ -182,6 +271,7 @@ impl WorkflowJournal {
         }
 
         Ok(Self {
+            project_cowork_dir: Some(project_cowork_dir),
             file_path: Some(file_path),
             cached: Mutex::new(cached),
             write_lock: tokio::sync::Mutex::new(()),
@@ -199,7 +289,7 @@ impl WorkflowJournal {
     }
 
     pub async fn append(&self, entry: &WorkflowJournalEntry) -> Result<(), String> {
-        let Some(ref path) = self.file_path else {
+        let (Some(cowork_dir), Some(path)) = (&self.project_cowork_dir, &self.file_path) else {
             return Ok(());
         };
         let mut line = serde_json::to_string(entry)
@@ -207,8 +297,10 @@ impl WorkflowJournal {
         line.push('\n');
 
         let _guard = self.write_lock.lock().await;
+        let cowork_dir_cloned = cowork_dir.clone();
         let path_cloned = path.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
+            ensure_unlinked_cowork_path(&cowork_dir_cloned, &path_cloned)?;
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -219,6 +311,18 @@ impl WorkflowJournal {
                         path_cloned.display()
                     )
                 })?;
+            let meta = file.metadata().map_err(|e| {
+                format!(
+                    "failed inspecting workflow journal {}: {e}",
+                    path_cloned.display()
+                )
+            })?;
+            if !meta.is_file() {
+                return Err(format!(
+                    "refusing to write non-regular workflow journal {}",
+                    path_cloned.display()
+                ));
+            }
             file.write_all(line.as_bytes())
                 .and_then(|_| file.flush())
                 .map_err(|e| {
@@ -360,7 +464,7 @@ impl SchemaValidation {
 }
 
 /// Validates a child's extracted `<workflow_result>` JSON envelope against a caller-supplied
-/// JSON Schema via `jsonschema 0.60`. Returns `Err(...)` only when the schema itself is malformed.
+/// JSON Schema via `jsonschema`. Returns `Err(...)` only when the schema itself is malformed.
 pub fn validate_against_json_schema(
     schema: &Value,
     raw_envelope: Option<&str>,

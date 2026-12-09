@@ -38,6 +38,30 @@ describe("OpenAI compatible provider option helpers", () => {
       },
       google: {
         nativeWebSearch: true,
+        nativeImageSearch: false,
+        nativeWebSearchTypes: ["web_search", "image_search", "bogus"],
+        nativeUrlContext: false,
+        nativeFileSearch: {
+          storeNames: [" fileSearchStores/docs ", ""],
+          topK: 6,
+          metadataFilter: "kind=docs",
+          unsupported: true,
+        },
+        nativeGoogleMaps: {
+          enableWidget: true,
+          latitude: 37.7749,
+          longitude: -122.4194,
+        },
+        nativeMcpServers: [
+          {
+            name: "weather",
+            url: " https://example.com/mcp ",
+            headers: { authorization: "Bearer test", blank: " " },
+            allowedTools: ["get_weather"],
+            deferLoading: true,
+          },
+          { url: "" },
+        ],
         thinkingConfig: { thinkingLevel: "low" },
       },
       invalid: "value",
@@ -69,6 +93,21 @@ describe("OpenAI compatible provider option helpers", () => {
       },
       google: {
         nativeWebSearch: true,
+        nativeImageSearch: false,
+        nativeWebSearchTypes: ["web_search", "image_search"],
+        nativeUrlContext: false,
+        nativeFileSearch: {
+          storeNames: ["fileSearchStores/docs"],
+          topK: 6,
+          metadataFilter: "kind=docs",
+        },
+        nativeGoogleMaps: {
+          enableWidget: true,
+          latitude: 37.7749,
+          longitude: -122.4194,
+        },
+        // Remote MCP servers carry an endpoint, headers and a credential: never editable or
+        // reported, so the editable projection drops them.
         thinkingConfig: {
           thinkingLevel: "low",
         },

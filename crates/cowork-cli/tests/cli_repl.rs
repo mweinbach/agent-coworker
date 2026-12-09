@@ -457,6 +457,14 @@ async fn spawn_mock_openai_sse(replies: Vec<String>) -> (String, Arc<AtomicUsize
                         )
                             .into_response();
                     }
+                    // Shown only for a failing test: what each tool actually returned.
+                    if let Some(items) = parsed.get("input").and_then(Value::as_array) {
+                        for item in items.iter().filter(|i| {
+                            i.get("type").and_then(Value::as_str) == Some("function_call_output")
+                        }) {
+                            eprintln!("mock received tool output: {item}");
+                        }
+                    }
                     let n = st.calls.fetch_add(1, Ordering::SeqCst);
                     let body = st
                         .replies
@@ -574,7 +582,13 @@ async fn repl_streams_turns_handles_approval_and_ask_user_question_and_renders_r
         output1.contains("Configured staging and wrote marker file."),
         "output1={output1}"
     );
-    assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "staging-ok");
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap_or_else(|e| panic!(
+            "bash did not write {} ({e}); see the tool output logged above. output1={output1}",
+            target_file.display()
+        )),
+        "staging-ok"
+    );
 
     let saved_thread = get_stored_session_for_cwd(&iso.home_dir, &iso.env, &iso.workspace_dir)
         .expect("saved thread id");
@@ -608,15 +622,17 @@ async fn repl_streams_turns_handles_approval_and_ask_user_question_and_renders_r
 
 #[tokio::test]
 async fn repl_ctrl_c_interrupts_active_turn_without_exiting_repl() {
+    use std::time::Duration;
+
     let mut iso = IsolatedCliEnv::new();
-    let (base_url, _calls) = spawn_mock_openai_sse(vec![
+    let (base_url, calls) = spawn_mock_openai_sse(vec![
         responses_tool_calls_sse(
             "resp_int_1",
             &[(
                 "call_sleep_1",
                 "bash",
                 json!({
-                    "command": "sleep 30",
+                    "command": "echo started > interrupt-ready; sleep 30",
                     "description": "Long command to interrupt"
                 }),
             )],
@@ -629,36 +645,38 @@ async fn repl_ctrl_c_interrupts_active_turn_without_exiting_repl() {
         .insert("OPENAI_API_KEY".into(), "sk-test-cli".into());
     iso.env.insert("OPENAI_BASE_URL".into(), base_url);
 
-    // Run in yolo mode so bash starts immediately, then fire interrupt_notify 250ms into the turn!
+    // Interrupt the running command, not startup. An early interrupt can leave the
+    // sleep response queued for the next prompt and make a passing test wait 30s.
+    let started = iso.workspace_dir.join("interrupt-ready");
     let interrupt = Arc::new(Notify::new());
-    let interrupt_trigger = interrupt.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        interrupt_trigger.notify_one();
-    });
-
-    let opts = ReplOptions {
-        working_directory: iso.workspace_dir.clone(),
-        port: 0,
-        yolo: true,
-        homedir: Some(iso.home_dir.clone()),
-        built_in_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")),
-        env: iso.env.clone(),
+    let signal = async {
+        while !tokio::fs::try_exists(&started).await? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        interrupt.notify_one();
+        Ok(())
     };
-
-    let output = run_repl_scripted_with_interrupt(
-        opts,
+    let run = run_repl_scripted_with_interrupt(
+        ReplOptions {
+            yolo: true,
+            ..scripted_opts(&iso)
+        },
         &[
             "/provider openai",
             "Run sleep",
             "Say hello after interrupt",
             "/exit",
         ],
-        Some(interrupt),
-    )
+        Some(Arc::clone(&interrupt)),
+    );
+    let (output, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::try_join!(run, signal)
+    })
     .await
+    .expect("the REPL must interrupt sleep before it finishes")
     .unwrap();
 
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "one model call per prompt");
     assert!(
         output.contains("^C Interrupting turn..."),
         "output={output}"
@@ -978,10 +996,14 @@ async fn repl_new_thread_refreshes_provider_and_model_selection() {
         after_new.contains("Current model: claude-opus-4-8 (anthropic)"),
         "output={output}"
     );
-    // `/reasoning` and `/verbosity` are OpenAI-compatible-only (TS `commandRouter`), so on the
-    // adopted anthropic selection both are refused instead of being applied as openai options.
+    // `/reasoning` now applies to anthropic (using anthropic's effort option), while `/verbosity`
+    // remains OpenAI-compatible-only so it is refused on the adopted anthropic selection.
+    assert!(
+        after_new.contains("anthropic reasoning effort set to high"),
+        "output={output}"
+    );
     let required = "current provider must be openai or codex-cli; use /provider openai or /provider codex-cli first";
-    assert_eq!(after_new.matches(required).count(), 2, "output={output}");
+    assert_eq!(after_new.matches(required).count(), 1, "output={output}");
     assert!(
         !after_new.replace(required, "").contains("openai"),
         "output={output}"
@@ -1456,9 +1478,10 @@ async fn repl_approval_prompt_escapes_control_characters_in_command() {
     }
 }
 
-/// `/reasoning`, `/verbosity` and `/reasoning-summary` only apply to OpenAI-compatible providers
-/// (TS `commandRouter`: openai or codex-cli), and `/reasoning-summary` accepts only
-/// `auto|concise|detailed` (TS `OPENAI_REASONING_SUMMARY_VALUES`).
+/// `/reasoning` works across reasoning-capable providers (e.g. google, anthropic, openai, codex-cli)
+/// and rejects non-reasoning providers (e.g. minimax), while `/verbosity` and `/reasoning-summary`
+/// only apply to OpenAI-compatible providers (openai or codex-cli), and `/reasoning-summary` accepts
+/// only `auto|concise|detailed` (TS `OPENAI_REASONING_SUMMARY_VALUES`).
 #[tokio::test]
 async fn repl_openai_option_commands_require_openai_compatible_provider() {
     let iso = IsolatedCliEnv::new();
@@ -1469,6 +1492,8 @@ async fn repl_openai_option_commands_require_openai_compatible_provider() {
             "/reasoning high",
             "/verbosity low",
             "/reasoning-summary auto",
+            "/provider minimax",
+            "/reasoning high",
             "/provider openai",
             "/reasoning-summary none",
             "/reasoning-summary concise",
@@ -1480,8 +1505,15 @@ async fn repl_openai_option_commands_require_openai_compatible_provider() {
     .unwrap();
 
     let required = "current provider must be openai or codex-cli; use /provider openai or /provider codex-cli first";
-    assert_eq!(output.matches(required).count(), 3, "output={output}");
-    assert!(!output.contains("google reasoning"), "output={output}");
+    assert_eq!(output.matches(required).count(), 2, "output={output}");
+    assert!(
+        output.contains("google reasoning effort set to high"),
+        "output={output}"
+    );
+    assert!(
+        output.contains("reasoning effort is not supported for provider 'minimax'"),
+        "output={output}"
+    );
     assert!(!output.contains("google verbosity"), "output={output}");
     assert!(
         output.contains("usage: /reasoning-summary <auto|concise|detailed>"),

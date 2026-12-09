@@ -69,9 +69,9 @@ pub struct PptxSnapshot {
 }
 
 #[derive(Debug, Clone)]
-struct OrderedSlidePart {
+pub(super) struct OrderedSlidePart {
     id: String,
-    part: String,
+    pub(super) part: String,
 }
 
 pub fn extract_pptx_snapshot(bytes: &[u8]) -> Result<PptxSnapshot, String> {
@@ -114,7 +114,7 @@ pub fn extract_pptx_snapshot_with_options(
     Ok(PptxSnapshot { slides, media })
 }
 
-fn read_ordered_slide_parts(
+pub(super) fn read_ordered_slide_parts(
     archive: &mut BoundedZipArchive<'_>,
 ) -> Result<Vec<OrderedSlidePart>, String> {
     if let Some(pres_xml) = try_read_zip_text(archive, "ppt/presentation.xml")? {

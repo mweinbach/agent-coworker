@@ -1,13 +1,14 @@
-import { readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { hostPlatform } from "../src/platform/host";
 import { scratchRoots } from "../src/platform/scratchRoots";
+import { buildWorkspaceDevBinaries, cargoAvailable } from "./workspaceRustBinary";
 
-export type TestInvocation = {
+type TestInvocation = {
   command: string[];
   cwd: string;
-  env: { COWORK_TEST_UI_BOOTSTRAP: "0" | "1" };
 };
 
 export type TestFailure = {
@@ -16,19 +17,92 @@ export type TestFailure = {
 };
 
 export type FailedTestFile = {
-  files: string[];
+  file: string;
   exitCode: number;
   failures: TestFailure[];
 };
 
-export const FULL_RUN_TEST_BATCH_SIZE = 1;
+export type FullSuiteRustBinary = "cowork-server" | "cowork" | "cowork-protocol-manifest";
 
-export function partitionTestFiles(testFiles: string[], batchSize: number): string[][] {
-  const batches: string[][] = [];
-  for (let index = 0; index < testFiles.length; index += batchSize) {
-    batches.push(testFiles.slice(index, index + batchSize));
+const FULL_SUITE_RUST_BINARY_ENV: ReadonlyArray<readonly [FullSuiteRustBinary, string]> = [
+  ["cowork-server", "COWORK_TEST_SERVER_BINARY"],
+  ["cowork", "COWORK_TEST_CLI_BINARY"],
+  ["cowork-protocol-manifest", "COWORK_PROTOCOL_MANIFEST_BINARY"],
+];
+
+// Passing all root packages keeps Cargo's feature unification identical to
+// `cargo test --workspace`, so CI jobs reading `rust-test`'s `linux-dev` cache
+// avoid recompiling Rune, Tokio, Reqwest, Rustls, and workspace crates.
+const FULL_WORKSPACE_UNIFY_PACKAGES = [
+  "cowork-server",
+  "cowork-cli",
+  "cowork-protocol",
+  "cowork-desktop",
+] as const;
+
+export function resolveTestWorkerCount(
+  env: NodeJS.ProcessEnv = process.env,
+  parallelism: number = os.availableParallelism(),
+): number {
+  const raw = env.COWORK_TEST_WORKERS?.trim();
+  if (!raw) {
+    return Math.min(Math.max(2, parallelism), 8);
   }
-  return batches;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return 1;
+  }
+  return parsed;
+}
+
+export function prepareFullSuiteRustEnv(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  deps: {
+    existsSyncImpl?: (target: string) => boolean;
+    cargoAvailableImpl?: (root: string, env: NodeJS.ProcessEnv) => boolean;
+    buildBinariesImpl?: (
+      root: string,
+      names: readonly FullSuiteRustBinary[],
+      env: NodeJS.ProcessEnv,
+      options?: { unifyPackages?: readonly string[] },
+    ) => Partial<Record<FullSuiteRustBinary, string>>;
+  } = {},
+): Record<string, string> {
+  const exists = deps.existsSyncImpl ?? existsSync;
+  const resolved: Record<string, string> = {};
+  const missing: FullSuiteRustBinary[] = [];
+
+  const resolveExisting = (value: string | undefined): string | undefined => {
+    const trimmed = value?.trim();
+    if (!trimmed) return undefined;
+    const candidate = path.isAbsolute(trimmed) ? trimmed : path.resolve(repoRoot, trimmed);
+    return exists(candidate) ? candidate : undefined;
+  };
+
+  for (const [binName, envVar] of FULL_SUITE_RUST_BINARY_ENV) {
+    const existing = resolveExisting(env[envVar]);
+    if (existing) {
+      resolved[envVar] = existing;
+    } else {
+      missing.push(binName);
+    }
+  }
+
+  if (missing.length === 0 || !(deps.cargoAvailableImpl ?? cargoAvailable)(repoRoot, env)) {
+    return resolved;
+  }
+
+  const built = (deps.buildBinariesImpl ?? buildWorkspaceDevBinaries)(repoRoot, missing, env, {
+    unifyPackages: FULL_WORKSPACE_UNIFY_PACKAGES,
+  });
+  for (const [binName, envVar] of FULL_SUITE_RUST_BINARY_ENV) {
+    const builtPath = built[binName];
+    if (builtPath) {
+      resolved[envVar] = builtPath;
+    }
+  }
+  return resolved;
 }
 
 export function buildTestInvocation(options: {
@@ -36,34 +110,21 @@ export function buildTestInvocation(options: {
   repoRoot: string;
   bunPath: string;
   args: string[];
-  fullRunFile?: boolean;
   junitOutfile?: string;
 }): TestInvocation {
-  const { platform, repoRoot, bunPath, args, fullRunFile = false, junitOutfile } = options;
-  // Only the full runner knows it is launching one discovered test file. Keep
-  // ad hoc paths, filters, and grouped invocations on the complete bootstrap.
-  // Root UI tests use mobile/desktop in their name (or a .tsx extension).
-  const rootTestFile =
-    fullRunFile && args.length === 1
-      ? path.relative(repoRoot, path.resolve(repoRoot, args[0]!)).replaceAll("\\", "/")
-      : "";
-  const backendOnly =
-    rootTestFile.startsWith("test/") &&
-    rootTestFile.endsWith(".test.ts") &&
-    !/mobile|desktop/i.test(rootTestFile);
-  const env: TestInvocation["env"] = {
-    COWORK_TEST_UI_BOOTSTRAP: backendOnly ? "0" : "1",
-  };
-  const concurrencyArgs = fullRunFile ? ["--max-concurrency=1"] : [];
-  const reporterArgs = junitOutfile
-    ? ["--reporter=junit", `--reporter-outfile=${junitOutfile}`]
-    : [];
+  const { platform, repoRoot, bunPath, args, junitOutfile } = options;
+  // Full-suite workers own one file per process. Leave ad hoc Bun arguments untouched.
+  const command = [bunPath, "test"];
+  // The mobile fixtures are separate test entry points. Share one React instance
+  // and load the native mocks before either a test or a fixture imports Expo.
+  if (args.some((arg) => /^mobile/i.test(path.basename(arg)))) {
+    command.push("--preload", path.join(repoRoot, "test", "bun-test-ui-setup.ts"));
+  }
+  if (junitOutfile) {
+    command.push("--max-concurrency=1", "--reporter=junit", `--reporter-outfile=${junitOutfile}`);
+  }
   if (platform !== "darwin") {
-    return {
-      command: [bunPath, "test", ...concurrencyArgs, ...reporterArgs, ...args],
-      cwd: repoRoot,
-      env,
-    };
+    return { command: [...command, ...args], cwd: repoRoot };
   }
 
   const testArgs =
@@ -71,21 +132,17 @@ export function buildTestInvocation(options: {
       ? args.map((arg) =>
           arg.startsWith("test/") || arg.startsWith("apps/") ? path.join(repoRoot, arg) : arg,
         )
-      : [path.join(repoRoot, "test"), path.join(repoRoot, "apps", "desktop", "test")];
+      : [path.join(repoRoot, "test")];
 
   return {
     command: [
-      bunPath,
-      "test",
-      ...concurrencyArgs,
-      ...reporterArgs,
+      ...command,
       "--isolate",
       "--preload",
       path.join(repoRoot, "test", "bun-test-bootstrap.ts"),
       ...testArgs,
     ],
     cwd: repoRoot,
-    env,
   };
 }
 
@@ -121,7 +178,7 @@ export function formatFailureSummary(failedFiles: FailedTestFile[]): string {
   const testCount = failingTests === 1 ? "1 failing test" : `${failingTests} failing tests`;
   const lines = [`${fileCount} failed${failingTests > 0 ? ` (${testCount})` : ""}:`, ""];
   for (const failed of failedFiles) {
-    lines.push(`✗ ${failed.files.join(", ")}`);
+    lines.push(`✗ ${failed.file}`);
     for (const failure of failed.failures) {
       lines.push(`    ${failure.classname ? `${failure.classname} > ` : ""}${failure.name}`);
     }
@@ -133,81 +190,105 @@ export function formatFailureSummary(failedFiles: FailedTestFile[]): string {
 }
 
 async function discoverProjectTestFiles(repoRoot: string): Promise<string[]> {
-  const testRoots = [path.join(repoRoot, "test"), path.join(repoRoot, "apps", "desktop", "test")];
+  const glob = new Bun.Glob("**/*.test.{ts,tsx,js,jsx}");
   const files: string[] = [];
-  for (const testRoot of testRoots) {
-    const glob = new Bun.Glob("**/*.test.{ts,tsx,js,jsx}");
-    for await (const file of glob.scan({ cwd: testRoot, absolute: true })) {
-      files.push(file);
-    }
+  for await (const file of glob.scan({ cwd: path.join(repoRoot, "test"), absolute: true })) {
+    files.push(file);
   }
   return files.sort();
 }
 
-async function runTestInvocation(invocation: TestInvocation): Promise<number> {
+async function runTestInvocation(
+  invocation: TestInvocation,
+  extraEnv?: Record<string, string>,
+  captureOutput = false,
+): Promise<number> {
   const child = Bun.spawn(invocation.command, {
     cwd: invocation.cwd,
-    env: { ...process.env, ...invocation.env },
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
+    env: { ...process.env, ...extraEnv },
+    stdin: captureOutput ? "ignore" : "inherit",
+    stdout: captureOutput ? "pipe" : "inherit",
+    stderr: captureOutput ? "pipe" : "inherit",
   });
-  return child.exited;
+  if (!captureOutput) {
+    return child.exited;
+  }
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  if (stdout) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+  return exitCode;
+}
+
+function readJUnitReport(junitOutfile: string): string {
+  try {
+    return readFileSync(junitOutfile, "utf8");
+  } catch {
+    // The child can die before writing a report; the summary then falls
+    // back to the exit code.
+    return "";
+  }
 }
 
 if (import.meta.main) {
   const repoRoot = path.resolve(import.meta.dir, "..");
-  const platform = hostPlatform();
+  const runner = { repoRoot, platform: hostPlatform(), bunPath: process.execPath };
   const args = process.argv.slice(2);
 
   if (args.length > 0) {
-    const exitCode = await runTestInvocation(
-      buildTestInvocation({ platform, repoRoot, bunPath: process.execPath, args }),
-    );
-    process.exit(exitCode);
+    process.exit(await runTestInvocation(buildTestInvocation({ ...runner, args })));
   }
 
-  const batches = partitionTestFiles(
-    await discoverProjectTestFiles(repoRoot),
-    FULL_RUN_TEST_BATCH_SIZE,
-  );
-  const junitOutfile = path.join(
-    scratchRoots()[0],
-    `agent-coworker-tests-${process.pid}.junit.xml`,
-  );
-  const failedFiles: FailedTestFile[] = [];
-
-  for (const batch of batches) {
-    rmSync(junitOutfile, { force: true });
-    const exitCode = await runTestInvocation(
-      buildTestInvocation({
-        platform,
-        repoRoot,
-        bunPath: process.execPath,
-        args: batch,
-        fullRunFile: true,
-        junitOutfile,
+  const rustEnv = prepareFullSuiteRustEnv(repoRoot);
+  const files = await discoverProjectTestFiles(repoRoot);
+  const workers = Math.min(resolveTestWorkerCount(), files.length);
+  const scratchDir = scratchRoots()[0];
+  // Workers claim the next file synchronously. Keep failures in discovery order.
+  const parallel = [];
+  const serial = [];
+  for (const item of files.entries()) {
+    // Avoid measuring a React frame budget under load from other test workers.
+    if (path.basename(item[1]) === "mobile.runtime-performance.test.ts") serial.push(item);
+    else parallel.push(item);
+  }
+  const failures: (FailedTestFile | undefined)[] = [];
+  async function runQueue(queue: [number, string][], concurrency: number) {
+    const remaining = queue.values();
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, queue.length) }, async (_, workerIndex) => {
+        const junitOutfile = path.join(
+          scratchDir,
+          `agent-coworker-tests-${process.pid}-w${workerIndex}.junit.xml`,
+        );
+        try {
+          for (const [index, file] of remaining) {
+            rmSync(junitOutfile, { force: true });
+            const invocation = buildTestInvocation({ ...runner, args: [file], junitOutfile });
+            const exitCode = await runTestInvocation(invocation, rustEnv, workers > 1);
+            if (exitCode !== 0) {
+              failures[index] = {
+                file: path.relative(repoRoot, file),
+                exitCode,
+                failures: parseJUnitFailures(readJUnitReport(junitOutfile)),
+              };
+            }
+          }
+        } finally {
+          rmSync(junitOutfile, { force: true });
+        }
       }),
     );
-    if (exitCode === 0) continue;
-    let report = "";
-    try {
-      report = readFileSync(junitOutfile, "utf8");
-    } catch {
-      // The child can die before writing a report; the summary then falls
-      // back to the exit code.
-    }
-    failedFiles.push({
-      files: batch.map((file) => path.relative(repoRoot, file)),
-      exitCode,
-      failures: parseJUnitFailures(report),
-    });
   }
-  rmSync(junitOutfile, { force: true });
+  await runQueue(parallel, workers);
+  await runQueue(serial, 1);
 
+  const failedFiles = failures.filter((failure) => failure !== undefined);
   if (failedFiles.length > 0) {
     console.error(`\n${formatFailureSummary(failedFiles)}`);
     process.exit(1);
   }
-  console.error(`\nAll ${batches.length} test files passed.`);
+  console.error(`\nAll ${files.length} test files passed.`);
 }

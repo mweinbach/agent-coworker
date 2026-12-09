@@ -10,18 +10,18 @@ It is built for everyday computer work, not just chat. Open a workspace, pick yo
 
 - **Work inside real folders.** Add a project or start a one-off chat, then let Cowork read, search, edit, and run commands in that workspace.
 - **Keep conversations connected to work.** Threads are saved locally and can be resumed after restarts, so a project can keep its history instead of becoming a pile of throwaway chats.
-- **Use the model you already prefer.** Cowork supports Google, OpenAI, Anthropic, Bedrock, Together, Fireworks, Fire Pass, MiniMax, NVIDIA, LM Studio, Baseten, OpenCode, and Codex CLI.
+- **Use the model you already prefer.** Cowork supports Google, OpenAI, Anthropic, Bedrock, Together, Fireworks, Fire Pass, MiniMax, NVIDIA, LM Studio, Baseten, OpenCode, Codex CLI, Claude SDK, and Antigravity ACP.
 - **Bring in tools and apps.** Skills, plugins, MCP servers, web search, file tools, shell tools, and subagents are part of the product surface.
 - **Delegate bigger jobs.** Ask Cowork to spawn focused helper agents for independent research, review, or implementation tasks.
 - **Stay in control.** Risky tool actions go through approval flows and shell commands run in an OS sandbox — unless you explicitly opt into YOLO mode (`--yolo` or the workspace toggle), which skips every prompt and runs commands unsandboxed.
 - **Use it from your desk or phone.** The desktop app is the main client, and the optional mobile app can pair directly to your desktop for remote access while the desktop app is running.
-- **Build on the same core.** The desktop app, CLI, mobile app, and custom clients all talk to the same WebSocket-first runtime.
+- **Build on the same core.** Desktop and CLI clients use WebSocket JSON-RPC. A paired phone accesses the same workspace server over pinned HTTPS.
 
 ## Product Tour
 
 ### Desktop App
 
-The Electron desktop app is the easiest way to use Cowork day to day.
+The native Rust desktop app ([Rune](https://github.com/anomalyco/rune), `crates/cowork-desktop/`) is the easiest way to use Cowork day to day.
 
 It includes:
 
@@ -29,29 +29,45 @@ It includes:
 - guided onboarding for first setup
 - provider connection flows and model selection
 - chat threads with streaming markdown and resumable history
-- quick chat from the menu bar or system tray
+- quick chat and utility panels from the menu bar or system tray
 - skills and plugin management
 - MCP server setup, validation, auth, and enable/disable controls
 - remote access settings for phone pairing
 - settings for privacy, telemetry, updates, defaults, and developer options
 
-Run the desktop app:
+Build the desktop app and its server together with Cargo so they share dependencies (no Bun or Node install required):
+
+```bash
+cargo build -p cowork-server -p cowork-desktop --bins
+./target/debug/cowork-desktop
+```
+
+If you use a custom Cargo target directory, adjust the executable path or use the Bun shortcut:
 
 ```bash
 bun run start
 ```
 
-Run the one-time demo tour for a walkthrough without clearing your real state:
+In **Settings → Desktop → Optional features**, turn on the tools you want. Each starts off by default.
 
-```bash
-bun run desktop:demo
-```
+- **Tasks** adds a sidebar where you can start work from a brief, answer questions, and review versions of the files Cowork produces. Restart Cowork after changing this switch for open workspaces.
+- **Canvas** opens supported text, Markdown, and source files directly in the editor beside chat. You can also choose **Edit** from a file preview when this setting is off. Save your changes or resolve a conflicting edit before switching documents.
+- **Remote access** makes the pairing page available. To connect a phone, open **Settings → Remote access**, choose **Enable remote access**, and scan the QR code in Cowork Mobile. Grant **Conversations** to read chats and **Turns** to send messages. You can change or revoke access for each phone. See the [pairing guide](./docs/mobile-remote-access.md).
 
-`desktop:demo` launches the normal desktop app with `COWORK_DEMO_MODE=1`, which opens the existing onboarding tour for that launch.
+In the file explorer, open a Word document (.docx) or PowerPoint deck (.pptx) and choose **Edit**. You can also edit cells in .xlsx and .csv files, or preview images and PDFs. The [preview guide](./docs/harness/office-conversion.md) explains which formats preserve the original layout and when the managed Office runtime is needed.
+
+See the [native desktop guide](./crates/cowork-desktop/README.md) for environment overrides, headless test scenes, and packaging.
 
 ### CLI
 
 The CLI is a lighter interface for terminal-first work. It connects to the same server runtime and supports provider setup, model switching, session management, and workspace control.
+
+```bash
+cargo run -p cowork-cli --bin cowork
+cargo run -p cowork-cli --bin cowork -- --dir /path/to/project
+```
+
+Or via Bun:
 
 ```bash
 bun run cli
@@ -69,14 +85,6 @@ Useful commands inside the REPL:
 - `/tools` to see available tools
 - `/cwd <path>` to change workspace
 
-### Mobile Remote Access
-
-The optional Expo mobile app can pair with the desktop app over a direct local HTTP/3 path. The desktop app shows a QR code; the phone verifies the desktop certificate pins, exchanges a one-time pairing nonce, and then sends Cowork JSON-RPC messages directly to the desktop sidecar.
-
-There is no hosted relay in the data path for the v1 pairing flow. Trusted phones are managed from `Settings -> Remote Access`, where permissions can be granted or revoked per device.
-
-See [docs/mobile-remote-access.md](./docs/mobile-remote-access.md) for the full pairing model.
-
 ## Why Local-First Matters
 
 Cowork keeps the product boundary on your machine:
@@ -93,11 +101,16 @@ External services are contacted only through the providers, tools, MCP servers, 
 
 ### 1. Install
 
-Prerequisites: [Bun](https://bun.sh) and [Rust](https://rustup.rs) (`rustc` / `cargo`, edition 2024)
+Prerequisites:
+
+- [Rust](https://rustup.rs) (`rustc` / `cargo`, edition 2024) — sufficient to build and launch the native desktop app, CLI REPL, and `cowork-server` with no JavaScript install
+- [Bun](https://bun.sh) — optional for native startup; required for packaging scripts, protocol/docs checks, and TypeScript client/black-box tests
 
 ```bash
 git clone https://github.com/mweinbach/agent-coworker
 cd agent-coworker
+
+# Optional (packaging scripts, TS tests, docs checks):
 bun install
 ```
 
@@ -109,7 +122,7 @@ You can save provider auth from the desktop UI, use the CLI `/connect` flow, or 
 
 ```bash
 export OPENAI_API_KEY=...
-bun run cli
+cargo run -p cowork-cli --bin cowork
 ```
 
 Then, inside the REPL:
@@ -122,10 +135,10 @@ Supported provider auth:
 
 | Provider | Auth |
 | --- | --- |
-| Google | `GOOGLE_GENERATIVE_AI_API_KEY` or `GOOGLE_API_KEY` |
+| Google | `GOOGLE_GENERATIVE_AI_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY` |
 | OpenAI | `OPENAI_API_KEY` |
-| Anthropic | `ANTHROPIC_API_KEY` |
-| Bedrock | AWS default credentials, profile, or explicit AWS env vars |
+| Anthropic | `ANTHROPIC_API_KEY` or `ANTHROPIC_OAUTH_TOKEN` |
+| Bedrock | AWS default credentials, profile, explicit access keys, or Bedrock API key |
 | Together | `TOGETHER_API_KEY` |
 | Fireworks | `FIREWORKS_API_KEY` |
 | Fire Pass | `FIREPASS_API_KEY` |
@@ -133,41 +146,47 @@ Supported provider auth:
 | NVIDIA | `NVIDIA_API_KEY` |
 | Baseten | `BASETEN_API_KEY` |
 | LM Studio | local server, optional `LM_STUDIO_API_KEY`, optional `LM_STUDIO_BASE_URL` |
-| OpenCode Go | `OPENCODE_API_KEY` |
-| OpenCode Zen | `OPENCODE_ZEN_API_KEY` |
-| Codex CLI | built-in OAuth or API key flow through Cowork |
+| OpenCode Go | `OPENCODE_GO_API_KEY` or `OPENCODE_API_KEY` |
+| OpenCode Zen | `OPENCODE_ZEN_API_KEY` or `OPENCODE_API_KEY` |
+| Codex CLI | Existing Codex sign-in or ChatGPT browser sign-in |
+| Claude SDK | Existing Claude Code sign-in, `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY` |
+| Antigravity ACP | Existing Antigravity CLI sign-in, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or Google Cloud application default credentials |
 
-Saved provider credentials live under `~/.cowork/auth/connections.json`.
+Cowork checks for existing sign-ins through installed clients during onboarding and provider refresh. The clients manage their own accounts. Cowork never imports their OAuth tokens. If you sign in or out while Cowork is open, select **Check again** on the provider card. A Cowork browser login, an explicit key or token, or configured Google Cloud ADC takes precedence over automatic detection.
+
+Open **Settings → Models** to manage connections and check a model’s support for tool search and programmatic tool calls. When you have a saved OpenCode Go or Zen key, the other OpenCode provider offers to reuse it. Cowork stores saved provider credentials under `~/.cowork/auth/connections.json`.
 
 ### 3. Start Working
 
-Desktop:
+Native desktop (Cargo only — no JS required):
+
+```bash
+cargo build -p cowork-server -p cowork-desktop --bins
+./target/debug/cowork-desktop
+```
+
+Or via Bun:
 
 ```bash
 bun run start
 ```
 
-Browser development:
-
-```bash
-bun run desktop:web
-```
-
-`desktop:web` and `bun run setup:runtime` build only `cowork-server` with Cargo (a no-op when it is already fresh), so they never launch a binary older than your checkout. Without a Rust toolchain they fall back to a staged desktop server or a release/debug server from `CARGO_TARGET_DIR` (default: `target`). To launch a specific binary, set `COWORK_DESKTOP_SIDECAR_PATH` for web development or `COWORK_SETUP_RUNTIME_SERVER_BIN` for runtime setup.
-
 CLI:
 
 ```bash
-bun run cli -- --dir /path/to/project
+cargo run -p cowork-cli --bin cowork -- --dir /path/to/project
+# or: bun run cli -- --dir /path/to/project
 ```
 
 Server only:
 
 ```bash
-bun run serve
-bun run serve -- --dir /path/to/project
-bun run serve -- --json
+cargo run -p cowork-server --bin cowork-server -- --dir /path/to/project
+# or: bun run serve -- --dir /path/to/project
+# or: bun run serve -- --json
 ```
+
+`bun run setup:runtime` builds `cowork-server` with Cargo when available (falling back to a staged or prebuilt server binary in `CARGO_TARGET_DIR`, or `COWORK_SETUP_RUNTIME_SERVER_BIN`).
 
 Loopback JSON-RPC for native clients (`POST /rpc`):
 
@@ -176,7 +195,7 @@ bun run dev:rpc
 bun run dev:rpc -- --dir /path/to/project
 ```
 
-Then point the native app at the printed `COWORK_RPC_URL` (default `http://127.0.0.1:7337/rpc`).
+Then point a client at the printed `COWORK_RPC_URL` (default `http://127.0.0.1:7337/rpc`).
 
 ## Everyday Features
 
@@ -192,6 +211,7 @@ Built-in tool IDs include:
 - `read`, `write`, `edit`
 - `glob`, `grep`
 - `webSearch`, `webFetch`
+- `visualize` — embed interactive line or bar charts, custom JavaScript graphics and animations, or static SVG diagrams in chat. The tool also returns a PNG for inspection.
 - `todoWrite`
 - `spawnAgent`
 - `skill`, `memory`
@@ -206,6 +226,10 @@ Skills are instruction bundles rooted in `SKILL.md`. Cowork discovers them from:
 2. `~/.cowork/skills`
 3. built-in `skills/`
 
+In **Settings → Tool Access**, browse marketplaces, inspect a skill’s instructions, check for updates, or import skills and plugins from Claude Code or Codex. Review what will be installed and choose the workspace or your library.
+
+In **Settings → Profile & Memory**, enable **Skill improvement (Beta)** to queue maintenance after skill use. Choose a model and scope, exclude individual skills, inspect recent runs, and restore a skill from its backup. Advanced memory is a separate setting. When you enable it, the conversation menu’s **Generate memory from conversation** action uses the original workspace, even if you moved the chat to a different sidebar project.
+
 MCP servers are configured in layers:
 
 1. `.cowork/mcp-servers.json`
@@ -218,7 +242,9 @@ MCP credentials are stored separately from config. See [docs/mcp-guide.md](./doc
 
 Cowork stores session state locally so threads can survive restarts. Desktop transcript JSONL files are renderer cache; the canonical session store is `~/.cowork/sessions.db`.
 
-Backup APIs are opt-in. Git workspaces should still use normal git checkpoints such as `git diff`, `git stash`, and worktrees.
+Use **Settings → Chats** to preview local Codex, Claude Code, or Cowork history, select conversations, and map missing workspace folders before importing. Cowork skips duplicates.
+
+Workspace backups are opt-in. **Settings → Backups** shows checkpoint history, changes between checkpoints, and actions to create, restore, or remove a checkpoint. Keep using Git for version history in Git workspaces.
 
 See [docs/session-storage-architecture.md](./docs/session-storage-architecture.md) for the storage model.
 
@@ -229,13 +255,12 @@ Cowork is also an agent runtime you can build on.
 The main design rule is simple: the server owns behavior; clients are thin.
 
 ```text
-Desktop / CLI / Mobile / Custom Client
-                |
-                v
-        JSON-RPC over WebSocket
-                |
-                v
-          Cowork server runtime
+Desktop / CLI / Custom Client        Paired phone
+                |                            |
+        JSON-RPC over WebSocket       Pinned HTTPS
+                |                            |
+                v                            v
+          Cowork workspace server runtime
  sessions | auth | MCP | persistence
  tools    | streaming | approvals
                 |
@@ -263,10 +288,10 @@ cargo test --workspace      # run all Rust crate unit and integration tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 bun run test                # run all TS/client/black-box tests through the project runner
-bun run typecheck           # typecheck root, harness, and desktop
+bun run typecheck           # typecheck root and packages/harness
 bun run docs:check          # verify docs/protocol consistency against Rust's exported manifest
-bun run start               # run Electron desktop app in dev mode
-bun run desktop:demo        # run desktop app with onboarding demo mode
+bun run start               # build sidecar and run native Rune desktop app
+bun run desktop:rune        # alias for bun run start
 bun run cli                 # run the Rust CLI REPL via cargo
 bun run harness:run         # run harness scenarios against cowork-server in report-only mode
 ```
@@ -286,19 +311,19 @@ Repository map:
 | --- | --- |
 | `crates/cowork-server/` | WebSocket server, JSON-RPC routes, session orchestration, mobile TLS |
 | `crates/cowork-cli/` | CLI REPL and command parsing |
+| `crates/cowork-desktop/` | Native Rust desktop app built on Rune (see `crates/cowork-desktop/README.md`) |
 | `crates/cowork-providers/` | Provider catalog, auth, and model wire adapters |
 | `crates/cowork-tools/` | Built-in server-side tools |
 | `crates/cowork-harness/` | Agent turn loop, subagents, workflows, and session runtime |
 | `crates/cowork-mcp/` | MCP config, auth, and client lifecycle |
 | `crates/cowork-harness/src/extensions/` | Skill, plugin, and marketplace discovery |
-| `src/` | Shared TypeScript client contracts, model catalog, cost formatting, and desktop platform helpers |
-| `apps/desktop/` | Electron desktop app |
-| `apps/mobile/` | Optional Expo mobile app |
+| `src/` | TypeScript client, shared contracts, model catalog, cost formatting, and platform helpers |
+| `apps/mobile/` | Optional Expo mobile companion |
 | `packages/harness/` | Developer harness scripts and validation |
 | `config/` | Built-in defaults and provider model configs |
 | `skills/` | Bundled skills |
 | `prompts/` | System and subagent prompts |
-| `docs/` | Protocol, architecture, storage, MCP, mobile, and harness docs |
+| `docs/` | Protocol, architecture, storage, mobile, MCP, and harness docs |
 
 More docs:
 
@@ -309,6 +334,7 @@ More docs:
 - [docs/workspace-context.md](./docs/workspace-context.md)
 - [docs/harness/index.md](./docs/harness/index.md)
 - [docs/harness/config.md](./docs/harness/config.md)
+- [crates/cowork-desktop/README.md](./crates/cowork-desktop/README.md)
 
 ## Status
 

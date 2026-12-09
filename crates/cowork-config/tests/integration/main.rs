@@ -1,0 +1,10 @@
+mod config_contracts;
+mod discovered_model_config_resolution;
+mod lmstudio_default_model_scope;
+mod path_link_component;
+mod provider_disconnect_purge;
+mod provider_options_persistence;
+mod strip_provider_option_endpoints_lmstudio;
+mod tool_calling_config_persistence;
+mod workspace_lmstudio_base_url_trust;
+mod workspace_provider_endpoint_trust;

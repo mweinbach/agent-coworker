@@ -1,0 +1,68 @@
+<style>
+:root { color-scheme:light dark; font:14px system-ui; }
+body {margin:0 auto; max-width:960px; padding:16px}
+svg {display:block; width:100%; height:auto; touch-action:pan-y; cursor:crosshair; border-radius:12px}
+@media(prefers-color-scheme:dark) {
+  svg>rect {fill:#15181e} svg text {fill:#e2e8f0} svg>g>path {stroke:#475569}
+}
+nav,output {display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; align-items:center}
+button {border:1px solid #8886; background:transparent; border-radius:8px; padding:6px 12px; color:inherit; font:inherit; cursor:pointer}
+button[aria-pressed=false] {opacity:.55; text-decoration:line-through}
+button::before {content:""; display:inline-block; width:10px; height:10px; margin-right:6px; border-radius:3px; background:var(--dot)}
+output {font-variant-numeric:tabular-nums}
+</style>
+<nav aria-label="Show series"></nav>
+<output aria-live="polite"></output>
+<p>Hover or use the arrow keys to inspect. Click or press Enter to pin a value. Escape clears it.</p>
+<script>
+const chart=JSON.parse(document.querySelector('#cowork-chart').textContent)
+const svg=document.querySelector('svg'), out=document.querySelector('output')
+const step=608/chart.labels.length, hidden=new Set()
+const guide=document.createElementNS(svg.namespaceURI,'rect')
+for(const [key,value] of Object.entries({y:84,width:step,height:232,fill:'#6896e9',opacity:0.17})) guide.setAttribute(key,value)
+svg.append(guide)
+svg.tabIndex=0
+svg.setAttribute('role','slider')
+svg.setAttribute('aria-label',chart.title)
+svg.setAttribute('aria-valuemin',1)
+svg.setAttribute('aria-valuemax',chart.labels.length)
+let index=chart.labels.length-1, pinned=false
+function draw(i) {
+  index=Math.max(0,Math.min(chart.labels.length-1,i))
+  guide.setAttribute('x',88+index*step)
+  const parts=[(pinned?'Pinned · ':'')+chart.labels[index]]
+  chart.series.forEach((s,j)=>{ if(!hidden.has(j)) parts.push(s.name+' '+s.values[index]+' '+chart.unit) })
+  if(chart.target!=null) parts.push('Target '+chart.target+' '+chart.unit)
+  out.textContent=parts.join('   ·   ')
+  svg.setAttribute('aria-valuenow',index+1)
+  svg.setAttribute('aria-valuetext',out.textContent)
+}
+chart.series.forEach((s,j)=>{
+  const g=document.getElementById('series-'+j), b=document.createElement('button')
+  b.textContent=s.name
+  b.style.setProperty('--dot',g.getAttribute('fill'))
+  b.setAttribute('aria-pressed','true')
+  b.onclick=()=>{
+    if(hidden.has(j)) hidden.delete(j)
+    else if(hidden.size+1<chart.series.length) hidden.add(j)
+    g.style.display=hidden.has(j)?'none':''
+    b.setAttribute('aria-pressed',!hidden.has(j))
+    draw(index)
+  }
+  if(chart.series.length>1) document.querySelector('nav').append(b)
+})
+function point(e) {
+  const r=svg.getBoundingClientRect()
+  return Math.max(0,Math.min(chart.labels.length-1,Math.floor(((e.clientX-r.left)*720/r.width-88)/step)))
+}
+svg.onpointermove=e=>{ if(!pinned) draw(point(e)) }
+svg.onclick=e=>{ const i=point(e); pinned=!pinned||i!==index; draw(i) }
+svg.onkeydown=e=>{
+  if(e.key==='ArrowRight'||e.key==='ArrowLeft') draw(index+(e.key==='ArrowRight'?1:-1))
+  else if(e.key==='Enter'||e.key===' ') { pinned=!pinned; draw(index) }
+  else if(e.key==='Escape') { pinned=false; draw(chart.labels.length-1) }
+  else return
+  e.preventDefault()
+}
+draw(index)
+</script>

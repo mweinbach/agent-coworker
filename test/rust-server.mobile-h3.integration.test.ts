@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { createHash, X509Certificate } from "node:crypto";
+import { once } from "node:events";
 import https from "node:https";
+import { connect as connectTls } from "node:tls";
 
 import {
   coworkThreadListResultSchema,
   coworkThreadStartResultSchema,
 } from "../apps/mobile/src/features/cowork/protocolTypes";
+import { parsePairingQrPayload } from "../apps/mobile/src/features/pairing/qrValidation";
 import { startRustTestServer } from "./helpers/rustServerHarness";
 
 function httpsJsonRequest(
@@ -59,8 +63,24 @@ describe("Rust cowork-server --mobile-h3 TLS pairing, permissions, and revocatio
     });
     try {
       const mobileInfo = srv.listening.mobileH3;
-      expect(mobileInfo).toBeDefined();
-      const baseTlsUrl = `https://127.0.0.1:${mobileInfo!.port}`;
+      if (!mobileInfo) throw new Error("Missing mobile listener on server startup.");
+      const qr = parsePairingQrPayload(mobileInfo.ticket);
+      expect(qr.hosts).toContain("127.0.0.1");
+      expect(qr.port).toBe(mobileInfo.port);
+      const baseTlsUrl = `https://127.0.0.1:${qr.port}`;
+
+      // The desktop issues a self-signed certificate. Check both native pins in the
+      // phone's decoded ticket against the actual TLS peer before attempting pairing.
+      const tls = connectTls({ host: "127.0.0.1", port: qr.port, rejectUnauthorized: false });
+      try {
+        await once(tls, "secureConnect");
+        const cert = new X509Certificate(tls.getPeerCertificate().raw);
+        const spki = cert.publicKey.export({ format: "der", type: "spki" });
+        expect(createHash("sha256").update(cert.raw).digest("hex")).toBe(qr.certSha256);
+        expect(createHash("sha256").update(spki).digest("base64url")).toBe(qr.spkiSha256);
+      } finally {
+        tls.destroy();
+      }
 
       const health = await httpsJsonRequest(`${baseTlsUrl}/health`, { method: "GET" });
       expect(health.status).toBe(200);
@@ -68,8 +88,8 @@ describe("Rust cowork-server --mobile-h3 TLS pairing, permissions, and revocatio
 
       const deviceId = "ios-test-device-1";
       const pairPayload = {
-        ticket: mobileInfo!.ticket,
-        nonce: mobileInfo!.nonce,
+        ticket: qr.rawTicket,
+        nonce: qr.nonce,
         deviceId,
         identityPub: "MCowBQYDK2VwAyEA0123456789abcdef0123456789abcdef",
         displayName: "Test iPhone",
@@ -131,7 +151,7 @@ describe("Rust cowork-server --mobile-h3 TLS pairing, permissions, and revocatio
           method: "PATCH",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${mobileInfo!.adminToken}`,
+            Authorization: `Bearer ${mobileInfo.adminToken}`,
           },
           body: JSON.stringify({ permissions: { conversations: true, turns: true } }),
         },
@@ -184,7 +204,7 @@ describe("Rust cowork-server --mobile-h3 TLS pairing, permissions, and revocatio
         `${srv.httpBaseUrl}/mobile-h3/trusted/${encodeURIComponent(deviceId)}`,
         {
           method: "DELETE",
-          headers: { Authorization: `Bearer ${mobileInfo!.adminToken}` },
+          headers: { Authorization: `Bearer ${mobileInfo.adminToken}` },
         },
       );
       expect(revokeRes.status).toBe(200);

@@ -209,6 +209,27 @@ pub fn parse_reasoning_effort(raw: Option<&str>) -> Option<ReasoningEffortValue>
     ReasoningEffortValue::parse(raw?)
 }
 
+/// Older Codex transcripts contain a successful Code Mode wrapper immediately
+/// after the native command, even when the command was denied. Only fold a
+/// literal match; keep independent runs, errors and ambiguous scripts visible.
+fn repeats_native_command(previous: &FeedItem, code: &str) -> bool {
+    let FeedItem::Tool {
+        tool_name, input, ..
+    } = previous
+    else {
+        return false;
+    };
+    if tool_name != "commandExecution" {
+        return false;
+    }
+    let Some(cmd) = command_line(input) else {
+        return false;
+    };
+    code.contains(&format!("'{cmd}'"))
+        || code.contains(&format!("`{cmd}`"))
+        || serde_json::to_string(&cmd).is_ok_and(|quoted| code.contains(&quoted))
+}
+
 /// Newest first, so checking the displayed page need not walk earlier history.
 pub(super) fn displayable_indices(
     feed: &[FeedItem],
@@ -221,6 +242,19 @@ pub(super) fn displayable_indices(
             let visible = match item {
                 FeedItem::Todos { .. } => false,
                 FeedItem::Log { .. } | FeedItem::System { .. } => developer_mode,
+                FeedItem::Tool {
+                    tool_name,
+                    input,
+                    status: ToolRunStatus::Completed,
+                    ..
+                } if !developer_mode
+                    && index > 0
+                    && matches!(tool_name.as_str(), "exec_command" | "shell_command")
+                    && json_val(input, &["command", "cmd", "script"]).is_none() =>
+                {
+                    !command_script(input)
+                        .is_some_and(|code| repeats_native_command(&feed[index - 1], code))
+                }
                 FeedItem::Message {
                     role: FeedMessageRole::User,
                     content,
@@ -888,7 +922,7 @@ pub enum StepKind {
     Edit,
     /// Writes a new file ("Created toggles.rs").
     Create,
-    /// Runs a shell command ("Ran ls…").
+    /// Runs a shell command ("Ran ls -R /tmp").
     Command,
     /// Searches the workspace (grep, glob, file search).
     Search,
@@ -952,7 +986,11 @@ pub fn step_verb(kind: StepKind, tool_name: &str, status: ToolRunStatus) -> Cow<
         StepKind::Read => pick("Read", "Reading"),
         StepKind::Edit => pick("Edited", "Editing"),
         StepKind::Create => pick("Created", "Creating"),
-        StepKind::Command => pick("Ran", "Running"),
+        StepKind::Command => Cow::Borrowed(match status {
+            ToolRunStatus::Declined => "Attempted",
+            ToolRunStatus::Completed | ToolRunStatus::Failed => "Ran",
+            ToolRunStatus::Pending | ToolRunStatus::Running => "Running",
+        }),
         StepKind::Search => pick("Searched", "Searching"),
         StepKind::WebSearch => pick("Searched the web", "Searching the web"),
         StepKind::Fetch => pick("Fetched", "Fetching"),
@@ -970,21 +1008,17 @@ pub fn step_object(kind: StepKind, tool_name: &str, input: &Value) -> String {
         StepKind::Read | StepKind::Edit | StepKind::Create => tool_file_path(input)
             .map(|p| path_basename(p).to_string())
             .unwrap_or_default(),
-        // A described command shows its description; a bare one shows only its program
-        // ("ls…"): the full command line is in the step's command block.
-        StepKind::Command => match json_str(input, &["description"]) {
-            Some(desc) => first_line(desc).to_string(),
-            None => {
-                let line = command_line(input).unwrap_or_default();
-                let trimmed = line.trim();
-                let program = trimmed.split_whitespace().next().unwrap_or("");
-                if program.len() < trimmed.len() {
-                    format!("{program}\u{2026}")
+        // Let Rune elide the first line to the available width, not just the program name.
+        StepKind::Command => json_str(input, &["description"])
+            .map(|desc| first_line(desc).to_string())
+            .or_else(|| command_line(input).map(|line| first_line(&line).to_string()))
+            .unwrap_or_else(|| {
+                if command_script(input).is_some() {
+                    "Code Mode script".into()
                 } else {
-                    program.to_string()
+                    "a command".into()
                 }
-            }
-        },
+            }),
         StepKind::WebSearch => {
             let queries = native_search_queries(input);
             if queries.is_empty() {
@@ -1037,7 +1071,7 @@ pub struct StepFact {
 /// The collapsed group's sentence: one clause per kind of step in order of first appearance,
 /// counted and pluralized ("read 8 files", "ran a command"), the first clause capitalized and
 /// naming its object when it covers a single step ("Edited theme.rs"), then "N failed".
-/// A clause is past tense when any of its steps completed, else present ("updating plan").
+/// Failed commands ran; denied commands never ran and get a separate count.
 pub fn summary_sentence(steps: &[StepFact]) -> String {
     struct Tally<'s> {
         kind: StepKind,
@@ -1047,11 +1081,17 @@ pub fn summary_sentence(steps: &[StepFact]) -> String {
     }
     let mut tallies: Vec<Tally<'_>> = Vec::new();
     let mut failed = 0usize;
+    let mut denied_commands = 0usize;
     for step in steps {
+        if step.kind == StepKind::Command && step.status == ToolRunStatus::Declined {
+            denied_commands += 1;
+            continue;
+        }
         if matches!(step.status, ToolRunStatus::Failed | ToolRunStatus::Declined) {
             failed += 1;
         }
-        let done = step.status == ToolRunStatus::Completed;
+        let done = step.status == ToolRunStatus::Completed
+            || (step.kind == StepKind::Command && step.status == ToolRunStatus::Failed);
         match tallies.iter_mut().find(|t| t.kind == step.kind) {
             Some(t) => {
                 t.count += 1;
@@ -1079,6 +1119,16 @@ pub fn summary_sentence(steps: &[StepFact]) -> String {
         .collect();
     if failed > 0 {
         clauses.push(format!("{failed} failed"));
+    }
+    if denied_commands > 0 {
+        let noun = if tallies.iter().any(|t| t.kind == StepKind::Command) {
+            ""
+        } else if denied_commands == 1 {
+            " command"
+        } else {
+            " commands"
+        };
+        clauses.push(format!("{denied_commands}{noun} denied"));
     }
     capitalize_first(&clauses.join(", "))
 }
@@ -1259,28 +1309,49 @@ pub fn image_read_path<'v>(tool_name: &str, input: &'v Value) -> Option<&'v str>
     .then_some(path)
 }
 
-/// The full command line a command step ran (an argv array is joined; a `sh -c` wrapper is
-/// unwrapped to its script).
+/// A Code Mode script may be named after the shell tool it calls, but the
+/// script itself is JavaScript, not a command line.
+pub fn command_script(input: &Value) -> Option<&str> {
+    json_str(input, &["code", "source"])
+}
+
+fn command_shell(program: &str) -> bool {
+    matches!(
+        path_basename(program),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+    )
+}
+
+fn shell_script<S: AsRef<str>>(argv: &[S]) -> Option<&str> {
+    let [shell, flag, script] = argv else {
+        return None;
+    };
+    (command_shell(shell.as_ref()) && matches!(flag.as_ref(), "-c" | "-lc"))
+        .then_some(script.as_ref())
+}
+
+/// Codex sends a shell-quoted string; other tools send argv. Unwrap only a
+/// standalone shell invocation. Keep the original text for ordinary commands.
 pub fn command_line(input: &Value) -> Option<String> {
-    let value = json_val(input, &["command", "cmd", "script"])?;
-    match value {
-        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        Value::Array(parts) => {
-            let words: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
-            match words.as_slice() {
-                [shell, flag, script]
-                    if flag.starts_with('-')
-                        && flag.contains('c')
-                        && shell.rsplit('/').next().is_some_and(|s| s.ends_with("sh")) =>
-                {
-                    Some((*script).to_string())
-                }
-                [] => None,
-                _ => Some(words.join(" ")),
+    let line = match json_val(input, &["command", "cmd", "script"])? {
+        Value::String(s) => {
+            let s = s.trim();
+            if command_shell(s.split_whitespace().next()?)
+                && let Some(argv) = shlex::split(s)
+                && let Some(script) = shell_script(&argv)
+            {
+                script.to_string()
+            } else {
+                s.to_string()
             }
         }
-        _ => None,
-    }
+        Value::Array(parts) => {
+            let words: Vec<_> = parts.iter().map(Value::as_str).collect::<Option<_>>()?;
+            shell_script(&words).map_or_else(|| words.join(" "), str::to_string)
+        }
+        _ => return None,
+    };
+    (!line.trim().is_empty()).then_some(line)
 }
 
 /// A tool's plain-text output (a command's stdout and stderr), if it has one.
@@ -2757,6 +2828,28 @@ mod tests {
     }
 
     #[test]
+    fn saved_code_mode_wrappers_only_fold_matching_successful_scripts() {
+        use crate::demo_tool;
+        use ToolRunStatus::{Completed, Failed};
+
+        let cmd = json!({ "command": "bash -c 'git status'" });
+        let script = json!({ "code": "await tools.exec_command({cmd: 'git status'})" });
+        let feed = [
+            demo_tool("a", "commandExecution", Completed, cmd.clone(), None, 1),
+            demo_tool("b", "exec_command", Failed, script.clone(), None, 2),
+            demo_tool("c", "commandExecution", Completed, cmd, None, 3),
+            demo_tool("d", "exec_command", Completed, script.clone(), None, 4),
+        ];
+        assert_eq!(select_feed_window(&feed, false, 3), (vec![0, 1, 2], 0));
+        assert_eq!(select_feed_window(&feed, true, 4).0, [0, 1, 2, 3]);
+        assert_eq!(select_feed_window(&feed[3..], false, 1).0, [0]);
+        assert_eq!(
+            step_object(StepKind::Command, "exec_command", &script),
+            "Code Mode script"
+        );
+    }
+
+    #[test]
     fn cached_diffs_only_need_live_input_in_open_groups_on_the_current_page() {
         let feed = [
             crate::demo_reasoning("r", "Inspect", 1),
@@ -3051,7 +3144,7 @@ mod tests {
         assert_eq!(step_kind("command_execution"), StepKind::Command);
         assert_eq!(
             step_object(StepKind::Command, "command_execution", &cmd),
-            "ls\u{2026}"
+            "ls -R /tmp"
         );
         assert_eq!(
             command_line(&cmd).as_deref(),

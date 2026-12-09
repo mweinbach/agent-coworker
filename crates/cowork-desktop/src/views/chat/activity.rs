@@ -29,10 +29,10 @@ use super::icons;
 use super::markdown::{MarkdownHooks, desktop_markdown};
 use super::model::{
     ActivityGroup, StepKind, active_child_agent_labels, ascii_contains_ignore_case,
-    awaiting_tool_approval, command_line, extract_tool_diff, format_duration_compact,
-    format_tool_card, group_line_stats, image_read_path, item_is_streaming, item_timestamp_ms,
-    middle_truncate_path, step_kind, step_object, step_verb, tool_diff_fingerprint, tool_file_path,
-    tool_line_stats, tool_text_output, truncate_text,
+    awaiting_tool_approval, command_line, command_script, extract_tool_diff,
+    format_duration_compact, format_tool_card, group_line_stats, image_read_path,
+    item_is_streaming, item_timestamp_ms, middle_truncate_path, step_kind, step_object, step_verb,
+    tool_diff_fingerprint, tool_file_path, tool_line_stats, tool_text_output, truncate_text,
 };
 use super::row_version::{
     hash_activity_item_ui, hash_feed_item_or_rev, item_has_images, item_has_math, resolve_item_rev,
@@ -539,6 +539,10 @@ fn build_step_body(
         StepKind::Command => {
             if let Some(cmd) = command_line(input) {
                 body = body.child(command_block(k, t, &cmd));
+            } else if let Some(code) = command_script(input) {
+                body = body.child(
+                    trace_output(t, truncate_text(code, OUTPUT_PREVIEW_LIMIT)).key("script"),
+                );
             }
             if let Some(out) = output.as_ref().and_then(tool_text_output) {
                 body = body.child(trace_output(t, truncate_text(&out, OUTPUT_PREVIEW_LIMIT)));

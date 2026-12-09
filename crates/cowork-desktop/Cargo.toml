@@ -41,6 +41,7 @@ semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+shlex = "2"
 tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

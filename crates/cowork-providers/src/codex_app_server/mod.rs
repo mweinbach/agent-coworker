@@ -769,7 +769,16 @@ impl ProviderTransport for CodexAppServerTransport {
                                 continue;
                             }
                             reasoning.close(on_event);
-                            tool_activity.handle(method, params, &turn_id, &mut *on_event);
+                            tool_activity.handle(method, params, &turn_id, &mut |event| {
+                                // The projector announces each native call once, even for a
+                                // completion that arrived without an item/started.
+                                if item_type == Some("commandExecution")
+                                    && matches!(event, StreamEvent::ToolCallStart { .. })
+                                {
+                                    code_mode.observe_native_command();
+                                }
+                                on_event(event);
+                            });
                         }
                         "thread/tokenUsage/updated" => {
                             if !token_usage_targets_codex_turn(

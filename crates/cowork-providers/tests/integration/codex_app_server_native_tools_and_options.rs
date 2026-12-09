@@ -101,6 +101,13 @@ rl.on("line", (line) => {
       note("item/started", { item: { type: "dynamicToolCall", id: "d2", tool: "read", arguments: { path: "a" } } });
       note("item/completed", { item: { type: "dynamicToolCall", id: "d2", tool: "read", arguments: { path: "a" }, success: true, ...cited } });
       raw({ type: "custom_tool_call_output", call_id: "e2", output: "ok" });
+      // Native shell commands surface as commandExecution, not dynamicToolCall. A
+      // successful outer script must not turn a denial into a second, successful run.
+      raw({ type: "custom_tool_call", call_id: "e3", name: "exec", input: 'text(await tools.exec_command({ cmd: "echo hello" }))' });
+      const cmd = { type: "commandExecution", id: "cmd3", command: '/bin/zsh -lc "echo hello"', cwd: "/w" };
+      note("item/started", { item: { ...cmd, status: "inProgress" } });
+      note("item/completed", { item: { ...cmd, status: "declined" } });
+      raw({ type: "custom_tool_call_output", call_id: "e3", output: "denied" });
       // A wait for an unknown cell still shows as a code execution.
       raw({ type: "function_call", call_id: "w9", name: "wait", arguments: "{\"cell_id\":\"zz\"}" });
       raw({ type: "function_call_output", call_id: "w9", output: "late" });
@@ -662,6 +669,24 @@ async fn codex_code_mode_scripts_surface_once_with_nested_citations() {
                 s("d2"),
                 s("read"),
                 json!({ "contentItems": cited_items, "citationSources": [source.clone()] })
+            ),
+            (
+                "start",
+                s("cmd3"),
+                s("commandExecution"),
+                json!({ "command": "/bin/zsh -lc \"echo hello\"", "cwd": "/w" }),
+            ),
+            (
+                "end",
+                s("cmd3"),
+                s("commandExecution"),
+                json!({ "command": "/bin/zsh -lc \"echo hello\"", "cwd": "/w" }),
+            ),
+            (
+                "error",
+                s("cmd3"),
+                s("commandExecution"),
+                json!({ "error": "command declined" }),
             ),
             (
                 "start",

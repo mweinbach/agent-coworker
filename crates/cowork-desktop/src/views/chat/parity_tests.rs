@@ -688,6 +688,62 @@ fn failed_composer_retry_uses_the_original_submission_and_preserves_other_drafts
 }
 
 #[test]
+fn code_mode_trace_shows_each_native_command_once_and_preserves_denial() {
+    use ToolRunStatus::{Completed, Declined};
+    let mut s = build_populated_thread_state(false);
+    let thread = s.thread_runtime_by_id.get_mut("th-demo").unwrap();
+    thread.pending_interactions.clear();
+    let mut feed = Vec::new();
+    for (id, cmd, status) in [
+        ("a", "git status --short", Completed),
+        ("b", "git diff --stat", Completed),
+        ("c", "git status --short", Completed),
+        (
+            "d",
+            r#"aside exec "Check recent Cloudflare status updates and return a concise summary with dates and links.""#,
+            Declined,
+        ),
+    ] {
+        let quoted = serde_json::to_string(cmd).unwrap();
+        feed.push(crate::demo_tool(
+            id,
+            "commandExecution",
+            status,
+            json!({"command": format!("/bin/zsh -lc {quoted}"), "cwd": "/tmp/agent-coworker"}),
+            None,
+            1,
+        ));
+        feed.push(crate::demo_tool(
+            &format!("script-{id}"),
+            "exec_command",
+            Completed,
+            json!({"code": format!("text(await tools.exec_command({{cmd: {quoted}}}))")}),
+            None,
+            2,
+        ));
+    }
+    feed.push(crate::demo_text(
+        "response",
+        FeedMessageRole::Assistant,
+        "The last command was denied.",
+        3,
+    ));
+    thread.replace_feed(feed);
+    s.chat_ui.toggle_tool("d", false);
+    let mut rt = Runtime::new(s, test_chat_root, SNAP_VIEWPORT, Env::new(false, 2.));
+    rt.frame(0.);
+    // Open the finished turn's folded work above the answer.
+    click_key(&mut rt, "trace-summary");
+    let tree = rt.accessibility_json().to_string();
+    assert!(tree.contains("Ran 3 commands, 1 denied"));
+    assert!(tree.contains("Attempted aside exec"));
+    assert!(!tree.contains("Code Mode script"));
+    if std::env::var_os("COWORK_CHAT_SNAP_DIR").is_some() {
+        maybe_save_snap("code-mode", &render_offscreen_rgba(&mut rt, false), 2.);
+    }
+}
+
+#[test]
 fn steer_preview_frees_the_toolbar_and_clears_on_delivery_while_still_busy() {
     let mut s = build_populated_thread_state(false);
     let thread = s.thread_runtime_by_id.get_mut("th-demo").unwrap();

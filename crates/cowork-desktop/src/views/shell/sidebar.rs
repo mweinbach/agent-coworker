@@ -29,8 +29,6 @@ const MAX_THREADS_PER_WORKSPACE: usize = 5;
 const ROW_H: f32 = layout::NAV_ROW_HEIGHT;
 /// Space between sections, so each reads as its own group without dividers.
 const SECTION_GAP: f32 = 10.0;
-/// Threads use one navigation indent. The folder keeps its full icon slot.
-const NESTED_LABEL_X: f32 = layout::ROW_PX + layout::NAV_INDENT;
 const PROJECT_LABEL_X: f32 = layout::ROW_PX + layout::ROW_ICON + layout::ROW_GAP;
 /// Left padding of a project's header row, so its 24 pt folder button centres its glyph where a
 /// [`NavRow`] centres its 18 pt icon.
@@ -434,33 +432,19 @@ fn hover_add_button(
         .group_opacity(0.0, 1.0)
 }
 
-/// Where a thread row sits: at a section's top level, or nested under a project row.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ThreadIndent {
-    /// Label aligned with the section title, like the chats list.
-    TopLevel,
-    /// One indent under a project.
-    UnderProject,
-}
-
 /// A quiet "Show N more" / "Show less" row under a list.
 fn show_more_row(
     k: &Kit,
     t: &ThemeTokens,
     label: String,
-    indent: ThreadIndent,
     key: String,
     on_select: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let r = NavRow::new(label)
+    NavRow::new(label)
         .muted(true)
         .on_click(on_select)
-        .build(k, t);
-    match indent {
-        ThreadIndent::TopLevel => r,
-        ThreadIndent::UnderProject => r.pl(NESTED_LABEL_X),
-    }
-    .key(key)
+        .build(k, t)
+        .key(key)
 }
 
 /// Collapsible sidebar section with a spring-rotated disclosure chevron and physical height-folding
@@ -541,7 +525,6 @@ fn build_pinned_section(
                     t,
                     tr,
                     active_thread_id == Some(tr.id.as_str()),
-                    ThreadIndent::TopLevel,
                     allow_spinners,
                     "pinned-",
                 )
@@ -705,7 +688,6 @@ fn build_chats_section(
                     active_thread_id,
                     search_active,
                     allow_spinners,
-                    ThreadIndent::TopLevel,
                 ));
             }
             let show_count = if search_active || s.shell_ui.chats_expanded {
@@ -721,7 +703,6 @@ fn build_chats_section(
                     t,
                     tr,
                     active_thread_id == Some(tr.id.as_str()),
-                    ThreadIndent::TopLevel,
                     allow_spinners,
                     "",
                 ));
@@ -740,7 +721,6 @@ fn build_chats_section(
                     k,
                     t,
                     label,
-                    ThreadIndent::TopLevel,
                     "chats-show-more".into(),
                     |s: &mut AppState| {
                         s.shell_ui.chats_expanded = !s.shell_ui.chats_expanded;
@@ -955,7 +935,6 @@ fn build_workspaces_section(
                     active_thread_id,
                     search_active,
                     allow_spinners,
-                    ThreadIndent::UnderProject,
                 ));
             }
 
@@ -978,7 +957,6 @@ fn build_workspaces_section(
                     t,
                     tr,
                     active_thread_id == Some(tr.id.as_str()),
-                    ThreadIndent::UnderProject,
                     allow_spinners,
                     "",
                 ));
@@ -997,7 +975,6 @@ fn build_workspaces_section(
                     k,
                     t,
                     label,
-                    ThreadIndent::UnderProject,
                     format!("ws-more-{}", ws.id),
                     move |s: &mut AppState| {
                         if !s.shell_ui.expanded_thread_workspaces.remove(&ws_toggle) {
@@ -1044,7 +1021,6 @@ fn build_thread_section(
     active_thread_id: Option<&str>,
     search_active: bool,
     allow_spinners: bool,
-    indent: ThreadIndent,
 ) -> El {
     let section_id = section.id.clone();
     let collapsed = !search_active && s.shell_ui.collapsed_thread_sections.contains(&section.id);
@@ -1077,7 +1053,6 @@ fn build_thread_section(
                     t,
                     thread,
                     active_thread_id == Some(thread.id.as_str()),
-                    indent,
                     allow_spinners,
                     "",
                 )
@@ -1407,14 +1382,12 @@ fn push_thread_menu(
 
 /// Reserve the action slot so the title stays put. Only live status shows at rest.
 /// Hovering the row or focusing the menu button reveals the ellipsis.
-#[allow(clippy::too_many_arguments)]
 fn build_thread_row(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
     tr: &ThreadRecord,
     selected: bool,
-    indent: ThreadIndent,
     allow_spinners: bool,
     key_prefix: &str,
 ) -> El {
@@ -1499,12 +1472,7 @@ fn build_thread_row(
     }
     r = r.trailing(trailing.child(menu_button));
 
-    let built = finish_kit_row(r.build(k), selected, t);
-    let built = match indent {
-        ThreadIndent::TopLevel => built,
-        ThreadIndent::UnderProject => built.pl(NESTED_LABEL_X),
-    };
-    built
+    finish_kit_row(r.build(k), selected, t)
         .key(row_key)
         .hover_group_pointer()
         .on_secondary_press(move |s: &mut AppState, pt, _| {
@@ -1563,7 +1531,7 @@ mod tests {
         assert!(rt.presented("thread-close-chosen").is_none());
         assert!(rt.presented("thread-status-mark").is_none());
         let title = rt.presented("thread-chosen/label").unwrap().0;
-        assert_eq!(title[0] - row[0], layout::ROW_PX + layout::NAV_INDENT);
+        assert_eq!(title[0] - row[0], layout::ROW_PX);
         assert!(title[0] < rt.presented("ws-ws/label").unwrap().0[0]);
         let x = action[0] + action[2] / 2.0;
         let y = action[1] + action[3] / 2.0;
@@ -1682,25 +1650,9 @@ mod tests {
                     .w_full()
                     .h_full()
                     .child(build_thread_row(
-                        state,
-                        &kit,
-                        &tokens,
-                        tr,
-                        true,
-                        ThreadIndent::TopLevel,
-                        false,
-                        "pinned-",
+                        state, &kit, &tokens, tr, true, false, "pinned-",
                     ))
-                    .child(build_thread_row(
-                        state,
-                        &kit,
-                        &tokens,
-                        tr,
-                        true,
-                        ThreadIndent::UnderProject,
-                        false,
-                        "",
-                    ))
+                    .child(build_thread_row(state, &kit, &tokens, tr, true, false, ""))
             },
             (320.0, 240.0),
             rune::Env::new(false, 1.0),

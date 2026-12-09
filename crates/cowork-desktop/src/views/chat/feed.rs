@@ -12,6 +12,7 @@ use rune_kit::{ControlSize, Kit, scroll_bar};
 
 use crate::state::{AppState, ChatInteraction, FeedItem, FeedMessageRole, ThreadAgentSummary};
 use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{TraceSummary, hairline};
 
 use super::activity::{ActivityCardContext, build_activity_group_card};
 use super::components::{
@@ -21,9 +22,9 @@ use super::components::{
 use super::feed_row::{FeedRowContext, build_feed_row};
 use super::interaction::{build_interaction_card, interaction_card_key};
 use super::model::{
-    ActivityGroup, ChatRenderItem, MentionCatalog, build_chat_render_items,
-    cached_mention_catalog_for_state, day_bucket_key, format_day_separator, item_id,
-    item_is_streaming, item_timestamp_ms, local_day_bucket, select_feed_window,
+    ActivityGroup, ChatRenderItem, MentionCatalog, TurnWork, build_chat_render_items,
+    cached_mention_catalog_for_state, day_bucket_key, fold_turn_work, format_day_separator,
+    item_id, item_is_streaming, item_timestamp_ms, local_day_bucket, select_feed_window,
     should_show_working_placeholder,
 };
 use super::row_version::{
@@ -95,14 +96,17 @@ enum RowSpec {
     },
     /// An activity group with pre-indexed feed references; memo version is computed lazily on mount.
     Group { key: String, group: ActivityGroup },
+    /// The hairline between a turn's folded work and its final answer.
+    WorkDivider { key: String },
 }
 
 impl RowSpec {
     fn key(&self) -> &str {
         match self {
-            RowSpec::Ready { key, .. } | RowSpec::Item { key, .. } | RowSpec::Group { key, .. } => {
-                key
-            }
+            RowSpec::Ready { key, .. }
+            | RowSpec::Item { key, .. }
+            | RowSpec::Group { key, .. }
+            | RowSpec::WorkDivider { key } => key,
         }
     }
 }
@@ -132,6 +136,7 @@ impl FeedRows {
         let (k, t) = (&self.kit, &self.tokens);
         match spec {
             RowSpec::Ready { el, .. } => el.as_ref().clone(),
+            RowSpec::WorkDivider { key } => work_divider_row(t).key(key.as_str()),
             RowSpec::Item { key, id, index } => {
                 let refs = FeedRefs::resolve(s, &self.thread_id, self.is_agent_viewer);
                 let resolved = refs
@@ -155,7 +160,10 @@ impl FeedRows {
                         role: FeedMessageRole::Assistant,
                         ..
                     }
-                ) && matches!(self.rows.get(i + 1), Some(RowSpec::Group { .. }));
+                ) && matches!(
+                    self.rows.get(i + 1),
+                    Some(RowSpec::Group { .. } | RowSpec::WorkDivider { .. })
+                );
                 let ctx = FeedRowContext {
                     workspace_id: self.workspace_id.as_deref(),
                     workspace_path: self.workspace_path.as_deref(),
@@ -402,6 +410,8 @@ fn estimate_virtual_row_height(
                     36.0
                 }
             }
+            ChatRenderItem::WorkHeader(_) => 26.0,
+            ChatRenderItem::WorkDivider(_) => 1.0,
         };
         sum += est;
     }
@@ -444,7 +454,12 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         ));
     }
 
-    let render_items = build_chat_render_items(refs.feed, &visible, props.thread_busy);
+    let render_items = fold_turn_work(
+        refs.feed,
+        build_chat_render_items(refs.feed, &visible, props.thread_busy),
+        props.thread_busy,
+        |id, default_open| s.chat_ui.is_activity_expanded(id, default_open),
+    );
     let (catalog, catalog_sig) = cached_mention_catalog_for_state(s);
     let copied_key = s
         .chat_ui
@@ -500,10 +515,14 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     let show_placeholder = should_show_working_placeholder(refs.feed, &visible, props.thread_busy);
     for node in render_items {
         let ts = match &node {
-            ChatRenderItem::Row(index) => item_timestamp_ms(&refs.feed[*index]),
-            ChatRenderItem::ActivityGroup(group) => item_timestamp_ms(&refs.feed[group.indices[0]]),
+            ChatRenderItem::Row(index) => Some(item_timestamp_ms(&refs.feed[*index])),
+            ChatRenderItem::ActivityGroup(group) => {
+                Some(item_timestamp_ms(&refs.feed[group.indices[0]]))
+            }
+            // A turn's header and divider sit inside the day its user message opened.
+            ChatRenderItem::WorkHeader(_) | ChatRenderItem::WorkDivider(_) => None,
         };
-        if let Some(bucket) = day_bucket_key(ts) {
+        if let Some((ts, bucket)) = ts.and_then(|ts| Some((ts, day_bucket_key(ts)?))) {
             if prev_bucket.is_some() && prev_bucket != Some(bucket) {
                 let key = next_day_separator_key(bucket, &mut day_bucket_occurrences);
                 rows.push(RowSpec::Ready {
@@ -531,6 +550,21 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
                 rows.push(RowSpec::Group {
                     key: format!("group:{}", group.id),
                     group,
+                });
+            }
+            ChatRenderItem::WorkHeader(work) => {
+                let now_ms = (s.live_clock_secs() * 1000.0) as i64;
+                let open = s
+                    .chat_ui
+                    .is_activity_expanded(&work.id, work.default_open());
+                rows.push(RowSpec::Ready {
+                    key: format!("work:{}", work.id),
+                    el: Box::new(work_header_row(k, t, &work, open, now_ms)),
+                });
+            }
+            ChatRenderItem::WorkDivider(id) => {
+                rows.push(RowSpec::WorkDivider {
+                    key: format!("work-divider:{id}"),
                 });
             }
         }
@@ -663,6 +697,21 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     }
 
     frame
+}
+
+/// "Worked for 1m 14s ›": pressing it opens or folds the turn's work above its answer.
+fn work_header_row(k: &Kit, t: &ThemeTokens, work: &TurnWork, open: bool, now_ms: i64) -> El {
+    let toggle_id = work.id.clone();
+    let line = TraceSummary::new(work.label(now_ms))
+        .open(open)
+        .on_toggle(move |s: &mut AppState| s.chat_ui.toggle_activity(&toggle_id, open))
+        .build(k, t);
+    row().w_full().max_w(768.0).min_w(0.0).child(line)
+}
+
+/// The hairline between a finished turn's work line and its answer.
+fn work_divider_row(t: &ThemeTokens) -> El {
+    col().w_full().max_w(768.0).child(hairline(t))
 }
 
 fn next_day_separator_key(

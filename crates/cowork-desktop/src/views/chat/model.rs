@@ -247,6 +247,184 @@ pub(super) fn select_feed_window(
 pub(super) enum ChatRenderItem {
     Row(usize),
     ActivityGroup(ActivityGroup),
+    /// The "Worked for 1m 14s" line that folds a turn's steps and interim notes.
+    WorkHeader(TurnWork),
+    /// The hairline between a finished turn's folded work and its final answer.
+    WorkDivider(String),
+}
+
+/// A turn's work: everything between the user's message and the final answer.
+/// A live turn's work stays open by default; a finished turn's folds away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TurnWork {
+    pub id: String,
+    pub started_at_ms: i64,
+    /// When the final answer began. `None` while the turn is live.
+    pub ended_at_ms: Option<i64>,
+}
+
+impl TurnWork {
+    pub fn is_live(&self) -> bool {
+        self.ended_at_ms.is_none()
+    }
+
+    pub fn default_open(&self) -> bool {
+        self.is_live()
+    }
+
+    /// "Worked for 1m 14s", or "Working for 12s" while live (just "Working" under a second).
+    pub fn label(&self, now_ms: i64) -> String {
+        let end = self.ended_at_ms.unwrap_or(now_ms);
+        let elapsed = if self.started_at_ms > 0 {
+            (end - self.started_at_ms).max(0)
+        } else {
+            0
+        };
+        match (self.is_live(), elapsed >= 1000) {
+            (true, true) => format!("Working for {}", format_duration_compact(elapsed)),
+            (true, false) => "Working".to_string(),
+            (false, true) => format!("Worked for {}", format_duration_compact(elapsed)),
+            (false, false) => "Worked for less than a second".to_string(),
+        }
+    }
+}
+
+fn is_user_message(item: &FeedItem) -> bool {
+    matches!(
+        item,
+        FeedItem::Message {
+            role: FeedMessageRole::User,
+            ..
+        }
+    )
+}
+
+/// Folds each turn's steps and interim notes under one "Worked for" line.
+///
+/// A finished turn whose final answer follows its last step becomes
+/// `[header, (work…), divider, answer…]`, with the work present only while the header is open.
+/// The live trailing turn keeps its rows in place under a "Working for" header. Turns without
+/// steps, and finished turns that never reached an answer, render unchanged so a failure and
+/// its Retry stay in view.
+pub(super) fn fold_turn_work(
+    feed: &[FeedItem],
+    items: Vec<ChatRenderItem>,
+    thread_busy: bool,
+    is_open: impl Fn(&str, bool) -> bool,
+) -> Vec<ChatRenderItem> {
+    let mut out = Vec::with_capacity(items.len() + 4);
+    let mut turn: Vec<ChatRenderItem> = Vec::new();
+    // The user message that opened the current turn, if it is on this page.
+    let mut opener: Option<usize> = None;
+    let mut iter = items.into_iter().peekable();
+    loop {
+        let next = iter.next();
+        let boundary = match &next {
+            None => true,
+            Some(ChatRenderItem::Row(i)) => is_user_message(&feed[*i]),
+            Some(_) => false,
+        };
+        if !boundary {
+            turn.extend(next);
+            continue;
+        }
+        let trailing = next.is_none();
+        let live = trailing && thread_busy;
+        fold_one_turn(
+            feed,
+            opener,
+            std::mem::take(&mut turn),
+            live,
+            &is_open,
+            &mut out,
+        );
+        match next {
+            Some(item @ ChatRenderItem::Row(i)) => {
+                opener = Some(i);
+                out.push(item);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn fold_one_turn(
+    feed: &[FeedItem],
+    opener: Option<usize>,
+    turn: Vec<ChatRenderItem>,
+    live: bool,
+    is_open: &impl Fn(&str, bool) -> bool,
+    out: &mut Vec<ChatRenderItem>,
+) {
+    let last_step = turn
+        .iter()
+        .rposition(|item| matches!(item, ChatRenderItem::ActivityGroup(_)));
+    let Some(last_step) = last_step else {
+        out.extend(turn);
+        return;
+    };
+    let first_index = |item: &ChatRenderItem| match item {
+        ChatRenderItem::Row(i) => Some(*i),
+        ChatRenderItem::ActivityGroup(g) => g.indices.first().copied(),
+        _ => None,
+    };
+    // A turn cut by the pager still dates from the user message before it.
+    let opener = opener.or_else(|| {
+        let first = turn.iter().find_map(first_index)?;
+        feed[..first].iter().rposition(is_user_message)
+    });
+    let id_source = opener
+        .or_else(|| turn.iter().find_map(first_index))
+        .map(|i| item_id(&feed[i]).to_string())
+        .unwrap_or_default();
+    let started_at_ms = opener
+        .or_else(|| turn.iter().find_map(first_index))
+        .map_or(0, |i| item_timestamp_ms(&feed[i]));
+    let id = format!("work-{id_source}");
+
+    if live {
+        let work = TurnWork {
+            id,
+            started_at_ms,
+            ended_at_ms: None,
+        };
+        let open = is_open(&work.id, work.default_open());
+        out.push(ChatRenderItem::WorkHeader(work));
+        if open {
+            out.extend(turn);
+        }
+        return;
+    }
+
+    let answer = turn.iter().rposition(|item| {
+        matches!(item, ChatRenderItem::Row(i) if matches!(
+            feed[*i],
+            FeedItem::Message { role: FeedMessageRole::Assistant, .. }
+        ))
+    });
+    let Some(answer) = answer.filter(|&a| a > last_step) else {
+        out.extend(turn);
+        return;
+    };
+    let ChatRenderItem::Row(answer_index) = turn[answer] else {
+        unreachable!("the answer position was matched as a row");
+    };
+    let work = TurnWork {
+        id,
+        started_at_ms,
+        ended_at_ms: Some(item_timestamp_ms(&feed[answer_index])),
+    };
+    let open = is_open(&work.id, work.default_open());
+    let divider = ChatRenderItem::WorkDivider(work.id.clone());
+    out.push(ChatRenderItem::WorkHeader(work));
+    let mut turn = turn;
+    let tail = turn.split_off(answer);
+    if open {
+        out.extend(turn);
+    }
+    out.push(divider);
+    out.extend(tail);
 }
 
 /// A nonempty run of reasoning and tool steps in display order. Indices need not be
@@ -2654,6 +2832,114 @@ mod tests {
             assert_eq!(group.is_retryable, !busy);
             assert!(!should_show_working_placeholder(&f, &visible, busy));
         }
+    }
+
+    #[test]
+    fn finished_turns_fold_their_work_above_the_answer() {
+        use crate::{demo_reasoning, demo_text, demo_tool};
+        use FeedMessageRole::{Assistant, User};
+
+        let read = |id: &str, at| {
+            demo_tool(
+                id,
+                "read",
+                ToolRunStatus::Completed,
+                json!({"path":"Cargo.toml"}),
+                None,
+                at,
+            )
+        };
+        let f = [
+            demo_text("u1", User, "Check status", 1_000),
+            demo_reasoning("r1", "Checking crate layout", 2_000),
+            demo_text("a1", Assistant, "Looking at Cargo.toml now.", 3_000),
+            read("t1", 4_000),
+            demo_text("a2", Assistant, "All dependencies look good.", 75_000),
+            demo_text("u2", User, "Thanks", 80_000),
+            demo_text("a3", Assistant, "Anytime.", 81_000),
+            demo_text("u3", User, "Look again", 90_000),
+            read("t2", 91_000),
+        ];
+        let (visible, _) = select_feed_window(&f, false, f.len());
+        let shape = |rows: &[ChatRenderItem]| -> Vec<String> {
+            rows.iter()
+                .map(|r| match r {
+                    ChatRenderItem::Row(i) => item_id(&f[*i]).to_string(),
+                    ChatRenderItem::ActivityGroup(g) => g.id.clone(),
+                    ChatRenderItem::WorkHeader(w) => format!("header:{}", w.id),
+                    ChatRenderItem::WorkDivider(id) => format!("divider:{id}"),
+                })
+                .collect()
+        };
+
+        // Settled: the first turn folds to its answer; the reply-only turn and the turn that
+        // never answered render as before.
+        let closed = fold_turn_work(
+            &f,
+            build_chat_render_items(&f, &visible, false),
+            false,
+            |_, d| d,
+        );
+        assert_eq!(
+            shape(&closed),
+            [
+                "u1",
+                "header:work-u1",
+                "divider:work-u1",
+                "a2",
+                "u2",
+                "a3",
+                "u3",
+                "activity-t2"
+            ]
+        );
+        let ChatRenderItem::WorkHeader(work) = &closed[1] else {
+            panic!("the header follows the user message");
+        };
+        assert_eq!(work.label(0), "Worked for 1m 14s");
+
+        // Opened, the folded steps and interim note reappear between header and divider.
+        let open = fold_turn_work(
+            &f,
+            build_chat_render_items(&f, &visible, false),
+            false,
+            |_, _| true,
+        );
+        assert_eq!(
+            shape(&open)[..7],
+            [
+                "u1",
+                "header:work-u1",
+                "activity-r1",
+                "a1",
+                "activity-t1",
+                "divider:work-u1",
+                "a2"
+            ]
+        );
+
+        // Live: the trailing turn keeps its steps in view under a ticking header.
+        let live = fold_turn_work(
+            &f,
+            build_chat_render_items(&f, &visible, true),
+            true,
+            |_, d| d,
+        );
+        assert_eq!(shape(&live)[6..], ["u3", "header:work-u3", "activity-t2"]);
+        let ChatRenderItem::WorkHeader(work) = &live[7] else {
+            panic!("the live header follows the user message");
+        };
+        assert_eq!(work.label(103_000), "Working for 13s");
+
+        // A page that starts mid-turn still dates the work from its user message.
+        let (page, _) = select_feed_window(&f[..5], false, 3);
+        let cut = fold_turn_work(
+            &f,
+            build_chat_render_items(&f, &page, false),
+            false,
+            |_, d| d,
+        );
+        assert_eq!(shape(&cut), ["header:work-u1", "divider:work-u1", "a2"]);
     }
 
     fn fact(kind: StepKind, status: ToolRunStatus, name: Option<&str>) -> StepFact {

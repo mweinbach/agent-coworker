@@ -195,6 +195,7 @@ static SCENES: &[SceneEntry] = &[
     ("settings", scene_settings),
     ("chat", scene_chat),
     ("chat-demo", scene_chat_demo),
+    ("activity", scene_activity),
     ("insights", scene_insights),
     ("handoff", scene_handoff),
     ("comparison", scene_comparison),
@@ -229,6 +230,11 @@ fn apply_scene_env_overrides(state: &mut AppState) {
 
 fn scene_default(state: &mut AppState) {
     apply_scene_env_overrides(state);
+}
+
+fn scene_activity(state: &mut AppState) {
+    apply_scene_env_overrides(state);
+    state.activity_preview = Some(views::base::BeamPalette::Colorful);
 }
 
 fn scene_light(state: &mut AppState) {
@@ -1316,6 +1322,13 @@ fn apply_popup_window_command(
 
 fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     state.app_elapsed_secs = now;
+    if state.activity_preview.is_some() {
+        if state.effective_reduce_motion() {
+            return false;
+        }
+        tx.wake_at(now + 1.0 / 60.0);
+        return true;
+    }
     if !state.scene_mode {
         state.now_secs = state::wall_clock_epoch_secs();
     }
@@ -1325,6 +1338,7 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             .image_viewer
             .poll(state.nav.current().active_thread_id.as_deref(), now, tx);
     changed |= state.chat_ui.charts.poll(now, tx);
+    state.chat_ui.working_orbs.poll(now, tx);
     if state.window_mode == WindowMode::Thread && state.bind_thread_window_if_needed() {
         changed = true;
     }
@@ -1630,6 +1644,9 @@ fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             cx.foreground(tokens.text_base);
             cx.focus_ring(2.0, 2.5, tokens.focus_ring);
             cx.web_focus();
+            if let Some(palette) = state.activity_preview {
+                return views::base::activity::gallery(state, kit, tokens, palette);
+            }
             views::shell::view(state, cx, kit, tokens)
         },
     )

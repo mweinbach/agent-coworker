@@ -427,7 +427,9 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     let (visible, hidden_count) = select_feed_window(refs.feed, developer_mode, visible_count);
     let total_items = visible.len() + hidden_count;
 
+    let working = s.chat_ui.working_orbs.slot(props.is_agent_viewer);
     if visible.is_empty() && refs.pending_interactions.is_empty() {
+        working.hide();
         let mut empty_col = col()
             .key(props.frame_key)
             .w_full()
@@ -513,6 +515,13 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     let mut prev_bucket: Option<(i32, u32)> = None;
     let mut day_bucket_occurrences: HashMap<(i32, u32), usize> = HashMap::new();
     let show_placeholder = should_show_working_placeholder(refs.feed, &visible, props.thread_busy);
+    // The placeholder and a trailing live group are one continuous appearance.
+    // A streaming assistant message takes both away, even within the same turn.
+    if !show_placeholder
+        && !matches!(render_items.last(), Some(ChatRenderItem::ActivityGroup(group)) if group.is_live)
+    {
+        working.hide();
+    }
     for node in render_items {
         let ts = match &node {
             ChatRenderItem::Row(index) => Some(item_timestamp_ms(&refs.feed[*index])),
@@ -573,7 +582,15 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     if show_placeholder {
         rows.push(RowSpec::Ready {
             key: "working-placeholder".into(),
-            el: Box::new(working_placeholder_row(k, t)),
+            el: Box::new(working_placeholder_row(
+                t,
+                working.show(
+                    props.thread_id,
+                    t.dark,
+                    s.effective_reduce_motion(),
+                    s.app_elapsed_secs,
+                ),
+            )),
         });
     }
 

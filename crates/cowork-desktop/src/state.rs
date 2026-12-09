@@ -2506,6 +2506,8 @@ pub struct AppState {
     pub(crate) visual_bootstrapped: bool,
     /// True when started under a static Rune `--scene`; prevents `NativeReady` from overwriting scene state.
     pub scene_mode: bool,
+    /// Only set by the offline `activity` comparison scene.
+    pub(crate) activity_preview: Option<crate::views::base::BeamPalette>,
     /// Wall-clock Unix epoch seconds for timestamps, relative age labels, and timers.
     pub now_secs: f64,
     /// Monotonic Rune frame-loop elapsed seconds passed to `poll_app` (used with `tx.wake_at`).
@@ -2700,6 +2702,7 @@ impl Default for AppState {
             pending_color_motion: None,
             visual_bootstrapped: false,
             scene_mode: false,
+            activity_preview: None,
             now_secs: 0.0,
             app_elapsed_secs: 0.0,
             live_clock_second: None,

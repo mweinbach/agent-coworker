@@ -5,7 +5,7 @@
 //! [`trace_card`] sits under it whose cells are divided by full-width hairlines: reasoning notes
 //! ([`TraceNote`], muted text with a chevron at the far right) and steps ([`TraceStep`]: muted
 //! verb, base-ink object, an inline chevron, and the step's detail revealed in the same cell).
-//! A running group leads with [`working_dots`]; a command's detail is a [`command_block`]
+//! A running group leads with the working indicator; a command's detail is a [`command_block`]
 //! followed by [`trace_output`].
 //!
 //! ```ignore
@@ -35,7 +35,7 @@ const CELL_PY: f32 = 8.0;
 const VERB_GAP: f32 = 7.0;
 /// Size of the inline disclosure chevron.
 const CHEVRON: f32 = 14.0;
-/// Width of the slot the live dots sit in, left of the summary line.
+/// Width of the working indicator slot, left of the summary line.
 pub const WORKING_SLOT: f32 = 30.0;
 /// Corner radius of a command block.
 const COMMAND_RADIUS: f32 = 10.0;
@@ -223,11 +223,11 @@ impl Line {
 /// The one-line summary of an activity group: a muted sentence, then an optional base-ink
 /// object (a single-step group reads like its step: "Read  default.png"), elapsed time, a status
 /// word, the `+N −N` diffstat and a small disclosure chevron. No pill and no fill at rest; a
-/// gray wash on hover. `working` leads it with [`working_dots`] for the live group.
+/// gray wash on hover. `working` leads it with the feed's indicator for the live group.
 pub struct TraceSummary {
     line: Line,
     open: bool,
-    working: bool,
+    working: Option<El>,
     help: Option<String>,
     trailing: Vec<El>,
     on_toggle: Option<Handler>,
@@ -242,7 +242,7 @@ impl TraceSummary {
                 ..Line::default()
             },
             open: false,
-            working: false,
+            working: None,
             help: None,
             trailing: Vec::new(),
             on_toggle: None,
@@ -280,9 +280,9 @@ impl TraceSummary {
         self
     }
 
-    /// Leads the line with the pulsing [`working_dots`]: the group is live.
-    pub fn working(mut self, working: bool) -> Self {
-        self.working = working;
+    /// Leads the live line with the feed's current working indicator.
+    pub fn working(mut self, indicator: El) -> Self {
+        self.working = Some(indicator);
         self
     }
 
@@ -304,7 +304,7 @@ impl TraceSummary {
         self
     }
 
-    /// Builds the line: `row(dots slot?, [trigger, trailing…])`.
+    /// Builds the line: `row(indicator slot?, [trigger, trailing…])`.
     pub fn build(self, k: &Kit, t: &ThemeTokens) -> El {
         let spoken = self.line.spoken();
         let mut trigger = row()
@@ -341,13 +341,13 @@ impl TraceSummary {
             .gap(layout::SPACE_SM)
             .child(trigger)
             .children(self.trailing);
-        if self.working {
+        if let Some(indicator) = self.working {
             row()
                 .key("trace-summary-live")
                 .w_full()
                 .min_w(0.0)
                 .center_y()
-                .child(row().w(WORKING_SLOT).child(working_dots(t)))
+                .child(row().w(WORKING_SLOT).child(indicator))
                 .child(line)
         } else {
             line

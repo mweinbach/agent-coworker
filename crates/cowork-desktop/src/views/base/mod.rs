@@ -23,6 +23,7 @@
 //! | [`trailing`] | [`Trailing`]: the shared trailing slot of menu, nav and list rows |
 //! | [`rows`] | [`SettingRow`] (badge, description, meta line, leading tile), [`setting_group`], [`hairline_separated`], [`card_heading`], [`ListRow`], [`page_title`], [`SectionHeader`] |
 //! | [`panes`] | [`EmptyState`], [`PaneHeader`], [`TileCard`] |
+//! | [`activity`] | thinking orbs and border beams for pending work |
 //! | [`trace`] | activity trace: [`TraceSummary`], [`trace_card`], [`TraceStep`], [`TraceNote`], command block, diffstat, working dots |
 //!
 //! Handlers are closures over `&mut AppState` (plus `&mut Tx` for the `_tx` variants), like the
@@ -33,6 +34,7 @@ use rune::{El, Tx};
 
 use crate::state::AppState;
 
+pub mod activity;
 pub mod badges;
 pub mod buttons;
 pub mod fields;
@@ -47,6 +49,7 @@ pub mod toggles;
 pub mod trace;
 pub mod trailing;
 
+pub use activity::{BeamLook, BeamPalette, BeamStyle, BorderBeam, OrbSize, ThinkingOrb};
 pub use badges::{
     Tone, count_badge, monogram_tile, shortcut_hint, soft_badge, status_badge,
     status_badge_with_icon, status_dot, tinted_badge,

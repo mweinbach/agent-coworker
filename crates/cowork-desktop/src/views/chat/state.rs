@@ -224,6 +224,7 @@ impl CanvasUiState {
 pub struct ChatUiState {
     pub(crate) comparison: Option<super::comparison::ComparisonView>,
     pub(crate) charts: super::interactive_chart::Charts,
+    pub(crate) working_orbs: super::working::WorkingOrbs,
     pub(crate) image_viewer: super::image_preview::ImageViewer,
     /// Explicit open/closed overrides for grouped activity cards, keyed by group ID.
     pub expanded_activity_groups: HashMap<String, bool>,
@@ -317,6 +318,7 @@ impl Default for ChatUiState {
             comparison: None,
             image_viewer: Default::default(),
             charts: Default::default(),
+            working_orbs: Default::default(),
             expanded_activity_groups: HashMap::new(),
             expanded_reasoning_sections: HashSet::new(),
             expanded_agent_prompts: HashSet::new(),

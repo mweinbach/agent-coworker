@@ -28,6 +28,7 @@ mod row_version;
 mod scripted;
 pub mod state;
 pub(crate) mod visualization;
+mod working;
 
 pub use canvas::{canvas_pane, is_canvas_document_path, is_canvas_maximized};
 pub use state::ChatUiState;

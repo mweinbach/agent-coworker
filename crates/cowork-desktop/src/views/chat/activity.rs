@@ -202,7 +202,13 @@ fn build_group_summary(
         } else {
             0
         };
-        let mut live = TraceSummary::new(phrase).working(true);
+        let indicator = s.chat_ui.working_orbs.slot(ctx.is_agent_viewer).show(
+            ctx.thread_id,
+            t.dark,
+            s.effective_reduce_motion(),
+            s.app_elapsed_secs,
+        );
+        let mut live = TraceSummary::new(phrase).working(indicator);
         if elapsed_ms >= 1000 {
             live = live.meta(format_duration_compact(elapsed_ms));
         }

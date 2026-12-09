@@ -271,8 +271,7 @@ pub fn day_separator_row(k: &Kit, t: &ThemeTokens, label: impl Into<String>) -> 
 }
 
 /// Renders the initial pending/working row displayed before the first tool/reasoning/reply item lands.
-pub fn working_placeholder_row(_k: &Kit, t: &ThemeTokens) -> El {
-    // The trace's live line before any step lands: accent dots, then a muted "Working".
+pub fn working_placeholder_row(t: &ThemeTokens, indicator: El) -> El {
     row()
         .w_full()
         .max_w(768.0)
@@ -281,7 +280,7 @@ pub fn working_placeholder_row(_k: &Kit, t: &ThemeTokens) -> El {
         .child(
             row()
                 .w(crate::views::base::trace::WORKING_SLOT)
-                .child(crate::views::base::working_dots(t)),
+                .child(indicator),
         )
         .child(
             text("Working")

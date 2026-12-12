@@ -70,10 +70,10 @@ fn build_safe_child_env(
     for &key in SAFE_ENV_PASSTHROUGH_KEYS {
         if let Some(val) = base_env.get(key) {
             env.insert(key.to_owned(), val.clone());
-        } else if key == "PATH"
-            && let Ok(sys_path) = std::env::var("PATH")
+        } else if (key == "PATH" || (cfg!(windows) && key == "SystemRoot"))
+            && let Ok(value) = std::env::var(key)
         {
-            env.insert("PATH".to_owned(), sys_path);
+            env.insert(key.to_owned(), value);
         }
     }
     if let Some(extra) = explicit_env {
@@ -397,7 +397,7 @@ impl StdioTransport {
     }
 
     /// [`Self::connect`] with an explicit stdout frame cap (tests use a small one).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn connect_with_line_limit(
         command_bin: &str,
         args: &[String],

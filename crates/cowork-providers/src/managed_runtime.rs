@@ -989,6 +989,15 @@ pub fn build_isolated_runtime_env(
         }
         spawn_env.insert(k.clone(), v.clone());
     }
+    // Windows needs SystemRoot to initialize Winsock and crypto in isolated child processes.
+    #[cfg(windows)]
+    if !spawn_env
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case("SystemRoot"))
+        && let Ok(root) = std::env::var("SystemRoot")
+    {
+        spawn_env.insert("SystemRoot".into(), root);
+    }
     for (k, v) in set_vars {
         spawn_env.insert(k.clone(), v.clone());
     }
@@ -1249,7 +1258,16 @@ mod isolated_env_tests {
             ("BASHOPTS".to_owned(), "extglob".to_owned()),
         ]);
         let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
-        assert_eq!(env.len(), 3, "{env:?}");
+        #[cfg(windows)]
+        let parent = {
+            let mut expected = parent;
+            expected.insert(
+                "SystemRoot".to_owned(),
+                std::env::var("SystemRoot").unwrap(),
+            );
+            expected
+        };
+        assert_eq!(env, parent);
     }
 
     /// The same, shown with a real Bash: the function a parent shell exported as `pwd` does not

@@ -222,7 +222,25 @@ fn filters_target_paths_for_symlinks_protected_metadata_windows_drives_and_creat
     let expected_win_target = PathBuf::from(r"C:\repo\src\main.rs");
     assert_eq!(
         is_usable_target_path("src\\main.rs", Path::new(r"C:\repo"), None, Some("win32")),
+        Some(expected_win_target.clone())
+    );
+    assert_eq!(
+        is_usable_target_path(
+            r"\\?\C:\repo\src\main.rs",
+            Path::new(r"C:\repo"),
+            None,
+            Some("win32")
+        ),
         Some(expected_win_target)
+    );
+    assert_eq!(
+        is_usable_target_path(
+            r"\\?\C:\repo\.git\config",
+            Path::new(r"C:\repo"),
+            None,
+            Some("win32")
+        ),
+        None
     );
     assert_eq!(
         is_usable_target_path(

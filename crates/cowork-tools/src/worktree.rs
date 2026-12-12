@@ -269,6 +269,9 @@ impl WorktreeService {
         let worktree_dir = canon_wt_root.join(format!("{repo_slug}-{hint_slug}-{short_id}"));
         assert_managed_path(&canon_wt_root, &worktree_dir)?;
         let wt_str = worktree_dir.to_string_lossy().into_owned();
+        // Git for Windows rejects the verbatim prefix returned by fs::canonicalize.
+        #[cfg(windows)]
+        let wt_str = cowork_config::strip_windows_verbatim_prefix(&wt_str).unwrap_or(wt_str);
 
         self.run_git(
             &repo_root,

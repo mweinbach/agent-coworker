@@ -1518,6 +1518,7 @@ mod lexical_gate_tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn automount_paths_are_denied_as_special_forms() {
         let tmp = tempfile::tempdir().unwrap();

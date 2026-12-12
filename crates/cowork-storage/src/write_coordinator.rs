@@ -390,10 +390,12 @@ impl Drop for AcquiredLockHandle {
 }
 
 fn create_lock_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(path)
+    {
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
 }
 
 fn is_contention_io_error(err: &std::io::Error) -> bool {

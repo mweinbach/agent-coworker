@@ -590,6 +590,10 @@ pub fn unseal_tree_for_removal(root_dir: &Path) -> Result<()> {
         #[cfg(not(unix))]
         if entry.file_type().is_file() {
             let mut perms = std::fs::symlink_metadata(entry.path())?.permissions();
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "non-Unix only: clear the read-only attribute before deletion"
+            )]
             perms.set_readonly(false);
             std::fs::set_permissions(entry.path(), perms)?;
         }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 
 use crate::env_utils::host_platform;
+#[cfg(unix)]
 use crate::seatbelt::MACOS_SEATBELT_EXECUTABLE;
 
 pub const SEATBELT_RETRY_COOLDOWN_MS: u64 = 60_000;

@@ -324,14 +324,18 @@ impl Drop for LegacyBarrierGuard {
     }
 }
 
-fn try_publish_legacy_barrier(path: &Path) -> Result<Option<LegacyBarrierGuard>> {
-    let mut builder = std::fs::DirBuilder::new();
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new().mode(0o700).create(path)
     }
-    match builder.create(path) {
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)
+}
+
+fn try_publish_legacy_barrier(path: &Path) -> Result<Option<LegacyBarrierGuard>> {
+    match create_private_dir(path) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
         Err(err) => return Err(io_at(path)(err)),
@@ -1377,13 +1381,7 @@ impl ProbeScratchDir {
     fn create() -> Result<Self> {
         let dir =
             std::env::temp_dir().join(format!("cowork-runtime-verify-{}", Uuid::new_v4().simple()));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&dir).map_err(io_at(&dir))?;
+        create_private_dir(&dir).map_err(io_at(&dir))?;
         Ok(Self(dir))
     }
 }
@@ -2705,10 +2703,9 @@ pub fn build_signed_v2_pack_tar_zst_fixture(
             std::fs::create_dir_all(p)?;
         }
         if de.file_type().is_symlink() {
-            let link_dest = std::fs::read_link(de.path())?;
             #[cfg(unix)]
             {
-                std::os::unix::fs::symlink(link_dest, &dst)?;
+                std::os::unix::fs::symlink(std::fs::read_link(de.path())?, &dst)?;
             }
         } else {
             std::fs::copy(de.path(), &dst)?;

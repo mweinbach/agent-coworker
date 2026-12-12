@@ -1224,8 +1224,8 @@ mod native_mxc {
         "PYENV_ROOT",
     ];
 
-    static HOST_TOOL_RO_CACHE: OnceLock<Mutex<HashMap<Vec<(String, String)>, Vec<PathBuf>>>> =
-        OnceLock::new();
+    type HostToolPaths = HashMap<Vec<(String, String)>, Vec<PathBuf>>;
+    static HOST_TOOL_RO_CACHE: OnceLock<Mutex<HostToolPaths>> = OnceLock::new();
 
     /// Discovers read-only tool and user-profile paths via MXC's built-in policy helpers.
     ///

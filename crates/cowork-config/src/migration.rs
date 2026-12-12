@@ -758,6 +758,7 @@ pub fn format_agent_config_migration_report(result: &AgentConfigMigrationResult)
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn cross_device(_: &Path, _: &Path) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::CrossesDevices,

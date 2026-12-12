@@ -570,7 +570,7 @@ fn build_copy_chip_button(
             .role("button")
             .label(help)
             .help(help)
-            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 tx.copy(&payload);
                 s.chat_ui.mark_copied(&copy_key, s.now_secs);
             }),

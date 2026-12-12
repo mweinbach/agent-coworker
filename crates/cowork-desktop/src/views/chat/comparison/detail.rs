@@ -104,7 +104,7 @@ pub(crate) fn view(
 
     let back = base::ghost_button("Back to chat")
         .icon(&BACK_CHEVRON)
-        .on_press_tx(|s, tx| {
+        .on_press(|s: &mut crate::state::AppState, tx: &mut rune::Tx| {
             ComparisonView::close(s);
             tx.settle();
         })

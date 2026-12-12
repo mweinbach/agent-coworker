@@ -261,7 +261,7 @@ pub fn status_badge_for(k: &Kit, t: &ThemeTokens, status: &str) -> El {
 }
 
 /// Renders a quiet centered day label when a conversation crosses calendar days.
-pub fn day_separator_row(k: &Kit, t: &ThemeTokens, label: impl Into<String>) -> El {
+pub fn day_separator_row(k: &Kit, t: &ThemeTokens, label: impl rune::IntoTextStr) -> El {
     row()
         .w_full()
         .justify_center()
@@ -352,7 +352,7 @@ pub fn locked_task_bar(k: &Kit, t: &ThemeTokens, task_id: String, task_title: St
             .action(
                 base::primary_button("Open task")
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut AppState, tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         s.dispatch_tx(Action::Navigate(NavAction::OpenTask(task_id.clone())), tx);
                     })
                     .build(k),
@@ -425,7 +425,7 @@ pub fn scroll_to_latest_pill(
         .hover(t.elevated_bg)
         .border(1.0, t.border)
         .cursor(Cursor::Pointer)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(icon(&icons::ARROW_DOWN, 14.0).color(t.text_base))
         .child(text(label).font(k.ty.text_xsmall_medium).color(t.text_base));
     if k.motion.control != rune::Spring::NONE {

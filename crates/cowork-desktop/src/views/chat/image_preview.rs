@@ -115,7 +115,7 @@ pub(super) fn expandable_with_backing(
         .focusable(true)
         .help("Open image preview")
         .cursor(Cursor::ZoomIn)
-        .on_press_tx(move |s: &mut AppState, tx| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             let Some(thread) = s.route().active_thread_id.clone() else {
                 return;
             };

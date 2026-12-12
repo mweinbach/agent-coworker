@@ -1318,7 +1318,7 @@ fn build_toolbar_row(
                 } else {
                     format!("Save a copy ({})", crate::shortcut_label("Cmd+Shift+S"))
                 })
-                .on_press_tx(move |s: &mut AppState, tx| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     trigger_save_as_dialog(s, tx, &doc_save_as);
                 })
                 .build(k)
@@ -1354,7 +1354,7 @@ fn format_icon_btn(
         .control_size(ControlSize::Mini)
         .label(help.clone())
         .help(help)
-        .on_press_tx(move |s: &mut AppState, tx| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             apply_canvas_format_action(s, &doc_cb, kind, tx);
         })
         .build(k)
@@ -1373,7 +1373,7 @@ fn format_text_btn(
     crate::views::base::ghost_button(label)
         .control_size(ControlSize::Mini)
         .help(help)
-        .on_press_tx(move |s: &mut AppState, tx| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             apply_canvas_format_action(s, &doc_cb, kind, tx);
         })
         .build(k)
@@ -1564,7 +1564,7 @@ fn build_banners(
                             .control_size(ControlSize::Small)
                             .icon(&icons::FILE_PLUS)
                             .disabled(doc.truncated)
-                            .on_press_tx(move |s: &mut AppState, tx| {
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                 trigger_save_as_dialog(s, tx, &doc_save_as);
                             })
                             .build(k),
@@ -1611,7 +1611,7 @@ fn build_banners(
                             .control_size(ControlSize::Small)
                             .icon(&icons::FILE_PLUS)
                             .disabled(doc.truncated)
-                            .on_press_tx(move |s: &mut AppState, tx| {
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                 trigger_save_as_dialog(s, tx, &doc_save_as);
                             })
                             .build(k),
@@ -2238,7 +2238,7 @@ fn build_source_tab(
         });
     }
     if !read_only {
-        editor_card = editor_card.on_press_tx(|state: &mut AppState, tx| {
+        editor_card = editor_card.on_press(|state: &mut AppState, tx: &mut Tx| {
             state.chat_ui.canvas.source_edit.focused = true;
             tx.focus("canvas-source-input", false);
         });

@@ -1237,6 +1237,7 @@ pub fn build_kit_with_options(
         fill: tok.cta_bg,
         border: tok.cta_bg,
         mark: tok.cta_on,
+        ..CheckboxColors::kit(&kit)
     });
     kit.metrics.field = Some(FieldMetrics {
         height: 32.0,
@@ -1260,6 +1261,7 @@ pub fn build_kit_with_options(
     kit.metrics.popup_row = Some(PopupRowMetrics {
         height: layout::NAV_ROW_HEIGHT,
         radius: layout::RADIUS_MD,
+        ..PopupRowMetrics::kit(&kit)
     });
     kit.metrics.menu = Some(MenuMetrics {
         padding: layout::MENU_PADDING,
@@ -1269,10 +1271,12 @@ pub fn build_kit_with_options(
         standard_separator_above: 6.0,
         standard_separator_below: 6.0,
         standard_inner_border: 0.0,
+        ..MenuMetrics::kit(&kit)
     });
     kit.metrics.popover = Some(PopoverMetrics {
         min_width: 220.0,
         max_width: 360.0,
+        ..PopoverMetrics::kit(&kit)
     });
     // Dialogs are large soft sheets with a medium-weight title, and switches are plain filled
     // capsules (no sheen, no outline).
@@ -1280,6 +1284,7 @@ pub fn build_kit_with_options(
         radius: layout::RADIUS_XL,
         padding: 20.0,
         title: Some(tok.title),
+        ..DialogMetrics::kit(&kit)
     });
     kit.metrics.switch_look = Some(SwitchLook::flat(&kit));
     // Menus and popovers paint an opaque surface: crisp white (or charcoal) cards read closer to

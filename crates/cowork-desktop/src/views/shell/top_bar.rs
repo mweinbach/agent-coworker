@@ -514,7 +514,7 @@ fn build_thread_popover(
         };
         button
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut AppState, _| toggle(s))
+            .on_press(move |s: &mut AppState| toggle(s))
             .build(k)
             .help(details)
             .key("topbar-usage-chip")
@@ -701,7 +701,7 @@ fn usage_body(
                 "Model breakdown"
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(|s: &mut AppState, _| {
+            .on_press(|s: &mut AppState| {
                 s.shell_ui.usage_more_details = !s.shell_ui.usage_more_details;
             })
             .build(k)
@@ -760,7 +760,7 @@ fn usage_body(
         body = body.child(
             danger_button("Clear usage hard cap")
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.shell_ui.toolbar_popover_open = false;
                     s.dispatch(Action::Chat(ChatAction::ClearThreadUsageHardCap(
                         thread_id.clone(),

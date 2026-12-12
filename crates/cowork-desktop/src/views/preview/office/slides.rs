@@ -201,7 +201,7 @@ fn strip(s: &AppState, ed: &OfficeEditor, ready: u64, k: &Kit, t: &ThemeTokens) 
                 ))
                 .help(title.clone())
                 .position_in_set(page + 1, ed.order.len())
-                .on_press_tx(move |s: &mut AppState, tx| select_page(s, page, tx));
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| select_page(s, page, tx));
             let number = text(format!("{}", page + 1))
                 .font(t.caption)
                 .color(if active { t.accent } else { t.text_muted });
@@ -379,7 +379,7 @@ fn hotspots(mut frame: El, ed: &OfficeEditor, draft_width: Option<f32>, t: &Them
             .fill(t.accent.alpha(if active { 0.08 } else { 0.0 }))
             .hover_fill(t.accent.alpha(0.13))
             .hover_border(t.accent)
-            .on_press_tx(move |s: &mut AppState, tx| select_block(s, index, tx));
+            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| select_block(s, index, tx));
         if let Some(width) = draft_width {
             let heading = title.is_some_and(|i| group.contains(&i));
             target = target
@@ -417,7 +417,7 @@ fn outline(ed: &OfficeEditor, t: &ThemeTokens) -> El {
                     t.panel_bg
                 })
                 .hover_fill(t.hover)
-                .on_press_tx(move |s: &mut AppState, tx| select_block(s, index, tx))
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| select_block(s, index, tx))
                 .child(
                     text(line.chars().take(128).collect::<String>())
                         .w_full()

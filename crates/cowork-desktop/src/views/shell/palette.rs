@@ -253,7 +253,7 @@ pub fn build_command_palette(
                 .child(
                     ghost_button("Close")
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut AppState, _| {
+                        .on_press(|s: &mut AppState| {
                             close_command_palette(s);
                         })
                         .build(k),
@@ -741,7 +741,6 @@ mod tests {
 
                 let target = Offscreen::new(&gpu.device, dw, dh);
                 renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-                renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (dw, dh));
                 renderer.prepare(
                     &gpu.device,
                     &gpu.queue,

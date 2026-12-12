@@ -148,7 +148,7 @@ pub(super) fn expand_button(t: &ThemeTokens, key: &str, data: Graphic) -> El {
     button(t, "Expand chart", false)
         .help("Expand chart")
         .child(text("Expand").font(t.ui_small).color(t.accent))
-        .on_press_tx(move |s: &mut AppState, tx| {
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
             let Some(thread) = s.route().active_thread_id.clone() else {
                 return;
             };
@@ -313,7 +313,7 @@ fn plot(
                 tx.live_only();
             }
         })
-        .on_press_tx(move |s: &mut AppState, tx| {
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
             let i = tx.press_point().map(|p| point(p.x, p.w)).unwrap_or(current);
             s.chat_ui.charts.update(&press, |v| {
                 v.pinned = !v.pinned || v.index != Some(i);

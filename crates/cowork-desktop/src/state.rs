@@ -26471,7 +26471,7 @@ mod tests {
         assert!(state.canvas_document.is_none());
         assert!(matches!(
             state.services.emitted_native_commands.last(),
-            Some(NativeCommand::ReadFilePreview { path, .. }) if path == "/tmp/repo/README.md"
+            Some(NativeCommand::ReadFilePreview { path, .. }) if Path::new(path) == Path::new("/tmp/repo/README.md")
         ));
 
         // Enable Canvas flag: text/markdown opens in Canvas, spreadsheets & PDF stay out.
@@ -27590,7 +27590,7 @@ mod tests {
         assert_eq!(method_1, "cowork/workspace/presentation/preview");
         assert_eq!(
             params_1,
-            json!({ "cwd": "/ws", "path": "/ws/slides/deck.pptx" })
+            json!({ "cwd": "/ws", "path": Path::new("/ws").join("slides/deck.pptx") })
         );
         let preview = state.active_file_preview.as_ref().expect("preview opened");
         assert_eq!(preview.title, "deck.pptx");
@@ -35987,26 +35987,27 @@ mod tests {
         assert_eq!(kept.path, "/tmp/repo/README.md");
         assert_eq!(kept.draft_content, "v1 + precious draft");
         assert!(matches!(kept.status, CanvasDocumentStatus::Conflict { .. }));
+        let notes_path = Path::new("/tmp/repo")
+            .join("NOTES.md")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
             state.canvas_discard_confirm,
             Some(PendingCanvasTransition::OpenDocument {
                 workspace_id: "ws-1".to_string(),
-                path: "/tmp/repo/NOTES.md".to_string(),
+                path: notes_path.clone(),
             })
         );
 
         // Explicit discard confirmation completes the switch to NOTES.md.
         state.dispatch(Action::Chat(ChatAction::ConfirmDiscardCanvasTransition));
         assert!(state.canvas_discard_confirm.is_none());
-        assert_eq!(
-            state.canvas_document.as_ref().unwrap().path,
-            "/tmp/repo/NOTES.md"
-        );
+        assert_eq!(state.canvas_document.as_ref().unwrap().path, notes_path);
         assert!(state.services.emitted_ws_commands.iter().any(|c| matches!(
             c,
             WsCommand::SendRequest { method, params, .. }
                 if method == "cowork/workspace/document/open"
-                    && params["path"] == "/tmp/repo/NOTES.md"
+                    && params["path"] == notes_path
         )));
     }
 

@@ -415,7 +415,7 @@ fn toolbar(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
                     .expanded(active)
                     .help(format!("Paragraph style · {}", rich::style_name(kind)))
                     .disabled(off)
-                    .on_press_tx(move |s: &mut AppState, tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         modify(s, tx, |field| {
                             let (a, f) = (field.anchor, field.focus);
                             field.set_selection(0, field.text.len());
@@ -466,7 +466,7 @@ fn toolbar(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
             ghost_button("Save As…")
                 .control_size(ControlSize::Small)
                 .disabled(e.busy())
-                .on_press_tx(save_as)
+                .on_press(save_as)
                 .build(k)
                 .key("office-save-as"),
         )

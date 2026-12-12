@@ -93,7 +93,7 @@ pub(crate) fn handler(f: impl Fn(&mut AppState) + 'static) -> Handler {
 /// Attaches `h` as the element's press handler, if there is one.
 pub(crate) fn attach_press(e: El, h: Option<Handler>) -> El {
     match h {
-        Some(h) => e.on_press_tx(move |s: &mut AppState, tx: &mut Tx| h(s, tx)),
+        Some(h) => e.on_press(move |s: &mut AppState, tx: &mut Tx| h(s, tx)),
         None => e,
     }
 }

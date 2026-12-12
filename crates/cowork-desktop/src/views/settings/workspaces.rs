@@ -1387,7 +1387,7 @@ fn models_defaults_sections_inner(
                 .child(
                     secondary_button("Manage profiles")
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut AppState, tx| {
+                        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                             s.dispatch_tx(
                                 Action::Navigate(NavAction::OpenSettings(Some(
                                     SettingsPageId::Subagents,

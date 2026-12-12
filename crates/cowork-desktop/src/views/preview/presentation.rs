@@ -1547,7 +1547,7 @@ fn build_thumbnail_tile(
         .cursor(Cursor::Pointer)
         .role("button")
         .label(title.clone())
-        .on_press_tx(move |s: &mut AppState, tx| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.preview_ui.select_slide(idx, total_slides, tx);
         })
         .child(thumb_box)
@@ -1688,7 +1688,7 @@ fn build_deck_view(
             .control_size(ControlSize::Small)
             .variant(IconButtonVariant::Ghost)
             .disabled(active_idx == 0)
-            .on_press_tx(|s: &mut AppState, tx| {
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.preview_ui.prev_slide(tx);
             })
             .build(k),
@@ -1700,7 +1700,7 @@ fn build_deck_view(
             .control_size(ControlSize::Small)
             .variant(IconButtonVariant::Ghost)
             .disabled(active_idx + 1 >= total)
-            .on_press_tx(move |s: &mut AppState, tx| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.preview_ui.next_slide(total, tx);
             })
             .build(k),
@@ -1840,7 +1840,7 @@ fn build_memoized_grid_card(
             .cursor(Cursor::Pointer)
             .role("button")
             .label(slide_display_title(slide, idx))
-            .on_press_tx(move |s: &mut AppState, tx| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.preview_ui.select_slide(idx, total, tx);
                 s.preview_ui
                     .set_presentation_layout(PresentationLayoutMode::Deck);

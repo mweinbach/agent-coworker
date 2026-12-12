@@ -2518,7 +2518,7 @@ fn tool_providers_section(s: &AppState, ws: &WorkspaceRecord, k: &Kit, t: &Theme
         .action(
             secondary_button("Configure in Models")
                 .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut AppState, tx| {
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     s.dispatch_tx(
                         Action::Navigate(NavAction::OpenSettings(Some(SettingsPageId::Models))),
                         tx,

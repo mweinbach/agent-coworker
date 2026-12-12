@@ -44,7 +44,7 @@ fn test_chat_root(state: &AppState, cx: &mut Cx<AppState>) -> El {
 fn render_offscreen_rgba(rt: &mut Runtime<AppState>, dark: bool) -> Vec<u8> {
     let gpu = Gpu::headless();
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let scale = rt.env.scale;
+    let scale = rt.env().scale;
     let dw = (SNAP_VIEWPORT.0 * scale) as u32;
     let dh = (SNAP_VIEWPORT.1 * scale) as u32;
     let target = Offscreen::new(&gpu.device, dw, dh);
@@ -1839,7 +1839,10 @@ fn canvas_pane_live_persistence_edit_save_conflict_reload_and_close_roundtrip() 
             .as_ref()
             .expect("canvas_document session created");
         assert_eq!(session.status, CanvasDocumentStatus::Loading);
-        assert_eq!(session.path, "/tmp/ws-canvas/docs/spec.md");
+        assert_eq!(
+            PathBuf::from(&session.path),
+            PathBuf::from("/tmp/ws-canvas/docs/spec.md")
+        );
         let req_id = rt
             .state
             .services

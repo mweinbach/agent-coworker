@@ -1080,7 +1080,7 @@ fn build_raw_io_section(
                         ghost_button(if copied { "Copied" } else { "Copy JSON" })
                             .control_size(ControlSize::Small)
                             .icon(if copied { k.glyph.check } else { k.glyph.copy })
-                            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                 tx.copy(&copy_payload);
                                 s.chat_ui.mark_copied(&copy_key_cb, s.now_secs);
                             })

@@ -146,7 +146,7 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
             let ws_id = active_ws.map(|w| w.id.clone());
             primary_button("New chat")
                 .icon(&icons::PLUS)
-                .on_press_tx(move |s: &mut AppState, tx| {
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                     s.dispatch(Action::Shell(ShellAction::FocusMainWindow {
                         open_new_chat_workspace: Some(ws_id.clone().unwrap_or_default()),
                         open_thread_id: None,
@@ -158,7 +158,7 @@ pub fn build_utility_window(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &Th
         .child(
             secondary_button("Quick Chat")
                 .icon(&icons::MESSAGE)
-                .on_press_tx(|s: &mut AppState, tx| {
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     s.dispatch(Action::Shell(ShellAction::OpenQuickChatWindow));
                     tx.close_window();
                 })
@@ -415,7 +415,7 @@ pub fn build_thread_window(
     } else {
         ghost_button("Open in main")
             .control_size(ControlSize::Small)
-            .on_press_tx(open_main)
+            .on_press(open_main)
             .build(k)
     };
 

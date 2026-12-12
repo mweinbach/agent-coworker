@@ -448,7 +448,7 @@ fn build_new_task_landing(
         "New task"
     })
     .icon(&icons::CHECK_SQUARE)
-    .on_press_tx(|s: &mut AppState, _| {
+    .on_press(|s: &mut AppState| {
         s.shell_ui.task_create_open = !s.shell_ui.task_create_open;
         s.shell_ui.task_create_title_edit.focused = s.shell_ui.task_create_open;
     })
@@ -565,7 +565,7 @@ fn build_task_create_card(
             .child(
                 secondary_button("Cancel")
                     .control_size(ControlSize::Small)
-                    .on_press_tx(|s: &mut AppState, _| {
+                    .on_press(|s: &mut AppState| {
                         if s.shell_ui.task_create_submitting {
                             s.shell_ui.task_create_open = false;
                         } else {
@@ -582,7 +582,7 @@ fn build_task_create_card(
                 })
                 .control_size(ControlSize::Small)
                 .disabled(!can_submit || s.shell_ui.task_create_submitting)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     if s.shell_ui.task_create_submitting {
                         return;
                     }
@@ -730,7 +730,7 @@ fn build_active_task_workspace(
             ghost_button("Refresh")
                 .control_size(ControlSize::Small)
                 .icon(&icons::REFRESH)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Task(TaskAction::ReadTask {
                         workspace_id: ws_ref.clone(),
                         task_id: tid_ref.clone(),
@@ -743,7 +743,7 @@ fn build_active_task_workspace(
                 .disabled(is_terminal)
                 .control_size(ControlSize::Small)
                 .icon(&icons::MESSAGE)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Task(TaskAction::CreateTaskThread {
                         workspace_id: ws_thread.clone(),
                         task_id: tid_thread.clone(),
@@ -762,7 +762,7 @@ fn build_active_task_workspace(
             .child(
                 primary_button("Accept")
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut AppState, _| {
+                    .on_press(move |s: &mut AppState| {
                         s.dispatch(Action::Task(TaskAction::AcceptTask {
                             workspace_id: ws_accept.clone(),
                             task_id: tid_accept.clone(),
@@ -776,7 +776,7 @@ fn build_active_task_workspace(
                 let tid_fb_toggle = task.summary.id.clone();
                 ghost_button("Request changes")
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut AppState, _| {
+                    .on_press(move |s: &mut AppState| {
                         s.shell_ui.task_conversation_open = false;
                         s.shell_ui
                             .toggle_task_feedback(&ws_fb_toggle, &tid_fb_toggle);
@@ -786,7 +786,7 @@ fn build_active_task_workspace(
             .child(
                 ghost_button("Cancel")
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut AppState, _| {
+                    .on_press(move |s: &mut AppState| {
                         s.dispatch(Action::Task(TaskAction::CancelTask {
                             workspace_id: ws_cancel.clone(),
                             task_id: tid_cancel.clone(),
@@ -800,7 +800,7 @@ fn build_active_task_workspace(
         header = header.child(
             ghost_button("Reopen")
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Task(TaskAction::ReopenTask {
                         workspace_id: ws_reopen.clone(),
                         task_id: tid_reopen.clone(),
@@ -816,7 +816,7 @@ fn build_active_task_workspace(
         header = header.child(
             ghost_button("Retry")
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Task(TaskAction::RetryTask {
                         workspace_id: ws_retry.clone(),
                         task_id: tid_retry.clone(),
@@ -836,7 +836,7 @@ fn build_active_task_workspace(
                 "Conversation"
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut AppState, _| {
+            .on_press(move |s: &mut AppState| {
                 s.shell_ui.task_conversation_open = !showing_thread;
             })
             .build(k)
@@ -847,7 +847,7 @@ fn build_active_task_workspace(
     header = header.child(
         ghost_button("All tasks")
             .control_size(ControlSize::Small)
-            .on_press_tx(|s: &mut AppState, tx| {
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                 s.dispatch_tx(Action::Navigate(NavAction::OpenView(ViewId::Task)), tx);
             })
             .build(k)
@@ -926,7 +926,7 @@ fn build_task_details(s: &AppState, task: &TaskRecordView, k: &Kit, t: &ThemeTok
                     primary_button("Send")
                         .control_size(ControlSize::Small)
                         .disabled(fb_edit.text.trim().is_empty() || fb_submitting)
-                        .on_press_tx(move |s: &mut AppState, _| {
+                        .on_press(move |s: &mut AppState| {
                             let fb = s
                                 .shell_ui
                                 .task_feedback_edit(&ws_fb, &tid_fb)
@@ -949,7 +949,7 @@ fn build_task_details(s: &AppState, task: &TaskRecordView, k: &Kit, t: &ThemeTok
                 .child(
                     secondary_button("Cancel")
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut AppState, _| {
+                        .on_press(move |s: &mut AppState| {
                             s.shell_ui
                                 .close_task_feedback_for(&ws_cancel_fb, &tid_cancel_fb);
                         })
@@ -1072,7 +1072,7 @@ fn build_task_questions_card(
                         ghost_button(label)
                     }
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut AppState, _| {
+                    .on_press(move |s: &mut AppState| {
                         if s.shell_ui.task_question_answers.get(&answer_key) == Some(&oid) {
                             s.shell_ui.task_question_answers.remove(&answer_key);
                         } else {
@@ -1150,7 +1150,7 @@ fn build_task_questions_card(
             })
             .control_size(ControlSize::Small)
             .disabled(!can_submit)
-            .on_press_tx(move |s: &mut AppState, _| {
+            .on_press(move |s: &mut AppState| {
                 if s.pending_task_questions_rpcs
                     .values()
                     .any(|pending| pending.workspace_id == ws_id && pending.task_id == task_id)
@@ -1382,7 +1382,7 @@ fn artifact_row(
         .trailing(Trailing::El(
             ghost_button("Inspect")
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Task(TaskAction::ReadArtifact {
                         workspace_id: ws_read.clone(),
                         task_id: tid_read.clone(),
@@ -1396,7 +1396,7 @@ fn artifact_row(
         r = r.trailing(Trailing::El(
             secondary_button("Accept")
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Task(TaskAction::AcceptArtifactVersion {
                         workspace_id: ws_acc.clone(),
                         task_id: tid_acc.clone(),
@@ -1850,7 +1850,7 @@ fn build_active_artifact_detail(
             secondary_button(btn_label)
                 .control_size(ControlSize::Small)
                 .icon(&icons::EXTERNAL_LINK)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Native(NativeAction::OpenArtifactPreview {
                         version_id: vid_for_open.clone(),
                         filename: filename_for_open.clone(),
@@ -1868,7 +1868,7 @@ fn build_active_artifact_detail(
             secondary_button("Open file")
                 .control_size(ControlSize::Small)
                 .icon(&icons::EXTERNAL_LINK)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Native(NativeAction::OpenInDefaultApp(
                         path_owned.clone(),
                     )));
@@ -1955,7 +1955,7 @@ fn build_active_artifact_detail(
                     secondary_button("Open PDF")
                         .control_size(ControlSize::Small)
                         .icon(&icons::EXTERNAL_LINK)
-                        .on_press_tx(move |s: &mut AppState, _| {
+                        .on_press(move |s: &mut AppState| {
                             s.dispatch(Action::Native(NativeAction::OpenArtifactPreview {
                                 version_id: vid_for_pdf.clone(),
                                 filename: filename_for_pdf.clone(),
@@ -2024,7 +2024,7 @@ fn build_active_artifact_detail(
                     .children((!is_selected).then(|| {
                         ghost_button("Preview")
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut AppState, _| {
+                            .on_press(move |s: &mut AppState| {
                                 s.dispatch(Action::Task(TaskAction::PreviewArtifactVersion {
                                     workspace_id: ws_p.clone(),
                                     task_id: tid_p.clone(),
@@ -2037,7 +2037,7 @@ fn build_active_artifact_detail(
                     .children((!is_current).then(|| {
                         ghost_button("Restore")
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut AppState, _| {
+                            .on_press(move |s: &mut AppState| {
                                 s.dispatch(Action::Task(TaskAction::RestoreArtifactVersion {
                                     workspace_id: ws_r.clone(),
                                     task_id: tid_r.clone(),
@@ -2108,7 +2108,7 @@ fn build_work_graph_card(
                     .child(
                         ghost_button(if collapsed { "Expand" } else { "Collapse" })
                             .control_size(ControlSize::Small)
-                            .on_press_tx(|s: &mut AppState, _| {
+                            .on_press(|s: &mut AppState| {
                                 s.shell_ui.task_work_graph_collapsed =
                                     !s.shell_ui.task_work_graph_collapsed;
                             })

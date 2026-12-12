@@ -69,7 +69,7 @@ pub(super) fn render(
         let spec = Arc::new(spec.clone());
         let workspace_id = workspace_id.map(str::to_owned);
         let open = base::primary_button("Open comparison")
-            .on_press_tx(move |s: &mut crate::state::AppState, tx| {
+            .on_press(move |s: &mut crate::state::AppState, tx: &mut rune::Tx| {
                 ComparisonView::open(s, Arc::clone(&spec), workspace_id.clone());
                 tx.settle();
             })

@@ -309,11 +309,9 @@ pub fn startup_window_options(
     let Some(saved) = store.load_raw() else {
         return (rune::WindowOptions::default(), false);
     };
-    let opts = rune::WindowOptions {
-        position: Some((saved.x, saved.y)),
-        physical_size: Some((saved.width.max(1) as u32, saved.height.max(1) as u32)),
-        ..Default::default()
-    };
+    let opts = rune::WindowOptions::default()
+        .position((saved.x, saved.y))
+        .physical_size((saved.width.max(1) as u32, saved.height.max(1) as u32));
     (opts, saved.is_maximized)
 }
 

@@ -361,13 +361,12 @@ pub(super) fn render_preview_root(state: &AppState, cx: &mut Cx<AppState>) -> El
 fn render_offscreen_rgba(rt: &mut Runtime<AppState>, dark: bool) -> Vec<u8> {
     let gpu = Gpu::headless();
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let scale = rt.env.scale;
+    let scale = rt.env().scale;
     let dw = (PREVIEW_VIEWPORT.0 * scale) as u32;
     let dh = (PREVIEW_VIEWPORT.1 * scale) as u32;
     let target = Offscreen::new(&gpu.device, dw, dh);
 
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (dw, dh));
     renderer.prepare(
         &gpu.device,
         &gpu.queue,
@@ -879,12 +878,6 @@ impl HeadlessCanvas {
     fn draw(&mut self, rt: &mut Runtime<AppState>) -> Vec<u8> {
         self.renderer
             .upload_images(&self.gpu.device, &self.gpu.queue, &mut rt.images);
-        self.renderer.prepare_surfaces(
-            &self.gpu.device,
-            &self.gpu.queue,
-            &rt.surfaces,
-            (self.dw, self.dh),
-        );
         self.renderer.prepare(
             &self.gpu.device,
             &self.gpu.queue,
@@ -905,7 +898,7 @@ fn render_offscreen_rgba_sized(
     size: (f32, f32),
     dark: bool,
 ) -> Vec<u8> {
-    let mut canvas = HeadlessCanvas::new(size, rt.env.scale, dark);
+    let mut canvas = HeadlessCanvas::new(size, rt.env().scale, dark);
     canvas.draw(rt)
 }
 
@@ -1147,7 +1140,7 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
         );
         rt.frame(0.0);
 
-        let mut canvas = HeadlessCanvas::new(PRES_VIEWPORT, rt.env.scale, dark);
+        let mut canvas = HeadlessCanvas::new(PRES_VIEWPORT, rt.env().scale, dark);
         let rgba = canvas.draw(&mut rt);
         assert!(
             rgba.as_chunks::<4>()

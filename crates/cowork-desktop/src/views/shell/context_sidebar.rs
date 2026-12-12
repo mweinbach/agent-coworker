@@ -53,7 +53,7 @@ fn open_agent_run_from_context(s: &mut AppState, agent_id: String, title: String
 /// Renders a flat inspector section: a muted icon and medium heading over its body, no box.
 /// Sections are separated by hairlines in the rail (as in the Claude side panes), not boxed.
 fn context_section_unkeyed(
-    title: impl Into<String>,
+    title: impl rune::IntoTextStr,
     glyph: &'static rune::Icon,
     trailing: Option<El>,
     body: El,
@@ -94,7 +94,7 @@ fn section_note(t: &ThemeTokens, note: impl Into<String>) -> El {
 
 fn context_section(
     key: &'static str,
-    title: impl Into<String>,
+    title: impl rune::IntoTextStr,
     glyph: &'static rune::Icon,
     trailing: Option<El>,
     body: El,
@@ -543,7 +543,7 @@ fn build_usage_card(s: &AppState, rt: &ThreadRuntime, k: &Kit, t: &ThemeTokens) 
                 .child(
                     danger_button("Clear cap")
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut AppState, _| {
+                        .on_press(move |s: &mut AppState| {
                             s.dispatch(Action::Chat(ChatAction::ClearThreadUsageHardCap(
                                 thread_id.clone(),
                             )));
@@ -847,7 +847,7 @@ fn build_explorer_rename_row(
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .help("Save name")
-        .on_press_tx(move |s: &mut AppState, _| {
+        .on_press(move |s: &mut AppState| {
             commit_explorer_rename(s, &ws_save, &path_save, &name_save);
         })
         .build(k)
@@ -857,7 +857,7 @@ fn build_explorer_rename_row(
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .help("Cancel rename")
-        .on_press_tx(|s: &mut AppState, _| {
+        .on_press(|s: &mut AppState| {
             cancel_explorer_rename(s);
         })
         .build(k)
@@ -1146,7 +1146,7 @@ fn push_explorer_tree(
                 .hover_group()
                 .motion(k.motion.disclosure)
                 .hover(t.hover)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     open_or_toggle_explorer_entry(s, &ws_id_owned, &path, is_dir);
                 })
                 .on_secondary_press(move |s: &mut AppState, pt, _| {
@@ -1184,7 +1184,7 @@ fn push_explorer_tree(
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help("File actions")
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.shell_ui.file_context_menu = Some(ExplorerContextMenu {
                         workspace_id: ws_btn.clone(),
                         path: path_btn.clone(),
@@ -1321,7 +1321,7 @@ fn build_workspace_files_card(
     let refresh_btn = quiet_button("Refresh")
         .control_size(ControlSize::Small)
         .icon(&icons::REFRESH)
-        .on_press_tx(move |s: &mut AppState, _| {
+        .on_press(move |s: &mut AppState| {
             s.dispatch(Action::Native(NativeAction::ListWorkspaceFiles {
                 workspace_id: ws_id_refresh.clone(),
                 dir: ".".to_string(),

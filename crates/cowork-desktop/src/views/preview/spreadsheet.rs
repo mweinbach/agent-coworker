@@ -714,7 +714,7 @@ fn render_sheet_table(
                     e.shift_pressed = drag.press_mods().shift;
                 }
             })
-            .on_press_tx(move |s: &mut AppState, tx| {
+            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                 editor::select(s, row_idx, col_idx, tx.mods().shift);
                 editor::focus_selection(s, tx);
                 tx.settle();

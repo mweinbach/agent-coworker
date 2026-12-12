@@ -259,7 +259,7 @@ pub(super) fn view(
         header = header.child(
             button(t, title, true)
                 .child(text(title).font(t.ui_small).color(t.text_base))
-                .on_press_tx(move |s: &mut AppState, tx| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.chat_ui.charts.scripts.update(&key, |v| {
                         v.playing = !v.playing;
                         v.last_tick = s.app_elapsed_secs;
@@ -337,7 +337,7 @@ pub(super) fn view(
                 send(s, &leave, Event::Leave, tx);
             }
         })
-        .on_press_tx(move |s: &mut AppState, tx| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             let event = if let Some(p) = tx.press_point() {
                 let (x, y) = point(p);
                 Event::Click { x, y }

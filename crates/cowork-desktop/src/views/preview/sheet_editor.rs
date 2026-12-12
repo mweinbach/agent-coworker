@@ -592,7 +592,7 @@ pub(super) fn toolbar(
             .child(
                 secondary_button("Copy")
                     .control_size(ControlSize::Small)
-                    .on_press_tx(copy_selection)
+                    .on_press(copy_selection)
                     .build(k)
                     .key("spreadsheet-copy"),
             );
@@ -669,7 +669,7 @@ pub(super) fn toolbar(
                             .active_workspace()
                             .is_some_and(|w| w.id == preview.workspace_id),
                 )
-                .on_press_tx(|s: &mut AppState, tx| {
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
                     ask(s);
                     tx.focus("composer-input", false);
                 })

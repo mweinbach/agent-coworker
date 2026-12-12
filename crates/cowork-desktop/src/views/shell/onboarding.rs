@@ -331,7 +331,7 @@ fn build_top_bar(s: &AppState, step_idx: usize, k: &Kit, t: &ThemeTokens) -> El 
                 .label(format!("Step {}: {}", i + 1, step_labels[i]));
 
             if reachable && !active {
-                dot.on_press_tx(move |s: &mut AppState, _| {
+                dot.on_press(move |s: &mut AppState| {
                     s.shell_ui.onboarding_step = i;
                     s.shell_ui.onboarding_open_select = None;
                     s.shell_ui.onboarding_confirm_discard = false;
@@ -371,8 +371,8 @@ fn build_top_bar(s: &AppState, step_idx: usize, k: &Kit, t: &ThemeTokens) -> El 
 }
 
 fn step_header(
-    title: impl Into<String>,
-    subtitle: impl Into<String>,
+    title: impl rune::IntoTextStr,
+    subtitle: impl rune::IntoTextStr,
     trailing: Option<El>,
     t: &ThemeTokens,
 ) -> El {
@@ -874,7 +874,7 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
                         .a11y_hidden(),
                     ),
             )
-            .on_press_tx(move |s: &mut AppState, _| {
+            .on_press(move |s: &mut AppState| {
                 let already =
                     s.shell_ui.onboarding_expanded_provider.as_deref() == Some(pid_toggle.as_str());
                 if already {
@@ -1651,7 +1651,7 @@ fn build_first_thread_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
     let footer = step_footer(
         back_button(3, k),
         primary_button(finish_label)
-            .on_press_tx(move |s: &mut AppState, tx| {
+            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                 s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
                     "step-5".to_owned(),
                 )));
@@ -1682,7 +1682,7 @@ fn push_skip_confirm_dialog(k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
         .child(spacer())
         .child(
             secondary_button("Skip for now")
-                .on_press_tx(|s: &mut AppState, _| {
+                .on_press(|s: &mut AppState| {
                     s.shell_ui.onboarding_confirm_discard = false;
                     s.dispatch(Action::Shell(ShellAction::SkipOnboarding));
                 })
@@ -1691,7 +1691,7 @@ fn push_skip_confirm_dialog(k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
         )
         .child(
             primary_button("Continue setup")
-                .on_press_tx(|s: &mut AppState, _| {
+                .on_press(|s: &mut AppState| {
                     s.shell_ui.onboarding_confirm_discard = false;
                 })
                 .build(k)
@@ -1754,13 +1754,12 @@ mod tests {
         rt: &mut Runtime<AppState>,
         dark: bool,
     ) -> Vec<u8> {
-        let scale = rt.env.scale;
+        let scale = rt.env().scale;
         let dw = (SNAP_VIEWPORT.0 * scale) as u32;
         let dh = (SNAP_VIEWPORT.1 * scale) as u32;
         let target = Offscreen::new(&gpu.device, dw, dh);
 
         renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-        renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (dw, dh));
         renderer.prepare(
             &gpu.device,
             &gpu.queue,

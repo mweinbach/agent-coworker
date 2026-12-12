@@ -1614,11 +1614,9 @@ fn build_model_selector(
                 .a11y_hidden(),
         );
         let current_for_toggle = current_id.clone();
-        trigger = motion.apply_tactile_press(
-            trigger
-                .hover(t.pressed)
-                .cursor(Cursor::Pointer)
-                .on_press_tx(move |s: &mut AppState, _tx| {
+        trigger =
+            motion.apply_tactile_press(trigger.hover(t.pressed).cursor(Cursor::Pointer).on_press(
+                move |s: &mut AppState| {
                     s.chat_ui.reasoning_open = false;
                     if s.chat_ui.model_combobox.is_open() {
                         close_model_picker(s);
@@ -1629,8 +1627,8 @@ fn build_model_selector(
                             current: current_for_toggle.as_deref(),
                         });
                     }
-                }),
-        );
+                },
+            ));
     }
 
     if !is_open {
@@ -1724,7 +1722,7 @@ fn build_model_selector(
                 .child(
                     row().w_full().justify_end().child(
                         base::primary_button("Open Settings")
-                            .on_press_tx(manage)
+                            .on_press(manage)
                             .build(k)
                             .key("composer-model-manage"),
                     ),
@@ -2007,7 +2005,7 @@ fn build_model_selector(
     // Footer: reasoning effort slider (or a quiet note) and the Manage… action.
     let manage_btn = base::quiet_button("Manage…")
         .control_size(ControlSize::Small)
-        .on_press_tx(manage)
+        .on_press(manage)
         .build(k)
         .key("composer-model-manage");
 

@@ -273,9 +273,10 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
 /// Use Rune's language table and cached, size-limited lexers in both the
 /// read-only preview and Canvas editor. Preserve source text byte for byte.
 pub(crate) fn source_spans(path: &str, source: &str, k: &Kit) -> Option<Vec<rune::Span>> {
-    use rune_kit::syntax::{SyntaxTheme, highlight, lang_for_path};
+    use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
     let lang = lang_for_path(path).or_else(|| lang_for_path(&path.to_ascii_lowercase()))?;
-    Some(SyntaxTheme::from_kit(k).spans(&highlight(Some(lang), source), 0))
+    let highlights = Highlighter::builtin().highlight(Some(lang), source);
+    Some(SyntaxTheme::from_kit(k).spans(&highlights, 0))
 }
 
 pub(crate) fn source_view(path: &str, source: &str, k: &Kit, t: &ThemeTokens) -> Option<El> {

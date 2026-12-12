@@ -267,7 +267,7 @@ impl ToolbarButton {
             b = b.expanded(open);
         }
         if let Some(h) = self.on_click {
-            b = b.on_press_tx(move |s: &mut AppState, tx: &mut Tx| h(s, tx));
+            b = b.on_press(move |s: &mut AppState, tx: &mut Tx| h(s, tx));
         }
         let mut e = b.build(k);
         if let Some(on) = self.toggled {

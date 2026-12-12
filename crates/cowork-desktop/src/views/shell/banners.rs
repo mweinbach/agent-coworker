@@ -213,7 +213,7 @@ fn workspace_runtime_progress_view(
             secondary_button("Restart server")
                 .control_size(ControlSize::Small)
                 .icon(&icons::REFRESH)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Native(NativeAction::RestartWorkspaceServer(
                         ws_id_owned.clone(),
                     )));
@@ -223,7 +223,7 @@ fn workspace_runtime_progress_view(
         .action(
             ghost_button("Runtime settings")
                 .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut AppState, tx| {
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     s.dispatch_tx(
                         Action::Navigate(NavAction::OpenSettingsIntent {
                             page: SettingsPageId::Diagnostics,
@@ -267,7 +267,7 @@ fn startup_recovery_view(
         .action(
             primary_button("Retry server start")
                 .icon(&icons::REFRESH)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Native(NativeAction::RestartWorkspaceServer(
                         ws_id_restart.clone(),
                     )));
@@ -276,7 +276,7 @@ fn startup_recovery_view(
         )
         .action(
             secondary_button("Export diagnostics")
-                .on_press_tx(|s: &mut AppState, _| {
+                .on_press(|s: &mut AppState| {
                     s.dispatch(Action::Settings(SettingsAction::ExportDiagnosticsBundle));
                 })
                 .build(k),
@@ -284,7 +284,7 @@ fn startup_recovery_view(
         .action(
             ghost_button("Open Settings")
                 .icon(&icons::SETTINGS)
-                .on_press_tx(|s: &mut AppState, tx| {
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     s.dispatch_tx(Action::Navigate(NavAction::OpenSettings(None)), tx);
                 })
                 .build(k),
@@ -352,7 +352,7 @@ fn build_connection_recovery_banner(
                 secondary_button("Restart server")
                     .control_size(ControlSize::Small)
                     .icon(&icons::REFRESH)
-                    .on_press_tx(move |s: &mut AppState, _| {
+                    .on_press(move |s: &mut AppState| {
                         s.dispatch(Action::Native(NativeAction::RestartWorkspaceServer(
                             ws_id_owned.clone(),
                         )));
@@ -403,7 +403,7 @@ fn build_creation_readiness_notice(
         actions.push(
             primary_button(label)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Shell(ShellAction::RepairCreationReadiness {
                         action: repair_cloned.clone(),
                         workspace_id: ws_cloned.clone(),
@@ -416,7 +416,7 @@ fn build_creation_readiness_notice(
     actions.push(
         secondary_button("Provider settings")
             .control_size(ControlSize::Small)
-            .on_press_tx(|s: &mut AppState, tx| {
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                 s.dispatch_tx(
                     Action::Navigate(NavAction::OpenSettingsIntent {
                         page: SettingsPageId::Models,
@@ -559,7 +559,7 @@ fn build_updater_banner(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
                     .trailing(
                         primary_button("Restart & install")
                             .control_size(ControlSize::Small)
-                            .on_press_tx(|s: &mut AppState, _| {
+                            .on_press(|s: &mut AppState| {
                                 s.dispatch(Action::Settings(SettingsAction::QuitAndInstallUpdate));
                             })
                             .build(k),

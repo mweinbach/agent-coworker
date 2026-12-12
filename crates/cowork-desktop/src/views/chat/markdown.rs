@@ -1378,7 +1378,7 @@ impl SourceFrames {
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .icon(if copied { k.glyph.check } else { k.glyph.copy })
-            .on_press_tx(move |s: &mut AppState, tx| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 tx.copy(source.clone());
                 if let Some(cb) = &on_copy {
                     cb(s, copy_key.clone(), tx);
@@ -1567,7 +1567,7 @@ fn desktop_markdown_chunk(
             let ws_path = ws_path_img.clone();
             styled
                 .cursor(Cursor::Pointer)
-                .on_press_tx(move |s: &mut AppState, _tx| {
+                .on_press(move |s: &mut AppState| {
                     dispatch_link_action(
                         s,
                         &src_open,

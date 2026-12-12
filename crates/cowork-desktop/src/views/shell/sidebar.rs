@@ -419,14 +419,14 @@ fn build_header_items(s: &AppState, k: &Kit, t: &ThemeTokens, pending: usize) ->
 fn hover_add_button(
     k: &Kit,
     help: &'static str,
-    key: impl Into<String>,
+    key: impl rune::IntoMemoKey,
     on_press: impl Fn(&mut AppState, &mut rune::Tx) + 'static,
 ) -> El {
     IconButton::new(&icons::PLUS)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .help(help)
-        .on_press_tx(move |s: &mut AppState, tx| on_press(s, tx))
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| on_press(s, tx))
         .build(k)
         .key(key)
         .group_opacity(0.0, 1.0)
@@ -1439,7 +1439,7 @@ fn build_thread_row(
         .control_size(ControlSize::Small)
         .label("Chat actions")
         .help("Chat actions")
-        .on_press_tx(move |s: &mut AppState, _| {
+        .on_press(move |s: &mut AppState| {
             s.shell_ui.context_menu_thread_id = Some(tid_menu.clone());
             s.shell_ui.context_menu_anchor_key = Some(actions_key_press.clone());
             s.shell_ui.context_menu_point = None;

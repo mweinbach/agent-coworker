@@ -868,7 +868,7 @@ impl GpuBenchContext {
         }
     }
 
-    /// Runs the full headless GPU render path (`upload_images`, `prepare_surfaces`, `prepare`,
+    /// Runs the full headless GPU render path (`upload_images`, `prepare`,
     /// `draw`, `submit`) and returns the elapsed milliseconds on the UI thread.
     fn render_frame(
         &mut self,
@@ -894,12 +894,6 @@ impl GpuBenchContext {
         let start = Instant::now();
         self.renderer
             .upload_images(&self.gpu.device, &self.gpu.queue, &mut rt.images);
-        self.renderer.prepare_surfaces(
-            &self.gpu.device,
-            &self.gpu.queue,
-            &rt.surfaces,
-            (self.dw, self.dh),
-        );
         self.renderer.prepare(
             &self.gpu.device,
             &self.gpu.queue,

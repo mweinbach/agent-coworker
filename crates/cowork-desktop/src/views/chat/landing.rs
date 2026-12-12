@@ -305,7 +305,7 @@ fn build_file_selection(ws: &WorkspaceRecord, files: &[String], k: &Kit, t: &The
     })
     .icon(&icons::FILE_TEXT)
     .help("Suggest starters using workspace filenames only. Nothing is read or uploaded.")
-    .on_press_tx(|s: &mut AppState, tx| {
+    .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
         let Some(ws) = composer::resolve_composer_workspace(s, None, true) else {
             return;
         };

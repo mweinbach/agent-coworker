@@ -564,6 +564,9 @@ pub fn user_memory_db_path(user_cowork_dir: &Path) -> PathBuf {
 
 /// Writes `contents` atomically via a sibling temporary file and applies optional POSIX mode.
 pub fn write_text_file_atomic(target: &Path, contents: &str, mode: Option<u32>) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
+
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
         path: parent.to_path_buf(),

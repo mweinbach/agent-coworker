@@ -251,13 +251,13 @@ fn push_external_url_dialog(url: Option<&str>, k: &Kit, t: &ThemeTokens, layer: 
                 .child(code_well(t, url))
                 .child(dialog_footer([
                     secondary_button("Cancel")
-                        .on_press_tx(|s: &mut AppState, _| {
+                        .on_press(|s: &mut AppState| {
                             s.dispatch(Action::Shell(ShellAction::DismissExternalUrl));
                         })
                         .build(k),
                     primary_button("Open link")
                         .icon(&icons::EXTERNAL_LINK)
-                        .on_press_tx(|s: &mut AppState, _| {
+                        .on_press(|s: &mut AppState| {
                             s.dispatch(Action::Shell(ShellAction::ConfirmExternalUrl));
                         })
                         .build(k),
@@ -307,7 +307,7 @@ fn push_confirm_dialog(
             msg,
             dialog_footer([
                 secondary_button(cancel_label)
-                    .on_press_tx(move |s: &mut AppState, _| {
+                    .on_press(move |s: &mut AppState| {
                         s.dispatch(Action::Shell(ShellAction::ResolveConfirmDialog {
                             id: id_cancel.clone(),
                             confirmed: false,
@@ -319,7 +319,7 @@ fn push_confirm_dialog(
                 } else {
                     primary_button(confirm_label)
                 }
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Shell(ShellAction::ResolveConfirmDialog {
                         id: id_confirm.clone(),
                         confirmed: true,
@@ -361,7 +361,7 @@ fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
             .child(
                 ghost_button("Provider settings")
                     .control_size(ControlSize::Small)
-                    .on_press_tx(|s: &mut AppState, tx| {
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                         s.dispatch(Action::Shell(ShellAction::DismissLmStudioStartModal));
                         s.dispatch_tx(
                             Action::Navigate(NavAction::OpenSettingsIntent {
@@ -378,7 +378,7 @@ fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
             .child(spacer())
             .child(
                 secondary_button("Cancel")
-                    .on_press_tx(|s: &mut AppState, _| {
+                    .on_press(|s: &mut AppState| {
                         s.dispatch(Action::Shell(ShellAction::DismissLmStudioStartModal));
                     })
                     .build(k),
@@ -390,7 +390,7 @@ fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
                     "Start LM Studio"
                 })
                 .disabled(modal.starting)
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.dispatch(Action::Shell(ShellAction::RepairCreationReadiness {
                         action: CreationRepairAction::StartLmStudio {
                             base_url: base_url.clone(),
@@ -655,7 +655,7 @@ fn build_sidebar_search_overlay(
                 "All projects".to_owned(),
                 s.shell_ui.search_workspace_filter.is_none(),
             )
-            .on_press_tx(|s: &mut AppState, tx| {
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                 s.shell_ui.search_workspace_filter = None;
                 s.shell_ui.search_selected = 0;
                 tx.scroll_to_instant("search-overlay-results-scroll", 0.0, 0.0);
@@ -668,7 +668,7 @@ fn build_sidebar_search_overlay(
         let active = s.shell_ui.search_workspace_filter.as_deref() == Some(ws.id.as_str());
         chips = chips.child(
             filter_chip(ws.name.clone(), active)
-                .on_press_tx(move |s: &mut AppState, tx| {
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                     if s.shell_ui.search_workspace_filter.as_deref() == Some(wid.as_str()) {
                         s.shell_ui.search_workspace_filter = None;
                     } else {
@@ -772,7 +772,7 @@ fn build_sidebar_search_overlay(
                 .child(
                     ghost_button("Close")
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut AppState, _| {
+                        .on_press(|s: &mut AppState| {
                             super::state::close_search(s);
                         })
                         .build(k),
@@ -832,12 +832,12 @@ fn push_delete_thread_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, lay
 
     let footer = dialog_footer([
         secondary_button("Cancel")
-            .on_press_tx(|s: &mut AppState, _| {
+            .on_press(|s: &mut AppState| {
                 s.shell_ui.pending_delete_thread_id = None;
             })
             .build(k),
         danger_button("Delete")
-            .on_press_tx(move |s: &mut AppState, _| {
+            .on_press(move |s: &mut AppState| {
                 s.shell_ui.pending_delete_thread_id = None;
                 s.dispatch(Action::Chat(ChatAction::DeleteThread(
                     tid_for_confirm.clone(),
@@ -885,12 +885,12 @@ fn push_new_thread_section_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer:
     .build(k, t);
     let footer = dialog_footer([
         secondary_button("Cancel")
-            .on_press_tx(|s: &mut AppState, _| {
+            .on_press(|s: &mut AppState| {
                 s.shell_ui.new_thread_section_thread_id = None;
             })
             .build(k),
         primary_button("Create section")
-            .on_press_tx(move |s: &mut AppState, _| {
+            .on_press(move |s: &mut AppState| {
                 let name = s.shell_ui.new_thread_section_edit.text.trim().to_string();
                 if name.is_empty() {
                     return;
@@ -941,12 +941,12 @@ fn push_trash_entry_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
         .child(code_well(t, full_path.clone()))
         .child(dialog_footer([
             secondary_button("Cancel")
-                .on_press_tx(|s: &mut AppState, _| {
+                .on_press(|s: &mut AppState| {
                     s.shell_ui.pending_trash_entry = None;
                 })
                 .build(k),
             danger_button("Move to Trash")
-                .on_press_tx(move |s: &mut AppState, _| {
+                .on_press(move |s: &mut AppState| {
                     s.shell_ui.pending_trash_entry = None;
                     s.dispatch(Action::Native(NativeAction::TrashPath(full_path.clone())));
                     s.dispatch(Action::Native(NativeAction::ListWorkspaceFiles {
@@ -1054,7 +1054,7 @@ fn push_workflow_run_detail_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
                 .child(text(summary_text).font(t.body).color(t.text_base).wrap()),
         )
         .child(dialog_footer([secondary_button("Close")
-            .on_press_tx(|s: &mut AppState, _| {
+            .on_press(|s: &mut AppState| {
                 s.shell_ui.selected_workflow_run_id = None;
             })
             .build(k)]));

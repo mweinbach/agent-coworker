@@ -810,7 +810,7 @@ pub fn build_menu_bar_strip(
             // A toolbar button: clear at rest, the pressed wash while its menu is open.
             .fill(crate::views::base::ghost_trigger_fill(t, open))
             .hover(if open { t.pressed } else { t.hover })
-            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
                 if s.shell_ui.menu_bar.narrow_menu_open
                     || s.shell_ui.menu_bar.open_menu_idx.is_some()
                 {
@@ -880,7 +880,7 @@ pub fn build_menu_bar_strip(
                     tx.live_only();
                 }
             })
-            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 if s.shell_ui.menu_bar.open_menu_idx == Some(idx) {
                     dismiss_menu_bar(s, tx, true);
                 } else {
@@ -984,7 +984,7 @@ fn build_menu_entry_row(
                     .on_hover(move |s: &mut AppState| {
                         s.shell_ui.menu_bar.active_item_idx = Some(entry_idx);
                     })
-                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         execute_menu_item(s, tx, command_id);
                     });
             }
@@ -1012,7 +1012,7 @@ fn top_item_bridges(s: &AppState, menus_len: usize, hover_to_switch: bool) -> Ve
             .a11y_hidden()
             .cursor(Cursor::Pointer)
             .keeps_text_selection()
-            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 if s.shell_ui.menu_bar.open_menu_idx == Some(idx) {
                     dismiss_menu_bar(s, tx, true);
                 } else {
@@ -1073,7 +1073,7 @@ pub fn push_menu_bar_overlay(
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .a11y_hidden()
                 .keeps_text_selection()
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
                     dismiss_menu_bar(s, tx, false);
                     if tx.focused().is_some_and(|k| k.starts_with("menu-bar-")) {
                         tx.blur();

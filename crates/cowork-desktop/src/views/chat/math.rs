@@ -2073,7 +2073,7 @@ where
                         .hover(t.hover)
                         .border(1.0, t.border)
                         .cursor(Cursor::Pointer)
-                        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             handler(s, url_owned.clone(), tx);
                         })
                         .child(
@@ -2095,7 +2095,7 @@ where
                         .color(t.accent)
                         .spans(vec![sp])
                         .cursor(Cursor::Pointer)
-                        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             handler(s, url_owned.clone(), tx);
                         })
                 };

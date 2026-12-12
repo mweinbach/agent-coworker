@@ -475,7 +475,7 @@ pub fn file_attachment_card(
     k: &Kit,
     t: &ThemeTokens,
     info: &AttachmentDisplayInfo,
-    key: impl Into<String>,
+    key: impl rune::IntoMemoKey,
     trailing: Option<El>,
     external_cache: Option<&ImageCache>,
 ) -> El {
@@ -490,7 +490,7 @@ pub(super) fn file_attachment_card_for_part(
     t: &ThemeTokens,
     part: &TurnAttachmentInputPart,
     preview_data_url: Option<&str>,
-    key: impl Into<String>,
+    key: impl rune::IntoMemoKey,
     trailing: Option<El>,
     external_cache: Option<&ImageCache>,
 ) -> El {
@@ -518,7 +518,7 @@ fn render_attachment_card(
     t: &ThemeTokens,
     info: &AttachmentDisplayInfo,
     preview: Option<Image>,
-    key: impl Into<String>,
+    key: impl rune::IntoMemoKey,
     trailing: Option<El>,
 ) -> El {
     let spreadsheet = info.category == AttachmentCategory::Spreadsheet;

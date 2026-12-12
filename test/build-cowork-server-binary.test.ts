@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { buildServerBinary } from "../scripts/build_cowork_server_binary";
 import { buildWorkspaceDevBinaryArgs } from "../scripts/workspaceRustBinary";
+import { hostArch, hostPlatform } from "../src/platform/host";
 import { scratchRoots } from "../src/platform/scratchRoots";
 
 describe("standalone server bundles", () => {
@@ -169,7 +170,10 @@ describe("standalone server bundles", () => {
           rustTarget,
           "--message-format=json-render-diagnostics",
         ]);
-        expect(commands).toContainEqual(["rustup", "target", "add", rustTarget]);
+        const crossCompile = hostPlatform() !== "win32" || hostArch() !== arch;
+        expect(commands.filter(([bin]) => bin === "rustup")).toEqual(
+          crossCompile ? [["rustup", "target", "add", rustTarget]] : [],
+        );
       } finally {
         await fs.rm(root, { recursive: true, force: true });
       }

@@ -172,9 +172,10 @@ async function writeMockServerExecutable(tempRoot: string): Promise<{
   await fsp.writeFile(scriptPath, scriptBody, { mode: 0o755 });
 
   if (hostPlatform() === "win32") {
-    const cmdPath = path.join(tempRoot, "mock-cowork-server.cmd");
-    await fsp.writeFile(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
-    return { binPath: cmdPath, pidFile, stdinExitMarker };
+    // Spawn the server itself: a cmd.exe wrapper would receive the shutdown signal instead.
+    const binPath = path.join(tempRoot, "mock-cowork-server.exe");
+    await Bun.build({ entrypoints: [scriptPath], compile: { outfile: binPath } });
+    return { binPath, pidFile, stdinExitMarker };
   }
 
   return { binPath: scriptPath, pidFile, stdinExitMarker };
@@ -273,7 +274,7 @@ describe("scripts/setup_cowork_runtime.ts", () => {
       spawnedChildPids.add(childPid);
     }
 
-    expect(outcome.exitCode).toBe(0);
+    expect(outcome.exitCode, outcome.stderr).toBe(0);
     const parsed = jsonRpcRuntimeResultSchemas["cowork/runtime/diagnostics/read"].parse(
       JSON.parse(outcome.stdout),
     );
@@ -370,7 +371,7 @@ describe("scripts/setup_cowork_runtime.ts", () => {
       spawnedChildPids.add(childPid);
     }
 
-    expect(outcome.exitCode).toBe(0);
+    expect(outcome.exitCode, outcome.stderr).toBe(0);
     expect(isPidAlive(childPid)).toBe(false);
   });
 });

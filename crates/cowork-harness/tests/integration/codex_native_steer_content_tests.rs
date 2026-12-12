@@ -95,7 +95,7 @@ fn native_steer_replies_cannot_reorder_projected_user_messages() {
 async fn native_codex_steer_forwards_skill_reference_context_and_images() {
     let base = std::env::temp_dir().join(format!("cowork-codex-steer-{}", Uuid::new_v4()));
     std::fs::create_dir_all(base.join("home/.cowork")).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = cowork_config::canonicalize_sync(&base);
     let script = base.join("mock_codex_steer.mjs");
     std::fs::write(&script, STEER_MOCK).unwrap();
     let log_path = base.join("steer.log");

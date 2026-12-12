@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 struct Fixture {
     _tmp: tempfile::TempDir,
     ws: PathBuf,
+    #[cfg(unix)]
     outside: PathBuf,
     ctx: ToolExecutionContext,
 }
@@ -27,6 +28,7 @@ fn fixture(git_repo: bool) -> Fixture {
     }
     let home = fs::canonicalize(home).unwrap();
     let ws = fs::canonicalize(ws).unwrap();
+    #[cfg(unix)]
     let outside = fs::canonicalize(outside).unwrap();
     if git_repo {
         fs::create_dir_all(ws.join(".git")).unwrap();
@@ -54,6 +56,7 @@ fn fixture(git_repo: bool) -> Fixture {
     Fixture {
         _tmp: tmp,
         ws,
+        #[cfg(unix)]
         outside,
         ctx,
     }
@@ -64,7 +67,14 @@ async fn run(ctx: &ToolExecutionContext, tool: &str, args: Value) -> Result<Stri
     tools[tool]
         .execute(serde_json::from_value(args).unwrap(), ctx)
         .await
-        .map(|out| out.as_text().unwrap())
+        .map(|out| {
+            let text = out.as_text().unwrap();
+            if cfg!(windows) && tool == "grep" {
+                text.replace('\\', "/")
+            } else {
+                text
+            }
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -134,7 +144,9 @@ async fn glob_paths_are_relative_to_cwd_and_absolute_patterns_split_like_ts() {
         .unwrap();
     assert_eq!(out, "b.ts");
 
-    let abs = format!("{}/src/*.ts", fx.ws.display());
+    let abs = cowork_config::canonicalize_sync(&fx.ws)
+        .join("src")
+        .join("*.ts");
     let out = run(&fx.ctx, "glob", json!({ "pattern": abs }))
         .await
         .unwrap();
@@ -220,7 +232,7 @@ async fn glob_max_results_defaults_to_2000_and_keeps_the_newest() {
 #[tokio::test]
 async fn grep_skips_hidden_and_gitignored_by_default_with_absolute_paths() {
     let fx = fixture(true);
-    let ws = fx.ws.display().to_string();
+    let ws = fx.ws.display().to_string().replace('\\', "/");
     let out = run(&fx.ctx, "grep", json!({ "pattern": "needle" }))
         .await
         .unwrap();
@@ -239,7 +251,7 @@ async fn grep_skips_hidden_and_gitignored_by_default_with_absolute_paths() {
 #[tokio::test]
 async fn grep_file_glob_is_an_rg_override() {
     let fx = fixture(true);
-    let ws = fx.ws.display().to_string();
+    let ws = fx.ws.display().to_string().replace('\\', "/");
 
     // `*.ts` matches files by basename: a hidden `.ts` file in a searched directory is included
     // (overrides beat the hidden rule), but hidden / ignored directories are not entered.
@@ -350,7 +362,7 @@ async fn grep_single_file_context_up_to_50_and_no_match_cap() {
     assert!(err.contains("Invalid tool arguments"), "{err}");
 
     // Context across files: rg separates the groups of different files with `--`.
-    let ws = fx.ws.display().to_string();
+    let ws = fx.ws.display().to_string().replace('\\', "/");
     let out = run(
         &fx.ctx,
         "grep",

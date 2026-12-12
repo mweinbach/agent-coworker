@@ -43,11 +43,13 @@ impl IsolatedServerEnv {
         std::fs::create_dir_all(&userdata_dir).unwrap();
         std::fs::create_dir_all(&workspace_dir).unwrap();
 
-        let home_dir = std::fs::canonicalize(&home_dir).unwrap();
-        let userdata_dir = std::fs::canonicalize(&userdata_dir).unwrap();
-        let workspace_dir = std::fs::canonicalize(&workspace_dir).unwrap();
+        let home_dir = cowork_config::canonicalize_sync(&home_dir);
+        let userdata_dir = cowork_config::canonicalize_sync(&userdata_dir);
+        let workspace_dir = cowork_config::canonicalize_sync(&workspace_dir);
 
         let mut env = HashMap::new();
+        #[cfg(windows)]
+        env.insert("SystemRoot".into(), std::env::var("SystemRoot").unwrap());
         env.insert("HOME".into(), home_dir.to_string_lossy().into_owned());
         env.insert(
             "COWORK_HOME_OVERRIDE".into(),
@@ -277,6 +279,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
 
     let outside_file = iso.base_dir.join("outside-secret.txt");
     std::fs::write(&outside_file, "top secret").unwrap();
+    #[cfg(unix)]
     let escape_link = iso.workspace_dir.join("escape-link.txt");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();

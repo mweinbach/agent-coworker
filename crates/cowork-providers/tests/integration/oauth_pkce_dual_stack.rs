@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -191,6 +192,7 @@ async fn binds_dual_stack_ipv4_and_ipv6_loopback_verifies_pkce_s256_state_and_re
         .unwrap();
     assert_eq!(saved.access_token, "acc-tok-initial");
     assert_eq!(saved.refresh_token.as_deref(), Some("ref-tok-initial"));
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&creds_file).unwrap().permissions().mode() & 0o777,
         0o600

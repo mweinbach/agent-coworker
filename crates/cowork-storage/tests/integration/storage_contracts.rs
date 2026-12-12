@@ -14,7 +14,7 @@ use cowork_storage::{
     SessionDbOptions, SessionDbWriteCoordinator, SessionDbWriteCoordinatorOptions, SessionKind,
     SessionPersistenceStatus, SessionTitleSource, TaskThreadInput, ThreadJournal,
     ThreadJournalEventInput, WorkItemInput, file_lock_root_for_cowork_home, lock_database_path_for,
-    with_file_lock, with_file_lock_sync,
+    with_file_lock_sync,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -856,7 +856,7 @@ async fn write_coordinator_stale_pid_recovery_and_sqlite_with_file_lock_multi_pr
     {
         let alias = iso.root.join("alias-store.json");
         symlink(&target_file, &alias).unwrap();
-        with_file_lock(
+        cowork_storage::with_file_lock(
             &alias,
             || async { Ok::<_, cowork_config::ConfigError>(()) },
             FileLockOptions {
@@ -1878,6 +1878,7 @@ async fn startup_reconciliation_bumps_seq_records_event_reconciles_tasks_and_res
         .await
         .unwrap();
 
+    assert_eq!(report.tasks_reconciled, 1);
     #[cfg(unix)]
     {
         assert_eq!(report.sessions_reconciled, 1);

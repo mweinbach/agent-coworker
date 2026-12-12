@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -49,9 +50,9 @@ impl IsolatedEnv {
         std::fs::create_dir_all(&userdata_dir).unwrap();
         std::fs::create_dir_all(&workspace_dir).unwrap();
 
-        let home_dir = std::fs::canonicalize(&home_dir).unwrap();
-        let userdata_dir = std::fs::canonicalize(&userdata_dir).unwrap();
-        let workspace_dir = std::fs::canonicalize(&workspace_dir).unwrap();
+        let home_dir = cowork_config::canonicalize_sync(&home_dir);
+        let userdata_dir = cowork_config::canonicalize_sync(&userdata_dir);
+        let workspace_dir = cowork_config::canonicalize_sync(&workspace_dir);
 
         let mut env = HashMap::new();
         env.insert("HOME".into(), home_dir.to_string_lossy().into_owned());
@@ -398,25 +399,17 @@ rl.on("line", (line) => {{
     )
     .unwrap();
 
-    let node_bin = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|p| p.join("node"))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("/usr/local/bin/node"));
-    let wrapper_path = iso.base_dir.join("mock-codex");
-    std::fs::write(
-        &wrapper_path,
-        format!(
-            "#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n",
-            node_bin.display(),
-            script_path.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(format!("node{}", std::env::consts::EXE_SUFFIX)))
+        .find(|path| path.is_file())
+        .expect("node executable on PATH");
     iso.env.insert(
         "COWORK_CODEX_APP_SERVER_BIN".into(),
-        wrapper_path.to_string_lossy().into_owned(),
+        node.display().to_string(),
+    );
+    iso.env.insert(
+        "COWORK_CODEX_APP_SERVER_ARGS".into(),
+        json!([script_path]).to_string(),
     );
     iso.env
         .insert("COWORK_TEST_MARKER".into(), "isolated-runtime-env".into());
@@ -506,6 +499,7 @@ async fn serves_all_17_provider_rpc_routes_and_3_openai_native_connector_routes(
 
     let conn_file = iso.home_dir.join(".cowork/auth/connections.json");
     assert!(conn_file.is_file());
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&conn_file).unwrap().permissions().mode() & 0o777,
         0o600
@@ -1066,9 +1060,11 @@ async fn rejects_unreachable_lmstudio_on_turn_start_and_streams_mock_tool_call_t
 
     // Part A: Unreachable LM Studio loopback port returns -32600 with data.reason == "lmstudio_unreachable"
     {
-        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_port = closed_listener.local_addr().unwrap().port();
-        drop(closed_listener);
+        // Reserve the port without listening: a parallel server must not be able to
+        // take it between choosing the address and the turn's reachability check.
+        let closed_socket = tokio::net::TcpSocket::new_v4().unwrap();
+        closed_socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let closed_port = closed_socket.local_addr().unwrap().port();
 
         let mut iso = IsolatedEnv::new();
         let unreachable_url = format!("http://127.0.0.1:{closed_port}");
@@ -1104,7 +1100,7 @@ async fn rejects_unreachable_lmstudio_on_turn_start_and_streams_mock_tool_call_t
             }),
         )
         .await;
-        assert_eq!(dead_turn["error"]["code"], -32600);
+        assert_eq!(dead_turn["error"]["code"], -32600, "{dead_turn}");
         assert_eq!(dead_turn["error"]["data"]["reason"], "lmstudio_unreachable");
         assert_eq!(dead_turn["error"]["data"]["baseUrl"], unreachable_url);
         server.shutdown().await;
@@ -1673,7 +1669,9 @@ async fn codex_cli_oauth_connectors_and_live_catalog_operate_end_to_end_via_app_
     let cwd = iso.workspace_dir.to_string_lossy().into_owned();
     let expected_codex_home = iso
         .home_dir
-        .join(".cowork/auth/codex-cli")
+        .join(".cowork")
+        .join("auth")
+        .join("codex-cli")
         .to_string_lossy()
         .into_owned();
 
@@ -2220,19 +2218,21 @@ async fn codex_app_server_update_runs_managed_installer_and_fails_closed_on_chec
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_base = format!("http://{}", listener.local_addr().unwrap());
     let version = cowork_providers::codex_app_server::CODEX_APP_SERVER_MANAGED_VERSION;
-    let release_assets: Vec<Value> = ["codex-app-server", "codex-code-mode-host"]
-        .iter()
-        .map(|basename| {
-            let triple = match (std::env::consts::OS, std::env::consts::ARCH) {
-                ("macos", "aarch64") => "aarch64-apple-darwin",
-                ("macos", _) => "x86_64-apple-darwin",
-                ("linux", "aarch64") => "aarch64-unknown-linux-musl",
-                _ => "x86_64-unknown-linux-musl",
-            };
-            let name = format!("{basename}-{triple}.tar.gz");
-            json!({ "name": name, "browser_download_url": format!("{mock_base}/download/{name}") })
-        })
-        .collect();
+    let target = cowork_providers::codex_app_server::CodexRuntimeTarget::host().unwrap();
+    let release_assets: Vec<Value> = [
+        "codex-app-server",
+        "codex-code-mode-host",
+        #[cfg(windows)]
+        "codex-command-runner",
+        #[cfg(windows)]
+        "codex-windows-sandbox-setup",
+    ]
+    .iter()
+    .map(|basename| {
+        let name = target.asset_name(basename).unwrap();
+        json!({ "name": name, "browser_download_url": format!("{mock_base}/download/{name}") })
+    })
+    .collect();
     let app = Router::new()
         .route(
             &format!("/repos/openai/codex/releases/tags/rust-v{version}"),
@@ -2372,7 +2372,10 @@ async fn lmstudio_local_status_and_start_suppress_saved_key_for_client_override_
     iso.env
         .insert("LM_STUDIO_BASE_URL".into(), configured_url.clone());
     // Also place a fake `lms` binary in `~/.lmstudio/bin/lms` so `local/start` probes the URL.
-    let lms_bin = iso.home_dir.join(".lmstudio/bin/lms");
+    let lms_bin = iso
+        .home_dir
+        .join(".lmstudio/bin")
+        .join(format!("lms{}", std::env::consts::EXE_SUFFIX));
     std::fs::create_dir_all(lms_bin.parent().unwrap()).unwrap();
     std::fs::write(&lms_bin, "#!/bin/sh\nexit 0\n").unwrap();
 

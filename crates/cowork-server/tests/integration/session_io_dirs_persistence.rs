@@ -40,7 +40,7 @@ impl Env {
             .prefix("cowork-session-io-dirs-")
             .tempdir()
             .unwrap();
-        let base = fs::canonicalize(root.path()).unwrap();
+        let base = cowork_config::canonicalize_sync(root.path());
         let home = base.join("home");
         let workspace = base.join("workspace");
         fs::create_dir_all(&home).unwrap();
@@ -144,7 +144,7 @@ impl Env {
             .unwrap()
             .iter()
             .filter(|m| m["role"] == "system")
-            .map(|m| m["content"].to_string())
+            .map(|m| m["content"].as_str().expect("system prompt text"))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -355,9 +355,7 @@ async fn stored_io_dirs_outside_the_workspace_are_ignored_but_kept() {
     server.shutdown().await;
 
     // A row whose stored uploads dir escapes the workspace (e.g. written by an older build).
-    let outside = fs::canonicalize(env.root.path())
-        .unwrap()
-        .join("outside-uploads");
+    let outside = cowork_config::canonicalize_sync(env.root.path()).join("outside-uploads");
     let outside_str = outside.to_string_lossy().into_owned();
     env.db()
         .execute(

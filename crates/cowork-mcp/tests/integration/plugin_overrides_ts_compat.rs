@@ -316,7 +316,7 @@ fn plugin_manifest_preserves_multiple_skills_directories() {
     let (plugins, warnings) = discover_installed_plugin_roots(&fx.cfg);
     assert!(warnings.is_empty(), "{warnings:?}");
     let plugin = plugins.iter().find(|p| p.id == "multi-skill").unwrap();
-    let root = fs::canonicalize(&plugin_root).unwrap();
+    let root = cowork_config::canonicalize_sync(&plugin_root);
     assert_eq!(
         plugin.skills_dirs,
         vec![root.join("skills-a"), root.join("skills-b")]
@@ -353,7 +353,7 @@ fn plugin_manifest_skills_paths_follow_ts_validation() {
     write_plugin("bad-type", Some(json!(42)));
 
     let (plugins, warnings) = discover_installed_plugin_roots(&fx.cfg);
-    let root_of = |name: &str| fs::canonicalize(plugins_dir.join(name)).unwrap();
+    let root_of = |name: &str| cowork_config::canonicalize_sync(&plugins_dir.join(name));
     let dirs_of = |name: &str| {
         plugins
             .iter()

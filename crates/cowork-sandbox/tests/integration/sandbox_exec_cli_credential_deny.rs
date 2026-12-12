@@ -11,7 +11,8 @@ use cowork_sandbox::cli::default_credential_read_denied_roots;
 fn default_credential_deny_set_covers_cowork_auth_pairing_and_cloud_stores() {
     let tmp = tempfile::tempdir().unwrap();
     let home = canonicalize_sync(&tmp.path().join("home"));
-    let cwd = canonicalize_sync(&tmp.path().join("work"));
+    // Keep the project inside the fixture home so host ancestors cannot add deny roots.
+    let cwd = home.join("work");
     let env = HashMap::from([("HOME".to_owned(), home.to_string_lossy().into_owned())]);
 
     let roots = default_credential_read_denied_roots(&env, "linux", &cwd);

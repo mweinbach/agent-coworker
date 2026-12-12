@@ -5,6 +5,7 @@
 //! user, and scoped file grants are checked against `grantRoot`. They are also gated by the
 //! task-mutation lock (TS `assertCanMutate`) before asking and again after acceptance.
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,15 +14,20 @@ use std::time::Duration;
 
 use cowork_config::{ProviderName, SandboxConfig, SandboxMode};
 use cowork_harness::{HarnessEventSink, InteractionManager, TurnStepRunner};
+#[cfg(unix)]
 use cowork_inference::{
     CanonicalMessage, ContentBlock, MessageRole, ProviderOpaqueMeta, RequestPolicy, StepBudget,
 };
 use cowork_providers::codex_app_server::DynamicToolHandler;
+#[cfg(unix)]
 use cowork_providers::{ClaudeSdkTransport, ProviderStepRequest, ProviderTransport};
 use cowork_sandbox::{ResolveSandboxPolicyInput, resolve_sandbox_policy};
 use cowork_tools::{ToolExecutionContext, ToolMap};
 use parking_lot::Mutex;
-use serde_json::{Map, Value, json};
+#[cfg(unix)]
+use serde_json::Map;
+use serde_json::{Value, json};
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
 const COMMAND: &str = "item/commandExecution/requestApproval";
@@ -570,7 +576,7 @@ async fn claude_native_read_and_search_tools_enforce_path_confinement_even_under
             std::os::unix::fs::symlink(&outside, h.ws.join("src/escape_link.txt")).unwrap();
         }
 
-        let mut blocked = vec![
+        let blocked = [
             claude_tool("Read", json!({ "file_path": "/etc/passwd" })),
             claude_tool("Read", json!({ "file_path": outside.to_string_lossy() })),
             claude_tool("Read", json!({ "file_path": "~/.ssh/id_rsa" })),
@@ -599,14 +605,12 @@ async fn claude_native_read_and_search_tools_enforce_path_confinement_even_under
                 "input": { "file_path": h.path("src/ok.rs") },
                 "blocked_path": outside.to_string_lossy(),
             }),
-        ];
-        #[cfg(unix)]
-        {
-            blocked.push(claude_tool(
+            #[cfg(unix)]
+            claude_tool(
                 "Read",
                 json!({ "file_path": h.path("src/escape_link.txt") }),
-            ));
-        }
+            ),
+        ];
 
         for params in blocked {
             assert!(
@@ -1117,7 +1121,7 @@ async fn claude_native_recursive_searches_block_protected_credential_ancestors()
             std::os::unix::fs::symlink(h.ws.join(".cowork"), h.ws.join("cfg_link")).unwrap();
         }
 
-        let mut blocked = vec![
+        let blocked = [
             claude_tool(
                 "Grep",
                 json!({ "path": h.path(".cowork"), "pattern": "token" }),
@@ -1127,14 +1131,12 @@ async fn claude_native_recursive_searches_block_protected_credential_ancestors()
             claude_tool("Grep", json!({ "path": h.path(""), "pattern": "token" })),
             claude_tool("Grep", json!({ "pattern": "token" })),
             claude_tool("Glob", json!({ "pattern": "**/*.json" })),
-        ];
-        #[cfg(unix)]
-        {
-            blocked.push(claude_tool(
+            #[cfg(unix)]
+            claude_tool(
                 "Grep",
                 json!({ "path": h.path("cfg_link"), "pattern": "token" }),
-            ));
-        }
+            ),
+        ];
 
         for params in blocked {
             assert!(

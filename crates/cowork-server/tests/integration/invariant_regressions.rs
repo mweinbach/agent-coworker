@@ -9,6 +9,7 @@ use cowork_protocol::{
     JsonRpcLiteNotification, JsonRpcLiteOutbound, WEBSOCKET_SUBPROTOCOL, error_codes,
 };
 use cowork_server::desktop_state_normalize::normalize_state;
+#[cfg(unix)]
 use cowork_server::http_fs::handle_fs_list;
 use cowork_server::security::{SecurityGateDecision, evaluate_security_gate};
 use cowork_server::transport::parse_http_jsonrpc_payload;
@@ -674,10 +675,14 @@ async fn srv21_and_srv23_http_rpc_envelope_and_route_body_limits() {
     let base_http = server.ws_url().replacen("ws://", "http://", 1);
     let base_http = base_http.trim_end_matches("/ws");
     let url = format!("{base_http}/cowork/desktop/transcripts/batch");
-    let oversized = vec![b'x'; 300 * 1024];
+    // Require rejection on the declared length, before any bytes are uploaded.
+    // Sending the full body races the early 413 with a connection reset on Windows.
+    let oversized = futures_util::stream::pending::<std::io::Result<Vec<u8>>>();
     let resp = reqwest::Client::new()
         .post(&url)
-        .body(oversized)
+        .header(header::CONTENT_LENGTH, 300 * 1024)
+        .timeout(Duration::from_secs(5))
+        .body(reqwest::Body::wrap_stream(oversized))
         .send()
         .await
         .unwrap();

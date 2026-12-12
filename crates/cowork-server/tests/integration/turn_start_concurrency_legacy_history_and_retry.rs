@@ -45,7 +45,7 @@ impl Env {
             .prefix("cowork-turn-regress-")
             .tempdir()
             .unwrap();
-        let base = fs::canonicalize(root.path()).unwrap();
+        let base = cowork_config::canonicalize_sync(root.path());
         let home = base.join("home");
         let workspace = base.join("workspace");
         fs::create_dir_all(&home).unwrap();
@@ -662,7 +662,7 @@ async fn steer_png_into_running_turn(env: &Env, model: &str) -> (String, String)
     // The steer lands at the first step boundary: before step 1 if it arrived before the first
     // request, otherwise before step 2 of the same turn.
     assert!(!bodies.is_empty() && bodies.len() <= 2, "{}", bodies.len());
-    let last_user = bodies[bodies.len() - 1]["messages"]
+    let last_user = bodies.last().unwrap()["messages"]
         .as_array()
         .unwrap()
         .iter()
@@ -670,10 +670,14 @@ async fn steer_png_into_running_turn(env: &Env, model: &str) -> (String, String)
         .unwrap()
         .to_string();
     assert!(last_user.contains("STEER-TEXT"), "{last_user}");
-    let staged = env.workspace.join("uploads/User Uploads/steer.png");
+    let staged = env
+        .workspace
+        .join("uploads")
+        .join("User Uploads")
+        .join("steer.png");
     assert!(staged.is_file(), "steered attachment must be saved");
     assert!(
-        last_user.contains(&staged.display().to_string()),
+        last_user.contains(serde_json::to_string(&staged).unwrap().trim_matches('"')),
         "the saved path is noted for the model: {last_user}"
     );
     (last_user, png)

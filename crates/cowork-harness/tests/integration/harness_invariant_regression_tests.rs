@@ -3,7 +3,9 @@
 //! `HAR-17`, `HAR-18`, `HAR-19`, `HAR-20`, `HAR-21`, `HAR-23`, `HAR-24`, `HAR-25`,
 //! `HAR-27`, `XCORE-01`, `XEDGE-02`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(unix)]
+use std::collections::BTreeMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,18 +20,25 @@ use cowork_harness::agents::{
     ChildTurnResult,
 };
 use cowork_harness::extensions::remote_source::{fetch_github_raw_text, parse_extension_source};
+#[cfg(unix)]
 use cowork_harness::extensions::source_hash::copy_dir_confined;
 use cowork_harness::extensions::{ExtensionManager, MarketplaceSourceInput};
 use cowork_harness::{
-    HarnessEventSink, InteractionManager, PromptTemplateContext, SteerCoordinator,
-    SystemPromptBuildOptions, TurnIdempotencyLedger, TurnRunConfig, TurnStepRunner,
-    build_layered_system_prompt, collect_project_instructions, materialize_turn_attachments,
+    HarnessEventSink, InteractionManager, SteerCoordinator, TurnIdempotencyLedger, TurnRunConfig,
+    TurnStepRunner,
+};
+#[cfg(unix)]
+use cowork_harness::{
+    PromptTemplateContext, SystemPromptBuildOptions, build_layered_system_prompt,
+    collect_project_instructions, materialize_turn_attachments,
 };
 use cowork_inference::{
     CanonicalMessage, ContentBlock, MessageRole, ProviderOpaqueMeta, ProviderTransportError,
     SessionCostTracker, StepBudget, StopReason, StreamEvent, TurnUsage,
 };
-use cowork_protocol::{ExtractedTurnInput, TurnAttachmentInputPart, TurnToolsMode, error_codes};
+#[cfg(unix)]
+use cowork_protocol::{ExtractedTurnInput, TurnAttachmentInputPart};
+use cowork_protocol::{TurnToolsMode, error_codes};
 use cowork_providers::codex_app_server::DynamicToolHandler;
 use cowork_providers::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
@@ -37,6 +46,7 @@ use cowork_providers::{
 use cowork_sandbox::{ResolveSandboxPolicyInput, resolve_sandbox_policy};
 use cowork_storage::{SessionDb, SessionDbOptions};
 use cowork_tools::{ApprovalDecisionRequest, ApprovalHandler, ToolExecutionContext, ToolMap};
+#[cfg(unix)]
 use data_encoding::BASE64;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -187,6 +188,7 @@ async fn discovers_live_models_caches_with_24h_ttl_and_falls_back_when_offline()
 
     let cache_path = model_discovery_cache_path(&paths, ProviderName::Baseten, None);
     assert!(cache_path.is_file());
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -455,26 +457,17 @@ rl.on("line", (line) => {{
     )
     .unwrap();
 
-    // Find `node` executable from build/test runner PATH to write a self-contained wrapper script
-    let node_bin = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|p| p.join("node"))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("/usr/local/bin/node"));
-    let wrapper_path = base.join("mock-codex-bin");
-    std::fs::write(
-        &wrapper_path,
-        format!(
-            "#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n",
-            node_bin.display(),
-            script_path.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(format!("node{}", std::env::consts::EXE_SUFFIX)))
+        .find(|path| path.is_file())
+        .expect("node executable on PATH");
     env.insert(
-        "COWORK_CODEX_APP_SERVER_BIN".to_string(),
-        wrapper_path.to_string_lossy().into_owned(),
+        "COWORK_CODEX_APP_SERVER_BIN".into(),
+        node.display().to_string(),
+    );
+    env.insert(
+        "COWORK_CODEX_APP_SERVER_ARGS".into(),
+        json!([script_path]).to_string(),
     );
 
     let mut base_url_overrides = HashMap::new();
@@ -603,6 +596,7 @@ rl.on("line", (line) => {{
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn client_logins_are_detected_refreshed_and_never_imported() {
     use cowork_providers::{build_provider_statuses, read_provider_catalog_snapshot};

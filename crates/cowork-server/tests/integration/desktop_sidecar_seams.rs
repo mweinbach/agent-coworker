@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -35,7 +36,7 @@ impl IsolatedSidecarEnv {
             .prefix(prefix)
             .tempdir()
             .expect("temporary sidecar directory");
-        let base = fs::canonicalize(root.path()).unwrap();
+        let base = cowork_config::canonicalize_sync(root.path());
         let home = base.join("home");
         let workspace = base.join("workspace");
         fs::create_dir_all(&home).unwrap();
@@ -201,7 +202,7 @@ async fn locate_builtin_dir_honors_cowork_builtin_dir_in_packaged_sidecar_mode()
     fs::write(model_dir.join("staged-model.json"), model.to_string()).unwrap();
     iso.env
         .insert("LM_STUDIO_BASE_URL".into(), "http://127.0.0.1:9".into());
-    let canonical_staged = fs::canonicalize(&staged_dist).unwrap();
+    let canonical_staged = cowork_config::canonicalize_sync(&staged_dist);
 
     iso.env.insert(
         "COWORK_BUILTIN_DIR".into(),
@@ -214,7 +215,7 @@ async fn locate_builtin_dir_honors_cowork_builtin_dir_in_packaged_sidecar_mode()
 
     let server = start_server(opts).await.unwrap();
     assert_eq!(
-        fs::canonicalize(&server.runtime().built_in_dir).unwrap(),
+        cowork_config::canonicalize_sync(&server.runtime().built_in_dir),
         canonical_staged,
         "packaged sidecar must resolve built_in_dir from COWORK_BUILTIN_DIR"
     );
@@ -226,6 +227,7 @@ async fn locate_builtin_dir_honors_cowork_builtin_dir_in_packaged_sidecar_mode()
     server.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn codex_cli_oauth_callback_opens_browser_url_and_evicts_pooled_client() {
     let mut iso = IsolatedSidecarEnv::new("cowork-codex-seam-", false);
@@ -491,7 +493,7 @@ async fn session_config_yolo_override_applies_per_thread_without_global_server_y
                         "call_yolo_rm",
                         "bash",
                         &json!({
-                            "command": format!("rm -f '{my}' && printf 'session-yolo-ok' > '{my}'")
+                            "command": if cfg!(windows) { format!("rm '{my}' -Force; Set-Content -LiteralPath '{my}' -NoNewline -Value 'session-yolo-ok'") } else { format!("rm -f '{my}' && printf 'session-yolo-ok' > '{my}'") }
                         }),
                     )
                 } else if !has_tool_result
@@ -501,7 +503,7 @@ async fn session_config_yolo_override_applies_per_thread_without_global_server_y
                         "call_norm_rm",
                         "bash",
                         &json!({
-                            "command": format!("rm -f '{mn}' && printf 'normal-ok' > '{mn}'")
+                            "command": if cfg!(windows) { format!("rm '{mn}' -Force; Set-Content -LiteralPath '{mn}' -NoNewline -Value 'normal-ok'") } else { format!("rm -f '{mn}' && printf 'normal-ok' > '{mn}'") }
                         }),
                     )
                 } else {

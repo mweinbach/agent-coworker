@@ -1,10 +1,16 @@
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::Duration;
 
 use cowork_config::canonicalize_sync;
+#[cfg(unix)]
 use cowork_env::{
     RuntimeInstallOptions, SofficeRunner, SofficeRunnerConfig, TrustedKeyRing,
     build_signed_v1_zip_fixture, install_v1_zip_runtime, resolve_host_asset,
@@ -21,12 +27,16 @@ use cowork_harness::ooxml::{
     open_bounded_zip, patch_spreadsheet_batch, read_spreadsheet_file_version,
     read_spreadsheet_workbook_snapshot, read_zip_bytes, validate_zip_entry_name,
 };
+#[cfg(unix)]
 use cowork_harness::presentation::{
     PresentationPreviewRequest, PresentationPreviewResult, preview_presentation_file,
 };
 use cowork_harness::tasks::{ArtifactBlobInput, ArtifactComparisonService, ArtifactPreviewService};
+#[cfg(unix)]
 use cowork_sandbox::SandboxManager;
+#[cfg(unix)]
 use data_encoding::BASE64;
+#[cfg(unix)]
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use tempfile::TempDir;
@@ -1005,6 +1015,7 @@ async fn canvas_save_as_conflict_never_hashes_symlinked_outside_target() {
     }
 }
 
+#[cfg(unix)]
 fn write_executable(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -1015,6 +1026,7 @@ fn write_executable(path: &Path, body: &str) {
     std::fs::set_permissions(path, perms).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn presentation_preview_renders_via_sandboxed_soffice_and_falls_back_to_svg_text() {
     let (_guard, root) = canonical_temp_dir("cowork-pres-");

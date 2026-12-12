@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -36,7 +37,7 @@ fn spawns_isolated_codex_home_strips_codex_env_and_leaves_foreign_codex_home_unt
     let base = test_temp_base().join(format!("cowork-codex-iso-{}", Uuid::new_v4()));
     std::fs::create_dir_all(base.join(".cowork")).unwrap();
     std::fs::create_dir_all(base.join(".codex")).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = cowork_config::canonicalize_sync(&base);
 
     // Plant a foreign ~/.codex marker that MUST NEVER be read or touched
     std::fs::write(base.join(".codex/auth.json"), "{\"foreign\":true}").unwrap();
@@ -66,6 +67,7 @@ fn spawns_isolated_codex_home_strips_codex_env_and_leaves_foreign_codex_home_unt
         spawn_env.get("CODEX_HOME").map(String::as_str),
         Some(codex_home.to_str().unwrap())
     );
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&codex_home).unwrap().permissions().mode() & 0o777,
         0o700
@@ -204,7 +206,7 @@ async fn streams_turn_bridges_dynamic_tool_calls_forwards_live_steer_and_reads_c
     let base = test_temp_base().join(format!("cowork-codex-rpc-{}", Uuid::new_v4()));
     std::fs::create_dir_all(base.join("workspace")).unwrap();
     std::fs::create_dir_all(base.join("home/.cowork")).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = cowork_config::canonicalize_sync(&base);
     let cowork_home = base.join("home/.cowork");
     let codex_home = resolve_codex_home(&cowork_home);
 
@@ -570,7 +572,7 @@ impl CodexOutcomeFixture {
         let base = std::env::temp_dir().join(format!("cowork-codex-outcome-{}", Uuid::new_v4()));
         std::fs::create_dir_all(base.join("workspace")).unwrap();
         std::fs::create_dir_all(base.join("home/.cowork")).unwrap();
-        let base = std::fs::canonicalize(&base).unwrap();
+        let base = cowork_config::canonicalize_sync(&base);
         let script = base.join("mock_codex_outcome.mjs");
         std::fs::write(&script, CODEX_OUTCOME_MOCK).unwrap();
         Self { base, script }

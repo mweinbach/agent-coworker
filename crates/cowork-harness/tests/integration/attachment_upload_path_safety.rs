@@ -4,6 +4,7 @@
 use std::fs;
 
 use cowork_config::ProviderName;
+#[cfg(unix)]
 use cowork_harness::attachments::create_new_file_no_follow;
 use cowork_harness::materialize_turn_attachments;
 use cowork_protocol::TurnInput;

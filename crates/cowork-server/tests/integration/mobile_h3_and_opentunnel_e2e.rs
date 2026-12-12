@@ -74,9 +74,9 @@ impl IsolatedMobileTestEnv {
         std::fs::create_dir_all(&userdata_dir).unwrap();
         std::fs::create_dir_all(&workspace_dir).unwrap();
 
-        let home_dir = std::fs::canonicalize(&home_dir).unwrap();
-        let userdata_dir = std::fs::canonicalize(&userdata_dir).unwrap();
-        let workspace_dir = std::fs::canonicalize(&workspace_dir).unwrap();
+        let home_dir = cowork_config::canonicalize_sync(&home_dir);
+        let userdata_dir = cowork_config::canonicalize_sync(&userdata_dir);
+        let workspace_dir = cowork_config::canonicalize_sync(&workspace_dir);
 
         let mut env = HashMap::new();
         env.insert("HOME".into(), home_dir.to_string_lossy().into_owned());

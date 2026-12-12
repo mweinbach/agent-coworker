@@ -1445,6 +1445,9 @@ rl.on("line", (line) => {
       const id = "t" + (Object.keys(tasks).length + 1);
       tasks[id] = { pid: process.pid, target: msg.params.arguments.target, started: Date.now() };
       fs.writeFileSync(stateFile, JSON.stringify(tasks));
+      // As in RESUMABLE_SERVER, the first process exits with the simulated crash.
+      // Otherwise the abandoned call keeps its Windows stdio reader blocked forever.
+      if (id === "t1") setTimeout(() => process.exit(0), 2000);
       return send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "task", ...status(id, "working") } });
     }
     case "tasks/get": {

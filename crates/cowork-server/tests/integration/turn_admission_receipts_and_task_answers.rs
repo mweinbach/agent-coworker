@@ -51,7 +51,7 @@ impl Iso {
             .prefix(prefix)
             .tempdir_in(std::env::temp_dir())
             .unwrap();
-        let base = fs::canonicalize(root.path()).unwrap();
+        let base = cowork_config::canonicalize_sync(root.path());
         let home = base.join("home");
         let workspace = base.join("workspace");
         fs::create_dir_all(&home).unwrap();

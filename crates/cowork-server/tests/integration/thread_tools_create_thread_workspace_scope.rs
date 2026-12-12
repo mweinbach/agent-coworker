@@ -39,7 +39,7 @@ impl Iso {
             .prefix(prefix)
             .tempdir_in(std::env::temp_dir())
             .unwrap();
-        let base = fs::canonicalize(root.path()).unwrap();
+        let base = cowork_config::canonicalize_sync(root.path());
         let home = base.join("home");
         let workspace = base.join("workspace");
         fs::create_dir_all(&home).unwrap();
@@ -204,8 +204,7 @@ async fn assert_created_in(server: &ServerHandle, cwd: &Path) {
         .unwrap_or_else(|e| panic!("create_thread in {} failed: {e}", cwd.display()));
     assert_eq!(res["queued"], json!(true), "{res}");
     assert_eq!(session_count(server), before + 1, "{res}");
-    let expected = fs::canonicalize(cwd)
-        .unwrap()
+    let expected = cowork_config::canonicalize_sync(cwd)
         .to_string_lossy()
         .into_owned();
     assert!(

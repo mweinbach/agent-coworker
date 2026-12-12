@@ -102,13 +102,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// Serves an app-server + code-mode-host pair whose app-server prints `marker`, returning the
 /// checksum override matching those bytes.
 fn publish_release(state: &Shared, marker: &str) -> HashMap<String, String> {
-    publish_release_with(state, marker, format!("#!/bin/sh\necho {marker}\n"))
+    publish_release_with(
+        state,
+        marker,
+        format!("#!/bin/sh\necho {marker}\n").into_bytes(),
+    )
 }
 
 fn publish_release_with(
     state: &Shared,
     marker: &str,
-    app_server_body: String,
+    app_server_body: Vec<u8>,
 ) -> HashMap<String, String> {
     let target = CodexRuntimeTarget::host().unwrap();
     let mut published = HashMap::new();
@@ -116,14 +120,14 @@ fn publish_release_with(
         ("codex-app-server", app_server_body),
         (
             "codex-code-mode-host",
-            format!("#!/bin/sh\necho host-{marker}\n"),
+            format!("#!/bin/sh\necho host-{marker}\n").into_bytes(),
         ),
     ] {
         let asset = target.asset_name(basename).unwrap();
         let bytes = if asset.ends_with(".tar.gz") {
-            tar_gz_with(&format!("dist/{basename}"), body.as_bytes())
+            tar_gz_with(&format!("dist/{basename}"), &body)
         } else {
-            body.into_bytes()
+            body
         };
         published.insert(asset, bytes);
     }
@@ -144,6 +148,13 @@ fn options(
     opts.github_token = Some("must-not-be-sent-to-a-mock".into());
     opts.expected_checksums = checksums;
     opts
+}
+
+fn code_mode_host_path(server: &Path) -> std::path::PathBuf {
+    server.with_file_name(format!(
+        "codex-code-mode-host{}",
+        std::env::consts::EXE_SUFFIX
+    ))
 }
 
 fn read(path: &Path) -> String {
@@ -168,25 +179,26 @@ async fn fresh_install_makes_managed_runtime_available_with_ts_status_shape() {
     let current = managed_codex_current_path(&cowork_home, &target);
     let versioned =
         managed_codex_executable_path(&cowork_home, CODEX_APP_SERVER_MANAGED_VERSION, &target);
-    let current_str = current.to_string_lossy().into_owned();
+    let command = if cfg!(windows) { &versioned } else { &current };
+    let command_str = command.to_string_lossy().into_owned();
     assert_eq!(
         serde_json::to_value(&status).unwrap(),
         json!({
             "available": true,
             "source": "managed",
-            "command": current_str,
+            "command": command_str,
             "args": [],
             "version": CODEX_APP_SERVER_MANAGED_VERSION,
             "pinnedVersion": CODEX_APP_SERVER_MANAGED_VERSION,
             "pinMatchesCurrent": true,
-            "managedPath": current_str,
+            "managedPath": command_str,
             "message": format!("Installed Cowork-managed Codex runtime {CODEX_APP_SERVER_MANAGED_VERSION}."),
         })
     );
     assert!(read(&versioned).contains("echo v1"));
     assert!(read(&current).contains("echo v1"));
-    assert!(current.with_file_name("codex-code-mode-host").is_file());
-    assert!(versioned.with_file_name("codex-code-mode-host").is_file());
+    assert!(code_mode_host_path(&current).is_file());
+    assert!(code_mode_host_path(&versioned).is_file());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -197,7 +209,7 @@ async fn fresh_install_makes_managed_runtime_available_with_ts_status_shape() {
     let after = resolve_codex_app_server_status(&cowork_home, &HashMap::new());
     assert!(after.available);
     assert_eq!(after.source, "managed");
-    assert_eq!(after.command.as_deref(), Some(current_str.as_str()));
+    assert_eq!(after.command.as_deref(), Some(command_str.as_str()));
     assert_eq!(
         after.version.as_deref(),
         Some(CODEX_APP_SERVER_MANAGED_VERSION)
@@ -233,7 +245,7 @@ async fn force_reinstalls_while_plain_update_keeps_the_verified_install() {
         .expect("forced reinstall");
     assert_eq!(state.lock().downloads.len(), 2);
     assert!(read(&current).contains("echo v2"));
-    assert!(read(&current.with_file_name("codex-code-mode-host")).contains("host-v2"));
+    assert!(read(&code_mode_host_path(&current)).contains("host-v2"));
 }
 
 #[tokio::test]
@@ -258,7 +270,7 @@ async fn checksum_mismatch_fails_closed_without_replacing_existing_install() {
     assert!(err.contains("failed checksum verification"), "{err}");
     assert!(read(&current).contains("echo v1"));
     assert!(read(&versioned).contains("echo v1"));
-    assert!(read(&current.with_file_name("codex-code-mode-host")).contains("host-v1"));
+    assert!(read(&code_mode_host_path(&current)).contains("host-v1"));
     assert!(resolve_codex_app_server_status(&cowork_home, &HashMap::new()).available);
 }
 
@@ -325,6 +337,7 @@ rl.on("line", (line) => {
 });
 "#;
 
+#[cfg(unix)]
 fn node_binary() -> std::path::PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|dir| dir.join("node"))
@@ -405,11 +418,26 @@ async fn first_codex_turn_installs_the_missing_managed_runtime() {
     let script = home.join("app_server.mjs");
     std::fs::write(&script, MINIMAL_APP_SERVER).unwrap();
     let state = start_mock().await;
+    #[cfg(unix)]
     let body = format!(
         "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
         node_binary().display(),
         script.display()
-    );
+    )
+    .into_bytes();
+    #[cfg(windows)]
+    let body = {
+        let binary = home.join("app-server.exe");
+        let status = std::process::Command::new("bun")
+            .args(["build", "--compile"])
+            .arg(&script)
+            .arg("--outfile")
+            .arg(&binary)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(binary).unwrap()
+    };
     let checksums = publish_release_with(&state, "turn", body);
     assert!(!resolve_codex_app_server_status(&cowork_home, &HashMap::new()).available);
 

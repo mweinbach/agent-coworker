@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 /// Whether `pid` is still running. A zombie (`Z`) has already been killed and only awaits
 /// reaping by its (re)parent, which can lag in minimal containers whose PID 1 reaps lazily.
+#[cfg(unix)]
 fn process_running(pid: i32) -> bool {
     if unsafe { libc::kill(pid, 0) } != 0 {
         return false;
@@ -558,12 +559,11 @@ async fn turn_step_runner_drives_multi_step_tools_mid_turn_steer_deferred_search
 }
 
 #[tokio::test]
-async fn turn_interrupt_kills_child_process_tree_and_interactions_emit_receipts_and_resolved() {
-    let (home, ws) = isolated_dirs("interrupt");
+async fn interactions_emit_receipts_and_resolved() {
     let sink = Arc::new(RecordingSink::default());
     let interactions = Arc::new(InteractionManager::new("thread-int", sink.clone()));
 
-    // 1. Test `requestUserInput` empty rejection, `ASK_SKIP_TOKEN`, receipt idempotency, and `-32602` conflict
+    // Test `requestUserInput` empty rejection, `ASK_SKIP_TOKEN`, receipt idempotency, and `-32602` conflict
     let im_ask = Arc::clone(&interactions);
     let ask_fut = tokio::spawn(async move {
         use cowork_tools::ApprovalHandler;
@@ -608,8 +608,14 @@ async fn turn_interrupt_kills_child_process_tree_and_interactions_emit_receipts_
             .iter()
             .any(|(m, p)| m == "serverRequest/resolved" && p["requestId"] == json!(req_id))
     );
+}
 
-    // 2. Test cascading `turn/interrupt` killing child `sleep` process tree & clearing continuation state
+#[cfg(unix)]
+#[tokio::test]
+async fn turn_interrupt_kills_child_process_tree() {
+    let (home, ws) = isolated_dirs("interrupt");
+    let sink = Arc::new(RecordingSink::default());
+    let interactions = Arc::new(InteractionManager::new("thread-int", sink.clone()));
     let pid_file = ws.join("sleep_tree.pid");
     let pid_file_str = pid_file.to_string_lossy().into_owned();
     // A duration unique to this run, so the `sleep` can be found by its command line.
@@ -767,7 +773,12 @@ async fn turn_interrupt_kills_child_process_tree_and_interactions_emit_receipts_
         "child sleep process {child_pids:?} must be killed on turn/interrupt"
     );
 
-    // 3. Title generator & MemoryGenerator
+    let _ = fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[tokio::test]
+async fn title_and_memory_generation_from_transcript() {
+    let (home, ws) = isolated_dirs("title-memory");
     let heuristic = generate_heuristic_session_title(
         "```rust\nfn main() {}\n```\nFix race condition in WebSocket reconnect handler",
     );

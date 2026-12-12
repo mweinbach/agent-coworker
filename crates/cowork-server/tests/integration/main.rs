@@ -47,6 +47,7 @@ mod provider_rpc_and_lmstudio;
 mod provider_set_config_method_guards;
 mod root_model_selection_workspace_persistence;
 mod runtime_rpc;
+#[cfg(unix)]
 mod runtime_tool_env_integrity_recheck;
 #[cfg(target_os = "macos")]
 mod sandbox_exec_e2e;

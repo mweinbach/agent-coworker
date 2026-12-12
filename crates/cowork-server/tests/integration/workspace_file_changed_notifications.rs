@@ -30,7 +30,7 @@ const ARM_DEADLINE: Duration = Duration::from_secs(120);
 
 fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = std::fs::canonicalize(tmp.path()).expect("canonical tempdir");
+    let root = cowork_config::canonicalize_sync(tmp.path());
     (tmp, root)
 }
 
@@ -530,7 +530,7 @@ async fn health_listening_and_file_changed_report_working_directory_as_given() {
     let expected = given_root.to_string_lossy().into_owned();
 
     let handle = start_server(server_options(&base, &passed)).await.unwrap();
-    let canonical = std::fs::canonicalize(&real_workspace).unwrap();
+    let canonical = cowork_config::canonicalize_sync(&real_workspace);
     assert_eq!(handle.runtime().working_directory, canonical);
 
     let health: Value = reqwest::get(format!("http://127.0.0.1:{}/cowork/health", handle.port()))

@@ -74,7 +74,7 @@ impl Fixture {
         fs::create_dir_all(base.join("ws")).unwrap();
         fs::create_dir_all(base.join("builtin")).unwrap();
         fs::create_dir_all(base.join("skills/demo-skill")).unwrap();
-        let base = fs::canonicalize(&base).unwrap();
+        let base = cowork_config::canonicalize_sync(&base);
         fs::write(base.join("skills/demo-skill/SKILL.md"), ORIGINAL_SKILL).unwrap();
         fs::write(base.join("mock_codex.mjs"), IMPROVER_MOCK).unwrap();
         Self { base }

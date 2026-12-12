@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,11 +26,13 @@ use cowork_tools::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+#[cfg(unix)]
 use tokio::sync::watch;
 use uuid::Uuid;
 
 /// Whether `pid` is still running. A zombie (`Z`) has already been killed and only awaits
 /// reaping by its (re)parent, which can lag in minimal containers whose PID 1 reaps lazily.
+#[cfg(unix)]
 fn process_running(pid: i32) -> bool {
     if unsafe { libc::kill(pid, 0) } != 0 {
         return false;
@@ -99,6 +102,7 @@ impl ApprovalHandler for MockInteraction {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn bash_enforces_seatbelt_kills_child_process_tree_on_cancel_and_escalates_denials() {
     let (home, ws) = isolated_test_dirs("bash");
@@ -619,6 +623,7 @@ async fn ask_todo_skill_memory_advanced_memory_and_git_worktree_service_work_end
         &["init"][..],
         &["config", "user.email", "test@cowork.local"][..],
         &["config", "user.name", "Cowork Test"][..],
+        &["config", "core.autocrlf", "false"][..],
     ] {
         let status = StdCommand::new("git")
             .args(args)

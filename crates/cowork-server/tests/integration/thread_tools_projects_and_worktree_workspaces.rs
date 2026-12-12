@@ -502,7 +502,7 @@ async fn thread_list_follows_project_moves_for_loaded_chats() {
     assert_eq!(res["thread"]["projectId"], json!("ws-other"), "{res}");
     assert_eq!(
         res["thread"]["cwd"],
-        json!(cwd),
+        json!(cowork_config::canonicalize_sync(&iso.workspace)),
         "a move keeps the execution cwd: {res}"
     );
     assert!(server.runtime().get_live_thread(&moved).is_some());

@@ -4,41 +4,55 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(unix)]
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
 use axum::routing::get;
+#[cfg(unix)]
 use cowork_inference::{
     CanonicalMessage, ContentBlock, MediaKind, MediaSource, MessageRole, ProviderContinuationState,
     ProviderOpaqueMeta, RequestPolicy, StepBudget, StopReason, StreamEvent,
 };
+use cowork_providers::ManagedRuntimeTarget;
+#[cfg(unix)]
+use cowork_providers::antigravity_acp::AntigravityAcpTransport;
 use cowork_providers::antigravity_acp::{
-    AntigravityAcpInstallOptions, AntigravityAcpTransport, AntigravityProxyAuth,
-    build_antigravity_acp_spawn_env, install_antigravity_acp, resolve_antigravity_acp_status,
+    AntigravityAcpInstallOptions, AntigravityProxyAuth, build_antigravity_acp_spawn_env,
+    install_antigravity_acp, resolve_antigravity_acp_status,
 };
+#[cfg(unix)]
+use cowork_providers::claude_sdk::ClaudeSdkTransport;
 use cowork_providers::claude_sdk::{
-    CLAUDE_SDK_MANAGED_VERSION, ClaudeSdkInstallOptions, ClaudeSdkProxyAuth, ClaudeSdkTransport,
+    CLAUDE_SDK_MANAGED_VERSION, ClaudeSdkInstallOptions, ClaudeSdkProxyAuth,
     build_claude_sdk_spawn_env, install_claude_sdk, resolve_claude_sdk_home,
     resolve_claude_sdk_status,
 };
+#[cfg(unix)]
 use cowork_providers::codex_app_server::{DynamicToolCallOutput, DynamicToolHandler};
-use cowork_providers::{
-    ManagedRuntimeTarget, ProviderStepRequest, ProviderTransport, ToolDefinition,
-};
-use serde_json::{Map, Value, json};
+#[cfg(unix)]
+use cowork_providers::{ProviderStepRequest, ProviderTransport, ToolDefinition};
+use serde_json::json;
+#[cfg(unix)]
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256, Sha512};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
 struct TestApprovalHandler {
     allow: bool,
     calls: AtomicUsize,
 }
 
+#[cfg(unix)]
 #[async_trait]
 impl DynamicToolHandler for TestApprovalHandler {
     async fn call_tool(
@@ -55,6 +69,7 @@ impl DynamicToolHandler for TestApprovalHandler {
     }
 }
 
+#[cfg(unix)]
 fn user_msg(text: &str) -> CanonicalMessage {
     CanonicalMessage {
         id: "u1".to_owned(),
@@ -1136,6 +1151,7 @@ for line in sys.stdin:
     assert!(close(cost_total(&cont4), 0.20));
 }
 
+#[cfg(unix)]
 fn user_msg_with_image(text: &str, data: &str, mime_type: &str) -> CanonicalMessage {
     CanonicalMessage {
         id: "u-img".to_owned(),
@@ -1166,6 +1182,7 @@ fn user_msg_with_image(text: &str, data: &str, mime_type: &str) -> CanonicalMess
     }
 }
 
+#[cfg(unix)]
 fn assistant_msg(text: &str) -> CanonicalMessage {
     CanonicalMessage {
         id: "a1".to_owned(),
@@ -2554,12 +2571,14 @@ for line in sys.stdin:
     assert!(tc2_end_idx < tc2_res_idx);
 }
 
+#[cfg(unix)]
 struct RecordingHarnessToolHandler {
     allow_native_approval: bool,
     approval_calls: AtomicUsize,
     tool_calls: parking_lot::Mutex<Vec<(String, Map<String, Value>)>>,
 }
 
+#[cfg(unix)]
 impl RecordingHarnessToolHandler {
     fn new(allow_native_approval: bool) -> Self {
         Self {
@@ -2570,6 +2589,7 @@ impl RecordingHarnessToolHandler {
     }
 }
 
+#[cfg(unix)]
 #[async_trait]
 impl DynamicToolHandler for RecordingHarnessToolHandler {
     async fn call_tool(&self, name: &str, arguments: Map<String, Value>) -> DynamicToolCallOutput {
@@ -2588,6 +2608,7 @@ impl DynamicToolHandler for RecordingHarnessToolHandler {
     }
 }
 
+#[cfg(unix)]
 fn sample_harness_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {

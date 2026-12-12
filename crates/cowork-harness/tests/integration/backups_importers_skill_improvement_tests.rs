@@ -788,7 +788,10 @@ async fn conversation_importer_discovers_previews_redacts_dedupes_and_blocks_sel
                     workspace_id: Some("ws-created-1".to_owned()),
                     workspace_path: target_path.to_owned(),
                     name: name.unwrap_or("Imported").to_owned(),
-                    created: target_path == mapped_ws.to_string_lossy(),
+                    created: cowork_config::same_workspace_path(
+                        target_path,
+                        &mapped_ws.to_string_lossy(),
+                    ),
                 })
             },
         )

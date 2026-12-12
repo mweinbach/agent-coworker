@@ -33,7 +33,7 @@ impl Fixture {
                 "interface": { "displayName": name }
             }),
         );
-        fs::canonicalize(&root).unwrap()
+        cowork_config::canonicalize_sync(&root)
     }
 }
 
@@ -86,7 +86,10 @@ fn stdio(entry: &McpServerCatalogEntry) -> (&str, Option<&[String]>, Option<&str
 }
 
 fn p(path: PathBuf) -> String {
-    path.to_string_lossy().into_owned()
+    path.components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn assert_single_warning_containing(snapshot: &McpServersSnapshot, needle: &str) {

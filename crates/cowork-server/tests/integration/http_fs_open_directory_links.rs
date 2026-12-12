@@ -12,11 +12,19 @@ use cowork_server::http_fs::handle_fs_open;
 use cowork_server::{ServerOptions, start_server};
 
 /// A name exercising every character the renderer must escape or encode.
+// Windows forbids angle brackets and double quotes in filenames.
+#[cfg(windows)]
+const TRICKY_NAME: &str = "a & d's \u{e9}\u{1F600}.txt";
+#[cfg(not(windows))]
 const TRICKY_NAME: &str = "a <b> \"c\" & d's \u{e9}\u{1F600}.txt";
+#[cfg(windows)]
+const TRICKY_TITLE: &str = "a &amp; d&#39;s \u{e9}\u{1F600}.txt";
+#[cfg(not(windows))]
+const TRICKY_TITLE: &str = "a &lt;b&gt; &quot;c&quot; &amp; d&#39;s \u{e9}\u{1F600}.txt";
 
 fn root() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let root = cowork_config::canonicalize_sync(tmp.path());
     (tmp, root)
 }
 
@@ -117,12 +125,7 @@ async fn directory_listing_links_children_and_omits_parent_at_root() {
         .collect();
     assert_eq!(
         titles,
-        [
-            "docs",
-            ".env",
-            "a &lt;b&gt; &quot;c&quot; &amp; d&#39;s \u{e9}\u{1F600}.txt",
-            "notes.md",
-        ],
+        ["docs", ".env", TRICKY_TITLE, "notes.md",],
         "{body}"
     );
     assert!(
@@ -207,7 +210,15 @@ async fn subdirectory_listing_links_back_to_its_parent_inside_the_root() {
 #[tokio::test]
 async fn special_characters_in_names_are_escaped_and_encoded() {
     let (_tmp, workspace) = sample_workspace();
-    let dir = workspace.join("odd <dir> \"&\" \u{e9}");
+    let (name, escaped_dir) = if cfg!(windows) {
+        ("odd & é", "odd &amp; é")
+    } else {
+        (
+            "odd <dir> \"&\" \u{e9}",
+            "odd &lt;dir&gt; &quot;&amp;&quot; é",
+        )
+    };
+    let dir = workspace.join(name);
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join(TRICKY_NAME), "tricky inside").unwrap();
     let body = open_listing(&workspace, &dir, false).await;
@@ -216,7 +227,6 @@ async fn special_characters_in_names_are_escaped_and_encoded() {
     assert!(!body.contains("<b>"), "{body}");
     assert!(!body.contains("<dir>"), "{body}");
     assert!(!body.contains("\"c\""), "{body}");
-    let escaped_dir = "odd &lt;dir&gt; &quot;&amp;&quot; \u{e9}";
     assert!(
         body.contains(&format!("<title>{escaped_dir}</title>")),
         "{body}"
@@ -224,15 +234,15 @@ async fn special_characters_in_names_are_escaped_and_encoded() {
     assert!(body.contains(&format!("<h1>{escaped_dir}</h1>")), "{body}");
     assert!(
         body.contains(&format!(
-            "<p class=\"path\">{}/{escaped_dir}</p>",
-            workspace.to_string_lossy()
+            "<p class=\"path\">{}</p>",
+            workspace.join(escaped_dir).display()
         )),
         "{body}"
     );
     assert!(
-        body.contains(
-            "<span class=\"entry-title\">a &lt;b&gt; &quot;c&quot; &amp; d&#39;s \u{e9}\u{1F600}.txt</span>"
-        ),
+        body.contains(&format!(
+            "<span class=\"entry-title\">{TRICKY_TITLE}</span>"
+        )),
         "{body}"
     );
 
@@ -258,14 +268,21 @@ async fn special_characters_in_names_are_escaped_and_encoded() {
         );
     }
     let file_href = link_href(&body, "entry-link", "d&#39;s").unwrap();
-    assert!(
-        file_href.ends_with("a%20%3Cb%3E%20%22c%22%20%26%20d's%20%C3%A9%F0%9F%98%80.txt"),
-        "{file_href}"
-    );
-    assert!(
-        file_href.contains("odd%20%3Cdir%3E%20%22%26%22%20%C3%A9%2F"),
-        "{file_href}"
-    );
+    if cfg!(windows) {
+        assert!(
+            file_href.ends_with("odd%20%26%20%C3%A9%5Ca%20%26%20d's%20%C3%A9%F0%9F%98%80.txt"),
+            "{file_href}"
+        );
+    } else {
+        assert!(
+            file_href.ends_with("a%20%3Cb%3E%20%22c%22%20%26%20d's%20%C3%A9%F0%9F%98%80.txt"),
+            "{file_href}"
+        );
+        assert!(
+            file_href.contains("odd%20%3Cdir%3E%20%22%26%22%20%C3%A9%2F"),
+            "{file_href}"
+        );
+    }
 
     // Following the encoded links returns the exact file and the parent directory.
     let (content_type, contents) = open_query(&workspace, open_link_query(&file_href), false)

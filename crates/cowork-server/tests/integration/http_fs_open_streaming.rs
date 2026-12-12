@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use axum::body::{Body, HttpBody};
 use axum::http::{Response, StatusCode, header};
-use cowork_server::http_fs::{
-    handle_fs_open, handle_fs_preview, handle_fs_read, open_confined_regular_file,
-};
+use cowork_server::http_fs::handle_fs_open;
+#[cfg(unix)]
+use cowork_server::http_fs::{handle_fs_preview, handle_fs_read, open_confined_regular_file};
 use cowork_server::{ServerOptions, start_server};
 use futures_util::StreamExt;
 

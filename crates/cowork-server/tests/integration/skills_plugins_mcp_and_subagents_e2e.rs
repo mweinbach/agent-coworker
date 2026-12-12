@@ -1,6 +1,5 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -866,7 +865,11 @@ for line in sys.stdin:
         ),
     )
     .unwrap();
-    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    let python = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "/usr/bin/python3"
+    };
 
     // Write untrusted workspace `.cowork/mcp-servers.json`
     fs::create_dir_all(iso.workspace.join(".cowork")).unwrap();
@@ -877,7 +880,7 @@ for line in sys.stdin:
                 "name": "ws_echo",
                 "transport": {
                     "type": "stdio",
-                    "command": "/usr/bin/python3",
+                    "command": python,
                     "args": [script_path.to_string_lossy()]
                 }
             }]

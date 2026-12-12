@@ -333,6 +333,26 @@ async fn enforces_four_layer_precedence_and_workspace_trust_gate() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[cfg(windows)]
+fn process_alive(pid: i32) -> bool {
+    // Use the same Node runtime as the stdio fixture to probe the Windows PID.
+    let status = std::process::Command::new(node_bin::node_bin())
+        .args(["-e", "try { process.kill(+process.argv[1], 0) } catch(e) { if (e.code === 'ESRCH') process.exit(42); throw e; }"])
+        .arg(pid.to_string())
+        .status()
+        .unwrap();
+    match status.code() {
+        Some(0) => true,
+        Some(42) => false,
+        _ => panic!("Node PID probe failed: {status}"),
+    }
+}
+
 #[tokio::test]
 async fn connects_stdio_sse_and_streamable_http_and_refcounts_cache_generations() {
     let (base, home, ws) = isolated_dirs("transports_cache");
@@ -350,8 +370,10 @@ fs.writeFileSync(process.env.PID_FILE, String(process.pid));
 fs.writeFileSync(process.env.ENV_DUMP_FILE, JSON.stringify(process.env));
 // Spawn a background child in the same process group to prove killpg reaps the entire tree!
 const { spawn } = require("child_process");
-const sleeper = spawn("/bin/sleep", ["120"], { stdio: "ignore" });
-fs.writeFileSync(process.env.PID_FILE + ".child", String(sleeper.pid));
+if (process.platform !== "win32") {
+  const sleeper = spawn("/bin/sleep", ["120"], { stdio: "ignore" });
+  fs.writeFileSync(process.env.PID_FILE + ".child", String(sleeper.pid));
+}
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
@@ -737,6 +759,7 @@ rl.on("line", (line) => {
         .trim()
         .parse()
         .unwrap();
+    #[cfg(unix)]
     let sleeper_pid: i32 = fs::read_to_string(format!("{}.child", pid_file.display()))
         .unwrap()
         .trim()
@@ -770,25 +793,23 @@ rl.on("line", (line) => {
             .contains("stdio:slow_op")
     );
 
-    // Wait briefly for Generation 1 retirement to reap `stdio-srv` and its background `sleep 120` child!
-    for _ in 0..40 {
-        let alive_parent = unsafe { libc::kill(stdio_pid, 0) == 0 };
-        let alive_child = unsafe { libc::kill(sleeper_pid, 0) == 0 };
-        if !alive_parent && !alive_child {
-            break;
+    // Process-group retirement also reaps the background child on Unix.
+    #[cfg(unix)]
+    let retired = [stdio_pid, sleeper_pid];
+    #[cfg(windows)]
+    let retired = [stdio_pid];
+    for pid in retired {
+        for _ in 0..40 {
+            if !process_alive(pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !process_alive(pid),
+            "retired stdio process {pid} is still alive"
+        );
     }
-    assert_ne!(
-        unsafe { libc::kill(stdio_pid, 0) },
-        0,
-        "retired stdio server PID {stdio_pid} must be terminated"
-    );
-    assert_ne!(
-        unsafe { libc::kill(sleeper_pid, 0) },
-        0,
-        "retired stdio grandchild sleeper PID {sleeper_pid} must be reaped via process group"
-    );
 
     // Closing `"session-1"` retires Generation 2 and sends `DELETE /mcp` with `mcp-session-id`!
     cache.close_session("session-1").await;

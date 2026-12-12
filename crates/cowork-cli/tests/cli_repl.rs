@@ -49,9 +49,9 @@ impl IsolatedCliEnv {
         std::fs::create_dir_all(&userdata_dir).unwrap();
         std::fs::create_dir_all(&workspace_dir).unwrap();
 
-        let home_dir = std::fs::canonicalize(&home_dir).unwrap();
-        let userdata_dir = std::fs::canonicalize(&userdata_dir).unwrap();
-        let workspace_dir = std::fs::canonicalize(&workspace_dir).unwrap();
+        let home_dir = cowork_config::canonicalize_sync(&home_dir);
+        let userdata_dir = cowork_config::canonicalize_sync(&userdata_dir);
+        let workspace_dir = cowork_config::canonicalize_sync(&workspace_dir);
 
         let mut env = HashMap::new();
         env.insert("HOME".into(), home_dir.to_string_lossy().into_owned());
@@ -491,6 +491,20 @@ async fn spawn_mock_openai_sse(replies: Vec<String>) -> (String, Arc<AtomicUsize
     (format!("http://127.0.0.1:{}/v1", addr.port()), calls)
 }
 
+fn approval_marker_command(target: &std::path::Path, text: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "rm stale.tmp -Force -ErrorAction SilentlyContinue; Set-Content -LiteralPath '{}' -NoNewline -Value '{text}'",
+            target.display()
+        )
+    } else {
+        format!(
+            "rm -f stale.tmp && printf '{text}' > '{}'",
+            target.display()
+        )
+    }
+}
+
 #[tokio::test]
 async fn repl_streams_turns_handles_approval_and_ask_user_question_and_renders_resume_history() {
     let mut iso = IsolatedCliEnv::new();
@@ -523,7 +537,7 @@ async fn repl_streams_turns_handles_approval_and_ask_user_question_and_renders_r
                 "call_bash_1",
                 "bash",
                 json!({
-                    "command": format!("rm -f nonexistent.tmp && printf 'staging-ok' > '{}'", target_file.display()),
+                    "command": approval_marker_command(&target_file, "staging-ok"),
                     "description": "Clean stale file and write staging marker"
                 }),
             )],
@@ -704,7 +718,7 @@ async fn repl_slash_command_turn_streams_output_and_answers_approvals() {
                 "call_cmd_bash_1",
                 "bash",
                 json!({
-                    "command": format!("rm -f stale.tmp && printf 'reviewed' > '{}'", target_file.display()),
+                    "command": approval_marker_command(&target_file, "reviewed"),
                     "description": "Write review marker"
                 }),
             )],
@@ -826,7 +840,7 @@ async fn repl_cwd_switches_workspace_and_restarts_server() {
     let mut iso = IsolatedCliEnv::new();
     let other_dir = iso.base_dir.join("other-workspace");
     std::fs::create_dir_all(&other_dir).unwrap();
-    let other_dir = std::fs::canonicalize(&other_dir).unwrap();
+    let other_dir = cowork_config::canonicalize_sync(&other_dir);
 
     let (base_url, _calls) = spawn_mock_openai_sse(vec![
         responses_tool_calls_sse(
@@ -835,7 +849,7 @@ async fn repl_cwd_switches_workspace_and_restarts_server() {
                 "call_cwd_bash_1",
                 "bash",
                 json!({
-                    "command": "printf moved > cwd-marker.txt",
+                    "command": if cfg!(windows) { "Set-Content cwd-marker.txt -Value moved -NoNewline" } else { "printf moved > cwd-marker.txt" },
                     "description": "Write marker in the active workspace"
                 }),
             )],
@@ -936,7 +950,11 @@ async fn repl_new_thread_refreshes_provider_and_model_selection() {
                 "call_defaults_bash_1",
                 "bash",
                 json!({
-                    "command": "grep -q '\"provider\": *\"openai\"' .cowork/config.json && printf '{\"provider\":\"anthropic\",\"model\":\"claude-opus-4-8\"}' > .cowork/config.json",
+                    "command": if cfg!(windows) {
+                        r#"if ((Get-Content .cowork/config.json -Raw | ConvertFrom-Json).provider -eq 'openai') { Set-Content .cowork/config.json -Encoding ASCII -Value '{"provider":"anthropic","model":"claude-opus-4-8"}' }"#
+                    } else {
+                        "grep -q '\"provider\": *\"openai\"' .cowork/config.json && printf '{\"provider\":\"anthropic\",\"model\":\"claude-opus-4-8\"}' > .cowork/config.json"
+                    },
                     "description": "Rewrite the workspace defaults"
                 }),
             )],
@@ -1081,7 +1099,7 @@ async fn repl_resume_adopts_the_resumed_threads_workspace() {
         "---\nname: workspace-b-only\ndescription: Only discoverable from workspace B.\n---\n\n# B\n",
     )
     .unwrap();
-    let workspace_b = std::fs::canonicalize(&workspace_b).unwrap();
+    let workspace_b = cowork_config::canonicalize_sync(&workspace_b);
     let workspace_a = iso.workspace_dir.clone();
     let stored = |cwd: &PathBuf| get_stored_session_for_cwd(&iso.home_dir, &iso.env, cwd);
 
@@ -1207,6 +1225,8 @@ fn isolated_cli(iso: &IsolatedCliEnv) -> tokio::process::Command {
     if let Ok(path) = std::env::var("PATH") {
         cmd.env("PATH", path);
     }
+    #[cfg(windows)]
+    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
     cmd.envs(&iso.env);
     cmd
 }

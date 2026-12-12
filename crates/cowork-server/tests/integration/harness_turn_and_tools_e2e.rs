@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 /// A `sleep` duration argument unique to this test process (e.g. `120.123456`), so a sleeper can
 /// be identified by its argv in the host process table.
+#[cfg(unix)]
 fn unique_sleep_arg(whole_secs: u32) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -67,7 +68,7 @@ fn sleeper_alive(_sandbox_pid: i32, sleep_arg: &str) -> bool {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn sleeper_alive(sandbox_pid: i32, _sleep_arg: &str) -> bool {
     unsafe { libc::kill(sandbox_pid, 0) == 0 }
 }
@@ -98,7 +99,7 @@ impl IsolatedServerEnv {
             .prefix("cowork-srv-harn-")
             .tempdir_in(test_temp_base())
             .expect("tempdir in test temp base");
-        let base = fs::canonicalize(root.path()).unwrap();
+        let base = cowork_config::canonicalize_sync(root.path());
         let home = base.join("home");
         let workspace = base.join("workspace");
         fs::create_dir_all(&home).unwrap();
@@ -535,6 +536,7 @@ async fn websocket_turn_runner_executes_builtin_tools_idempotency_attachments_st
     server.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn websocket_interactions_approval_ask_receipts_and_cascading_interrupt_kill_process_tree() {
     let mut iso = IsolatedServerEnv::new();
@@ -972,7 +974,10 @@ async fn websocket_thread_fork_worktree_and_all_11_memory_routes_operate_end_to_
     );
     let wt_cwd = PathBuf::from(fork_res["result"]["environment"]["cwd"].as_str().unwrap());
     assert!(wt_cwd.join("README.md").exists());
-    assert!(wt_cwd.starts_with(iso.home.join(".cowork").join("worktrees")));
+    assert!(
+        cowork_config::canonicalize_sync(&wt_cwd)
+            .starts_with(iso.home.join(".cowork").join("worktrees"))
+    );
 
     // Exercise SQLite memory routes (`list`, `upsert`, `delete`)
     let up_res = ws_call(
@@ -1211,7 +1216,7 @@ async fn yolo_keeps_ask_user_interactive_and_error_turn_completed_matches_strict
                         "call_y_rm",
                         "bash",
                         &json!({
-                            "command": format!("rm -f '{marker_str}' && printf 'yolo-ok' > '{marker_str}'")
+                            "command": if cfg!(windows) { format!("rm '{marker_str}' -Force; Set-Content -LiteralPath '{marker_str}' -NoNewline -Value 'yolo-ok'") } else { format!("rm -f '{marker_str}' && printf 'yolo-ok' > '{marker_str}'") }
                         }),
                     ),
                     _ => chat_sse_text("Yolo turn done."),

@@ -12,12 +12,14 @@ use async_trait::async_trait;
 use cowork_config::{
     AgentConfig, LoadConfigOptions, SkillImprovementScope, canonicalize_sync, load_config,
 };
+#[cfg(unix)]
+use cowork_harness::skill_improvement::skill_improvement_backup_key;
 use cowork_harness::skill_improvement::{
     CompletedTurnSkillUsage, CompletedTurnSkillUsageInput, ConfinedSkillDirectoryEditor,
     SkillImprovementService, SkillImprovementServiceDeps, SkillImproverRunInput,
-    SkillImproverRunResult, SkillImproverRunner, skill_improvement_backup_key,
+    SkillImproverRunResult, SkillImproverRunner,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -116,11 +118,11 @@ impl Fixture {
     }
 
     fn global_skills_dir(&self) -> PathBuf {
-        self.home.join(".cowork/skills")
+        self.home.join(".cowork").join("skills")
     }
 
     fn improvement_root(&self) -> PathBuf {
-        self.home.join(".cowork/skill-improvement")
+        self.home.join(".cowork").join("skill-improvement")
     }
 
     fn service(&self) -> SkillImprovementService {
@@ -177,12 +179,13 @@ impl Fixture {
         serde_json::from_str(&sidecar).unwrap()
     }
 
+    #[cfg(unix)]
     fn write_state(&self, backups: &[Value]) {
         let mut map = serde_json::Map::new();
         for b in backups {
             map.insert(b["key"].as_str().unwrap().to_owned(), b.clone());
         }
-        let state = json!({
+        let state = serde_json::json!({
             "version": 1,
             "pendingJobs": {},
             "runHistory": [],

@@ -25,7 +25,7 @@ fn write_bundled_skill(skills_dir: &Path, name: &str, description: &str) {
 #[test]
 fn plugin_manifests_can_declare_multiple_bundled_skills_directories() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(tmp.path()).unwrap();
+    let root = cowork_config::canonicalize_sync(tmp.path());
     let home = root.join("home");
     let ws = root.join("ws");
     fs::create_dir_all(home.join(".cowork/config")).unwrap();
@@ -47,7 +47,7 @@ fn plugin_manifests_can_declare_multiple_bundled_skills_directories() {
     })
     .unwrap();
 
-    let plugin_root = ws.join(".agents/plugins/multi-skill");
+    let plugin_root = ws.join(".agents").join("plugins").join("multi-skill");
     fs::create_dir_all(plugin_root.join(".codex-plugin")).unwrap();
     fs::write(
         plugin_root.join(".codex-plugin/plugin.json"),

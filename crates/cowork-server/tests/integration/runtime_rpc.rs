@@ -1,14 +1,19 @@
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use cowork_config::canonicalize_sync;
+#[cfg(unix)]
 use cowork_env::{
     RuntimeInstallOptions, TrustedKeyRing, build_signed_v1_zip_fixture, install_v1_zip_runtime,
     resolve_host_asset,
 };
 use cowork_server::{ServerOptions, start_server};
+#[cfg(unix)]
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -32,6 +37,7 @@ fn canonical_temp_dir(prefix: &str) -> (TempDir, PathBuf) {
     (dir, canonical)
 }
 
+#[cfg(unix)]
 fn write_executable(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -208,6 +214,7 @@ async fn runtime_diagnostics_and_unavailable_libreoffice_rpc_match_strict_wire_c
     server.shutdown().await;
 }
 
+#[cfg(unix)]
 fn install_signed_runtime(
     root: &Path,
     home: &Path,
@@ -295,6 +302,7 @@ printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > "${outdir}/
     (installed, ring)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_managed_lease_failure_blocks_startup_and_keeps_the_tool_environment_unpublished() {
     let (_tmp, root) = canonical_temp_dir("cowork-srv-rt-lease-");
@@ -341,6 +349,7 @@ async fn a_managed_lease_failure_blocks_startup_and_keeps_the_tool_environment_u
     server.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn runtime_libreoffice_check_succeeds_with_smoke_true_against_verified_sealed_runtime() {
     let (_tmp, root) = canonical_temp_dir("cowork-srv-rt-lo-");

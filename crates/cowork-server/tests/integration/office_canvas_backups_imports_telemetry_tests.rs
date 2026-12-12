@@ -2527,6 +2527,7 @@ async fn server_redacted_daily_jsonl_logs_and_nonblocking_telemetry_exporters_e2
     assert_eq!(posthog_hits.load(Ordering::SeqCst), ph_before);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn server_presentation_preview_resolves_bootstrapped_runtime_env_and_rejects_tampered_runtime()
  {

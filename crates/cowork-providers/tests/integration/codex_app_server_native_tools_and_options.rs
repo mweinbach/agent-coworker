@@ -134,7 +134,7 @@ impl Fixture {
             std::env::temp_dir().join(format!("cowork-codex-native-tools-{}", Uuid::new_v4()));
         std::fs::create_dir_all(base.join("workspace")).unwrap();
         std::fs::create_dir_all(base.join("home/.cowork")).unwrap();
-        let base = std::fs::canonicalize(&base).unwrap();
+        let base = cowork_config::canonicalize_sync(&base);
         let script = base.join("mock_codex_native_tools.mjs");
         std::fs::write(&script, NATIVE_TOOLS_MOCK).unwrap();
         Self { base, script }
@@ -220,7 +220,7 @@ impl Fixture {
         .with_todos_handler(todos);
         if behavior == "client" {
             let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .map(|dir| dir.join("node"))
+                .map(|dir| dir.join(format!("node{}", std::env::consts::EXE_SUFFIX)))
                 .find(|p| p.is_file())
                 .unwrap();
             let (_, args) = transport.command_override.take().unwrap();

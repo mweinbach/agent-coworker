@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -978,10 +979,12 @@ async fn task_feature_flag_gating_and_all_26_task_routes_end_to_end() {
         blob_file.is_file(),
         "expected SHA-256 blob at {blob_file:?}"
     );
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&shard_dir).unwrap().permissions().mode() & 0o777,
         0o700
     );
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&blob_file).unwrap().permissions().mode() & 0o777,
         0o600

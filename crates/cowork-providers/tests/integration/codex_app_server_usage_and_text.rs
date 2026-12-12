@@ -101,7 +101,7 @@ impl Fixture {
         let base = std::env::temp_dir().join(format!("cowork-codex-usage-text-{}", Uuid::new_v4()));
         std::fs::create_dir_all(base.join("workspace")).unwrap();
         std::fs::create_dir_all(base.join("home/.cowork")).unwrap();
-        let base = std::fs::canonicalize(&base).unwrap();
+        let base = cowork_config::canonicalize_sync(&base);
         let script = base.join("mock_codex_usage_text.mjs");
         std::fs::write(&script, USAGE_TEXT_MOCK).unwrap();
         Self { base, script }

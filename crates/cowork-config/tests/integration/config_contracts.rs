@@ -9,15 +9,16 @@ use cowork_config::{
     MigrateAgentConfigOptions, ModelDiscoveryResult, ModelDiscoverySource, ModelPreferenceUpdate,
     ProjectConfigPatch, ProviderName, ResolveFeatureFlagsOptions, RuntimeName, SandboxMode,
     SkillImprovementScope, StoredConnection, ToolApiKeys, canonicalize_sync,
-    crosses_protected_metadata, delete_custom_model, ensure_ai_coworker_home,
-    format_agent_config_migration_report, get_ai_coworker_paths, get_saved_provider_api_key,
-    is_inside, is_model_discovery_cache_fresh, load_config, merge_config_patch,
-    migrate_agent_config, model_discovery_cache_path, persist_project_config_patch,
-    read_connection_store, read_custom_model_store, read_model_discovery_cache,
-    read_model_preferences_store, reset_model_preferences, resolve_feature_flags, resolve_home_dir,
-    set_model_preferences, upsert_custom_model, write_connection_store,
-    write_model_discovery_cache,
+    crosses_protected_metadata, delete_custom_model, format_agent_config_migration_report,
+    get_ai_coworker_paths, get_saved_provider_api_key, is_model_discovery_cache_fresh, load_config,
+    merge_config_patch, migrate_agent_config, model_discovery_cache_path,
+    persist_project_config_patch, read_connection_store, read_custom_model_store,
+    read_model_discovery_cache, read_model_preferences_store, reset_model_preferences,
+    resolve_feature_flags, resolve_home_dir, set_model_preferences, upsert_custom_model,
+    write_connection_store, write_model_discovery_cache,
 };
+#[cfg(unix)]
+use cowork_config::{ensure_ai_coworker_home, is_inside};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -923,6 +924,7 @@ async fn auth_connections_custom_models_preferences_and_24h_discovery_cache_stor
         ProviderName::Lmstudio,
         Some("http://127.0.0.1:1234"),
     );
+    assert!(cache_file.is_file());
     #[cfg(unix)]
     {
         let mode = fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;

@@ -9,11 +9,13 @@
 //! - write/edit size caps.
 
 use std::fs;
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use cowork_config::ProviderName;
 use cowork_inference::{MediaKind, ToolResultPart};
+#[cfg(unix)]
 use cowork_tools::fs_tools::open_read_checked;
 use cowork_tools::{ToolError, ToolExecutionContext, ToolOutput, create_builtin_tools};
 use serde_json::{Value, json};

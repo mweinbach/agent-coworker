@@ -18,7 +18,7 @@ on:
         default: false
         type: boolean
       require_sign:
-        description: "Fail the workflow if signing certificates or Minisign private key are missing"
+        description: "Fail the workflow if signing certificates or the updater signing key are missing"
         required: false
         default: false
         type: boolean
@@ -194,6 +194,7 @@ jobs:
               echo "vars.COWORK_UPDATER_PUBKEY must be set when require_sign=true or promoting Latest." >&2
               exit 1
             fi
+            # rune-update trusts a base64 32-byte Ed25519 public key (`cowork-release keygen` publicKey).
             bun scripts/assemble_rune_release.ts check-version \
               --version "$RELEASE_VERSION" \
               --tag "$CANDIDATE_TAG" \
@@ -334,12 +335,11 @@ jobs:
         shell: bash
         env:
           COWORK_APP_VERSION: ${{ needs.validate.outputs.version }}
+          # Base64 Ed25519 public key compiled into cowork-desktop. The matching signing key never
+          # reaches packaging: latest.json is signed once, in assemble-candidate.
           COWORK_UPDATER_PUBKEY: ${{ vars.COWORK_UPDATER_PUBKEY }}
-          CARGO_PACKAGER_SIGN_PUBLIC_KEY: ${{ vars.COWORK_UPDATER_PUBKEY }}
-          # Signing keys reach this step only on a signed run. An unsigned run packages whatever
-          # ref was dispatched and never needs them.
-          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ needs.validate.outputs.sign_release == 'true' && (secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY || secrets.COWORK_UPDATER_SIGNING_KEY) || '' }}
-          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ needs.validate.outputs.sign_release == 'true' && secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD || '' }}
+          # Platform signing secrets reach this step only on a signed run. An unsigned run packages
+          # whatever ref was dispatched and never needs them.
           COWORK_SENTRY_DSN: ${{ vars.COWORK_SENTRY_DSN }}
           COWORK_SENTRY_ENVIRONMENT: ${{ vars.COWORK_SENTRY_ENVIRONMENT }}
           COWORK_POSTHOG_KEY: ${{ vars.COWORK_POSTHOG_KEY }}
@@ -393,82 +393,79 @@ jobs:
         if: matrix.platform == 'darwin'
         shell: bash
         env:
-          REQUIRE_SIGN: ${{ needs.validate.outputs.require_sign }}
           EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
           MAC_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x64' }}
           LEGACY_MAC_ARCH: ${{ matrix.arch }}
+          TARGET_KEY: ${{ matrix.arch == 'arm64' && 'darwin-aarch64' || 'darwin-x86_64' }}
         run: |
           set -euo pipefail
           out_dir="target/rune-package/${{ matrix.platform_key }}/out"
           app_path="$out_dir/Cowork.app"
           dmg_path="$out_dir/Cowork_${EXPECTED_VERSION}_${MAC_ARCH}.dmg"
-          tar_path="$out_dir/Cowork_${EXPECTED_VERSION}_${MAC_ARCH}.app.tar.gz"
+          payload_path="$out_dir/Cowork_${EXPECTED_VERSION}_${MAC_ARCH}.app.tar.zst"
           zip_path="$out_dir/Cowork_${EXPECTED_VERSION}_${LEGACY_MAC_ARCH}-mac.zip"
+          fragment_path="$out_dir/updater-fragment-${{ matrix.platform_key }}.json"
 
           test -d "$app_path"
           test -f "$dmg_path"
-          test -f "$tar_path"
-          test -f "$zip_path"
-          if [[ "$REQUIRE_SIGN" == "true" ]]; then
-            test -f "${tar_path}.sig"
-            test -f "$out_dir/updater-fragment-${{ matrix.platform_key }}.json"
-          fi
+          test -s "$payload_path"
+          test -s "$zip_path"
+          test -f "$fragment_path"
+          grep -q "\"targetKey\": \"${TARGET_KEY}\"" "$fragment_path"
 
       - name: Verify Windows packaged artifacts
         if: matrix.platform == 'win32'
         shell: pwsh
         env:
-          REQUIRE_SIGN: ${{ needs.validate.outputs.require_sign }}
           EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
           WIN_ARCH: ${{ matrix.arch }}
+          TARGET_KEY: ${{ matrix.arch == 'arm64' && 'windows-aarch64' || 'windows-x86_64' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $outDir = "target/rune-package/${{ matrix.platform_key }}/out"
           $installer = Join-Path $outDir "Cowork_${env:EXPECTED_VERSION}_${env:WIN_ARCH}-setup.exe"
+          $payload = Join-Path $outDir "Cowork_${env:EXPECTED_VERSION}_${env:WIN_ARCH}.tar.zst"
+          $fragmentPath = Join-Path $outDir "updater-fragment-${{ matrix.platform_key }}.json"
 
           if (-not (Test-Path $installer)) {
             throw "Missing NSIS installer: $installer"
           }
-          if ($env:REQUIRE_SIGN -eq 'true') {
-            if (-not (Test-Path "$installer.sig")) {
-              throw "Missing Minisign signature for Windows installer: $installer.sig"
-            }
-            $fragmentPath = Join-Path $outDir "updater-fragment-${{ matrix.platform_key }}.json"
-            if (-not (Test-Path $fragmentPath)) {
-              throw "Missing Rune updater fragment: $fragmentPath"
-            }
+          if (-not (Test-Path $payload) -or (Get-Item $payload).Length -eq 0) {
+            throw "Missing Windows update payload: $payload"
+          }
+          if (-not (Test-Path $fragmentPath)) {
+            throw "Missing updater fragment: $fragmentPath"
+          }
+          $fragment = Get-Content $fragmentPath -Raw | ConvertFrom-Json
+          if (-not ($fragment.targets | Where-Object { $_.targetKey -eq $env:TARGET_KEY })) {
+            throw "Updater fragment does not list target $($env:TARGET_KEY)"
           }
 
       - name: Verify Linux packaged artifacts
         if: matrix.platform == 'linux'
         shell: bash
         env:
-          REQUIRE_SIGN: ${{ needs.validate.outputs.require_sign }}
           EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
-          LINUX_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}
+          APPIMAGE_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}
+          DEB_ARCH: ${{ matrix.arch == 'arm64' && 'arm64' || 'amd64' }}
+          KEY_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
           out_dir="target/rune-package/${{ matrix.platform_key }}/out"
-          appimage_path="$out_dir/Cowork_${EXPECTED_VERSION}_${LINUX_ARCH}.AppImage"
-          deb_files=("$out_dir"/*.deb)
+          appimage_path="$out_dir/Cowork_${EXPECTED_VERSION}_${APPIMAGE_ARCH}.AppImage"
+          deb_path="$out_dir/Cowork_${EXPECTED_VERSION}_${DEB_ARCH}.deb"
+          fragment_path="$out_dir/updater-fragment-${{ matrix.platform_key }}.json"
 
-          if [[ "${#deb_files[@]}" -eq 0 ]]; then
-            echo "Missing Linux .deb package in $out_dir" >&2
-            exit 1
-          fi
-          deb_path="${deb_files[0]}"
-          test -f "$deb_path"
-          test -f "$appimage_path"
+          test -s "$appimage_path"
+          test -s "$deb_path"
 
           deb_contents="$(dpkg-deb -c "$deb_path")"
           echo "$deb_contents" | grep -q "usr/lib/cowork-desktop/binaries/cowork-server-"
           echo "$deb_contents" | grep -q "usr/lib/cowork-desktop/dist/config/defaults.json"
 
-          if [[ "$REQUIRE_SIGN" == "true" ]]; then
-            test -f "${appimage_path}.sig"
-            test -f "$out_dir/updater-fragment-${{ matrix.platform_key }}.json"
-          fi
+          test -f "$fragment_path"
+          grep -q "\"targetKey\": \"linux-${KEY_ARCH}-appimage\"" "$fragment_path"
+          grep -q "\"targetKey\": \"linux-${KEY_ARCH}-deb\"" "$fragment_path"
 
       - name: Stage release upload artifacts
         shell: bash
@@ -481,13 +478,12 @@ jobs:
           shopt -s nullglob
           for pattern in \
             "$out_dir"/*.dmg \
-            "$out_dir"/*.app.tar.gz \
+            "$out_dir"/*.tar.zst \
             "$out_dir"/*-mac.zip \
             "$out_dir"/*-setup.exe \
             "$out_dir"/*.msi \
             "$out_dir"/*.deb \
             "$out_dir"/*.AppImage \
-            "$out_dir"/*.sig \
             "$out_dir"/updater-fragment-*.json \
             "$out_dir"/package-summary-*.json
           do
@@ -505,8 +501,9 @@ jobs:
   assemble-candidate:
     name: Assemble & verify candidate release feeds
     needs: [validate, package]
+    environment: ${{ needs.validate.outputs.sign_release == 'true' && 'release' || '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -516,6 +513,19 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
 
+      - name: Setup Rust cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          cache-scope: linux-release-tools
+
+      # Built before any step holds the signing key, so no build script ever sees it.
+      - name: Build cowork-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p cowork-release --release --locked
+          echo "COWORK_RELEASE_BIN=$GITHUB_WORKSPACE/target/release/cowork-release" >> "$GITHUB_ENV"
+
       - name: Download packaged artifacts
         uses: actions/download-artifact@v4
         with:
@@ -523,20 +533,47 @@ jobs:
           path: release-artifacts
           merge-multiple: false
 
-      - name: Assemble & verify release feed
+      # The only step that holds the updater signing key: it signs latest.json with
+      # cowork-release and verifies every target signature against vars.COWORK_UPDATER_PUBKEY.
+      - name: Assemble, sign & verify release feed
         shell: bash
         env:
           CANDIDATE_TAG: ${{ needs.validate.outputs.candidate_tag }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          SIGN_RELEASE: ${{ needs.validate.outputs.sign_release }}
           REQUIRE_SIGN: ${{ needs.validate.outputs.require_sign }}
           REQUIRE_WINDOWS_SIGN: ${{ needs.validate.outputs.require_windows_sign }}
           WILL_PROMOTE_LATEST: ${{ needs.validate.outputs.will_promote_latest }}
           GITHUB_REPO_FULL: ${{ github.repository }}
+          COWORK_UPDATER_PUBKEY: ${{ vars.COWORK_UPDATER_PUBKEY }}
+          COWORK_UPDATER_SIGNING_KEY: ${{ needs.validate.outputs.sign_release == 'true' && secrets.COWORK_UPDATER_SIGNING_KEY || '' }}
         run: |
           set -euo pipefail
           owner="${GITHUB_REPO_FULL%%/*}"
           repo="${GITHUB_REPO_FULL#*/}"
           pub_date="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          require_signed="false"
+          if [[ "$REQUIRE_SIGN" == "true" || "$WILL_PROMOTE_LATEST" == "true" ]]; then
+            require_signed="true"
+            if [[ -z "${COWORK_UPDATER_SIGNING_KEY:-}" ]]; then
+              echo "The COWORK_UPDATER_SIGNING_KEY repository secret must be set when require_sign=true or promoting Latest." >&2
+              exit 1
+            fi
+            if [[ -z "${COWORK_UPDATER_PUBKEY:-}" ]]; then
+              echo "vars.COWORK_UPDATER_PUBKEY must be set when require_sign=true or promoting Latest." >&2
+              exit 1
+            fi
+          fi
+          if [[ -n "${COWORK_UPDATER_SIGNING_KEY:-}" && -n "${COWORK_UPDATER_PUBKEY:-}" ]]; then
+            derived_pubkey="$("$COWORK_RELEASE_BIN" public-key)"
+            if [[ "$derived_pubkey" != "$COWORK_UPDATER_PUBKEY" ]]; then
+              echo "The COWORK_UPDATER_SIGNING_KEY secret does not match vars.COWORK_UPDATER_PUBKEY (the key compiled into the app)." >&2
+              exit 1
+            fi
+          elif [[ "$SIGN_RELEASE" == "true" ]]; then
+            echo "::warning::Signing was requested but the updater signing key or public key is unset; latest.json may be unsigned or unverified."
+          fi
 
           assemble_args=(
             "assemble"
@@ -548,7 +585,7 @@ jobs:
             "--repo" "$repo"
             "--pub-date" "$pub_date"
           )
-          if [[ "$REQUIRE_SIGN" == "true" || "$WILL_PROMOTE_LATEST" == "true" ]]; then
+          if [[ "$require_signed" == "true" ]]; then
             assemble_args+=(
               "--require-complete"
               "--require-signed"
@@ -577,7 +614,7 @@ jobs:
       needs.package.result == 'success' &&
       needs.assemble-candidate.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -586,6 +623,21 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
+
+      - name: Setup Rust cache
+        if: needs.validate.outputs.require_sign == 'true' || needs.validate.outputs.will_promote_latest == 'true'
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          cache-scope: linux-release-tools
+          save-cache: "false"
+
+      - name: Build cowork-release
+        if: needs.validate.outputs.require_sign == 'true' || needs.validate.outputs.will_promote_latest == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p cowork-release --release --locked
+          echo "COWORK_RELEASE_BIN=$GITHUB_WORKSPACE/target/release/cowork-release" >> "$GITHUB_ENV"
 
       - name: Download verified candidate release bundle
         uses: actions/download-artifact@v4
@@ -601,6 +653,7 @@ jobs:
           REQUIRE_SIGN: ${{ needs.validate.outputs.require_sign }}
           WILL_PROMOTE_LATEST: ${{ needs.validate.outputs.will_promote_latest }}
           GITHUB_REPO_FULL: ${{ github.repository }}
+          COWORK_UPDATER_PUBKEY: ${{ vars.COWORK_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
           owner="${GITHUB_REPO_FULL%%/*}"

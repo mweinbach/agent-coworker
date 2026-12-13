@@ -1,0 +1,24 @@
+[package]
+name = "cowork-release"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish = false
+description = "Release tooling for the desktop self-updater: Ed25519 keys, .tar.zst update payloads, and signed rune-update manifests."
+
+[[bin]]
+name = "cowork-release"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.23"
+clap.workspace = true
+rune-update = { workspace = true, default-features = false, features = ["packaging"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile.workspace = true

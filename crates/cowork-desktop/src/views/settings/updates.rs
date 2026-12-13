@@ -30,6 +30,7 @@ pub(super) fn updater_status_meta(status: &str, is_packaged: bool) -> (&'static 
         "available" => ("Update available", Tone::Warning),
         "downloading" => ("Downloading", Tone::Neutral),
         "downloaded" => ("Ready to install", Tone::Success),
+        "installing" => ("Installing", Tone::Neutral),
         "up-to-date" | "not-available" => ("Up to date", Tone::Success),
         "disabled" => (
             if is_packaged {
@@ -50,7 +51,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let updater = &s.updater;
     let status = updater.status.trim();
     let is_packaged = s.is_packaged || updater.packaged;
-    let is_busy = status == "checking" || status == "downloading";
+    let is_busy = status == "checking" || status == "downloading" || status == "installing";
     let is_disabled = status == "disabled" || status == "unavailable";
     let (status_label, status_tone) = updater_status_meta(status, is_packaged);
 

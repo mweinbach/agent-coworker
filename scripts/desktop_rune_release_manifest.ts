@@ -1,6 +1,18 @@
+/**
+ * Desktop self-updater release metadata shared by the packaging and assembly scripts.
+ *
+ * Each platform packaging job writes an `updater-fragment-<platformKey>.json` listing the update
+ * payloads it produced (target key, file name, size, SHA-256). The release assembly step hands
+ * every fragment to `cowork-release manifest` (`crates/cowork-release`), which writes the signed
+ * `schema: 1` `latest.json` that `rune-update` reads; `cowork-release verify` checks it.
+ */
+import { createHash } from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+
+import { hostPlatform } from "../src/platform/host";
+import { runCommand } from "./releaseBuildUtils";
 
 export const DEFAULT_GITHUB_OWNER = "mweinbach";
 export const DEFAULT_GITHUB_REPO = "agent-coworker";
@@ -15,27 +27,38 @@ export const VALID_UPDATER_PLATFORM_KEYS = [
 ] as const;
 
 export type UpdaterPlatformKey = (typeof VALID_UPDATER_PLATFORM_KEYS)[number];
-export type UpdaterPayloadFormat = "app" | "nsis" | "wix" | "appimage";
+
+/**
+ * The `rune-update` target keys each packaging job publishes. The desktop app's OS backends look
+ * these exact strings up in `latest.json`, so they must not change without a matching app change.
+ */
+export const UPDATER_TARGET_KEYS_BY_PLATFORM: Readonly<
+  Record<UpdaterPlatformKey, readonly string[]>
+> = {
+  "macos-aarch64": ["darwin-aarch64"],
+  "macos-x86_64": ["darwin-x86_64"],
+  "windows-x86_64": ["windows-x86_64"],
+  "windows-aarch64": ["windows-aarch64"],
+  "linux-x86_64": ["linux-x86_64-appimage", "linux-x86_64-deb"],
+  "linux-aarch64": ["linux-aarch64-appimage", "linux-aarch64-deb"],
+};
+
+/** Every target key a complete release must carry. */
+export const REQUIRED_UPDATER_TARGET_KEYS: readonly string[] = VALID_UPDATER_PLATFORM_KEYS.flatMap(
+  (key) => UPDATER_TARGET_KEYS_BY_PLATFORM[key],
+);
+
+export interface UpdaterFragmentTarget {
+  targetKey: string;
+  fileName: string;
+  size: number;
+  sha256: string;
+}
 
 export interface UpdaterFragment {
   platformKey: UpdaterPlatformKey;
   version: string;
-  format: UpdaterPayloadFormat;
-  fileName: string;
-  signature: string;
-}
-
-export interface LatestJsonPlatformEntry {
-  url: string;
-  signature: string;
-  format: UpdaterPayloadFormat;
-}
-
-export interface LatestJsonManifest {
-  version: string;
-  notes?: string;
-  pub_date: string;
-  platforms: Partial<Record<UpdaterPlatformKey, LatestJsonPlatformEntry>>;
+  targets: UpdaterFragmentTarget[];
 }
 
 export interface BuildReleaseUrlParams {
@@ -45,26 +68,14 @@ export interface BuildReleaseUrlParams {
   fileName: string;
 }
 
-export interface BuildLatestJsonParams {
-  version: string;
-  tag: string;
-  fragments: readonly UpdaterFragment[];
-  owner?: string;
-  repo?: string;
-  notes?: string;
-  pubDate?: string;
-}
-
-const VALID_FORMATS = new Set<UpdaterPayloadFormat>(["app", "nsis", "wix", "appimage"]);
 const VALID_PLATFORM_KEY_SET = new Set<string>(VALID_UPDATER_PLATFORM_KEYS);
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const ED25519_PUBLIC_KEY_BYTES = 32;
+const MINISIGN_PUBLIC_KEY_BYTES = 42;
 const MINISIGN_ED_ALG_0 = 0x45; // 'E'
 const MINISIGN_ED_ALG_1 = 0x64; // 'd'
-const MINISIGN_PUBLIC_KEY_BYTES = 42;
-const MINISIGN_SECRET_KEY_BYTES = 158;
-const UTF8_STRICT_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 function decodeStrictBase64(value: string): Buffer | null {
   const compact = value.trim();
@@ -75,124 +86,36 @@ function decodeStrictBase64(value: string): Buffer | null {
   return buf.toString("base64") === compact ? buf : null;
 }
 
-function tryDecodeUtf8(bytes: Buffer): string | null {
-  try {
-    return UTF8_STRICT_DECODER.decode(bytes);
-  } catch {
-    return null;
-  }
-}
-
-function isValidMinisignPublicKeyLine(rawLine: string): boolean {
-  const bytes = decodeStrictBase64(rawLine);
-  return Boolean(
-    bytes &&
-      bytes.length === MINISIGN_PUBLIC_KEY_BYTES &&
-      bytes[0] === MINISIGN_ED_ALG_0 &&
-      bytes[1] === MINISIGN_ED_ALG_1,
-  );
-}
-
-function isValidMinisignPublicKeyBlock(text: string): boolean {
-  const lines = text.trim().split(/\r?\n/);
-  return (
-    lines.length === 2 &&
-    Boolean(lines[0]?.startsWith("untrusted comment:")) &&
-    isValidMinisignPublicKeyLine(lines[1] ?? "")
-  );
-}
-
-function isValidMinisignSecretKeyBlock(text: string): boolean {
-  const lines = text.trim().split(/\r?\n/);
-  if (lines.length !== 2 || !lines[0]?.startsWith("untrusted comment:")) {
-    return false;
-  }
-  const keyBytes = decodeStrictBase64(lines[1] ?? "");
-  return Boolean(
-    keyBytes &&
-      keyBytes.length === MINISIGN_SECRET_KEY_BYTES &&
-      keyBytes[0] === MINISIGN_ED_ALG_0 &&
-      keyBytes[1] === MINISIGN_ED_ALG_1,
-  );
-}
-
-function isExistingRegularFile(candidate: string): boolean {
-  try {
-    return fsSync.statSync(candidate).isFile();
-  } catch {
-    return false;
-  }
-}
-
 /**
- * Validates a Minisign updater public key, mirroring
- * `crates/cowork-desktop/src/native/updater.rs::decode_minisign_public_key`.
+ * Validates a `rune-update` Ed25519 public key, mirroring
+ * `crates/cowork-desktop/src/native/updater.rs::decode_public_key` (standard base64, 32 bytes).
  */
-export function validateMinisignPublicKey(raw: string): void {
+export function validateEd25519PublicKey(raw: string): void {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new Error(
-      "Minisign public key is empty. Generate a Minisign keypair with `cargo packager signer generate`.",
+      "COWORK_UPDATER_PUBKEY is empty. Generate an Ed25519 keypair with `cargo run -p cowork-release -- keygen`.",
     );
   }
-  if (isValidMinisignPublicKeyLine(trimmed)) {
+  const decoded = decodeStrictBase64(trimmed);
+  if (decoded?.length === ED25519_PUBLIC_KEY_BYTES) {
     return;
   }
-  if (trimmed.startsWith("untrusted comment:")) {
-    if (isValidMinisignPublicKeyBlock(trimmed)) {
-      return;
-    }
-    throw new Error(
-      'Invalid Minisign public key block: expected "untrusted comment: ..." followed by a 42-byte Ed Minisign public key ("RW..."). Generate one with `cargo packager signer generate`.',
+  const looksLikeMinisign =
+    trimmed.startsWith("untrusted comment:") ||
+    Boolean(
+      decoded &&
+        decoded.length === MINISIGN_PUBLIC_KEY_BYTES &&
+        decoded[0] === MINISIGN_ED_ALG_0 &&
+        decoded[1] === MINISIGN_ED_ALG_1,
     );
-  }
-  const decodedBytes = decodeStrictBase64(trimmed);
-  if (decodedBytes) {
-    const decodedText = tryDecodeUtf8(decodedBytes)?.trim();
-    if (
-      decodedText &&
-      (isValidMinisignPublicKeyBlock(decodedText) || isValidMinisignPublicKeyLine(decodedText))
-    ) {
-      return;
-    }
-    if (decodedBytes.length === 32) {
-      throw new Error(
-        'Invalid Minisign public key: received a raw 32-byte Ed25519 key instead of a 42-byte Minisign "Ed" public key ("RW...") or base64-encoded Minisign pubkey box. Generate a Minisign keypair with `cargo packager signer generate`.',
-      );
-    }
+  if (looksLikeMinisign) {
+    throw new Error(
+      "Invalid COWORK_UPDATER_PUBKEY: received a legacy Minisign public key instead of a base64 32-byte Ed25519 public key. Generate one with `cargo run -p cowork-release -- keygen`.",
+    );
   }
   throw new Error(
-    'Invalid Minisign public key: expected a Minisign "RW..." public key (42 bytes starting with "Ed"), a raw "untrusted comment:" block, or a base64-encoded Minisign pubkey box. Generate one with `cargo packager signer generate`.',
-  );
-}
-
-/**
- * Validates a Minisign updater private key for `cargo-packager 0.11.8`'s `decode_private_key`.
- * Accepts either a path to an existing cargo-packager key file or a base64-encoded UTF-8
- * Minisign `untrusted comment:` secret key box.
- */
-export function validateMinisignPrivateKey(raw: string): void {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new Error(
-      "Minisign private key is empty. Generate a Minisign keypair with `cargo packager signer generate`.",
-    );
-  }
-  const keyContent = isExistingRegularFile(trimmed)
-    ? fsSync.readFileSync(trimmed, "utf8").trim()
-    : trimmed;
-  if (keyContent.startsWith("untrusted comment:")) {
-    throw new Error(
-      "Invalid Minisign private key for cargo-packager 0.11.8: expected a base64-encoded UTF-8 Minisign secret key box (not raw multi-line text). Generate one with `cargo packager signer generate`.",
-    );
-  }
-  const decodedBytes = decodeStrictBase64(keyContent);
-  const decodedText = decodedBytes ? tryDecodeUtf8(decodedBytes)?.trim() : null;
-  if (decodedText && isValidMinisignSecretKeyBlock(decodedText)) {
-    return;
-  }
-  throw new Error(
-    'Invalid Minisign private key: expected a path to an existing cargo-packager key file or a base64-encoded UTF-8 Minisign secret key box ("untrusted comment:" + 158-byte "Ed" secret key). Generate a Minisign keypair with `cargo packager signer generate`.',
+    "COWORK_UPDATER_PUBKEY must be a base64 Ed25519 public key (32 bytes), as printed by `cowork-release keygen`.",
   );
 }
 
@@ -215,86 +138,96 @@ export function buildReleaseDownloadUrl(params: BuildReleaseUrlParams): string {
   return `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(fileName)}`;
 }
 
-export function buildLatestJsonManifest(params: BuildLatestJsonParams): LatestJsonManifest {
-  const version = normalizeSemverVersion(params.version);
-  const pubDate = (params.pubDate ?? new Date().toISOString()).trim();
-  if (!RFC3339_RE.test(pubDate)) {
-    throw new Error(`Invalid RFC 3339 pub_date: "${pubDate}".`);
-  }
-
-  const platforms: Partial<Record<UpdaterPlatformKey, LatestJsonPlatformEntry>> = {};
-  for (const fragment of params.fragments) {
-    if (!VALID_PLATFORM_KEY_SET.has(fragment.platformKey)) {
-      throw new Error(`Unsupported updater platform key "${fragment.platformKey}".`);
-    }
-    if (!VALID_FORMATS.has(fragment.format)) {
-      throw new Error(`Unsupported updater format "${fragment.format}".`);
-    }
-    const fragmentVersion = normalizeSemverVersion(fragment.version);
-    if (fragmentVersion !== version) {
-      throw new Error(
-        `Fragment for ${fragment.platformKey} has version ${fragmentVersion}, expected ${version}.`,
-      );
-    }
-    const signature = fragment.signature.trim();
-    if (!signature) {
-      throw new Error(`Empty signature in updater fragment for ${fragment.platformKey}.`);
-    }
-    if (platforms[fragment.platformKey]) {
-      throw new Error(`Duplicate updater fragment for ${fragment.platformKey}.`);
-    }
-    platforms[fragment.platformKey] = {
-      url: buildReleaseDownloadUrl({
-        owner: params.owner,
-        repo: params.repo,
-        tag: params.tag,
-        fileName: fragment.fileName,
-      }),
-      signature,
-      format: fragment.format,
-    };
-  }
-
-  const manifest: LatestJsonManifest = {
-    version,
-    pub_date: pubDate,
-    platforms,
-  };
-  const notes = params.notes?.trim();
-  if (notes) {
-    manifest.notes = notes;
-  }
-
-  validateLatestJsonManifest(manifest);
-  return manifest;
+/** Same rule `cowork-release` applies: one plain path segment. */
+function isSafeFileName(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name !== "." &&
+    name !== ".." &&
+    !/[/\\]/.test(name) &&
+    ![...name].some((ch) => {
+      const code = ch.codePointAt(0) ?? 0;
+      return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+    })
+  );
 }
 
-export function validateLatestJsonManifest(manifest: LatestJsonManifest): void {
-  normalizeSemverVersion(manifest.version);
-  if (!RFC3339_RE.test(manifest.pub_date)) {
-    throw new Error(`Invalid RFC 3339 pub_date: "${manifest.pub_date}".`);
+/** Streams a payload file and returns its byte size and lowercase hex SHA-256. */
+export async function hashUpdaterPayload(
+  filePath: string,
+): Promise<{ size: number; sha256: string }> {
+  const hash = createHash("sha256");
+  let size = 0;
+  for await (const chunk of fsSync.createReadStream(filePath)) {
+    const buf = chunk as Buffer;
+    size += buf.length;
+    hash.update(buf);
   }
-  const entries = Object.entries(manifest.platforms);
-  if (entries.length === 0) {
-    throw new Error("latest.json manifest must contain at least one platform entry.");
+  return { size, sha256: hash.digest("hex") };
+}
+
+/** Throws unless the fragment is well formed and only names its platform's target keys. */
+export function validateUpdaterFragment(fragment: UpdaterFragment, source = "fragment"): void {
+  if (!VALID_PLATFORM_KEY_SET.has(fragment.platformKey)) {
+    throw new Error(`Unsupported updater platform key "${fragment.platformKey}" in ${source}.`);
   }
-  for (const [key, entry] of entries) {
-    if (!VALID_PLATFORM_KEY_SET.has(key)) {
-      throw new Error(`Invalid platform key "${key}" in latest.json manifest.`);
+  normalizeSemverVersion(fragment.version);
+  if (!Array.isArray(fragment.targets) || fragment.targets.length === 0) {
+    throw new Error(`Updater fragment for ${fragment.platformKey} lists no targets (${source}).`);
+  }
+  const allowed = new Set(UPDATER_TARGET_KEYS_BY_PLATFORM[fragment.platformKey]);
+  const seen = new Set<string>();
+  for (const target of fragment.targets) {
+    if (!allowed.has(target.targetKey)) {
+      throw new Error(
+        `Updater target "${target.targetKey}" is not valid for ${fragment.platformKey} (expected one of ${[...allowed].join(", ")}).`,
+      );
     }
-    if (!entry) {
-      throw new Error(`Missing entry object for platform "${key}".`);
+    if (seen.has(target.targetKey)) {
+      throw new Error(`Duplicate updater target "${target.targetKey}" in ${source}.`);
     }
-    if (!VALID_FORMATS.has(entry.format)) {
-      throw new Error(`Invalid format "${entry.format}" for platform "${key}".`);
+    seen.add(target.targetKey);
+    if (!isSafeFileName(target.fileName)) {
+      throw new Error(`Updater target "${target.targetKey}" has an unsafe file name.`);
     }
-    if (!entry.url.startsWith("https://")) {
-      throw new Error(`Updater asset URL for "${key}" must use https:// (got "${entry.url}").`);
+    if (!Number.isSafeInteger(target.size) || target.size <= 0) {
+      throw new Error(`Updater target "${target.targetKey}" has an invalid size ${target.size}.`);
     }
-    if (!entry.signature.trim()) {
-      throw new Error(`Updater signature for "${key}" must not be empty.`);
+    if (!SHA256_HEX_RE.test(target.sha256)) {
+      throw new Error(
+        `Updater target "${target.targetKey}" sha256 must be 64 lowercase hex characters.`,
+      );
     }
   }
+}
+
+/** Hashes each payload file and returns the fragment for one platform's packaging job. */
+export async function buildUpdaterFragment(params: {
+  platformKey: UpdaterPlatformKey;
+  version: string;
+  payloads: ReadonlyArray<{ targetKey: string; filePath: string }>;
+}): Promise<UpdaterFragment> {
+  const targets: UpdaterFragmentTarget[] = [];
+  for (const payload of params.payloads) {
+    const { size, sha256 } = await hashUpdaterPayload(payload.filePath);
+    targets.push({
+      targetKey: payload.targetKey,
+      fileName: path.basename(payload.filePath),
+      size,
+      sha256,
+    });
+  }
+  const fragment: UpdaterFragment = {
+    platformKey: params.platformKey,
+    version: normalizeSemverVersion(params.version),
+    targets,
+  };
+  validateUpdaterFragment(fragment);
+  return fragment;
+}
+
+export function updaterFragmentFileName(platformKey: UpdaterPlatformKey): string {
+  return `updater-fragment-${platformKey}.json`;
 }
 
 async function collectFragmentFilesRecursive(dir: string): Promise<string[]> {
@@ -315,115 +248,112 @@ async function collectFragmentFilesRecursive(dir: string): Promise<string[]> {
   return results.sort();
 }
 
+/** Reads and validates every `updater-fragment-*.json` under `dir` (recursively). */
 export async function readFragmentsFromDirectory(dir: string): Promise<UpdaterFragment[]> {
   const files = await collectFragmentFilesRecursive(dir);
   const fragments: UpdaterFragment[] = [];
+  const platforms = new Set<string>();
   for (const file of files) {
     const raw = JSON.parse(await fs.readFile(file, "utf8")) as Partial<UpdaterFragment>;
     if (
       typeof raw.platformKey !== "string" ||
       typeof raw.version !== "string" ||
-      typeof raw.format !== "string" ||
-      typeof raw.fileName !== "string" ||
-      typeof raw.signature !== "string"
+      !Array.isArray(raw.targets) ||
+      !raw.targets.every(
+        (t) =>
+          t &&
+          typeof t.targetKey === "string" &&
+          typeof t.fileName === "string" &&
+          typeof t.size === "number" &&
+          typeof t.sha256 === "string",
+      )
     ) {
       throw new Error(`Malformed updater fragment file: ${file}`);
     }
-    fragments.push({
+    const fragment: UpdaterFragment = {
       platformKey: raw.platformKey as UpdaterPlatformKey,
       version: raw.version,
-      format: raw.format as UpdaterPayloadFormat,
-      fileName: raw.fileName,
-      signature: raw.signature,
-    });
+      targets: raw.targets.map((t) => ({
+        targetKey: t.targetKey,
+        fileName: t.fileName,
+        size: t.size,
+        sha256: t.sha256,
+      })),
+    };
+    validateUpdaterFragment(fragment, file);
+    if (platforms.has(fragment.platformKey)) {
+      throw new Error(`Duplicate updater fragment for ${fragment.platformKey}: ${file}`);
+    }
+    platforms.add(fragment.platformKey);
+    fragments.push(fragment);
   }
   return fragments;
 }
 
-interface ManifestCliOptions {
-  inDir: string;
-  outPath: string;
-  version: string;
-  tag: string;
-  owner: string;
-  repo: string;
-  notes?: string;
-  pubDate?: string;
+/** Runs one `cowork-release` subcommand (`args` excludes the binary). */
+export type CoworkReleaseRunner = (
+  args: readonly string[],
+  options?: { env?: NodeJS.ProcessEnv },
+) => Promise<void>;
+
+/** Env vars a `cargo build` of the release tool must never see. */
+const RELEASE_SECRET_ENV_KEYS = ["COWORK_UPDATER_SIGNING_KEY"] as const;
+
+function withoutReleaseSecrets(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = { ...env };
+  for (const key of RELEASE_SECRET_ENV_KEYS) {
+    delete out[key];
+  }
+  return out;
 }
 
-export function parseManifestCliArgs(argv: readonly string[]): ManifestCliOptions {
-  const getValue = (flag: string): string | undefined => {
-    const idx = argv.indexOf(flag);
-    if (idx !== -1 && idx + 1 < argv.length) {
-      return argv[idx + 1];
+/**
+ * Returns the `cowork-release` binary: `COWORK_RELEASE_BIN` when set, otherwise a host
+ * `cargo build -p cowork-release --release` in `root`.
+ */
+export async function resolveCoworkReleaseBin(params: {
+  root: string;
+  env?: NodeJS.ProcessEnv;
+}): Promise<string> {
+  const env = params.env ?? process.env;
+  const override = env.COWORK_RELEASE_BIN?.trim();
+  if (override) {
+    const resolved = path.resolve(params.root, override);
+    if (!fsSync.existsSync(resolved)) {
+      throw new Error(`COWORK_RELEASE_BIN points at a missing file: ${resolved}`);
     }
-    const prefix = `${flag}=`;
-    const eq = argv.find((arg) => arg.startsWith(prefix));
-    return eq ? eq.slice(prefix.length) : undefined;
-  };
-
-  const inDir = getValue("--in-dir");
-  const outPath = getValue("--out") ?? "latest.json";
-  const version = getValue("--version");
-  const tag = getValue("--tag") ?? (version ? `v${normalizeSemverVersion(version)}` : undefined);
-  const owner = getValue("--owner") ?? DEFAULT_GITHUB_OWNER;
-  const repo = getValue("--repo") ?? DEFAULT_GITHUB_REPO;
-  const notes = getValue("--notes");
-  const pubDate = getValue("--pub-date");
-
-  if (!inDir) {
-    throw new Error("Missing required --in-dir <directory-with-updater-fragments>.");
+    return resolved;
   }
-  if (!version) {
-    throw new Error("Missing required --version <semver>.");
-  }
-  if (!tag) {
-    throw new Error("Missing required --tag <release-tag>.");
-  }
-
-  return {
-    inDir: path.resolve(inDir),
-    outPath: path.resolve(outPath),
-    version,
-    tag,
-    owner,
-    repo,
-    notes,
-    pubDate,
-  };
-}
-
-async function main() {
-  if (process.argv.includes("--help") || process.argv.includes("-h")) {
-    console.log(
-      "Usage: bun scripts/desktop_rune_release_manifest.ts --in-dir <dir> --version <semver> [--tag <tag>] [--out <latest.json>] [--owner <owner>] [--repo <repo>] [--notes <text>] [--pub-date <iso8601>]",
-    );
-    return;
-  }
-  const opts = parseManifestCliArgs(process.argv.slice(2));
-  const fragments = await readFragmentsFromDirectory(opts.inDir);
-  if (fragments.length === 0) {
-    throw new Error(`No updater-fragment-*.json files found in ${opts.inDir}.`);
-  }
-  const manifest = buildLatestJsonManifest({
-    version: opts.version,
-    tag: opts.tag,
-    owner: opts.owner,
-    repo: opts.repo,
-    notes: opts.notes,
-    pubDate: opts.pubDate,
-    fragments,
+  const targetDir = env.CARGO_TARGET_DIR?.trim()
+    ? path.resolve(params.root, env.CARGO_TARGET_DIR.trim())
+    : path.join(params.root, "target");
+  console.log("[release] Building cowork-release (host, release)...");
+  await runCommand(["cargo", "build", "-p", "cowork-release", "--release", "--locked"], {
+    cwd: params.root,
+    env: withoutReleaseSecrets(env),
   });
-  await fs.mkdir(path.dirname(opts.outPath), { recursive: true });
-  await fs.writeFile(opts.outPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-  console.log(
-    `[release-manifest] Wrote ${opts.outPath} (${Object.keys(manifest.platforms).length} platform(s))`,
+  const bin = path.join(
+    targetDir,
+    "release",
+    hostPlatform() === "win32" ? "cowork-release.exe" : "cowork-release",
   );
+  if (!fsSync.existsSync(bin)) {
+    throw new Error(`cargo build did not produce ${bin}`);
+  }
+  return bin;
 }
 
-if (import.meta.main) {
-  await main().catch((err) => {
-    console.error(err instanceof Error ? err.message : String(err));
-    process.exit(1);
-  });
+/** A runner that resolves (and if needed builds) `cowork-release` on first use. */
+export function createCoworkReleaseRunner(params: {
+  root: string;
+  env?: NodeJS.ProcessEnv;
+}): CoworkReleaseRunner {
+  let bin: Promise<string> | undefined;
+  return async (args, options = {}) => {
+    bin ??= resolveCoworkReleaseBin(params);
+    await runCommand([await bin, ...args], {
+      cwd: params.root,
+      env: options.env ?? withoutReleaseSecrets(params.env ?? process.env),
+    });
+  };
 }

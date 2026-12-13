@@ -115,30 +115,50 @@ All product/session/tool logic lives in `crates/cowork-server` and `crates/cowor
 | Chat views | `chat` | `crates/cowork-desktop/src/views/chat/` — landing, virtualized feed, markdown, activity/tool cards, approvals/questions, composer, attachments, agent run viewer |
 | App shell & overlays | `shell` | `crates/cowork-desktop/src/views/shell/` — main/quick-chat/utility shells, top bar, sidebar, command palette, search, onboarding, toasts, task views, context inspector, inline preview |
 | Settings | `settings` | `crates/cowork-desktop/src/views/settings/` — settings shell and pages (`models`, `subagents`, `toolAccess`, `defaults`, `profileMemory`, `remoteAccess`, `backup`, `chats`, `usage`, `privacyTelemetry`, `desktop`, `updates`, `experiments`, `diagnostics`) |
-| Native host integration | `native` | `crates/cowork-desktop/src/native/` — sidecar lifecycle, state persistence (including legacy desktop state migration), path/root security, redacting local logs, file explorer/watcher/preview, OS dialogs, menus, tray/global shortcut, notifications, diagnostics, remote access, Minisign auto-updater |
+| Native host integration | `native` | `crates/cowork-desktop/src/native/` — sidecar lifecycle, state persistence (including legacy desktop state migration), path/root security, redacting local logs, file explorer/watcher/preview, OS dialogs, menus, tray/global shortcut, notifications, diagnostics, remote access, `rune-update` auto-updater |
 
 ## Packaging & releases
 
-Native desktop installers, signed archives, and updater feeds are built with `cargo-packager` (`0.11.8`), without putting packaging metadata in `crates/cowork-desktop/Cargo.toml`.
+Native desktop installers are built with `cargo-packager` (`0.11.8`), without putting packaging metadata in `crates/cowork-desktop/Cargo.toml`. Self-update payloads and the signed update feed are produced by [`crates/cowork-release`](../cowork-release) for Anomaly's `rune-update`.
 
-- **Local unsigned macOS build** (creates `.app`, `.dmg`, `.app.tar.gz`, and legacy `-mac.zip` under `target/rune-package/<platformKey>/out/`):
+- **Local unsigned macOS build** (creates `.app`, `.dmg`, the `.app.tar.zst` update payload, legacy `-mac.zip`, and `updater-fragment-<platformKey>.json` under `target/rune-package/<platformKey>/out/`):
   ```bash
   bun run desktop:rune:package -- --unsigned
   ```
 - **Packaging inputs**: [`crates/cowork-desktop/packaging/Packager.toml`](packaging/Packager.toml) (authoritative version source, shared identity `com.cowork.desktop`, product `Cowork`, min macOS `12.0`), `entitlements.mac.plist`, Windows NSIS template [`packaging/nsis/installer.nsi`](packaging/nsis/installer.nsi), and icons under `packaging/icons/`. Runtime staging pulls `dist/{prompts,config,skills,workflows}`, the target `cowork-server` sidecar + `cowork-server-manifest.json`, and `tray/icon.{png,ico}`. Windows sandboxing runs in-process via Microsoft Execution Containers (`mxc-sdk`), so no separate helper binaries or hash manifests are bundled.
-- **Release pipeline**: [`.github/workflows/desktop-rune-release.yml`](../../.github/workflows/desktop-rune-release.yml) builds all 6 targets (`macos-{aarch64,x86_64}`, `windows-{x86_64,aarch64}`, `linux-{x86_64,aarch64}`) on `v*` or `desktop-rune-v*` tags (and `workflow_dispatch`), Minisign-signs updater payloads, and assembles Rune's native `latest.json` feed alongside lightweight legacy Electron → Rune auto-upgrade handoff feeds (`latest-mac.yml`, `latest.yml`, `latest-arm64.yml`, and macOS `Cowork_<ver>_<arm64|x64>-mac.zip`) via [`scripts/assemble_rune_release.ts`](../../scripts/assemble_rune_release.ts). Non-desktop release workflows (`cowork-server-release.yml`) explicitly set `make_latest: "false"` so they cannot displace the desktop `Latest` release.
-- **Trusted refs & GitHub Environment protection**: The `validate` job rejects signed or release-publishing `workflow_dispatch` runs unless dispatched from `refs/heads/main` or `refs/tags/*`. In addition, signed `package` runs and the `release` publishing job target the protected `release` GitHub Actions Environment (restricted to `main`, `v*`, and `desktop-rune-v*` tags), so signing secrets stored in `release` are inaccessible to untrusted branches even if a workflow file is modified.
+- **Release pipeline**: [`.github/workflows/desktop-rune-release.yml`](../../.github/workflows/desktop-rune-release.yml) builds all 6 targets (`macos-{aarch64,x86_64}`, `windows-{x86_64,aarch64}`, `linux-{x86_64,aarch64}`) on `v*` or `desktop-rune-v*` tags (and `workflow_dispatch`). Each packaging job writes its update payloads and an `updater-fragment-<platformKey>.json`; the `assemble-candidate` job turns the fragments into one signed `latest.json` via [`scripts/assemble_rune_release.ts`](../../scripts/assemble_rune_release.ts) and `cowork-release manifest`, alongside lightweight legacy Electron → Rune auto-upgrade handoff feeds (`latest-mac.yml`, `latest.yml`, `latest-arm64.yml`, and macOS `Cowork_<ver>_<arm64|x64>-mac.zip`), then verifies both with `cowork-release verify` and SHA-512 checks. Non-desktop release workflows (`cowork-server-release.yml`) explicitly set `make_latest: "false"` so they cannot displace the desktop `Latest` release.
+- **Trusted refs & GitHub Environment protection**: The `validate` job rejects signed or release-publishing `workflow_dispatch` runs unless dispatched from `refs/heads/main` or `refs/tags/*`. In addition, signed `package` and `assemble-candidate` runs and the `release` publishing job target the protected `release` GitHub Actions Environment (restricted to `main`, `v*`, and `desktop-rune-v*` tags), so signing secrets stored in `release` are inaccessible to untrusted branches even if a workflow file is modified.
+
+### Self-updater (`rune-update`)
+
+The app checks `https://github.com/mweinbach/agent-coworker/releases/latest/download/latest.json` (override at build time with `COWORK_UPDATER_FEED_URL`). That feed is a `rune-update` `schema: 1` manifest for app `cowork`, artifact `desktop`, channel `stable`; every target entry carries the payload's size, SHA-256, and an Ed25519 signature the app checks against the public key compiled in from `COWORK_UPDATER_PUBKEY`. The `sequence` is the release's publish time in Unix seconds.
+
+| Target key | Payload |
+| --- | --- |
+| `darwin-aarch64`, `darwin-x86_64` | `Cowork_<version>_<aarch64\|x64>.app.tar.zst`: the codesigned `Cowork.app`, packed under a `Cowork.app/` root after codesigning |
+| `windows-x86_64`, `windows-aarch64` | `Cowork_<version>_<x64\|arm64>.tar.zst`: the NSIS install-directory layout (`cowork-desktop.exe` plus `dist/`, `binaries/`, `tray/`) at the archive root; the `-setup.exe` installer still ships for first installs |
+| `linux-<x86_64\|aarch64>-appimage` | `Cowork_<version>_<x86_64\|aarch64>.AppImage` |
+| `linux-<x86_64\|aarch64>-deb` | `Cowork_<version>_<amd64\|arm64>.deb` (offered as a download) |
+
+One-time key setup:
+
+```bash
+cargo run -p cowork-release -- keygen
+```
+
+Store `secretKey` as the repository secret `COWORK_UPDATER_SIGNING_KEY` and `publicKey` as the repository variable `COWORK_UPDATER_PUBKEY`. Only the release assembly step reads the secret; packaging needs just the public key. Rotating the key means shipping a build that trusts the new public key before signing a feed with it.
+
+Local checks: `bun scripts/assemble_rune_release.ts assemble --artifacts-dir <dir> --out-dir <dir> --version <v> --tag v<v>` writes an unsigned `latest.json` when `COWORK_UPDATER_SIGNING_KEY` is unset (clients reject it), and `bun scripts/assemble_rune_release.ts verify --dir <dir> --version <v> --tag v<v> --public-key <base64>` verifies a signed one. Both use `COWORK_RELEASE_BIN` when set and otherwise build `cowork-release` with Cargo.
 
 ### CI Secrets & Variables
 
-- **Updater feed (Minisign)** — generate keypairs with `cargo packager signer generate` (raw 32-byte Ed25519 keys are rejected up front during `validate` and packaging):
-  - `vars.COWORK_UPDATER_PUBKEY`: Minisign public key compiled into `cowork-desktop` (`COWORK_UPDATER_PUBKEY` / `CARGO_PACKAGER_SIGN_PUBLIC_KEY`). Accepts a bare 42-byte `RW...` key, multi-line `untrusted comment:` block, or base64-encoded Minisign pubkey box.
-  - `secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY` (or alias `secrets.COWORK_UPDATER_SIGNING_KEY`): Base64-encoded UTF-8 Minisign `untrusted comment:` secret key box (or path to a `cargo packager signer generate` key file) used to sign `.app.tar.gz`, `*-setup.exe`, and `*.AppImage` updater payloads.
-  - `secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD`: Password for encrypted Minisign private keys (optional).
+- **Updater feed (`rune-update`, Ed25519)** — generate keypairs with `cargo run -p cowork-release -- keygen` (legacy Minisign keys are rejected up front during `validate` and packaging):
+  - `vars.COWORK_UPDATER_PUBKEY`: base64 32-byte Ed25519 public key compiled into `cowork-desktop`.
+  - `secrets.COWORK_UPDATER_SIGNING_KEY`: base64 Ed25519 signing key; used only by the `assemble-candidate` job to sign `latest.json`, which also checks that it matches `vars.COWORK_UPDATER_PUBKEY`.
 - **macOS signing & Apple notarization** (required when `require_sign=true` or promoting `Latest`):
   - `secrets.APPLE_CERTIFICATE` (or `CSC_LINK`) + `secrets.APPLE_CERTIFICATE_PASSWORD` (or `CSC_KEY_PASSWORD`), and optional `secrets.APPLE_SIGNING_IDENTITY`.
   - App Store Connect API key: `secrets.APPLE_API_KEY` (Key ID, or PEM key content when paired with `secrets.APPLE_API_KEY_ID`) + `secrets.APPLE_API_ISSUER` (or `APPLE_API_KEY_ISSUER`) + `APPLE_API_KEY_PATH` when passed via path; or Apple ID fallback (`secrets.APPLE_ID`, `secrets.APPLE_PASSWORD` / `APPLE_APP_SPECIFIC_PASSWORD`, `secrets.APPLE_TEAM_ID`).
-- **Windows Authenticode** (applied automatically on signed runs whenever credentials are configured; otherwise warns and continues while still enforcing Minisign updater signing unless `require_windows_sign=true` / `--require-windows-sign` is passed):
+- **Windows Authenticode** (applied automatically on signed runs whenever credentials are configured; otherwise warns and continues while still enforcing `rune-update` signing unless `require_windows_sign=true` / `--require-windows-sign` is passed):
   - `secrets.WIN_CSC_LINK` + `secrets.WIN_CSC_KEY_PASSWORD` (PFX base64/path + password), or `secrets.WINDOWS_CERTIFICATE_THUMBPRINT`, or `secrets.WINDOWS_SIGN_COMMAND` (`CARGO_PACKAGER_WINDOWS_SIGN_COMMAND`).
 - **Optional build-time telemetry (`vars`)**:
   - `COWORK_SENTRY_DSN`, `COWORK_SENTRY_ENVIRONMENT`, `COWORK_POSTHOG_KEY`, `COWORK_POSTHOG_HOST`, `COWORK_POSTHOG_ENVIRONMENT`. (`LANGFUSE_BASE_URL`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_SECRET_KEY` are server/runtime-only environment variables and are not injected by the desktop release workflow.)

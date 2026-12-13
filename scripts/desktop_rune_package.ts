@@ -12,12 +12,13 @@ import {
   SIDECAR_MANIFEST_NAME,
 } from "../src/platform/sidecar";
 import {
+  buildUpdaterFragment,
+  type CoworkReleaseRunner,
+  createCoworkReleaseRunner,
   normalizeSemverVersion,
-  type UpdaterFragment,
-  type UpdaterPayloadFormat,
   type UpdaterPlatformKey,
-  validateMinisignPrivateKey,
-  validateMinisignPublicKey,
+  updaterFragmentFileName,
+  validateEd25519PublicKey,
 } from "./desktop_rune_release_manifest";
 import {
   pathExists,
@@ -37,16 +38,27 @@ function resolveMacDmgName(arch: string, version: string): string {
   return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${macArch}.dmg`;
 }
 
-function resolveMacTarGzName(arch: string, version: string): string {
+function resolveMacUpdaterPayloadName(arch: string, version: string): string {
   const normVersion = normalizeSemverVersion(version);
   const macArch = normalizeArchName(arch) === "arm64" ? "aarch64" : "x64";
-  return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${macArch}.app.tar.gz`;
+  return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${macArch}.app.tar.zst`;
 }
 
 function resolveLegacyMacZipName(arch: string, version: string): string {
   const normVersion = normalizeSemverVersion(version);
   const normArch = normalizeArchName(arch);
   return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${normArch}-mac.zip`;
+}
+
+function resolveWindowsUpdaterPayloadName(arch: string, version: string): string {
+  const normVersion = normalizeSemverVersion(version);
+  const winArch = normalizeArchName(arch) === "arm64" ? "arm64" : "x64";
+  return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${winArch}.tar.zst`;
+}
+
+function resolveLinuxDebName(arch: string, version: string): string {
+  const debArch = normalizeArchName(arch) === "arm64" ? "arm64" : "amd64";
+  return `${EXPECTED_PRODUCT_NAME}_${normalizeSemverVersion(version)}_${debArch}.deb`;
 }
 
 function resolveWindowsInstallerName(arch: string, version: string): string {
@@ -129,6 +141,13 @@ const VALID_PACKAGER_FORMATS = new Set<PackagerFormat>([
   "appimage",
 ]);
 
+const STRIPPED_BUILD_ENV_KEYS = [
+  "COWORK_UPDATER_SIGNING_KEY",
+  "CARGO_PACKAGER_SIGN_PRIVATE_KEY",
+  "CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD",
+  "CARGO_PACKAGER_SIGN_PUBLIC_KEY",
+] as const;
+
 const TELEMETRY_BUILD_ENV_KEYS = [
   "COWORK_SENTRY_DSN",
   "COWORK_SENTRY_ENVIRONMENT",
@@ -195,34 +214,68 @@ export function resolveDefaultFormats(platform: NodeJS.Platform): PackagerFormat
   }
 }
 
-export function resolveUpdaterPayloadDescriptor(
+/**
+ * How a packaging job produces one update payload: `pack-app` packs the codesigned macOS bundle,
+ * `pack-install-dir` packs the Windows install-directory layout, and `installer` publishes a
+ * Linux package cargo-packager already wrote.
+ */
+export type UpdaterPayloadSource = "pack-app" | "pack-install-dir" | "installer";
+
+export interface UpdaterTargetDescriptor {
+  targetKey: string;
+  fileName: string;
+  source: UpdaterPayloadSource;
+}
+
+/** The `rune-update` targets one platform's packaging job publishes for the selected formats. */
+export function resolveUpdaterTargets(
   platform: NodeJS.Platform,
   arch: string,
   version: string,
   formats: readonly PackagerFormat[],
-): { format: UpdaterPayloadFormat; fileName: string } | null {
+): UpdaterTargetDescriptor[] {
   const normVersion = normalizeSemverVersion(version);
   const normArch = normalizeArchName(arch);
+  const keyArch = normArch === "arm64" ? "aarch64" : "x86_64";
   if (platform === "darwin") {
-    const macArch = normArch === "arm64" ? "aarch64" : "x64";
-    if (!formats.includes("app")) return null;
-    return { format: "app", fileName: `Cowork_${normVersion}_${macArch}.app.tar.gz` };
+    if (!formats.includes("app")) return [];
+    return [
+      {
+        targetKey: `darwin-${keyArch}`,
+        fileName: resolveMacUpdaterPayloadName(normArch, normVersion),
+        source: "pack-app",
+      },
+    ];
   }
   if (platform === "win32") {
-    if (formats.includes("nsis")) {
-      const winArch = normArch === "arm64" ? "arm64" : "x64";
-      return { format: "nsis", fileName: `Cowork_${normVersion}_${winArch}-setup.exe` };
-    }
-    if (formats.includes("wix")) {
-      const winArch = normArch === "arm64" ? "arm64" : "x64";
-      return { format: "wix", fileName: `Cowork_${normVersion}_${winArch}.msi` };
-    }
-    return null;
+    if (!formats.includes("nsis")) return [];
+    return [
+      {
+        targetKey: `windows-${keyArch}`,
+        fileName: resolveWindowsUpdaterPayloadName(normArch, normVersion),
+        source: "pack-install-dir",
+      },
+    ];
   }
-  if (platform === "linux" && formats.includes("appimage")) {
-    return { format: "appimage", fileName: resolveLinuxAppImageName(normArch, normVersion) };
+  if (platform === "linux") {
+    const targets: UpdaterTargetDescriptor[] = [];
+    if (formats.includes("appimage")) {
+      targets.push({
+        targetKey: `linux-${keyArch}-appimage`,
+        fileName: resolveLinuxAppImageName(normArch, normVersion),
+        source: "installer",
+      });
+    }
+    if (formats.includes("deb")) {
+      targets.push({
+        targetKey: `linux-${keyArch}-deb`,
+        fileName: resolveLinuxDebName(normArch, normVersion),
+        source: "installer",
+      });
+    }
+    return targets;
   }
-  return null;
+  return [];
 }
 
 function resolveLinuxAppImageName(arch: string, version: string): string {
@@ -235,7 +288,7 @@ export function resolveMacArchiveNames(arch: string, version: string) {
   const normArch = normalizeArchName(arch);
   return {
     dmgName: resolveMacDmgName(normArch, normVersion),
-    updaterTarGzName: resolveMacTarGzName(normArch, normVersion),
+    updaterPayloadName: resolveMacUpdaterPayloadName(normArch, normVersion),
     legacyZipName: resolveLegacyMacZipName(normArch, normVersion),
   };
 }
@@ -383,13 +436,16 @@ export function resolveCargoBuildEnv(
     out.MXC_TELEMETRY_COMPONENT_PATH = "";
   }
 
-  const pubkey =
-    baseEnv.COWORK_UPDATER_PUBKEY?.trim() ||
-    baseEnv.CARGO_PACKAGER_SIGN_PUBLIC_KEY?.trim() ||
-    baseEnv.CARGO_PACKAGER_SIGN_PUBKEY?.trim();
+  // The manifest signing key never belongs in a build, and cargo-packager's own updater
+  // signing (Minisign) must not run: rune-update manifests are signed at release assembly.
+  for (const key of STRIPPED_BUILD_ENV_KEYS) {
+    delete out[key];
+  }
+  const pubkey = baseEnv.COWORK_UPDATER_PUBKEY?.trim();
   if (pubkey) {
     out.COWORK_UPDATER_PUBKEY = pubkey;
-    out.CARGO_PACKAGER_SIGN_PUBLIC_KEY = pubkey;
+  } else {
+    delete out.COWORK_UPDATER_PUBKEY;
   }
 
   for (const key of TELEMETRY_BUILD_ENV_KEYS) {
@@ -455,33 +511,24 @@ export function buildCargoPackagerEnv(params: {
   return out;
 }
 
-export function validateUpdaterSignKeys(params: {
+/**
+ * Checks the updater public key compiled into the desktop app: a base64 32-byte Ed25519 key
+ * (`cowork-release keygen` `publicKey`). `--require-sign` makes it mandatory; the private key is
+ * only needed at release assembly, never at package time.
+ */
+export function validateUpdaterPublicKey(params: {
   requireSign: boolean;
   skipSign: boolean;
-  minisignPrivateKey?: string;
   updaterPublicKey?: string;
 }): void {
-  if (params.skipSign) return;
-  const privateKey = params.minisignPrivateKey?.trim();
-  const publicKey = params.updaterPublicKey?.trim();
-  if (params.requireSign) {
-    if (!privateKey) {
-      throw new Error(
-        "--require-sign specified, but CARGO_PACKAGER_SIGN_PRIVATE_KEY (or COWORK_UPDATER_SIGNING_KEY) is missing.",
-      );
+  const key = params.updaterPublicKey?.trim();
+  if (!key) {
+    if (params.requireSign && !params.skipSign) {
+      throw new Error("--require-sign specified, but COWORK_UPDATER_PUBKEY is missing.");
     }
-    if (!publicKey) {
-      throw new Error(
-        "--require-sign specified, but COWORK_UPDATER_PUBKEY (or CARGO_PACKAGER_SIGN_PUBLIC_KEY) is missing.",
-      );
-    }
+    return;
   }
-  if (privateKey) {
-    validateMinisignPrivateKey(privateKey);
-  }
-  if (publicKey) {
-    validateMinisignPublicKey(publicKey);
-  }
+  validateEd25519PublicKey(key);
 }
 
 export function assertWindowsAuthenticodePolicy(params: {
@@ -498,7 +545,7 @@ export function assertWindowsAuthenticodePolicy(params: {
   }
   if (params.requireSign) {
     (params.warn ?? console.warn)(
-      "::warning::Windows Authenticode signing credentials (WIN_CSC_LINK/WINDOWS_CERTIFICATE_THUMBPRINT/WINDOWS_SIGN_COMMAND) are missing; continuing without Authenticode signing while still enforcing Minisign updater signing (pass --require-windows-sign to fail closed).",
+      "::warning::Windows Authenticode signing credentials (WIN_CSC_LINK/WINDOWS_CERTIFICATE_THUMBPRINT/WINDOWS_SIGN_COMMAND) are missing; continuing without Authenticode signing while still enforcing rune-update signing (pass --require-windows-sign to fail closed).",
     );
   }
 }
@@ -704,6 +751,18 @@ export async function loadPackagerBaseConfig(root: string): Promise<Record<strin
   return Bun.TOML.parse(rawToml) as Record<string, unknown>;
 }
 
+/** Staged runtime resources and where each lands beside the main executable. */
+export function resolveStagedResourceMappings(stagedDir: string): StagedResourceMapping[] {
+  return [
+    { src: path.join(stagedDir, "dist", "prompts"), target: "dist/prompts" },
+    { src: path.join(stagedDir, "dist", "config"), target: "dist/config" },
+    { src: path.join(stagedDir, "dist", "skills"), target: "dist/skills" },
+    { src: path.join(stagedDir, "dist", "workflows"), target: "dist/workflows" },
+    { src: path.join(stagedDir, "binaries"), target: "binaries" },
+    { src: path.join(stagedDir, "tray"), target: "tray" },
+  ];
+}
+
 export function buildPackagerConfig(params: {
   root: string;
   baseConfig: Record<string, unknown>;
@@ -759,14 +818,7 @@ export function buildPackagerConfig(params: {
     nsisBase.template = resolveRepoPath(nsisBase.template);
   }
 
-  const resources: StagedResourceMapping[] = [
-    { src: path.join(stagedDir, "dist", "prompts"), target: "dist/prompts" },
-    { src: path.join(stagedDir, "dist", "config"), target: "dist/config" },
-    { src: path.join(stagedDir, "dist", "skills"), target: "dist/skills" },
-    { src: path.join(stagedDir, "dist", "workflows"), target: "dist/workflows" },
-    { src: path.join(stagedDir, "binaries"), target: "binaries" },
-    { src: path.join(stagedDir, "tray"), target: "tray" },
-  ];
+  const resources = resolveStagedResourceMappings(stagedDir);
 
   const rawBinaries = Array.isArray(baseConfig.binaries)
     ? (baseConfig.binaries as Array<{ path: string; main: boolean }>)
@@ -1058,9 +1110,23 @@ async function signStagedWindowsExesWithThumbprint(
   thumbprint: string,
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
+  await signWindowsExesWithThumbprint(
+    await listStagedWindowsExes(stagedDir),
+    thumbprint,
+    env,
+    stagedDir,
+  );
+}
+
+async function signWindowsExesWithThumbprint(
+  exes: readonly string[],
+  thumbprint: string,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): Promise<void> {
+  if (exes.length === 0) return;
   const signtool = await findWindowsSigntool(env);
   const timestampUrl = env.WINDOWS_TIMESTAMP_URL?.trim() || "http://timestamp.digicert.com";
-  const exes = await listStagedWindowsExes(stagedDir);
   for (const exePath of exes) {
     await runCommand(
       [
@@ -1076,7 +1142,7 @@ async function signStagedWindowsExesWithThumbprint(
         "sha256",
         exePath,
       ],
-      { cwd: stagedDir, env },
+      { cwd, env },
     );
   }
 }
@@ -1085,10 +1151,21 @@ async function signStagedWindowsExesWithCommand(
   stagedDir: string,
   commandTemplate: string,
 ): Promise<void> {
-  const exes = await listStagedWindowsExes(stagedDir);
+  await signWindowsExesWithCommand(
+    await listStagedWindowsExes(stagedDir),
+    commandTemplate,
+    stagedDir,
+  );
+}
+
+async function signWindowsExesWithCommand(
+  exes: readonly string[],
+  commandTemplate: string,
+  cwd: string,
+): Promise<void> {
   for (const exePath of exes) {
     const expanded = commandTemplate.replaceAll("%1", exePath);
-    await runCommand(["pwsh", "-NoProfile", "-Command", expanded], { cwd: stagedDir });
+    await runCommand(["pwsh", "-NoProfile", "-Command", expanded], { cwd });
   }
 }
 
@@ -1172,9 +1249,9 @@ async function normalizeGeneratedInstallerName(
 
 /**
  * Gives the Windows and Linux installers cargo-packager wrote into `outDir` their release
- * names and returns their paths. cargo-packager names an AppImage after the main executable
- * (`cowork-desktop_<version>_<arch>.AppImage`), while the updater payload that gets signed
- * and listed in `latest.json` is `Cowork_<version>_<arch>.AppImage`.
+ * names and returns their paths. cargo-packager names Linux packages after the main executable
+ * (`cowork-desktop_<version>_<arch>.AppImage` / `.deb`), while the update payloads listed in
+ * `latest.json` are `Cowork_<version>_<arch>.AppImage` and `Cowork_<version>_<debArch>.deb`.
  */
 export async function collectInstallerArtifacts(params: {
   platform: NodeJS.Platform;
@@ -1205,40 +1282,46 @@ export async function collectInstallerArtifacts(params: {
       resolveLinuxAppImageName(arch, version),
     );
     if (renamedAppImage) artifacts.push(renamedAppImage);
-    for (const entry of (await fs.readdir(outDir)).sort()) {
-      if (entry.endsWith(".deb")) artifacts.push(path.join(outDir, entry));
-    }
+    const renamedDeb = await normalizeGeneratedInstallerName(
+      outDir,
+      ".deb",
+      resolveLinuxDebName(arch, version),
+    );
+    if (renamedDeb) artifacts.push(renamedDeb);
   }
   return artifacts;
 }
 
-async function signUpdaterPayloadWithMinisign(params: {
-  cargoPackagerBin: string;
-  payloadPath: string;
-  privateKey: string;
-  password?: string;
+/**
+ * Lays out what the NSIS installer puts in the install directory (`cowork-desktop.exe` at the
+ * root plus the packager resources at their targets) so the Windows update payload unpacks over
+ * an existing install.
+ */
+export async function stageWindowsInstallDir(params: {
+  stagedDir: string;
+  mainBinPath: string;
+  destDir: string;
 }): Promise<string> {
-  const signEnv: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (typeof v === "string") signEnv[k] = v;
+  await rmrf(params.destDir);
+  await fs.mkdir(params.destDir, { recursive: true });
+  const exePath = path.join(params.destDir, "cowork-desktop.exe");
+  await fs.copyFile(params.mainBinPath, exePath);
+  for (const mapping of resolveStagedResourceMappings(params.stagedDir)) {
+    await copyFilteredDir(mapping.src, path.join(params.destDir, ...mapping.target.split("/")));
   }
-  signEnv.CARGO_PACKAGER_SIGN_PRIVATE_KEY = params.privateKey;
-  if (params.password !== undefined) {
-    signEnv.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD = params.password;
+  return exePath;
+}
+
+export function buildPackPayloadArgs(params: {
+  srcDir: string;
+  outPath: string;
+  rootPrefix?: string;
+}): string[] {
+  const args = ["pack", "--src", params.srcDir, "--out", params.outPath];
+  if (params.rootPrefix) {
+    args.push("--root-prefix", params.rootPrefix);
   }
-  await runCommand([params.cargoPackagerBin, "signer", "sign", params.payloadPath], {
-    cwd: path.dirname(params.payloadPath),
-    env: signEnv,
-  });
-  const sigPath = `${params.payloadPath}.sig`;
-  if (!(await pathExists(sigPath))) {
-    throw new Error(`Expected signature file was not created: ${sigPath}`);
-  }
-  const signature = (await fs.readFile(sigPath, "utf8")).trim();
-  if (!signature) {
-    throw new Error(`Generated Minisign signature file is empty: ${sigPath}`);
-  }
-  return signature;
+  return args;
 }
 
 export function resolveDesktopBinariesDir(params: {
@@ -1316,49 +1399,72 @@ async function packageMacPostArtifacts(params: {
   skipSign: boolean;
   skipNotarize: boolean;
   macSigning: ResolvedMacSigningCredentials;
+  updaterTargets: readonly UpdaterTargetDescriptor[];
+  coworkRelease: CoworkReleaseRunner;
 }): Promise<string[]> {
-  const { arch, version, outDir, skipSign, skipNotarize, macSigning } = params;
+  const {
+    arch,
+    version,
+    outDir,
+    skipSign,
+    skipNotarize,
+    macSigning,
+    updaterTargets,
+    coworkRelease,
+  } = params;
   const normArch = normalizeArchName(arch);
   const appPath = path.join(outDir, "Cowork.app");
   const names = resolveMacArchiveNames(normArch, version);
   const dmgPath = path.join(outDir, names.dmgName);
-  const tarGzPath = path.join(outDir, names.updaterTarGzName);
+  const payloadPath = path.join(outDir, names.updaterPayloadName);
   const zipPath = path.join(outDir, names.legacyZipName);
 
   const hasDmg = await pathExists(dmgPath);
   const hasApp = await pathExists(appPath);
+  const packApp = hasApp && updaterTargets.some((t) => t.source === "pack-app");
 
   const dmgTask =
     hasDmg && !skipSign && !skipNotarize && macSigning.hasNotarizeCredentials
       ? notarizeAndStapleDmg(dmgPath, macSigning.env)
       : Promise.resolve();
 
-  const tarTask = hasApp
-    ? runCommand(["tar", "-czf", tarGzPath, "-C", outDir, "Cowork.app"], {
-        cwd: outDir,
-        env: { ...process.env, COPYFILE_DISABLE: "1" },
-      })
+  // cargo-packager has already codesigned Cowork.app, so the signed bundle is what ships.
+  const packTask = packApp
+    ? coworkRelease(
+        buildPackPayloadArgs({
+          srcDir: appPath,
+          outPath: payloadPath,
+          rootPrefix: "Cowork.app",
+        }),
+      )
     : Promise.resolve();
 
+  // Legacy Electron installs read latest-mac.yml and expect a ditto-compressed -mac.zip.
   const zipTask = hasApp
     ? runCommand(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", "Cowork.app", zipPath], {
         cwd: outDir,
       })
     : Promise.resolve();
 
-  const settled = await Promise.allSettled([dmgTask, tarTask, zipTask]);
+  const settled = await Promise.allSettled([dmgTask, packTask, zipTask]);
   for (const result of settled) {
     if (result.status === "rejected") throw result.reason;
   }
 
   const artifacts: string[] = [];
   if (hasDmg) artifacts.push(dmgPath);
-  if (hasApp) artifacts.push(appPath, tarGzPath, zipPath);
+  if (hasApp) artifacts.push(appPath, zipPath);
+  if (packApp) artifacts.push(payloadPath);
   return artifacts;
 }
 
 export async function runRunePackage(
-  options: { root?: string; argv?: readonly string[]; env?: NodeJS.ProcessEnv } = {},
+  options: {
+    root?: string;
+    argv?: readonly string[];
+    env?: NodeJS.ProcessEnv;
+    coworkRelease?: CoworkReleaseRunner;
+  } = {},
 ) {
   const root = options.root ?? defaultRoot;
   const argv = options.argv ?? process.argv.slice(2);
@@ -1396,16 +1502,15 @@ export async function runRunePackage(
 
   const cargoPackagerBin = await findCargoPackagerBin(env);
   const buildEnv = resolveCargoBuildEnv(env, version);
-  const minisignKey =
-    env.CARGO_PACKAGER_SIGN_PRIVATE_KEY?.trim() || env.COWORK_UPDATER_SIGNING_KEY?.trim();
-  const minisignPassword = env.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD;
 
-  validateUpdaterSignKeys({
+  validateUpdaterPublicKey({
     requireSign: cli.requireSign,
     skipSign: cli.skipSign,
-    minisignPrivateKey: minisignKey,
     updaterPublicKey: buildEnv.COWORK_UPDATER_PUBKEY,
   });
+
+  const updaterTargets = resolveUpdaterTargets(cli.platform, cli.arch, version, cli.formats);
+  const coworkRelease = options.coworkRelease ?? createCoworkReleaseRunner({ root, env: buildEnv });
 
   const includeServerSidecar = !cli.skipResources;
   let prebuiltSidecarPath: string | undefined;
@@ -1551,52 +1656,72 @@ export async function runRunePackage(
       },
     );
 
-    const artifacts =
-      cli.platform === "darwin"
-        ? await packageMacPostArtifacts({
-            arch: cli.arch,
-            version,
-            outDir,
-            skipSign: cli.skipSign,
-            skipNotarize: cli.skipNotarize,
-            macSigning,
-          })
-        : await collectInstallerArtifacts({
-            platform: cli.platform,
-            arch: cli.arch,
-            version,
-            outDir,
-          });
-
-    const updaterDescriptor = resolveUpdaterPayloadDescriptor(
-      cli.platform,
-      cli.arch,
-      version,
-      cli.formats,
-    );
-    let updaterFragmentPath: string | null = null;
-    if (!cli.skipSign && minisignKey && updaterDescriptor) {
-      const payloadPath = path.join(outDir, updaterDescriptor.fileName);
-      if (!(await pathExists(payloadPath))) {
-        throw new Error(`Expected updater payload not found for signing: ${payloadPath}`);
+    const artifacts: string[] = [];
+    if (cli.platform === "darwin") {
+      artifacts.push(
+        ...(await packageMacPostArtifacts({
+          arch: cli.arch,
+          version,
+          outDir,
+          skipSign: cli.skipSign,
+          skipNotarize: cli.skipNotarize,
+          macSigning,
+          updaterTargets,
+          coworkRelease,
+        })),
+      );
+    } else {
+      artifacts.push(
+        ...(await collectInstallerArtifacts({
+          platform: cli.platform,
+          arch: cli.arch,
+          version,
+          outDir,
+        })),
+      );
+      const installDirTarget = updaterTargets.find((t) => t.source === "pack-install-dir");
+      if (installDirTarget) {
+        const installDir = path.join(workDir, "install-dir");
+        const exePath = await stageWindowsInstallDir({
+          stagedDir,
+          mainBinPath,
+          destDir: installDir,
+        });
+        if (windowsSignCommand) {
+          await signWindowsExesWithCommand([exePath], windowsSignCommand, installDir);
+        } else if (windowsCertificateThumbprint) {
+          await signWindowsExesWithThumbprint(
+            [exePath],
+            windowsCertificateThumbprint,
+            env,
+            installDir,
+          );
+        }
+        const payloadPath = path.join(outDir, installDirTarget.fileName);
+        console.log(`[package] Packing Windows update payload: ${installDirTarget.fileName}`);
+        await coworkRelease(buildPackPayloadArgs({ srcDir: installDir, outPath: payloadPath }));
+        artifacts.push(payloadPath);
       }
-      console.log(`[package] Minisign signing updater payload: ${updaterDescriptor.fileName}`);
-      const signature = await signUpdaterPayloadWithMinisign({
-        cargoPackagerBin,
-        payloadPath,
-        privateKey: minisignKey,
-        password: minisignPassword,
-      });
-      artifacts.push(`${payloadPath}.sig`);
-      const fragment: UpdaterFragment = {
-        platformKey,
-        version,
-        format: updaterDescriptor.format,
-        fileName: updaterDescriptor.fileName,
-        signature,
-      };
-      updaterFragmentPath = path.join(outDir, `updater-fragment-${platformKey}.json`);
+    }
+
+    let updaterFragmentPath: string | null = null;
+    if (updaterTargets.length > 0) {
+      const payloads: Array<{ targetKey: string; filePath: string }> = [];
+      for (const target of updaterTargets) {
+        const filePath = path.join(outDir, target.fileName);
+        if (!(await pathExists(filePath))) {
+          throw new Error(
+            `Expected updater payload for ${target.targetKey} not found: ${filePath}`,
+          );
+        }
+        payloads.push({ targetKey: target.targetKey, filePath });
+      }
+      const fragment = await buildUpdaterFragment({ platformKey, version, payloads });
+      updaterFragmentPath = path.join(outDir, updaterFragmentFileName(platformKey));
       await fs.writeFile(updaterFragmentPath, `${JSON.stringify(fragment, null, 2)}\n`, "utf8");
+      console.log(
+        `[package] Wrote ${path.basename(updaterFragmentPath)} (${fragment.targets.map((t) => t.targetKey).join(", ")})`,
+      );
     }
 
     const summary = {
@@ -1613,7 +1738,7 @@ export async function runRunePackage(
             : false,
       notarized:
         cli.platform === "darwin" && !cli.skipNotarize && macSigning.hasNotarizeCredentials,
-      signedUpdater: Boolean(updaterFragmentPath),
+      updaterPayload: Boolean(updaterFragmentPath),
       artifacts: artifacts.map((item) => path.basename(item)),
       updaterFragment: updaterFragmentPath ? path.basename(updaterFragmentPath) : null,
     };
@@ -1652,10 +1777,13 @@ if (import.meta.main) {
         "  --binaries-dir <path>       Override compiled binary directory",
         "  --skip-build                Reuse existing release binary",
         "  --skip-resources            Reuse existing dist/ and staged sidecar",
-        "  --skip-sign / --unsigned    Skip codesign, notarization, and Minisign",
+        "  --skip-sign / --unsigned    Skip codesign and notarization",
         "  --skip-notarize             Codesign without Apple notarization",
-        "  --require-sign              Fail if required signing keys are missing",
+        "  --require-sign              Fail if platform signing credentials or COWORK_UPDATER_PUBKEY are missing",
         "  --require-windows-sign      Fail if Windows Authenticode credentials are missing",
+        "",
+        "Update payloads are packed with cowork-release (COWORK_RELEASE_BIN, or built with",
+        "`cargo build -p cowork-release --release`); updater-fragment-<platform>.json lists them.",
       ].join("\n"),
     );
     process.exit(0);

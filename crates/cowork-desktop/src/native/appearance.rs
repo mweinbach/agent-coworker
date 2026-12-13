@@ -19,8 +19,10 @@ const APPEARANCE_FILE_NAME: &str = "appearance.json";
 const PRIVATE_FILE_MODE: u32 = 0o600;
 #[cfg(any(target_os = "macos", test))]
 const MACOS_DEFAULTS_BIN: &str = "/usr/bin/defaults";
+#[cfg(any(target_os = "windows", test))]
 const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = r"C:\Windows";
 
+#[cfg(any(target_os = "windows", test))]
 fn sanitize_windows_system_root(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
@@ -58,6 +60,7 @@ fn sanitize_windows_system_root(raw: &str) -> Option<String> {
 /// Resolves an executable under Windows' trusted `%SystemRoot%\System32` directory from explicit
 /// `SystemRoot` / `WINDIR` values, rejecting relative, drive-relative, UNC, or traversal paths and
 /// falling back to `C:\Windows\System32\<relative_under_system32>`.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn resolve_windows_system_exe_from_env(
     system_root: Option<&str>,
     windir: Option<&str>,
@@ -75,6 +78,7 @@ pub(crate) fn resolve_windows_system_exe_from_env(
 
 /// Resolves a trusted Windows system binary under `%SystemRoot%\System32` (never searching `PATH`
 /// or the current working directory).
+#[cfg(target_os = "windows")]
 pub(crate) fn resolve_windows_system_exe(relative_under_system32: &str) -> PathBuf {
     let system_root = std::env::var("SystemRoot")
         .or_else(|_| std::env::var("SYSTEMROOT"))

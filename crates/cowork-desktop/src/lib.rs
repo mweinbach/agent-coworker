@@ -1726,6 +1726,13 @@ pub fn window_spec_for_mode(mode: state::WindowMode) -> rune::WindowSpec<AppStat
     rune::WindowSpec::new(key, app_spec_for_mode(mode))
 }
 
+/// Handles the updater's process modes before any app setup: runs the `--apply-update`
+/// supervisor (which exits the process) and prints the `--version` banner. Returns `true` when
+/// the caller should exit without launching the app.
+pub fn handle_update_entrypoints() -> bool {
+    native::updater::handle_process_entrypoints()
+}
+
 /// Launches the native Cowork desktop app.
 pub fn run() {
     tracing_subscriber::fmt()

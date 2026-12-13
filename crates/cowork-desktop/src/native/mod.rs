@@ -106,11 +106,9 @@ type ShutdownLatch = Arc<(Mutex<bool>, Condvar)>;
 type WatchedExplorerScopes = Arc<Mutex<HashMap<String, (bool, HashSet<String>)>>>;
 
 const QUIT_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
-const QUIT_UPDATE_INSTALL_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 const SHUTDOWN_TELEMETRY_FLUSH_TIMEOUT: Duration = Duration::from_millis(600);
 const MAX_COMPOSER_INLINE_BYTES: u64 = 10 * 1024 * 1024;
 
-static PENDING_UPDATE_INSTALL_QUIT: AtomicBool = AtomicBool::new(false);
 static APP_HANDLE_READY: AtomicBool = AtomicBool::new(false);
 
 static APP_HANDLE: OnceLock<Mutex<Option<AppHandle<AppState>>>> = OnceLock::new();
@@ -121,35 +119,9 @@ static SHUTDOWN_LATCH: OnceLock<Mutex<Option<ShutdownLatch>>> = OnceLock::new();
 static WINDOW_STATE_STORE: OnceLock<WindowStateStore> = OnceLock::new();
 static WINDOW_CLOSE_COORDINATOR: OnceLock<WindowCloseCoordinator> = OnceLock::new();
 static SHARED_ANALYTICS: OnceLock<Mutex<Option<ProductAnalyticsService>>> = OnceLock::new();
-static SHARED_UPDATER: OnceLock<Mutex<Option<DesktopUpdaterService>>> = OnceLock::new();
 
 fn shared_analytics_slot() -> &'static Mutex<Option<ProductAnalyticsService>> {
     SHARED_ANALYTICS.get_or_init(|| Mutex::new(None))
-}
-
-fn shared_updater_slot() -> &'static Mutex<Option<DesktopUpdaterService>> {
-    SHARED_UPDATER.get_or_init(|| Mutex::new(None))
-}
-
-fn set_shared_updater(updater: Option<DesktopUpdaterService>) {
-    let mut guard = shared_updater_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *guard = updater;
-}
-
-fn current_shared_updater() -> Option<DesktopUpdaterService> {
-    shared_updater_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
-fn cancel_pending_update_install_quit() {
-    PENDING_UPDATE_INSTALL_QUIT.store(false, Ordering::Release);
-    if let Some(updater) = current_shared_updater() {
-        updater.cancel_pending_quit_and_install();
-    }
 }
 
 fn set_shared_analytics(service: Option<ProductAnalyticsService>) {
@@ -250,18 +222,25 @@ fn current_app_handle() -> Option<AppHandle<AppState>> {
         .clone()
 }
 
-fn resolve_shutdown_wait_timeout(pending_update_install: bool) -> Duration {
-    if pending_update_install {
-        QUIT_UPDATE_INSTALL_WAIT_TIMEOUT
-    } else {
-        QUIT_SHUTDOWN_WAIT_TIMEOUT
+/// Asks every window for quit consent on behalf of an update restart (unsaved-work guard).
+fn request_update_quit_consent(on_decision: Box<dyn FnOnce(bool) + Send>) {
+    match current_app_handle() {
+        Some(app_handle) => app_handle.request_quit_then(rune::QuitReason::Update, on_decision),
+        None => on_decision(false),
     }
 }
 
-fn request_app_quit_for_update() {
-    PENDING_UPDATE_INSTALL_QUIT.store(true, Ordering::Release);
+/// Quits once the update supervisor has taken over; it relaunches the new version.
+fn quit_for_update_handoff() {
     if let Some(app_handle) = current_app_handle() {
         app_handle.quit();
+    }
+}
+
+/// Releases a granted update quit consent after a failed install.
+fn cancel_update_quit() {
+    if let Some(app_handle) = current_app_handle() {
+        app_handle.cancel_quit();
     }
 }
 
@@ -354,9 +333,6 @@ pub fn request_app_quit(state: &mut AppState, tx: &mut rune::Tx) {
 
 /// Completes a pending close confirmation dialog after user confirmation or cancellation.
 pub fn resolve_window_close_dialog(window_key: &str, request_id: &str, confirmed: bool) {
-    if !confirmed {
-        cancel_pending_update_install_quit();
-    }
     let Some(handle) = current_app_handle() else {
         return;
     };
@@ -556,7 +532,6 @@ pub(crate) fn spawn_native_worker_with_wake_gate(
 /// because Rune runs `fast_exit` immediately after `App::on_quit` returns.
 async fn run_native_shutdown(runtime_ctx: &NativeWorkerContext, coordinator: &ShutdownCoordinator) {
     set_shared_analytics(None);
-    set_shared_updater(None);
     runtime_ctx.remote_access.stop_polling();
     runtime_ctx.updater.dispose();
     let _ = runtime_ctx.transcript_buffer.flush();
@@ -592,16 +567,6 @@ async fn run_native_shutdown(runtime_ctx: &NativeWorkerContext, coordinator: &Sh
     // Everything this process saves is on disk by now. Give the profile up before the update
     // step, which starts the new version while this process is still exiting.
     single_instance::release_for_process();
-    if let Err(err) = runtime_ctx.updater.execute_pending_install_on_shutdown() {
-        let meta = json!({ "error": err.to_string() });
-        runtime_ctx.logger.error(
-            "updater",
-            "failed to install staged update on shutdown",
-            Some(&meta),
-        );
-        runtime_ctx.logger.flush_all();
-        eprintln!("cowork-desktop failed to install staged update on shutdown: {err}");
-    }
 }
 
 pub fn on_shutdown(state: &mut AppState) {
@@ -615,12 +580,10 @@ pub fn on_shutdown(state: &mut AppState) {
     }
     state.send_native(NativeCommand::Shutdown);
     state.send_ws(crate::ws::WsCommand::Shutdown);
-    let wait_timeout =
-        resolve_shutdown_wait_timeout(PENDING_UPDATE_INSTALL_QUIT.swap(false, Ordering::AcqRel));
     if let Some(tx) = take_worker_cmd_tx() {
         let sent = tx.send(NativeCommand::Shutdown).is_ok();
         if sent && let Some(latch) = current_shutdown_latch() {
-            let _ = ShutdownCoordinator::wait_until_done(&latch, wait_timeout);
+            let _ = ShutdownCoordinator::wait_until_done(&latch, QUIT_SHUTDOWN_WAIT_TIMEOUT);
         }
     }
 }
@@ -769,17 +732,11 @@ impl NativeWorkerContext {
 
         let notifications = DesktopNotificationService::new(Some(logger.clone()));
         let mut updater_cfg = UpdaterConfig::from_build_env(is_packaged);
-        updater_cfg.staging_dir = Some(user_data_dir.join("updates-staging"));
-        if let Some(appimage) = env
-            .get("APPIMAGE")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            updater_cfg.target.appimage_path = Some(PathBuf::from(appimage));
-        }
+        updater_cfg.updates_dir = Some(user_data_dir.join("updates"));
         if register_globals {
-            PENDING_UPDATE_INSTALL_QUIT.store(false, Ordering::Release);
-            updater_cfg.request_quit = Some(Arc::new(request_app_quit_for_update));
+            updater_cfg.request_consent = Some(Arc::new(request_update_quit_consent));
+            updater_cfg.request_quit = Some(Arc::new(quit_for_update_handoff));
+            updater_cfg.cancel_quit = Some(Arc::new(cancel_update_quit));
         }
         let updater =
             DesktopUpdaterService::with_config(updater_cfg, Some(logger.clone()), emit.clone())
@@ -808,7 +765,6 @@ impl NativeWorkerContext {
             TranscriptWriteBuffer::new(persistence.clone(), Some(logger.clone()));
         if register_globals {
             set_shared_analytics(Some(product_analytics.clone()));
-            set_shared_updater(Some(updater.clone()));
         }
 
         Self {
@@ -3157,15 +3113,6 @@ mod tests {
             "darwin",
             Some(&mac_exe)
         ));
-    }
-
-    #[test]
-    fn shutdown_wait_timeout_expands_for_pending_update_install() {
-        assert_eq!(
-            resolve_shutdown_wait_timeout(false),
-            Duration::from_secs(15)
-        );
-        assert_eq!(resolve_shutdown_wait_timeout(true), Duration::from_secs(90));
     }
 
     #[test]

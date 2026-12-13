@@ -1,21 +1,24 @@
 import { createHash } from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
-  buildLatestJsonManifest,
-  buildReleaseDownloadUrl,
+  type CoworkReleaseRunner,
+  createCoworkReleaseRunner,
   DEFAULT_GITHUB_OWNER,
   DEFAULT_GITHUB_REPO,
-  type LatestJsonManifest,
   normalizeSemverVersion,
+  REQUIRED_UPDATER_TARGET_KEYS,
   readFragmentsFromDirectory,
   type UpdaterFragment,
   type UpdaterPlatformKey,
   VALID_UPDATER_PLATFORM_KEYS,
-  validateLatestJsonManifest,
-  validateMinisignPublicKey,
+  validateEd25519PublicKey,
 } from "./desktop_rune_release_manifest";
+
+const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export const REQUIRED_RELEASE_PLATFORM_KEYS: readonly UpdaterPlatformKey[] = [
   ...VALID_UPDATER_PLATFORM_KEYS,
@@ -37,7 +40,8 @@ export interface PackageSummaryRecord {
   version: string;
   signedPlatform: boolean;
   notarized: boolean;
-  signedUpdater: boolean;
+  /** Whether the job produced update payloads and an `updater-fragment-<platform>.json`. */
+  updaterPayload: boolean;
   artifacts: string[];
   updaterFragment?: string | null;
 }
@@ -60,18 +64,21 @@ export interface AssembledReleaseResult {
   version: string;
   tag: string;
   pubDate: string;
+  sequence: number;
   outDir: string;
   latestJsonPath: string | null;
   legacyFeeds: string[];
+  signed: boolean;
+  verified: boolean;
+  targetKeys: string[];
   assets: string[];
-  manifest: LatestJsonManifest | null;
 }
 
 export interface VerifyAssembledReleaseResult {
   version: string;
   tag: string;
   dir: string;
-  latestJsonPlatforms: UpdaterPlatformKey[];
+  requiredTargets: string[];
   legacyFeeds: string[];
 }
 
@@ -122,14 +129,25 @@ async function fileExistsAsRegularFile(filePath: string): Promise<boolean> {
   return Boolean(stat?.isFile());
 }
 
+async function computeFileSha256(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of fsSync.createReadStream(filePath)) {
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest("hex");
+}
+
 async function computeFileSha512AndSize(
   filePath: string,
 ): Promise<{ sha512: string; size: number }> {
-  const bytes = await fs.readFile(filePath);
-  return {
-    sha512: createHash("sha512").update(bytes).digest("base64"),
-    size: bytes.length,
-  };
+  const hash = createHash("sha512");
+  let size = 0;
+  for await (const chunk of fsSync.createReadStream(filePath)) {
+    const buf = chunk as Buffer;
+    size += buf.length;
+    hash.update(buf);
+  }
+  return { sha512: hash.digest("base64"), size };
 }
 
 function isInternalMetadataFile(baseName: string): boolean {
@@ -492,7 +510,7 @@ export async function readPackageSummariesFromDirectory(
       typeof raw.version !== "string" ||
       typeof raw.signedPlatform !== "boolean" ||
       typeof raw.notarized !== "boolean" ||
-      typeof raw.signedUpdater !== "boolean" ||
+      typeof raw.updaterPayload !== "boolean" ||
       !Array.isArray(raw.artifacts)
     ) {
       throw new Error(`Malformed package summary file: ${file}`);
@@ -512,9 +530,9 @@ function validateSignedSummary(
   requireWindowsSign: boolean,
   warn: (message: string) => void,
 ): void {
-  if (!summary.signedUpdater) {
+  if (!summary.updaterPayload) {
     throw new Error(
-      `Release platform "${key}" did not produce a Minisign-signed updater payload (signedUpdater=false).`,
+      `Release platform "${key}" did not produce an updater payload (updaterPayload=false).`,
     );
   }
   if (key.startsWith("macos-")) {
@@ -535,7 +553,7 @@ function validateSignedSummary(
       );
     }
     warn(
-      `::warning::Windows release platform "${key}" is not Authenticode signed (signedPlatform=false); continuing because --require-windows-sign is not set (Minisign updater signing is verified).`,
+      `::warning::Windows release platform "${key}" is not Authenticode signed (signedPlatform=false); continuing because --require-windows-sign is not set (rune-update signing is verified).`,
     );
   }
 }
@@ -583,9 +601,153 @@ export function validatePackageSummaries(params: {
   }
 }
 
+/** `latest.json` sequence: the publish date in Unix seconds, so later releases sort higher. */
+export function resolveReleaseSequence(pubDate: string): number {
+  const millis = Date.parse(pubDate);
+  if (!Number.isFinite(millis)) {
+    throw new Error(`Invalid --pub-date "${pubDate}". Expected an ISO 8601 / RFC 3339 timestamp.`);
+  }
+  return Math.floor(millis / 1000);
+}
+
+/**
+ * Checks fragments against the assembled assets: every target's payload is in `outDir` with the
+ * size and SHA-256 its fragment claims, and with `requireComplete` every platform and target key
+ * is present.
+ */
+export async function validateFragmentsAgainstAssets(params: {
+  fragments: readonly UpdaterFragment[];
+  outDir: string;
+  version: string;
+  requireComplete: boolean;
+}): Promise<string[]> {
+  const version = normalizeSemverVersion(params.version);
+  const targetKeys: string[] = [];
+  for (const fragment of params.fragments) {
+    if (normalizeSemverVersion(fragment.version) !== version) {
+      throw new Error(
+        `Updater fragment for ${fragment.platformKey} is for version ${fragment.version}, expected ${version}.`,
+      );
+    }
+    for (const target of fragment.targets) {
+      if (targetKeys.includes(target.targetKey)) {
+        throw new Error(`Duplicate updater target "${target.targetKey}" across fragments.`);
+      }
+      targetKeys.push(target.targetKey);
+      const assetPath = path.join(params.outDir, target.fileName);
+      const stat = await fs.stat(assetPath).catch(() => null);
+      if (!stat?.isFile()) {
+        throw new Error(
+          `Updater target "${target.targetKey}" names "${target.fileName}", which is not among the release assets.`,
+        );
+      }
+      if (stat.size !== target.size) {
+        throw new Error(
+          `Updater payload "${target.fileName}" is ${stat.size} bytes, but its fragment says ${target.size}.`,
+        );
+      }
+      if ((await computeFileSha256(assetPath)) !== target.sha256) {
+        throw new Error(
+          `Updater payload "${target.fileName}" SHA-256 does not match its fragment.`,
+        );
+      }
+    }
+  }
+  if (params.requireComplete) {
+    const platforms = new Set(params.fragments.map((f) => f.platformKey));
+    for (const key of REQUIRED_RELEASE_PLATFORM_KEYS) {
+      if (!platforms.has(key)) {
+        throw new Error(`Missing updater fragment for required platform "${key}".`);
+      }
+    }
+    for (const key of REQUIRED_UPDATER_TARGET_KEYS) {
+      if (!targetKeys.includes(key)) {
+        throw new Error(`Missing updater target "${key}" for a complete release.`);
+      }
+    }
+  }
+  return targetKeys.sort();
+}
+
+export function buildManifestArgs(params: {
+  fragmentsDir: string;
+  version: string;
+  tag: string;
+  owner: string;
+  repo: string;
+  sequence: number;
+  notes?: string;
+  outPath: string;
+  signed: boolean;
+}): string[] {
+  const args = [
+    "manifest",
+    "--fragments-dir",
+    params.fragmentsDir,
+    "--version",
+    params.version,
+    "--tag",
+    params.tag,
+    "--owner",
+    params.owner,
+    "--repo",
+    params.repo,
+    "--sequence",
+    String(params.sequence),
+    "--out",
+    params.outPath,
+  ];
+  const notes = params.notes?.trim();
+  if (notes) {
+    args.push("--notes", notes);
+  }
+  if (!params.signed) {
+    args.push("--unsigned");
+  }
+  return args;
+}
+
+export function buildVerifyArgs(params: {
+  manifestPath: string;
+  publicKey: string;
+  dir: string;
+  version: string;
+  tag: string;
+  owner: string;
+  repo: string;
+  requireTargets: readonly string[];
+}): string[] {
+  const args = [
+    "verify",
+    "--manifest",
+    params.manifestPath,
+    "--public-key",
+    params.publicKey,
+    "--dir",
+    params.dir,
+    "--version",
+    params.version,
+    "--tag",
+    params.tag,
+    "--owner",
+    params.owner,
+    "--repo",
+    params.repo,
+  ];
+  if (params.requireTargets.length > 0) {
+    args.push("--require-targets", params.requireTargets.join(","));
+  }
+  return args;
+}
+
+function envValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  const value = env[key]?.trim();
+  return value ? value : undefined;
+}
+
 async function copyReleaseAssets(artifactsDir: string, outDir: string): Promise<void> {
   const allInputFiles = await listFilesRecursive(artifactsDir);
-  const copiedByBasename = new Map<string, { source: string; sha512: string }>();
+  const copiedByBasename = new Map<string, { source: string; sha256: string }>();
 
   for (const srcPath of allInputFiles) {
     const baseName = path.basename(srcPath);
@@ -593,10 +755,10 @@ async function copyReleaseAssets(artifactsDir: string, outDir: string): Promise<
       continue;
     }
     const destPath = path.join(outDir, baseName);
-    const { sha512 } = await computeFileSha512AndSize(srcPath);
+    const sha256 = await computeFileSha256(srcPath);
     const existing = copiedByBasename.get(baseName);
     if (existing) {
-      if (existing.sha512 !== sha512) {
+      if (existing.sha256 !== sha256) {
         throw new Error(
           `Conflicting duplicate release asset "${baseName}" from ${existing.source} and ${srcPath}.`,
         );
@@ -604,7 +766,7 @@ async function copyReleaseAssets(artifactsDir: string, outDir: string): Promise<
       continue;
     }
     await fs.copyFile(srcPath, destPath);
-    copiedByBasename.set(baseName, { source: srcPath, sha512 });
+    copiedByBasename.set(baseName, { source: srcPath, sha256 });
   }
 }
 
@@ -615,44 +777,60 @@ async function writeNativeLatestJson(params: {
   tag: string;
   owner: string;
   repo: string;
-  pubDate: string;
+  sequence: number;
   notes?: string;
   requireComplete: boolean;
   requireSigned: boolean;
-}): Promise<{ manifest: LatestJsonManifest | null; latestJsonPath: string | null }> {
-  const fragments: UpdaterFragment[] = await readFragmentsFromDirectory(params.artifactsDir);
+  signingKey?: string;
+  env: NodeJS.ProcessEnv;
+  root: string;
+  coworkRelease?: CoworkReleaseRunner;
+}): Promise<{
+  latestJsonPath: string | null;
+  targetKeys: string[];
+  signed: boolean;
+  coworkRelease?: CoworkReleaseRunner;
+}> {
+  const fragments = await readFragmentsFromDirectory(params.artifactsDir);
   if (fragments.length === 0) {
     if (params.requireComplete || params.requireSigned) {
       throw new Error(
         `No updater-fragment-*.json files found in ${params.artifactsDir} while requireComplete/requireSigned is enabled.`,
       );
     }
-    return { manifest: null, latestJsonPath: null };
+    return { latestJsonPath: null, targetKeys: [], signed: false };
   }
 
-  if (params.requireComplete) {
-    const presentKeys = new Set(fragments.map((f) => f.platformKey));
-    for (const requiredKey of REQUIRED_RELEASE_PLATFORM_KEYS) {
-      if (!presentKeys.has(requiredKey)) {
-        throw new Error(
-          `Missing updater fragment for required platform "${requiredKey}" while assembling ${params.tag}.`,
-        );
-      }
-    }
-  }
-
-  const manifest = buildLatestJsonManifest({
-    version: params.version,
-    tag: params.tag,
-    owner: params.owner,
-    repo: params.repo,
-    notes: params.notes,
-    pubDate: params.pubDate,
+  const targetKeys = await validateFragmentsAgainstAssets({
     fragments,
+    outDir: params.outDir,
+    version: params.version,
+    requireComplete: params.requireComplete,
   });
+  const coworkRelease =
+    params.coworkRelease ?? createCoworkReleaseRunner({ root: params.root, env: params.env });
+  const signed = Boolean(params.signingKey);
+  if (!signed) {
+    console.warn(
+      "[assemble-release] COWORK_UPDATER_SIGNING_KEY is unset; writing an UNSIGNED latest.json (clients reject it).",
+    );
+  }
   const latestJsonPath = path.join(params.outDir, "latest.json");
-  await fs.writeFile(latestJsonPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-  return { manifest, latestJsonPath };
+  await coworkRelease(
+    buildManifestArgs({
+      fragmentsDir: params.artifactsDir,
+      version: params.version,
+      tag: params.tag,
+      owner: params.owner,
+      repo: params.repo,
+      sequence: params.sequence,
+      notes: params.notes,
+      outPath: latestJsonPath,
+      signed,
+    }),
+    { env: params.env },
+  );
+  return { latestJsonPath, targetKeys, signed, coworkRelease };
 }
 
 export async function assembleRuneRelease(params: {
@@ -663,22 +841,45 @@ export async function assembleRuneRelease(params: {
   owner?: string;
   repo?: string;
   pubDate?: string;
+  sequence?: number;
   notes?: string;
   requireComplete?: boolean;
   requireSigned?: boolean;
   requireWindowsSign?: boolean;
   warn?: (message: string) => void;
+  /** Reads `COWORK_UPDATER_SIGNING_KEY` and `COWORK_UPDATER_PUBKEY`. */
+  env?: NodeJS.ProcessEnv;
+  root?: string;
+  coworkRelease?: CoworkReleaseRunner;
 }): Promise<AssembledReleaseResult> {
   const version = normalizeSemverVersion(params.version);
   const tag = params.tag.trim();
   const owner = (params.owner ?? DEFAULT_GITHUB_OWNER).trim();
   const repo = (params.repo ?? DEFAULT_GITHUB_REPO).trim();
   const pubDate = (params.pubDate ?? new Date().toISOString()).trim();
+  const sequence = params.sequence ?? resolveReleaseSequence(pubDate);
   const requireComplete = params.requireComplete ?? false;
   const requireSigned = params.requireSigned ?? false;
   const requireWindowsSign = params.requireWindowsSign ?? false;
+  const env = params.env ?? process.env;
+  const root = params.root ?? defaultRoot;
 
   assertReleaseTagMatchesVersion(tag, version);
+  if (!Number.isSafeInteger(sequence) || sequence < 0) {
+    throw new Error(`Invalid release sequence ${sequence}.`);
+  }
+
+  const signingKey = envValue(env, "COWORK_UPDATER_SIGNING_KEY");
+  const publicKey = envValue(env, "COWORK_UPDATER_PUBKEY");
+  if (requireSigned && !signingKey) {
+    throw new Error("--require-signed specified, but COWORK_UPDATER_SIGNING_KEY is missing.");
+  }
+  if (requireSigned && !publicKey) {
+    throw new Error("--require-signed specified, but COWORK_UPDATER_PUBKEY is missing.");
+  }
+  if (publicKey) {
+    validateEd25519PublicKey(publicKey);
+  }
 
   const artifactsDir = path.resolve(params.artifactsDir);
   const outDir = path.resolve(params.outDir);
@@ -700,17 +901,21 @@ export async function assembleRuneRelease(params: {
     });
   }
 
-  const { manifest, latestJsonPath } = await writeNativeLatestJson({
+  const { latestJsonPath, targetKeys, signed, coworkRelease } = await writeNativeLatestJson({
     artifactsDir,
     outDir,
     version,
     tag,
     owner,
     repo,
-    pubDate,
+    sequence,
     notes: params.notes,
     requireComplete,
     requireSigned,
+    signingKey,
+    env,
+    root,
+    coworkRelease: params.coworkRelease,
   });
 
   const legacyFeeds = await writeLegacyElectronFeeds({
@@ -720,21 +925,33 @@ export async function assembleRuneRelease(params: {
     requireComplete,
   });
 
-  if (requireComplete || latestJsonPath) {
-    await verifyAssembledReleaseDir({
+  let verified = false;
+  if (latestJsonPath && signed && publicKey) {
+    await verifyAssembledRelease({
       dir: outDir,
       version,
       tag,
       owner,
       repo,
+      publicKey,
       requireComplete,
+      coworkRelease,
+      env,
     });
-  } else if (legacyFeeds.length > 0) {
-    await verifyLegacyElectronFeeds({
-      dir: outDir,
-      version,
-      requireComplete: false,
-    });
+    verified = true;
+  } else {
+    if (latestJsonPath && signed) {
+      console.warn(
+        "[assemble-release] COWORK_UPDATER_PUBKEY is unset; skipping latest.json signature verification.",
+      );
+    }
+    if (legacyFeeds.length > 0) {
+      await verifyLegacyElectronFeeds({
+        dir: outDir,
+        version,
+        requireComplete: false,
+      });
+    }
   }
 
   const finalAssets = (await fs.readdir(outDir)).sort();
@@ -742,99 +959,35 @@ export async function assembleRuneRelease(params: {
     version,
     tag,
     pubDate,
+    sequence,
     outDir,
     latestJsonPath,
     legacyFeeds,
+    signed,
+    verified,
+    targetKeys,
     assets: finalAssets,
-    manifest,
   };
 }
 
-async function verifyNativePlatformEntry(params: {
-  dir: string;
-  platformKey: UpdaterPlatformKey;
-  entry: { url: string; signature: string };
-  owner: string;
-  repo: string;
-  tag: string;
-}): Promise<void> {
-  const { dir, platformKey, entry, owner, repo, tag } = params;
-  const parsedUrl = new URL(entry.url);
-  const fileName = decodeURIComponent(parsedUrl.pathname.split("/").pop() ?? "");
-  const expectedUrl = buildReleaseDownloadUrl({ owner, repo, tag, fileName });
-  if (entry.url !== expectedUrl) {
-    throw new Error(
-      `latest.json URL for "${platformKey}" (${entry.url}) does not resolve to release tag "${tag}" (expected ${expectedUrl}).`,
-    );
-  }
-
-  const payloadPath = path.join(dir, fileName);
-  const payloadStat = await fs.stat(payloadPath).catch(() => null);
-  if (!payloadStat?.isFile() || payloadStat.size === 0) {
-    throw new Error(
-      `latest.json references payload "${fileName}" for "${platformKey}", which is missing or empty in ${dir}.`,
-    );
-  }
-
-  const sigPath = `${payloadPath}.sig`;
-  const sigRaw = await fs.readFile(sigPath, "utf8").catch(() => null);
-  if (!sigRaw?.trim()) {
-    throw new Error(
-      `Missing Minisign signature file "${fileName}.sig" alongside payload for "${platformKey}".`,
-    );
-  }
-  if (sigRaw.trim() !== entry.signature.trim()) {
-    throw new Error(
-      `Minisign signature mismatch between latest.json and "${fileName}.sig" for "${platformKey}".`,
-    );
-  }
-}
-
-async function verifyNativeLatestJsonFeed(params: {
-  dir: string;
-  version: string;
-  tag: string;
-  owner: string;
-  repo: string;
-  requireComplete: boolean;
-}): Promise<UpdaterPlatformKey[]> {
-  const { dir, version, tag, owner, repo, requireComplete } = params;
-  const latestJsonPath = path.join(dir, "latest.json");
-  const latestJsonRaw = await fs.readFile(latestJsonPath, "utf8").catch(() => null);
-  if (!latestJsonRaw) {
-    throw new Error(`Assembled release directory is missing native feed: ${latestJsonPath}`);
-  }
-  const latestJson = JSON.parse(latestJsonRaw) as LatestJsonManifest;
-  validateLatestJsonManifest(latestJson);
-  if (normalizeSemverVersion(latestJson.version) !== version) {
-    throw new Error(
-      `latest.json version "${latestJson.version}" does not match expected version ${version}.`,
-    );
-  }
-
-  const expectedPlatforms = requireComplete
-    ? REQUIRED_RELEASE_PLATFORM_KEYS
-    : (Object.keys(latestJson.platforms) as UpdaterPlatformKey[]);
-  const verifiedPlatforms: UpdaterPlatformKey[] = [];
-
-  for (const platformKey of expectedPlatforms) {
-    const entry = latestJson.platforms[platformKey];
-    if (!entry) {
-      throw new Error(`latest.json is missing required platform "${platformKey}".`);
-    }
-    await verifyNativePlatformEntry({ dir, platformKey, entry, owner, repo, tag });
-    verifiedPlatforms.push(platformKey);
-  }
-  return verifiedPlatforms;
-}
-
-export async function verifyAssembledReleaseDir(params: {
+/**
+ * Runs `cowork-release verify` on `<dir>/latest.json` (identity, every target's Ed25519
+ * signature against `publicKey`, payload URLs under the release tag, and each payload's size and
+ * SHA-256 in `dir`) and validates legacy Electron handoff YAML feeds (`latest-mac.yml`,
+ * `latest.yml`, `latest-arm64.yml`). With `requireComplete` all release targets and legacy handoff
+ * feeds must be present.
+ */
+export async function verifyAssembledRelease(params: {
   dir: string;
   version: string;
   tag: string;
   owner?: string;
   repo?: string;
+  publicKey?: string;
   requireComplete?: boolean;
+  env?: NodeJS.ProcessEnv;
+  root?: string;
+  coworkRelease?: CoworkReleaseRunner;
 }): Promise<VerifyAssembledReleaseResult> {
   const dir = path.resolve(params.dir);
   const version = normalizeSemverVersion(params.version);
@@ -842,26 +995,37 @@ export async function verifyAssembledReleaseDir(params: {
   const owner = (params.owner ?? DEFAULT_GITHUB_OWNER).trim();
   const repo = (params.repo ?? DEFAULT_GITHUB_REPO).trim();
   const requireComplete = params.requireComplete ?? true;
+  const env = params.env ?? process.env;
 
   assertReleaseTagMatchesVersion(tag, version);
 
-  const latestJsonPlatforms = await verifyNativeLatestJsonFeed({
-    dir,
-    version,
-    tag,
-    owner,
-    repo,
-    requireComplete,
-  });
-  const legacyFeeds = await verifyLegacyElectronFeeds({ dir, version, requireComplete });
+  const publicKey = params.publicKey?.trim() || envValue(env, "COWORK_UPDATER_PUBKEY");
+  if (!publicKey) {
+    throw new Error("Verifying latest.json needs --public-key or COWORK_UPDATER_PUBKEY.");
+  }
+  validateEd25519PublicKey(publicKey);
 
-  return {
-    version,
-    tag,
-    dir,
-    latestJsonPlatforms,
-    legacyFeeds,
-  };
+  const manifestPath = path.join(dir, "latest.json");
+  if (!(await fs.stat(manifestPath).catch(() => null))?.isFile()) {
+    throw new Error(`Assembled release directory is missing the updater feed: ${manifestPath}`);
+  }
+  const requireTargets = requireComplete ? [...REQUIRED_UPDATER_TARGET_KEYS] : [];
+  const coworkRelease =
+    params.coworkRelease ?? createCoworkReleaseRunner({ root: params.root ?? defaultRoot, env });
+  await coworkRelease(
+    buildVerifyArgs({
+      manifestPath,
+      publicKey,
+      dir,
+      version,
+      tag,
+      owner,
+      repo,
+      requireTargets,
+    }),
+  );
+  const legacyFeeds = await verifyLegacyElectronFeeds({ dir, version, requireComplete });
+  return { version, tag, dir, requiredTargets: requireTargets, legacyFeeds };
 }
 
 function getFlagValue(argv: readonly string[], flag: string): string | undefined {
@@ -883,7 +1047,7 @@ function runCheckVersion(args: readonly string[]): void {
     assertReleaseTagMatchesVersion(tag, version);
   }
   if (pubkey) {
-    validateMinisignPublicKey(pubkey);
+    validateEd25519PublicKey(pubkey);
   }
   console.log(`[assemble-release] Version ${normalizeSemverVersion(version)} is valid.`);
 }
@@ -891,10 +1055,12 @@ function runCheckVersion(args: readonly string[]): void {
 function runCheckPubkey(args: readonly string[]): void {
   const pubkey = getFlagValue(args, "--pubkey") ?? process.env.COWORK_UPDATER_PUBKEY?.trim();
   if (!pubkey) {
-    throw new Error("Missing required --pubkey <minisign-pubkey> (or COWORK_UPDATER_PUBKEY env).");
+    throw new Error(
+      "Missing required --pubkey <base64-ed25519-pubkey> (or COWORK_UPDATER_PUBKEY env).",
+    );
   }
-  validateMinisignPublicKey(pubkey);
-  console.log("[assemble-release] Minisign updater public key is valid.");
+  validateEd25519PublicKey(pubkey);
+  console.log("[assemble-release] Ed25519 updater public key is valid.");
 }
 
 async function runAssemble(args: readonly string[]): Promise<void> {
@@ -902,10 +1068,15 @@ async function runAssemble(args: readonly string[]): Promise<void> {
   const outDir = getFlagValue(args, "--out-dir");
   const version = getFlagValue(args, "--version");
   const tag = getFlagValue(args, "--tag");
+  const rawSequence = getFlagValue(args, "--sequence");
   if (!artifactsDir) throw new Error("Missing required --artifacts-dir <dir>.");
   if (!outDir) throw new Error("Missing required --out-dir <dir>.");
   if (!version) throw new Error("Missing required --version <semver>.");
   if (!tag) throw new Error("Missing required --tag <tag>.");
+  const sequence = rawSequence === undefined ? undefined : Number(rawSequence);
+  if (sequence !== undefined && !/^\d+$/.test(rawSequence ?? "")) {
+    throw new Error(`Invalid --sequence "${rawSequence}". Expected a non-negative integer.`);
+  }
 
   const result = await assembleRuneRelease({
     artifactsDir,
@@ -915,13 +1086,14 @@ async function runAssemble(args: readonly string[]): Promise<void> {
     owner: getFlagValue(args, "--owner"),
     repo: getFlagValue(args, "--repo"),
     pubDate: getFlagValue(args, "--pub-date"),
+    sequence,
     notes: getFlagValue(args, "--notes"),
     requireComplete: args.includes("--require-complete"),
     requireSigned: args.includes("--require-signed"),
     requireWindowsSign: args.includes("--require-windows-sign"),
   });
   console.log(
-    `[assemble-release] Assembled ${result.tag} (v${result.version}) into ${result.outDir}: ${result.assets.length} asset(s), legacyFeeds=[${result.legacyFeeds.join(", ")}]`,
+    `[assemble-release] Assembled ${result.tag} (v${result.version}, sequence ${result.sequence}) into ${result.outDir}: ${result.assets.length} asset(s); latest.json ${result.latestJsonPath ? (result.signed ? (result.verified ? "signed + verified" : "signed") : "UNSIGNED") : "not written"}, legacyFeeds=[${result.legacyFeeds.join(", ")}]`,
   );
 }
 
@@ -933,16 +1105,17 @@ async function runVerify(args: readonly string[]): Promise<void> {
   if (!version) throw new Error("Missing required --version <semver>.");
   if (!tag) throw new Error("Missing required --tag <tag>.");
 
-  const result = await verifyAssembledReleaseDir({
+  const result = await verifyAssembledRelease({
     dir,
     version,
     tag,
     owner: getFlagValue(args, "--owner"),
     repo: getFlagValue(args, "--repo"),
+    publicKey: getFlagValue(args, "--public-key"),
     requireComplete: !args.includes("--allow-partial"),
   });
   console.log(
-    `[assemble-release] Verified ${result.tag} (v${result.version}): platforms=[${result.latestJsonPlatforms.join(", ")}], legacyFeeds=[${result.legacyFeeds.join(", ")}]`,
+    `[assemble-release] Verified ${result.tag} (v${result.version})${result.requiredTargets.length > 0 ? `: required targets [${result.requiredTargets.join(", ")}]` : ""}, legacyFeeds=[${result.legacyFeeds.join(", ")}]`,
   );
 }
 
@@ -954,10 +1127,13 @@ async function main() {
     console.log(
       [
         "Usage:",
-        "  bun scripts/assemble_rune_release.ts assemble --artifacts-dir <dir> --out-dir <dir> --version <semver> --tag <tag> [--owner <owner>] [--repo <repo>] [--pub-date <iso8601>] [--require-complete] [--require-signed] [--require-windows-sign]",
-        "  bun scripts/assemble_rune_release.ts verify --dir <dir> --version <semver> --tag <tag> [--owner <owner>] [--repo <repo>] [--allow-partial]",
-        "  bun scripts/assemble_rune_release.ts check-version --version <semver> [--tag <tag>] [--pubkey <minisign-pubkey>]",
-        "  bun scripts/assemble_rune_release.ts check-pubkey [--pubkey <minisign-pubkey>]",
+        "  bun scripts/assemble_rune_release.ts assemble --artifacts-dir <dir> --out-dir <dir> --version <semver> --tag <tag> [--owner <owner>] [--repo <repo>] [--pub-date <iso8601>] [--sequence <n>] [--notes <text>] [--require-complete] [--require-signed] [--require-windows-sign]",
+        "  bun scripts/assemble_rune_release.ts verify --dir <dir> --version <semver> --tag <tag> [--owner <owner>] [--repo <repo>] [--public-key <base64>] [--allow-partial]",
+        "  bun scripts/assemble_rune_release.ts check-version --version <semver> [--tag <tag>] [--pubkey <base64>]",
+        "  bun scripts/assemble_rune_release.ts check-pubkey [--pubkey <base64>]",
+        "",
+        "latest.json is written by cowork-release (COWORK_RELEASE_BIN, or built with cargo).",
+        "Signing reads COWORK_UPDATER_SIGNING_KEY; verification reads COWORK_UPDATER_PUBKEY.",
       ].join("\n"),
     );
     return;

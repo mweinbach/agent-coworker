@@ -308,7 +308,18 @@ The native Rune desktop app (`crates/cowork-desktop/`) is the canonical example 
 | WebSocket JSON-RPC client | `crates/cowork-desktop/src/ws.rs` | Typed per-workspace and per-thread JSON-RPC sockets |
 | State & action dispatch | `crates/cowork-desktop/src/state.rs` | Thread feed reduction and acknowledged operation state |
 | Persistence & migration | `crates/cowork-desktop/src/native/persistence.rs` | Atomic `state.json` + JSONL transcript cache + legacy profile import |
-| Packaging & release | `crates/cowork-desktop/packaging/Packager.toml` | `cargo-packager` bundle inputs + native Rune updater feed (`scripts/assemble_rune_release.ts`) |
+| Packaging & release | `crates/cowork-desktop/packaging/Packager.toml` | `cargo-packager` bundle inputs + signed `rune-update` feed (`scripts/assemble_rune_release.ts`, `crates/cowork-release`) |
+
+### Desktop self-updater feed
+
+The desktop app updates itself with Anomaly's `rune-update`. It reads `https://github.com/mweinbach/agent-coworker/releases/latest/download/latest.json` (override at build time with `COWORK_UPDATER_FEED_URL`), a `schema: 1` manifest whose target entries each carry a payload URL, size, SHA-256, and Ed25519 signature. The app trusts one base64 Ed25519 public key compiled in from `COWORK_UPDATER_PUBKEY`.
+
+1. One-time setup: run `cargo run -p cowork-release -- keygen`, store `secretKey` as the repository secret `COWORK_UPDATER_SIGNING_KEY` and `publicKey` as the repository variable `COWORK_UPDATER_PUBKEY`.
+2. Each packaging job (`scripts/desktop_rune_package.ts`) writes its update payloads and an `updater-fragment-<platformKey>.json` listing each target's key, file name, size, and SHA-256. Nothing is signed at package time.
+   - macOS (`darwin-aarch64`, `darwin-x86_64`): `Cowork_<version>_<aarch64|x64>.app.tar.zst`, the codesigned `Cowork.app` packed with `cowork-release pack --root-prefix Cowork.app`.
+   - Windows (`windows-x86_64`, `windows-aarch64`): `Cowork_<version>_<x64|arm64>.tar.zst`, the NSIS install-directory layout (`cowork-desktop.exe`, `dist/`, `binaries/`, `tray/`) at the archive root. The `-setup.exe` installer still ships for first installs.
+   - Linux (`linux-<arch>-appimage`, `linux-<arch>-deb`): the `Cowork_<version>_<x86_64|aarch64>.AppImage` itself, and the `Cowork_<version>_<amd64|arm64>.deb` as a download link.
+3. Release assembly (the `assemble` subcommand of `scripts/assemble_rune_release.ts`) copies the assets, checks every fragment against them, and runs `cowork-release manifest` to write `latest.json` signed with `COWORK_UPDATER_SIGNING_KEY` (sequence = publish time in Unix seconds). `--require-signed` then runs `cowork-release verify` against `COWORK_UPDATER_PUBKEY`; `--require-complete` requires all six platforms and all eight target keys.
 
 ## Checklist: Building a New Client
 

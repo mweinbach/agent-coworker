@@ -420,7 +420,14 @@ pub fn complete_window_close_resolution(
         !cfg!(target_os = "macos"),
     );
     match action {
-        WindowCloseResolutionAction::Ignore => false,
+        WindowCloseResolutionAction::Ignore => {
+            if !confirmed {
+                // Return Rune's quit consent to idle; an update restart waiting on this prompt
+                // hears `false` and keeps the update ready.
+                tx.cancel_quit();
+            }
+            false
+        }
         WindowCloseResolutionAction::Quit => {
             flush_bounds();
             tx.quit();

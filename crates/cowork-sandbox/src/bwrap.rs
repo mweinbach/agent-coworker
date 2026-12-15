@@ -5,8 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use cowork_config::canonicalize_sync;
 
 use crate::policy::{
-    SandboxPolicy, WritableRootKind, policy_allows_network, scratch_roots, tmp_scratch_roots,
-    with_tmp_scratch,
+    SandboxPolicy, WritableRootKind, canonical_tmp_alias, policy_allows_network, scratch_roots,
+    tmp_scratch_roots, with_tmp_scratch,
 };
 use crate::protected_paths::{
     PROTECTED_SUBDIRS, ProtectedMetadataOptions, WorkspaceProtectedPathsCache,
@@ -162,8 +162,14 @@ pub fn build_bwrap_command(
 
             if explicit_kind != Some(WritableRootKind::File) && is_dir_fn(&real) {
                 // Scan/watch nested protected metadata strictly on explicit policy writable roots,
-                // never on `/tmp` scratch roots appended by `with_tmp_scratch`.
-                if explicit_scan_set.contains(&real) {
+                // never on shared system scratch roots (`/tmp`, `/var/tmp`, `/private/tmp`, etc.)
+                // — even when a caller includes a scratch root explicitly in `writable_roots`.
+                // Direct `.git`/`.cowork` children on the scratch root itself are still checked
+                // via `bound_dir_roots`, and actual workspace directories *inside* `/tmp` (such as
+                // `/tmp/my-workspace`) remain recursively scanned.
+                if explicit_scan_set.contains(&real)
+                    && !is_shared_scratch_root(&real, &linux_scratch, custom_predicates)
+                {
                     metadata_scan_roots.push(real.clone());
                 }
                 bound_dir_roots.push(real);
@@ -215,11 +221,9 @@ pub fn build_bwrap_command(
 
         // A root's own `.git` / `.cowork` is bound with `--ro-bind`, which makes bwrap refuse to
         // start when the source is missing. Entries found deeper by the scan use
-        // `--ro-bind-try`, which skips a source that no longer exists: the scan covers every
-        // explicit writable root, the server's `/tmp` among them, so it lists metadata of trees
-        // this command has nothing to do with, and one of those being deleted between the scan
-        // and the mount must not fail the command. A skipped entry is in the same position as
-        // one that did not exist when the scan ran.
+        // `--ro-bind-try`, which skips a source that no longer exists (for example, a nested
+        // checkout inside a workspace deleted between the scan and the mount). A skipped entry
+        // is in the same position as one that did not exist when the scan ran.
         for (sub_real, may_vanish) in ro_targets {
             let sub_str = sub_real.to_string_lossy().into_owned();
             args.push(
@@ -558,5 +562,210 @@ fn push_read_deny_masks(
             args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), target_str]);
         }
         masked.push(target);
+    }
+}
+
+/// Returns whether `path` is a multi-tenant shared system scratch root (`/tmp`, `/var/tmp`,
+/// `/private/tmp`, `/private/var/tmp`, or a platform scratch root's canonical target).
+///
+/// Shared scratch roots must never be added to `metadata_scan_roots`: recursively walking or
+/// watching `/tmp` picks up unrelated processes' temp trees (whose concurrent deletion can race
+/// `bwrap`'s `--ro-bind-try`), whereas actual workspace directories *inside* `/tmp` (such as
+/// `/tmp/my-workspace`) are NOT shared scratch roots and remain recursively scanned.
+fn is_shared_scratch_root(path: &Path, scratch: &[PathBuf], custom_predicates: bool) -> bool {
+    let aliased = canonical_tmp_alias(path);
+    if aliased == Path::new("/private/tmp") || aliased == Path::new("/private/var/tmp") {
+        return true;
+    }
+    if custom_predicates {
+        return scratch.iter().any(|s| canonical_tmp_alias(s) == aliased);
+    }
+    let mut candidates: Vec<PathBuf> = scratch.to_vec();
+    candidates.push(PathBuf::from("/var/tmp"));
+    candidates
+        .into_iter()
+        .any(|s| canonicalize_sync(&s) == path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_scratch_root_classifier_matches_shared_dirs_but_not_nested_workspaces() {
+        let linux_scratch = scratch_roots(Some("linux"));
+        for shared in [
+            "/tmp",
+            "/tmp/",
+            "/private/tmp",
+            "/var/tmp",
+            "/private/var/tmp",
+        ] {
+            assert!(
+                is_shared_scratch_root(Path::new(shared), &linux_scratch, true),
+                "{shared} must be classified as a shared scratch root"
+            );
+        }
+        for workspace in [
+            "/tmp/ws-a",
+            "/private/tmp/ws-a",
+            "/var/tmp/ws-a",
+            "/home/user/repo",
+        ] {
+            assert!(
+                !is_shared_scratch_root(Path::new(workspace), &linux_scratch, true),
+                "{workspace} must NOT be classified as a shared scratch root"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_tmp_writable_root_protects_workspace_metadata_without_scanning_siblings() {
+        let scratch_base = if cfg!(target_os = "macos") {
+            PathBuf::from("/private/tmp")
+        } else {
+            PathBuf::from("/tmp")
+        };
+        let holder = tempfile::Builder::new()
+            .prefix("cowork-bwrap-tmp-scope-")
+            .tempdir_in(&scratch_base)
+            .expect("create tempdir in /tmp");
+        let root = canonicalize_sync(holder.path());
+        let ws_a = root.join("ws-a");
+        let ws_b = root.join("ws-b");
+        let ws_a_git = ws_a.join(".git");
+        let ws_a_nested_git = ws_a.join("sub").join(".git");
+        let ws_a_nested_cowork = ws_a.join("pkg").join(".cowork");
+        let ws_b_git = ws_b.join(".git");
+        let ws_b_cowork = ws_b.join("home").join(".cowork");
+        std::fs::create_dir_all(&ws_a_git).unwrap();
+        std::fs::create_dir_all(&ws_a_nested_git).unwrap();
+        std::fs::create_dir_all(&ws_a_nested_cowork).unwrap();
+        std::fs::create_dir_all(&ws_b_git).unwrap();
+        std::fs::create_dir_all(&ws_b_cowork).unwrap();
+
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![ws_a.clone(), PathBuf::from("/tmp")],
+            writable_root_kinds: HashMap::new(),
+            network: false,
+        };
+        let cache = WorkspaceProtectedPathsCache::new();
+        let cached_cmd = build_bwrap_command(
+            Path::new("/usr/bin/bwrap"),
+            &SandboxCommand::new("/bin/true", Vec::<String>::new()),
+            &policy,
+            &ws_a,
+            BwrapBuildOptions {
+                sandbox_exec_path: Some(Path::new("/opt/cowork/bin/cowork-server")),
+                cache: Some(&cache),
+                ..Default::default()
+            },
+        );
+        let uncached_cmd = build_bwrap_command(
+            Path::new("/usr/bin/bwrap"),
+            &SandboxCommand::new("/bin/true", Vec::<String>::new()),
+            &policy,
+            &ws_a,
+            BwrapBuildOptions {
+                sandbox_exec_path: Some(Path::new("/opt/cowork/bin/cowork-server")),
+                ..Default::default()
+            },
+        );
+
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let canonical_tmp = canonicalize_sync(Path::new("/tmp"));
+        for cmd in [&cached_cmd, &uncached_cmd] {
+            let flag_for = |target: &Path| -> Vec<&str> {
+                cmd.args
+                    .windows(3)
+                    .filter(|w| w[1] == s(target) && w[2] == s(target))
+                    .map(|w| w[0].as_str())
+                    .collect()
+            };
+
+            assert_eq!(flag_for(&canonical_tmp), ["--bind"], "{:?}", cmd.args);
+            assert_eq!(flag_for(&ws_a), ["--bind"], "{:?}", cmd.args);
+            assert_eq!(flag_for(&ws_a_git), ["--ro-bind"], "{:?}", cmd.args);
+            assert_eq!(
+                flag_for(&ws_a_nested_git),
+                ["--ro-bind-try"],
+                "{:?}",
+                cmd.args
+            );
+            assert_eq!(
+                flag_for(&ws_a_nested_cowork),
+                ["--ro-bind-try"],
+                "{:?}",
+                cmd.args
+            );
+
+            for unrelated in [&ws_b, &ws_b_git, &ws_b_cowork] {
+                let needle = s(unrelated);
+                assert!(
+                    !cmd.args.iter().any(|a| a.contains(&needle)),
+                    "unrelated sibling path {needle} must not be bound: {:?}",
+                    cmd.args
+                );
+            }
+        }
+        assert_eq!(
+            cache.stats().initial_scans,
+            1,
+            "cache must scan only ws-a, never shared /tmp"
+        );
+    }
+
+    #[test]
+    fn explicit_tmp_direct_metadata_child_stays_protected_via_bound_dir_roots() {
+        let existing: HashSet<PathBuf> = [
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/.git"),
+            PathBuf::from("/tmp/ws-a"),
+            PathBuf::from("/tmp/ws-a/.git"),
+            PathBuf::from("/tmp/ws-b"),
+            PathBuf::from("/tmp/ws-b/.git"),
+        ]
+        .into_iter()
+        .collect();
+        let exists = |p: &Path| existing.contains(p);
+        let is_dir = |p: &Path| existing.contains(p);
+
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![PathBuf::from("/tmp/ws-a"), PathBuf::from("/tmp")],
+            writable_root_kinds: HashMap::new(),
+            network: false,
+        };
+        let cmd = build_bwrap_command(
+            Path::new("/usr/bin/bwrap"),
+            &SandboxCommand::new("/bin/true", Vec::<String>::new()),
+            &policy,
+            Path::new("/tmp/ws-a"),
+            BwrapBuildOptions {
+                sandbox_exec_path: Some(Path::new("/opt/cowork/bin/cowork-server")),
+                exists: Some(&exists),
+                is_directory: Some(&is_dir),
+                ..Default::default()
+            },
+        );
+        assert!(
+            cmd.args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/tmp/.git", "/tmp/.git"]),
+            "direct /tmp/.git must remain protected: {:?}",
+            cmd.args
+        );
+        assert!(
+            cmd.args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/tmp/ws-a/.git", "/tmp/ws-a/.git"]),
+            "direct /tmp/ws-a/.git must remain protected: {:?}",
+            cmd.args
+        );
+        assert!(
+            !cmd.args.iter().any(|a| a.contains("/tmp/ws-b")),
+            "unrelated /tmp/ws-b must not appear in bwrap args: {:?}",
+            cmd.args
+        );
     }
 }

@@ -954,3 +954,206 @@ fn pending_batches_from_typescript_inbox_are_projected_on_read() {
     );
     assert_eq!(read_transcript(&svc, &env.workspace, "ts-thread").len(), 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn failed_transcript_delete_unlink_remains_retryable_with_same_generation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreDirPermissions {
+        dir: PathBuf,
+        mode: u32,
+    }
+    impl Drop for RestoreDirPermissions {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    let env = Env::new();
+    let svc = env.service();
+    let cwd = env.workspace.clone();
+    let transcripts_dir = env.user_data.join("transcripts");
+    let transcript = transcripts_dir.join("thread-retry.jsonl");
+
+    assert_eq!(
+        post_batch(&svc, &cwd, &batch("b-1", "thread-retry", None, "before")).0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(transcript.exists());
+
+    // Make `transcripts/` read-only so `std::fs::remove_file` fails with PermissionDenied
+    // after the tombstone commits in SQLite.
+    fs::set_permissions(&transcripts_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let restore = RestoreDirPermissions {
+        dir: transcripts_dir.clone(),
+        mode: 0o700,
+    };
+
+    let (status, _) = route(
+        &svc,
+        &cwd,
+        Method::DELETE,
+        "/cowork/desktop/transcript",
+        Some("threadId=thread-retry&generation=1"),
+        &Value::Null,
+    );
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        transcript.exists(),
+        "transcript file must still exist on disk when remove_file fails"
+    );
+    assert_eq!(
+        svc.transcript_inbox()
+            .read_generation("thread-retry")
+            .unwrap(),
+        1
+    );
+
+    // Reading while cleanup is still pending and blocked must not resurrect stale events.
+    let (read_status, _) = route(
+        &svc,
+        &cwd,
+        Method::GET,
+        "/cowork/desktop/transcript",
+        Some("threadId=thread-retry"),
+        &Value::Null,
+    );
+    assert_eq!(read_status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Restore directory permissions and retry DELETE with the exact same `generation=1`.
+    drop(restore);
+    let (retry_status, _) = route(
+        &svc,
+        &cwd,
+        Method::DELETE,
+        "/cowork/desktop/transcript",
+        Some("threadId=thread-retry&generation=1"),
+        &Value::Null,
+    );
+    assert_eq!(retry_status, StatusCode::NO_CONTENT);
+    assert!(
+        !transcript.exists(),
+        "retrying DELETE with the same target generation must finish removing the file"
+    );
+    assert!(read_transcript(&svc, &cwd, "thread-retry").is_empty());
+
+    // Once cleanup succeeded, new generation-1 data is preserved across a third retry of
+    // `generation=1` (confirming completed deletions remain a clean no-op).
+    assert_eq!(
+        post_batch(
+            &svc,
+            &cwd,
+            &batch("b-2", "thread-retry", Some(1), "fresh-after-retry")
+        )
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (noop_status, _) = route(
+        &svc,
+        &cwd,
+        Method::DELETE,
+        "/cowork/desktop/transcript",
+        Some("threadId=thread-retry&generation=1"),
+        &Value::Null,
+    );
+    assert_eq!(noop_status, StatusCode::NO_CONTENT);
+    assert!(transcript.exists());
+    let events = read_transcript(&svc, &cwd, "thread-retry");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["payload"]["text"], "fresh-after-retry");
+}
+
+#[test]
+fn pending_transcript_cleanup_recovers_across_append_read_and_legacy_schema() {
+    let env = Env::new();
+    let cwd = env.workspace.clone();
+    let db_path = env.user_data.join("transcript-inbox.sqlite");
+    let transcripts_dir = env.user_data.join("transcripts");
+    fs::create_dir_all(&transcripts_dir).unwrap();
+
+    // Start with the legacy 3-column TS `transcript_generations` table (no `cleanup_pending`).
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE transcript_generations (
+           thread_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, tombstoned_at_ms INTEGER NOT NULL);",
+    )
+    .unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT INTO transcript_generations(thread_id, generation, tombstoned_at_ms) VALUES('t-legacy', 1, ?)",
+        [now],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Opening the inbox migrates `cleanup_pending` cleanly and allows deletes to succeed.
+    let svc = env.service();
+    let legacy_file = transcripts_dir.join("t-legacy.jsonl");
+    assert_eq!(
+        post_batch(&svc, &cwd, &batch("b-leg", "t-legacy", Some(1), "leg")).0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(legacy_file.exists());
+    let (status, _) = route(
+        &svc,
+        &cwd,
+        Method::DELETE,
+        "/cowork/desktop/transcript",
+        Some("threadId=t-legacy&generation=2"),
+        &Value::Null,
+    );
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!legacy_file.exists());
+
+    // Simulate a crash between SQLite tombstone commit and `remove_file` for two threads.
+    let stale_line = |tid: &str| {
+        format!(
+            "{}\n",
+            json!({
+                "ts": "2026-01-01T00:00:00.000Z",
+                "threadId": tid,
+                "direction": "server",
+                "payload": { "text": "stale-gen0" },
+                "deliveryId": format!("stale-{tid}:0")
+            })
+        )
+    };
+    let append_file = transcripts_dir.join("t-append.jsonl");
+    let read_file = transcripts_dir.join("t-read.jsonl");
+    fs::write(&append_file, stale_line("t-append")).unwrap();
+    fs::write(&read_file, stale_line("t-read")).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    for tid in ["t-append", "t-read"] {
+        conn.execute(
+            "INSERT INTO transcript_generations(thread_id, generation, tombstoned_at_ms, cleanup_pending) VALUES(?, 1, ?, 1)",
+            params![tid, now],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    // Appending a generation-1 batch removes the stale gen-0 file first, projects only the new
+    // event, and clears `cleanup_pending` so a duplicate DELETE(1) is a no-op.
+    assert_eq!(
+        post_batch(&svc, &cwd, &batch("b-app", "t-append", Some(1), "fresh-1")).0,
+        StatusCode::NO_CONTENT
+    );
+    let append_events = read_transcript(&svc, &cwd, "t-append");
+    assert_eq!(append_events.len(), 1);
+    assert_eq!(append_events[0]["payload"]["text"], "fresh-1");
+    let (dup_delete, _) = route(
+        &svc,
+        &cwd,
+        Method::DELETE,
+        "/cowork/desktop/transcript",
+        Some("threadId=t-append&generation=1"),
+        &Value::Null,
+    );
+    assert_eq!(dup_delete, StatusCode::NO_CONTENT);
+    assert_eq!(read_transcript(&svc, &cwd, "t-append").len(), 1);
+
+    // Reading a thread with pending cleanup finishes removing the stale file and returns empty.
+    assert!(read_transcript(&svc, &cwd, "t-read").is_empty());
+    assert!(!read_file.exists());
+}

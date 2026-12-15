@@ -71,6 +71,11 @@ const DISABLED_LINUX_NO_APPIMAGE_REASON: &str =
 const DISABLED_MISSING_FEED_REASON: &str =
     "Updates are unavailable for this platform because no update feed is published.";
 
+const MACOS_TOUCH_BIN: &str = "/usr/bin/touch";
+const MACOS_OPEN_BIN: &str = "/usr/bin/open";
+const MACOS_OSASCRIPT_BIN: &str = "/usr/bin/osascript";
+const WINDOWS_POWERSHELL_REL_PATH: &str = r"WindowsPowerShell\v1.0\powershell.exe";
+
 /// Target platform characteristics used to select feed entries and install strategy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdaterTarget {
@@ -2170,10 +2175,10 @@ pub(crate) fn replace_macos_app_bundle(
         Err(err) => return Err(err),
     }
 
-    let _ = Command::new("touch").arg(target_app).status();
+    let _ = Command::new(MACOS_TOUCH_BIN).arg(target_app).status();
 
     if relaunch {
-        Command::new("open")
+        Command::new(MACOS_OPEN_BIN)
             .arg("-n")
             .arg(target_app)
             .stdin(Stdio::null())
@@ -2323,7 +2328,7 @@ fn install_macos_app_privileged(new_app: &Path, target_app: &Path, backup: &Path
     let stage = parent.join(format!(".{bundle_file_name}.stage.{}", Uuid::new_v4()));
     let script = build_macos_privileged_install_script(new_app, target_app, backup, &stage);
     let applescript_escaped = script.replace('\\', "\\\\").replace('"', "\\\"");
-    let status = Command::new("osascript")
+    let status = Command::new(MACOS_OSASCRIPT_BIN)
         .arg("-e")
         .arg(format!(
             "do shell script \"{applescript_escaped}\" with administrator privileges"
@@ -2349,6 +2354,14 @@ fn escape_powershell_single_quoted(raw: &str) -> String {
     out
 }
 
+/// Resolves Windows PowerShell from the trusted `%SystemRoot%\System32\WindowsPowerShell\v1.0`
+/// directory (never searching `PATH` or the current working directory).
+fn resolve_windows_powershell_exe() -> String {
+    super::appearance::resolve_windows_system_exe(WINDOWS_POWERSHELL_REL_PATH)
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Builds a detached PowerShell command that waits for `pid` to exit before running NSIS `/P /R`.
 pub(crate) fn build_windows_relaunch_installer_command(
     installer_exe: &Path,
@@ -2369,7 +2382,7 @@ pub(crate) fn build_windows_relaunch_installer_command(
         "-Command".to_string(),
         script,
     ];
-    ("powershell.exe".to_string(), args)
+    (resolve_windows_powershell_exe(), args)
 }
 
 fn install_windows_nsis(installer_exe: &Path) -> Result<()> {
@@ -3632,7 +3645,12 @@ mod tests {
             Path::new(r"C:\Temp\Cowork's Setup.exe"),
             12345,
         );
-        assert_eq!(prog, "powershell.exe");
+        assert!(
+            prog.ends_with(r"\System32\WindowsPowerShell\v1.0\powershell.exe")
+                && prog.as_bytes().get(1) == Some(&b':')
+                && prog.as_bytes().get(2) == Some(&b'\\'),
+            "expected trusted absolute PowerShell path, got: {prog}"
+        );
         let cmdline = args.last().unwrap();
         assert!(cmdline.contains("Wait-Process -Id 12345"));
         assert!(cmdline.contains("Cowork''s Setup.exe"));
@@ -4256,11 +4274,51 @@ mod tests {
             "C:\\Users\\O\u{2019}Connor\\\u{2018}a\u{201A}b\u{201B} ; calc ; \u{2019}\\setup.exe",
         );
         let (prog, args) = build_windows_relaunch_installer_command(injected, 4242);
-        assert_eq!(prog, "powershell.exe");
+        assert!(
+            prog.ends_with(r"\System32\WindowsPowerShell\v1.0\powershell.exe")
+                && prog.as_bytes().get(1) == Some(&b':')
+                && prog.as_bytes().get(2) == Some(&b'\\'),
+            "expected trusted absolute PowerShell path, got: {prog}"
+        );
         let script = args.last().unwrap();
         assert!(script.contains("O\u{2019}\u{2019}Connor"));
         assert!(script.contains("\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}"));
         assert!(script.contains(" ; calc ; \u{2019}\u{2019}\\setup.exe'"));
+    }
+
+    #[test]
+    fn windows_relaunch_command_uses_trusted_absolute_os_paths() {
+        let (prog, _args) =
+            build_windows_relaunch_installer_command(Path::new(r"C:\Temp\setup.exe"), 99);
+        assert_ne!(prog, "powershell.exe");
+        assert!(
+            prog.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && prog.as_bytes().get(1) == Some(&b':')
+                && prog.as_bytes().get(2) == Some(&b'\\')
+                && prog.ends_with(r"\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "expected drive-rooted System32 PowerShell path, got: {prog}"
+        );
+
+        assert_eq!(
+            super::super::appearance::resolve_windows_system_exe_from_env(
+                Some(r"D:\Windows"),
+                None,
+                WINDOWS_POWERSHELL_REL_PATH,
+            ),
+            PathBuf::from(r"D:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        );
+        assert_eq!(
+            super::super::appearance::resolve_windows_system_exe_from_env(
+                Some(r"\\attacker\share\Windows"),
+                None,
+                WINDOWS_POWERSHELL_REL_PATH,
+            ),
+            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        );
+
+        assert_eq!(MACOS_TOUCH_BIN, "/usr/bin/touch");
+        assert_eq!(MACOS_OPEN_BIN, "/usr/bin/open");
+        assert_eq!(MACOS_OSASCRIPT_BIN, "/usr/bin/osascript");
     }
 
     #[tokio::test]

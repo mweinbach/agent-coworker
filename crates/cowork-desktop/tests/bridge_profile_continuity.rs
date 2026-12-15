@@ -1,6 +1,6 @@
-//! Integration tests proving the bridge upgrade disposable desktop profile
-//! (`scripts/bridge_upgrade_fixture.ts`) is read losslessly by Rune's real
-//! [`PersistenceService`] reader and survives a Rune core-snapshot save.
+//! Integration tests verifying that legacy Electron v2 desktop profiles
+//! round-trip losslessly through Rune's [`PersistenceService`] reader and
+//! survive a Rune core-snapshot save.
 
 use std::fs;
 use std::path::{Path, PathBuf};

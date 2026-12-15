@@ -17,6 +17,77 @@ use crate::theme::ThemePreference;
 
 const APPEARANCE_FILE_NAME: &str = "appearance.json";
 const PRIVATE_FILE_MODE: u32 = 0o600;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_DEFAULTS_BIN: &str = "/usr/bin/defaults";
+const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = r"C:\Windows";
+
+fn sanitize_windows_system_root(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return None;
+    }
+
+    let drive = bytes[0] as char;
+    let rest = trimmed[3..].trim_end_matches(['\\', '/']);
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut normalized_parts = Vec::new();
+    for segment in rest.split(['\\', '/']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        if segment
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, ':' | '"' | '<' | '>' | '|' | '*' | '?'))
+        {
+            return None;
+        }
+        normalized_parts.push(segment);
+    }
+
+    Some(format!(r"{drive}:\{}", normalized_parts.join(r"\")))
+}
+
+/// Resolves an executable under Windows' trusted `%SystemRoot%\System32` directory from explicit
+/// `SystemRoot` / `WINDIR` values, rejecting relative, drive-relative, UNC, or traversal paths and
+/// falling back to `C:\Windows\System32\<relative_under_system32>`.
+pub(crate) fn resolve_windows_system_exe_from_env(
+    system_root: Option<&str>,
+    windir: Option<&str>,
+    relative_under_system32: &str,
+) -> PathBuf {
+    let root = system_root
+        .and_then(sanitize_windows_system_root)
+        .or_else(|| windir.and_then(sanitize_windows_system_root))
+        .unwrap_or_else(|| DEFAULT_WINDOWS_SYSTEM_ROOT.to_string());
+    let rel = relative_under_system32
+        .trim_start_matches(['\\', '/'])
+        .replace('/', r"\");
+    PathBuf::from(format!(r"{root}\System32\{rel}"))
+}
+
+/// Resolves a trusted Windows system binary under `%SystemRoot%\System32` (never searching `PATH`
+/// or the current working directory).
+pub(crate) fn resolve_windows_system_exe(relative_under_system32: &str) -> PathBuf {
+    let system_root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("SYSTEMROOT"))
+        .ok();
+    let windir = std::env::var("WINDIR")
+        .or_else(|_| std::env::var("windir"))
+        .ok();
+    resolve_windows_system_exe_from_env(
+        system_root.as_deref(),
+        windir.as_deref(),
+        relative_under_system32,
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,7 +149,7 @@ impl SystemAppearanceSnapshot {
 pub fn detect_system_dark() -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(output) = Command::new("defaults")
+        if let Ok(output) = Command::new(MACOS_DEFAULTS_BIN)
             .args(["read", "-g", "AppleInterfaceStyle"])
             .output()
         {
@@ -94,7 +165,7 @@ pub fn detect_system_dark() -> Option<bool> {
 
     #[cfg(target_os = "windows")]
     {
-        if let Ok(output) = Command::new("reg")
+        if let Ok(output) = Command::new(resolve_windows_system_exe("reg.exe"))
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
@@ -133,7 +204,7 @@ pub fn detect_reduced_transparency() -> bool {
     *REDUCED_TRANSPARENCY.get_or_init(|| {
         #[cfg(target_os = "macos")]
         {
-            if let Ok(output) = Command::new("defaults")
+            if let Ok(output) = Command::new(MACOS_DEFAULTS_BIN)
                 .args(["read", "com.apple.universalaccess", "reduceTransparency"])
                 .output()
                 && output.status.success()
@@ -238,5 +309,67 @@ mod tests {
         assert!(dark.should_use_dark_colors);
         let sys = SystemAppearanceSnapshot::from_preference(ThemePreference::System, true);
         assert!(sys.should_use_dark_colors);
+    }
+
+    #[test]
+    fn resolves_windows_system_exe_from_trusted_env() {
+        assert_eq!(
+            resolve_windows_system_exe_from_env(Some(r"D:\Windows"), None, "reg.exe"),
+            PathBuf::from(r"D:\Windows\System32\reg.exe")
+        );
+        assert_eq!(
+            resolve_windows_system_exe_from_env(Some(r"D:/WinNT/"), None, "reg.exe"),
+            PathBuf::from(r"D:\WinNT\System32\reg.exe")
+        );
+        assert_eq!(
+            resolve_windows_system_exe_from_env(None, Some(r"E:\Win11"), "reg.exe"),
+            PathBuf::from(r"E:\Win11\System32\reg.exe")
+        );
+        assert_eq!(
+            resolve_windows_system_exe_from_env(
+                Some(r"\\attacker\share\Windows"),
+                Some(r"D:\Win11"),
+                "reg.exe"
+            ),
+            PathBuf::from(r"D:\Win11\System32\reg.exe")
+        );
+    }
+
+    #[test]
+    fn rejects_untrusted_windows_system_root_and_falls_back_safely() {
+        let expected = PathBuf::from(r"C:\Windows\System32\reg.exe");
+        for untrusted in [
+            "",
+            "   ",
+            "Windows",
+            r".\Windows",
+            r"..\Windows",
+            "C:Windows",
+            r"C:\",
+            r"\Windows",
+            "/Windows",
+            r"\\attacker\share\Windows",
+            "//attacker/share/Windows",
+            r"\\?\C:\Windows",
+            r"\\.\C:\Windows",
+            r"C:\Windows\..\evil",
+            r"C:\Windows\.",
+            r"C:\Windows:ads",
+        ] {
+            assert_eq!(
+                resolve_windows_system_exe_from_env(Some(untrusted), None, "reg.exe"),
+                expected,
+                "untrusted SystemRoot `{untrusted}` must fall back to C:\\Windows\\System32\\reg.exe"
+            );
+        }
+        assert_eq!(
+            resolve_windows_system_exe_from_env(None, None, "reg.exe"),
+            expected
+        );
+    }
+
+    #[test]
+    fn macos_defaults_path_is_trusted_absolute() {
+        assert_eq!(MACOS_DEFAULTS_BIN, "/usr/bin/defaults");
     }
 }

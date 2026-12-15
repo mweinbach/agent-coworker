@@ -19,7 +19,7 @@ use super::local_logs::LocalLogger;
 use super::window_lifecycle::reveal_and_activate_main_window;
 
 pub const DEFAULT_QUICK_CHAT_ACCELERATOR: &str = "CommandOrControl+Shift+Space";
-const TRAY_ID: &str = "ai.cowork.desktop";
+const TRAY_ID: &str = "com.cowork.desktop";
 
 /// Normalizes Electron-style accelerator strings (e.g. `CommandOrControl+Shift+Space`)
 /// into Rune's [`Shortcut`] syntax (`mod+shift+space`).
@@ -767,5 +767,10 @@ mod tests {
             guard.registered_accelerator.as_deref(),
             Some("CmdOrCtrl+Shift+Space")
         );
+    }
+
+    #[test]
+    fn tray_id_matches_packaged_identifier() {
+        assert_eq!(TRAY_ID, "com.cowork.desktop");
     }
 }

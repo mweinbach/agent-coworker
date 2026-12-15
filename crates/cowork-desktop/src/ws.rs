@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
-use crate::actions::StoreEvent;
+use crate::actions::{CoalescedDeltaChunk, StoreEvent};
 
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -254,6 +254,9 @@ struct PendingStreamDelta {
     thread_id: String,
     item_id: String,
     params: Value,
+    /// Populated lazily once a second delta coalesces into this pending entry,
+    /// starting with the first frame's `(seq, delta)` followed by every subsequent frame.
+    chunks: Vec<CoalescedDeltaChunk>,
     flush_at: Instant,
 }
 
@@ -276,15 +279,21 @@ fn flush_pending_delta(
     workspace_id: &str,
 ) {
     if let Some(delta) = pending_delta.take() {
-        emit_event(
-            event_tx,
-            wake,
+        let event = if delta.chunks.is_empty() {
             StoreEvent::WsNotification {
                 workspace_id: workspace_id.to_string(),
                 method: delta.method,
                 params: delta.params,
-            },
-        );
+            }
+        } else {
+            StoreEvent::WsDeltaBatch {
+                workspace_id: workspace_id.to_string(),
+                method: delta.method,
+                params: delta.params,
+                chunks: delta.chunks,
+            }
+        };
+        emit_event(event_tx, wake, event);
     }
 }
 
@@ -1183,18 +1192,30 @@ fn dispatch_inbound_frame(
                 params.get("itemId").and_then(Value::as_str),
                 params.get("delta").and_then(Value::as_str),
             ) {
+                let seq = params.get("seq").and_then(Value::as_u64);
                 if let Some(existing) = pending_delta.as_mut()
                     && existing.method == notif.method
                     && existing.thread_id == tid
                     && existing.item_id == item_id
-                    && let Some(Value::String(buf)) = existing.params.get_mut("delta")
+                    && existing.params.get("turnId") == params.get("turnId")
                 {
-                    buf.push_str(chunk);
-                    if let Some(seq) = params.get("seq")
-                        && let Some(obj) = existing.params.as_object_mut()
-                    {
-                        obj.insert("seq".to_string(), seq.clone());
+                    if existing.chunks.is_empty() {
+                        let first_seq = existing.params.get("seq").and_then(Value::as_u64);
+                        let first_delta = existing
+                            .params
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        existing.chunks.push(CoalescedDeltaChunk {
+                            seq: first_seq,
+                            delta: first_delta,
+                        });
                     }
+                    existing.chunks.push(CoalescedDeltaChunk {
+                        seq,
+                        delta: chunk.to_string(),
+                    });
                     return;
                 }
                 let thread_id = tid.to_string();
@@ -1205,6 +1226,7 @@ fn dispatch_inbound_frame(
                     thread_id,
                     item_id,
                     params,
+                    chunks: Vec::new(),
                     flush_at: Instant::now() + STREAM_DELTA_COALESCE_WINDOW,
                 });
                 return;
@@ -1832,5 +1854,298 @@ mod tests {
 
             cmd_tx.send(WsCommand::Shutdown).unwrap();
         });
+    }
+
+    #[test]
+    fn coalesced_replayed_deltas_preserve_individual_seq_boundaries_against_hydrated_snapshot() {
+        use crate::actions::{Action, NavAction};
+        use crate::state::{AppState, FeedItem, WorkspaceRecord};
+
+        let mut state = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "App", "/tmp/app", 1));
+        state
+            .pending_hydrate_threads_by_rpc_id
+            .insert(1, "th-1".into());
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".into(),
+            request_id: 1,
+            method: "thread/hydrate".into(),
+            result: Ok(json!({
+                "thread": { "id": "th-1", "lastEventSeq": 55, "status": { "type": "running" } },
+                "coworkSnapshot": {
+                    "sessionId": "th-1",
+                    "lastEventSeq": 55,
+                    "feed": [
+                        { "id": "msg-1", "kind": "assistant", "content": "hello", "streaming": true }
+                    ]
+                }
+            })),
+        });
+        state.dispatch(Action::Navigate(NavAction::OpenThread("th-1".into())));
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let waker = EventWake::default();
+        let mut pending = HashMap::new();
+        let mut pending_delta = None;
+
+        let frame_55 = json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "th-1",
+                "itemId": "msg-1",
+                "delta": "hello",
+                "seq": 55
+            }
+        })
+        .to_string();
+        let frame_56 = json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "th-1",
+                "itemId": "msg-1",
+                "delta": " world",
+                "seq": 56
+            }
+        })
+        .to_string();
+
+        dispatch_inbound_frame(
+            &frame_55,
+            &mut pending,
+            &mut pending_delta,
+            &event_tx,
+            &waker,
+            "ws-1",
+        );
+        dispatch_inbound_frame(
+            &frame_56,
+            &mut pending,
+            &mut pending_delta,
+            &event_tx,
+            &waker,
+            "ws-1",
+        );
+        assert!(
+            event_rx.try_recv().is_err(),
+            "deltas inside STREAM_DELTA_COALESCE_WINDOW must stay buffered until flush"
+        );
+
+        flush_pending_delta(&mut pending_delta, &event_tx, &waker, "ws-1");
+        let coalesced_ev = event_rx
+            .try_recv()
+            .expect("flush must emit a single coalesced StoreEvent");
+        assert!(
+            event_rx.try_recv().is_err(),
+            "coalesced deltas must emit exactly one StoreEvent"
+        );
+        assert!(matches!(
+            &coalesced_ev,
+            StoreEvent::WsDeltaBatch { chunks, .. } if chunks.len() == 2
+        ));
+
+        assert!(state.apply_store_event_tracked(coalesced_ev));
+        {
+            let rt = state.thread_runtime_by_id.get("th-1").unwrap();
+            assert_eq!(rt.last_event_seq, 56);
+            assert!(
+                matches!(
+                    rt.feed.first(),
+                    Some(FeedItem::Message { content, .. }) if content == "hello world"
+                ),
+                "stale seq 55 chunk must be discarded while seq 56 appends cleanly: {:?}",
+                rt.feed.first()
+            );
+        }
+
+        // Normal streaming without overlap must still coalesce into a single StoreEvent.
+        let frame_57 = json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "th-1",
+                "itemId": "msg-1",
+                "delta": "!",
+                "seq": 57
+            }
+        })
+        .to_string();
+        let frame_58 = json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "th-1",
+                "itemId": "msg-1",
+                "delta": " Next",
+                "seq": 58
+            }
+        })
+        .to_string();
+        dispatch_inbound_frame(
+            &frame_57,
+            &mut pending,
+            &mut pending_delta,
+            &event_tx,
+            &waker,
+            "ws-1",
+        );
+        dispatch_inbound_frame(
+            &frame_58,
+            &mut pending,
+            &mut pending_delta,
+            &event_tx,
+            &waker,
+            "ws-1",
+        );
+        flush_pending_delta(&mut pending_delta, &event_tx, &waker, "ws-1");
+        let live_ev = event_rx
+            .try_recv()
+            .expect("expected single coalesced event");
+        assert!(event_rx.try_recv().is_err());
+        assert!(state.apply_store_event_tracked(live_ev));
+        {
+            let rt = state.thread_runtime_by_id.get("th-1").unwrap();
+            assert_eq!(rt.last_event_seq, 58);
+            assert!(matches!(
+                rt.feed.first(),
+                Some(FeedItem::Message { content, .. }) if content == "hello world! Next"
+            ));
+        }
+
+        // Replaying an all-stale coalesced batch must be a no-op.
+        dispatch_inbound_frame(
+            &frame_57,
+            &mut pending,
+            &mut pending_delta,
+            &event_tx,
+            &waker,
+            "ws-1",
+        );
+        dispatch_inbound_frame(
+            &frame_58,
+            &mut pending,
+            &mut pending_delta,
+            &event_tx,
+            &waker,
+            "ws-1",
+        );
+        flush_pending_delta(&mut pending_delta, &event_tx, &waker, "ws-1");
+        let stale_ev = event_rx.try_recv().unwrap();
+        assert!(!state.apply_store_event_tracked(stale_ev));
+        {
+            let rt = state.thread_runtime_by_id.get("th-1").unwrap();
+            assert_eq!(rt.last_event_seq, 58);
+            assert!(matches!(
+                rt.feed.first(),
+                Some(FeedItem::Message { content, .. }) if content == "hello world! Next"
+            ));
+        }
+
+        // Single-chunk flush stays backward-compatible as StoreEvent::WsNotification.
+        let frame_59 = json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "th-1",
+                "itemId": "msg-1",
+                "delta": "?",
+                "seq": 59
+            }
+        })
+        .to_string();
+        dispatch_inbound_frame(
+            &frame_59,
+            &mut pending,
+            &mut pending_delta,
+            &event_tx,
+            &waker,
+            "ws-1",
+        );
+        flush_pending_delta(&mut pending_delta, &event_tx, &waker, "ws-1");
+        let single_ev = event_rx.try_recv().unwrap();
+        assert!(matches!(single_ev, StoreEvent::WsNotification { .. }));
+        assert!(state.apply_store_event_tracked(single_ev));
+        let rt = state.thread_runtime_by_id.get("th-1").unwrap();
+        assert_eq!(rt.last_event_seq, 59);
+        assert!(matches!(
+            rt.feed.first(),
+            Some(FeedItem::Message { content, .. }) if content == "hello world! Next?"
+        ));
+    }
+
+    #[test]
+    fn coalesced_replayed_reasoning_deltas_discard_stale_chunks_individually() {
+        use crate::actions::{Action, NavAction};
+        use crate::state::{AppState, FeedItem, WorkspaceRecord};
+
+        let mut state = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "App", "/tmp/app", 1));
+        state
+            .pending_hydrate_threads_by_rpc_id
+            .insert(1, "th-rsn".into());
+        state.apply_store_event(StoreEvent::WsResponse {
+            workspace_id: "ws-1".into(),
+            request_id: 1,
+            method: "thread/hydrate".into(),
+            result: Ok(json!({
+                "thread": { "id": "th-rsn", "lastEventSeq": 55, "status": { "type": "running" } },
+                "coworkSnapshot": {
+                    "sessionId": "th-rsn",
+                    "lastEventSeq": 55,
+                    "feed": [
+                        { "id": "rsn-1", "kind": "reasoning", "content": "step 1", "streaming": true }
+                    ]
+                }
+            })),
+        });
+        state.dispatch(Action::Navigate(NavAction::OpenThread("th-rsn".into())));
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let waker = EventWake::default();
+        let mut pending = HashMap::new();
+        let mut pending_delta = None;
+
+        for (seq, delta) in [(55_u64, "step 1"), (56_u64, "\nstep 2")] {
+            let frame = json!({
+                "method": "item/reasoning/delta",
+                "params": {
+                    "threadId": "th-rsn",
+                    "itemId": "rsn-1",
+                    "delta": delta,
+                    "seq": seq
+                }
+            })
+            .to_string();
+            dispatch_inbound_frame(
+                &frame,
+                &mut pending,
+                &mut pending_delta,
+                &event_tx,
+                &waker,
+                "ws-1",
+            );
+        }
+
+        flush_pending_delta(&mut pending_delta, &event_tx, &waker, "ws-1");
+        let ev = event_rx.try_recv().unwrap();
+        assert!(event_rx.try_recv().is_err());
+        assert!(state.apply_store_event_tracked(ev));
+
+        let rt = state.thread_runtime_by_id.get("th-rsn").unwrap();
+        assert_eq!(rt.last_event_seq, 56);
+        assert!(
+            matches!(
+                rt.feed.first(),
+                Some(FeedItem::Reasoning { content, .. }) if content == "step 1\nstep 2"
+            ),
+            "stale reasoning chunk seq 55 must not be duplicated: {:?}",
+            rt.feed.first()
+        );
     }
 }

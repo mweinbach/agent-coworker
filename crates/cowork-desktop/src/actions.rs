@@ -1002,6 +1002,15 @@ pub enum NativeCommand {
     Shutdown,
 }
 
+/// Ordered chunk captured when the WebSocket client coalesces streaming deltas
+/// within `STREAM_DELTA_COALESCE_WINDOW`, preserving each frame's sequence cursor
+/// so hydration/replay deduplication filters stale chunks individually.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoalescedDeltaChunk {
+    pub seq: Option<u64>,
+    pub delta: String,
+}
+
 /// Asynchronous events pushed by `ws/` or `native/` back into `AppState::poll`.
 #[derive(Clone, Debug)]
 pub enum StoreEvent {
@@ -1081,6 +1090,12 @@ pub enum StoreEvent {
         workspace_id: String,
         method: String,
         params: Value,
+    },
+    WsDeltaBatch {
+        workspace_id: String,
+        method: String,
+        params: Value,
+        chunks: Vec<CoalescedDeltaChunk>,
     },
     WsServerRequest {
         workspace_id: String,

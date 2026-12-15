@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::local_logs::{LocalLogFileName, LocalLogLevel, LocalLogger};
 
-const APP_NOTIFICATION_ID: &str = "ai.cowork.desktop";
+const APP_NOTIFICATION_ID: &str = "com.cowork.desktop";
 const APP_NOTIFICATION_NAME: &str = "Cowork";
 
 /// Posts silent OS notifications when permitted/supported, failing gracefully otherwise.
@@ -76,5 +76,15 @@ impl DesktopNotificationService {
             );
         }
         posted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_app_id_matches_packaged_identifier() {
+        assert_eq!(APP_NOTIFICATION_ID, "com.cowork.desktop");
     }
 }

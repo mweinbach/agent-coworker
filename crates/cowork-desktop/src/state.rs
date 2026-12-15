@@ -41,9 +41,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::actions::{
-    Action, ChatAction, ComposerInlineReadOutcome, ComposerModelRollbackSnapshot, NativeAction,
-    NativeCommand, NavAction, SettingsAction, ShellAction, SidebarSectionKey, StoreEvent,
-    TaskAction, TranscriptLogEntry,
+    Action, ChatAction, CoalescedDeltaChunk, ComposerInlineReadOutcome,
+    ComposerModelRollbackSnapshot, NativeAction, NativeCommand, NavAction, SettingsAction,
+    ShellAction, SidebarSectionKey, StoreEvent, TaskAction, TranscriptLogEntry,
 };
 use crate::router::{
     NavigationHistory, NavigationPatch, NavigationSnapshot, SettingsPageId, ViewId,
@@ -6102,7 +6102,7 @@ impl AppState {
         }
     }
 
-    fn apply_store_event_tracked(&mut self, event: StoreEvent) -> bool {
+    pub(crate) fn apply_store_event_tracked(&mut self, event: StoreEvent) -> bool {
         match event {
             StoreEvent::NativeReady {
                 persisted,
@@ -6706,23 +6706,19 @@ impl AppState {
                 method,
                 params,
             } => {
-                let suppress_bg_repaint = matches!(
-                    method.as_str(),
-                    "item/agentMessage/delta" | "item/reasoning/delta"
-                ) && params
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|tid| {
-                        self.nav.current().active_thread_id.as_deref() != Some(tid)
-                            && self.thread_window_target.as_deref() != Some(tid)
-                            && self.agent_viewer.as_ref().is_none_or(|v| v.agent_id != tid)
-                            && self
-                                .thread_runtime_by_id
-                                .get(tid)
-                                .is_some_and(|rt| rt.streaming)
-                    });
+                let suppress_bg_repaint = self.should_suppress_bg_delta_repaint(&method, &params);
                 self.apply_ws_notification(&workspace_id, &method, params);
                 return !suppress_bg_repaint;
+            }
+            StoreEvent::WsDeltaBatch {
+                workspace_id: _,
+                method,
+                params,
+                chunks,
+            } => {
+                let suppress_bg_repaint = self.should_suppress_bg_delta_repaint(&method, &params);
+                let applied = self.apply_ws_delta_batch(&method, params, chunks);
+                return applied && !suppress_bg_repaint;
             }
             StoreEvent::WsServerRequest {
                 workspace_id,
@@ -12764,6 +12760,91 @@ impl AppState {
                 self.resume_thread_on_ws(workspace_id, &viewer_agent_id);
             }
         }
+    }
+
+    fn should_suppress_bg_delta_repaint(&self, method: &str, params: &Value) -> bool {
+        matches!(method, "item/agentMessage/delta" | "item/reasoning/delta")
+            && params
+                .get("threadId")
+                .and_then(Value::as_str)
+                .is_some_and(|tid| {
+                    self.nav.current().active_thread_id.as_deref() != Some(tid)
+                        && self.thread_window_target.as_deref() != Some(tid)
+                        && self.agent_viewer.as_ref().is_none_or(|v| v.agent_id != tid)
+                        && self
+                            .thread_runtime_by_id
+                            .get(tid)
+                            .is_some_and(|rt| rt.streaming)
+                })
+    }
+
+    fn apply_ws_delta_batch(
+        &mut self,
+        method: &str,
+        mut params: Value,
+        chunks: Vec<CoalescedDeltaChunk>,
+    ) -> bool {
+        let now_ms = self.wall_clock_ms();
+        let tid = params
+            .get("threadId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let mut last_seq = tid
+            .as_deref()
+            .and_then(|id| self.thread_runtime_by_id.get(id))
+            .map_or(0, |rt| rt.last_event_seq);
+        let mut accepted_positive_seq: Option<u64> = None;
+        let mut any_accepted = false;
+        let mut merged_delta = String::new();
+
+        for chunk in chunks {
+            if let Some(seq) = chunk.seq
+                && seq > 0
+                && tid.is_some()
+            {
+                if seq <= last_seq {
+                    continue;
+                }
+                last_seq = seq;
+                accepted_positive_seq = Some(seq);
+            }
+            any_accepted = true;
+            merged_delta.push_str(&chunk.delta);
+        }
+
+        if !any_accepted {
+            return false;
+        }
+
+        if let Some(seq) = accepted_positive_seq
+            && let Some(tid) = tid.as_deref()
+        {
+            let rt = self
+                .thread_runtime_by_id
+                .entry(tid.to_string())
+                .or_default();
+            rt.last_event_seq = seq;
+            rt.transcript_only = false;
+        }
+
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("delta".to_string(), Value::String(merged_delta));
+            if let Some(seq) = accepted_positive_seq {
+                obj.insert("seq".to_string(), json!(seq));
+            } else {
+                obj.remove("seq");
+            }
+        }
+
+        self.emit_server_transcript_notification(method, &params);
+
+        match method {
+            "item/agentMessage/delta" => self.reduce_agent_message_delta(&params, now_ms),
+            "item/reasoning/delta" => self.reduce_reasoning_delta(&params, now_ms),
+            _ => {}
+        }
+        true
     }
 
     fn apply_ws_notification(&mut self, workspace_id: &str, method: &str, params: Value) {

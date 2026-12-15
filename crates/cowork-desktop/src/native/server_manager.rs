@@ -1895,7 +1895,7 @@ impl ServerManager {
         state.next_instance_id += 1;
         let handle = Arc::new(RunningServerHandle {
             instance_id,
-            workspace_path,
+            workspace_path: cowork_config::canonicalize_sync(&workspace_path),
             stdin: Mutex::new(Some(stdin)),
             kill_tx: Mutex::new(Some(kill_tx)),
             ws_url: "ws://127.0.0.1:9/ws?coworkBrowserToken=tok-ws".into(),

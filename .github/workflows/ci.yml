@@ -199,6 +199,9 @@ jobs:
       - name: Rust workspace tests
         run: cargo test --workspace --no-fail-fast
 
+      - name: Desktop server e2e roundtrip
+        run: cargo build -p cowork-server --bin cowork-server && cargo test -p cowork-desktop --test e2e_roundtrip -- --ignored
+
   linux-sandbox:
     name: Linux native sandbox (${{ matrix.arch }})
     strategy:
@@ -339,6 +342,9 @@ jobs:
       - name: Rust sandbox, runtime, and QuickJS VM regressions
         run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage
 
+      - name: Rune desktop crate tests (Windows)
+        run: cargo test -p cowork-desktop -- --test-threads=4
+
       - name: Windows MXC sandbox enforcement
         shell: pwsh
         run: |
@@ -384,6 +390,9 @@ jobs:
 
       - name: Rust sandbox, runtime, and QuickJS VM regressions
         run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm
+
+      - name: Rune desktop crate tests (macOS)
+        run: cargo test -p cowork-desktop -- --test-threads=4
 
       - name: macOS runtime and resource smoke
         run: >

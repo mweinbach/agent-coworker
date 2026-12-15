@@ -90,8 +90,10 @@ describe("GitHub Actions supply-chain pinning", () => {
     expect(secretRefs.length).toBeGreaterThan(0);
     for (const line of secretRefs) {
       // An unsigned run builds whatever ref was dispatched, so it must not hold the keys.
+      // Fallback chains must be parenthesized inside the `sign_release == 'true' && (...)` guard
+      // because `&&` binds tighter than `||` in GitHub Actions expressions.
       expect(line.trim()).toMatch(
-        /^[A-Z_]+: \$\{\{ needs\.validate\.outputs\.sign_release == 'true' && secrets\.[A-Z_]+ \|\| '' \}\}$/,
+        /^[A-Z_]+: \$\{\{ needs\.validate\.outputs\.sign_release == 'true' && (?:secrets\.[A-Z_]+|\(secrets\.[A-Z_]+(?:\s*\|\|\s*secrets\.[A-Z_]+)+\)) \|\| '' \}\}$/,
       );
     }
   });

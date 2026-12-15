@@ -147,6 +147,7 @@ describe("main CI workflow", () => {
     expect(workflow).toContain("test/rust-server.mobile-h3.integration.test.ts");
     expect(workflow).toContain("test/rust-server.jsonrpc-turns-and-tools.integration.test.ts");
     expect(workflow).toContain("test/rust-server.extensions-and-office.integration.test.ts");
+    expect(windowsSmokeJob).toContain("cargo test -p cowork-desktop -- --test-threads=4");
   });
 
   test("runs native macOS sandbox and runtime coverage on Apple Silicon", () => {
@@ -155,6 +156,7 @@ describe("main CI workflow", () => {
     expect(macJobs).toContain("test/mobile.native-transport-lifecycle.test.ts");
     expect(macJobs).toContain("test/mobile.native-permissions.test.ts");
     expect(macJobs).toContain("test/rust-server.mobile-h3.integration.test.ts");
+    expect(macJobs).toContain("cargo test -p cowork-desktop -- --test-threads=4");
     expect(workflow).toContain("name: macOS ARM64 smoke");
     expect(workflow).toContain("runs-on: macos-15");
     expect(workflow).toContain("- name: macOS runtime and resource smoke");
@@ -218,6 +220,9 @@ describe("main CI workflow", () => {
     // Clippy already type-checks every target.
     expect(workflow).not.toContain("cargo check --workspace --all-targets");
     expect(stepRuns("rust-test")).toContain("cargo test --workspace --no-fail-fast");
+    expect(stepRuns("rust-test")).toContain(
+      "cargo build -p cowork-server --bin cowork-server && cargo test -p cowork-desktop --test e2e_roundtrip -- --ignored",
+    );
     // A Rust failure must not hide JavaScript lint or test results (and vice versa).
     for (const job of ["lint", "test"]) {
       expect(stepRuns(job).some((run) => run.startsWith("cargo "))).toBe(false);
@@ -351,9 +356,16 @@ describe("main CI workflow", () => {
       ).toBe(false);
       const sandbox = indexOf((step) => step.uses === "./.github/actions/setup-linux-sandbox");
       const cargoTest = indexOf((step) => step.run?.startsWith("cargo test") ?? false);
+      const bunSetup = steps.find((step) => step.uses === "./.github/actions/setup-bun");
+      const mobileInstall = indexOf(
+        (step) => step.run === "bun install --cwd apps/mobile --frozen-lockfile",
+      );
       const bunTest = indexOf((step) => step.run === "bun run test");
       expect(sandbox, relWorkflow).toBeGreaterThanOrEqual(0);
       expect(cargoTest, relWorkflow).toBeGreaterThan(sandbox);
+      expect(bunSetup?.with?.["cache-scope"], relWorkflow).toBe("mobile");
+      expect(mobileInstall, relWorkflow).toBeGreaterThanOrEqual(0);
+      expect(bunTest, relWorkflow).toBeGreaterThan(mobileInstall);
       expect(bunTest, relWorkflow).toBeGreaterThan(sandbox);
       const rustCacheStep = steps.find(
         (step) => step.uses === "./.github/actions/setup-rust-cache",

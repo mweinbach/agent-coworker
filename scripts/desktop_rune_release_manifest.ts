@@ -1,3 +1,4 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -58,6 +59,142 @@ const VALID_FORMATS = new Set<UpdaterPayloadFormat>(["app", "nsis", "wix", "appi
 const VALID_PLATFORM_KEY_SET = new Set<string>(VALID_UPDATER_PLATFORM_KEYS);
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const MINISIGN_ED_ALG_0 = 0x45; // 'E'
+const MINISIGN_ED_ALG_1 = 0x64; // 'd'
+const MINISIGN_PUBLIC_KEY_BYTES = 42;
+const MINISIGN_SECRET_KEY_BYTES = 158;
+const UTF8_STRICT_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+function decodeStrictBase64(value: string): Buffer | null {
+  const compact = value.trim();
+  if (!compact || compact.length % 4 !== 0 || !BASE64_RE.test(compact)) {
+    return null;
+  }
+  const buf = Buffer.from(compact, "base64");
+  return buf.toString("base64") === compact ? buf : null;
+}
+
+function tryDecodeUtf8(bytes: Buffer): string | null {
+  try {
+    return UTF8_STRICT_DECODER.decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function isValidMinisignPublicKeyLine(rawLine: string): boolean {
+  const bytes = decodeStrictBase64(rawLine);
+  return Boolean(
+    bytes &&
+      bytes.length === MINISIGN_PUBLIC_KEY_BYTES &&
+      bytes[0] === MINISIGN_ED_ALG_0 &&
+      bytes[1] === MINISIGN_ED_ALG_1,
+  );
+}
+
+function isValidMinisignPublicKeyBlock(text: string): boolean {
+  const lines = text.trim().split(/\r?\n/);
+  return (
+    lines.length === 2 &&
+    Boolean(lines[0]?.startsWith("untrusted comment:")) &&
+    isValidMinisignPublicKeyLine(lines[1] ?? "")
+  );
+}
+
+function isValidMinisignSecretKeyBlock(text: string): boolean {
+  const lines = text.trim().split(/\r?\n/);
+  if (lines.length !== 2 || !lines[0]?.startsWith("untrusted comment:")) {
+    return false;
+  }
+  const keyBytes = decodeStrictBase64(lines[1] ?? "");
+  return Boolean(
+    keyBytes &&
+      keyBytes.length === MINISIGN_SECRET_KEY_BYTES &&
+      keyBytes[0] === MINISIGN_ED_ALG_0 &&
+      keyBytes[1] === MINISIGN_ED_ALG_1,
+  );
+}
+
+function isExistingRegularFile(candidate: string): boolean {
+  try {
+    return fsSync.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates a Minisign updater public key, mirroring
+ * `crates/cowork-desktop/src/native/updater.rs::decode_minisign_public_key`.
+ */
+export function validateMinisignPublicKey(raw: string): void {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(
+      "Minisign public key is empty. Generate a Minisign keypair with `cargo packager signer generate`.",
+    );
+  }
+  if (isValidMinisignPublicKeyLine(trimmed)) {
+    return;
+  }
+  if (trimmed.startsWith("untrusted comment:")) {
+    if (isValidMinisignPublicKeyBlock(trimmed)) {
+      return;
+    }
+    throw new Error(
+      'Invalid Minisign public key block: expected "untrusted comment: ..." followed by a 42-byte Ed Minisign public key ("RW..."). Generate one with `cargo packager signer generate`.',
+    );
+  }
+  const decodedBytes = decodeStrictBase64(trimmed);
+  if (decodedBytes) {
+    const decodedText = tryDecodeUtf8(decodedBytes)?.trim();
+    if (
+      decodedText &&
+      (isValidMinisignPublicKeyBlock(decodedText) || isValidMinisignPublicKeyLine(decodedText))
+    ) {
+      return;
+    }
+    if (decodedBytes.length === 32) {
+      throw new Error(
+        'Invalid Minisign public key: received a raw 32-byte Ed25519 key instead of a 42-byte Minisign "Ed" public key ("RW...") or base64-encoded Minisign pubkey box. Generate a Minisign keypair with `cargo packager signer generate`.',
+      );
+    }
+  }
+  throw new Error(
+    'Invalid Minisign public key: expected a Minisign "RW..." public key (42 bytes starting with "Ed"), a raw "untrusted comment:" block, or a base64-encoded Minisign pubkey box. Generate one with `cargo packager signer generate`.',
+  );
+}
+
+/**
+ * Validates a Minisign updater private key for `cargo-packager 0.11.8`'s `decode_private_key`.
+ * Accepts either a path to an existing cargo-packager key file or a base64-encoded UTF-8
+ * Minisign `untrusted comment:` secret key box.
+ */
+export function validateMinisignPrivateKey(raw: string): void {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(
+      "Minisign private key is empty. Generate a Minisign keypair with `cargo packager signer generate`.",
+    );
+  }
+  const keyContent = isExistingRegularFile(trimmed)
+    ? fsSync.readFileSync(trimmed, "utf8").trim()
+    : trimmed;
+  if (keyContent.startsWith("untrusted comment:")) {
+    throw new Error(
+      "Invalid Minisign private key for cargo-packager 0.11.8: expected a base64-encoded UTF-8 Minisign secret key box (not raw multi-line text). Generate one with `cargo packager signer generate`.",
+    );
+  }
+  const decodedBytes = decodeStrictBase64(keyContent);
+  const decodedText = decodedBytes ? tryDecodeUtf8(decodedBytes)?.trim() : null;
+  if (decodedText && isValidMinisignSecretKeyBlock(decodedText)) {
+    return;
+  }
+  throw new Error(
+    'Invalid Minisign private key: expected a path to an existing cargo-packager key file or a base64-encoded UTF-8 Minisign secret key box ("untrusted comment:" + 158-byte "Ed" secret key). Generate a Minisign keypair with `cargo packager signer generate`.',
+  );
+}
 
 export function normalizeSemverVersion(raw: string): string {
   const trimmed = raw.trim().replace(/^v/i, "");

@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- **Native Rust/Rune desktop app:** Replaced the Electron desktop app with the native Rust/Rune client (`crates/cowork-desktop`), providing native macOS, Windows, and Linux shells, system tray/menus, sidecar lifecycle management, and lower memory/startup overhead without Electron or Chromium runtimes.
+- **Windows MXC sandbox migration:** Replaced the external Windows sandbox helper binaries and UAC setup flow with in-process Microsoft Execution Containers (`mxc-sdk`) on Windows x64 and ARM64.
+- **Signed Minisign auto-updater & Electron handoff feeds:** Added fail-closed Minisign updater key validation (`latest.json` across all 6 desktop targets) alongside lightweight legacy Electron → Rune auto-upgrade handoff feeds (`latest-mac.yml`, `latest.yml`, `latest-arm64.yml`, and macOS `-mac.zip` archives) so existing Electron installs upgrade seamlessly to the native Rune app.
+- **Native Office previews & editing:** Added native inline previews and direct editing for `.docx`, `.pptx`, `.xlsx`, and `.csv` workspace documents alongside chat.
 - **Desktop file starters and result cards:** Start a chat from files you choose in a workspace, with suggestions to compare two files or find decisions in meeting notes. A result can now include a comparison, a deliverable you can open, the sources behind it, and a remaining question.
 - **Visual comparisons:** Open a comparison in a dedicated report, filter to differences, and inspect its sources. Agents can render a figure, inspect the resulting image, and embed that same image in a report or between chat paragraphs.
 

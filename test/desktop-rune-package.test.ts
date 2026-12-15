@@ -1,8 +1,20 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  assembleRuneRelease,
+  LEGACY_MAC_FEED_NAME,
+  LEGACY_WINDOWS_ARM64_FEED_NAME,
+  LEGACY_WINDOWS_X64_FEED_NAME,
+  type PackageSummaryRecord,
+  parseLegacyElectronYaml,
+  validatePackageSummaries,
+  verifyAssembledReleaseDir,
+} from "../scripts/assemble_rune_release";
+import {
+  assertWindowsAuthenticodePolicy,
   buildCargoPackagerEnv,
   buildDesktopCargoArgs,
   buildDesktopResourcesArgs,
@@ -26,13 +38,36 @@ import {
   normalizeSemverVersion,
   readFragmentsFromDirectory,
   type UpdaterFragment,
+  type UpdaterPlatformKey,
   validateLatestJsonManifest,
+  validateMinisignPrivateKey,
+  validateMinisignPublicKey,
 } from "../scripts/desktop_rune_release_manifest";
 import { parseFlagValue, resolveBuildTarget } from "../scripts/releaseBuildUtils";
 import { scratchRoots } from "../src/platform/scratchRoots";
 import { buildSidecarManifest, resolveStagedBinariesDir } from "../src/platform/sidecar";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const RAW_32_BYTE_ED25519_KEY = "/7bnXQ/dNs6ivvuDFPu0N2tyKgiIiuN2LUxE4UXKjB0=";
+
+function makeSampleMinisignPublicKeyLine(): string {
+  const bytes = Buffer.alloc(42, 0x2a);
+  bytes[0] = 0x45; // 'E'
+  bytes[1] = 0x64; // 'd'
+  return bytes.toString("base64");
+}
+
+function makeSampleMinisignSecretBoxBase64(): string {
+  const bytes = Buffer.alloc(158, 0x3b);
+  bytes[0] = 0x45; // 'E'
+  bytes[1] = 0x64; // 'd'
+  bytes[2] = 0x53; // 'S'
+  bytes[3] = 0x63; // 'c'
+  bytes[4] = 0x42; // 'B'
+  bytes[5] = 0x32; // '2'
+  const box = `untrusted comment: minisign encrypted secret key\n${bytes.toString("base64")}\n`;
+  return Buffer.from(box, "utf8").toString("base64");
+}
 
 async function makeTempDir(prefix: string): Promise<string> {
   return fs.mkdtemp(path.join(scratchRoots()[0] ?? "/tmp", prefix));
@@ -262,10 +297,12 @@ describe("desktop_rune_package CLI and build config helpers", () => {
     expect(resolveMacArchiveNames("arm64", "v1.3.1")).toEqual({
       dmgName: "Cowork_1.3.1_aarch64.dmg",
       updaterTarGzName: "Cowork_1.3.1_aarch64.app.tar.gz",
+      legacyZipName: "Cowork_1.3.1_arm64-mac.zip",
     });
     expect(resolveMacArchiveNames("x64", "v1.3.1")).toEqual({
       dmgName: "Cowork_1.3.1_x64.dmg",
       updaterTarGzName: "Cowork_1.3.1_x64.app.tar.gz",
+      legacyZipName: "Cowork_1.3.1_x64-mac.zip",
     });
   });
 
@@ -405,12 +442,15 @@ describe("desktop_rune_package CLI and build config helpers", () => {
     }
   });
 
-  test("validateUpdaterSignKeys enforces private and public Minisign keys when requireSign is true", () => {
+  test("validateUpdaterSignKeys enforces presence and Minisign format for private and public keys", () => {
+    const validPub = makeSampleMinisignPublicKeyLine();
+    const validPriv = makeSampleMinisignSecretBoxBase64();
+
     expect(() =>
       validateUpdaterSignKeys({
         requireSign: true,
         skipSign: false,
-        minisignPrivateKey: "RWQf6LRCGA9i53mlYecO4IzT51TGPpvW",
+        minisignPrivateKey: validPriv,
         updaterPublicKey: undefined,
       }),
     ).toThrow(/COWORK_UPDATER_PUBKEY/);
@@ -420,7 +460,7 @@ describe("desktop_rune_package CLI and build config helpers", () => {
         requireSign: true,
         skipSign: false,
         minisignPrivateKey: undefined,
-        updaterPublicKey: "RWPublicKey",
+        updaterPublicKey: validPub,
       }),
     ).toThrow(/CARGO_PACKAGER_SIGN_PRIVATE_KEY/);
 
@@ -435,10 +475,28 @@ describe("desktop_rune_package CLI and build config helpers", () => {
       validateUpdaterSignKeys({
         requireSign: true,
         skipSign: false,
-        minisignPrivateKey: "RWPrivKey",
-        updaterPublicKey: "RWPubKey",
+        minisignPrivateKey: validPriv,
+        updaterPublicKey: validPub,
       }),
     ).not.toThrow();
+
+    expect(() =>
+      validateUpdaterSignKeys({
+        requireSign: true,
+        skipSign: false,
+        minisignPrivateKey: validPriv,
+        updaterPublicKey: RAW_32_BYTE_ED25519_KEY,
+      }),
+    ).toThrow(/cargo packager signer generate/);
+
+    expect(() =>
+      validateUpdaterSignKeys({
+        requireSign: false,
+        skipSign: false,
+        minisignPrivateKey: RAW_32_BYTE_ED25519_KEY,
+        updaterPublicKey: validPub,
+      }),
+    ).toThrow(/cargo packager signer generate/);
   });
 
   test("buildPackagerConfig toggles signing fields cleanly without external windows-sandbox bundle", async () => {
@@ -788,5 +846,457 @@ describe("desktop_rune_release_manifest latest.json aggregation", () => {
         },
       }),
     ).toThrow(/https:\/\//);
+  });
+});
+
+describe("Minisign updater key validation", () => {
+  test("validateMinisignPublicKey accepts RW..., untrusted comment block, and base64 box; rejects raw 32-byte Ed25519 keys", () => {
+    const rwKey = makeSampleMinisignPublicKeyLine();
+    expect(rwKey.startsWith("RW")).toBe(true);
+    const rawBlock = `untrusted comment: minisign public key 1122334455667788\n${rwKey}\n`;
+    const base64Block = Buffer.from(rawBlock, "utf8").toString("base64");
+    const base64Line = Buffer.from(rwKey, "utf8").toString("base64");
+
+    expect(() => validateMinisignPublicKey(rwKey)).not.toThrow();
+    expect(() => validateMinisignPublicKey(rawBlock)).not.toThrow();
+    expect(() => validateMinisignPublicKey(base64Block)).not.toThrow();
+    expect(() => validateMinisignPublicKey(base64Line)).not.toThrow();
+
+    expect(() => validateMinisignPublicKey(RAW_32_BYTE_ED25519_KEY)).toThrow(
+      /raw 32-byte Ed25519 key[\s\S]*cargo packager signer generate/,
+    );
+    expect(() => validateMinisignPublicKey("")).toThrow(/cargo packager signer generate/);
+    expect(() => validateMinisignPublicKey("untrusted comment: bad\nnot-a-key")).toThrow(
+      /cargo packager signer generate/,
+    );
+
+    const wrongAlg = Buffer.alloc(42, 0x2a);
+    wrongAlg[0] = 0x55; // 'U'
+    wrongAlg[1] = 0x30; // '0'
+    expect(() => validateMinisignPublicKey(wrongAlg.toString("base64"))).toThrow(
+      /cargo packager signer generate/,
+    );
+  });
+
+  test("validateMinisignPrivateKey accepts existing key files and base64 secret boxes; rejects raw keys", async () => {
+    const validBox = makeSampleMinisignSecretBoxBase64();
+    expect(() => validateMinisignPrivateKey(validBox)).not.toThrow();
+
+    const tempDir = await makeTempDir("cowork-minisign-priv-");
+    try {
+      const keyFile = path.join(tempDir, "updater.key");
+      await fs.writeFile(keyFile, `${validBox}\n`, "utf8");
+      expect(() => validateMinisignPrivateKey(keyFile)).not.toThrow();
+
+      const badKeyFile = path.join(tempDir, "raw.key");
+      await fs.writeFile(badKeyFile, RAW_32_BYTE_ED25519_KEY, "utf8");
+      expect(() => validateMinisignPrivateKey(badKeyFile)).toThrow(
+        /cargo packager signer generate/,
+      );
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+
+    expect(() => validateMinisignPrivateKey(RAW_32_BYTE_ED25519_KEY)).toThrow(
+      /cargo packager signer generate/,
+    );
+    const rawTextBox = Buffer.from(validBox, "base64").toString("utf8");
+    expect(() => validateMinisignPrivateKey(rawTextBox)).toThrow(/base64-encoded UTF-8/);
+
+    const pubKeyBoxBase64 = Buffer.from(
+      `untrusted comment: minisign public key\n${makeSampleMinisignPublicKeyLine()}\n`,
+      "utf8",
+    ).toString("base64");
+    expect(() => validateMinisignPrivateKey(pubKeyBoxBase64)).toThrow(
+      /cargo packager signer generate/,
+    );
+  });
+
+  test("assemble_rune_release CLI validates --pubkey on check-version and check-pubkey", () => {
+    const validPub = makeSampleMinisignPublicKeyLine();
+    const ok = Bun.spawnSync(
+      [
+        process.execPath,
+        path.join(repoRoot, "scripts", "assemble_rune_release.ts"),
+        "check-version",
+        "--version",
+        "1.4.0",
+        "--tag",
+        "v1.4.0",
+        "--pubkey",
+        validPub,
+      ],
+      { cwd: repoRoot, stdout: "pipe", stderr: "pipe" },
+    );
+    expect(ok.exitCode).toBe(0);
+
+    const bad = Bun.spawnSync(
+      [
+        process.execPath,
+        path.join(repoRoot, "scripts", "assemble_rune_release.ts"),
+        "check-pubkey",
+        "--pubkey",
+        RAW_32_BYTE_ED25519_KEY,
+      ],
+      { cwd: repoRoot, stdout: "pipe", stderr: "pipe" },
+    );
+    expect(bad.exitCode).not.toBe(0);
+    expect(bad.stderr.toString()).toContain("cargo packager signer generate");
+  });
+});
+
+interface SeededPlatformFixture {
+  platformKey: UpdaterPlatformKey;
+  format: UpdaterFragment["format"];
+  payloadFile: string;
+  payloadBytes: string;
+  extraFiles?: Array<{ name: string; content: string }>;
+  signedPlatform: boolean;
+  notarized: boolean;
+  signedUpdater: boolean;
+}
+
+function buildCompletePlatformFixtures(
+  version: string,
+  windowsSignedPlatform: boolean,
+): SeededPlatformFixture[] {
+  return [
+    {
+      platformKey: "macos-aarch64",
+      format: "app",
+      payloadFile: `Cowork_${version}_aarch64.app.tar.gz`,
+      payloadBytes: "mac-arm64-tarball-bytes",
+      extraFiles: [
+        { name: `Cowork_${version}_aarch64.dmg`, content: "mac-arm64-dmg-bytes" },
+        { name: `Cowork_${version}_arm64-mac.zip`, content: "mac-arm64-zip-payload-v1" },
+      ],
+      signedPlatform: true,
+      notarized: true,
+      signedUpdater: true,
+    },
+    {
+      platformKey: "macos-x86_64",
+      format: "app",
+      payloadFile: `Cowork_${version}_x64.app.tar.gz`,
+      payloadBytes: "mac-x64-tarball-bytes",
+      extraFiles: [
+        { name: `Cowork_${version}_x64.dmg`, content: "mac-x64-dmg-bytes" },
+        { name: `Cowork_${version}_x64-mac.zip`, content: "mac-x64-zip-payload-v1" },
+      ],
+      signedPlatform: true,
+      notarized: true,
+      signedUpdater: true,
+    },
+    {
+      platformKey: "windows-x86_64",
+      format: "nsis",
+      payloadFile: `Cowork_${version}_x64-setup.exe`,
+      payloadBytes: "win-x64-nsis-installer-payload",
+      signedPlatform: windowsSignedPlatform,
+      notarized: false,
+      signedUpdater: true,
+    },
+    {
+      platformKey: "windows-aarch64",
+      format: "nsis",
+      payloadFile: `Cowork_${version}_arm64-setup.exe`,
+      payloadBytes: "win-arm64-nsis-installer-payload",
+      signedPlatform: windowsSignedPlatform,
+      notarized: false,
+      signedUpdater: true,
+    },
+    {
+      platformKey: "linux-x86_64",
+      format: "appimage",
+      payloadFile: `Cowork_${version}_x86_64.AppImage`,
+      payloadBytes: "linux-x64-appimage-bytes",
+      extraFiles: [{ name: `cowork-desktop_${version}_amd64.deb`, content: "linux-x64-deb" }],
+      signedPlatform: false,
+      notarized: false,
+      signedUpdater: true,
+    },
+    {
+      platformKey: "linux-aarch64",
+      format: "appimage",
+      payloadFile: `Cowork_${version}_aarch64.AppImage`,
+      payloadBytes: "linux-arm64-appimage-bytes",
+      extraFiles: [{ name: `cowork-desktop_${version}_arm64.deb`, content: "linux-arm64-deb" }],
+      signedPlatform: false,
+      notarized: false,
+      signedUpdater: true,
+    },
+  ];
+}
+
+async function seedArtifactsDirectory(
+  artifactsDir: string,
+  version: string,
+  fixtures: readonly SeededPlatformFixture[],
+): Promise<void> {
+  for (const item of fixtures) {
+    const dir = path.join(artifactsDir, `desktop-rune-${item.platformKey}`);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, item.payloadFile), item.payloadBytes, "utf8");
+    const sigText = `sig-${item.platformKey}`;
+    await fs.writeFile(path.join(dir, `${item.payloadFile}.sig`), `${sigText}\n`, "utf8");
+    const artifacts = [item.payloadFile, `${item.payloadFile}.sig`];
+    for (const extra of item.extraFiles ?? []) {
+      await fs.writeFile(path.join(dir, extra.name), extra.content, "utf8");
+      artifacts.push(extra.name);
+    }
+    const fragment: UpdaterFragment = {
+      platformKey: item.platformKey,
+      version,
+      format: item.format,
+      fileName: item.payloadFile,
+      signature: sigText,
+    };
+    await fs.writeFile(
+      path.join(dir, `updater-fragment-${item.platformKey}.json`),
+      JSON.stringify(fragment),
+      "utf8",
+    );
+    const summary: PackageSummaryRecord = {
+      platformKey: item.platformKey,
+      version,
+      signedPlatform: item.signedPlatform,
+      notarized: item.notarized,
+      signedUpdater: item.signedUpdater,
+      artifacts,
+      updaterFragment: `updater-fragment-${item.platformKey}.json`,
+    };
+    await fs.writeFile(
+      path.join(dir, `package-summary-${item.platformKey}.json`),
+      JSON.stringify(summary),
+      "utf8",
+    );
+  }
+}
+
+describe("Windows Authenticode signing policy and legacy Electron handoff feeds", () => {
+  test("parses --require-windows-sign and enforces default warn vs strict fail-closed policy", () => {
+    expect(
+      parsePackageCliArgs(["--target=windows-x64", "--require-sign"], {}, "win32", "x64")
+        .requireWindowsSign,
+    ).toBe(false);
+    expect(
+      parsePackageCliArgs(
+        ["--target=windows-x64", "--require-sign", "--require-windows-sign"],
+        {},
+        "win32",
+        "x64",
+      ).requireWindowsSign,
+    ).toBe(true);
+
+    const warnings: string[] = [];
+    expect(() =>
+      assertWindowsAuthenticodePolicy({
+        requireSign: true,
+        requireWindowsSign: false,
+        hasWindowsSigningCreds: false,
+        warn: (msg) => warnings.push(msg),
+      }),
+    ).not.toThrow();
+    expect(warnings.some((msg) => msg.startsWith("::warning::"))).toBe(true);
+
+    expect(() =>
+      assertWindowsAuthenticodePolicy({
+        requireSign: true,
+        requireWindowsSign: true,
+        hasWindowsSigningCreds: false,
+      }),
+    ).toThrow(/--require-windows-sign/);
+
+    expect(() =>
+      assertWindowsAuthenticodePolicy({
+        requireSign: true,
+        requireWindowsSign: true,
+        hasWindowsSigningCreds: true,
+      }),
+    ).not.toThrow();
+  });
+
+  test("validatePackageSummaries requires Minisign on all platforms and macOS notarization while gating Windows Authenticode behind requireWindowsSign", () => {
+    const version = "1.4.0";
+    const summaries: PackageSummaryRecord[] = buildCompletePlatformFixtures(version, false).map(
+      (item) => ({
+        platformKey: item.platformKey,
+        version,
+        signedPlatform: item.signedPlatform,
+        notarized: item.notarized,
+        signedUpdater: item.signedUpdater,
+        artifacts: [item.payloadFile],
+      }),
+    );
+
+    const warnings: string[] = [];
+    expect(() =>
+      validatePackageSummaries({
+        summaries,
+        version,
+        requireComplete: true,
+        requireSigned: true,
+        requireWindowsSign: false,
+        warn: (msg) => warnings.push(msg),
+      }),
+    ).not.toThrow();
+    expect(warnings).toHaveLength(2);
+
+    expect(() =>
+      validatePackageSummaries({
+        summaries,
+        version,
+        requireComplete: true,
+        requireSigned: true,
+        requireWindowsSign: true,
+      }),
+    ).toThrow(/not Authenticode signed/);
+
+    const missingWinMinisign = summaries.map((s) =>
+      s.platformKey === "windows-x86_64" ? { ...s, signedUpdater: false } : s,
+    );
+    expect(() =>
+      validatePackageSummaries({
+        summaries: missingWinMinisign,
+        version,
+        requireComplete: true,
+        requireSigned: true,
+      }),
+    ).toThrow(/Minisign-signed/);
+
+    const missingMacNotarize = summaries.map((s) =>
+      s.platformKey === "macos-aarch64" ? { ...s, notarized: false } : s,
+    );
+    expect(() =>
+      validatePackageSummaries({
+        summaries: missingMacNotarize,
+        version,
+        requireComplete: true,
+        requireSigned: true,
+      }),
+    ).toThrow(/Apple notarized/);
+  });
+
+  test("assembleRuneRelease generates and verifies latest.json + legacy Electron YAML feeds and detects SHA-512 tampering", async () => {
+    const tempDir = await makeTempDir("cowork-assemble-handoff-");
+    try {
+      const artifactsDir = path.join(tempDir, "artifacts");
+      const outDir = path.join(tempDir, "out");
+      const version = "1.4.0";
+      const tag = `v${version}`;
+      const pubDate = "2026-12-15T20:00:00Z";
+      await seedArtifactsDirectory(
+        artifactsDir,
+        version,
+        buildCompletePlatformFixtures(version, false),
+      );
+
+      const warnings: string[] = [];
+      const assembled = await assembleRuneRelease({
+        artifactsDir,
+        outDir,
+        version,
+        tag,
+        pubDate,
+        requireComplete: true,
+        requireSigned: true,
+        warn: (msg) => warnings.push(msg),
+      });
+
+      expect(assembled.legacyFeeds).toEqual([
+        LEGACY_WINDOWS_ARM64_FEED_NAME,
+        LEGACY_MAC_FEED_NAME,
+        LEGACY_WINDOWS_X64_FEED_NAME,
+      ]);
+      expect(warnings).toHaveLength(2);
+
+      const macYaml = await fs.readFile(path.join(outDir, LEGACY_MAC_FEED_NAME), "utf8");
+      const parsedMac = parseLegacyElectronYaml(macYaml, LEGACY_MAC_FEED_NAME);
+      expect(parsedMac.version).toBe(version);
+      expect(parsedMac.releaseDate).toBe(pubDate);
+      expect(parsedMac.files.map((f) => f.url)).toEqual([
+        `Cowork_${version}_arm64-mac.zip`,
+        `Cowork_${version}_x64-mac.zip`,
+      ]);
+      expect(parsedMac.path).toBe(`Cowork_${version}_arm64-mac.zip`);
+      expect(parsedMac.sha512).toBe(
+        createHash("sha512").update("mac-arm64-zip-payload-v1").digest("base64"),
+      );
+
+      const winX64Yaml = await fs.readFile(path.join(outDir, LEGACY_WINDOWS_X64_FEED_NAME), "utf8");
+      const parsedWinX64 = parseLegacyElectronYaml(winX64Yaml, LEGACY_WINDOWS_X64_FEED_NAME);
+      expect(parsedWinX64.path).toBe(`Cowork_${version}_x64-setup.exe`);
+      expect(parsedWinX64.files[0]?.size).toBe(Buffer.byteLength("win-x64-nsis-installer-payload"));
+
+      const winArmYaml = await fs.readFile(
+        path.join(outDir, LEGACY_WINDOWS_ARM64_FEED_NAME),
+        "utf8",
+      );
+      const parsedWinArm = parseLegacyElectronYaml(winArmYaml, LEGACY_WINDOWS_ARM64_FEED_NAME);
+      expect(parsedWinArm.path).toBe(`Cowork_${version}_arm64-setup.exe`);
+
+      // Strict Windows signing rejects unsigned Windows summaries during assembly.
+      await expect(
+        assembleRuneRelease({
+          artifactsDir,
+          outDir: path.join(tempDir, "out-strict"),
+          version,
+          tag,
+          pubDate,
+          requireComplete: true,
+          requireSigned: true,
+          requireWindowsSign: true,
+        }),
+      ).rejects.toThrow(/not Authenticode signed/);
+
+      // Tampering payload bytes while preserving length must fail SHA-512 verification.
+      const macZipPath = path.join(outDir, `Cowork_${version}_arm64-mac.zip`);
+      await fs.writeFile(macZipPath, "mac-arm64-zip-payload-v2", "utf8");
+      await expect(
+        verifyAssembledReleaseDir({ dir: outDir, version, tag, requireComplete: true }),
+      ).rejects.toThrow(/SHA-512 mismatch/);
+
+      // Restore mac zip and tamper Windows installer size to verify size check.
+      await fs.writeFile(macZipPath, "mac-arm64-zip-payload-v1", "utf8");
+      const winExePath = path.join(outDir, `Cowork_${version}_x64-setup.exe`);
+      await fs.writeFile(winExePath, "tampered-short", "utf8");
+      await expect(
+        verifyAssembledReleaseDir({ dir: outDir, version, tag, requireComplete: true }),
+      ).rejects.toThrow(/size mismatch/);
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("desktop-rune-release.yml enforces trusted dispatch refs, key validation, Windows signing policy, handoff ZIPs, and Linux deb checks", async () => {
+    const workflow = await fs.readFile(
+      path.join(repoRoot, ".github", "workflows", "desktop-rune-release.yml"),
+      "utf8",
+    );
+    expect(workflow).toContain("require_windows_sign:");
+    expect(workflow).toContain("refs/heads/main");
+    expect(workflow).toContain("refs/tags/*");
+    expect(workflow).toContain('--pubkey "$COWORK_UPDATER_PUBKEY"');
+    expect(workflow).toContain(
+      "secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY || secrets.COWORK_UPDATER_SIGNING_KEY",
+    );
+    expect(workflow).toContain('args+=("--require-windows-sign")');
+    expect(workflow).toContain('assemble_args+=("--require-windows-sign")');
+    expect(workflow).toContain("bun install --cwd apps/mobile --frozen-lockfile");
+    expect(workflow).toContain(
+      "cargo build -p cowork-server --bin cowork-server && cargo test -p cowork-desktop --test e2e_roundtrip -- --ignored",
+    );
+    expect(workflow).toContain(
+      'zip_path="$out_dir/Cowork_${EXPECTED_VERSION}_${LEGACY_MAC_ARCH}-mac.zip"',
+    );
+    expect(workflow).toContain('"$out_dir"/*-mac.zip');
+    expect(workflow).toContain("Verify Linux packaged artifacts");
+    expect(workflow).toContain('dpkg-deb -c "$deb_path"');
+    expect(workflow).toContain("usr/lib/cowork-desktop/binaries/cowork-server-");
+    expect(workflow).toContain("usr/lib/cowork-desktop/dist/config/defaults.json");
+    expect(workflow).toContain(
+      "environment: ${{ needs.validate.outputs.sign_release == 'true' && 'release' || '' }}",
+    );
+    expect(workflow).toContain("environment: release");
   });
 });

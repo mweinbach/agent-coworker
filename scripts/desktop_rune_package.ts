@@ -16,6 +16,8 @@ import {
   type UpdaterFragment,
   type UpdaterPayloadFormat,
   type UpdaterPlatformKey,
+  validateMinisignPrivateKey,
+  validateMinisignPublicKey,
 } from "./desktop_rune_release_manifest";
 import {
   pathExists,
@@ -41,6 +43,12 @@ function resolveMacTarGzName(arch: string, version: string): string {
   return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${macArch}.app.tar.gz`;
 }
 
+function resolveLegacyMacZipName(arch: string, version: string): string {
+  const normVersion = normalizeSemverVersion(version);
+  const normArch = normalizeArchName(arch);
+  return `${EXPECTED_PRODUCT_NAME}_${normVersion}_${normArch}-mac.zip`;
+}
+
 function resolveWindowsInstallerName(arch: string, version: string): string {
   const normVersion = normalizeSemverVersion(version);
   const normArch = normalizeArchName(arch);
@@ -61,6 +69,7 @@ export interface PackageCliOptions {
   skipSign: boolean;
   skipNotarize: boolean;
   requireSign: boolean;
+  requireWindowsSign: boolean;
   forceCargoTarget: boolean;
 }
 
@@ -227,6 +236,7 @@ export function resolveMacArchiveNames(arch: string, version: string) {
   return {
     dmgName: resolveMacDmgName(normArch, normVersion),
     updaterTarGzName: resolveMacTarGzName(normArch, normVersion),
+    legacyZipName: resolveLegacyMacZipName(normArch, normVersion),
   };
 }
 
@@ -314,6 +324,7 @@ export function parsePackageCliArgs(
     skipSign: argv.includes("--skip-sign") || argv.includes("--unsigned"),
     skipNotarize: argv.includes("--skip-notarize"),
     requireSign: argv.includes("--require-sign"),
+    requireWindowsSign: argv.includes("--require-windows-sign"),
     forceCargoTarget: argv.includes("--force-cargo-target") || env.COWORK_FORCE_RUST_TARGET === "1",
   };
 }
@@ -450,13 +461,44 @@ export function validateUpdaterSignKeys(params: {
   minisignPrivateKey?: string;
   updaterPublicKey?: string;
 }): void {
-  if (!params.requireSign || params.skipSign) return;
-  if (!params.minisignPrivateKey?.trim()) {
-    throw new Error("--require-sign specified, but CARGO_PACKAGER_SIGN_PRIVATE_KEY is missing.");
+  if (params.skipSign) return;
+  const privateKey = params.minisignPrivateKey?.trim();
+  const publicKey = params.updaterPublicKey?.trim();
+  if (params.requireSign) {
+    if (!privateKey) {
+      throw new Error(
+        "--require-sign specified, but CARGO_PACKAGER_SIGN_PRIVATE_KEY (or COWORK_UPDATER_SIGNING_KEY) is missing.",
+      );
+    }
+    if (!publicKey) {
+      throw new Error(
+        "--require-sign specified, but COWORK_UPDATER_PUBKEY (or CARGO_PACKAGER_SIGN_PUBLIC_KEY) is missing.",
+      );
+    }
   }
-  if (!params.updaterPublicKey?.trim()) {
+  if (privateKey) {
+    validateMinisignPrivateKey(privateKey);
+  }
+  if (publicKey) {
+    validateMinisignPublicKey(publicKey);
+  }
+}
+
+export function assertWindowsAuthenticodePolicy(params: {
+  requireSign: boolean;
+  requireWindowsSign: boolean;
+  hasWindowsSigningCreds: boolean;
+  warn?: (message: string) => void;
+}): void {
+  if (params.hasWindowsSigningCreds) return;
+  if (params.requireWindowsSign) {
     throw new Error(
-      "--require-sign specified, but COWORK_UPDATER_PUBKEY (or CARGO_PACKAGER_SIGN_PUBLIC_KEY) is missing.",
+      "--require-windows-sign specified, but Windows signing credentials (WIN_CSC_LINK/WINDOWS_CERTIFICATE_THUMBPRINT/WINDOWS_SIGN_COMMAND) are missing.",
+    );
+  }
+  if (params.requireSign) {
+    (params.warn ?? console.warn)(
+      "::warning::Windows Authenticode signing credentials (WIN_CSC_LINK/WINDOWS_CERTIFICATE_THUMBPRINT/WINDOWS_SIGN_COMMAND) are missing; continuing without Authenticode signing while still enforcing Minisign updater signing (pass --require-windows-sign to fail closed).",
     );
   }
 }
@@ -1267,6 +1309,54 @@ export function buildDesktopResourcesArgs(params: {
   return args;
 }
 
+async function packageMacPostArtifacts(params: {
+  arch: string;
+  version: string;
+  outDir: string;
+  skipSign: boolean;
+  skipNotarize: boolean;
+  macSigning: ResolvedMacSigningCredentials;
+}): Promise<string[]> {
+  const { arch, version, outDir, skipSign, skipNotarize, macSigning } = params;
+  const normArch = normalizeArchName(arch);
+  const appPath = path.join(outDir, "Cowork.app");
+  const names = resolveMacArchiveNames(normArch, version);
+  const dmgPath = path.join(outDir, names.dmgName);
+  const tarGzPath = path.join(outDir, names.updaterTarGzName);
+  const zipPath = path.join(outDir, names.legacyZipName);
+
+  const hasDmg = await pathExists(dmgPath);
+  const hasApp = await pathExists(appPath);
+
+  const dmgTask =
+    hasDmg && !skipSign && !skipNotarize && macSigning.hasNotarizeCredentials
+      ? notarizeAndStapleDmg(dmgPath, macSigning.env)
+      : Promise.resolve();
+
+  const tarTask = hasApp
+    ? runCommand(["tar", "-czf", tarGzPath, "-C", outDir, "Cowork.app"], {
+        cwd: outDir,
+        env: { ...process.env, COPYFILE_DISABLE: "1" },
+      })
+    : Promise.resolve();
+
+  const zipTask = hasApp
+    ? runCommand(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", "Cowork.app", zipPath], {
+        cwd: outDir,
+      })
+    : Promise.resolve();
+
+  const settled = await Promise.allSettled([dmgTask, tarTask, zipTask]);
+  for (const result of settled) {
+    if (result.status === "rejected") throw result.reason;
+  }
+
+  const artifacts: string[] = [];
+  if (hasDmg) artifacts.push(dmgPath);
+  if (hasApp) artifacts.push(appPath, tarGzPath, zipPath);
+  return artifacts;
+}
+
 export async function runRunePackage(
   options: { root?: string; argv?: readonly string[]; env?: NodeJS.ProcessEnv } = {},
 ) {
@@ -1306,7 +1396,8 @@ export async function runRunePackage(
 
   const cargoPackagerBin = await findCargoPackagerBin(env);
   const buildEnv = resolveCargoBuildEnv(env, version);
-  const minisignKey = env.CARGO_PACKAGER_SIGN_PRIVATE_KEY?.trim();
+  const minisignKey =
+    env.CARGO_PACKAGER_SIGN_PRIVATE_KEY?.trim() || env.COWORK_UPDATER_SIGNING_KEY?.trim();
   const minisignPassword = env.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD;
 
   validateUpdaterSignKeys({
@@ -1407,11 +1498,11 @@ export async function runRunePackage(
       windowsCertificateThumbprint = winSign.thumbprint;
       windowsSignCommand = winSign.signCommand;
       windowsCleanup = winSign.cleanup;
-      if (cli.requireSign && !windowsCertificateThumbprint && !windowsSignCommand) {
-        throw new Error(
-          "--require-sign specified, but Windows signing credentials (WIN_CSC_LINK/WINDOWS_CERTIFICATE_THUMBPRINT) are missing.",
-        );
-      }
+      assertWindowsAuthenticodePolicy({
+        requireSign: cli.requireSign,
+        requireWindowsSign: cli.requireWindowsSign,
+        hasWindowsSigningCreds: Boolean(windowsCertificateThumbprint || windowsSignCommand),
+      });
     }
 
     let packagerBinariesDir = effectiveBinariesDir;
@@ -1460,50 +1551,22 @@ export async function runRunePackage(
       },
     );
 
-    const artifacts: string[] = [];
-    if (cli.platform === "darwin") {
-      const normArch = normalizeArchName(cli.arch);
-      const appPath = path.join(outDir, "Cowork.app");
-      const names = resolveMacArchiveNames(normArch, version);
-      const dmgPath = path.join(outDir, names.dmgName);
-      const tarGzPath = path.join(outDir, names.updaterTarGzName);
-
-      const hasDmg = await pathExists(dmgPath);
-      const hasApp = await pathExists(appPath);
-
-      const dmgTask =
-        hasDmg && !cli.skipSign && !cli.skipNotarize && macSigning.hasNotarizeCredentials
-          ? notarizeAndStapleDmg(dmgPath, macSigning.env)
-          : Promise.resolve();
-
-      const tarTask = hasApp
-        ? runCommand(["tar", "-czf", tarGzPath, "-C", outDir, "Cowork.app"], {
-            cwd: outDir,
-            env: { ...process.env, COPYFILE_DISABLE: "1" },
+    const artifacts =
+      cli.platform === "darwin"
+        ? await packageMacPostArtifacts({
+            arch: cli.arch,
+            version,
+            outDir,
+            skipSign: cli.skipSign,
+            skipNotarize: cli.skipNotarize,
+            macSigning,
           })
-        : Promise.resolve();
-
-      const [dmgSettled, tarSettled] = await Promise.allSettled([dmgTask, tarTask]);
-      if (dmgSettled.status === "rejected") throw dmgSettled.reason;
-      if (tarSettled.status === "rejected") throw tarSettled.reason;
-
-      if (hasDmg) {
-        artifacts.push(dmgPath);
-      }
-
-      if (hasApp) {
-        artifacts.push(appPath, tarGzPath);
-      }
-    } else {
-      artifacts.push(
-        ...(await collectInstallerArtifacts({
-          platform: cli.platform,
-          arch: cli.arch,
-          version,
-          outDir,
-        })),
-      );
-    }
+        : await collectInstallerArtifacts({
+            platform: cli.platform,
+            arch: cli.arch,
+            version,
+            outDir,
+          });
 
     const updaterDescriptor = resolveUpdaterPayloadDescriptor(
       cli.platform,
@@ -1592,6 +1655,7 @@ if (import.meta.main) {
         "  --skip-sign / --unsigned    Skip codesign, notarization, and Minisign",
         "  --skip-notarize             Codesign without Apple notarization",
         "  --require-sign              Fail if required signing keys are missing",
+        "  --require-windows-sign      Fail if Windows Authenticode credentials are missing",
       ].join("\n"),
     );
     process.exit(0);

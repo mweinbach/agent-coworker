@@ -17,25 +17,24 @@ Safe public values may be supplied at build time for the packaged native desktop
 
 | Variable | Safe for public build? | Notes |
 | --- | --- | --- |
-| `COWORK_SENTRY_DSN` | Yes | Sentry public DSN. |
-| `COWORK_POSTHOG_KEY` | Yes | PostHog public project key. |
-| `COWORK_POSTHOG_HOST` | Yes | Optional PostHog host. |
-| `LANGFUSE_BASE_URL` | Yes | Optional Langfuse base URL. |
-| `LANGFUSE_PUBLIC_KEY` | Yes | Langfuse public key. |
+| `COWORK_SENTRY_DSN` | Yes | Sentry public DSN (optional build-time release var). |
+| `COWORK_POSTHOG_KEY` | Yes | PostHog public project key (optional build-time release var). |
+| `COWORK_POSTHOG_HOST` | Yes | Optional PostHog host (build-time or runtime). |
+| `LANGFUSE_BASE_URL` | Server/runtime only | Optional Langfuse base URL; configured in server/runtime env, not injected by desktop release builds. |
+| `LANGFUSE_PUBLIC_KEY` | Server/runtime only | Langfuse public key; configured in server/runtime env, not injected by desktop release builds. |
 | `COWORK_DISABLE_NETWORK_TELEMETRY` | Yes | Packaged/offline kill switch. |
-| `LANGFUSE_SECRET_KEY` | No | Secret key. Use only in local-dev, self-hosted, or harness/server runtime env. Never embed in renderer/preload/browser bundles. |
+| `LANGFUSE_SECRET_KEY` | No | Secret key. Use only in local-dev, self-hosted, or harness/server runtime env. Never embed in packaged desktop bundles. |
 
-The renderer and preload receive only safe resolver output. `LANGFUSE_SECRET_KEY`, diagnostics upload endpoints, cloud sync endpoints, and cloud sync tokens are stripped from public build config even when present in server or main-process runtime env.
+The packaged desktop app receives only safe resolver output. `LANGFUSE_SECRET_KEY`, diagnostics upload endpoints (`COWORK_DIAGNOSTICS_UPLOAD_URL`), cloud sync endpoints (`COWORK_CLOUD_SYNC_ENDPOINT`), and cloud sync tokens are stripped from public build config even when present in server or runtime env.
 
-The desktop release workflow expects these GitHub repository variables:
+`.github/workflows/desktop-rune-release.yml` injects these optional GitHub repository variables at build time when configured:
 
-- `COWORK_SENTRY_DSN`
-- `COWORK_POSTHOG_KEY`
-- `COWORK_POSTHOG_HOST`
-- `LANGFUSE_BASE_URL`
-- `LANGFUSE_PUBLIC_KEY`
+- `COWORK_SENTRY_DSN` (must start with `https://` when set; emits a warning if unset on signed runs)
+- `COWORK_POSTHOG_KEY` (emits a warning if unset on signed runs)
+- `COWORK_POSTHOG_HOST` (must start with `https://` when set)
+- `COWORK_SENTRY_ENVIRONMENT` / `COWORK_POSTHOG_ENVIRONMENT` (optional environment tags)
 
-The workflow fails the public desktop package build if those variables are missing or if `LANGFUSE_SECRET_KEY`, `COWORK_DIAGNOSTICS_UPLOAD_URL`, or `COWORK_CLOUD_SYNC_ENDPOINT` are present in the build environment.
+`LANGFUSE_BASE_URL`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_SECRET_KEY` are server/runtime-only environment variables and are not injected by the desktop release workflow.
 
 ## Integration Defaults
 

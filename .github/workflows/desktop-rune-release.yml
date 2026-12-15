@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional GitHub release tag to publish assets to (for example desktop-rune-v1.3.1 or v1.3.1)"
+        description: "Optional GitHub release tag to publish assets to (for example desktop-rune-v1.4.0 or v1.4.0)"
         required: false
         default: ""
         type: string
@@ -19,6 +19,11 @@ on:
         type: boolean
       require_sign:
         description: "Fail the workflow if signing certificates or Minisign private key are missing"
+        required: false
+        default: false
+        type: boolean
+      require_windows_sign:
+        description: "Fail the workflow if Windows Authenticode signing credentials are missing"
         required: false
         default: false
         type: boolean
@@ -54,6 +59,7 @@ jobs:
       candidate_tag: ${{ steps.meta.outputs.candidate_tag }}
       sign_release: ${{ steps.meta.outputs.sign_release }}
       require_sign: ${{ steps.meta.outputs.require_sign }}
+      require_windows_sign: ${{ steps.meta.outputs.require_windows_sign }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       will_promote_latest: ${{ steps.meta.outputs.will_promote_latest }}
     steps:
@@ -68,6 +74,19 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
+        with:
+          cache-scope: mobile
+          cache-dependency-path: |
+            .bun-version
+            bun.lock
+            package.json
+            packages/*/package.json
+            apps/mobile/bun.lock
+            apps/mobile/package.json
+
+      - name: Install mobile dependencies
+        run: bun install --cwd apps/mobile --frozen-lockfile
+
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
@@ -81,6 +100,7 @@ jobs:
           INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
           INPUT_SIGN_RELEASE: ${{ github.event.inputs.sign_release }}
           INPUT_REQUIRE_SIGN: ${{ github.event.inputs.require_sign }}
+          INPUT_REQUIRE_WINDOWS_SIGN: ${{ github.event.inputs.require_windows_sign }}
           INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
         run: |
           set -euo pipefail
@@ -88,10 +108,12 @@ jobs:
             release_tag="${GITHUB_REF_NAME}"
             sign_release="true"
             require_sign="true"
+            require_windows_sign="false"
           else
             release_tag="$(echo "${INPUT_RELEASE_TAG:-}" | xargs)"
             sign_release="${INPUT_SIGN_RELEASE:-false}"
             require_sign="${INPUT_REQUIRE_SIGN:-false}"
+            require_windows_sign="${INPUT_REQUIRE_WINDOWS_SIGN:-false}"
           fi
 
           if [[ -n "$release_tag" ]]; then
@@ -128,6 +150,7 @@ jobs:
             echo "candidate_tag=$candidate_tag"
             echo "sign_release=$sign_release"
             echo "require_sign=$require_sign"
+            echo "require_windows_sign=$require_windows_sign"
             echo "prerelease=$prerelease"
             echo "will_promote_latest=$will_promote_latest"
           } >> "$GITHUB_OUTPUT"
@@ -135,10 +158,12 @@ jobs:
       - name: Validate release updater, version & promotion gates
         shell: bash
         env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
           CANDIDATE_TAG: ${{ steps.meta.outputs.candidate_tag }}
           SIGN_RELEASE: ${{ steps.meta.outputs.sign_release }}
           REQUIRE_SIGN: ${{ steps.meta.outputs.require_sign }}
+          REQUIRE_WINDOWS_SIGN: ${{ steps.meta.outputs.require_windows_sign }}
           WILL_PROMOTE_LATEST: ${{ steps.meta.outputs.will_promote_latest }}
           COWORK_UPDATER_PUBKEY: ${{ vars.COWORK_UPDATER_PUBKEY }}
           COWORK_SENTRY_DSN: ${{ vars.COWORK_SENTRY_DSN }}
@@ -146,6 +171,18 @@ jobs:
           COWORK_POSTHOG_HOST: ${{ vars.COWORK_POSTHOG_HOST }}
         run: |
           set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+            if [[ "$SIGN_RELEASE" == "true" || "$REQUIRE_SIGN" == "true" || "$REQUIRE_WINDOWS_SIGN" == "true" || -n "${RELEASE_TAG:-}" ]]; then
+              if [[ "${GITHUB_REF:-}" != "refs/heads/main" && "${GITHUB_REF:-}" != refs/tags/* ]]; then
+                echo "Refusing signed or publishing workflow_dispatch from untrusted ref '${GITHUB_REF:-}'. Dispatch from refs/heads/main or refs/tags/*." >&2
+                exit 1
+              fi
+            fi
+          fi
+          if [[ "$REQUIRE_WINDOWS_SIGN" == "true" && "$SIGN_RELEASE" != "true" ]]; then
+            echo "require_windows_sign=true requires sign_release=true." >&2
+            exit 1
+          fi
           if [[ "$WILL_PROMOTE_LATEST" == "true" ]]; then
             if [[ "$SIGN_RELEASE" != "true" || "$REQUIRE_SIGN" != "true" ]]; then
               echo "Refusing to promote a Latest desktop release without sign_release=true and require_sign=true." >&2
@@ -159,7 +196,8 @@ jobs:
             fi
             bun scripts/assemble_rune_release.ts check-version \
               --version "$RELEASE_VERSION" \
-              --tag "$CANDIDATE_TAG"
+              --tag "$CANDIDATE_TAG" \
+              --pubkey "$COWORK_UPDATER_PUBKEY"
           fi
           if [[ "$SIGN_RELEASE" == "true" ]]; then
             if [[ -z "${COWORK_SENTRY_DSN:-}" ]]; then
@@ -192,9 +230,13 @@ jobs:
       - name: Rune desktop crate tests
         run: cargo test -p cowork-desktop -- --test-threads=4
 
+      - name: Desktop server e2e roundtrip
+        run: cargo build -p cowork-server --bin cowork-server && cargo test -p cowork-desktop --test e2e_roundtrip -- --ignored
+
   package:
     name: Package (${{ matrix.platform_key }})
     needs: validate
+    environment: ${{ needs.validate.outputs.sign_release == 'true' && 'release' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -296,7 +338,7 @@ jobs:
           CARGO_PACKAGER_SIGN_PUBLIC_KEY: ${{ vars.COWORK_UPDATER_PUBKEY }}
           # Signing keys reach this step only on a signed run. An unsigned run packages whatever
           # ref was dispatched and never needs them.
-          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ needs.validate.outputs.sign_release == 'true' && secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY || '' }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ needs.validate.outputs.sign_release == 'true' && (secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY || secrets.COWORK_UPDATER_SIGNING_KEY) || '' }}
           CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ needs.validate.outputs.sign_release == 'true' && secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD || '' }}
           COWORK_SENTRY_DSN: ${{ vars.COWORK_SENTRY_DSN }}
           COWORK_SENTRY_ENVIRONMENT: ${{ vars.COWORK_SENTRY_ENVIRONMENT }}
@@ -337,8 +379,13 @@ jobs:
           )
           if [[ "${{ needs.validate.outputs.sign_release }}" != "true" ]]; then
             args+=("--unsigned")
-          elif [[ "${{ needs.validate.outputs.require_sign }}" == "true" ]]; then
-            args+=("--require-sign")
+          else
+            if [[ "${{ needs.validate.outputs.require_sign }}" == "true" ]]; then
+              args+=("--require-sign")
+            fi
+            if [[ "${{ needs.validate.outputs.require_windows_sign }}" == "true" ]]; then
+              args+=("--require-windows-sign")
+            fi
           fi
           bun run desktop:rune:package -- "${args[@]}"
 
@@ -349,16 +396,19 @@ jobs:
           REQUIRE_SIGN: ${{ needs.validate.outputs.require_sign }}
           EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
           MAC_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x64' }}
+          LEGACY_MAC_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           out_dir="target/rune-package/${{ matrix.platform_key }}/out"
           app_path="$out_dir/Cowork.app"
           dmg_path="$out_dir/Cowork_${EXPECTED_VERSION}_${MAC_ARCH}.dmg"
           tar_path="$out_dir/Cowork_${EXPECTED_VERSION}_${MAC_ARCH}.app.tar.gz"
+          zip_path="$out_dir/Cowork_${EXPECTED_VERSION}_${LEGACY_MAC_ARCH}-mac.zip"
 
           test -d "$app_path"
           test -f "$dmg_path"
           test -f "$tar_path"
+          test -f "$zip_path"
           if [[ "$REQUIRE_SIGN" == "true" ]]; then
             test -f "${tar_path}.sig"
             test -f "$out_dir/updater-fragment-${{ matrix.platform_key }}.json"
@@ -388,6 +438,38 @@ jobs:
               throw "Missing Rune updater fragment: $fragmentPath"
             }
           }
+
+      - name: Verify Linux packaged artifacts
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          REQUIRE_SIGN: ${{ needs.validate.outputs.require_sign }}
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+          LINUX_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          out_dir="target/rune-package/${{ matrix.platform_key }}/out"
+          appimage_path="$out_dir/Cowork_${EXPECTED_VERSION}_${LINUX_ARCH}.AppImage"
+          deb_files=("$out_dir"/*.deb)
+
+          if [[ "${#deb_files[@]}" -eq 0 ]]; then
+            echo "Missing Linux .deb package in $out_dir" >&2
+            exit 1
+          fi
+          deb_path="${deb_files[0]}"
+          test -f "$deb_path"
+          test -f "$appimage_path"
+
+          deb_contents="$(dpkg-deb -c "$deb_path")"
+          echo "$deb_contents" | grep -q "usr/lib/cowork-desktop/binaries/cowork-server-"
+          echo "$deb_contents" | grep -q "usr/lib/cowork-desktop/dist/config/defaults.json"
+
+          if [[ "$REQUIRE_SIGN" == "true" ]]; then
+            test -f "${appimage_path}.sig"
+            test -f "$out_dir/updater-fragment-${{ matrix.platform_key }}.json"
+          fi
+
       - name: Stage release upload artifacts
         shell: bash
         run: |
@@ -400,6 +482,7 @@ jobs:
           for pattern in \
             "$out_dir"/*.dmg \
             "$out_dir"/*.app.tar.gz \
+            "$out_dir"/*-mac.zip \
             "$out_dir"/*-setup.exe \
             "$out_dir"/*.msi \
             "$out_dir"/*.deb \
@@ -446,6 +529,7 @@ jobs:
           CANDIDATE_TAG: ${{ needs.validate.outputs.candidate_tag }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           REQUIRE_SIGN: ${{ needs.validate.outputs.require_sign }}
+          REQUIRE_WINDOWS_SIGN: ${{ needs.validate.outputs.require_windows_sign }}
           WILL_PROMOTE_LATEST: ${{ needs.validate.outputs.will_promote_latest }}
           GITHUB_REPO_FULL: ${{ github.repository }}
         run: |
@@ -470,6 +554,9 @@ jobs:
               "--require-signed"
             )
           fi
+          if [[ "$REQUIRE_WINDOWS_SIGN" == "true" ]]; then
+            assemble_args+=("--require-windows-sign")
+          fi
           bun scripts/assemble_rune_release.ts "${assemble_args[@]}"
           ls -la release-upload
 
@@ -483,6 +570,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [validate, package, assemble-candidate]
+    environment: release
     if: >-
       needs.validate.outputs.release_tag != '' &&
       needs.validate.result == 'success' &&

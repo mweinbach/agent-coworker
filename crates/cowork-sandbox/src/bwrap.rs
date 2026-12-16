@@ -748,22 +748,32 @@ mod tests {
                 ..Default::default()
             },
         );
+        let tmp_git = Path::new("/tmp")
+            .join(".git")
+            .to_string_lossy()
+            .into_owned();
+        let ws_a_git = Path::new("/tmp/ws-a")
+            .join(".git")
+            .to_string_lossy()
+            .into_owned();
         assert!(
             cmd.args
                 .windows(3)
-                .any(|w| w == ["--ro-bind", "/tmp/.git", "/tmp/.git"]),
+                .any(|w| w == ["--ro-bind", tmp_git.as_str(), tmp_git.as_str()]),
             "direct /tmp/.git must remain protected: {:?}",
             cmd.args
         );
         assert!(
             cmd.args
                 .windows(3)
-                .any(|w| w == ["--ro-bind", "/tmp/ws-a/.git", "/tmp/ws-a/.git"]),
+                .any(|w| w == ["--ro-bind", ws_a_git.as_str(), ws_a_git.as_str()]),
             "direct /tmp/ws-a/.git must remain protected: {:?}",
             cmd.args
         );
         assert!(
-            !cmd.args.iter().any(|a| a.contains("/tmp/ws-b")),
+            !cmd.args
+                .iter()
+                .any(|a| a.replace('\\', "/").contains("/tmp/ws-b")),
             "unrelated /tmp/ws-b must not appear in bwrap args: {:?}",
             cmd.args
         );

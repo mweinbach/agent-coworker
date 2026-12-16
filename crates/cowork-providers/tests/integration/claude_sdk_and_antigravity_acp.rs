@@ -254,8 +254,7 @@ async fn antigravity_acp_installer_verifies_sha512_extracts_and_fails_closed() {
     };
     let artifact_url = format!("http://127.0.0.1:{port}{artifact_path}");
     let manifest_path = format!("/manifests/{platform_key}.json");
-    // A custom manifest base (operator override) is the source of version, URL, and digest; the
-    // official source uses the release pinned in the installer instead (see its unit tests).
+    // The manifest is the single source of truth for version, URL, and digest: no repo-side pin.
     let release_version = "1.5.19";
     let manifest_body = json!({
         "version": release_version,

@@ -30,12 +30,12 @@ crates/cowork-sandbox/
 
 `SandboxPolicy` (`crates/cowork-sandbox/src/policy.rs`), adopted from Codex:
 
-| Policy | Filesystem | Network |
-|--------|-----------|---------|
-| `read-only` | full disk read, no writes | per `network` |
-| `no-project-write` | full disk read; temp scratch writable; no project writable roots | per `network` |
-| `workspace-write` | full read; writes limited to `writableRoots` (cwd, output dir, Cowork tool runtime caches, child `targetPaths`) + temp; `.git`/`.cowork` stay read-only | per `network` |
-| `danger-full-access` | unrestricted (no sandbox) | unrestricted |
+| Policy               | Filesystem                                                                                                                                              | Network       |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
+| `read-only`          | full disk read, no writes                                                                                                                               | per `network` |
+| `no-project-write`   | full disk read; temp scratch writable; no project writable roots                                                                                        | per `network` |
+| `workspace-write`    | full read; writes limited to `writableRoots` (cwd, output dir, Cowork tool runtime caches, child `targetPaths`) + temp; `.git`/`.cowork` stay read-only | per `network` |
+| `danger-full-access` | unrestricted (no sandbox)                                                                                                                               | unrestricted  |
 
 The policy is resolved per turn in `crates/cowork-harness/` and `crates/cowork-tools/src/context.rs` from the agent role and config:
 read-only roles (`explorer`, `research`, `reviewer`) → `no-project-write` so
@@ -77,7 +77,7 @@ and temporary dependency state belong in the workspace or scratch directories.
 
 Note on namespaces: the canonical runtime skill/plugin roots are `.cowork/` and
 `~/.cowork/` (project + user) plus the built-in dir. `.agents/` is the
-marketplace/curated-repo *source* layout (e.g. `.agents/plugins/marketplace.json`)
+marketplace/curated-repo _source_ layout (e.g. `.agents/plugins/marketplace.json`)
 and is not a runtime skill/plugin lookup path, so the file tools do not treat
 `~/.agents/skills` or `~/.agents/plugins` as read roots. A `bash` command can still
 read them (reads are full-disk), but the harness never loads skills or plugins
@@ -189,7 +189,7 @@ scratch roots, preventing a temp-based checkout from regaining blanket temp writ
   `readonlyPaths`, while credential `read_denied_roots` are placed in `deniedPaths`
   (when supported by host PSEC) and stripped from all read/write grants.
 
-  Note: OpenAI's external `codex-app-server` runtime still manages its own
+  Note: OpenAI's system `codex app-server` runtime still manages its own
   upstream companion binaries under `~/.cowork/auth/codex-cli`
   (`crates/cowork-providers/src/codex_app_server/`), completely separate from
   Cowork's Windows MXC sandbox.

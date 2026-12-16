@@ -609,7 +609,10 @@ async fn client_logins_are_detected_refreshed_and_never_imported() {
         built_in_dir: BUILTIN_DIR.into(),
         env: HashMap::from([
             ("HOME".to_owned(), home.display().to_string()),
-            ("PATH".to_owned(), std::env::var("PATH").unwrap()),
+            (
+                "PATH".to_owned(),
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            ),
             (
                 "COWORK_ANTIGRAVITY_ACP_BIN".to_owned(),
                 bin.join("agy").display().to_string(),
@@ -630,7 +633,8 @@ home = Path(os.environ["HOME"])
 active = not (home / "signed-out").exists()
 assert "OPENAI_API_KEY" not in os.environ
 name = Path(sys.argv[0]).name
-with (home / "checks").open("a") as log: print(name, file=log)
+if not (name == "codex" and sys.argv[1:] == ["--version"]):
+    with (home / "checks").open("a") as log: print(name, file=log)
 if name == "claude":
     assert "CLAUDE_CONFIG_DIR" not in os.environ and sys.argv[-2:] == ["auth", "status"]
     print(json.dumps({"loggedIn": True, "authMethod": "claude.ai" if active else "api_key", "email": "private@example.org"}))
@@ -639,6 +643,9 @@ elif name == "agy":
     print("gemini-4-neon" if active else "sign in required")
     sys.exit(0 if active else 1)
 else:
+    if sys.argv[1:] == ["--version"]:
+        print("codex-cli 0.178.0")
+        sys.exit(0)
     assert "CODEX_HOME" not in os.environ and sys.argv[1] == "app-server"
     for line in sys.stdin:
         msg = json.loads(line)
@@ -1075,4 +1082,210 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
     assert_eq!(only_eap_google.default_model, "gemini-4-cobalt-m-eap");
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_acp_discovery_queries_acp_caches_and_isolates_api_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let counter_file = home.join("acp-calls");
+    let fake_agy = home.join("fake-agy");
+    std::fs::write(
+        &fake_agy,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+home = Path(os.environ["HOME"])
+if sys.argv[1:] == ["models"]:
+    print("agy-cobalt")
+    sys.exit(0)
+counter = home / "acp-calls"
+calls = int(counter.read_text().strip()) if counter.exists() else 0
+counter.write_text(str(calls + 1))
+
+assert "super-secret-gemini-key" not in os.environ.get("GEMINI_API_KEY", "")
+assert "acp" in sys.argv[1:]
+assert "--disable-telemetry" in sys.argv[1:]
+if os.environ.get("TEST_EXPECT_API_KEY") == "1":
+    assert "--gemini-dir" in sys.argv[1:]
+    assert os.environ.get("GOOGLE_GEMINI_BASE_URL", "").startswith("http://127.0.0.1:")
+else:
+    assert "--include-default-customizations=false" in sys.argv[1:]
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        result = {
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "promptCapabilities": {"image": True},
+                "sessionCapabilities": {"close": {}},
+            },
+        }
+    elif method == "session/new":
+        if os.environ.get("TEST_EXPECT_API_KEY") == "1":
+            model_id = "gemini-3.8-flash"
+            model_name = "Gemini 3.8 Flash"
+        else:
+            model_id = "agy-cobalt" if calls == 0 else "agy-helium"
+            model_name = "Gemini Cobalt" if calls == 0 else "Gemini Helium"
+        result = {
+            "sessionId": f"sess-{calls}",
+            "models": {
+                "currentModelId": f"{model_id}-high",
+                "availableModels": [
+                    {"modelId": f"{model_id}-low", "name": f"{model_name} (Low)"},
+                    {"modelId": f"{model_id}-high", "name": f"{model_name} (High)"},
+                    {"modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+                ],
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": model_id,
+                    "options": [
+                        {"value": model_id, "name": model_name},
+                        {"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+                    ],
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [{"value": "low"}, {"value": "high"}],
+                },
+            ],
+        }
+    elif method == "session/close":
+        result = {}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut env = HashMap::from([
+        ("HOME".to_owned(), home.display().to_string()),
+        ("PATH".to_owned(), std::env::var("PATH").unwrap()),
+        (
+            "COWORK_ANTIGRAVITY_ACP_BIN".to_owned(),
+            fake_agy.display().to_string(),
+        ),
+    ]);
+    let base_url_overrides =
+        HashMap::from([(ProviderName::Lmstudio, "http://127.0.0.1:9".to_owned())]);
+    let paths = get_ai_coworker_paths(Some(&home), &env);
+
+    // 1. Refresh discovers live ACP models, enables them by default, and writes 24h cache.
+    let cat1 = build_provider_catalog(&CatalogBuildOptions {
+        built_in_dir: BUILTIN_DIR.into(),
+        homedir: home.clone(),
+        env: env.clone(),
+        provider_options: None,
+        refresh: true,
+        discovery_timeout_ms: Some(5_000),
+        base_url_overrides: base_url_overrides.clone(),
+    })
+    .await;
+    let agy1 = cat1
+        .all
+        .iter()
+        .find(|e| e.id == ProviderName::AntigravityAcp)
+        .unwrap();
+    assert_eq!(agy1.state.as_deref(), Some("ready"));
+    assert_eq!(agy1.default_model, "agy-cobalt");
+    assert_eq!(agy1.models.len(), 2);
+    assert_eq!(agy1.models[0].id, "agy-cobalt");
+    assert_eq!(agy1.models[0].display_name, "Gemini Cobalt");
+    assert!(agy1.models[0].supports_image_input);
+    assert_eq!(agy1.models[0].enabled, None);
+    assert_eq!(agy1.models[1].id, "gemini-pro-orchestrator-neon");
+    assert_eq!(agy1.models[1].reasoning, None);
+    assert_eq!(agy1.models[1].enabled, None);
+    let cache_path = model_discovery_cache_path(&paths, ProviderName::AntigravityAcp, None);
+    assert!(cache_path.is_file());
+    assert_eq!(std::fs::read_to_string(&counter_file).unwrap().trim(), "1");
+
+    // 2. Non-refresh read reuses fresh cache without spawning agy.
+    let _cat2 = build_provider_catalog(&CatalogBuildOptions {
+        built_in_dir: BUILTIN_DIR.into(),
+        homedir: home.clone(),
+        env: env.clone(),
+        provider_options: None,
+        refresh: false,
+        discovery_timeout_ms: Some(5_000),
+        base_url_overrides: base_url_overrides.clone(),
+    })
+    .await;
+    assert_eq!(std::fs::read_to_string(&counter_file).unwrap().trim(), "1");
+
+    // 3. Expired cache re-queries ACP even when refresh is false.
+    let mut expired =
+        read_model_discovery_cache_sync(&paths, ProviderName::AntigravityAcp, None).unwrap();
+    expired.expires_at = Some((Utc::now() - ChronoDuration::hours(2)).to_rfc3339());
+    write_text_file_atomic(
+        &cache_path,
+        &serde_json::to_string_pretty(&expired).unwrap(),
+        Some(0o600),
+    )
+    .unwrap();
+    let cat3 = build_provider_catalog(&CatalogBuildOptions {
+        built_in_dir: BUILTIN_DIR.into(),
+        homedir: home.clone(),
+        env: env.clone(),
+        provider_options: None,
+        refresh: false,
+        discovery_timeout_ms: Some(5_000),
+        base_url_overrides: base_url_overrides.clone(),
+    })
+    .await;
+    let agy3 = cat3
+        .all
+        .iter()
+        .find(|e| e.id == ProviderName::AntigravityAcp)
+        .unwrap();
+    assert_eq!(agy3.default_model, "agy-helium");
+    assert_eq!(std::fs::read_to_string(&counter_file).unwrap().trim(), "2");
+
+    // 4. API key mode uses isolated --gemini-dir and loopback credential proxy (never raw key).
+    save_provider_connection(
+        &paths,
+        StoredConnection {
+            service: ProviderName::AntigravityAcp,
+            mode: ConnectionMode::ApiKey,
+            method_id: Some("api_key".into()),
+            api_key: Some("super-secret-gemini-key".into()),
+            values: None,
+            updated_at: Utc::now().to_rfc3339(),
+        },
+    )
+    .await
+    .unwrap();
+    env.insert("TEST_EXPECT_API_KEY".into(), "1".into());
+    let cat4 = build_provider_catalog(&CatalogBuildOptions {
+        built_in_dir: BUILTIN_DIR.into(),
+        homedir: home,
+        env,
+        provider_options: None,
+        refresh: true,
+        discovery_timeout_ms: Some(5_000),
+        base_url_overrides,
+    })
+    .await;
+    let agy4 = cat4
+        .all
+        .iter()
+        .find(|e| e.id == ProviderName::AntigravityAcp)
+        .unwrap();
+    assert_eq!(agy4.default_model, "gemini-3.8-flash");
+    assert!(agy4.models[0].supports_image_input);
 }

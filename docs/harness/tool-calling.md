@@ -24,7 +24,7 @@ The selected provider's `providerOptions` section can override `timeoutMs` (`1â€
 
 Direct tool execution in `crates/cowork-tools/src/catalog.rs` stays sequential (`ToolExecutionPolicy::Sequential`) unless a tool explicitly declares `ToolExecutionPolicy::ParallelRead` (read-only built-in tools such as `read`, `glob`, `grep`, `webFetch`, `webSearch`, memory recall/read tools, MCP read/discovery tools, and read-only session/agent inspection tools). Consecutive `ParallelRead` calls execute in batches of at most `4` (`MAX_PARALLEL_READ_BATCH`) and commit results in deterministic call order; other calls act as ordering barriers.
 
-Codex app-server (`crates/cowork-providers/src/codex_app_server/`) owns its own agent loop and native local execution tools using the Codex client profile when its sign-in is detected. Browser sign-in through Cowork uses an isolated `~/.cowork/auth/codex-cli` home. Cowork supplies sandbox policy and bridges approval and `dynamicTools` requests. Native delegation is disabled so child agents run through Cowork's `AgentControl` lifecycle, scope, and budget controls. Because the pinned Codex wire protocol does not support `networkAccess: false` on `dangerFullAccess`, Cowork narrows network-disabled full-access/YOLO turns to `workspaceWrite` with explicit filtered scratch roots.
+Codex app-server (`crates/cowork-providers/src/codex_app_server/`) owns its own agent loop and native local execution tools using the Codex client profile when its sign-in is detected. Browser sign-in through Cowork uses an isolated `~/.cowork/auth/codex-cli` home. Cowork supplies sandbox policy and bridges approval and `dynamicTools` requests. Native delegation is disabled so child agents run through Cowork's `AgentControl` lifecycle, scope, and budget controls. Because the Codex app-server wire protocol does not support `networkAccess: false` on `dangerFullAccess`, Cowork narrows network-disabled full-access/YOLO turns to `workspaceWrite` with explicit filtered scratch roots.
 
 ## Tool Search and Programmatic Tool Calling (`toolCalling`)
 
@@ -42,7 +42,7 @@ Codex app-server (`crates/cowork-providers/src/codex_app_server/`) owns its own 
 
 ### Strategy Modes (`"auto" | "native" | "harness"`)
 
-- **`"auto"`** *(default)*: Uses provider-native wire primitives when the resolved `(provider, model, base_url)` supports them, and transparently falls back to Cowork's local harness implementation when unsupported or rejected.
+- **`"auto"`** _(default)_: Uses provider-native wire primitives when the resolved `(provider, model, base_url)` supports them, and transparently falls back to Cowork's local harness implementation when unsupported or rejected.
 - **`"native"`**: Prefers provider-native wire envelopes even on custom/proxy base URLs unless the endpoint explicitly rejects the payload at runtime.
 - **`"harness"`**: Forces Cowork's provider-agnostic harness envelopes (`toolSearch` + `toolCall` and psychoscript `codeMode`) even on providers that offer native server tools.
 

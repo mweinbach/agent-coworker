@@ -11,7 +11,7 @@ This runbook covers both harness layers:
 - Provider API key(s) (or local LM Studio server) for the providers exercised by the selected runs
 - Optional: Langfuse credentials if you want telemetry exports
 
-Each run talks to a fresh `cowork-server` with an isolated per-run Cowork home under `<runRoot>/.server-homes/<runId>`. Only credential and runtime directories (`auth/`, `skills/`, `codex-app-server/`, `runtime/`, `bin/`, `cache/`) are linked in from your real Cowork home; your user config, sessions, memories and logs are never read or written. MCP servers and advanced memory are disabled for runs. A run whose provider credentials are missing fails its attempts and is reported at the end; the other selected runs still execute.
+Each run talks to a fresh `cowork-server` with an isolated per-run Cowork home under `<runRoot>/.server-homes/<runId>`. Only credential and runtime directories (`auth/`, `skills/`, `runtime/`, `bin/`, `cache/`) are linked in from your real Cowork home; your user config, sessions, memories and logs are never read or written. MCP servers and advanced memory are disabled for runs. A run whose provider credentials are missing fails its attempts and is reported at the end; the other selected runs still execute.
 
 ## Configure Optional Langfuse Telemetry
 

@@ -14,7 +14,6 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::codex_app_server::installer::CodexRuntimeInstallOptions;
 use crate::codex_app_server::isolation::{build_codex_spawn_env, resolve_codex_home};
 use crate::codex_app_server::policy::from_codex_mcp_tool_name;
 use crate::managed_runtime::{format_stderr_tail, kill_managed_process_tree, push_stderr_tail};
@@ -417,7 +416,7 @@ impl CodexAppServerClient {
                     "clientInfo": {
                         "name": "agent-coworker",
                         "title": "Agent Coworker",
-                        "version": "0.1.0"
+                        "version": env!("CARGO_PKG_VERSION")
                     },
                     "capabilities": {
                         "experimentalApi": true
@@ -718,10 +717,8 @@ impl CodexAppServerPool {
         }
     }
 
-    /// Returns the live pooled client for `(cwd, codex_home)`, spawning one when needed. Like TS
-    /// `resolveCodexAppServerCommand`, a missing (or stale) Cowork-managed runtime is installed
-    /// from the pinned, checksum-verified release first, so ChatGPT sign-in works on a clean
-    /// machine.
+    /// Returns the live pooled client for `(cwd, codex_home)`, spawning one from the override or
+    /// system `codex` CLI (`codex app-server --listen stdio://`) when needed.
     pub async fn get_or_spawn(
         &self,
         cwd: &Path,
@@ -744,12 +741,12 @@ impl CodexAppServerPool {
             }
         }
 
-        // Resolve (and, if needed, download) the runtime without holding the pool lock, so a
-        // slow install never blocks `close_for_home` / other workspaces.
-        let (command, args) = super::ensure_codex_runtime_command(
+        // Resolve the system Codex CLI without holding the pool lock so probing `--version` never
+        // blocks `close_for_home` / other workspaces.
+        let (command, args) = super::resolve_codex_runtime_command(
             cowork_home,
             env,
-            &CodexRuntimeInstallOptions::from_env(env),
+            std::slice::from_ref(&cwd.to_path_buf()),
         )
         .await?;
         let client =

@@ -2,7 +2,6 @@ mod citations;
 pub mod client;
 mod code_mode;
 pub mod connectors;
-pub mod installer;
 pub mod isolation;
 pub mod policy;
 pub mod tool_activity;
@@ -46,13 +45,10 @@ pub use connectors::{
     logout_codex_account, parse_codex_chatgpt_login_challenge, read_codex_account,
     read_openai_native_connectors, set_openai_native_connector_enabled, start_codex_chatgpt_login,
 };
-pub use installer::{
-    CodexRuntimeInstallOptions, CodexRuntimeTarget, install_codex_app_server,
-    update_managed_codex_app_server,
-};
 pub use isolation::{
-    CODEX_APP_SERVER_MANAGED_VERSION, CodexInstallStatus, build_codex_spawn_env,
-    codex_app_server_override_configured, resolve_codex_app_server_status, resolve_codex_home,
+    CODEX_APP_SERVER_STDIO_ARGS, CodexInstallStatus, SystemCodexRuntime, build_codex_spawn_env,
+    clear_codex_version_cache, codex_app_server_override_configured, codex_missing_install_message,
+    discover_system_codex_cli, resolve_codex_app_server_status, resolve_codex_home,
 };
 pub use policy::{
     CodexSandboxNarrowingInput, CodexSandboxNarrowingOutput, codex_workspace_write_roots,
@@ -91,9 +87,6 @@ pub struct CodexAppServerTransport {
     pub built_in_dir: Option<PathBuf>,
     /// Session todo sink for app-server `todoList` updates.
     pub todos_handler: Option<CodexTodosCallback>,
-    /// Managed-runtime installer settings used when the runtime must be installed before the
-    /// turn; `None` derives them from the environment ([`CodexRuntimeInstallOptions::from_env`]).
-    pub install_options: Option<CodexRuntimeInstallOptions>,
     /// Disables all Codex native and dynamic tools for turns executed on this transport.
     pub disable_tools: bool,
 }
@@ -119,7 +112,6 @@ impl std::fmt::Debug for CodexAppServerTransport {
             .field("sandbox_restrictions", &self.sandbox_restrictions)
             .field("built_in_dir", &self.built_in_dir)
             .field("has_todos_handler", &self.todos_handler.is_some())
-            .field("install_options", &self.install_options)
             .field("disable_tools", &self.disable_tools)
             .finish()
     }
@@ -150,7 +142,6 @@ impl CodexAppServerTransport {
             sandbox_restrictions: None,
             built_in_dir: None,
             todos_handler: None,
-            install_options: None,
             disable_tools: false,
         }
     }
@@ -199,37 +190,23 @@ impl CodexAppServerTransport {
     }
 }
 
-/// TS `resolveCodexAppServerCommand` parity: an explicit override wins; otherwise a missing
-/// runtime (or a managed runtime that is not the app-pinned version) is installed from the
-/// pinned, checksum-verified release before the app-server spawns. A stale managed runtime that
-/// cannot be updated (e.g. offline) still runs; a missing one fails with the install error.
-/// The `PATH` is never searched for a foreign `codex` binary.
-pub(crate) async fn ensure_codex_runtime_command(
+/// Resolves the Codex app-server executable without downloading or bundling a managed binary:
+/// an explicit override wins; otherwise Cowork discovers the system `codex` CLI and runs it via
+/// `codex app-server --listen stdio://`.
+pub(crate) async fn resolve_codex_runtime_command(
     cowork_home: &Path,
     env: &HashMap<String, String>,
-    opts: &CodexRuntimeInstallOptions,
+    workspace_roots: &[PathBuf],
 ) -> Result<(String, Vec<String>), ProviderTransportError> {
-    let status = resolve_codex_app_server_status(cowork_home, env);
-    let stale_managed = status.source == "managed" && status.pin_matches_current == Some(false);
-    if !status.available || stale_managed {
-        match install_codex_app_server(cowork_home, CODEX_APP_SERVER_MANAGED_VERSION, false, opts)
+    let root = cowork_home.to_path_buf();
+    let env = env.clone();
+    let roots = workspace_roots.to_vec();
+    let status =
+        tokio::task::spawn_blocking(move || resolve_codex_app_server_status(&root, &env, &roots))
             .await
-        {
-            Ok(installed) => {
-                return Ok((installed.command.to_string_lossy().into_owned(), Vec::new()));
-            }
-            Err(err) if status.available => {
-                tracing::warn!(
-                    "[codex-app-server] could not update the managed runtime to {CODEX_APP_SERVER_MANAGED_VERSION}; using the installed one: {err}"
-                );
-            }
-            Err(err) => {
-                return Err(ProviderTransportError::protocol(format!(
-                    "Failed to install the Cowork-managed Codex runtime {CODEX_APP_SERVER_MANAGED_VERSION}: {err}"
-                )));
-            }
-        }
-    }
+            .map_err(|err| {
+                ProviderTransportError::protocol(format!("Codex CLI status probe failed: {err}"))
+            })?;
     match status.command {
         Some(command) => Ok((command, status.args.unwrap_or_default())),
         None => Err(ProviderTransportError::protocol(status.message)),
@@ -241,12 +218,10 @@ impl CodexAppServerTransport {
         &self,
         cowork_home: &Path,
         env: &HashMap<String, String>,
+        cwd: &Path,
     ) -> Result<(String, Vec<String>), ProviderTransportError> {
-        let opts = self
-            .install_options
-            .clone()
-            .unwrap_or_else(|| CodexRuntimeInstallOptions::from_env(env));
-        ensure_codex_runtime_command(cowork_home, env, &opts).await
+        resolve_codex_runtime_command(cowork_home, env, std::slice::from_ref(&cwd.to_path_buf()))
+            .await
     }
 }
 
@@ -309,7 +284,7 @@ impl ProviderTransport for CodexAppServerTransport {
             None => {
                 let cancel = budget.cancellation_token().clone();
                 tokio::select! {
-                    resolved = self.resolve_runtime_command(&resolved_cowork_home, &env) => resolved?,
+                    resolved = self.resolve_runtime_command(&resolved_cowork_home, &env, &cwd) => resolved?,
                     () = cancel.cancelled() => {
                         return Err(ProviderTransportError::aborted("Model turn aborted."));
                     }
@@ -387,6 +362,7 @@ impl ProviderTransport for CodexAppServerTransport {
             .iter()
             .map(|t| {
                 json!({
+                    "type": "function",
                     "name": t.name,
                     "description": t.description,
                     "inputSchema": t.parameters,
@@ -457,7 +433,15 @@ impl ProviderTransport for CodexAppServerTransport {
             let thread_res = match &resume_plan {
                 Some((stored_thread_id, _)) => {
                     let mut resume_payload = thread_payload.clone();
-                    resume_payload["threadId"] = Value::String(stored_thread_id.clone());
+                    if let Some(obj) = resume_payload.as_object_mut() {
+                        obj.insert("threadId".into(), Value::String(stored_thread_id.clone()));
+                        // Avoid deprecated full-history payloads; Cowork only needs the resumed id.
+                        obj.insert("excludeTurns".into(), Value::Bool(true));
+                        // `dynamicTools` (persisted in the rollout) and `experimentalRawEvents`
+                        // belong to `thread/start`, not `thread/resume`.
+                        obj.remove("dynamicTools");
+                        obj.remove("experimentalRawEvents");
+                    }
                     match client.request("thread/resume", Some(resume_payload)).await {
                         Ok(res) => {
                             resumed_thread_id = Some(stored_thread_id.clone());
@@ -1469,6 +1453,7 @@ impl CodexReasoningStream {
 fn is_invalid_codex_thread_error(message: &str) -> bool {
     let normalized = message.to_lowercase();
     normalized.contains("no rollout")
+        || normalized.contains("invalid session id")
         || (normalized.contains("thread")
             && [
                 "not found",

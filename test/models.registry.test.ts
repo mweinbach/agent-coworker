@@ -114,6 +114,22 @@ describe("model registry invariants", () => {
     }
     expect(defaultSupportedModel("codex-cli").id).toBe("gpt-5.6-sol");
     expect(getSupportedModel("codex-cli", "gpt-5.4")).not.toBeNull();
+    expect(reasoningConfigForProviderModel("google", "gemini-3.1-pro-preview")).toEqual({
+      defaultEffort: "high",
+      availableEfforts: ["low", "medium", "high"],
+    });
+    expect(reasoningConfigForProviderModel("google", "gemini-3.1-flash-lite")).toEqual({
+      defaultEffort: "minimal",
+      availableEfforts: ["minimal", "low", "medium", "high"],
+    });
+    expect(reasoningConfigForProviderModel("google", "gemini-3.5-flash")).toEqual({
+      defaultEffort: "medium",
+      availableEfforts: ["minimal", "low", "medium", "high"],
+    });
+    expect(reasoningConfigForProviderModel("google", "gemini-3-flash-preview")).toEqual({
+      defaultEffort: "high",
+      availableEfforts: ["minimal", "low", "medium", "high"],
+    });
   });
 
   test("light and max efforts are opt-in, never assumed by the fallback list", () => {

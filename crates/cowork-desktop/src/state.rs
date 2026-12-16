@@ -1493,6 +1493,8 @@ pub struct ProviderModelSummary {
     pub supports_reasoning: bool,
     #[serde(default)]
     pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -18045,9 +18047,55 @@ impl AppState {
                 .iter()
                 .filter_map(|v| parse_provider_summary(v, &connected))
                 .collect();
+            self.reconcile_reasoning_efforts_with_catalog();
         }
         self.bump_provider_catalog_rev();
         self.refresh_creation_preflight();
+    }
+
+    fn reconcile_reasoning_efforts_with_catalog(&mut self) {
+        if self.provider_catalog.is_empty() {
+            return;
+        }
+        let mut threads_changed = false;
+        for t in &mut self.threads {
+            let (Some(p), Some(m), Some(eff)) = (
+                t.provider.as_deref(),
+                t.model.as_deref(),
+                t.reasoning_effort.as_deref(),
+            ) else {
+                continue;
+            };
+            if catalog_rejects_reasoning_effort(&self.provider_catalog, p, m, eff) {
+                t.reasoning_effort = None;
+                threads_changed = true;
+            }
+        }
+        for (key, draft) in &mut self.composer_drafts {
+            let Some(eff) = draft.reasoning_effort else {
+                continue;
+            };
+            let thread = self.threads.iter().find(|t| t.id == *key);
+            let thread_provider = thread.and_then(|t| t.provider.as_deref());
+            let thread_model = thread.and_then(|t| t.model.as_deref());
+            let (provider, model) = match (draft.provider.as_deref(), draft.model.as_deref()) {
+                (Some(p), Some(m)) => (Some(p), Some(m)),
+                (None, Some(m)) => (thread_provider, Some(m)),
+                (Some(p), None) if thread_provider.is_some_and(|tp| tp.eq_ignore_ascii_case(p)) => {
+                    (Some(p), thread_model)
+                }
+                (None, None) => (thread_provider, thread_model),
+                _ => (None, None),
+            };
+            if let (Some(p), Some(m)) = (provider, model)
+                && catalog_rejects_reasoning_effort(&self.provider_catalog, p, m, eff.as_str())
+            {
+                draft.reasoning_effort = None;
+            }
+        }
+        if threads_changed {
+            self.bump_threads_rev();
+        }
     }
 
     fn apply_provider_status_event(&mut self, workspace_id: &str, evt: &Value) {
@@ -20921,6 +20969,37 @@ fn apply_defaults_obj_to_workspace(
     }
 }
 
+/// Returns whether `catalog` explicitly lists `(provider, model)` and rejects `effort`
+/// (either because the model disables reasoning or because it declares discrete efforts
+/// that omit `effort`). Returns `false` when the provider or model is absent from the
+/// catalog or when the model supports reasoning without listing discrete efforts.
+fn catalog_rejects_reasoning_effort(
+    catalog: &[ProviderSummary],
+    provider: &str,
+    model: &str,
+    effort: &str,
+) -> bool {
+    let Some(provider_entry) = catalog
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(provider.trim()))
+    else {
+        return false;
+    };
+    let Some(model_entry) = provider_entry.models.iter().find(|m| m.id == model.trim()) else {
+        return false;
+    };
+    if !model_entry.supports_reasoning && model_entry.reasoning_efforts.is_empty() {
+        return true;
+    }
+    if !model_entry.reasoning_efforts.is_empty() {
+        return !model_entry
+            .reasoning_efforts
+            .iter()
+            .any(|supported| supported.eq_ignore_ascii_case(effort.trim()));
+    }
+    false
+}
+
 /// Returns whether the catalog model `(provider, model)` advertises `effort`.
 fn model_supports_reasoning_effort(
     catalog: &[ProviderSummary],
@@ -21420,6 +21499,17 @@ fn parse_provider_model_summary(v: &Value) -> Option<ProviderModelSummary> {
                 .collect()
         })
         .unwrap_or_default();
+    let default_reasoning_effort = v
+        .get("defaultReasoningEffort")
+        .or_else(|| v.pointer("/reasoning/defaultEffort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|d| {
+            reasoning_efforts.is_empty()
+                || reasoning_efforts.iter().any(|e| e.eq_ignore_ascii_case(d))
+        })
+        .map(str::to_string);
     let supports_reasoning = v
         .get("supportsReasoning")
         .and_then(Value::as_bool)
@@ -21431,6 +21521,7 @@ fn parse_provider_model_summary(v: &Value) -> Option<ProviderModelSummary> {
         custom,
         supports_reasoning,
         reasoning_efforts,
+        default_reasoning_effort,
     })
 }
 
@@ -26074,6 +26165,16 @@ mod tests {
             vec!["low", "medium", "high"]
         );
         assert_eq!(
+            state.provider_catalog[0].models[0]
+                .default_reasoning_effort
+                .as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            state.provider_catalog[0].models[1].default_reasoning_effort,
+            None
+        );
+        assert_eq!(
             state
                 .default_model_by_provider
                 .get("openai")
@@ -27126,6 +27227,7 @@ mod tests {
                 custom: false,
                 supports_reasoning: true,
                 reasoning_efforts: vec![],
+                default_reasoning_effort: None,
             }],
             ..ProviderSummary::default()
         }];
@@ -27221,6 +27323,7 @@ mod tests {
                 custom: false,
                 supports_reasoning: true,
                 reasoning_efforts: vec![],
+                default_reasoning_effort: None,
             }],
             ..ProviderSummary::default()
         }];
@@ -27552,6 +27655,7 @@ mod tests {
                 custom: false,
                 supports_reasoning: true,
                 reasoning_efforts: vec![],
+                default_reasoning_effort: None,
             }],
             ..ProviderSummary::default()
         }];
@@ -31603,6 +31707,7 @@ mod tests {
                             "high".to_string(),
                             "xhigh".to_string(),
                         ],
+                        default_reasoning_effort: None,
                     },
                     ProviderModelSummary {
                         id: "o3".to_string(),
@@ -31615,6 +31720,7 @@ mod tests {
                             "medium".to_string(),
                             "high".to_string(),
                         ],
+                        default_reasoning_effort: None,
                     },
                     ProviderModelSummary {
                         id: "gpt-4o".to_string(),
@@ -31623,6 +31729,7 @@ mod tests {
                         custom: false,
                         supports_reasoning: false,
                         reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
                     },
                 ],
                 ..ProviderSummary::default()
@@ -31643,6 +31750,7 @@ mod tests {
                         "high".to_string(),
                         "max".to_string(),
                     ],
+                    default_reasoning_effort: None,
                 }],
                 ..ProviderSummary::default()
             },
@@ -31799,6 +31907,207 @@ mod tests {
                 .get("th-1")
                 .and_then(|d| d.reasoning_effort),
             None
+        );
+    }
+
+    #[test]
+    fn parse_provider_model_summary_parses_and_filters_default_reasoning_effort() {
+        let model = parse_provider_model_summary(&json!({
+            "id": "gemini-4-helium-eap",
+            "displayName": "Gemini 4 Helium EAP",
+            "reasoning": {
+                "defaultEffort": " high ",
+                "availableEfforts": ["low", "medium", "high", "xhigh"]
+            }
+        }))
+        .expect("model parsed");
+        assert_eq!(model.default_reasoning_effort.as_deref(), Some("high"));
+
+        let dropped_dynamic = parse_provider_model_summary(&json!({
+            "id": "gemini-4-neon",
+            "reasoning": {
+                "defaultEffort": "dynamic",
+                "availableEfforts": ["low", "medium", "high", "xhigh"]
+            }
+        }))
+        .expect("model parsed");
+        assert_eq!(dropped_dynamic.default_reasoning_effort, None);
+
+        let top_level_override = parse_provider_model_summary(&json!({
+            "id": "gemini-3.1-flash-lite",
+            "defaultReasoningEffort": "minimal",
+            "reasoningEfforts": ["minimal", "low", "medium", "high"]
+        }))
+        .expect("model parsed");
+        assert_eq!(
+            top_level_override.default_reasoning_effort.as_deref(),
+            Some("minimal")
+        );
+    }
+
+    #[test]
+    fn apply_provider_catalog_event_reconciles_stale_efforts_and_preserves_valid_or_unknown() {
+        let mut state = AppState {
+            threads: vec![
+                ThreadRecord {
+                    id: "th-dynamic".to_string(),
+                    workspace_id: "ws-1".to_string(),
+                    provider: Some("google".to_string()),
+                    model: Some("gemini-4-helium-eap".to_string()),
+                    reasoning_effort: Some("dynamic".to_string()),
+                    ..ThreadRecord::default()
+                },
+                ThreadRecord {
+                    id: "th-probed-out".to_string(),
+                    workspace_id: "ws-1".to_string(),
+                    provider: Some("google".to_string()),
+                    model: Some("gemini-4-argon".to_string()),
+                    reasoning_effort: Some("xhigh".to_string()),
+                    ..ThreadRecord::default()
+                },
+                ThreadRecord {
+                    id: "th-valid".to_string(),
+                    workspace_id: "ws-1".to_string(),
+                    provider: Some("google".to_string()),
+                    model: Some("gemini-4-helium-eap".to_string()),
+                    reasoning_effort: Some("xhigh".to_string()),
+                    ..ThreadRecord::default()
+                },
+                ThreadRecord {
+                    id: "th-no-reasoning".to_string(),
+                    workspace_id: "ws-1".to_string(),
+                    provider: Some("google".to_string()),
+                    model: Some("gemini-2.5-pro".to_string()),
+                    reasoning_effort: Some("high".to_string()),
+                    ..ThreadRecord::default()
+                },
+                ThreadRecord {
+                    id: "th-unknown-model".to_string(),
+                    workspace_id: "ws-1".to_string(),
+                    provider: Some("google".to_string()),
+                    model: Some("custom-unlisted-gemini".to_string()),
+                    reasoning_effort: Some("dynamic".to_string()),
+                    ..ThreadRecord::default()
+                },
+                ThreadRecord {
+                    id: "th-unknown-provider".to_string(),
+                    workspace_id: "ws-1".to_string(),
+                    provider: Some("offline-provider".to_string()),
+                    model: Some("offline-model".to_string()),
+                    reasoning_effort: Some("high".to_string()),
+                    ..ThreadRecord::default()
+                },
+            ],
+            ..AppState::default()
+        };
+        state.composer_drafts.insert(
+            "th-dynamic".to_string(),
+            ComposerDraft {
+                provider: Some("google".to_string()),
+                model: Some("gemini-4-helium-eap".to_string()),
+                reasoning_effort: Some(ReasoningEffortValue::Dynamic),
+                ..ComposerDraft::default()
+            },
+        );
+        state.composer_drafts.insert(
+            "th-probed-out".to_string(),
+            ComposerDraft {
+                reasoning_effort: Some(ReasoningEffortValue::Xhigh),
+                ..ComposerDraft::default()
+            },
+        );
+        state.composer_drafts.insert(
+            "th-valid".to_string(),
+            ComposerDraft {
+                provider: Some("google".to_string()),
+                model: Some("gemini-4-helium-eap".to_string()),
+                reasoning_effort: Some(ReasoningEffortValue::Xhigh),
+                ..ComposerDraft::default()
+            },
+        );
+        state.composer_drafts.insert(
+            "th-unknown-model".to_string(),
+            ComposerDraft {
+                provider: Some("google".to_string()),
+                model: Some("custom-unlisted-gemini".to_string()),
+                reasoning_effort: Some(ReasoningEffortValue::Dynamic),
+                ..ComposerDraft::default()
+            },
+        );
+
+        let rev_before = state.provider_catalog_rev;
+        let threads_rev_before = state.threads_rev;
+        state.apply_provider_catalog_event(&json!({
+            "type": "provider_catalog",
+            "connected": ["google"],
+            "all": [{
+                "id": "google",
+                "name": "Google",
+                "models": [
+                    {
+                        "id": "gemini-4-helium-eap",
+                        "displayName": "Gemini 4 Helium EAP",
+                        "reasoning": {
+                            "defaultEffort": "high",
+                            "availableEfforts": ["low", "medium", "high", "xhigh"]
+                        }
+                    },
+                    {
+                        "id": "gemini-4-argon",
+                        "displayName": "Gemini 4 Argon",
+                        "reasoning": {
+                            "defaultEffort": "medium",
+                            "availableEfforts": ["low", "medium", "high"]
+                        }
+                    },
+                    {
+                        "id": "gemini-2.5-pro",
+                        "displayName": "Gemini 2.5 Pro",
+                        "supportsReasoning": false
+                    }
+                ]
+            }]
+        }));
+
+        assert!(state.provider_catalog_rev > rev_before);
+        assert!(state.threads_rev > threads_rev_before);
+        assert_eq!(state.threads[0].reasoning_effort, None);
+        assert_eq!(state.threads[1].reasoning_effort, None);
+        assert_eq!(state.threads[2].reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(state.threads[3].reasoning_effort, None);
+        assert_eq!(
+            state.threads[4].reasoning_effort.as_deref(),
+            Some("dynamic")
+        );
+        assert_eq!(state.threads[5].reasoning_effort.as_deref(), Some("high"));
+
+        assert_eq!(
+            state
+                .composer_drafts
+                .get("th-dynamic")
+                .and_then(|d| d.reasoning_effort),
+            None
+        );
+        assert_eq!(
+            state
+                .composer_drafts
+                .get("th-probed-out")
+                .and_then(|d| d.reasoning_effort),
+            None
+        );
+        assert_eq!(
+            state
+                .composer_drafts
+                .get("th-valid")
+                .and_then(|d| d.reasoning_effort),
+            Some(ReasoningEffortValue::Xhigh)
+        );
+        assert_eq!(
+            state
+                .composer_drafts
+                .get("th-unknown-model")
+                .and_then(|d| d.reasoning_effort),
+            Some(ReasoningEffortValue::Dynamic)
         );
     }
 

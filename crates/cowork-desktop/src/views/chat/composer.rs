@@ -54,6 +54,7 @@ pub struct ResolvedComposerModel {
     pub model_label: String,
     pub supports_reasoning: bool,
     pub reasoning_efforts: Vec<String>,
+    pub default_reasoning_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -420,14 +421,14 @@ pub fn build_composer(
     )
         .hash(&mut h);
     (ws_id, thread.map(|tr| tr.id.as_str())).hash(&mut h);
-    resolved_model.hash(&mut h);
-    if let Some(model) = resolved_model.as_ref()
-        && let Some(efforts) = resolved_effort_refs(model)
-    {
-        resolve_current_effort(draft, thread, ws, &efforts)
-            .as_str()
-            .hash(&mut h);
-    }
+    hash_composer_model_state(
+        s.provider_catalog_rev,
+        resolved_model.as_ref(),
+        draft,
+        thread,
+        ws,
+        &mut h,
+    );
     if let Some(rt) = runtime {
         (
             rt.pending_turn_count,
@@ -2173,8 +2174,13 @@ fn build_model_selector(
 
     let effort_footer = if let Some(active_model) = resolved {
         if let Some(effort_refs) = resolved_effort_refs(active_model) {
-            let current_effort =
-                resolve_current_effort(ctx.draft, ctx.thread, ctx.ws, &effort_refs);
+            let current_effort = resolve_current_effort(
+                ctx.draft,
+                ctx.thread,
+                ctx.ws,
+                &effort_refs,
+                active_model.default_reasoning_effort.as_deref(),
+            );
             let reasoning_disabled = ctx.input_disabled || ctx.streaming || ctx.non_draft_locked;
             let track_w = picker_w - 2.0 - 2.0 * MENU_CONTENT_PX;
             let title = if compact {
@@ -2229,7 +2235,13 @@ fn build_reasoning_selector(
     let motion = s.motion_tokens();
     let model = resolved?;
     let effort_refs = resolved_effort_refs(model)?;
-    let current_effort = resolve_current_effort(ctx.draft, ctx.thread, ctx.ws, &effort_refs);
+    let current_effort = resolve_current_effort(
+        ctx.draft,
+        ctx.thread,
+        ctx.ws,
+        &effort_refs,
+        model.default_reasoning_effort.as_deref(),
+    );
     let current_label = format_effort_label(current_effort.as_str());
 
     let reasoning_disabled = ctx.input_disabled || ctx.streaming || ctx.non_draft_locked;
@@ -2913,6 +2925,7 @@ fn lookup_or_fallback_model(
             model_label: model_id.to_string(),
             supports_reasoning: false,
             reasoning_efforts: Vec::new(),
+            default_reasoning_effort: None,
         };
     }
     ResolvedComposerModel {
@@ -2922,6 +2935,7 @@ fn lookup_or_fallback_model(
         model_label: model_id.to_string(),
         supports_reasoning: false,
         reasoning_efforts: Vec::new(),
+        default_reasoning_effort: None,
     }
 }
 
@@ -2940,6 +2954,32 @@ fn resolved_from_summary(
         },
         supports_reasoning: model.supports_reasoning,
         reasoning_efforts: model.reasoning_efforts.clone(),
+        default_reasoning_effort: model.default_reasoning_effort.clone(),
+    }
+}
+
+fn hash_composer_model_state<H: Hasher>(
+    provider_catalog_rev: u64,
+    resolved_model: Option<&ResolvedComposerModel>,
+    draft: Option<&ComposerDraft>,
+    thread: Option<&ThreadRecord>,
+    ws: Option<&WorkspaceRecord>,
+    h: &mut H,
+) {
+    provider_catalog_rev.hash(h);
+    resolved_model.hash(h);
+    if let Some(model) = resolved_model
+        && let Some(efforts) = resolved_effort_refs(model)
+    {
+        resolve_current_effort(
+            draft,
+            thread,
+            ws,
+            &efforts,
+            model.default_reasoning_effort.as_deref(),
+        )
+        .as_str()
+        .hash(h);
     }
 }
 
@@ -2948,6 +2988,7 @@ fn resolve_current_effort(
     thread: Option<&ThreadRecord>,
     ws: Option<&WorkspaceRecord>,
     allowed: &[&str],
+    model_default: Option<&str>,
 ) -> ReasoningEffortValue {
     let raw = draft
         .and_then(|d| d.reasoning_effort)
@@ -2966,6 +3007,12 @@ fn resolve_current_effort(
         && (allowed.is_empty() || allowed.contains(&val.as_str()))
     {
         return val;
+    }
+
+    if let Some(def) = model_default.and_then(parse_reasoning_effort)
+        && (allowed.is_empty() || allowed.contains(&def.as_str()))
+    {
+        return def;
     }
 
     allowed
@@ -3153,6 +3200,7 @@ mod tests {
                     custom: false,
                     supports_reasoning: true,
                     reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                    default_reasoning_effort: None,
                 },
                 ProviderModelSummary {
                     id: "text-embedding-3".to_string(),
@@ -3161,6 +3209,7 @@ mod tests {
                     custom: false,
                     supports_reasoning: false,
                     reasoning_efforts: vec![],
+                    default_reasoning_effort: None,
                 },
             ],
             ..Default::default()
@@ -3264,6 +3313,7 @@ mod tests {
                 Some(&thread_dynamic),
                 None,
                 &["none", "minimal", "low", "medium", "high", "dynamic"],
+                None,
             ),
             ReasoningEffortValue::Dynamic
         );
@@ -3277,9 +3327,100 @@ mod tests {
                 Some(&thread_max),
                 None,
                 &["none", "low", "medium", "high", "xhigh", "max"],
+                None,
             ),
             ReasoningEffortValue::Max
         );
+    }
+
+    #[test]
+    fn resolve_current_effort_prefers_model_default_over_medium_fallback() {
+        assert_eq!(
+            resolve_current_effort(
+                None,
+                None,
+                None,
+                &["low", "medium", "high", "xhigh"],
+                Some("high"),
+            ),
+            ReasoningEffortValue::High
+        );
+        assert_eq!(
+            resolve_current_effort(
+                None,
+                None,
+                None,
+                &["minimal", "low", "medium", "high"],
+                Some("minimal"),
+            ),
+            ReasoningEffortValue::Minimal
+        );
+        // Stale unsupported effort on a thread snaps to the model's real default.
+        let stale_thread = ThreadRecord {
+            reasoning_effort: Some("dynamic".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_current_effort(
+                None,
+                Some(&stale_thread),
+                None,
+                &["low", "medium", "high", "xhigh"],
+                Some("high"),
+            ),
+            ReasoningEffortValue::High
+        );
+        // Explicit valid draft effort still wins over model default.
+        let draft = ComposerDraft {
+            reasoning_effort: Some(ReasoningEffortValue::Low),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_current_effort(
+                Some(&draft),
+                None,
+                None,
+                &["low", "medium", "high", "xhigh"],
+                Some("high"),
+            ),
+            ReasoningEffortValue::Low
+        );
+        // Unsupported model default falls back to "medium".
+        assert_eq!(
+            resolve_current_effort(
+                None,
+                None,
+                None,
+                &["low", "medium", "high"],
+                Some("dynamic"),
+            ),
+            ReasoningEffortValue::Medium
+        );
+    }
+
+    #[test]
+    fn composer_model_hash_changes_when_provider_catalog_rev_increments() {
+        let model = ResolvedComposerModel {
+            provider_id: "google".into(),
+            provider_name: "Google".into(),
+            model_id: "gemini-4-helium-eap".into(),
+            model_label: "Gemini 4 Helium EAP".into(),
+            supports_reasoning: true,
+            reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+            default_reasoning_effort: Some("high".into()),
+        };
+        let hash_for = |rev: u64, m: &ResolvedComposerModel| {
+            let mut h = DefaultHasher::new();
+            hash_composer_model_state(rev, Some(m), None, None, None, &mut h);
+            h.finish()
+        };
+        let h1 = hash_for(1, &model);
+        let h2 = hash_for(2, &model);
+        assert_ne!(h1, h2);
+
+        let mut probed = model.clone();
+        probed.reasoning_efforts.push("xhigh".into());
+        assert_ne!(hash_for(2, &model), hash_for(2, &probed));
     }
 
     #[test]

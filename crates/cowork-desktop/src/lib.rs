@@ -297,6 +297,7 @@ fn seed_demo_workspace(state: &mut AppState, name: &str, path: &str) {
                         "medium".to_string(),
                         "high".to_string(),
                     ],
+                    default_reasoning_effort: None,
                 },
                 state::ProviderModelSummary {
                     id: "claude-haiku-4-5".to_string(),
@@ -305,6 +306,7 @@ fn seed_demo_workspace(state: &mut AppState, name: &str, path: &str) {
                     custom: false,
                     supports_reasoning: false,
                     reasoning_efforts: Vec::new(),
+                    default_reasoning_effort: None,
                 },
             ],
             ..Default::default()
@@ -320,6 +322,7 @@ fn seed_demo_workspace(state: &mut AppState, name: &str, path: &str) {
                 custom: false,
                 supports_reasoning: false,
                 reasoning_efforts: Vec::new(),
+                default_reasoning_effort: None,
             }],
             ..Default::default()
         },
@@ -631,6 +634,7 @@ fn scene_chat_demo(state: &mut AppState) {
                             "high".to_string(),
                             "max".to_string(),
                         ],
+                        default_reasoning_effort: None,
                     },
                     state::ProviderModelSummary {
                         id: "claude-sonnet-4-5".to_string(),
@@ -644,6 +648,7 @@ fn scene_chat_demo(state: &mut AppState) {
                             "high".to_string(),
                             "max".to_string(),
                         ],
+                        default_reasoning_effort: None,
                     },
                     state::ProviderModelSummary {
                         id: "claude-haiku-4-5".to_string(),
@@ -652,6 +657,7 @@ fn scene_chat_demo(state: &mut AppState) {
                         custom: false,
                         supports_reasoning: false,
                         reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
                     },
                 ],
                 ..Default::default()
@@ -673,6 +679,7 @@ fn scene_chat_demo(state: &mut AppState) {
                             "high".to_string(),
                             "xhigh".to_string(),
                         ],
+                        default_reasoning_effort: None,
                     },
                     state::ProviderModelSummary {
                         id: "gpt-4.1".to_string(),
@@ -681,6 +688,7 @@ fn scene_chat_demo(state: &mut AppState) {
                         custom: false,
                         supports_reasoning: false,
                         reasoning_efforts: Vec::new(),
+                        default_reasoning_effort: None,
                     },
                 ],
                 ..Default::default()
@@ -694,13 +702,9 @@ fn scene_chat_demo(state: &mut AppState) {
                     name: "Gemini 2.5 Pro".to_string(),
                     enabled: true,
                     custom: false,
-                    supports_reasoning: true,
-                    reasoning_efforts: vec![
-                        "low".to_string(),
-                        "medium".to_string(),
-                        "high".to_string(),
-                        "dynamic".to_string(),
-                    ],
+                    supports_reasoning: false,
+                    reasoning_efforts: Vec::new(),
+                    default_reasoning_effort: None,
                 }],
                 ..Default::default()
             },
@@ -719,6 +723,7 @@ fn scene_chat_demo(state: &mut AppState) {
                         "medium".to_string(),
                         "high".to_string(),
                     ],
+                    default_reasoning_effort: None,
                 }],
                 ..Default::default()
             },

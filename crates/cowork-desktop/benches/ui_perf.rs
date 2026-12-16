@@ -534,6 +534,7 @@ fn build_provider_catalog() -> (Vec<ProviderSummary>, Vec<ProviderStatusSummary>
                 } else {
                     Vec::new()
                 },
+                default_reasoning_effort: None,
             })
             .collect();
         catalog.push(ProviderSummary {

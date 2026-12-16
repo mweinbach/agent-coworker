@@ -1,6 +1,6 @@
 import { getSupportedModel, type SupportedModel } from "../models/registry";
 import {
-  GOOGLE_DYNAMIC_REASONING_EFFORT,
+  defaultGoogleThinkingLevelForModel,
   listGoogleReasoningEffortValuesForModel,
 } from "../shared/googleThinking";
 import {
@@ -47,9 +47,14 @@ export function reasoningConfigForProviderModel(
   const supportedModel = getSupportedModel(provider, modelId.trim());
   if (!supportedModel) return null;
   if (supportedModel.provider === "google") {
+    const availableEfforts = [
+      ...new Set(listGoogleReasoningEffortValuesForModel(supportedModel.id)),
+    ];
+    const defaultEffort = defaultGoogleThinkingLevelForModel(supportedModel.id);
+    if (availableEfforts.length === 0 || !defaultEffort) return null;
     return {
-      defaultEffort: GOOGLE_DYNAMIC_REASONING_EFFORT,
-      availableEfforts: [...new Set(listGoogleReasoningEffortValuesForModel(supportedModel.id))],
+      defaultEffort,
+      availableEfforts,
     };
   }
   const openAiConfig = openAiReasoningConfigForSupportedModel(supportedModel);

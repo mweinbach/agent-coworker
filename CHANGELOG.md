@@ -4,16 +4,28 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 1.4.0 - 2026-12-16
+
+Cowork 1.4.0 replaces the Electron client with the native Rust/Rune desktop app, moves Windows sandboxing in-process with MXC, introduces signed `rune-update` self-updates with legacy Electron handoff feeds, and brings major upgrades across previews, MCP, Code Mode, Gemini reasoning support, and desktop polish.
+
+### Highlights
+
 - **Native Rust/Rune desktop app:** Replaced the Electron desktop app with the native Rust/Rune client (`crates/cowork-desktop`), providing native macOS, Windows, and Linux shells, system tray/menus, sidecar lifecycle management, and lower memory/startup overhead without Electron or Chromium runtimes.
 - **Windows MXC sandbox migration:** Replaced the external Windows sandbox helper binaries and UAC setup flow with in-process Microsoft Execution Containers (`mxc-sdk`) on Windows x64 and ARM64.
 - **Signed `rune-update` auto-updater & Electron handoff feeds:** Replaced the hand-written updater with Anomaly's `rune-update` (Ed25519-signed `schema: 1` `latest.json` feed, `.tar.zst` payloads, and `--apply-update` supervisor via `cowork-release`) alongside lightweight legacy Electron → Rune auto-upgrade handoff feeds (`latest-mac.yml`, `latest.yml`, `latest-arm64.yml`, and macOS `-mac.zip` archives) so existing Electron installs upgrade seamlessly to the native Rune app.
 - **Native Office previews & editing:** Added native inline previews and direct editing for `.docx`, `.pptx`, `.xlsx`, and `.csv` workspace documents alongside chat.
 - **Desktop file starters and result cards:** Start a chat from files you choose in a workspace, with suggestions to compare two files or find decisions in meeting notes. A result can now include a comparison, a deliverable you can open, the sources behind it, and a remaining question.
-- **Visual comparisons:** Open a comparison in a dedicated report, filter to differences, and inspect its sources. Agents can render a figure, inspect the resulting image, and embed that same image in a report or between chat paragraphs.
-
+- **Visual comparisons & SVG rendering:** Open a comparison in a dedicated report, filter to differences, and inspect its sources. Agents can render a figure, inspect the resulting image, and embed that same image in a report or between chat paragraphs. The `visualize` tool now safely unwraps HTML-wrapped SVGs, supports bounded local SVG `<filter>` primitives (including drop shadows), and reports clearer SVG schema guidance.
 - **MCP client on the latest protocol (2026-07-28):** Cowork detects each server's protocol era and speaks the modern stateless protocol (per-request metadata, `Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` headers, input-required retries, `subscriptions/listen`) while keeping legacy servers on `initialize`. Long-running tools can run as MCP tasks (tasks extension and 2025-11-25 tasks). Servers can now ask the session's user for input (elicitation, with consent before opening URLs) and list workspace roots. Progress extends call timeouts, abandoned calls are cancelled on the server, images in tool results reach the model natively, and servers' resources and prompts are exposed as tools. Servers can request sampling on the session's model (each request approved by the user), tasks in flight survive a restart of Cowork, servers' own icons appear in MCP settings, and Agent Skills served over MCP can be listed and loaded (with user approval and manifest verification). See `docs/mcp-guide.md#protocol-support`.
-
 - **Code Mode on psychoscript:** `codeMode` now runs on [psychoscript](https://github.com/anomalyco/psychoscript), a confined pure-Rust JavaScript VM, instead of QuickJS (workflows still use QuickJS). Programs call tools directly as `await tools.<name>(input)`; the `codeMode` description lists every callable tool's signature and explains concurrency (`Promise.all` / `Promise.allSettled`) and awaiting, and unknown tool names get a "Did you mean" suggestion. `tools.call` / `tools.search` still work. A program awaiting a promise that can never settle now fails immediately instead of waiting for the timeout. The Rust toolchain is now 1.99.1.
+- **Gemini model discovery & discrete reasoning efforts:** Ranked non-EAP Google models ahead of EAP/`[Confidential]` entries, filtered non-chat variants, avoided 404 model continuation replays, stopped advertising `"dynamic"` for Gemini models in favor of per-model discrete `thinking_level`s and defaults, and added cached background probing of selected unlisted Gemini models.
+- **Desktop chat, activity & animation polish:** Added live mid-turn token usage updates, markdown table wrapping with horizontal scrolling for wide tables, bounded valid `Raw payload` JSON and syntax-highlighted `Code Mode`/`Visualize` previews, deduplicated `Turn error` cards with `Retry` and clickable links, accurate single-header live timers and trace chevrons, improved scroll detachment and jump-to-latest pill behavior, indented sidebar project threads, refreshed composer focus/popovers/model picker, and smoother open/close animations across popovers, disclosures, dialogs, and overlays.
+
+### Changes to know about
+
+- Durable Task mode is deprecated and off by default.
+
+[Full changelog](https://github.com/mweinbach/agent-coworker/compare/v1.3.1...v1.4.0)
 
 ## 1.3.1 - 2026-10-04
 
@@ -1206,55 +1218,55 @@ Cowork 1.3.0 adds reusable agent workflows, live MCP connections, and a refreshe
 ### Added
 
 - **Experimental OpenAI native connectors** — Workspace-scoped ChatGPT apps
-for Codex: discovery and enablement flow, synthetic `codex_apps` MCP
-injection when enabled, JSON-RPC connector controls
-(`cowork/connectors/*`), provider/MCP wiring for the OpenAI Responses
-path, and an optional desktop settings page (behind
-`COWORK_EXPERIMENTAL_OPENAI_NATIVE_CONNECTORS`, with `codex-cli` OAuth
-required). Protocol and generated schema updates in
-`docs/websocket-protocol.md`.
+  for Codex: discovery and enablement flow, synthetic `codex_apps` MCP
+  injection when enabled, JSON-RPC connector controls
+  (`cowork/connectors/*`), provider/MCP wiring for the OpenAI Responses
+  path, and an optional desktop settings page (behind
+  `COWORK_EXPERIMENTAL_OPENAI_NATIVE_CONNECTORS`, with `codex-cli` OAuth
+  required). Protocol and generated schema updates in
+  `docs/websocket-protocol.md`.
 - **Desktop Deep Research workflow and exports** (#88) — Deep Research
-flow in the desktop app with export handling and related IPC wiring.
+  flow in the desktop app with export handling and related IPC wiring.
 - **GPT-5.5 model support** (#89) — Registry and runtime support for GPT-5.5.
 - **Menu bar quick chat** (#87, Jason Cantor) — macOS menu bar and system tray
-entry to Quick Chat, with the tray “utility” window split from the Quick Chat
-popout so each surface keeps its own behavior. Global shortcut for Quick Chat
-is registered only when the menu bar / tray feature is enabled; shortcut and
-related controls live in Desktop feature settings. Popups use transparent
-macOS window chrome so the rounded in-app card owns the corners (no dark frame
-bleed), with narrowed popup sizing and follow-up fixes for popup lifecycle,
-workspace persistence, tray shutdown, and “new chat” from the menu bar.
-Shared shortcut resolution lives in `src/shared/quickChatShortcut.ts` with
-cross-platform tests.
+  entry to Quick Chat, with the tray “utility” window split from the Quick Chat
+  popout so each surface keeps its own behavior. Global shortcut for Quick Chat
+  is registered only when the menu bar / tray feature is enabled; shortcut and
+  related controls live in Desktop feature settings. Popups use transparent
+  macOS window chrome so the rounded in-app card owns the corners (no dark frame
+  bleed), with narrowed popup sizing and follow-up fixes for popup lifecycle,
+  workspace persistence, tray shutdown, and “new chat” from the menu bar.
+  Shared shortcut resolution lives in `src/shared/quickChatShortcut.ts` with
+  cross-platform tests.
 
 ### Changed
 
 - **Canonical JSON-RPC WebSocket** (#92) — JSON-RPC-lite on
-`cowork.jsonrpc.v1` is the only supported live protocol; removed
-`?protocol=` and server-side protocol default override so negotiation
-matches a single wire contract.
+  `cowork.jsonrpc.v1` is the only supported live protocol; removed
+  `?protocol=` and server-side protocol default override so negotiation
+  matches a single wire contract.
 - **Server/runtime structure** (#91) — Split large server runtime modules for
-clearer boundaries and maintenance.
+  clearer boundaries and maintenance.
 - **Developer harness package** (#93) — Split developer-oriented harness
-code into `packages/harness`.
+  code into `packages/harness`.
 - **Cowork config namespace** — Normalized config namespace usage and related
-documentation (companion to harness split).
+  documentation (companion to harness split).
 - **Feature flags UX** — Feature flags are managed from Desktop settings
-with updated tests; replaces the older standalone feature-flags page flow.
+  with updated tests; replaces the older standalone feature-flags page flow.
 - **Task bar / Quick Chat icon** — Workspace-driven icon loading for the
-task bar and quick chat chrome.
+  task bar and quick chat chrome.
 - **Backups opt-in** — Checkpoints/backups are opt-in rather than wired as a
-default core behavior.
+  default core behavior.
 - **A2UI experiment gate** — A2UI is gated behind the experiment flag instead
-of always on.
+  of always on.
 - **Skills refresh** — Refreshes skill metadata without background polling
-(explicit actions, filesystem signals, or pre-turn checks).
+  (explicit actions, filesystem signals, or pre-turn checks).
 - **Efficiency** — Miscellaneous performance and allocation improvements.
 
 ### Fixed
 
 - **Desktop release publishing** — Tag-based desktop releases publish
-correctly in the release workflow.
+  correctly in the release workflow.
 
 ## 0.1.47 - 2026-04-21
 
@@ -1267,93 +1279,93 @@ correctly in the release workflow.
 ### Fixed
 
 - **Windows ARM64 desktop release gating** — Stopped using a silent
-installer execution on x64 GitHub runners as the release blocker for
-ARM64 sidecar validation. The release workflow now verifies the
-unpacked ARM64 desktop bundle directly and still requires the native
-`windows-11-arm` smoke run before publish, avoiding false negatives
-while keeping ARM64 packaged-sidecar coverage in the release lane.
+  installer execution on x64 GitHub runners as the release blocker for
+  ARM64 sidecar validation. The release workflow now verifies the
+  unpacked ARM64 desktop bundle directly and still requires the native
+  `windows-11-arm` smoke run before publish, avoiding false negatives
+  while keeping ARM64 packaged-sidecar coverage in the release lane.
 
 ## 0.1.45 - 2026-04-20
 
 ### Added
 
 - **A2UI (Agent-to-UI) generative UI** — End-to-end support for
-[Google's A2UI v0.9 protocol](https://a2ui.org/specification/v0.9-a2ui/).
-Agents render rich, stateful UI surfaces directly in the main chat view
-(forms, cards, tables, progress, etc.) instead of settling for plain
-markdown.
+  [Google's A2UI v0.9 protocol](https://a2ui.org/specification/v0.9-a2ui/).
+  Agents render rich, stateful UI surfaces directly in the main chat view
+  (forms, cards, tables, progress, etc.) instead of settling for plain
+  markdown.
   - New `a2ui` tool lets the agent emit v0.9 envelopes
-  (`createSurface`, `updateComponents`, `updateDataModel`, `deleteSurface`).
+    (`createSurface`, `updateComponents`, `updateDataModel`, `deleteSurface`).
   - Per-session `A2uiSurfaceManager` folds envelopes into a resolved
-  surface and broadcasts a new `a2ui_surface` `SessionEvent` plus a
-  `uiSurface` `ProjectedItem` through the existing conversation
-  projection. Desktop + mobile render the surface inline in the feed.
+    surface and broadcasts a new `a2ui_surface` `SessionEvent` plus a
+    `uiSurface` `ProjectedItem` through the existing conversation
+    projection. Desktop + mobile render the surface inline in the feed.
   - Client → server action channel: the new
-  `cowork/session/a2ui/action` JSON-RPC method routes button clicks,
-  text-field submits, and checkbox toggles back to the agent as a
-  structured steer (or fresh turn) so the model can update the surface.
+    `cowork/session/a2ui/action` JSON-RPC method routes button clicks,
+    text-field submits, and checkbox toggles back to the agent as a
+    structured steer (or fresh turn) so the model can update the surface.
   - Desktop renderer covers the v0.9 basic catalog — Text, Heading,
-  Paragraph, Column, Row, Stack, Divider, Spacer, Card, List, Button,
-  TextField, TextArea, Checkbox, Select, Link, ProgressBar, Badge,
-  Table, Image — and supports the core client-side Functions subset
-  (`if`, `not`, `eq`, `neq`, `and`, `or`, `concat`, `length`, `join`,
-  `map`, `coalesce`).
+    Paragraph, Column, Row, Stack, Divider, Spacer, Card, List, Button,
+    TextField, TextArea, Checkbox, Select, Link, ProgressBar, Badge,
+    Table, Image — and supports the core client-side Functions subset
+    (`if`, `not`, `eq`, `neq`, `and`, `or`, `concat`, `length`, `join`,
+    `map`, `coalesce`).
   - Expand button pops a surface into a larger modal without leaving
-  the feed.
+    the feed.
   - Mobile (Expo) gains a read-only React Native renderer that keeps
-  parity with the desktop basic catalog.
+    parity with the desktop basic catalog.
   - Enabled by default for all model providers that receive the standard
-  built-in toolbelt. You can still disable it per config layer with
-  `enableA2ui: false` or via `AGENT_ENABLE_A2UI=false`.
+    built-in toolbelt. You can still disable it per config layer with
+    `enableA2ui: false` or via `AGENT_ENABLE_A2UI=false`.
   - Bundled `skills/a2ui/SKILL.md` documents the envelope shape,
-  supported components, Functions subset, and interaction contract for
-  the agent. Full protocol reference in `docs/websocket-protocol.md`
-  and architecture notes in `docs/a2ui.md`.
+    supported components, Functions subset, and interaction contract for
+    the agent. Full protocol reference in `docs/websocket-protocol.md`
+    and architecture notes in `docs/a2ui.md`.
 - **Desktop file preview modal** — In-app preview for workspace files
-accessible from chat markdown links. Supports code files with syntax
-highlighting and Word documents (DOCX) rendered with native page
-chrome, inline (no nested iframe scrollbars), and full opacity on all
-platforms. HTML is sanitized, in-flight reads can be aborted, and
-Office lockfiles are hidden.
+  accessible from chat markdown links. Supports code files with syntax
+  highlighting and Word documents (DOCX) rendered with native page
+  chrome, inline (no nested iframe scrollbars), and full opacity on all
+  platforms. HTML is sanitized, in-flight reads can be aborted, and
+  Office lockfiles are hidden.
 - **Persistent settings shell** — Desktop settings now use a persistent
-shell with shared chrome context, platform-appropriate caption reserves,
-native sidebar resize interaction, and full-width edge-to-edge
-navigation buttons.
+  shell with shared chrome context, platform-appropriate caption reserves,
+  native sidebar resize interaction, and full-width edge-to-edge
+  navigation buttons.
 - **Full desktop browser mode** — Expose a complete desktop browser
-surface with collapsible shell controls anchored to the topbar.
+  surface with collapsible shell controls anchored to the topbar.
 - **Workspace reordering** — Drag-and-drop and keyboard-driven workspace
-reordering in the desktop sidebar.
+  reordering in the desktop sidebar.
 - **Design skill docs** — Bundled `skills/design-taste-frontend/SKILL.md`
-and `skills/high-end-visual-design/SKILL.md` for premium UI/UX
-guidance.
+  and `skills/high-end-visual-design/SKILL.md` for premium UI/UX
+  guidance.
 
 ### Changed
 
 - **Desktop palette** — Retuned to warm olive tones with improved
-settings navigation contrast, visible switch off-state thumbs, and
-proper checkbox checked/unchecked distinction.
+  settings navigation contrast, visible switch off-state thumbs, and
+  proper checkbox checked/unchecked distinction.
 - **Typography** — Bundled IBM Plex Sans and Mono fonts for consistent
-cross-platform rendering.
+  cross-platform rendering.
 - **Fireworks tool schemas** — Relaxed JSON Schema constraints for
-Fireworks tool calling compatibility, with fallback budgeting for
-provider-safe schema variants.
+  Fireworks tool calling compatibility, with fallback budgeting for
+  provider-safe schema variants.
 
 ### Fixed
 
 - **Memory leaks & backpressure** — Fixed critical memory leaks and
-WebSocket backpressure issues; added consolidation endpoints for
-long-running sessions.
+  WebSocket backpressure issues; added consolidation endpoints for
+  long-running sessions.
 - **Desktop chat stalls** — Prevented silent chat stalls before runs
-start and eliminated false-success exits in web desktop mode.
+  start and eliminated false-success exits in web desktop mode.
 - **A2UI review follow-ups** — Preserved surfaces across rejected
-overflow envelopes, enforced envelope byte caps, aligned Google A2UI
-sessions with bounded surface state, and hardened web desktop preview
-server pipes.
+  overflow envelopes, enforced envelope byte caps, aligned Google A2UI
+  sessions with bounded surface state, and hardened web desktop preview
+  server pipes.
 
 ### Docs
 
 - `docs/a2ui.md` — Phase 2/3 architecture, component table, Functions
-subset, and roadmap follow-ups.
+  subset, and roadmap follow-ups.
 
 ## 0.1.44 - 2026-04-15
 

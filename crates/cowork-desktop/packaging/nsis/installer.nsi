@@ -374,12 +374,14 @@ FunctionEnd
   !endif
 !macroend
 
-; Substring helper macro usable in both installer (`StrStr`) and uninstaller (`UnStrStr`) contexts
+; Substring helper macro usable in both installer (`StrStr`) and uninstaller (`UnStrStr`) contexts.
+; Always quote `${NEEDLE}` so a trailing backslash (e.g. `\AppData\Roaming\`, `\\`) does not act
+; as an NSIS line continuation and swallow the following `!else` / `!endif`.
 !macro CallStrStr PREFIX OUT HAYSTACK NEEDLE
   !if "${PREFIX}" == "un."
-    ${UnStrStr} ${OUT} ${HAYSTACK} ${NEEDLE}
+    ${UnStrStr} ${OUT} ${HAYSTACK} `${NEEDLE}`
   !else
-    ${StrStr} ${OUT} ${HAYSTACK} ${NEEDLE}
+    ${StrStr} ${OUT} ${HAYSTACK} `${NEEDLE}`
   !endif
 !macroend
 

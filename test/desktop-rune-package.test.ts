@@ -1651,6 +1651,15 @@ describe("Windows Authenticode signing policy, Ed25519 key CLI checks, and legac
     expect(signedEnvLines).toHaveLength(2);
     expect(workflow).toContain("environment: release");
   });
+
+  test("NSIS CallStrStr macro quotes NEEDLE so trailing backslashes cannot swallow !else/!endif", async () => {
+    const nsi = await fs.readFile(
+      path.join(repoRoot, "crates", "cowork-desktop", "packaging", "nsis", "installer.nsi"),
+      "utf8",
+    );
+    expect(nsi).toContain("${UnStrStr} ${OUT} ${HAYSTACK} `${NEEDLE}`");
+    expect(nsi).toContain("${StrStr} ${OUT} ${HAYSTACK} `${NEEDLE}`");
+  });
 });
 
 test("normalizeSemverVersion strips a leading v and rejects junk", () => {

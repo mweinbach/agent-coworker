@@ -1,4 +1,5 @@
-//! Codex app-server regressions: runtime resolution never searches `PATH`, cancelled/failed turns
+//! Codex app-server regressions: system `codex` CLI resolution (ignoring relative `PATH` entries,
+//! workspace paths, and legacy managed installs), cancelled/failed turns
 //! interrupt then kill the whole app-server process tree, the mutation guard keeps YOLO turns on
 //! approvals, Cowork's writable roots and developer instructions reach the app-server, MCP
 //! elicitations are declined, natively accepted steers are covered by the continuation
@@ -320,37 +321,66 @@ fn ask_tool() -> ToolDefinition {
 }
 
 #[test]
-fn runtime_status_never_falls_back_to_a_codex_binary_on_path() {
+fn runtime_status_discovers_system_codex_and_ignores_workspace_and_legacy_managed_paths() {
     let fx = Fixture::new();
-    let bin = fx.base.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let foreign = bin.join("codex");
-    std::fs::write(&foreign, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ws = fx.workspace();
+    let ws_bin = ws.join("codex");
+    std::fs::write(&ws_bin, "#!/bin/sh\necho 'codex-cli 9.9.9'\n").unwrap();
+    std::fs::set_permissions(&ws_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Absolute, relative and empty PATH segments must all be ignored.
+    let legacy_managed = fx.cowork_home().join("codex-app-server/current/codex");
+    std::fs::create_dir_all(legacy_managed.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_managed, "#!/bin/sh\necho 'codex-cli 0.160.0'\n").unwrap();
+    std::fs::set_permissions(&legacy_managed, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sys_dir = fx.base.join("sys-bin");
+    std::fs::create_dir_all(&sys_dir).unwrap();
+    let sys_codex = sys_dir.join("codex");
+    std::fs::write(&sys_codex, "#!/bin/sh\necho 'codex-cli 0.178.0'\n").unwrap();
+    std::fs::set_permissions(&sys_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Workspace and legacy managed binaries are ignored; the absolute system PATH entry wins.
     let mut env = HashMap::new();
-    env.insert("PATH".into(), format!("{}::.:bin", bin.display()));
-    let status = resolve_codex_app_server_status(&fx.cowork_home(), &env);
-    assert!(!status.available, "{status:?}");
-    assert_eq!(status.source, "missing");
-    assert_eq!(status.command, None);
-    assert!(
-        status.message.contains("has not been downloaded yet"),
-        "{status:?}"
+    env.insert("HOME".into(), fx.base.join("home").to_string_lossy().into());
+    env.insert(
+        "PATH".into(),
+        format!(
+            "{}:{}:.:bin:{}",
+            ws.display(),
+            legacy_managed.parent().unwrap().display(),
+            sys_dir.display()
+        ),
+    );
+    let status =
+        resolve_codex_app_server_status(&fx.cowork_home(), &env, std::slice::from_ref(&ws));
+    assert!(status.available, "{status:?}");
+    assert_eq!(status.source, "system");
+    assert_eq!(status.version.as_deref(), Some("0.178.0"));
+    assert_eq!(
+        status.command.as_deref(),
+        Some(sys_codex.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        status.args,
+        Some(vec![
+            "app-server".to_string(),
+            "--listen".to_string(),
+            "stdio://".to_string(),
+        ])
     );
 
-    // The explicit override still wins.
+    // The explicit override still wins over the system CLI.
     env.insert(
         "COWORK_CODEX_APP_SERVER_BIN".into(),
-        foreign.to_string_lossy().into_owned(),
+        ws_bin.to_string_lossy().into_owned(),
     );
-    let status = resolve_codex_app_server_status(&fx.cowork_home(), &env);
+    let status =
+        resolve_codex_app_server_status(&fx.cowork_home(), &env, std::slice::from_ref(&ws));
     assert!(status.available);
     assert_eq!(status.source, "override");
     assert_eq!(
         status.command.as_deref(),
-        Some(foreign.to_string_lossy().as_ref())
+        Some(ws_bin.to_string_lossy().as_ref())
     );
 }
 

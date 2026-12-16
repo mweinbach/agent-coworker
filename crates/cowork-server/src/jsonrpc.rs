@@ -1054,7 +1054,7 @@ async fn route_ready_request(
         "cowork/provider/codexAppServer/status" => {
             let p: ProviderCodexAppServerStatusParams =
                 parse_params_optional(method, req.params.as_ref())?;
-            runtime.handle_codex_app_server_status(&p)
+            runtime.handle_codex_app_server_status(&p).await
         }
 
         "cowork/provider/codexAppServer/update" => {

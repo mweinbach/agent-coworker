@@ -37,11 +37,12 @@ use cowork_providers::claude_sdk::{
     update_managed_claude_sdk,
 };
 use cowork_providers::codex_app_server::{
-    CodexAppServerClient, CodexNotification, CodexRuntimeInstallOptions,
-    await_codex_chatgpt_login_completion, codex_app_server_override_configured,
-    logout_codex_account, parse_codex_chatgpt_login_challenge, read_openai_native_connectors,
+    CodexAppServerClient, CodexInstallStatus, CodexNotification,
+    await_codex_chatgpt_login_completion, clear_codex_version_cache,
+    codex_app_server_override_configured, logout_codex_account,
+    parse_codex_chatgpt_login_challenge, read_openai_native_connectors,
     resolve_codex_app_server_status, resolve_codex_home, set_openai_native_connector_enabled,
-    start_codex_chatgpt_login, update_managed_codex_app_server,
+    start_codex_chatgpt_login,
 };
 use cowork_providers::oauth::{OAuthMode, PkceOAuthConfig};
 use serde_json::{Map, Value, json};
@@ -652,18 +653,65 @@ impl ServerRuntimeState {
         Ok(response)
     }
 
-    pub fn handle_codex_app_server_status(
+    async fn resolve_codex_status(
+        &self,
+        root_dir: &Path,
+        cwd: &Path,
+    ) -> Result<CodexInstallStatus, JsonRpcLiteError> {
+        let root = root_dir.to_path_buf();
+        let env = self.env.clone();
+        let roots = self.provider_workspace_roots(cwd);
+        tokio::task::spawn_blocking(move || resolve_codex_app_server_status(&root, &env, &roots))
+            .await
+            .map_err(|e| {
+                JsonRpcLiteError::new(
+                    error_codes::INTERNAL_ERROR,
+                    format!("runtime status probe failed: {e}"),
+                )
+            })
+    }
+
+    async fn refresh_or_reject_codex_update(
+        &self,
+        cwd: &Path,
+    ) -> Result<CodexInstallStatus, JsonRpcLiteError> {
+        let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+        let codex_home = resolve_codex_home(&paths.root_dir);
+        self.codex_pool.close_for_home(&codex_home).await;
+        clear_codex_version_cache();
+        let status = self.resolve_codex_status(&paths.root_dir, cwd).await?;
+        if codex_app_server_override_configured(&self.env) {
+            return Ok(status);
+        }
+        let detail = if status.available {
+            format!(
+                "{} Cowork uses the system Codex CLI and does not download or update a managed Codex app-server; update Codex CLI directly using your installer or package manager.",
+                status.message
+            )
+        } else {
+            format!(
+                "Cowork uses the system Codex CLI and does not download a managed Codex app-server. {}",
+                status.message
+            )
+        };
+        Err(JsonRpcLiteError::new(error_codes::INVALID_REQUEST, detail))
+    }
+
+    pub async fn handle_codex_app_server_status(
         &self,
         params: &ProviderCodexAppServerStatusParams,
     ) -> Result<Value, JsonRpcLiteError> {
-        let _cwd = self
+        let cwd = self
             .resolve_workspace_path(
                 params.cwd.as_deref(),
                 "cowork/provider/codexAppServer/status",
             )
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
-        let status = resolve_codex_app_server_status(&paths.root_dir, &self.env);
+        if params.check_latest == Some(true) {
+            clear_codex_version_cache();
+        }
+        let status = self.resolve_codex_status(&paths.root_dir, &cwd).await?;
         Ok(json!({ "status": status }))
     }
 
@@ -671,30 +719,13 @@ impl ServerRuntimeState {
         &self,
         params: &ProviderCodexAppServerUpdateParams,
     ) -> Result<Value, JsonRpcLiteError> {
-        let _cwd = self
+        let cwd = self
             .resolve_workspace_path(
                 params.cwd.as_deref(),
                 "cowork/provider/codexAppServer/update",
             )
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
-        let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
-        let codex_home = resolve_codex_home(&paths.root_dir);
-        // Like TS, release pooled app-servers before replacing their binary (a running `current`
-        // executable cannot be overwritten on Windows); they respawn from the new install.
-        self.codex_pool.close_for_home(&codex_home).await;
-        if codex_app_server_override_configured(&self.env) {
-            // An explicit binary override wins over any managed install, so downloading the
-            // managed runtime would never be used; report the runtime actually in effect.
-            let status = resolve_codex_app_server_status(&paths.root_dir, &self.env);
-            return Ok(json!({ "status": status }));
-        }
-        let status = update_managed_codex_app_server(
-            &paths.root_dir,
-            params.force.unwrap_or(false),
-            &CodexRuntimeInstallOptions::from_env(&self.env),
-        )
-        .await
-        .map_err(|m| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, m))?;
+        let status = self.refresh_or_reject_codex_update(&cwd).await?;
         Ok(json!({ "status": status }))
     }
 
@@ -718,10 +749,13 @@ impl ServerRuntimeState {
         }
         let status = match provider {
             ProviderName::CodexCli => {
-                serde_json::to_value(resolve_codex_app_server_status(&paths.root_dir, &self.env))
-                    .map_err(|e| {
-                        JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
-                    })?
+                if params.check_latest == Some(true) {
+                    clear_codex_version_cache();
+                }
+                let st = self.resolve_codex_status(&paths.root_dir, &cwd).await?;
+                serde_json::to_value(st).map_err(|e| {
+                    JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
+                })?
             }
             ProviderName::ClaudeSdk => {
                 serde_json::to_value(resolve_claude_sdk_status(&paths.root_dir, &self.env))
@@ -776,19 +810,7 @@ impl ServerRuntimeState {
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
         let status = match provider {
             ProviderName::CodexCli => {
-                let codex_home = resolve_codex_home(&paths.root_dir);
-                self.codex_pool.close_for_home(&codex_home).await;
-                let st = if codex_app_server_override_configured(&self.env) {
-                    resolve_codex_app_server_status(&paths.root_dir, &self.env)
-                } else {
-                    update_managed_codex_app_server(
-                        &paths.root_dir,
-                        force,
-                        &CodexRuntimeInstallOptions::from_env(&self.env),
-                    )
-                    .await
-                    .map_err(|m| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, m))?
-                };
+                let st = self.refresh_or_reject_codex_update(&cwd).await?;
                 serde_json::to_value(st).map_err(|e| {
                     JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
                 })?
@@ -825,14 +847,17 @@ impl ServerRuntimeState {
                         )
                     })?
                 } else {
-                    update_managed_antigravity_acp(
+                    let updated = update_managed_antigravity_acp(
                         &paths.root_dir,
                         &self.env,
                         force,
                         &AntigravityAcpInstallOptions::from_env(&self.env),
                     )
                     .await
-                    .map_err(|m| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, m))?
+                    .map_err(|m| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, m))?;
+                    let _ = clear_model_discovery_cache(&paths, provider);
+                    self.invalidate_prompt_provider_catalog_cache();
+                    updated
                 };
                 serde_json::to_value(st).map_err(|e| {
                     JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
@@ -1598,6 +1623,9 @@ impl ServerRuntimeState {
         )
         .await
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+        if provider == ProviderName::AntigravityAcp {
+            let _ = clear_model_discovery_cache(&paths, provider);
+        }
         self.invalidate_prompt_provider_catalog_cache();
 
         Ok(json!({
@@ -1993,7 +2021,7 @@ impl ServerRuntimeState {
 
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
         let codex_home = resolve_codex_home(&paths.root_dir);
-        let status = resolve_codex_app_server_status(&paths.root_dir, &self.env);
+        let status = self.resolve_codex_status(&paths.root_dir, &cwd).await?;
         let event = if status.available {
             let client = self
                 .codex_pool

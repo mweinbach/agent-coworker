@@ -672,7 +672,12 @@ impl ModelRegistry {
             }
             m.provider_options_defaults =
                 self.unbundled_provider_option_defaults(provider, &cached.id, Some(&cached));
-            if uses_generic_discovery_cache(provider) || provider == ProviderName::CodexCli {
+            if uses_generic_discovery_cache(provider)
+                || matches!(
+                    provider,
+                    ProviderName::CodexCli | ProviderName::AntigravityAcp
+                )
+            {
                 if !cached.display_name.trim().is_empty() {
                     m.display_name = cached.display_name.clone();
                 }
@@ -728,7 +733,8 @@ impl ModelRegistry {
         if let Some(model) = self.get(provider, model_id) {
             return model.provider_options_defaults.clone();
         }
-        let discovered = uses_generic_discovery_cache(provider)
+        let discovered = (uses_generic_discovery_cache(provider)
+            || provider == ProviderName::AntigravityAcp)
             .then(|| find_discovered_model_sync(paths, provider, model_id))
             .flatten();
         self.unbundled_provider_option_defaults(provider, model_id, discovered.as_ref())
@@ -744,7 +750,9 @@ impl ModelRegistry {
         discovered: Option<&CachedModelDiscoveryModel>,
     ) -> Map<String, Value> {
         let fallback = self.default_for(provider).provider_options_defaults;
-        match discovered.filter(|_| uses_generic_discovery_cache(provider)) {
+        match discovered.filter(|_| {
+            uses_generic_discovery_cache(provider) || provider == ProviderName::AntigravityAcp
+        }) {
             Some(cached) => discovered_provider_option_defaults(provider, cached, &fallback),
             None => {
                 placeholder_provider_option_defaults(provider, model_id.trim(), &fallback, None)
@@ -769,6 +777,7 @@ pub fn reconcile_reasoning_provider_options(
     let gated_keys: &[&str] = match provider {
         ProviderName::Openai => &["reasoningEffort", "reasoningSummary", "textVerbosity"],
         ProviderName::CodexCli => &["reasoningEffort", "reasoningSummary"],
+        ProviderName::AntigravityAcp => &["reasoningEffort"],
         ProviderName::Google => &["thinkingConfig"],
         ProviderName::Anthropic => &["thinking", "effort"],
         _ => &[],
@@ -1611,5 +1620,78 @@ mod tests {
         let kept_section = kept["codex-cli"].as_object().unwrap();
         assert_eq!(kept_section["reasoningEffort"], serde_json::json!("high"));
         assert!(!kept_section.contains_key("reasoningSummary"));
+    }
+
+    #[test]
+    fn antigravity_discovered_model_preserves_display_name_and_reasoning_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let env = HashMap::from([("HOME".into(), home.display().to_string())]);
+        let paths = get_ai_coworker_paths(Some(&home), &env);
+        let mut cobalt_entry = discovered(
+            "agy-cobalt",
+            efforts(Some("high"), &["low", "medium", "high", "xhigh"]),
+        );
+        cobalt_entry.display_name = "Gemini Cobalt".into();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(crate::stores::write_model_discovery_cache(
+            &paths,
+            ProviderName::AntigravityAcp,
+            crate::stores::ModelDiscoveryResult {
+                provider: ProviderName::AntigravityAcp,
+                source: crate::stores::ModelDiscoverySource::AppServer,
+                models: vec![
+                    cobalt_entry,
+                    discovered("gemini-pro-orchestrator-neon", None),
+                ],
+                updated_at: None,
+                expires_at: None,
+                message: None,
+            },
+            None,
+            None,
+        ))
+        .unwrap();
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap();
+        let registry = ModelRegistry::load_from_builtin_dir(repo_root);
+        let cobalt = registry.resolve_model_for_config(
+            ProviderName::AntigravityAcp,
+            Some("agy-cobalt"),
+            &home,
+            &env,
+        );
+        assert_eq!(cobalt.id, "agy-cobalt");
+        assert_eq!(cobalt.display_name, "Gemini Cobalt");
+        assert_eq!(
+            cobalt.supported_reasoning_efforts.as_deref(),
+            Some(
+                &[
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                    "xhigh".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(
+            cobalt.provider_options_defaults.get("reasoningEffort"),
+            Some(&serde_json::json!("high"))
+        );
+
+        let orchestrator = registry.resolve_model_for_config(
+            ProviderName::AntigravityAcp,
+            Some("gemini-pro-orchestrator-neon"),
+            &home,
+            &env,
+        );
+        assert!(
+            !orchestrator
+                .provider_options_defaults
+                .contains_key("reasoningEffort")
+        );
     }
 }

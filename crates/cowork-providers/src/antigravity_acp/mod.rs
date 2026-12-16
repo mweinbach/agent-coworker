@@ -3,15 +3,18 @@
 
 pub mod installer;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use cowork_config::{cowork_home, env_map_from_process};
+use cowork_config::models::{OPENAI_REASONING_EFFORT_VALUES, is_openai_reasoning_effort};
+use cowork_config::{
+    CachedModelDiscoveryModel, CachedModelReasoning, cowork_home, env_map_from_process,
+};
 use cowork_inference::{
     CanonicalMessage, ContentBlock, ContinuationFingerprintInput, MediaKind, MediaSource,
     MessageRole, ProviderContinuationState, ProviderOpaqueMeta, ProviderTransportError,
@@ -45,11 +48,11 @@ use crate::transport::{
 };
 
 pub use installer::{
-    ANTIGRAVITY_MIN_ACP_VERSION, ANTIGRAVITY_PINNED_VERSION, AntigravityAcpInstallOptions,
-    AntigravityProxyAuth, AntigravityRuntimeMode, antigravity_acp_override_configured,
-    antigravity_adc_requested, antigravity_runtime_mode, build_antigravity_acp_spawn_env,
-    discover_system_antigravity_acp, install_antigravity_acp, prepare_antigravity_gemini_dir,
-    resolve_antigravity_acp_home, resolve_antigravity_acp_release, resolve_antigravity_acp_status,
+    ANTIGRAVITY_MIN_ACP_VERSION, AntigravityAcpInstallOptions, AntigravityProxyAuth,
+    AntigravityRuntimeMode, antigravity_acp_override_configured, antigravity_adc_requested,
+    antigravity_runtime_mode, build_antigravity_acp_spawn_env, discover_system_antigravity_acp,
+    install_antigravity_acp, prepare_antigravity_gemini_dir, resolve_antigravity_acp_home,
+    resolve_antigravity_acp_release, resolve_antigravity_acp_status,
     resolve_antigravity_gemini_dir, update_managed_antigravity_acp, version_is_older,
 };
 
@@ -159,9 +162,8 @@ pub(crate) async fn ensure_antigravity_acp_runtime_command(
     if status.available {
         let installed = status.version.clone().unwrap_or_default();
         let mut target = status.pinned_version.clone();
-        // Resolve the target release when it is unknown or differs from the install. The official
-        // source answers from the release pinned in this build; a custom manifest is re-read once
-        // its cached copy ages out so a long-lived install still tracks it.
+        // Refresh the release manifest when the latest version is unknown, differs from the
+        // install, or the cached copy has aged out so a long-lived managed install tracks latest.
         if !installer::antigravity_version_pinned(env)
             && (target.is_none()
                 || status.pin_matches_current == Some(false)
@@ -868,9 +870,41 @@ fn acp_config_option<'a>(options: &'a [Value], category: &str) -> Option<&'a Val
         })
 }
 
-/// Selectable values of a `select` config option (flat or grouped).
-fn acp_config_option_values(option: &Value) -> Vec<String> {
-    let mut values = Vec::new();
+#[derive(Debug, Clone)]
+struct AcpSelectOption {
+    value: String,
+    name: String,
+    description: Option<String>,
+}
+
+/// Selectable entries of a `select` config option (flat or grouped), preserving order.
+fn acp_config_option_entries(option: &Value) -> Vec<AcpSelectOption> {
+    let parse_entry = |entry: &Value| -> Option<AcpSelectOption> {
+        let value = entry
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())?
+            .to_owned();
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(ToOwned::to_owned);
+        Some(AcpSelectOption {
+            value,
+            name,
+            description,
+        })
+    };
+    let mut out = Vec::new();
     for entry in option
         .get("options")
         .and_then(Value::as_array)
@@ -878,17 +912,503 @@ fn acp_config_option_values(option: &Value) -> Vec<String> {
         .flatten()
     {
         if let Some(group) = entry.get("options").and_then(Value::as_array) {
-            values.extend(
-                group
-                    .iter()
-                    .filter_map(|o| o.get("value").and_then(Value::as_str))
-                    .map(ToOwned::to_owned),
-            );
-        } else if let Some(value) = entry.get("value").and_then(Value::as_str) {
-            values.push(value.to_owned());
+            out.extend(group.iter().filter_map(parse_entry));
+        } else if let Some(parsed) = parse_entry(entry) {
+            out.push(parsed);
         }
     }
-    values
+    out
+}
+
+/// Selectable values of a `select` config option (flat or grouped).
+fn acp_config_option_values(option: &Value) -> Vec<String> {
+    acp_config_option_entries(option)
+        .into_iter()
+        .map(|entry| entry.value)
+        .collect()
+}
+
+fn acp_available_model_entries(session: &Value) -> Vec<AcpSelectOption> {
+    let mut out = Vec::new();
+    for pointer in ["/models/availableModels", "/availableModels"] {
+        if let Some(entries) = session.pointer(pointer).and_then(Value::as_array) {
+            for entry in entries {
+                let Some(value) = entry
+                    .get("modelId")
+                    .or_else(|| entry.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let name = entry
+                    .get("name")
+                    .or_else(|| entry.get("displayName"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned();
+                let description = entry
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(ToOwned::to_owned);
+                out.push(AcpSelectOption {
+                    value: value.to_owned(),
+                    name,
+                    description,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn acp_effort_suffix(model_id: &str, base_id: &str) -> Option<String> {
+    let suffix = model_id
+        .strip_prefix(base_id)?
+        .strip_prefix('-')?
+        .trim()
+        .to_ascii_lowercase();
+    is_openai_reasoning_effort(&suffix).then_some(suffix)
+}
+
+fn normalize_acp_efforts(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut set = HashSet::new();
+    for item in raw {
+        let lower = item.trim().to_ascii_lowercase();
+        if is_openai_reasoning_effort(&lower) {
+            set.insert(lower);
+        }
+    }
+    OPENAI_REASONING_EFFORT_VALUES
+        .iter()
+        .filter(|effort| set.contains(**effort))
+        .map(|effort| (*effort).to_owned())
+        .collect()
+}
+
+fn acp_reasoning_for(
+    efforts: Vec<String>,
+    active_thought: Option<&str>,
+    current_model_id: Option<&str>,
+    base_id: &str,
+) -> Option<CachedModelReasoning> {
+    if efforts.is_empty() {
+        return None;
+    }
+    let from_current_id = current_model_id.and_then(|cm| acp_effort_suffix(cm, base_id));
+    let default_effort = active_thought
+        .filter(|e| efforts.iter().any(|a| a == e))
+        .map(ToOwned::to_owned)
+        .or_else(|| from_current_id.filter(|e| efforts.contains(e)))
+        .or_else(|| efforts.iter().find(|e| e.as_str() == "high").cloned())
+        .or_else(|| efforts.iter().find(|e| e.as_str() == "medium").cloned())
+        .or_else(|| efforts.first().cloned());
+    Some(CachedModelReasoning {
+        default_effort,
+        available_efforts: Some(efforts),
+    })
+}
+
+fn acp_discovery_runtime_options() -> Option<Map<String, Value>> {
+    Some(Map::from_iter([(
+        "source".to_owned(),
+        Value::String("antigravity-acp".to_owned()),
+    )]))
+}
+
+/// Extracts the model catalog advertised by an ACP `initialize` + `session/new` handshake.
+/// Prefers ACP `configOptions` (`category: "model"`) so each base model appears once alongside its
+/// `thought_level` reasoning ladder (inferred per model from `models.availableModels` effort
+/// suffixes plus the active `thought_level` option), falling back to `models.availableModels`.
+fn acp_discovered_models(init_res: &Value, session_info: &Value) -> Vec<CachedModelDiscoveryModel> {
+    let supports_image_input = init_res
+        .pointer("/agentCapabilities/promptCapabilities/image")
+        .and_then(Value::as_bool);
+    let available_models = acp_available_model_entries(session_info);
+    let current_model_id = session_info
+        .pointer("/models/currentModelId")
+        .or_else(|| session_info.get("currentModelId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let config_options = acp_config_options(session_info).unwrap_or_default();
+    let model_option = acp_config_option(&config_options, "model");
+    let thought_option = acp_config_option(&config_options, "thought_level");
+    let current_thought = thought_option
+        .and_then(|o| o.get("currentValue"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_openai_reasoning_effort(s));
+    let mut current_thought_efforts = thought_option
+        .map(acp_config_option_values)
+        .unwrap_or_default();
+    if let Some(ref ct) = current_thought {
+        current_thought_efforts.push(ct.clone());
+    }
+    let current_thought_efforts = normalize_acp_efforts(current_thought_efforts);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(option) = model_option {
+        let model_entries = acp_config_option_entries(option);
+        if !model_entries.is_empty() {
+            let current_model = option
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            for entry in model_entries {
+                if !seen.insert(entry.value.clone()) {
+                    continue;
+                }
+                let is_active = current_model == Some(entry.value.as_str());
+                let is_default = current_model.map_or_else(
+                    || {
+                        current_model_id.is_some_and(|cm| {
+                            cm == entry.value || acp_effort_suffix(cm, &entry.value).is_some()
+                        })
+                    },
+                    |cm| cm == entry.value,
+                );
+                let mut raw_efforts: Vec<String> = available_models
+                    .iter()
+                    .filter_map(|m| acp_effort_suffix(&m.value, &entry.value))
+                    .collect();
+                if is_active {
+                    raw_efforts.extend(current_thought_efforts.iter().cloned());
+                }
+                let efforts = normalize_acp_efforts(raw_efforts);
+                let reasoning = acp_reasoning_for(
+                    efforts,
+                    is_active.then_some(current_thought.as_deref()).flatten(),
+                    current_model_id,
+                    &entry.value,
+                );
+                let display_name = if entry.name.is_empty() {
+                    entry.value.clone()
+                } else {
+                    entry.name
+                };
+                out.push(CachedModelDiscoveryModel {
+                    id: entry.value,
+                    model: None,
+                    display_name,
+                    description: entry.description,
+                    knowledge_cutoff: None,
+                    supports_image_input,
+                    is_default: is_default.then_some(true),
+                    reasoning,
+                    runtime_options: acp_discovery_runtime_options(),
+                    runtime_overrides: None,
+                });
+            }
+            return out;
+        }
+    }
+
+    for entry in available_models {
+        if !seen.insert(entry.value.clone()) {
+            continue;
+        }
+        let is_default = current_model_id == Some(entry.value.as_str());
+        let reasoning = if is_default {
+            acp_reasoning_for(
+                current_thought_efforts.clone(),
+                current_thought.as_deref(),
+                current_model_id,
+                &entry.value,
+            )
+        } else {
+            None
+        };
+        let display_name = if entry.name.is_empty() {
+            entry.value.clone()
+        } else {
+            entry.name
+        };
+        out.push(CachedModelDiscoveryModel {
+            id: entry.value,
+            model: None,
+            display_name,
+            description: entry.description,
+            knowledge_cutoff: None,
+            supports_image_input,
+            is_default: is_default.then_some(true),
+            reasoning,
+            runtime_options: acp_discovery_runtime_options(),
+            runtime_overrides: None,
+        });
+    }
+    out
+}
+
+fn prepare_acp_launch_args(
+    args: &mut Vec<String>,
+    cowork_home_dir: &Path,
+    client_login: bool,
+    api_key_present: bool,
+    has_mcp_bridge: bool,
+) -> Result<(), String> {
+    if !args.iter().any(|a| a == "acp") {
+        args.push("acp".to_owned());
+    }
+    if !args.iter().any(|a| a == "--disable-telemetry") {
+        args.push("--disable-telemetry".to_owned());
+    }
+    if client_login {
+        // Let the official ACP process handle its own login. Never change settings
+        // in the user's profile or load its customizations into a Cowork session.
+        if !args
+            .iter()
+            .any(|a| a.starts_with("--include-default-customizations"))
+        {
+            args.push("--include-default-customizations=false".to_owned());
+        }
+    } else if !args
+        .iter()
+        .any(|a| a == "--gemini-dir" || a == "--gemini_dir")
+    {
+        let gemini_dir = prepare_antigravity_gemini_dir(cowork_home_dir, api_key_present)?;
+        args.push("--gemini-dir".to_owned());
+        args.push(gemini_dir.to_string_lossy().into_owned());
+    }
+    if has_mcp_bridge && !args.iter().any(|a| a == "--process-per-session") {
+        // ACP requires this flag for HTTP MCP servers configured by the client.
+        args.push("--process-per-session".to_owned());
+    }
+    Ok(())
+}
+
+/// Queries an installed `agy` runtime over ACP (`initialize` + `session/new`, then best-effort
+/// `session/close`) for its currently advertised models and reasoning levels. Never prompts a
+/// model, downloads a runtime, or exposes a real Gemini API key to the child process.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_antigravity_acp_models(
+    cowork_home_dir: &Path,
+    command: &str,
+    base_args: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    api_key: Option<&str>,
+    base_url: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<CachedModelDiscoveryModel>, String> {
+    let api_key_trimmed = api_key.map(str::trim).filter(|s| !s.is_empty());
+    let client_login = api_key_trimmed.is_none() && !antigravity_adc_requested(env);
+    let mut args = base_args.to_vec();
+    prepare_acp_launch_args(
+        &mut args,
+        cowork_home_dir,
+        client_login,
+        api_key_trimmed.is_some(),
+        false,
+    )?;
+
+    let credential_proxy = if let Some(secret) = api_key_trimmed {
+        let upstream = base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_GEMINI_API_BASE_URL);
+        Some(
+            CredentialBrokerProxy::start(upstream, UpstreamAuth::GeminiApiKey(secret.to_owned()))
+                .await?,
+        )
+    } else {
+        None
+    };
+    let proxy_auth = credential_proxy.as_ref().map(|proxy| AntigravityProxyAuth {
+        base_url: proxy.base_url().to_owned(),
+        proxy_token: proxy.proxy_token().to_owned(),
+    });
+    let spawn_env = build_antigravity_acp_spawn_env(cowork_home_dir, env, proxy_auth.as_ref());
+    let mut child =
+        spawn_managed_stdio_process(command, &args, cwd, &spawn_env, "Antigravity ACP")?;
+
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to capture Antigravity ACP stdin".to_owned())?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture Antigravity ACP stdout".to_owned())?;
+    let child_stderr = child.stderr.take();
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+    let mut stderr_task = child_stderr.map(|stderr| {
+        let tail = Arc::clone(&stderr_tail);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                push_stderr_tail(&mut tail.lock(), line);
+            }
+        })
+    });
+
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let deadline = Instant::now() + timeout;
+    let outcome = async {
+        let mut lines = BufReader::new(child_stdout).lines();
+
+        #[allow(clippy::too_many_arguments)]
+        async fn rpc_call(
+            stdin: &mut tokio::process::ChildStdin,
+            lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+            stderr_task: &mut Option<tokio::task::JoinHandle<()>>,
+            stderr_tail: &Arc<Mutex<VecDeque<String>>>,
+            id: u64,
+            method: &str,
+            params: Value,
+            wait: Duration,
+        ) -> Result<Value, String> {
+            let mut payload = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            })
+            .to_string();
+            payload.push('\n');
+            stdin
+                .write_all(payload.as_bytes())
+                .await
+                .map_err(|_| format!("Antigravity ACP stdin closed before {method}"))?;
+            let _ = stdin.flush().await;
+
+            let result = tokio::time::timeout(wait, async {
+                loop {
+                    let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? else {
+                        if let Some(task) = stderr_task.take() {
+                            let _ = tokio::time::timeout(STDERR_DRAIN_GRACE, task).await;
+                        }
+                        return Err(format_acp_unexpected_eof_error(&stderr_tail.lock()));
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let Some(obj) = msg.as_object() else {
+                        continue;
+                    };
+                    if let (Some(req_id), Some(req_method)) = (obj.get("id"), obj.get("method")) {
+                        // Never grant permissions or run client methods during model discovery.
+                        let mut reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": format!(
+                                    "Unsupported ACP client method during model discovery: {}",
+                                    req_method.as_str().unwrap_or("")
+                                ),
+                            }
+                        })
+                        .to_string();
+                        reply.push('\n');
+                        let _ = stdin.write_all(reply.as_bytes()).await;
+                        let _ = stdin.flush().await;
+                        continue;
+                    }
+                    if obj.get("id").and_then(Value::as_u64) == Some(id) {
+                        if let Some(err) = obj.get("error") {
+                            let msg = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Antigravity ACP RPC error");
+                            return Err(
+                                map_acp_auth_error(ProviderTransportError::protocol(msg)).message
+                            );
+                        }
+                        return Ok(obj.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
+            })
+            .await;
+
+            match result {
+                Ok(inner) => inner,
+                Err(_) => Err(format!("Antigravity ACP request '{method}' timed out.")),
+            }
+        }
+
+        let remaining = || {
+            deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_default()
+        };
+        let init_res = rpc_call(
+            &mut child_stdin,
+            &mut lines,
+            &mut stderr_task,
+            &stderr_tail,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientInfo": {
+                    "name": "agent-coworker",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "clientCapabilities": {},
+            }),
+            remaining(),
+        )
+        .await?;
+
+        let session_info = rpc_call(
+            &mut child_stdin,
+            &mut lines,
+            &mut stderr_task,
+            &stderr_tail,
+            2,
+            "session/new",
+            json!({ "cwd": cwd_str, "mcpServers": [] }),
+            remaining(),
+        )
+        .await?;
+
+        let supports_close = init_res
+            .pointer("/agentCapabilities/sessionCapabilities/close")
+            .or_else(|| init_res.pointer("/agentCapabilities/session_capabilities/close"))
+            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+        if supports_close
+            && let Some(session_id) = session_info.get("sessionId").and_then(Value::as_str)
+        {
+            let close_wait = remaining().min(Duration::from_secs(2));
+            if !close_wait.is_zero() {
+                let _ = rpc_call(
+                    &mut child_stdin,
+                    &mut lines,
+                    &mut stderr_task,
+                    &stderr_tail,
+                    3,
+                    "session/close",
+                    json!({ "sessionId": session_id }),
+                    close_wait,
+                )
+                .await;
+            }
+        }
+
+        Ok(acp_discovered_models(&init_res, &session_info))
+    }
+    .await;
+
+    drop(child_stdin);
+    kill_managed_process_tree(child).await;
+    if let Some(task) = stderr_task {
+        task.abort();
+    }
+    drop(credential_proxy);
+    outcome
 }
 
 /// Maps an ACP `PromptResponse.stopReason` to the canonical stop reason.
@@ -1185,29 +1705,14 @@ impl ProviderTransport for AntigravityAcpTransport {
         };
         let mcp_lookup = mcp_bridge.as_ref().map(HarnessMcpBridge::lookup);
 
-        if !args.iter().any(|a| a == "acp") {
-            args.push("acp".to_owned());
-        }
-        if !args.iter().any(|a| a == "--disable-telemetry") {
-            args.push("--disable-telemetry".to_owned());
-        }
-        if client_login {
-            // Let the official ACP process handle its own login. Never change settings
-            // in the user's profile or load its customizations into a Cowork turn.
-            args.push("--include-default-customizations=false".to_owned());
-        } else if !args
-            .iter()
-            .any(|a| a == "--gemini-dir" || a == "--gemini_dir")
-        {
-            let gemini_dir = prepare_antigravity_gemini_dir(&cw_home, api_key_present)
-                .map_err(ProviderTransportError::protocol)?;
-            args.push("--gemini-dir".to_owned());
-            args.push(gemini_dir.to_string_lossy().into_owned());
-        }
-        if mcp_bridge.is_some() && !args.iter().any(|a| a == "--process-per-session") {
-            // ACP requires this flag for HTTP MCP servers configured by the client.
-            args.push("--process-per-session".to_owned());
-        }
+        prepare_acp_launch_args(
+            &mut args,
+            &cw_home,
+            client_login,
+            api_key_present,
+            mcp_bridge.is_some(),
+        )
+        .map_err(ProviderTransportError::protocol)?;
 
         let credential_proxy = if let Some(secret) = request
             .api_key
@@ -2444,5 +2949,116 @@ mod tests {
         let fp_on = antigravity_fingerprint(&req, &[], &req.messages[..2], false);
         let fp_disabled = antigravity_fingerprint(&req, &[], &req.messages[..2], true);
         assert_ne!(fp_on, fp_disabled);
+    }
+
+    #[test]
+    fn acp_discovered_models_prefers_config_options_and_maps_efforts() {
+        let init = json!({
+            "agentCapabilities": {
+                "promptCapabilities": { "image": true }
+            }
+        });
+        let session = json!({
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)" },
+                    { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
+                    { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                    { "modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" },
+                    { "modelId": "claude-opus-5-5-low", "name": "Claude Opus 5.5 (Low)" },
+                    { "modelId": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 (Medium)" },
+                    { "modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)" }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon (gemini-4-neon)" },
+                        { "value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)", "description": "Multi-step" },
+                        {
+                            "name": "Partner",
+                            "options": [
+                                { "value": "claude-opus-5-5", "name": "Claude Opus 5.5" },
+                                { "value": "gemini-4-neon", "name": "Duplicate ignored" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low" },
+                        { "value": "medium" },
+                        { "value": "high" },
+                        { "value": "xhigh" }
+                    ]
+                }
+            ]
+        });
+
+        let models = acp_discovered_models(&init, &session);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "gemini-4-neon",
+                "gemini-pro-orchestrator-neon",
+                "claude-opus-5-5"
+            ]
+        );
+        assert_eq!(models[0].display_name, "Gemini 4 Neon (gemini-4-neon)");
+        assert_eq!(models[0].is_default, Some(true));
+        assert_eq!(models[0].supports_image_input, Some(true));
+        assert_eq!(
+            models[0].reasoning,
+            Some(CachedModelReasoning {
+                default_effort: Some("high".into()),
+                available_efforts: Some(vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into()
+                ]),
+            })
+        );
+        assert_eq!(models[1].is_default, None);
+        assert_eq!(models[1].description.as_deref(), Some("Multi-step"));
+        assert_eq!(models[1].reasoning, None);
+        assert_eq!(
+            models[2].reasoning,
+            Some(CachedModelReasoning {
+                default_effort: Some("high".into()),
+                available_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            })
+        );
+    }
+
+    #[test]
+    fn acp_discovered_models_falls_back_to_available_models_without_config_options() {
+        let init = json!({});
+        let session = json!({
+            "models": {
+                "currentModelId": "agy-cobalt",
+                "availableModels": [
+                    { "modelId": "agy-cobalt", "name": "Gemini Cobalt" },
+                    { "modelId": "agy-helium", "name": "" }
+                ]
+            }
+        });
+        let models = acp_discovered_models(&init, &session);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "agy-cobalt");
+        assert_eq!(models[0].display_name, "Gemini Cobalt");
+        assert_eq!(models[0].is_default, Some(true));
+        assert_eq!(models[0].supports_image_input, None);
+        assert_eq!(models[1].id, "agy-helium");
+        assert_eq!(models[1].display_name, "agy-helium");
+        assert_eq!(models[1].is_default, None);
     }
 }

@@ -7836,15 +7836,15 @@ impl AppState {
                     }
                     CreationRepairAction::InstallCodexRuntime => {
                         if let Some(ws) = ws_id {
-                            let params = ProviderCodexAppServerUpdateParams {
+                            let params = ProviderCodexAppServerStatusParams {
                                 cwd,
-                                force: Some(false),
+                                check_latest: Some(true),
                             };
                             let _ = self.send_ws_typed(
                                 &ws,
-                                "cowork/provider/codexAppServer/update",
+                                "cowork/provider/codexAppServer/status",
                                 &params,
-                                false,
+                                true,
                             );
                         }
                     }
@@ -14844,11 +14844,30 @@ impl AppState {
                         .get("status")
                         .cloned()
                         .unwrap_or_else(|| payload.clone());
+                    let prev_version = self
+                        .provider_runtime_status_by_id
+                        .get(provider_id)
+                        .and_then(|v| v.get("version"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let new_version = status_val
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                     if provider_id == "codex-cli" {
                         self.codex_app_server_status = Some(payload.clone());
                     }
                     self.provider_runtime_status_by_id
                         .insert(provider_id.to_string(), status_val);
+                    let should_refresh_catalog = method == "cowork/provider/runtime/update"
+                        || (matches!(provider_id, "antigravity-acp" | "codex-cli")
+                            && prev_version.is_some()
+                            && prev_version != new_version);
+                    if should_refresh_catalog {
+                        self.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
+                            workspace_id: workspace_id.to_string(),
+                        }));
+                    }
                 }
             }
             "cowork/provider/lmstudio/local/status" => {

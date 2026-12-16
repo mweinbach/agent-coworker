@@ -181,7 +181,7 @@ usage state, runs local skill-file edits, and can restore skill backups.
 Routes that start a local process or run a model job also require `turns`:
 `cowork/skills/improvement/run`, `cowork/skills/improvement/restore`,
 `cowork/provider/lmstudio/local/start` (starts the local LM Studio server),
-`cowork/provider/codexAppServer/update` (replaces the managed Codex app-server binary), and
+`cowork/provider/codexAppServer/update` (closes pooled Codex app-server processes and re-checks the system CLI or override; rejects managed downloads), and
 `cowork/provider/runtime/update` (installs/replaces a Cowork-managed provider runtime binary) require
 `workspaceSettings` and `turns`; `cowork/memory/advanced/generate` and
 `cowork/memory/advanced/folder/generate` (which also read the source thread's conversation)
@@ -1107,6 +1107,7 @@ The remainder of this document describes the JSON-RPC method and notification pa
 Changes in `7.51`:
 
 - `cowork/workspace/office/open` and `cowork/workspace/office/save` add versioned DOCX and PPTX editing and non-overwriting Save As.
+- `antigravity-acp` follows the latest release from the official update manifest (no repo-pinned release version), restricting official downloads to HTTPS on Google's release hosts and SHA-512 verifying archives before extraction. `cowork/provider/catalog/read` with `refresh: true` (or an expired 24-hour cache) also queries the installed `agy` runtime over ACP for its current models, reasoning levels, and image-input capability.
 
 Changes in `7.50`:
 
@@ -1138,14 +1139,14 @@ Changes in `7.49`:
 Changes in `7.48`:
 
 - `cowork/provider/runtime/status` for `antigravity-acp` reports `source: "system"` when a
-  compatible installed `agy` (>= 1.5.0) is used, and `pinnedVersion` is the Antigravity CLI
-  release pinned in this build. Managed installs take that release's version, archive URL, and
-  SHA-512 from the repository, never from the live update manifest, and verify the archive before
-  extraction or execution; a managed install newer than the pin is kept, never downgraded.
-  `COWORK_ANTIGRAVITY_ACP_RUNTIME=auto|system|managed` selects the source, and
-  `COWORK_ANTIGRAVITY_ACP_VERSION` may only name the pinned release (install the CLI yourself for
-  any other version). An operator-set `COWORK_ANTIGRAVITY_MANIFEST_BASE_URL` switches managed
-  installs to that manifest, which `checkLatest: true` then refreshes.
+  compatible installed `agy` (>= 1.5.0) is used, and `pinnedVersion` is the latest release known
+  from the official update manifest rather than a repo-side pin. `checkLatest: true` refreshes
+  that manifest. Managed installs resolve version, URL (restricted to HTTPS on Google's release
+  hosts for the official source), and SHA-512 from the manifest and verify the archive before
+  extraction or execution. `COWORK_ANTIGRAVITY_ACP_RUNTIME=auto|system|managed` selects the
+  source, `COWORK_ANTIGRAVITY_ACP_VERSION` optionally selects an exact managed release (empty or
+  `latest` tracks the manifest), and `COWORK_ANTIGRAVITY_MANIFEST_BASE_URL` overrides the
+  manifest base URL.
 - For a Gemini API key or Google Cloud Application Default Credentials (`AGY_ADC_AUTH=true`),
   Cowork runs `agy` with an isolated `--gemini-dir`.
 
@@ -1242,11 +1243,9 @@ Changes in `7.33`:
 Changes in `7.32`:
 
 - Added JSON-RPC controls for the runtime-managed Codex app-server payload:
-  - `cowork/provider/codexAppServer/status` returns `{ status }` with source, current version, app-pinned version, and whether the installed managed payload matches the app pin.
-  - `cowork/provider/codexAppServer/update` downloads/promotes the app-pinned Cowork-managed Codex app-server under `~/.cowork/codex-app-server`; callers cannot select or pin arbitrary versions.
-  - `cowork/provider/runtime/status` (`{ cwd?, provider, checkLatest? }`) and `cowork/provider/runtime/update` (`{ cwd?, provider, force? }`) generalize managed runtime status and installation across `codex-cli`, `claude-sdk`, and `antigravity-acp`, returning `{ provider, status }`. Every managed binary is verified against repo-pinned SHA-256/SHA-512 checksums before extraction or execution and never resolved from `PATH`.
-- Desktop/runtime Codex app-server resolution now downloads and uses the app-pinned Cowork-managed release. Updating the desktop app can bump the code pin so the next runtime use downloads the replacement payload.
-- The current managed runtime pin is Codex app-server `0.160.0`. Release assets are SHA-256 verified for supported macOS, Linux, and Windows architectures before installation or execution.
+  - `cowork/provider/codexAppServer/status` returns `{ status }` describing the explicit override (`COWORK_CODEX_APP_SERVER_BIN`) or discovered system `codex` CLI (launched as `codex app-server --listen stdio://`), with `source` (`"override" | "system" | "missing"`), resolved `command`, `args`, detected `version`, and `message`.
+  - `cowork/provider/codexAppServer/update` closes pooled Codex app-server processes and clears cached version probes. When an explicit override is set it returns `{ status }`; otherwise it returns `INVALID_REQUEST` because Cowork uses the system `codex` CLI and does not download a managed Codex app-server.
+  - `cowork/provider/runtime/status` (`{ cwd?, provider, checkLatest? }`) and `cowork/provider/runtime/update` (`{ cwd?, provider, force? }`) report runtime status across `codex-cli`, `claude-sdk`, and `antigravity-acp`, returning `{ provider, status }`. Managed downloads apply to `claude-sdk` and `antigravity-acp` (verified against repo-pinned SHA-256/SHA-512 checksums); `codex-cli` always uses the system `codex` CLI (or an explicit override) without downloading.
 
 Changes in `7.31`:
 
@@ -2583,7 +2582,7 @@ by `cowork/provider/status/refresh` with `mode: "oauth"` and `methodId: "oauth_c
 This status identifies a sign-in managed by the client. It is never a method for starting a
 Cowork login or signing out of the client. Antigravity uses its [official ACP interface](https://antigravity.google/docs/cli/acp/).
 
-Model entries may carry an optional `enabled` flag. When absent, the model is enabled. `"enabled": false` means the model should be hidden from model pickers, but an explicit selection of a disabled model is still honored at turn time — disabling is a visibility preference, not a hard block. Defaults: open-model aggregator providers (Together AI, NVIDIA, MiniMax, Baseten, Fireworks, Fire Pass, OpenCode) enable a curated cross-provider set — Nemotron 3 Ultra, MiniMax M3, GLM 5.2, Kimi K2.6, DeepSeek V4 Pro, and DeepSeek V4 Flash (matched by model ID, including provider-specific spellings such as `kimi-k2p6`) — falling back to the model registry when a catalog carries none of them. Other providers enable their registry models; user-added custom models and Codex app-server models are always enabled by default. Everything else starts disabled. Clients change preferences with `cowork/provider/model/setEnabled` (params: `cwd?`, `provider`, `models: [{ "id": string, "enabled": boolean }, ...]`) and clear a provider's overrides with `cowork/provider/model/resetEnabled` (params: `cwd?`, `provider`); both return the updated `provider_catalog` event as `{ "event": ... }`. LM Studio is excluded — its model visibility is a client-side concern.
+Model entries may carry an optional `enabled` flag. When absent, the model is enabled. `"enabled": false` means the model should be hidden from model pickers, but an explicit selection of a disabled model is still honored at turn time — disabling is a visibility preference, not a hard block. Defaults: open-model aggregator providers (Together AI, NVIDIA, MiniMax, Baseten, Fireworks, Fire Pass, OpenCode) enable a curated cross-provider set — Nemotron 3 Ultra, MiniMax M3, GLM 5.2, Kimi K2.6, DeepSeek V4 Pro, and DeepSeek V4 Flash (matched by model ID, including provider-specific spellings such as `kimi-k2p6`) — falling back to the model registry when a catalog carries none of them. Other providers enable their registry models; user-added custom models, Codex app-server models, and Antigravity ACP models are always enabled by default. Everything else starts disabled. Clients change preferences with `cowork/provider/model/setEnabled` (params: `cwd?`, `provider`, `models: [{ "id": string, "enabled": boolean }, ...]`) and clear a provider's overrides with `cowork/provider/model/resetEnabled` (params: `cwd?`, `provider`); both return the updated `provider_catalog` event as `{ "event": ... }`. LM Studio is excluded — its model visibility is a client-side concern.
 
 ---
 

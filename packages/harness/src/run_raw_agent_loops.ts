@@ -347,7 +347,6 @@ export function buildRawLoopServerEnv(
 export const RAW_LOOP_SHARED_COWORK_HOME_ENTRIES = [
   "auth",
   "skills",
-  "codex-app-server",
   "runtime",
   "bin",
   "cache",

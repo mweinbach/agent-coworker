@@ -134,7 +134,7 @@ impl Client {
 }
 
 // Native desktop launches often have a minimal PATH. Only consider standard install
-// locations for Codex and Claude when Cowork has no managed runtime or explicit override.
+// locations for Claude when Cowork has no managed runtime or explicit override.
 fn installed_cli(home: &Path, name: &str, roots: &[PathBuf]) -> Option<String> {
     let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let mut paths = vec![home.join(".local/bin").join(&exe)];
@@ -143,10 +143,6 @@ fn installed_cli(home: &Path, name: &str, roots: &[PathBuf]) -> Option<String> {
             ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
                 .map(|dir| Path::new(dir).join(&exe)),
         );
-    }
-    if cfg!(target_os = "macos") && name == "codex" {
-        paths.push("/Applications/Codex.app/Contents/Resources/codex".into());
-        paths.push(home.join("Applications/Codex.app/Contents/Resources/codex"));
     }
     paths
         .into_iter()
@@ -158,15 +154,12 @@ fn resolve(provider: ProviderName, root: &Path, env: &Env, roots: &[PathBuf]) ->
     let home = root.parent()?;
     let (command, mut args, profile) = match provider {
         ProviderName::CodexCli => {
-            let status = resolve_codex_app_server_status(root, env);
-            let (cmd, args) = match status.command {
-                Some(cmd) => (cmd, status.args.unwrap_or_default()),
-                None => (
-                    installed_cli(home, "codex", roots)?,
-                    vec!["app-server".into()],
-                ),
-            };
-            (cmd, args, env.get("CODEX_HOME"))
+            let status = resolve_codex_app_server_status(root, env, roots);
+            (
+                status.command?,
+                status.args.unwrap_or_default(),
+                env.get("CODEX_HOME"),
+            )
         }
         ProviderName::ClaudeSdk => {
             let status = resolve_claude_sdk_status(root, env);

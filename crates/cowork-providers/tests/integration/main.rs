@@ -22,7 +22,6 @@ mod chat_completions_pi_parity;
 mod chat_completions_sse;
 mod chat_completions_tool_result_images;
 mod claude_sdk_and_antigravity_acp;
-mod codex_app_server_installer;
 mod codex_app_server_native_tools_and_options;
 #[cfg(unix)]
 mod codex_app_server_review_fixes;

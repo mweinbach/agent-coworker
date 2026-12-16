@@ -742,6 +742,9 @@ async fn codex_follow_up_resumes_thread_or_replays_full_history_with_attachments
         .find(|m| m["method"] == "thread/resume")
         .expect("thread/resume");
     assert_eq!(resume["params"]["threadId"], "thr-fresh");
+    assert_eq!(resume["params"]["excludeTurns"], json!(true));
+    assert!(resume["params"].get("dynamicTools").is_none());
+    assert!(resume["params"].get("experimentalRawEvents").is_none());
     let turn_start = log.iter().rfind(|m| m["method"] == "turn/start").unwrap();
     let input = turn_start["params"]["input"].as_array().unwrap();
     assert_eq!(input[0]["type"], "text");

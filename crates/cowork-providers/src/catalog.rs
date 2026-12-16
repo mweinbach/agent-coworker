@@ -20,6 +20,10 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::antigravity_acp::{
+    antigravity_acp_override_configured, antigravity_adc_requested, list_antigravity_acp_models,
+    resolve_antigravity_acp_status,
+};
 use crate::bedrock::{
     compute_bedrock_auth_fingerprint, discover_bedrock_models, mask_bedrock_field_values,
     resolve_bedrock_auth_config,
@@ -1311,10 +1315,15 @@ fn catalog_entry_from_discovery(
                 .map(|s| s.knowledge_cutoff.clone())
                 .or_else(|| dm.knowledge_cutoff.clone())
                 .unwrap_or_else(|| "Unknown".into()),
-            supports_image_input: sup
-                .map(|s| s.supports_image_input)
-                .or(dm.supports_image_input)
-                .unwrap_or(false),
+            supports_image_input: if provider == ProviderName::AntigravityAcp {
+                dm.supports_image_input
+                    .or_else(|| sup.map(|s| s.supports_image_input))
+                    .unwrap_or(false)
+            } else {
+                sup.map(|s| s.supports_image_input)
+                    .or(dm.supports_image_input)
+                    .unwrap_or(false)
+            },
             reasoning,
             runtime_options,
             runtime_overrides: dm.runtime_overrides.clone(),
@@ -1469,7 +1478,10 @@ fn merge_custom_models_and_preferences(
         .map(|prefs| prefs.iter().map(|p| (p.id.clone(), p.enabled)).collect())
         .unwrap_or_default();
 
-    let discovery_authoritative = provider == ProviderName::CodexCli;
+    let discovery_authoritative = matches!(
+        provider,
+        ProviderName::CodexCli | ProviderName::AntigravityAcp
+    );
     let use_curated = is_curated_aggregator(provider)
         && entry
             .models
@@ -1897,52 +1909,62 @@ pub async fn build_provider_catalog_for_workspaces(
                         .map(PathBuf::from)
                         .filter(|p| p.is_dir())
                         .unwrap_or_else(|| opts.homedir.clone());
-                    let status = resolve_codex_app_server_status(&paths.root_dir, &opts.env);
-                    let live_res: Result<ModelDiscoveryResult, String> =
-                        if !status.available && login.is_none() {
-                            Err(status.message)
-                        } else {
-                            let (cmd, args, spawn_env) = match login {
-                                Some(client) => (
-                                    client.command.clone(),
-                                    client.args.clone(),
-                                    client.spawn_env(&opts.env),
-                                ),
-                                None => (
+                    let resolved_cmd = match login {
+                        Some(client) => Ok((
+                            client.command.clone(),
+                            client.args.clone(),
+                            client.spawn_env(&opts.env),
+                        )),
+                        None => {
+                            let root = paths.root_dir.clone();
+                            let env = opts.env.clone();
+                            let roots = workspace_roots.to_vec();
+                            match tokio::task::spawn_blocking(move || {
+                                resolve_codex_app_server_status(&root, &env, &roots)
+                            })
+                            .await
+                            {
+                                Ok(status) if status.available => Ok((
                                     status.command.unwrap_or_default(),
                                     status.args.unwrap_or_default(),
                                     crate::codex_app_server::build_codex_spawn_env(
                                         &paths.root_dir,
                                         &opts.env,
                                     ),
-                                ),
-                            };
-                            match CodexAppServerClient::spawn_with_env(
-                                &cmd,
-                                &args,
-                                &spawn_cwd,
-                                spawn_env,
-                                None,
-                                Some(Vec::new()),
-                            )
-                            .await
-                            {
-                                Ok(codex_client) => {
-                                    let res = list_codex_models(&codex_client, timeout).await;
-                                    codex_client.close().await;
-                                    res.map(|models| ModelDiscoveryResult {
-                                        provider,
-                                        source: ModelDiscoverySource::AppServer,
-                                        models,
-                                        updated_at: None,
-                                        expires_at: None,
-                                        message: None,
-                                    })
-                                    .map_err(|e| e.message)
-                                }
-                                Err(e) => Err(e.message),
+                                )),
+                                Ok(status) => Err(status.message),
+                                Err(err) => Err(format!("Codex CLI status probe failed: {err}")),
                             }
-                        };
+                        }
+                    };
+                    let live_res: Result<ModelDiscoveryResult, String> = match resolved_cmd {
+                        Err(msg) => Err(msg),
+                        Ok((cmd, args, spawn_env)) => match CodexAppServerClient::spawn_with_env(
+                            &cmd,
+                            &args,
+                            &spawn_cwd,
+                            spawn_env,
+                            None,
+                            Some(Vec::new()),
+                        )
+                        .await
+                        {
+                            Ok(codex_client) => {
+                                let res = list_codex_models(&codex_client, timeout).await;
+                                codex_client.close().await;
+                                res.map(|models| ModelDiscoveryResult {
+                                    provider,
+                                    source: ModelDiscoverySource::AppServer,
+                                    models,
+                                    updated_at: None,
+                                    expires_at: None,
+                                    message: None,
+                                })
+                                .map_err(|e| e.message)
+                            }
+                            Err(e) => Err(e.message),
+                        },
+                    };
 
                     match live_res {
                         Ok(disc) => {
@@ -2023,12 +2045,211 @@ pub async fn build_provider_catalog_for_workspaces(
                 };
                 (entry, is_conn)
             }
+            ProviderName::AntigravityAcp => {
+                let api_key = resolve_provider_api_key(provider, Some(&store), &opts.env);
+                let adc = api_key.is_none() && antigravity_adc_requested(&opts.env);
+                let login = logins.get(&provider);
+                let has_saved = store.services.get(&provider).is_some_and(|e| {
+                    matches!(e.mode, ConnectionMode::ApiKey | ConnectionMode::Oauth)
+                });
+                let is_conn = api_key.is_some() || adc || login.is_some() || has_saved;
+                let has_override = antigravity_acp_override_configured(&opts.env);
+                let cached = read_model_discovery_cache(&paths, provider, None).await;
+                let cached_fresh = is_model_discovery_cache_fresh(cached.as_ref(), None);
+                let should_use_live =
+                    cached.is_some() || (is_conn && opts.refresh) || (has_override && opts.refresh);
+
+                let entry = if !should_use_live {
+                    static_catalog_entry(provider, &builtin_models, Some(&paths), google_base_url)
+                } else if !is_conn && !has_override {
+                    let c = cached.expect("checked cached.is_some()");
+                    let disc = cache_to_discovery(&c);
+                    let stale = !cached_fresh || opts.refresh;
+                    catalog_entry_from_discovery(
+                        &builtin_models,
+                        provider,
+                        &disc,
+                        Some(if stale { "unreachable" } else { "ready" }.into()),
+                        stale.then(|| {
+                            format!(
+                                "Antigravity ACP credentials unavailable. Using cached model catalog from {}.",
+                                c.updated_at
+                            )
+                        }),
+                        Some(&paths),
+                        google_base_url,
+                    )
+                } else if let Some(c) = cached.as_ref()
+                    && !opts.refresh
+                    && cached_fresh
+                {
+                    let disc = cache_to_discovery(c);
+                    catalog_entry_from_discovery(
+                        &builtin_models,
+                        provider,
+                        &disc,
+                        Some(
+                            if disc.models.is_empty() {
+                                "empty"
+                            } else {
+                                "ready"
+                            }
+                            .into(),
+                        ),
+                        None,
+                        Some(&paths),
+                        google_base_url,
+                    )
+                } else {
+                    let resolved_cmd: Result<(String, Vec<String>), String> = match login {
+                        Some(client) => Ok((client.command.clone(), client.args.clone())),
+                        None => {
+                            let root = paths.root_dir.clone();
+                            let env = opts.env.clone();
+                            let roots = workspace_roots.to_vec();
+                            match tokio::task::spawn_blocking(move || {
+                                resolve_antigravity_acp_status(&root, &env, &roots)
+                            })
+                            .await
+                            {
+                                Ok(status) if status.available => Ok((
+                                    status.command.unwrap_or_default(),
+                                    status.args.unwrap_or_default(),
+                                )),
+                                Ok(status) => Err(status.message),
+                                Err(err) => Err(format!(
+                                    "Antigravity ACP runtime status probe failed: {err}"
+                                )),
+                            }
+                        }
+                    };
+                    let live_res: Result<ModelDiscoveryResult, String> = match resolved_cmd {
+                        Ok((cmd, args)) => {
+                            // Use a non-project directory so discovery never indexes a workspace.
+                            let spawn_cwd = if paths.root_dir.is_dir() {
+                                paths.root_dir.clone()
+                            } else if opts.homedir.is_dir() {
+                                opts.homedir.clone()
+                            } else {
+                                std::env::temp_dir()
+                            };
+                            let base_ov =
+                                opts.base_url_overrides.get(&provider).map(String::as_str);
+                            list_antigravity_acp_models(
+                                &paths.root_dir,
+                                &cmd,
+                                &args,
+                                &spawn_cwd,
+                                &opts.env,
+                                api_key.as_deref(),
+                                base_ov,
+                                timeout,
+                            )
+                            .await
+                            .map(|models| ModelDiscoveryResult {
+                                provider,
+                                source: ModelDiscoverySource::AppServer,
+                                models,
+                                updated_at: None,
+                                expires_at: None,
+                                message: None,
+                            })
+                        }
+                        Err(err) => Err(err),
+                    };
+
+                    match live_res {
+                        Ok(disc) => {
+                            if disc.models.is_empty()
+                                && let Some(c) = cached.as_ref()
+                                && c.source != ModelDiscoverySource::Static
+                            {
+                                let c_disc = cache_to_discovery(c);
+                                catalog_entry_from_discovery(
+                                    &builtin_models,
+                                    provider,
+                                    &c_disc,
+                                    Some("unreachable".into()),
+                                    Some(format!(
+                                        "Antigravity ACP model discovery returned no usable models. Using cached model catalog from {}.",
+                                        c.updated_at
+                                    )),
+                                    Some(&paths),
+                                    google_base_url,
+                                )
+                            } else if disc.models.is_empty() {
+                                let mut se = static_catalog_entry(
+                                    provider,
+                                    &builtin_models,
+                                    Some(&paths),
+                                    google_base_url,
+                                );
+                                se.state = Some("unreachable".into());
+                                se.message = Some(
+                                    "Antigravity ACP model discovery returned no usable models. Showing bundled model catalog."
+                                        .into(),
+                                );
+                                se
+                            } else {
+                                let written = write_model_discovery_cache(
+                                    &paths,
+                                    provider,
+                                    disc.clone(),
+                                    None,
+                                    None,
+                                )
+                                .await
+                                .ok();
+                                let final_disc =
+                                    written.as_ref().map(cache_to_discovery).unwrap_or(disc);
+                                catalog_entry_from_discovery(
+                                    &builtin_models,
+                                    provider,
+                                    &final_disc,
+                                    Some("ready".into()),
+                                    None,
+                                    Some(&paths),
+                                    google_base_url,
+                                )
+                            }
+                        }
+                        Err(err_msg) => {
+                            if let Some(c) = cached {
+                                let c_disc = cache_to_discovery(&c);
+                                catalog_entry_from_discovery(
+                                    &builtin_models,
+                                    provider,
+                                    &c_disc,
+                                    Some("unreachable".into()),
+                                    Some(format!(
+                                        "Antigravity ACP model discovery failed: {err_msg} Using cached model catalog from {}.",
+                                        c.updated_at
+                                    )),
+                                    Some(&paths),
+                                    google_base_url,
+                                )
+                            } else {
+                                let mut se = static_catalog_entry(
+                                    provider,
+                                    &builtin_models,
+                                    Some(&paths),
+                                    google_base_url,
+                                );
+                                se.state = Some("unreachable".into());
+                                se.message = Some(format!(
+                                    "Antigravity ACP model discovery failed: {err_msg}"
+                                ));
+                                se
+                            }
+                        }
+                    }
+                };
+                (entry, is_conn)
+            }
             _ => {
                 let api_key = resolve_provider_api_key(provider, Some(&store), &opts.env);
                 let has_creds = api_key.is_some()
                     || logins.contains_key(&provider)
-                    || (provider == ProviderName::AntigravityAcp
-                        && crate::antigravity_acp::antigravity_adc_requested(&opts.env))
                     || store.services.get(&provider).is_some_and(|e| {
                         matches!(e.mode, ConnectionMode::ApiKey | ConnectionMode::Oauth)
                     });

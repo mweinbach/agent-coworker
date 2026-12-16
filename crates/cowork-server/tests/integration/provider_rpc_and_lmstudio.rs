@@ -787,10 +787,10 @@ async fn serves_all_17_provider_rpc_routes_and_3_openai_native_connector_routes(
     .await;
     assert_eq!(agy_rt_st["result"]["provider"], "antigravity-acp");
     assert_eq!(agy_rt_st["result"]["status"]["source"], "missing");
-    // The official source installs only the release pinned in this build.
-    assert_eq!(
-        agy_rt_st["result"]["status"]["pinnedVersion"],
-        cowork_providers::antigravity_acp::ANTIGRAVITY_PINNED_VERSION,
+    // Antigravity follows the latest release in the official manifest rather than a pinned
+    // version; with no manifest cached yet there is nothing to report.
+    assert!(
+        agy_rt_st["result"]["status"]["pinnedVersion"].is_null(),
         "{agy_rt_st}"
     );
 
@@ -2208,73 +2208,64 @@ async fn bedrock_server_turn_runner_honors_saved_region_isolated_env_and_nested_
     );
 }
 
-/// Without an explicit binary override, `codexAppServer/update` must run the managed installer
-/// (release metadata + asset download) and fail closed when the asset does not match the
-/// repo-pinned SHA-256, instead of reporting success for an unchanged missing runtime.
+/// Without an explicit binary override, `codexAppServer/status` discovers the system `codex`
+/// CLI and `codexAppServer/update` rejects managed downloads without contacting GitHub.
+#[cfg(unix)]
 #[tokio::test]
-async fn codex_app_server_update_runs_managed_installer_and_fails_closed_on_checksum_mismatch() {
-    let iso = IsolatedEnv::new();
+async fn codex_app_server_uses_system_cli_and_never_downloads_managed_release() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut iso = IsolatedEnv::new();
     let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_base = format!("http://{}", listener.local_addr().unwrap());
-    let version = cowork_providers::codex_app_server::CODEX_APP_SERVER_MANAGED_VERSION;
-    let target = cowork_providers::codex_app_server::CodexRuntimeTarget::host().unwrap();
-    let release_assets: Vec<Value> = [
-        "codex-app-server",
-        "codex-code-mode-host",
-        #[cfg(windows)]
-        "codex-command-runner",
-        #[cfg(windows)]
-        "codex-windows-sandbox-setup",
-    ]
-    .iter()
-    .map(|basename| {
-        let name = target.asset_name(basename).unwrap();
-        json!({ "name": name, "browser_download_url": format!("{mock_base}/download/{name}") })
-    })
-    .collect();
-    let app = Router::new()
-        .route(
-            &format!("/repos/openai/codex/releases/tags/rust-v{version}"),
-            axum::routing::get({
-                let requests = Arc::clone(&requests);
-                let body =
-                    json!({ "tag_name": format!("rust-v{version}"), "assets": release_assets });
-                move || async move {
-                    requests.lock().unwrap().push("metadata".into());
-                    axum::Json(body)
-                }
-            }),
-        )
-        .route(
-            "/download/{name}",
-            axum::routing::get({
-                let requests = Arc::clone(&requests);
-                move |axum::extract::Path(name): axum::extract::Path<String>| async move {
-                    requests.lock().unwrap().push(format!("download:{name}"));
-                    b"not the pinned codex release bytes".to_vec()
-                }
-            }),
-        );
+    let app = Router::new().fallback({
+        let requests = Arc::clone(&requests);
+        move |uri: axum::http::Uri| {
+            let requests = Arc::clone(&requests);
+            async move {
+                requests.lock().unwrap().push(uri.to_string());
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+    });
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let mut iso = iso;
+    let sys_bin = iso.base_dir.join("sys-bin");
+    std::fs::create_dir_all(&sys_bin).unwrap();
+    let codex_bin = sys_bin.join("codex");
+    std::fs::write(&codex_bin, "#!/bin/sh\necho 'codex-cli 0.178.0'\n").unwrap();
+    std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    iso.env.insert("PATH".into(), sys_bin.display().to_string());
     iso.env
-        .insert("COWORK_GITHUB_API_BASE_URL".into(), mock_base.clone());
+        .insert("COWORK_GITHUB_API_BASE_URL".into(), mock_base);
     let server = start_server(iso.server_options()).await.unwrap();
     let mut ws = connect_initialized_ws(server.ws_url()).await;
     let cwd = iso.workspace_dir.to_string_lossy().into_owned();
 
-    let before = ws_rpc(
+    let status = ws_rpc(
         &mut ws,
         "c1",
         "cowork/provider/codexAppServer/status",
         json!({ "cwd": cwd }),
     )
     .await;
-    assert_eq!(before["result"]["status"]["available"], json!(false));
+    assert_eq!(
+        status["result"]["status"]["available"],
+        json!(true),
+        "{status}"
+    );
+    assert_eq!(status["result"]["status"]["source"], json!("system"));
+    assert_eq!(status["result"]["status"]["version"], json!("0.178.0"));
+    assert_eq!(
+        status["result"]["status"]["args"],
+        json!(["app-server", "--listen", "stdio://"])
+    );
+    assert!(status["result"]["status"].get("pinnedVersion").is_none());
+    assert!(status["result"]["status"].get("managedPath").is_none());
 
     let update = ws_rpc(
         &mut ws,
@@ -2284,38 +2275,30 @@ async fn codex_app_server_update_runs_managed_installer_and_fails_closed_on_chec
     )
     .await;
     assert!(update.get("result").is_none(), "{update}");
-    assert_eq!(update["error"]["code"], json!(-32603));
+    assert_eq!(update["error"]["code"], json!(-32600));
     let message = update["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains("failed checksum verification"),
+        message.contains("system Codex CLI"),
         "unexpected update error: {message}"
     );
-
-    let seen = requests.lock().unwrap().clone();
-    assert_eq!(
-        seen.first().map(String::as_str),
-        Some("metadata"),
-        "{seen:?}"
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "must never contact GitHub to download a managed Codex app-server: {:?}",
+        requests.lock().unwrap()
     );
     assert!(
-        seen.iter().any(|r| r.starts_with("download:")),
-        "installer must download the pinned asset: {seen:?}"
-    );
-    assert!(
-        !iso.home_dir
-            .join(".cowork/codex-app-server/current")
-            .exists(),
-        "unverified bytes must never be promoted"
+        !iso.home_dir.join(".cowork/codex-app-server").exists(),
+        "must never create a managed codex-app-server directory"
     );
 
-    let after = ws_rpc(
+    let generic_update = ws_rpc(
         &mut ws,
         "c3",
-        "cowork/provider/codexAppServer/status",
-        json!({ "cwd": cwd }),
+        "cowork/provider/runtime/update",
+        json!({ "cwd": cwd, "provider": "codex-cli", "force": false }),
     )
     .await;
-    assert_eq!(after["result"]["status"]["available"], json!(false));
+    assert_eq!(generic_update["error"]["code"], json!(-32600));
 }
 
 #[tokio::test]

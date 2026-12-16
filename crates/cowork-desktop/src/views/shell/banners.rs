@@ -466,7 +466,7 @@ fn repair_action_label(action: &CreationRepairAction) -> &'static str {
         CreationRepairAction::ConnectProvider { .. } => "Connect provider",
         CreationRepairAction::OpenProviderSettings { .. } => "Open provider settings",
         CreationRepairAction::StartLmStudio { .. } => "Start LM Studio",
-        CreationRepairAction::InstallCodexRuntime => "Install Codex runtime",
+        CreationRepairAction::InstallCodexRuntime => "Check Codex CLI",
     }
 }
 

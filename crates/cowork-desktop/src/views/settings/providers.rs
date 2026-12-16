@@ -282,7 +282,9 @@ fn managed_runtime_section(
         _ => "Managed runtime",
     };
     let default_msg = match provider_id {
-        "codex-cli" => "Check runtime status to inspect the Codex app-server installation.",
+        "codex-cli" => {
+            "Cowork connects to your installed system Codex CLI (codex app-server). Check runtime status to inspect it."
+        }
         "claude-sdk" => {
             "Cowork downloads and SHA-256 verifies the pinned Claude Code SDK runtime on demand."
         }
@@ -308,6 +310,7 @@ fn managed_runtime_section(
         "system" => "System",
         "managed" => "Downloaded",
         "override" => "Override",
+        _ if provider_id == "codex-cli" => "Not installed",
         _ => "Not downloaded",
     };
     let version = raw.and_then(|v| v.get("version")).and_then(Value::as_str);
@@ -351,41 +354,39 @@ fn managed_runtime_section(
 
     if let Some(ws_id) = active_ws_id {
         let ws_check = ws_id.to_string();
-        let ws_update = ws_id.to_string();
         let pid_check = provider_id.to_string();
-        let pid_update = provider_id.to_string();
-        card = card.child(
-            row()
-                .gap(8.0)
-                .flex_wrap()
-                .child(
-                    secondary_button("Check runtime")
-                        .disabled(!s.is_workspace_ws_connected(ws_id))
-                        .icon(&icons::REFRESH_CCW)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| {
-                            s.dispatch(Action::Settings(SettingsAction::CheckProviderRuntime {
-                                workspace_id: ws_check.clone(),
-                                provider: pid_check.clone(),
-                            }));
-                        })
-                        .build(k),
-                )
-                .child(
-                    secondary_button("Download / update runtime")
-                        .disabled(!s.is_workspace_ws_connected(ws_id))
-                        .icon(&icons::DOWNLOAD)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut AppState| {
-                            s.dispatch(Action::Settings(SettingsAction::UpdateProviderRuntime {
-                                workspace_id: ws_update.clone(),
-                                provider: pid_update.clone(),
-                                force: true,
-                            }));
-                        })
-                        .build(k),
-                ),
+        let mut actions = row().gap(8.0).flex_wrap().child(
+            secondary_button("Check runtime")
+                .disabled(!s.is_workspace_ws_connected(ws_id))
+                .icon(&icons::REFRESH_CCW)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.dispatch(Action::Settings(SettingsAction::CheckProviderRuntime {
+                        workspace_id: ws_check.clone(),
+                        provider: pid_check.clone(),
+                    }));
+                })
+                .build(k),
         );
+        if provider_id != "codex-cli" {
+            let ws_update = ws_id.to_string();
+            let pid_update = provider_id.to_string();
+            actions = actions.child(
+                secondary_button("Download / update runtime")
+                    .disabled(!s.is_workspace_ws_connected(ws_id))
+                    .icon(&icons::DOWNLOAD)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| {
+                        s.dispatch(Action::Settings(SettingsAction::UpdateProviderRuntime {
+                            workspace_id: ws_update.clone(),
+                            provider: pid_update.clone(),
+                            force: true,
+                        }));
+                    })
+                    .build(k),
+            );
+        }
+        card = card.child(actions);
     }
 
     card
@@ -1469,6 +1470,10 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     }));
                     s.dispatch(Action::Settings(SettingsAction::CheckCodexAppServer {
                         workspace_id: ws_refresh.clone(),
+                    }));
+                    s.dispatch(Action::Settings(SettingsAction::CheckProviderRuntime {
+                        workspace_id: ws_refresh.clone(),
+                        provider: "antigravity-acp".to_string(),
                     }));
                 })
                 .build(k),

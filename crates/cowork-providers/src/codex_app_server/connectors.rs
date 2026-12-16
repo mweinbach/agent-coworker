@@ -575,7 +575,16 @@ fn normalize_codex_model(val: &Value) -> Option<CachedModelDiscoveryModel> {
     let supports_image_input = obj
         .get("supportsImageInput")
         .or_else(|| obj.get("supports_image_input"))
-        .and_then(Value::as_bool);
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            obj.get("inputModalities")
+                .or_else(|| obj.get("input_modalities"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
+                })
+        });
     let is_default = (obj.get("isDefault").and_then(Value::as_bool) == Some(true)).then_some(true);
 
     let reasoning_obj = obj.get("reasoning").and_then(Value::as_object);
@@ -698,4 +707,35 @@ pub async fn list_codex_models(
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_codex_model_reads_input_modalities_for_image_support() {
+        let multimodal = normalize_codex_model(&json!({
+            "id": "gpt-test",
+            "displayName": "GPT Test",
+            "inputModalities": ["text", "image"]
+        }))
+        .unwrap();
+        assert_eq!(multimodal.supports_image_input, Some(true));
+
+        let text_only = normalize_codex_model(&json!({
+            "id": "gpt-text",
+            "inputModalities": ["text"]
+        }))
+        .unwrap();
+        assert_eq!(text_only.supports_image_input, Some(false));
+
+        let explicit = normalize_codex_model(&json!({
+            "id": "gpt-legacy",
+            "supportsImageInput": false,
+            "inputModalities": ["text", "image"]
+        }))
+        .unwrap();
+        assert_eq!(explicit.supports_image_input, Some(false));
+    }
 }

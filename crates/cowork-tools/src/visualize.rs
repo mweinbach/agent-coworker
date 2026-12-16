@@ -1,5 +1,7 @@
 mod chart;
-use cowork_visualization::{Event, MAX_HTML_BYTES, Script, svg as render};
+use cowork_visualization::{
+    MAX_HEIGHT, MAX_HTML_BYTES, MAX_TITLE_BYTES, MIN_HEIGHT, prepare_document, svg as render,
+};
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
@@ -21,8 +23,6 @@ use crate::context::{
 use crate::fs_tools::model_supports_image_input;
 use crate::mutation::{assert_can_mutate, authorize_file_change, with_cancellable_file_lock};
 
-const MAX_TITLE_BYTES: usize = 256;
-
 pub(crate) struct VisualizeTool;
 
 #[async_trait]
@@ -32,16 +32,28 @@ impl BuiltinTool for VisualizeTool {
     }
 
     fn description(&self) -> &str {
-        "Use chart for interactive line and bar charts with point inspection, series toggles and an expanded view. Use javascript for custom interactive graphics, simulations, calculators and animations. Use html for static SVG diagrams and illustrations (call visualize directly with pure <svg> markup; no need to wrap it in codeMode or <!DOCTYPE html>). Supply exactly one of chart, javascript or html. Inspect the returned image and place its exact [## visualization …] marker anywhere in your response, on its own line where practical. In codeMode, return await tools.visualize(...) directly to see the preview."
+        "Render a visualization inline in the conversation. Use html for real, self-contained HTML5 documents or fragments (HTML, CSS, Flexbox/Grid, JavaScript, Canvas/WebGL, SVG, interactive controls, diagrams, dashboards, calculators, simulations, tables, and custom charts); they run inside a sandboxed offline browser view with no external network access. Use chart as a quick shorthand for simple interactive line and bar charts with point inspection and series toggles. Supply exactly one of html or chart. Place the exact returned [## visualization <id>] marker anywhere in your response, on its own line where practical. In codeMode, return await tools.visualize(...) directly to see any preview."
     }
 
     fn input_schema(&self) -> Value {
         json!({
             "type": "object", "additionalProperties": false,
             "properties": {
+                "html": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_HTML_BYTES,
+                    "description": concat!(
+                        "Self-contained HTML5 document (<!doctype html>...) or fragment (with inline <style>, <script>, <canvas>, <svg>, forms, tables, etc.). ",
+                        "Rendered live in a sandboxed, offline OS WebView (no external URLs, CDNs, fetch, localStorage, popups, or alerts; inline scripts/styles, data: and blob: media work). ",
+                        "Respect light/dark mode (color-scheme: light dark, prefers-color-scheme, and document.documentElement.dataset.theme / 'cowork:theme' events). ",
+                        "Design responsively for a chat column and avoid height: 100vh lock-ins unless pairing with an explicit height. ",
+                        "Maximum 512 KiB UTF-8."
+                    )
+                },
                 "chart": {
                     "type": "object", "additionalProperties": false,
-                    "description": "An interactive chart. Use short labels and one numeric value per label in every series.",
+                    "description": "Quick shorthand for a native interactive line or bar chart. Use short labels and one numeric value per label in every series.",
                     "properties": {
                         "kind": {"type":"string", "enum":["line","bar"]},
                         "title": {"type":"string", "maxLength":100},
@@ -55,33 +67,17 @@ impl BuiltinTool for VisualizeTool {
                         }}
                     }, "required":["kind","title","labels","series"]
                 },
-                "javascript": {"type":"string", "minLength":1, "maxLength":cowork_visualization::MAX_SCRIPT_BYTES,
-                    "description":concat!(
-                        "JavaScript function BODY returning an SVG fragment string or {svg, caption, animate}. No outer svg tag. ",
-                        "Inputs: width=720, height=360, dark (boolean), state (mutable JSON object, initially {}), event. ",
-                        "event.type is init, move or click (x,y in logical coordinates), leave, key (key is ArrowLeft/Right/Up/Down or Enter), or tick (dt seconds while playing). ",
-                        "Use state for all persistence. Return animate:true for Play/Pause. Put concise guidance and current values in caption. ",
-                        "Use SVG shapes/text/paths with quoted attributes, contrasting fills and no external content. Example: ",
-                        r#"if(event.type==='click') state.x=event.x; return {svg:'<circle cx="'+(state.x??360)+'" cy="180" r="40" fill="teal"/>',caption:'Click to move'}; "#,
-                        "No DOM, imports, timers, host APIs or network. 32 KiB source, 16 KiB state, 100 ms per event."
-                    )},
-                "html": {"type":"string", "minLength":1, "maxLength":MAX_HTML_BYTES,
-                    "description":concat!(
-                        "Pure, well-formed <svg> markup (not <!DOCTYPE html> or arbitrary HTML pages), optionally wrapped in <figure>. ",
-                        "Call visualize directly for static SVG diagrams; no need to wrap markup inside codeMode. ",
-                        "Set width/height (each ≤1600, at most 1.2M pixels) or viewBox. ",
-                        "Design for a chat column. For example, use 1440×720 with viewBox=\"0 0 720 360\", labels around 14 viewBox units, ",
-                        "a solid background and strong text contrast. Leave margins for edge labels, show units and highlight the key comparison. ",
-                        "Supported: <g>, shapes (<rect>, <circle>, <ellipse>, <line>, <polyline>, <polygon>, <path>), <text>/<tspan>, <title>, <desc>, ",
-                        "translate/rotate transforms, inline style or <style> with tag, .class and #id selectors, ",
-                        "and <defs> containing local gradients (<linearGradient>/<radialGradient>/<stop>) or local filters ",
-                        "(<filter> with <feDropShadow>, <feGaussianBlur>, <feOffset>, <feMerge>/<feMergeNode>, <feFlood>, <feComposite>, <feColorMatrix>, <feBlend>; stdDeviation ≤64). ",
-                        "Unsupported: <script>, <image>, <foreignObject>, <use>, <marker>, <clipPath>, <mask>, <pattern>, ",
-                        "<feImage>, <feTurbulence>, <feDisplacementMap>, <feConvolveMatrix>, <feMorphology>, lighting filters, ",
-                        "scale/matrix transforms, CSS @import/@font-face/at-rules, event handlers, browser layout, external resources or URLs. ",
-                        "Maximum 64 KiB UTF-8."
-                    )},
-                "title": {"type":"string", "maxLength":MAX_TITLE_BYTES, "description":"Optional short description of the visualization (up to 256 UTF-8 bytes)."}
+                "title": {
+                    "type": "string",
+                    "maxLength": MAX_TITLE_BYTES,
+                    "description": "Optional short single-line title shown in the visualization header (up to 256 UTF-8 bytes)."
+                },
+                "height": {
+                    "type": "integer",
+                    "minimum": MIN_HEIGHT,
+                    "maximum": MAX_HEIGHT,
+                    "description": "Optional initial inline viewport height in CSS pixels (120–1200, default 420). The viewer also auto-sizes inline content up to 1200 px and supports expanding to full window."
+                }
             }
         })
     }
@@ -91,11 +87,7 @@ impl BuiltinTool for VisualizeTool {
         raw: Map<String, Value>,
         ctx: &ToolExecutionContext,
     ) -> ToolResult<ToolOutput> {
-        for (key, limit) in [
-            ("javascript", cowork_visualization::MAX_SCRIPT_BYTES),
-            ("html", MAX_HTML_BYTES),
-            ("title", MAX_TITLE_BYTES),
-        ] {
+        for (key, limit) in [("html", MAX_HTML_BYTES), ("title", MAX_TITLE_BYTES)] {
             if raw
                 .get(key)
                 .and_then(Value::as_str)
@@ -109,47 +101,34 @@ impl BuiltinTool for VisualizeTool {
         let mut args = normalize_and_validate_args(&self.input_schema(), &raw)?;
         let chart = args.remove("chart").filter(|v| !v.is_null());
         let html = args.remove("html").filter(|v| !v.is_null());
-        let javascript = args.remove("javascript").filter(|v| !v.is_null());
-        let scripted = javascript.is_some();
-        let title = args
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Interactive visualization")
-            .to_owned();
+        let height = args
+            .get("height")
+            .and_then(Value::as_u64)
+            .map(|h| u32::try_from(h).map_err(|_| "height out of range"))
+            .transpose()
+            .map_err(|e| ToolError::InvalidArguments(e.to_owned()))?;
+        let title_owned = args.get("title").and_then(Value::as_str).map(str::to_owned);
         assert_can_mutate(ctx, self.name(), &ctx.working_directory)?;
-        let (artifact, preview) =
-            tokio::task::spawn_blocking(move || match (chart, html, javascript) {
-                (None, None, Some(Value::String(javascript))) => {
-                    let script = Script { javascript, title };
-                    let preview = script.frame(&json!({}), Event::Init, false)?.png()?;
-                    let bytes = serde_json::to_vec(&script).map_err(|e| e.to_string())?;
-                    Ok((bytes, Some(preview)))
-                }
-                (Some(value), None, None) => {
-                    let spec = serde_json::from_value(value).map_err(|e| e.to_string())?;
-                    chart::render(spec).map(|(doc, png)| (doc, Some(png)))
-                }
-                (None, Some(Value::String(svg)), None) => {
-                    render::render(&svg).map(|png| (png, None))
-                }
-                _ => Err("Provide exactly one of chart, javascript or html".to_owned()),
-            })
-            .await
-            .map_err(|e| ToolError::Execution(e.to_string()))?
-            .map_err(ToolError::InvalidArguments)?;
+        let (artifact, preview) = tokio::task::spawn_blocking(move || match (chart, html) {
+            (Some(value), None) => {
+                let spec = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                chart::render(spec).map(|(doc, png)| (doc, Some(png)))
+            }
+            (None, Some(Value::String(raw_html))) => {
+                prepare_document(&raw_html, title_owned.as_deref(), height)
+                    .map(|doc| (doc.into_bytes(), None))
+            }
+            _ => Err("Provide exactly one of html or chart".to_owned()),
+        })
+        .await
+        .map_err(|e| ToolError::Execution(e.to_string()))?
+        .map_err(ToolError::InvalidArguments)?;
+
         let id = hex::encode(Sha256::digest(&artifact));
-        let rel = if scripted {
-            Script::path(&id)
-        } else if preview.is_some() {
-            cowork_protocol::chart::path(&id)
-        } else {
-            cowork_protocol::visualization_path(&id)
-        }
-        .expect("SHA-256 is 64 lowercase hex digits");
-        let rel = Path::new(&rel);
-        let path = ctx.working_directory.join(rel);
+        let rel = cowork_protocol::visualization_html_path(&id)
+            .expect("SHA-256 is 64 lowercase hex digits");
+        let rel_path = Path::new(&rel);
+        let path = ctx.working_directory.join(rel_path);
         // Pin the workspace before a potentially asynchronous approval prompt. Unlike an
         // ordinary write, the artifact directory and file may never be aliases, even in YOLO.
         let root = Dir::open_ambient_dir(&ctx.working_directory, cap_std::ambient_authority())
@@ -161,23 +140,24 @@ impl BuiltinTool for VisualizeTool {
         }
         let expected = std::fs::canonicalize(&ctx.working_directory)
             .map_err(store_error)?
-            .join(rel);
+            .join(rel_path);
         let authorized = authorize_file_change(&path, ctx, self.name()).await?;
         if authorized != expected {
             return Err(ToolError::PathDenied(
                 "Visualization destination changed".into(),
             ));
         }
-        let parent = rel
+        let parent = rel_path
             .parent()
             .expect("visualization has a directory")
             .to_owned();
-        let name = rel
+        let name = rel_path
             .file_name()
             .expect("visualization has a filename")
             .to_owned();
         let worker_ctx = ctx.clone();
-        let artifact = tokio::task::spawn_blocking(move || {
+        let byte_len = artifact.len();
+        tokio::task::spawn_blocking(move || {
             let root_id = directory_id(&root)?;
             let check = || {
                 assert_can_mutate(&worker_ctx, "visualize", &path)?;
@@ -217,11 +197,12 @@ impl BuiltinTool for VisualizeTool {
                 };
                 persist(&dir, &name, &artifact, check_binding)?;
                 check_binding()?;
-                Ok(artifact)
+                Ok(())
             })
         })
         .await
         .map_err(|e| ToolError::Execution(e.to_string()))??;
+
         let title = args
             .get("title")
             .and_then(Value::as_str)
@@ -230,6 +211,12 @@ impl BuiltinTool for VisualizeTool {
         let mut text = match title {
             Some(title) => format!("{title}\n[## visualization {id}]"),
             None => format!("[## visualization {id}]"),
+        };
+        let Some(preview) = preview else {
+            text.push_str(&format!(
+                "\nSaved HTML visualization to {rel} ({byte_len} bytes). Renders live in a sandboxed browser view when embedded."
+            ));
+            return Ok(ToolOutput::Text(text));
         };
         if !model_supports_image_input(ctx) {
             text.push_str("\nSaved. This model does not support image previews.");
@@ -241,7 +228,7 @@ impl BuiltinTool for VisualizeTool {
                 kind: MediaKind::Image,
                 source: MediaSource::Base64 {
                     mime_type: "image/png".into(),
-                    data: BASE64.encode(preview.as_deref().unwrap_or(&artifact)),
+                    data: BASE64.encode(&preview),
                 },
             },
         ]))

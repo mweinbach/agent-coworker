@@ -49,10 +49,17 @@ tracing-subscriber.workspace = true
 trash = "5"
 url.workspace = true
 uuid.workspace = true
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gdkx11 = "0.19"
+gtk = "0.19"
+raw-window-handle = "0.6"
+wry = { version = "0.58", default-features = false, features = ["os-webview", "x11"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

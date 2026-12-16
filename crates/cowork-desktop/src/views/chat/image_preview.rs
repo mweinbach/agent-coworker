@@ -26,6 +26,10 @@ impl ImageViewer {
         self.picture.is_some() || self.chart.is_some()
     }
 
+    pub(crate) fn expanded_key(&self) -> Option<&str> {
+        self.chart.as_ref().map(|c| c.key.as_str())
+    }
+
     pub(crate) fn close(&mut self) {
         self.chart = None;
         if self.picture.take().is_some() {

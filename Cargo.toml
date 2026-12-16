@@ -85,7 +85,7 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.read-fonts]
 opt-level = 2
-# JavaScript visualizations rasterize a new SVG for each interactive frame.
+# Structured chart previews rasterize a static SVG for vision-capable models.
 [profile.dev.package.cowork-visualization]
 opt-level = 2
 [profile.dev.package.usvg]

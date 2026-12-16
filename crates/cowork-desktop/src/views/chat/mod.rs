@@ -14,6 +14,7 @@ pub mod dialogs;
 pub mod feed;
 pub mod feed_row;
 pub mod genui;
+mod html_view;
 pub mod icons;
 mod image_preview;
 pub mod interaction;
@@ -25,7 +26,6 @@ pub mod model;
 #[cfg(test)]
 mod parity_tests;
 mod row_version;
-mod scripted;
 pub mod state;
 pub(crate) mod visualization;
 mod working;

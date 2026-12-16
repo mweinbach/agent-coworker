@@ -248,7 +248,7 @@ describe("main CI workflow", () => {
   });
 
   test("installs Linux desktop linking and software Vulkan deps before cowork-desktop tests", () => {
-    for (const job of ["rust-test", "test"]) {
+    for (const job of ["rust-lint", "rust-test", "test"]) {
       expect(
         jobs[job]?.steps.some((step) => step.uses === "./.github/actions/setup-linux-desktop"),
         job,
@@ -258,6 +258,7 @@ describe("main CI workflow", () => {
       new URL("../.github/actions/setup-linux-desktop/action.yml", import.meta.url),
       "utf8",
     );
+    expect(desktopAction).toContain("libwebkit2gtk-4.1-dev");
     expect(desktopAction).toContain("libxkbcommon-dev");
     expect(desktopAction).toContain("mesa-vulkan-drivers");
     for (const relWorkflow of [

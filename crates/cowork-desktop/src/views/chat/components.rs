@@ -416,18 +416,37 @@ pub fn scroll_to_latest_pill(
     };
 
     let mut pill = row()
+        .key("jump-to-latest-pill")
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .hit()
         .items_center()
         .gap(6.0)
         .px(12.0)
-        .py(6.0)
+        .py(5.0)
         .radius(layout::RADIUS_PILL)
         .fill(t.popover_bg)
-        .hover(t.elevated_bg)
-        .border(1.0, t.border)
+        .hover(t.hover)
+        .press(rune_kit::press_over(t.hover, t.pressed))
+        .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .cursor(Cursor::Pointer)
         .on_press(on_press)
-        .child(icon(&icons::ARROW_DOWN, 14.0).color(t.text_base))
-        .child(text(label).font(k.ty.text_xsmall_medium).color(t.text_base));
+        .child(
+            icon(&icons::ARROW_DOWN, 14.0)
+                .color(t.text_base)
+                .cursor(Cursor::Pointer)
+                .a11y_hidden(),
+        )
+        .child(
+            text(label)
+                .font(k.ty.text_xsmall_medium)
+                .color(t.text_base)
+                .selectable(false)
+                .cursor(Cursor::Pointer)
+                .a11y_hidden(),
+        );
+    pill = k.elevate(pill, &k.elevation.floating);
     if k.motion.control != rune::Spring::NONE {
         pill = pill.press_scale(0.975).scale_motion(k.motion.control);
     }
@@ -486,5 +505,87 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].start, 4);
         assert_eq!(spans[0].end, 11);
+    }
+
+    #[test]
+    fn scroll_to_latest_pill_blocks_ibeam_cursor_and_fires_press() {
+        use rune::{Env, Runtime};
+
+        let mut s = AppState::default();
+        s.chat_ui.mark_jumped_to_latest("pill-test", 10);
+        s.chat_ui
+            .update_scroll_state("pill-test", Some(false), None, 10);
+        let view = |state: &AppState, _cx: &mut rune::Cx<AppState>| -> El {
+            let (k, t) = theme::build_kit(false, false, false);
+            let mut root = col().w_full().h_full().child(
+                text("Selectable table cell text underneath the floating pill.")
+                    .w_full()
+                    .h_full()
+                    .selectable(true),
+            );
+            if let Some(unseen) = state.chat_ui.feed_scroll("pill-test").jump_count(12) {
+                root = root.child(
+                    row()
+                        .key("wrap")
+                        .pin(Some(0.0), None, Some(0.0), Some(8.0))
+                        .justify_center()
+                        .transition(rune::Transition::none())
+                        .child(scroll_to_latest_pill(&k, &t, unseen, |st, _tx| {
+                            st.chat_ui.mark_jumped_to_latest("pill-test", 12);
+                        })),
+                );
+            }
+            root
+        };
+        let mut rt = Runtime::new(s, view, (420.0, 80.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        let ([left, top, w, h], _) = rt.presented("jump-to-latest-pill").unwrap();
+        let tree = rt.accessibility_json().to_string();
+        assert!(
+            tree.contains("2 new updates"),
+            "unexpected a11y tree: {tree}"
+        );
+
+        // Outside the pill the underlying text shows I-beam.
+        rt.pointer_move(10.0, 10.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Text);
+
+        // Pointer across the pill (including label region) must stay Pointer, not leak I-beam.
+        for frac in [0.2, 0.5, 0.8] {
+            rt.pointer_move(left + w * frac, top + h * 0.5);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.cursor(), Cursor::Pointer, "frac={frac}");
+        }
+
+        // Pressing dismisses immediately and removes the pill cleanly.
+        let (cx, cy) = (left + w * 0.5, top + h * 0.5);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.chat_ui.feed_scroll("pill-test").jump_count(12),
+            None
+        );
+        assert!(rt.presented("jump-to-latest-pill").is_none());
+
+        // Zero unseen count renders "Scroll to bottom".
+        let view_zero = |_: &AppState, _cx: &mut rune::Cx<AppState>| -> El {
+            let (k, t) = theme::build_kit(false, false, false);
+            scroll_to_latest_pill(&k, &t, 0, |_, _| {})
+        };
+        let mut rt_zero = Runtime::new(
+            AppState::default(),
+            view_zero,
+            (320.0, 60.0),
+            Env::new(false, 2.0),
+        );
+        rt_zero.frame(0.0);
+        assert!(
+            rt_zero
+                .accessibility_json()
+                .to_string()
+                .contains("Scroll to bottom")
+        );
     }
 }

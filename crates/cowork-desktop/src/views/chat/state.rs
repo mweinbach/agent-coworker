@@ -44,10 +44,21 @@ pub struct MentionPopoverState {
 pub(super) struct FeedScroll {
     away_from_bottom: bool,
     far_from_bottom: bool,
+    scrolled_from_top: bool,
     seen_count: Option<usize>,
 }
 
 impl FeedScroll {
+    /// Whether the user is detached from the live bottom edge.
+    pub(super) fn is_detached(self) -> bool {
+        self.away_from_bottom || self.far_from_bottom
+    }
+
+    /// Whether the viewport is scrolled down past the top edge.
+    pub(super) fn is_scrolled_from_top(self) -> bool {
+        self.scrolled_from_top
+    }
+
     /// `Some(0)` still shows the jump button when scrolled far from the latest message.
     pub(super) fn jump_count(self, total_items: usize) -> Option<usize> {
         let unseen = if self.away_from_bottom {
@@ -493,15 +504,37 @@ impl ChatUiState {
             .feed_scroll_by_thread
             .entry(thread_key.to_owned())
             .or_default();
+        let was_away = scroll.away_from_bottom;
         if let Some(at) = at_bottom {
             scroll.away_from_bottom = !at;
         }
         if let Some(far) = far_from_bottom {
             scroll.far_from_bottom = far;
         }
-        if at_bottom == Some(true) || far_from_bottom == Some(false) {
+        // Refresh the seen baseline on bottom return, near-bottom entry, and on the initial
+        // bottom -> detached transition so items that arrived while pinned are never counted
+        // as unseen updates when the user scrolls up slightly.
+        if at_bottom == Some(true)
+            || far_from_bottom == Some(false)
+            || (!was_away && at_bottom == Some(false))
+        {
             scroll.seen_count = Some(total_items);
         }
+    }
+
+    /// Records whether the viewport is near the top edge, returning `true` only when the
+    /// scrolled-from-top divider state changed.
+    pub fn update_near_top(&mut self, thread_key: &str, near_top: bool) -> bool {
+        let scrolled = !near_top;
+        let scroll = self
+            .feed_scroll_by_thread
+            .entry(thread_key.to_owned())
+            .or_default();
+        if scroll.scrolled_from_top == scrolled {
+            return false;
+        }
+        scroll.scrolled_from_top = scrolled;
+        true
     }
 
     /// Clears unseen update count when the user jumps back to the bottom.
@@ -560,5 +593,32 @@ mod tests {
         assert_eq!(ui.feed_scroll("chat").jump_count(13), Some(1));
         ui.mark_jumped_to_latest("chat", 13);
         assert_eq!(ui.feed_scroll("chat").jump_count(14), None);
+    }
+
+    #[test]
+    fn detached_after_pinned_arrivals_does_not_count_prior_items_as_new_updates() {
+        let mut ui = ChatUiState::default();
+        // Mounted at bottom with 10 items; two items then arrive while pinned.
+        ui.update_scroll_state("chat", Some(true), Some(false), 10);
+        assert!(!ui.feed_scroll("chat").is_detached());
+        assert_eq!(ui.feed_scroll("chat").jump_count(12), None);
+
+        // User scrolls up slightly while total_items is already 12.
+        ui.update_scroll_state("chat", Some(false), None, 12);
+        assert!(ui.feed_scroll("chat").is_detached());
+        assert_eq!(ui.feed_scroll("chat").jump_count(12), None);
+
+        // A second detached callback must not clear unseen items arriving after detach.
+        ui.update_scroll_state("chat", Some(false), Some(false), 12);
+        assert_eq!(ui.feed_scroll("chat").jump_count(12), None);
+        ui.update_scroll_state("chat", Some(false), Some(true), 13);
+        assert_eq!(ui.feed_scroll("chat").jump_count(13), Some(1));
+
+        assert!(!ui.update_near_top("chat", true));
+        assert!(ui.update_near_top("chat", false));
+        assert!(ui.feed_scroll("chat").is_scrolled_from_top());
+        assert!(!ui.update_near_top("chat", false));
+        assert!(ui.update_near_top("chat", true));
+        assert!(!ui.feed_scroll("chat").is_scrolled_from_top());
     }
 }

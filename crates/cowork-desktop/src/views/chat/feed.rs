@@ -100,7 +100,13 @@ enum RowSpec {
         index: usize,
     },
     /// An activity group with pre-indexed feed references; memo version is computed lazily on mount.
-    Group { key: String, group: ActivityGroup },
+    Group {
+        key: String,
+        group: ActivityGroup,
+        /// Start timestamp of the outer live `TurnWork` header when it was omitted for a single
+        /// trailing live group so the group header shows the turn timer while no tool is active.
+        inline_turn_started_at_ms: Option<i64>,
+    },
     /// The hairline between a turn's folded work and its final answer.
     WorkDivider { key: String },
 }
@@ -216,7 +222,11 @@ impl FeedRows {
                     build_feed_row(s, k, t, item, &ctx)
                 })
             }
-            RowSpec::Group { key, group } => {
+            RowSpec::Group {
+                key,
+                group,
+                inline_turn_started_at_ms,
+            } => {
                 let refs = FeedRefs::resolve(s, &self.thread_id, self.is_agent_viewer);
                 // A virtual row can outlive a transcript replacement. Indices are in ascending
                 // source order, so checking the last one bounds the entire group.
@@ -239,6 +249,7 @@ impl FeedRows {
                     external_cache: self.external_cache.clone(),
                     copied_key: self.copied_key.as_deref(),
                     shared_version: self.shared_version,
+                    inline_turn_started_at_ms: *inline_turn_started_at_ms,
                 };
                 build_activity_group_card(s, k, t, key, group, &ctx)
             }
@@ -542,6 +553,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
             }))
         });
 
+    let mut pending_inline_turn_started_at_ms: Option<i64> = None;
     let render_items_len = render_items.len();
     for (node_idx, node) in render_items.into_iter().enumerate() {
         let ts = match &node {
@@ -577,9 +589,13 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
                 });
             }
             ChatRenderItem::ActivityGroup(group) => {
+                let inline_turn_started_at_ms = pending_inline_turn_started_at_ms
+                    .take()
+                    .filter(|_| group.is_live && node_idx + 1 == render_items_len);
                 rows.push(RowSpec::Group {
                     key: format!("group:{}", group.id),
                     group,
+                    inline_turn_started_at_ms,
                 });
             }
             ChatRenderItem::WorkHeader(work) => {
@@ -589,6 +605,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
                 let redundant_live_single =
                     work.is_live() && node_idx + 2 == render_items_len && last_is_live_group;
                 if redundant_live_single {
+                    pending_inline_turn_started_at_ms = Some(work.started_at_ms);
                     continue;
                 }
                 let now_ms = (s.live_clock_secs() * 1000.0) as i64;
@@ -1161,6 +1178,51 @@ mod tests {
         rt_single.frame(1.0 / 60.0);
         assert!(rt_single.presented("work:work-u1").is_none());
         assert!(rt_single.presented("group-hdr:activity-r1").is_some());
+        let single_a11y = rt_single.accessibility_json().to_string();
+        assert!(
+            single_a11y.contains("Thinking 14s"),
+            "single live group must display turn elapsed time when WorkHeader is omitted: {single_a11y}"
+        );
+        assert!(
+            !single_a11y.contains("Thinking 13s"),
+            "single live group must use turn start time (u1), not reasoning start time (r1)"
+        );
+
+        // Advancing the live clock by 1s must invalidate the feed surface and tick the timer.
+        rt_single.update(|s, _| s.now_secs = 1_700_000_015.0);
+        rt_single.frame(1.0 / 60.0);
+        assert!(
+            rt_single
+                .accessibility_json()
+                .to_string()
+                .contains("Thinking 15s"),
+            "omitted-WorkHeader live timer must re-render every second"
+        );
+
+        // Starting a tool switches the header timer to the tool's own elapsed time (2s, not 15s).
+        rt_single.update(|s, _| {
+            s.thread_runtime_by_id
+                .get_mut("th-demo")
+                .unwrap()
+                .push_feed_item(crate::demo_tool(
+                    "cm-1",
+                    "codeMode",
+                    ToolRunStatus::Running,
+                    json!({ "code": "return 1;" }),
+                    None,
+                    1_700_000_013_000,
+                ));
+        });
+        rt_single.frame(1.0 / 60.0);
+        let running_a11y = rt_single.accessibility_json().to_string();
+        assert!(
+            running_a11y.contains("Running Code Mode 2s"),
+            "active tool must show its own elapsed time: {running_a11y}"
+        );
+        assert!(
+            !running_a11y.contains("15s"),
+            "active tool must not show cumulative turn time"
+        );
 
         let multi_live = vec![
             crate::demo_text("u1", FeedMessageRole::User, "Go", 1_700_000_000_000),
@@ -1177,6 +1239,15 @@ mod tests {
         rt_multi.update(|s, _| s.now_secs = 1_700_000_014.0);
         rt_multi.frame(1.0 / 60.0);
         assert!(rt_multi.presented("work:work-u1").is_some());
+        let multi_a11y = rt_multi.accessibility_json().to_string();
+        assert!(
+            multi_a11y.contains("Working for 14s"),
+            "multi-step live turn must keep outer Working for 14s header: {multi_a11y}"
+        );
+        assert!(
+            !multi_a11y.contains("Thinking 14s") && !multi_a11y.contains("Thinking 11s"),
+            "multi-step live turn must not show a duplicate timer on inner Thinking: {multi_a11y}"
+        );
 
         let completed = vec![
             crate::demo_text("u1", FeedMessageRole::User, "Go", 1_700_000_000_000),

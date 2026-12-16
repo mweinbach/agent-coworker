@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use rune::{Direction, El, ImageCache, Tx, col, el, icon, memo, row, spacer, text};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff, LineKind};
-use rune_kit::{ControlSize, Kit};
+use rune_kit::{ControlSize, Kit, Spinner};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -21,7 +21,7 @@ use crate::theme::{ThemeTokens, layout};
 use crate::views::base::trace::{WORKING_SLOT, code_block, trace_font, trace_mono};
 use crate::views::base::{
     Tone, TraceNote, TraceStep, TraceSummary, command_block, ghost_button, quiet_button,
-    secondary_button, trace_card, trace_detail_text, trace_output, working_dots,
+    secondary_button, trace_card, trace_detail_text, trace_output,
 };
 
 use super::attachments::{decode_image_from_uri, fitted_image, image_placeholder};
@@ -70,6 +70,10 @@ pub(super) struct ActivityCardContext<'a> {
     pub external_cache: Option<Arc<ImageCache>>,
     pub copied_key: Option<&'a str>,
     pub shared_version: u64,
+    /// When the outer live `TurnWork` header was omitted for a single-group live turn, carries
+    /// that turn's start timestamp so the inner header displays the turn elapsed time while no
+    /// tool is running. `None` when the outer `TurnWork` header is already visible.
+    pub inline_turn_started_at_ms: Option<i64>,
 }
 
 impl ActivityCardContext<'_> {
@@ -197,7 +201,7 @@ pub(super) fn build_activity_group_card(
                         .gap(layout::SPACE_SM)
                         .px(12.0)
                         .py(8.0)
-                        .child(working_dots(t))
+                        .child(Spinner::new().size(14.0).color(t.text_muted).build(k))
                         .child(
                             text(footer_label)
                                 .font(trace_font(t))
@@ -248,10 +252,10 @@ pub(super) fn build_activity_group_card(
     }
 }
 
-/// The group's one-line summary: the live phrase while it runs (showing elapsed time only for an
-/// active tool's own duration so it never duplicates or lags behind the outer turn timer); a lone
-/// step's own line ("Read  default.png"); otherwise the summary sentence. All end with the
-/// group's `+N −N` and a chevron; a failed turn adds Retry.
+/// The group's one-line summary: the live phrase while it runs (showing the active tool's own
+/// duration, or the turn's elapsed time when the outer `TurnWork` header was omitted for a
+/// single-group live turn); a lone step's own line ("Read  default.png"); otherwise the summary
+/// sentence. All end with the group's `+N −N` and a chevron; a failed turn adds Retry.
 fn build_group_summary(
     s: &AppState,
     k: &Kit,
@@ -277,14 +281,23 @@ fn build_group_summary(
             s.app_elapsed_secs,
         );
         let mut live = TraceSummary::new(phrase).working(indicator);
-        // Only time the active tool using its own start timestamp; outer TurnWork already shows
-        // the live turn timer, so inner "Thinking" must not tick a second, offset counter.
+        // Active tools time only their own duration. When no tool is running and the outer
+        // TurnWork header was omitted for a single-group live turn, show that turn's elapsed
+        // time here; otherwise TurnWork already shows it so keep the inner line un-timed.
+        let now_ms = (s.live_clock_secs() * 1000.0) as i64;
         if let Some(FeedItem::Tool { timestamp_ms, .. }) = group.active_tool(ctx.feed)
             && *timestamp_ms > 0
         {
-            let tool_elapsed_ms = ((s.live_clock_secs() * 1000.0) as i64 - *timestamp_ms).max(0);
+            let tool_elapsed_ms = (now_ms - *timestamp_ms).max(0);
             if tool_elapsed_ms >= 1000 {
                 live = live.meta(format_duration_compact(tool_elapsed_ms));
+            }
+        } else if let Some(turn_started_at_ms) = ctx.inline_turn_started_at_ms
+            && turn_started_at_ms > 0
+        {
+            let turn_elapsed_ms = (now_ms - turn_started_at_ms).max(0);
+            if turn_elapsed_ms >= 1000 {
+                live = live.meta(format_duration_compact(turn_elapsed_ms));
             }
         }
         if !active_agents.is_empty() {
@@ -585,6 +598,21 @@ fn build_step_cell(
     step.build(k, t).key(format!("tool:{id}"))
 }
 
+/// Normalizes a tool error message for inline display next to the alert icon by stripping a
+/// redundant leading `"Error: "` (ASCII case-insensitive) when non-empty text follows it.
+fn format_tool_error_display(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_at_checked("Error: ".len())
+        && prefix.eq_ignore_ascii_case("error: ")
+    {
+        let stripped = rest.trim_start();
+        if !stripped.is_empty() {
+            return stripped;
+        }
+    }
+    trimmed
+}
+
 /// What an opened step shows in its cell: its error, then by kind a command block and output, a
 /// read's path and image, an edit's diff, or the tool's formatted fields; then any images the
 /// tool returned, a truncation note, and the raw JSON disclosure.
@@ -626,7 +654,7 @@ fn build_step_body(
                 .gap(layout::SPACE_SM)
                 .child(icon(&icons::ALERT, 14.0).color(t.danger).mt(3.0))
                 .child(
-                    text(err_msg.trim().to_string())
+                    text(format_tool_error_display(err_msg).to_string())
                         .font(trace_font(t))
                         .color(t.danger)
                         .wrap()
@@ -1588,6 +1616,7 @@ mod tests {
                 external_cache: None,
                 copied_key: None,
                 shared_version: 0,
+                inline_turn_started_at_ms: None,
             };
             build_activity_group_card(s, &k, &t, "group:activity-r1", &group, &ctx)
         }
@@ -1683,5 +1712,194 @@ mod tests {
         let tree_2s = rt.accessibility_json().to_string();
         assert!(tree_2s.contains("2s"));
         assert!(!tree_2s.contains("19s"));
+    }
+
+    #[test]
+    fn inline_turn_timer_shows_when_work_header_omitted_and_yields_to_active_tool() {
+        use rune::{Cx, Env, Runtime};
+
+        fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            let rt = &s.thread_runtime_by_id["th-1"];
+            let group = ActivityGroup {
+                id: "activity-r1".into(),
+                indices: (0..rt.feed.len()).collect(),
+                is_live: true,
+                is_retryable: false,
+                default_open: false,
+            };
+            let ctx = ActivityCardContext {
+                thread_id: "th-1",
+                is_agent_viewer: false,
+                workspace_id: None,
+                workspace_path: None,
+                feed: &rt.feed,
+                item_revs: &rt.item_revs,
+                pending_interactions: &[],
+                agents: &[],
+                external_cache: None,
+                copied_key: None,
+                shared_version: 0,
+                inline_turn_started_at_ms: Some(1_000),
+            };
+            build_activity_group_card(s, &k, &t, "group:activity-r1", &group, &ctx)
+        }
+
+        // Under 1000ms elapsed: no timer shown yet.
+        let mut s = AppState {
+            scene_mode: true,
+            now_secs: 1.8,
+            app_elapsed_secs: 1.8,
+            ..Default::default()
+        };
+        s.thread_runtime_by_id
+            .entry("th-1".into())
+            .or_default()
+            .push_feed_item(FeedItem::Reasoning {
+                id: "r1".into(),
+                content: "Planning".into(),
+                mode: "reasoning".into(),
+                streaming: true,
+                timestamp_ms: 5_000,
+            });
+        let mut rt = Runtime::new(s, view, (760.0, 900.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.accessibility_json().to_string().contains("Thinking"));
+        assert!(!rt.accessibility_json().to_string().contains("0s"));
+
+        // At 15.0s, turn elapsed time is 14s (using turn start 1_000ms, not reasoning start 5_000ms).
+        rt.update(|s, _| {
+            s.now_secs = 15.0;
+            s.app_elapsed_secs = 15.0;
+        });
+        rt.frame(0.0);
+        let a11y_thinking = rt.accessibility_json().to_string();
+        assert!(a11y_thinking.contains("Thinking 14s"), "{a11y_thinking}");
+        assert!(!a11y_thinking.contains("10s"), "{a11y_thinking}");
+
+        // Once a tool runs, show only the tool's own elapsed time (2s, not cumulative 15s).
+        rt.update(|s, _| {
+            s.now_secs = 16.0;
+            s.app_elapsed_secs = 16.0;
+            let thread = s.thread_runtime_by_id.get_mut("th-1").unwrap();
+            if let FeedItem::Reasoning { streaming, .. } = &mut thread.feed[0] {
+                *streaming = false;
+            }
+            thread.push_feed_item(FeedItem::Tool {
+                id: "cm-1".into(),
+                tool_name: "codeMode".into(),
+                title: None,
+                call_id: None,
+                status: ToolRunStatus::Running,
+                input: json!({ "code": "return 42;" }),
+                output: None,
+                error: None,
+                diff: None,
+                streaming: true,
+                timestamp_ms: 14_000,
+                completed_at_ms: None,
+                output_truncated: false,
+            });
+        });
+        rt.frame(0.0);
+        let a11y_tool = rt.accessibility_json().to_string();
+        assert!(
+            a11y_tool.contains("Running Code Mode 2s"),
+            "expected active tool duration: {a11y_tool}"
+        );
+        assert!(
+            !a11y_tool.contains("15s"),
+            "must not display cumulative turn duration while a tool is active: {a11y_tool}"
+        );
+    }
+
+    #[test]
+    fn tool_error_display_strips_redundant_prefix_and_preserves_raw_json() {
+        use rune::{Cx, Env, Runtime};
+
+        assert_eq!(
+            format_tool_error_display("Error: Document types are not supported"),
+            "Document types are not supported"
+        );
+        assert_eq!(format_tool_error_display("error:   Boom"), "Boom");
+        assert_eq!(format_tool_error_display("ERROR: failed"), "failed");
+        assert_eq!(
+            format_tool_error_display("  Error: trailing space  "),
+            "trailing space"
+        );
+        assert_eq!(format_tool_error_display("Error:"), "Error:");
+        assert_eq!(format_tool_error_display("Error:   "), "Error:");
+        assert_eq!(format_tool_error_display("Error:ENOENT"), "Error:ENOENT");
+        assert_eq!(
+            format_tool_error_display("Unsupported chart element or placement: <filter>"),
+            "Unsupported chart element or placement: <filter>"
+        );
+
+        fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            let rt = &s.thread_runtime_by_id["th-1"];
+            let group = ActivityGroup {
+                id: "activity-cm-err".into(),
+                indices: vec![0],
+                is_live: false,
+                is_retryable: false,
+                default_open: true,
+            };
+            let ctx = ActivityCardContext {
+                thread_id: "th-1",
+                is_agent_viewer: false,
+                workspace_id: None,
+                workspace_path: None,
+                feed: &rt.feed,
+                item_revs: &rt.item_revs,
+                pending_interactions: &[],
+                agents: &[],
+                external_cache: None,
+                copied_key: None,
+                shared_version: 0,
+                inline_turn_started_at_ms: None,
+            };
+            build_activity_group_card(s, &k, &t, "group:activity-cm-err", &group, &ctx)
+        }
+
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        s.thread_runtime_by_id
+            .entry("th-1".into())
+            .or_default()
+            .push_feed_item(FeedItem::Tool {
+                id: "cm-err".into(),
+                tool_name: "codeMode".into(),
+                title: None,
+                call_id: None,
+                status: ToolRunStatus::Failed,
+                input: json!({ "code": "return 1;" }),
+                output: Some(json!({ "ok": false })),
+                error: Some("Error: Document types are not supported".into()),
+                diff: None,
+                streaming: false,
+                timestamp_ms: 1_000,
+                completed_at_ms: Some(1_500),
+                output_truncated: false,
+            });
+        s.chat_ui.expanded_raw_io.insert("cm-err".into());
+        let mut rt = Runtime::new(s, view, (760.0, 900.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|tx| tx == "Document types are not supported"),
+            "inline error callout must strip leading 'Error: ': {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|tx| tx.contains("\"error\": \"Error: Document types are not supported\"")),
+            "raw JSON payload must keep exact original error string: {texts:?}"
+        );
     }
 }

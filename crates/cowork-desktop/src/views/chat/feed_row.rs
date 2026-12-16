@@ -3,17 +3,21 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use cowork_protocol::TurnAttachmentInputPart;
-use rune::{Cursor, El, ImageCache, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    Cursor, El, ImageCache, Link, LinkPaint, Span, TextStyle, Tx, col, el, icon, rich, row, spacer,
+    text,
+};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Placement, scrim};
 
-use crate::actions::{Action, ShellAction};
-use crate::state::{AppState, FeedItem, FeedMessageRole, TodoItemView};
+use crate::actions::{Action, ChatAction, ShellAction};
+use crate::state::{AppState, FeedItem, FeedMessageRole, HIDDEN_RETRY_TURN_PROMPT, TodoItemView};
 use crate::theme::{ThemeTokens, layout};
-use crate::views::base::{self, Tone, status_badge};
+use crate::views::base::{self, Tone, secondary_button, status_badge};
 
 use super::attachments::user_attachment_group;
 use super::components::{canvas_request_pill, mention_rich_text};
@@ -136,7 +140,8 @@ fn build_user_message_row(
 
     let mut bubble = col()
         .key(anchor_key.clone())
-        .max_w(580.0)
+        .max_w_full()
+        .min_w(0.0)
         .shrink()
         .gap(8.0)
         .px(14.0)
@@ -212,26 +217,18 @@ fn build_user_message_row(
         bubble = bubble.child(names_row);
     }
 
-    let mut outer = col()
-        .key(format!("row:{id}"))
+    let mut bubble_col = col()
         .hover_group()
-        .w_full()
-        .max_w(768.0)
+        .max_w(580.0)
+        .shrink()
+        .min_w(0.0)
         .items_end()
         .gap(4.0)
-        .animate_layout()
-        .child(
-            row()
-                .w_full()
-                .pl(layout::SPACE_LG)
-                .justify_end()
-                .child(bubble),
-        );
+        .child(bubble);
 
     if !visible.text.is_empty() {
-        outer = outer.child(
+        bubble_col = bubble_col.child(
             row()
-                .w_full()
                 .justify_end()
                 .group_opacity(if copied { 1.0 } else { 0.0 }, 1.0)
                 .child(build_copy_chip_button(
@@ -245,7 +242,19 @@ fn build_user_message_row(
         );
     }
 
-    outer
+    col()
+        .key(format!("row:{id}"))
+        .w_full()
+        .max_w(768.0)
+        .items_end()
+        .animate_layout()
+        .child(
+            row()
+                .w_full()
+                .pl(layout::SPACE_LG)
+                .justify_end()
+                .child(bubble_col),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -385,13 +394,15 @@ fn build_error_row(
     let expanded = s.chat_ui.expanded_errors.contains(id);
     let is_long = message.len() > MAX_COLLAPSED_ERROR_CHARS
         && message.chars().count() > MAX_COLLAPSED_ERROR_CHARS;
-    let shown_text = if expanded || !is_long {
+    let truncated = is_long && !expanded;
+    let shown_text = if !truncated {
         message.to_string()
     } else {
         truncate_text(message, MAX_COLLAPSED_ERROR_CHARS)
     };
     let copy_key = format!("err:{id}:copy");
     let copied = ctx.copied_key == Some(copy_key.as_str());
+    let retry_thread_id = error_row_retry_thread_id(s, id, ctx).map(str::to_string);
 
     let mut header = row()
         .w_full()
@@ -423,6 +434,20 @@ fn build_error_row(
                 .key(format!("err-more:{id}")),
         );
     }
+    if let Some(retry_tid) = retry_thread_id {
+        actions = actions.child(
+            secondary_button("Retry")
+                .control_size(ControlSize::Small)
+                .icon(&icons::ROTATE_CCW)
+                .on_press(move |s: &mut AppState| {
+                    s.dispatch(Action::Chat(ChatAction::RetryFailedTurn {
+                        thread_id: retry_tid.clone(),
+                    }));
+                })
+                .build(k)
+                .key(format!("retry-err:{id}")),
+        );
+    }
     actions = actions.child(build_copy_chip_button(
         k,
         t,
@@ -442,15 +467,207 @@ fn build_error_row(
         .radius(layout::RADIUS_LG)
         .fill(Tone::Danger.fill(k, t))
         .child(header)
-        .child(
-            text(shown_text)
-                .font(k.ty.ui)
-                .color(t.text_base)
-                .wrap()
-                .selectable(true)
-                .w_full(),
-        )
+        .child(build_error_message_text(k, t, &shown_text, truncated))
         .child(row().w_full().justify_end().child(actions))
+}
+
+fn error_row_retry_thread_id<'a>(
+    s: &'a AppState,
+    error_id: &str,
+    ctx: &FeedRowContext<'_>,
+) -> Option<&'a str> {
+    if ctx.is_agent_viewer {
+        return None;
+    }
+    let thread_id = [
+        s.nav.current().active_thread_id.as_deref(),
+        s.thread_window_target.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|tid| {
+        s.thread_runtime_by_id.get(*tid).is_some_and(|rt| {
+            rt.feed
+                .iter()
+                .any(|item| matches!(item, FeedItem::Error { id, .. } if id == error_id))
+        })
+    })?;
+    let rt = s.thread_runtime_by_id.get(thread_id)?;
+    if rt.streaming
+        || rt.active_turn_id.is_some()
+        || rt.pending_turn_count > 0
+        || rt.sending_composer_message()
+        || rt.read_only_notice.is_some()
+        || rt.source_task.is_some()
+        || rt.transcript_only
+        || rt.hydrating
+        || rt.usage_hard_cap_reached
+    {
+        return None;
+    }
+    let err_idx = rt
+        .feed
+        .iter()
+        .rposition(|item| matches!(item, FeedItem::Error { id, .. } if id == error_id))?;
+    let superseded = rt.feed[err_idx + 1..].iter().any(|item| match item {
+        FeedItem::Error { .. } => true,
+        FeedItem::Message {
+            role: FeedMessageRole::User,
+            content,
+            ..
+        } => content.trim() != HIDDEN_RETRY_TURN_PROMPT,
+        _ => false,
+    });
+    if superseded {
+        return None;
+    }
+    let has_pending = s
+        .pending_thread_messages
+        .get(thread_id)
+        .is_some_and(|q| !q.is_empty());
+    let has_retryable_user_prompt = rt.feed[..err_idx].iter().any(|item| {
+        matches!(
+            item,
+            FeedItem::Message {
+                role: FeedMessageRole::User,
+                content,
+                attachments,
+                ..
+            } if content.trim() != HIDDEN_RETRY_TURN_PROMPT
+                && (!content.trim().is_empty() || !attachments.is_empty())
+        )
+    });
+    (has_pending || has_retryable_user_prompt).then_some(thread_id)
+}
+
+fn is_allowed_external_http_url(raw: &str) -> bool {
+    is_allowed_external_url(raw)
+        && url::Url::parse(raw.trim())
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+}
+
+fn is_url_boundary_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '<' | '>'
+                | '"'
+                | '\''
+                | '`'
+                | '\\'
+                | '^'
+                | '{'
+                | '}'
+                | '|'
+                | '…'
+                | '\u{2019}'
+                | '\u{201d}'
+        )
+}
+
+fn trim_url_trailing_punctuation(raw: &str) -> &str {
+    let mut end = raw.len();
+    loop {
+        let slice = &raw[..end];
+        let Some(ch) = slice.chars().next_back() else {
+            break;
+        };
+        let strip = match ch {
+            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            ')' => slice.matches(')').count() > slice.matches('(').count(),
+            ']' => slice.matches(']').count() > slice.matches('[').count(),
+            _ => false,
+        };
+        if !strip {
+            break;
+        }
+        end -= ch.len_utf8();
+    }
+    &raw[..end]
+}
+
+fn find_external_url_ranges(text: &str, truncated: bool) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rest = &text[pos..];
+        let scheme_len = if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("https://") {
+            Some(8)
+        } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("http://") {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(len) = scheme_len {
+            let valid_prefix = text[..pos].chars().next_back().is_none_or(|ch| {
+                !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.' | ':'))
+            });
+            if valid_prefix {
+                let raw_rel_end = rest[len..]
+                    .find(is_url_boundary_char)
+                    .map_or(rest.len(), |offset| len + offset);
+                let raw_end = pos + raw_rel_end;
+                let trimmed = trim_url_trailing_punctuation(&text[pos..raw_end]);
+                let end = pos + trimmed.len();
+                let cut_by_truncation =
+                    truncated && (text[raw_end..].starts_with('…') || text[end..].starts_with('…'));
+                if !cut_by_truncation && is_allowed_external_http_url(trimmed) {
+                    ranges.push(pos..end);
+                }
+                pos = raw_end.max(pos + len);
+                continue;
+            }
+        }
+        pos += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    ranges
+}
+
+fn build_error_message_text(k: &Kit, t: &ThemeTokens, message: &str, truncated: bool) -> El {
+    let url_ranges = find_external_url_ranges(message, truncated);
+    if url_ranges.is_empty() {
+        return text(message.to_string())
+            .font(k.ty.ui)
+            .color(t.text_base)
+            .wrap()
+            .selectable(true)
+            .w_full();
+    }
+
+    let mut spans = Vec::with_capacity(url_ranges.len());
+    let mut links = Vec::with_capacity(url_ranges.len());
+    for range in url_ranges {
+        let url = message[range.clone()].to_string();
+        spans.push(Span::new(range.start, range.end).color(t.accent));
+        links.push(
+            Link::new(range, url.clone())
+                .hover(
+                    LinkPaint::new()
+                        .color(t.accent_hover)
+                        .underline(t.accent_hover),
+                )
+                .help(url),
+        );
+    }
+
+    let mut el_text = rich(message.to_string(), spans)
+        .font(k.ty.ui)
+        .color(t.text_base)
+        .wrap()
+        .selectable(true)
+        .w_full();
+    for lnk in links {
+        el_text = el_text.link(lnk);
+    }
+    el_text.on_link(|s: &mut AppState, dest, _tx| {
+        if is_allowed_external_http_url(dest) {
+            s.dispatch(Action::Shell(ShellAction::RequestExternalUrl(
+                dest.to_string(),
+            )));
+        }
+    })
 }
 
 fn build_diagnostic_row(
@@ -861,5 +1078,355 @@ mod tests {
         let converted = to_chat_citations(&input);
         assert_eq!(converted[0].title.as_deref(), Some("Rune Kit Docs"));
         assert_eq!(converted[1].title.as_deref(), Some("Fallback Label"));
+    }
+
+    #[test]
+    fn find_external_url_ranges_handles_safe_schemes_punctuation_and_truncation() {
+        let sample = "HTTP 404: see (https://ai.google.dev/gemini-api/docs/models). Also http://example.com/a, https://en.wikipedia.org/wiki/Rust_(programming_language); HTTPS://example.org/b! Check https://example.net/c? Ignored: javascript:alert(1) file:///etc/passwd data:text/html,hi mailto:a@b.com ftp://x.example foohttps://bad.example javascript:http://bad.example https:// https://.";
+        let urls: Vec<&str> = find_external_url_ranges(sample, false)
+            .into_iter()
+            .map(|r| &sample[r])
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://ai.google.dev/gemini-api/docs/models",
+                "http://example.com/a",
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                "HTTPS://example.org/b",
+                "https://example.net/c",
+            ]
+        );
+
+        let truncated = "See https://example.com/ok and https://ai.google.dev/gemini-api/docs/mod…";
+        let truncated_urls: Vec<&str> = find_external_url_ranges(truncated, true)
+            .into_iter()
+            .map(|r| &truncated[r])
+            .collect();
+        assert_eq!(truncated_urls, vec!["https://example.com/ok"]);
+    }
+
+    fn error_card_test_state() -> AppState {
+        let mut s = AppState::default();
+        s.workspaces.push(crate::state::WorkspaceRecord::new(
+            "ws-1",
+            "Demo",
+            "/tmp/demo",
+            1,
+        ));
+        s.threads.push(crate::state::ThreadRecord {
+            id: "th-1".into(),
+            workspace_id: "ws-1".into(),
+            session_id: Some("th-1".into()),
+            provider: Some("google".into()),
+            model: Some("gemini-4-cobalt-m-eap".into()),
+            ..Default::default()
+        });
+        let rt = s.thread_runtime_by_id.entry("th-1".into()).or_default();
+        rt.hydrated = true;
+        rt.push_feed_item(FeedItem::Message {
+            id: "u-1".into(),
+            role: FeedMessageRole::User,
+            content: "Make a diagram".into(),
+            client_message_id: Some("cm-1".into()),
+            attachments: Vec::new(),
+            references: Vec::new(),
+            citations: Vec::new(),
+            streaming: false,
+            timestamp_ms: 1,
+        });
+        rt.push_feed_item(FeedItem::Error {
+            id: "err-1".into(),
+            message: "HTTP 404: Model not found. See https://ai.google.dev/gemini-api/docs/models."
+                .into(),
+            code: Some("provider_error".into()),
+            timestamp_ms: 2,
+        });
+        s.dispatch(Action::Navigate(crate::actions::NavAction::OpenThread(
+            "th-1".into(),
+        )));
+        s
+    }
+
+    #[test]
+    fn error_row_retry_visibility_and_action_respect_thread_state() {
+        use rune::{Cx, Env, Runtime};
+
+        fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            let ctx = FeedRowContext {
+                workspace_id: Some("ws-1"),
+                workspace_path: Some("/tmp/demo"),
+                catalog: &MentionCatalog::default(),
+                external_cache: None,
+                is_agent_viewer: false,
+                copied_key: None,
+                interim_note: false,
+            };
+            let item = s.thread_runtime_by_id["th-1"].feed[1].clone();
+            build_feed_row(s, &k, &t, &item, &ctx)
+        }
+
+        let mut rt = Runtime::new(
+            error_card_test_state(),
+            view,
+            (768.0, 400.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("retry-err:err-1").is_some());
+
+        // Hidden while streaming.
+        rt.update(|s, _| {
+            s.thread_runtime_by_id.get_mut("th-1").unwrap().streaming = true;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("retry-err:err-1").is_none());
+
+        // Hidden while read-only or locked by source_task.
+        rt.update(|s, _| {
+            let tr = s.thread_runtime_by_id.get_mut("th-1").unwrap();
+            tr.streaming = false;
+            tr.read_only_notice = Some(crate::state::ChatViewReadOnlyNotice {
+                id: None,
+                title: "Read only".into(),
+                detail: "Archived".into(),
+            });
+        });
+        rt.frame(0.0);
+        assert!(rt.find("retry-err:err-1").is_none());
+
+        rt.update(|s, _| {
+            let tr = s.thread_runtime_by_id.get_mut("th-1").unwrap();
+            tr.read_only_notice = None;
+            tr.source_task = Some(crate::state::SourceTaskLock {
+                task_id: "task-1".into(),
+                task_title: "Task".into(),
+                read_only: true,
+            });
+        });
+        rt.frame(0.0);
+        assert!(rt.find("retry-err:err-1").is_none());
+
+        // Hidden when pending_turn_count > 0.
+        rt.update(|s, _| {
+            let tr = s.thread_runtime_by_id.get_mut("th-1").unwrap();
+            tr.source_task = None;
+            tr.pending_turn_count = 1;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("retry-err:err-1").is_none());
+
+        // Hidden in agent viewer.
+        let (k, t) = crate::theme::build_kit(false, false, false);
+        let viewer_ctx = FeedRowContext {
+            workspace_id: Some("ws-1"),
+            workspace_path: Some("/tmp/demo"),
+            catalog: &MentionCatalog::default(),
+            external_cache: None,
+            is_agent_viewer: true,
+            copied_key: None,
+            interim_note: false,
+        };
+        assert!(error_row_retry_thread_id(&rt.state, "err-1", &viewer_ctx).is_none());
+        let _ = (k, t);
+
+        // Hidden once superseded by a newer user message.
+        rt.update(|s, _| {
+            let tr = s.thread_runtime_by_id.get_mut("th-1").unwrap();
+            tr.pending_turn_count = 0;
+            tr.push_feed_item(FeedItem::Message {
+                id: "u-2".into(),
+                role: FeedMessageRole::User,
+                content: "again".into(),
+                client_message_id: None,
+                attachments: Vec::new(),
+                references: Vec::new(),
+                citations: Vec::new(),
+                streaming: false,
+                timestamp_ms: 3,
+            });
+        });
+        rt.frame(0.0);
+        assert!(rt.find("retry-err:err-1").is_none());
+
+        // Restore trailing error, switch model, click Retry -> emits turn/start with failed prompt.
+        rt.update(|s, _| {
+            s.thread_runtime_by_id.get_mut("th-1").unwrap().feed.pop();
+            s.threads[0].model = Some("gemini-4-helium-eap".into());
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (rect, _) = rt
+            .presented("retry-err:err-1")
+            .expect("retry button mounted");
+        let x = rect[0] + rect[2] * 0.5;
+        let y = rect[1] + rect[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let retried = rt
+            .state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                crate::ws::WsCommand::SendRequest { method, params, .. }
+                    if method == "turn/start" =>
+                {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .expect("clicking Retry must emit turn/start");
+        assert_eq!(retried["threadId"], "th-1");
+        assert_eq!(retried["input"], "Make a diagram");
+        assert_eq!(
+            rt.state.threads[0].model.as_deref(),
+            Some("gemini-4-helium-eap")
+        );
+    }
+
+    #[test]
+    fn error_row_external_url_click_requests_safe_external_open() {
+        use rune::{Cx, Env, Runtime};
+
+        fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            let ctx = FeedRowContext {
+                workspace_id: Some("ws-1"),
+                workspace_path: Some("/tmp/demo"),
+                catalog: &MentionCatalog::default(),
+                external_cache: None,
+                is_agent_viewer: false,
+                copied_key: None,
+                interim_note: false,
+            };
+            let item = s.thread_runtime_by_id["th-1"].feed[1].clone();
+            build_feed_row(s, &k, &t, &item, &ctx)
+        }
+
+        let mut rt = Runtime::new(
+            error_card_test_state(),
+            view,
+            (768.0, 400.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let url = "https://ai.google.dev/gemini-api/docs/models";
+        let link_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.role == "link"
+                    || e.help.as_deref() == Some(url)
+                    || e.text.as_deref().is_some_and(|t| t.contains(url))
+            })
+            .expect("error card link element");
+        let rect = if link_el.help.as_deref() == Some(url) || link_el.role == "link" {
+            link_el.rect
+        } else {
+            // Fall back to scanning across the rendered text line for the URL hit target.
+            let y = link_el.rect[1] + 8.0;
+            let mut found = None;
+            let mut x = link_el.rect[0] + 10.0;
+            while x < link_el.rect[0] + link_el.rect[2] {
+                rt.pointer_move(x, y);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.0);
+                if rt.state.pending_external_url.is_some() {
+                    found = Some(link_el.rect);
+                    break;
+                }
+                x += 24.0;
+            }
+            assert_eq!(rt.state.pending_external_url.as_deref(), Some(url));
+            found.expect("clicking URL must set pending_external_url")
+        };
+        if rt.state.pending_external_url.is_none() {
+            let x = rect[0] + rect[2] * 0.5;
+            let y = rect[1] + rect[3] * 0.5;
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        }
+        assert_eq!(rt.state.pending_external_url.as_deref(), Some(url));
+    }
+
+    #[test]
+    fn user_message_copy_hover_is_scoped_to_right_aligned_bubble_column() {
+        use rune::{Cx, Env, Runtime};
+
+        fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            let ctx = FeedRowContext {
+                workspace_id: None,
+                workspace_path: None,
+                catalog: &MentionCatalog::default(),
+                external_cache: None,
+                is_agent_viewer: false,
+                copied_key: None,
+                interim_note: false,
+            };
+            let _ = s;
+            build_user_message_row(
+                &k,
+                &t,
+                "u-1",
+                "oh can you make me a diagram to really show it off",
+                &[],
+                &ctx,
+            )
+        }
+
+        let mut rt = Runtime::new(
+            AppState::default(),
+            view,
+            (768.0, 200.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let [bx, by, bw, bh] = rt
+            .presented("mention-anchor:u-1")
+            .expect("user bubble mounted")
+            .0;
+        assert!(
+            bx > 150.0,
+            "expected right-aligned bubble with whitespace to its left, got x={bx}"
+        );
+
+        // Hover empty whitespace far to the left of the bubble: Copy must stay hidden.
+        rt.pointer_move(24.0, by + bh * 0.5);
+        rt.frame(0.0);
+        let (_, left_op) = rt
+            .presented("msg:u-1:user-copy")
+            .expect("copy chip mounted");
+        assert!(
+            left_op < 0.05,
+            "hovering empty space left of the bubble must not reveal Copy (opacity={left_op})"
+        );
+
+        // Hover inside the bubble: Copy must appear.
+        rt.pointer_move(bx + bw * 0.5, by + bh * 0.5);
+        rt.frame(0.0);
+        let (_, bubble_op) = rt
+            .presented("msg:u-1:user-copy")
+            .expect("copy chip mounted");
+        assert!(
+            bubble_op > 0.95,
+            "hovering the user bubble must reveal Copy (opacity={bubble_op})"
+        );
     }
 }

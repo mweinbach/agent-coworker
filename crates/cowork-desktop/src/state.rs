@@ -1205,10 +1205,35 @@ impl ThreadRuntime {
     }
 
     pub(crate) fn push_feed_item(&mut self, item: FeedItem) {
+        let invalidate_errors = matches!(
+            item,
+            FeedItem::Error { .. }
+                | FeedItem::Message {
+                    role: FeedMessageRole::User,
+                    ..
+                }
+        );
+        if invalidate_errors {
+            self.bump_error_items();
+        }
         self.align_item_revs();
         let rev = self.next_feed_rev();
         self.feed.push(item);
         self.item_revs.push(rev);
+    }
+
+    /// Invalidates cached `FeedItem::Error` rows when Retry eligibility changes.
+    pub(crate) fn bump_error_items(&mut self) {
+        let mut rev = None;
+        for idx in 0..self.feed.len() {
+            if matches!(self.feed[idx], FeedItem::Error { .. }) {
+                self.align_item_revs();
+                let next = *rev.get_or_insert_with(|| self.next_feed_rev());
+                if let Some(slot) = self.item_revs.get_mut(idx) {
+                    *slot = next;
+                }
+            }
+        }
     }
 
     pub(crate) fn remove_feed_item(&mut self, index: usize) -> FeedItem {
@@ -9192,6 +9217,18 @@ impl AppState {
                 }
             }
             ChatAction::RetryFailedTurn { thread_id } => {
+                if self.thread_runtime_by_id.get(&thread_id).is_some_and(|rt| {
+                    rt.streaming
+                        || rt.active_turn_id.is_some()
+                        || rt.sending_composer_message()
+                        || rt.read_only_notice.is_some()
+                        || rt.source_task.is_some()
+                        || rt.transcript_only
+                        || rt.hydrating
+                        || rt.usage_hard_cap_reached
+                }) {
+                    return;
+                }
                 if let Some(pending) = self.shift_pending_thread_message(&thread_id) {
                     if let Some(ws_id) = self.workspace_for_thread(&thread_id) {
                         let input = build_turn_input(&pending.text, &pending.attachments);
@@ -9449,14 +9486,17 @@ impl AppState {
                     .iter()
                     .find(|t| t.id == tid)
                     .is_some_and(|t| t.draft);
-                let streaming = self
+                let (streaming, pending_turn_count, active_turn_id) = self
                     .thread_runtime_by_id
                     .get(&tid)
-                    .is_some_and(|rt| rt.streaming);
-                let active_turn_id = self
-                    .thread_runtime_by_id
-                    .get(&tid)
-                    .and_then(|rt| rt.active_turn_id.clone());
+                    .map(|rt| {
+                        (
+                            rt.streaming,
+                            rt.pending_turn_count,
+                            rt.active_turn_id.clone(),
+                        )
+                    })
+                    .unwrap_or((false, 0, None));
 
                 if is_draft {
                     self.queue_pending_thread_message(
@@ -9503,7 +9543,7 @@ impl AppState {
                     return;
                 }
 
-                if streaming && busy_policy == ThreadBusyPolicy::Queue {
+                if (streaming || pending_turn_count > 0) && busy_policy == ThreadBusyPolicy::Queue {
                     self.queue_pending_thread_message(
                         &tid,
                         PendingThreadMessage {
@@ -9515,6 +9555,9 @@ impl AppState {
                         },
                         false,
                     );
+                    let rt = self.thread_runtime_by_id.entry(tid.clone()).or_default();
+                    rt.pending_turn_count += 1;
+                    rt.bump_error_items();
                     if let Some(draft) = self.composer_drafts.get_mut(&tid) {
                         draft.text.clear();
                         draft.attachments.clear();
@@ -10192,6 +10235,7 @@ impl AppState {
                 }
             }
             rt.pending_turn_count = 0;
+            rt.bump_error_items();
             rt.last_error = Some(reason.clone());
             if let Some(msg) = first_msg {
                 rt.composer_submission = Some(ComposerSubmissionState {
@@ -10282,11 +10326,11 @@ impl AppState {
             .entry(thread_id.to_string())
             .or_default();
         let optimistic_id = format!("optimistic-{client_id}");
-        if !rt
+        let optimistic_exists = rt
             .feed
             .iter()
-            .any(|item| feed_item_id(item) == optimistic_id)
-        {
+            .any(|item| feed_item_id(item) == optimistic_id);
+        if !optimistic_exists {
             rt.pending_turn_count += 1;
             rt.push_feed_item(FeedItem::Message {
                 id: optimistic_id,
@@ -10299,6 +10343,9 @@ impl AppState {
                 streaming: false,
                 timestamp_ms,
             });
+        } else if rt.pending_turn_count == 0 {
+            rt.pending_turn_count = 1;
+            rt.bump_error_items();
         }
         rt.claim_composer_submission(
             ComposerSubmissionState {
@@ -10382,6 +10429,7 @@ impl AppState {
                 rt.remove_feed_item(index);
             }
             rt.pending_turn_count = rt.pending_turn_count.saturating_sub(1);
+            rt.bump_error_items();
             rt.settle_composer_submissions();
         } else {
             rt.remove_submission_where(is_request);
@@ -10390,6 +10438,7 @@ impl AppState {
             if replayed {
                 // An idempotent replay returns a receipt without broadcasting another turn.
                 rt.pending_turn_count = rt.pending_turn_count.saturating_sub(1);
+                rt.bump_error_items();
             }
             let thread_id = thread_id.clone();
             if optimistic_index.is_some() {
@@ -12907,8 +12956,9 @@ impl AppState {
                         .thread_runtime_by_id
                         .entry(tid.to_string())
                         .or_default();
-                    if status == "idle" || status == "completed" {
+                    if (status == "idle" || status == "completed") && rt.streaming {
                         rt.streaming = false;
+                        rt.bump_error_items();
                     }
                 }
             }
@@ -13095,6 +13145,7 @@ impl AppState {
         rt.active_turn_id = turn_id;
         rt.pending_turn_count = rt.pending_turn_count.saturating_sub(1);
         rt.last_error = None;
+        rt.bump_error_items();
     }
 
     fn reduce_turn_completed(&mut self, workspace_id: &str, params: &Value, now_ms: i64) {
@@ -13157,19 +13208,60 @@ impl AppState {
             }
         }
         if status == "failed" {
-            let msg = err_msg.unwrap_or_else(|| "Turn failed".to_string());
-            rt.last_error = Some(msg.clone());
-            rt.push_feed_item(FeedItem::Error {
-                id: format!("turn-err-{now_ms}"),
-                message: msg,
-                code: None,
-                timestamp_ms: now_ms,
+            let tail_start = rt
+                .feed
+                .iter()
+                .rposition(|item| {
+                    matches!(
+                        item,
+                        FeedItem::Message {
+                            role: FeedMessageRole::User,
+                            ..
+                        }
+                    )
+                })
+                .map_or(0, |idx| idx + 1);
+            let prior_turn_error = rt.last_error.is_some()
+                && rt.feed[tail_start..]
+                    .iter()
+                    .any(|item| matches!(item, FeedItem::Error { .. }));
+            let has_duplicate_msg = err_msg.as_deref().is_some_and(|m| {
+                let trimmed = m.trim();
+                trimmed.is_empty()
+                    || trimmed == "Turn failed"
+                    || rt.feed[tail_start..].iter().any(|item| {
+                        matches!(item, FeedItem::Error { message, .. } if message == trimmed)
+                    })
             });
+            let skip_error_card = prior_turn_error && (err_msg.is_none() || has_duplicate_msg);
+            if !skip_error_card {
+                let msg = err_msg
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| "Turn failed".to_string());
+                rt.last_error = Some(msg.clone());
+                rt.push_feed_item(FeedItem::Error {
+                    id: format!("turn-err-{now_ms}"),
+                    message: msg,
+                    code: None,
+                    timestamp_ms: now_ms,
+                });
+            }
         }
+        rt.bump_error_items();
         if !is_active {
             rt.unread = true;
         }
         self.flush_next_pending_message(workspace_id, &tid);
+        if let Some(remaining) = self
+            .pending_thread_messages
+            .get(&tid)
+            .map(VecDeque::len)
+            .filter(|&len| len > 0)
+            && let Some(rt) = self.thread_runtime_by_id.get_mut(&tid)
+            && rt.pending_turn_count > 0
+        {
+            rt.pending_turn_count += remaining;
+        }
         let needs_rehydrate = self
             .thread_runtime_by_id
             .get(&tid)
@@ -15393,6 +15485,7 @@ impl AppState {
                 rt.retain_feed(|item| feed_item_id(item) != optimistic_id);
             }
             rt.pending_turn_count = 0;
+            rt.bump_error_items();
             rt.last_error = Some(err.message.clone());
             if let Some(mut sub) = rt
                 .composer_submission
@@ -18875,19 +18968,24 @@ impl AppState {
 
         for (tid, rt) in self.thread_runtime_by_id.iter_mut() {
             if let Some(lock) = active_locks.get(tid) {
-                rt.source_task = Some(lock.clone());
+                if rt.source_task.as_ref() != Some(lock) {
+                    rt.source_task = Some(lock.clone());
+                    rt.bump_error_items();
+                }
             } else if rt.source_task.as_ref().is_some_and(|existing| {
                 ws_thread_ids.contains(tid) || ws_task_ids.contains(&existing.task_id)
             }) {
                 rt.source_task = None;
+                rt.bump_error_items();
             }
         }
 
         for (tid, lock) in active_locks {
-            self.thread_runtime_by_id
-                .entry(tid)
-                .or_default()
-                .source_task = Some(lock);
+            let rt = self.thread_runtime_by_id.entry(tid).or_default();
+            if rt.source_task.as_ref() != Some(&lock) {
+                rt.source_task = Some(lock);
+                rt.bump_error_items();
+            }
         }
     }
 
@@ -39726,5 +39824,430 @@ mod tests {
         state.begin_window_turn();
         assert!(!state.chat_ui.cancel_subagents_open);
         assert!(state.chat_ui.cancel_subagents_thread_id.is_none());
+    }
+
+    #[test]
+    fn turn_completed_failure_deduplicates_prior_error_item_and_bumps_rev() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".into(),
+            workspace_id: "ws-1".into(),
+            ..Default::default()
+        });
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/started",
+            json!({ "threadId": "th-1", "turnId": "turn-1" }),
+        );
+        state.apply_ws_notification(
+            "ws-1",
+            "item/started",
+            json!({
+                "threadId": "th-1",
+                "item": {
+                    "id": "err-1",
+                    "type": "error",
+                    "code": "provider_error",
+                    "message": "HTTP 404: Model 'bad-model' not found. See https://ai.google.dev/gemini-api/docs/models"
+                }
+            }),
+        );
+        let rev_before = state.thread_runtime_by_id["th-1"].item_revs[0];
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({
+                "threadId": "th-1",
+                "turn": { "id": "turn-1", "status": "failed" }
+            }),
+        );
+        let rt = &state.thread_runtime_by_id["th-1"];
+        let errors: Vec<_> = rt
+            .feed
+            .iter()
+            .filter_map(|item| match item {
+                FeedItem::Error { message, code, .. } => Some((message.as_str(), code.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].1, Some("provider_error"));
+        assert!(errors[0].0.contains("HTTP 404"));
+        assert_eq!(rt.last_error.as_deref(), Some(errors[0].0));
+        assert!(
+            rt.item_revs[0] > rev_before,
+            "turn/completed must bump error item rev so Retry visibility refreshes"
+        );
+
+        // cowork_event("error") followed by generic/duplicate turn/completed error also deduplicates.
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/started",
+            json!({ "threadId": "th-1", "turnId": "turn-2" }),
+        );
+        state.apply_ws_notification(
+            "ws-1",
+            "cowork/session/info",
+            json!({
+                "event": {
+                    "threadId": "th-1",
+                    "type": "error",
+                    "code": "provider_error",
+                    "message": "Rate limit exceeded"
+                }
+            }),
+        );
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({
+                "threadId": "th-1",
+                "turn": { "id": "turn-2", "status": "failed", "error": { "message": "Turn failed" } }
+            }),
+        );
+        let errors_after_t2: Vec<_> = state.thread_runtime_by_id["th-1"]
+            .feed
+            .iter()
+            .filter(|item| matches!(item, FeedItem::Error { .. }))
+            .collect();
+        assert_eq!(errors_after_t2.len(), 2);
+        assert_eq!(
+            state.thread_runtime_by_id["th-1"].last_error.as_deref(),
+            Some("Rate limit exceeded")
+        );
+
+        // A failed turn with no prior error item still appends one "Turn failed" error card.
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/started",
+            json!({ "threadId": "th-1", "turnId": "turn-3" }),
+        );
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({
+                "threadId": "th-1",
+                "turn": { "id": "turn-3", "status": "failed" }
+            }),
+        );
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert_eq!(
+            rt.feed
+                .iter()
+                .filter(|item| matches!(item, FeedItem::Error { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(rt.last_error.as_deref(), Some("Turn failed"));
+    }
+
+    #[test]
+    fn turn_completed_failure_keeps_distinct_error_message() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".into(),
+            workspace_id: "ws-1".into(),
+            ..Default::default()
+        });
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/started",
+            json!({ "threadId": "th-1", "turnId": "turn-1" }),
+        );
+        state.apply_ws_notification(
+            "ws-1",
+            "item/started",
+            json!({
+                "threadId": "th-1",
+                "item": {
+                    "id": "err-1",
+                    "type": "error",
+                    "code": "provider_error",
+                    "message": "Upstream timeout"
+                }
+            }),
+        );
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({
+                "threadId": "th-1",
+                "turn": { "id": "turn-1", "status": "failed", "error": { "message": "HTTP 500: Fatal" } }
+            }),
+        );
+        let errors: Vec<_> = state.thread_runtime_by_id["th-1"]
+            .feed
+            .iter()
+            .filter_map(|item| match item {
+                FeedItem::Error { message, .. } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, vec!["Upstream timeout", "HTTP 500: Fatal"]);
+    }
+
+    #[test]
+    fn retry_failed_turn_ignores_busy_and_read_only_threads() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".into(),
+            workspace_id: "ws-1".into(),
+            ..Default::default()
+        });
+        let rt = state.thread_runtime_by_id.entry("th-1".into()).or_default();
+        rt.push_feed_item(FeedItem::Message {
+            id: "u-1".into(),
+            role: FeedMessageRole::User,
+            content: "Try again".into(),
+            client_message_id: Some("cm-1".into()),
+            attachments: Vec::new(),
+            references: Vec::new(),
+            citations: Vec::new(),
+            streaming: false,
+            timestamp_ms: 1,
+        });
+        rt.push_feed_item(FeedItem::Error {
+            id: "err-1".into(),
+            message: "HTTP 404".into(),
+            code: Some("provider_error".into()),
+            timestamp_ms: 2,
+        });
+
+        // Streaming blocks retry.
+        state
+            .thread_runtime_by_id
+            .get_mut("th-1")
+            .unwrap()
+            .streaming = true;
+        state.dispatch(Action::Chat(ChatAction::RetryFailedTurn {
+            thread_id: "th-1".into(),
+        }));
+        assert!(thread_requests_since(&state, 0, "turn/start").is_empty());
+
+        // Read-only notice blocks retry.
+        let rt = state.thread_runtime_by_id.get_mut("th-1").unwrap();
+        rt.streaming = false;
+        rt.read_only_notice = Some(ChatViewReadOnlyNotice {
+            id: None,
+            title: "Read only".into(),
+            detail: "Locked".into(),
+        });
+        state.dispatch(Action::Chat(ChatAction::RetryFailedTurn {
+            thread_id: "th-1".into(),
+        }));
+        assert!(thread_requests_since(&state, 0, "turn/start").is_empty());
+
+        // Source task lock blocks retry.
+        let rt = state.thread_runtime_by_id.get_mut("th-1").unwrap();
+        rt.read_only_notice = None;
+        rt.source_task = Some(SourceTaskLock {
+            task_id: "task-1".into(),
+            task_title: "Locked task".into(),
+            read_only: true,
+        });
+        state.dispatch(Action::Chat(ChatAction::RetryFailedTurn {
+            thread_id: "th-1".into(),
+        }));
+        assert!(thread_requests_since(&state, 0, "turn/start").is_empty());
+    }
+
+    #[test]
+    fn initial_send_and_queued_follow_ups_track_pending_turn_count_accurately() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state
+            .workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
+        state.threads.push(ThreadRecord {
+            id: "th-1".into(),
+            workspace_id: "ws-1".into(),
+            session_id: Some("th-1".into()),
+            ..Default::default()
+        });
+
+        // Initial idle send: pending_turn_count == 1, streaming == false (no queued follow-up).
+        state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some("th-1".into()),
+            text: "First prompt".into(),
+            busy_policy: ThreadBusyPolicy::Queue,
+            attachments: Vec::new(),
+            references: Vec::new(),
+        }));
+        let turns = thread_requests_since(&state, 0, "turn/start");
+        assert_eq!(turns.len(), 1);
+        let first_rpc = turns[0].0;
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(!rt.streaming);
+        assert_eq!(rt.pending_turn_count, 1);
+        assert!(!state.pending_thread_messages.contains_key("th-1"));
+
+        // Acknowledge turn/start before turn/started arrives.
+        state.apply_ws_response("ws-1", first_rpc, "turn/start", Ok(json!({})));
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(!rt.streaming);
+        assert_eq!(rt.pending_turn_count, 1);
+
+        // Two follow-ups sent with Queue while initial turn is unstarted must queue instead of
+        // firing extra turn/start RPCs immediately.
+        for follow_up in ["Second prompt", "Third prompt"] {
+            state.dispatch(Action::Chat(ChatAction::SendMessage {
+                thread_id: Some("th-1".into()),
+                text: follow_up.into(),
+                busy_policy: ThreadBusyPolicy::Queue,
+                attachments: Vec::new(),
+                references: Vec::new(),
+            }));
+        }
+        assert_eq!(thread_requests_since(&state, 0, "turn/start").len(), 1);
+        assert_eq!(state.pending_thread_messages["th-1"].len(), 2);
+        assert_eq!(state.thread_runtime_by_id["th-1"].pending_turn_count, 3);
+
+        // turn/started for turn 1 decrements the initial in-flight slot; 2 follow-ups remain.
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/started",
+            json!({ "threadId": "th-1", "turnId": "turn-1" }),
+        );
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(rt.streaming);
+        assert_eq!(rt.pending_turn_count, 2);
+
+        // turn/completed for turn 1 flushes "Second prompt" and leaves 1 queued ("Third prompt").
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({ "threadId": "th-1", "turnId": "turn-1", "status": "completed" }),
+        );
+        let turns = thread_requests_since(&state, 0, "turn/start");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].2["input"], "Second prompt");
+        assert_eq!(state.pending_thread_messages["th-1"].len(), 1);
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(!rt.streaming);
+        assert_eq!(rt.pending_turn_count, 2);
+
+        // Complete turn 2: flushes "Third prompt" with pending_turn_count == 1 (0 waiting).
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/started",
+            json!({ "threadId": "th-1", "turnId": "turn-2" }),
+        );
+        assert_eq!(state.thread_runtime_by_id["th-1"].pending_turn_count, 1);
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({ "threadId": "th-1", "turnId": "turn-2", "status": "completed" }),
+        );
+        let turns = thread_requests_since(&state, 0, "turn/start");
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[2].2["input"], "Third prompt");
+        assert!(!state.pending_thread_messages.contains_key("th-1"));
+        assert_eq!(state.thread_runtime_by_id["th-1"].pending_turn_count, 1);
+
+        // Complete turn 3: fully idle.
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/started",
+            json!({ "threadId": "th-1", "turnId": "turn-3" }),
+        );
+        assert_eq!(state.thread_runtime_by_id["th-1"].pending_turn_count, 0);
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({ "threadId": "th-1", "turnId": "turn-3", "status": "completed" }),
+        );
+        let rt = &state.thread_runtime_by_id["th-1"];
+        assert!(!rt.streaming);
+        assert_eq!(rt.pending_turn_count, 0);
+    }
+
+    #[test]
+    fn queued_draft_message_keeps_pending_turn_count_when_flushed_after_turn_completed() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state
+            .workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
+        state.threads.push(ThreadRecord {
+            id: "draft-1".into(),
+            workspace_id: "ws-1".into(),
+            draft: true,
+            ..Default::default()
+        });
+
+        state.dispatch(Action::Chat(ChatAction::SendMessage {
+            thread_id: Some("draft-1".into()),
+            text: "First draft prompt".into(),
+            busy_policy: ThreadBusyPolicy::Queue,
+            attachments: Vec::new(),
+            references: Vec::new(),
+        }));
+        let start_rpc = thread_requests_since(&state, 0, "thread/start")[0].0;
+        assert_eq!(state.thread_runtime_by_id["draft-1"].pending_turn_count, 1);
+
+        // Simulate a 2nd draft message already queued with its optimistic item (as in the
+        // `creation_in_flight` path) before `thread/start` completes.
+        state.queue_pending_thread_message(
+            "draft-1",
+            PendingThreadMessage {
+                text: "Second draft prompt".into(),
+                client_message_id: Some("cm-draft-2".into()),
+                ..Default::default()
+            },
+            false,
+        );
+        let draft_rt = state.thread_runtime_by_id.get_mut("draft-1").unwrap();
+        draft_rt.pending_turn_count += 1;
+        draft_rt.push_feed_item(FeedItem::Message {
+            id: "optimistic-cm-draft-2".into(),
+            role: FeedMessageRole::User,
+            content: "Second draft prompt".into(),
+            client_message_id: Some("cm-draft-2".into()),
+            attachments: Vec::new(),
+            references: Vec::new(),
+            citations: Vec::new(),
+            streaming: false,
+            timestamp_ms: 2,
+        });
+        assert_eq!(state.thread_runtime_by_id["draft-1"].pending_turn_count, 2);
+
+        state.apply_ws_response(
+            "ws-1",
+            start_rpc,
+            "thread/start",
+            Ok(json!({ "thread": { "id": "th-srv", "title": "Draft" } })),
+        );
+        assert_eq!(state.thread_runtime_by_id["th-srv"].pending_turn_count, 2);
+
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/started",
+            json!({ "threadId": "th-srv", "turnId": "turn-1" }),
+        );
+        assert_eq!(state.thread_runtime_by_id["th-srv"].pending_turn_count, 1);
+
+        // turn/completed flushes the 2nd draft message, whose optimistic row already exists.
+        state.apply_ws_notification(
+            "ws-1",
+            "turn/completed",
+            json!({ "threadId": "th-srv", "turnId": "turn-1", "status": "completed" }),
+        );
+        let turns = thread_requests_since(&state, 0, "turn/start");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].2["input"], "Second draft prompt");
+        assert_eq!(state.thread_runtime_by_id["th-srv"].pending_turn_count, 1);
     }
 }

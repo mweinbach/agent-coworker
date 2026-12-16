@@ -387,20 +387,30 @@ pub fn discover_installed_plugin_roots(
     let mut warnings = Vec::new();
     let mut out = Vec::new();
 
-    let scope_roots: [(PluginScope, Vec<PathBuf>); 2] = [
+    type ScopedPluginRoots = (PluginScope, Vec<(Option<PathBuf>, PathBuf)>);
+    let scope_roots: [ScopedPluginRoots; 2] = [
         (
             PluginScope::Workspace,
-            dedup_paths(vec![
-                config.workspace_plugins_dir.clone(),
-                config.workspace_agents_dir.join("plugins"),
-            ]),
+            vec![
+                (
+                    Some(config.project_cowork_dir.clone()),
+                    config.workspace_plugins_dir.clone(),
+                ),
+                (
+                    Some(config.workspace_agents_dir.clone()),
+                    config.workspace_agents_dir.join("plugins"),
+                ),
+            ],
         ),
         (
             PluginScope::User,
             dedup_paths(vec![
                 config.user_plugins_dir.clone(),
                 config.user_agents_dir.join("plugins"),
-            ]),
+            ])
+            .into_iter()
+            .map(|p| (None, p))
+            .collect(),
         ),
     ];
 
@@ -408,8 +418,21 @@ pub fn discover_installed_plugin_roots(
         let overrides = read_plugin_overrides(config, scope);
         let mut seen_ids = BTreeSet::new();
         let mut seen_canonical_roots = BTreeSet::new();
+        let mut seen_bases = BTreeSet::new();
 
-        for base_dir in bases {
+        for (workspace_anchor, base_dir) in bases {
+            if !seen_bases.insert(base_dir.clone()) {
+                continue;
+            }
+            if let Some(ref anchor) = workspace_anchor
+                && let Err(err) = crate::ensure_unlinked_workspace_path(anchor, &base_dir)
+            {
+                warnings.push(format!(
+                    "Skipping symlinked workspace plugins root {}: {err}",
+                    base_dir.display()
+                ));
+                continue;
+            }
             if !base_dir.is_dir() {
                 continue;
             }
@@ -417,7 +440,21 @@ pub fn discover_installed_plugin_roots(
 
             // 1. Local `marketplace.json` inside `<base_dir>/marketplace.json` (if present)
             let local_mp_path = base_dir.join("marketplace.json");
-            if local_mp_path.is_file() {
+            let mp_link_safe = match workspace_anchor.as_ref() {
+                Some(anchor) => match crate::ensure_unlinked_workspace_path(anchor, &local_mp_path)
+                {
+                    Ok(()) => true,
+                    Err(err) => {
+                        warnings.push(format!(
+                            "Skipping symlinked workspace marketplace manifest {}: {err}",
+                            local_mp_path.display()
+                        ));
+                        false
+                    }
+                },
+                None => is_inside(&base_canon, &canonicalize_sync(&local_mp_path)),
+            };
+            if mp_link_safe && local_mp_path.is_file() {
                 match crate::read_config_file(&local_mp_path)
                     .ok()
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())

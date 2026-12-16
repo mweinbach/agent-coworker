@@ -3,7 +3,7 @@
 //! Module boundaries owned by this crate:
 //! - **`sessions.db` engine**: Bundled `rusqlite` in WAL mode with split read-write and
 //!   committed read-only handles, `0600` private permissions, corrupt-DB `.corrupt.<ts>.bak`
-//!   quarantine, schema migrations `1..28` (including retired `13..15` reconciliation and
+//!   quarantine, schema migrations `1..29` (including retired `13..15` reconciliation and
 //!   idempotent legacy `sessions/*.json` import), and workspace-scoped startup stale-state
 //!   reconciliation.
 //! - **`ThreadJournal`**: Asynchronous monotonic per-thread JSON-RPC event journal with
@@ -47,8 +47,8 @@ pub use memory_store::{
 pub use migrations::{
     BASE_SCHEMA_MIGRATION, EXTERNAL_CONVERSATION_IMPORTS_MIGRATION, LATEST_SCHEMA_MIGRATION,
     LEGACY_IMPORT_MIGRATION, THREAD_CREATION_KEYS_MIGRATION, THREAD_JOURNAL_FAILURES_MIGRATION,
-    THREAD_JOURNAL_MIGRATION, THREAD_METADATA_MIGRATION, bootstrap_session_db,
-    get_applied_migration_versions,
+    THREAD_JOURNAL_MIGRATION, THREAD_METADATA_MIGRATION, THREAD_ORGANIZATION_MIGRATION,
+    bootstrap_session_db, get_applied_migration_versions,
 };
 pub use session_db::{DEFAULT_BUSY_TIMEOUT_MS, SessionDb};
 pub use task_review_policy::{
@@ -88,7 +88,8 @@ pub use types::{
     PersistedSessionSummary, PersistedThreadJournalEvent, PersistedThreadJournalFailure,
     PersistedThreadMetadata, PersistedThreadMetadataPatch, SessionDbOptions, SessionKind,
     SessionPersistenceStatus, SessionTitleSource, StartupReconciliationReport, TaskThreadInput,
-    ThreadJournalEventInput, WorkItemInput, resolve_restored_agent_execution_state,
+    ThreadJournalEventInput, ThreadSection, UpsertThreadSectionInput, WorkItemInput,
+    resolve_restored_agent_execution_state,
 };
 pub use write_coordinator::{
     DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_HEARTBEAT_MS, DEFAULT_RETRY_DELAY_MS,
@@ -99,7 +100,7 @@ pub use write_coordinator::{
 /// Target schema migration version for `~/.cowork/sessions.db`.
 pub const LATEST_SESSION_DB_SCHEMA_VERSION: u32 = LATEST_SCHEMA_MIGRATION;
 
-/// Latest `sessions.db` schema migration version (`1..28`).
+/// Latest `sessions.db` schema migration version (`1..29`).
 pub const LATEST_SESSION_DB_MIGRATION: u32 = LATEST_SCHEMA_MIGRATION;
 
 /// Relative path under `<coworkHome>` for the cross-process session DB write directory lock.
@@ -128,8 +129,8 @@ mod tests {
 
     #[test]
     fn storage_invariants_match_contract_constants() {
-        assert_eq!(LATEST_SESSION_DB_SCHEMA_VERSION, 28);
-        assert_eq!(LATEST_SESSION_DB_MIGRATION, 28);
+        assert_eq!(LATEST_SESSION_DB_SCHEMA_VERSION, 29);
+        assert_eq!(LATEST_SESSION_DB_MIGRATION, 29);
         assert_eq!(
             SESSION_DB_WRITE_LOCK_REL_PATH,
             "locks/session-db-write.lock"

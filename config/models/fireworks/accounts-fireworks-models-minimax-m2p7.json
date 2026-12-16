@@ -4,7 +4,5 @@
   "displayName": "MiniMax M2.7",
   "knowledgeCutoff": "March 2025",
   "supportsImageInput": false,
-  "promptTemplate": "system.md",
-  "providerOptionsDefaults": {},
-  "isDefault": false
+  "promptTemplate": "system.md"
 }

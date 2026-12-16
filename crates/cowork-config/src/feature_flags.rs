@@ -175,7 +175,7 @@ pub fn feature_flag_definition(id: FeatureFlagId) -> FeatureFlagDefinition {
             description: "Enable phone pairing and relay access while the desktop app is open.",
             default_enabled: false,
             env_override: Some("COWORK_ENABLE_REMOTE_ACCESS"),
-            packaged_availability: Some(PackagedAvailability::ForcedOff),
+            packaged_availability: Some(PackagedAvailability::Normal),
             restart_required: Some(true),
         },
         FeatureFlagId::WorkspacePicker => FeatureFlagDefinition {
@@ -210,7 +210,7 @@ pub fn feature_flag_definition(id: FeatureFlagId) -> FeatureFlagDefinition {
             label: "Canvas",
             description: "Work alongside the agent on documents in the right sidebar. Allows real-time edits, commenting, and collaborative writing.",
             default_enabled: false,
-            env_override: None,
+            env_override: Some("COWORK_ENABLE_CANVAS"),
             packaged_availability: None,
             restart_required: None,
         },
@@ -250,42 +250,33 @@ pub struct ResolveFeatureFlagsOptions<'a> {
     pub overrides: Option<FeatureFlagOverrides>,
 }
 
-/// Evaluates all 8 feature flags identically to `src/shared/featureFlags.ts`.
+/// The optional desktop features are user preferences in packaged builds too.
+/// Explicit environment policy wins over these saved choices. Other local
+/// overrides remain developer-only.
 pub fn resolve_feature_flags(options: ResolveFeatureFlagsOptions<'_>) -> FeatureFlags {
     let mut values = FeatureFlags::default();
-
     for id in ALL_FEATURE_FLAG_IDS {
         let def = feature_flag_definition(id);
-        values.set(id, def.default_enabled);
-        if let Some(env_key) = def.env_override
-            && let Some(env_map) = options.env
-            && let Some(parsed) = parse_env_flag_boolean(env_map.get(env_key).map(String::as_str))
+        let env = def
+            .env_override
+            .and_then(|key| parse_env_flag_boolean(options.env?.get(key).map(String::as_str)));
+        let saved = options.overrides.as_ref().and_then(|o| o.get(id));
+        let enabled = if options.is_packaged
+            && def.packaged_availability == Some(PackagedAvailability::ForcedOff)
         {
-            values.set(id, parsed);
-        }
+            false
+        } else if matches!(
+            id,
+            FeatureFlagId::Tasks | FeatureFlagId::Canvas | FeatureFlagId::RemoteAccess
+        ) {
+            env.or(saved).unwrap_or(def.default_enabled)
+        } else if options.is_packaged {
+            env.unwrap_or(def.default_enabled)
+        } else {
+            saved.or(env).unwrap_or(def.default_enabled)
+        };
+        values.set(id, enabled);
     }
-
-    // Locally persisted/dev overrides only apply when !is_packaged.
-    if !options.is_packaged
-        && let Some(overrides) = options.overrides
-    {
-        for id in ALL_FEATURE_FLAG_IDS {
-            if let Some(ov) = overrides.get(id) {
-                values.set(id, ov);
-            }
-        }
-    }
-
-    // Packaged builds enforce forced-off clamps regardless of env or local overrides.
-    if options.is_packaged {
-        for id in ALL_FEATURE_FLAG_IDS {
-            let def = feature_flag_definition(id);
-            if def.packaged_availability == Some(PackagedAvailability::ForcedOff) {
-                values.set(id, false);
-            }
-        }
-    }
-
     values
 }
 

@@ -4,11 +4,10 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 publish = false
-description = "Embedded QuickJS + oxc TypeScript-stripping isolate runtime for codeMode and deterministic workflows."
+description = "oxc TypeScript stripping plus the psychoscript (codeMode) and QuickJS (workflow) isolate runtimes."
 
 [dependencies]
 async-trait.workspace = true
-cowork-storage.workspace = true
 hex.workspace = true
 jsonschema.workspace = true
 oxc_allocator.workspace = true
@@ -19,6 +18,7 @@ oxc_semantic.workspace = true
 oxc_span.workspace = true
 oxc_transformer.workspace = true
 parking_lot.workspace = true
+psychoscript.workspace = true
 regex.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
@@ -30,4 +30,5 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+cowork-storage.workspace = true
 tempfile.workspace = true

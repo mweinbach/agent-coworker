@@ -41,8 +41,6 @@ const agentProfileDefinitionSchema = z
   })
   .strict();
 
-export type AgentProfileDefinition = z.infer<typeof agentProfileDefinitionSchema>;
-
 export const agentProfileSnapshotSchema = z
   .object({
     id: agentProfileIdSchema,
@@ -79,8 +77,6 @@ const agentProfileCatalogEntrySchema = z
   })
   .strict();
 
-export type AgentProfileCatalogEntry = z.infer<typeof agentProfileCatalogEntrySchema>;
-
 const agentProfileDiagnosticSchema = z
   .object({
     scope: agentProfileScopeSchema,
@@ -89,8 +85,6 @@ const agentProfileDiagnosticSchema = z
     message: z.string().trim().min(1),
   })
   .strict();
-
-type AgentProfileDiagnostic = z.infer<typeof agentProfileDiagnosticSchema>;
 
 export const agentProfilesCatalogSchema = z
   .object({
@@ -104,24 +98,9 @@ export const agentProfilesCatalogSchema = z
   })
   .strict();
 
-export type AgentProfilesCatalog = z.infer<typeof agentProfilesCatalogSchema>;
-
-export type AgentProfileUpsertInput = AgentProfileDefinition & {
-  scope: AgentProfileScope;
-};
-
 export const agentProfileUpsertInputSchema = agentProfileDefinitionSchema.extend({
   scope: agentProfileScopeSchema,
 });
-
-const agentProfileWorkspaceOverridesSchema = z
-  .object({
-    version: z.literal(1).default(1),
-    disabledGlobalProfileIds: z.array(agentProfileIdSchema).default([]),
-  })
-  .strict();
-
-type AgentProfileWorkspaceOverrides = z.infer<typeof agentProfileWorkspaceOverridesSchema>;
 
 export const agentProfileCopyInputSchema = z
   .object({
@@ -132,32 +111,6 @@ export const agentProfileCopyInputSchema = z
   })
   .strict();
 
-export type AgentProfileCopyInput = z.infer<typeof agentProfileCopyInputSchema>;
-
 export function buildAgentProfileRef(scope: AgentProfileScope, id: string): string {
   return `${scope}:${id}`;
-}
-
-function createAgentProfileSnapshot(
-  scope: AgentProfileScope,
-  profile: AgentProfileDefinition,
-  resolvedAt = new Date().toISOString(),
-): AgentProfileSnapshot {
-  return agentProfileSnapshotSchema.parse({
-    id: profile.id,
-    ref: buildAgentProfileRef(scope, profile.id),
-    scope,
-    displayName: profile.displayName,
-    description: profile.description,
-    baseRole: profile.baseRole,
-    prompt: profile.prompt,
-    allowedBuiltInTools: profile.allowedBuiltInTools,
-    allowedMcpServers: profile.allowedMcpServers,
-    skillNames: profile.skillNames,
-    ...(profile.model ? { model: profile.model } : {}),
-    ...(profile.reasoningEffort ? { reasoningEffort: profile.reasoningEffort } : {}),
-    ...(profile.defaultTaskType ? { defaultTaskType: profile.defaultTaskType } : {}),
-    ...(profile.defaultContextMode ? { defaultContextMode: profile.defaultContextMode } : {}),
-    resolvedAt,
-  });
 }

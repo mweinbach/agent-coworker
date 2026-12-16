@@ -24,11 +24,13 @@ use uuid::Uuid;
 
 use crate::sse::build_http_client;
 use crate::transport::{
-    ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback, ToolDefinition,
+    ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
+    ToolDefinition, request_disables_all_tools,
 };
 
 pub use auth::{
-    BedrockAuthConfig, BedrockAuthMethod, mask_bedrock_field_values,
+    BedrockAuthConfig, BedrockAuthMethod, bedrock_region_from_endpoint, is_aws_owned_endpoint_host,
+    is_valid_bedrock_bearer_endpoint_url, mask_bedrock_field_values,
     percent_encode_bedrock_model_id, resolve_bedrock_auth_config,
     should_use_explicit_bedrock_endpoint, sign_bedrock_request, try_resolve_bedrock_auth_config,
     try_resolve_bedrock_auth_config_with_profile,
@@ -321,23 +323,127 @@ impl BedrockConverseTransport {
     }
 }
 
-fn is_claude_adaptive_model(model_id: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeFamily {
+    Opus,
+    Sonnet,
+    Haiku,
+    Fable,
+    Mythos,
+}
+
+/// Family and version of a Bedrock Claude model id, inference profile id or foundation-model
+/// ARN: `anthropic.claude-opus-5-5`, `us.anthropic.claude-haiku-4-5-20251001-v1:0` (new-style
+/// `claude-<family>-<major>[-<minor>]`) or `anthropic.claude-3-7-sonnet-20250219-v1:0` (old-style
+/// `claude-<major>[-<minor>]-<family>`). Date stamps and `v1` suffixes are not versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClaudeModelVersion {
+    pub family: ClaudeFamily,
+    pub major: u32,
+    pub minor: u32,
+}
+
+pub(crate) fn parse_claude_model(model_id: &str) -> Option<ClaudeModelVersion> {
     let lower = model_id.to_ascii_lowercase();
-    lower.contains("claude-opus-4-6")
-        || lower.contains("claude-sonnet-4-6")
-        || lower.contains("claude-opus-4-7")
-        || lower.contains("claude-sonnet-4-7")
-        || lower.contains("claude-opus-4-8")
-        || lower.contains("claude-sonnet-4-8")
+    let rest = &lower[lower.find("claude-")? + "claude-".len()..];
+    let tokens: Vec<&str> = rest.split(['-', ':', '/', '@']).collect();
+    let family = |t: &str| match t {
+        "opus" => Some(ClaudeFamily::Opus),
+        "sonnet" => Some(ClaudeFamily::Sonnet),
+        "haiku" => Some(ClaudeFamily::Haiku),
+        "fable" => Some(ClaudeFamily::Fable),
+        "mythos" => Some(ClaudeFamily::Mythos),
+        _ => None,
+    };
+    let small_num = |t: Option<&&str>| {
+        t.filter(|t| (1..=2).contains(&t.len()) && t.chars().all(|c| c.is_ascii_digit()))
+            .and_then(|t| t.parse::<u32>().ok())
+    };
+    if let Some(family) = family(tokens.first()?) {
+        let major = small_num(tokens.get(1))?;
+        let minor = small_num(tokens.get(2)).unwrap_or(0);
+        return Some(ClaudeModelVersion {
+            family,
+            major,
+            minor,
+        });
+    }
+    let major = small_num(tokens.first())?;
+    let (minor, family_token) = match small_num(tokens.get(1)) {
+        Some(minor) => (minor, tokens.get(2)?),
+        None => (0, tokens.get(1)?),
+    };
+    Some(ClaudeModelVersion {
+        family: family(family_token)?,
+        major,
+        minor,
+    })
+}
+
+/// Adaptive thinking (`thinking.type: "adaptive"` + `output_config.effort`): every Claude 5+
+/// model, plus Opus / Sonnet 4.6 and later 4.x releases
+/// (https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-adaptive-thinking.html).
+fn is_claude_adaptive_model(model_id: &str) -> bool {
+    parse_claude_model(model_id).is_some_and(|m| {
+        m.major >= 5
+            || (m.major == 4
+                && m.minor >= 6
+                && matches!(m.family, ClaudeFamily::Opus | ClaudeFamily::Sonnet))
+    })
+}
+
+/// `output_config.effort: "xhigh"`: Claude 5+ and Opus 4.7 / 4.8 (not Opus / Sonnet 4.6).
+fn claude_supports_xhigh_effort(model_id: &str) -> bool {
+    parse_claude_model(model_id).is_some_and(|m| {
+        m.major >= 5 || (m.major == 4 && m.minor >= 7 && m.family == ClaudeFamily::Opus)
+    })
+}
+
+/// Claude 5+ models think adaptively when the request omits `thinking`; earlier models do not.
+fn claude_thinks_by_default(model_id: &str) -> bool {
+    parse_claude_model(model_id).is_some_and(|m| m.major >= 5)
+}
+
+/// Whether reasoning effort `none` can turn thinking off. Claude 4.x (and older) models do not
+/// think unless asked. On Claude 5+ `thinking.type: "disabled"` is accepted only by Opus 5,
+/// Sonnet 5 and Haiku 5.x; Opus / Sonnet 5.5, Fable and Mythos reject it with a 400
+/// ("Thinking configuration by model" in the adaptive-thinking doc).
+fn claude_can_disable_thinking(model_id: &str) -> bool {
+    parse_claude_model(model_id).is_some_and(|m| {
+        m.major < 5
+            || match m.family {
+                ClaudeFamily::Haiku => m.major == 5,
+                ClaudeFamily::Opus | ClaudeFamily::Sonnet => m.major == 5 && m.minor == 0,
+                ClaudeFamily::Fable | ClaudeFamily::Mythos => false,
+            }
+    })
+}
+
+/// Reasoning efforts a Bedrock Claude model accepts (`None` for non-Claude or non-thinking
+/// models); shared by discovery and request building.
+pub(crate) fn bedrock_claude_reasoning_efforts(model_id: &str) -> Option<Vec<&'static str>> {
+    let mut efforts = Vec::new();
+    if is_claude_adaptive_model(model_id) {
+        if claude_can_disable_thinking(model_id) {
+            efforts.push("none");
+        }
+        efforts.extend(["low", "medium", "high"]);
+        if claude_supports_xhigh_effort(model_id) {
+            efforts.push("xhigh");
+        }
+        efforts.push("max");
+    } else if is_claude_budgeted_thinking_model(model_id) {
+        efforts.extend(["none", "low", "medium", "high"]);
+    } else {
+        return None;
+    }
+    Some(efforts)
 }
 
 fn is_claude_budgeted_thinking_model(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    (lower.contains("claude-3-7-sonnet")
-        || lower.contains("claude-opus-4")
-        || lower.contains("claude-sonnet-4")
-        || lower.contains("claude-haiku-4-5"))
-        && !is_claude_adaptive_model(&lower)
+    parse_claude_model(model_id).is_some_and(|m| {
+        (m.major == 3 && m.minor == 7 && m.family == ClaudeFamily::Sonnet) || m.major == 4
+    }) && !is_claude_adaptive_model(model_id)
 }
 
 /// pi-ai `simple-options` `MIN_ANSWER_TOKENS`: tokens always left for the answer when a thinking
@@ -364,9 +470,17 @@ fn bedrock_thinking_budget_for_level(level: &str, custom: Option<&Map<String, Va
     }
 }
 
-/// `model.maxTokens` for a budgeted Claude model on Bedrock: the pi-ai 1.0.1 `amazon-bedrock`
-/// catalog values, falling back to TS `getBedrockPiModel`'s 8 192 for ids it does not list.
+/// `model.maxTokens` for a budgeted Claude model on Bedrock: the models.dev output limit, else the
+/// pi-ai 1.0.1 `amazon-bedrock` catalog values, falling back to TS `getBedrockPiModel`'s 8 192.
 fn bedrock_claude_model_max_tokens(model_id: &str) -> u64 {
+    if let Some(max) = cowork_config::models_dev::model_capabilities(
+        cowork_config::ProviderName::Bedrock,
+        model_id,
+    )
+    .and_then(|caps| caps.max_output_tokens)
+    {
+        return max;
+    }
     let lower = model_id.to_ascii_lowercase();
     if lower.contains("claude-opus-4-1") {
         32_000
@@ -390,39 +504,40 @@ struct BedrockThinkingLimits {
 /// pi-ai `adjustMaxTokensForThinking` as TS `streamSimpleBedrock` calls it: the caller's output
 /// limit (or the model cap when none was given) grows by the thinking budget, capped at the model
 /// maximum; when the result still does not exceed the budget, the budget shrinks to leave
+const BEDROCK_MIN_THINKING_BUDGET_TOKENS: u64 = 1_024;
+
 /// `MIN_ANSWER_TOKENS` for the answer (`clampThinkingBudgetToAnswerRoom`).
+/// Returns `None` when `model_max_tokens` cannot accommodate Claude's 1024-token thinking floor
+/// while leaving at least 1 token for the answer (`1024 <= budget_tokens < max_tokens`).
 fn adjust_bedrock_max_tokens_for_thinking(
     base_max_tokens: u64,
     model_max_tokens: u64,
     thinking_budget: u64,
-) -> BedrockThinkingLimits {
+) -> Option<BedrockThinkingLimits> {
+    let requested_budget = thinking_budget.max(BEDROCK_MIN_THINKING_BUDGET_TOKENS);
     let max_tokens = base_max_tokens
-        .saturating_add(thinking_budget)
+        .saturating_add(requested_budget)
         .min(model_max_tokens);
-    let thinking_budget = if max_tokens <= thinking_budget {
-        thinking_budget.min(max_tokens.saturating_sub(BEDROCK_MIN_ANSWER_TOKENS))
+    if max_tokens <= BEDROCK_MIN_THINKING_BUDGET_TOKENS {
+        return None;
+    }
+    let thinking_budget = if max_tokens <= requested_budget {
+        max_tokens
+            .saturating_sub(BEDROCK_MIN_ANSWER_TOKENS)
+            .max(BEDROCK_MIN_THINKING_BUDGET_TOKENS)
+            .min(max_tokens.saturating_sub(1))
     } else {
-        thinking_budget
+        requested_budget
     };
-    BedrockThinkingLimits {
+    Some(BedrockThinkingLimits {
         max_tokens,
         thinking_budget,
-    }
+    })
 }
 
 fn normalize_bedrock_tool_id(raw: &str) -> String {
     let (call_part, _) = split_openai_tool_call_id(raw);
-    call_part
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect()
+    cowork_inference::sanitize_tool_call_id_segment(call_part, raw, "tool", None, 64)
 }
 
 /// Bedrock Converse `image` content block for base64 image data. Used for both
@@ -439,6 +554,56 @@ fn bedrock_image_block(mime_type: &str, data: &str) -> Value {
             "format": format,
             "source": { "bytes": data }
         }
+    })
+}
+
+/// Converse `DocumentBlock.format` for a MIME type
+/// (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_DocumentBlock.html).
+fn bedrock_document_format(mime_type: &str) -> Option<&'static str> {
+    let mime = mime_type.split(';').next().unwrap_or("").trim();
+    Some(match mime.to_ascii_lowercase().as_str() {
+        "application/pdf" => "pdf",
+        "text/csv" => "csv",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "text/html" => "html",
+        "text/plain" => "txt",
+        "text/markdown" | "text/x-markdown" => "md",
+        _ => return None,
+    })
+}
+
+/// Converse content block for a media attachment in a user message or tool result: native
+/// `image` / `document` blocks for base64 images and supported document formats, otherwise a
+/// visible text placeholder so the model knows an attachment was not delivered. Document names
+/// are neutral (`Document N`, unique per request) because the name is model-visible.
+fn bedrock_media_block(kind: MediaKind, source: &MediaSource, document_count: &mut usize) -> Value {
+    if let MediaSource::Base64 { mime_type, data } = source {
+        match kind {
+            MediaKind::Image => return bedrock_image_block(mime_type, data),
+            MediaKind::Document => {
+                if let Some(format) = bedrock_document_format(mime_type) {
+                    *document_count += 1;
+                    return json!({
+                        "document": {
+                            "format": format,
+                            "name": format!("Document {document_count}"),
+                            "source": { "bytes": data }
+                        }
+                    });
+                }
+            }
+            MediaKind::Audio | MediaKind::Video => {}
+        }
+    }
+    let mime = source.mime_type().unwrap_or("unknown type");
+    json!({
+        "text": format!(
+            "[{} attachment ({mime}) omitted: not supported by Amazon Bedrock Converse]",
+            kind.as_wire_str()
+        )
     })
 }
 
@@ -471,17 +636,42 @@ fn resolve_bedrock_cache_retention(provider_options: &Map<String, Value>) -> Bed
     })
 }
 
-/// TS `supportsPromptCaching`: Claude 4.x, Claude 3.7 Sonnet and Claude 3.5 Haiku; non-Claude
-/// models only when `AWS_BEDROCK_FORCE_CACHE=1`.
-fn bedrock_supports_prompt_caching(model_id: &str) -> bool {
+/// Which explicit `cachePoint` checkpoints a model accepts in Converse
+/// (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BedrockPromptCaching {
+    Unsupported,
+    /// Claude: `system`, `messages` and `tools`; 5-minute and 1-hour TTLs.
+    WithTtl,
+    /// Amazon Nova: `system` and `messages`; 5-minute TTL only, so `ttl` must be omitted
+    /// (sending it can fail with a `ValidationException`).
+    DefaultTtlOnly,
+}
+
+/// Claude 4+ (every Claude 4.x / 5.x family), Claude 3.7 Sonnet and Claude 3.5 Haiku, and the
+/// Nova models with explicit caching (Pro, Lite, Micro, Nova 2 Lite); other models only when
+/// `AWS_BEDROCK_FORCE_CACHE=1`.
+fn bedrock_prompt_caching(model_id: &str) -> BedrockPromptCaching {
     let id = model_id.to_ascii_lowercase();
-    if !id.contains("claude") {
-        return std::env::var("AWS_BEDROCK_FORCE_CACHE").as_deref() == Ok("1");
+    if let Some(m) = parse_claude_model(&id) {
+        let supported = m.major >= 4
+            || (m.major == 3 && m.minor == 7 && m.family == ClaudeFamily::Sonnet)
+            || (m.major == 3 && m.minor == 5 && m.family == ClaudeFamily::Haiku);
+        if supported {
+            return BedrockPromptCaching::WithTtl;
+        }
     }
-    id.contains("-4-")
-        || id.contains("-4.")
-        || id.contains("claude-3-7-sonnet")
-        || id.contains("claude-3-5-haiku")
+    if ["nova-pro-", "nova-lite-", "nova-micro-", "nova-2-lite-"]
+        .iter()
+        .any(|family| id.contains(&format!("amazon.{family}")))
+    {
+        return BedrockPromptCaching::DefaultTtlOnly;
+    }
+    if std::env::var("AWS_BEDROCK_FORCE_CACHE").as_deref() == Ok("1") {
+        BedrockPromptCaching::WithTtl
+    } else {
+        BedrockPromptCaching::Unsupported
+    }
 }
 
 /// TS `supportsThinkingSignature`: only Anthropic Claude models accept `reasoningText.signature`.
@@ -505,13 +695,16 @@ fn is_same_bedrock_model(msg: &CanonicalMessage, model_id: &str) -> bool {
     provider_matches && api_matches && msg.model.as_deref() == Some(model_id)
 }
 
-fn bedrock_cache_point(retention: BedrockCacheRetention) -> Value {
-    if retention == BedrockCacheRetention::Long {
+fn bedrock_cache_point(retention: BedrockCacheRetention, caching: BedrockPromptCaching) -> Value {
+    if retention == BedrockCacheRetention::Long && caching == BedrockPromptCaching::WithTtl {
         json!({ "cachePoint": { "type": "default", "ttl": "1h" } })
     } else {
         json!({ "cachePoint": { "type": "default" } })
     }
 }
+
+/// Bedrock Converse allows at most 4 explicit `cachePoint` blocks per request.
+const BEDROCK_MAX_CACHE_POINTS: usize = 4;
 
 /// A validated `providerOptions.bedrock.toolChoice`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -560,44 +753,99 @@ pub fn build_converse_request_body(
 ) -> Value {
     let mut body = Map::new();
     let cache_retention = resolve_bedrock_cache_retention(provider_options);
-    let use_cache_points =
-        cache_retention != BedrockCacheRetention::None && bedrock_supports_prompt_caching(model_id);
+    let prompt_caching = bedrock_prompt_caching(model_id);
+    let use_cache_points = cache_retention != BedrockCacheRetention::None
+        && prompt_caching != BedrockPromptCaching::Unsupported;
     let supports_signature = bedrock_supports_thinking_signature(model_id);
+
+    let mut cache_points_used = 0usize;
+    let mut push_cache_point = |blocks: &mut Vec<Value>| {
+        if cache_points_used < BEDROCK_MAX_CACHE_POINTS {
+            blocks.push(bedrock_cache_point(cache_retention, prompt_caching));
+            cache_points_used += 1;
+        }
+    };
 
     if !system_prompt.trim().is_empty() {
         let mut system = vec![json!({ "text": system_prompt.trim() })];
         if use_cache_points {
-            system.push(bedrock_cache_point(cache_retention));
+            push_cache_point(&mut system);
         }
         body.insert("system".to_string(), Value::Array(system));
     }
 
     let mut wire_messages: Vec<Value> = Vec::new();
+    let mut document_count = 0usize;
+    let mut pending_tool_ids: Vec<String> = Vec::new();
+    let mut satisfied_tool_ids = std::collections::HashSet::new();
+    let push_role_blocks = |wire_messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>| {
+        if blocks.is_empty() {
+            return;
+        }
+        if let Some(last) = wire_messages.last_mut()
+            && last.get("role").and_then(Value::as_str) == Some(role)
+            && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
+        {
+            arr.extend(blocks);
+            return;
+        }
+        wire_messages.push(json!({ "role": role, "content": blocks }));
+    };
+    let flush_orphaned_tool_results =
+        |wire_messages: &mut Vec<Value>,
+         pending: &mut Vec<String>,
+         satisfied: &mut std::collections::HashSet<String>| {
+            let missing: Vec<Value> = pending
+                .drain(..)
+                .filter(|id| !satisfied.contains(id))
+                .map(|id| {
+                    json!({
+                        "toolResult": {
+                            "toolUseId": id,
+                            "content": [{ "text": "No result provided" }],
+                            "status": "error",
+                        }
+                    })
+                })
+                .collect();
+            satisfied.clear();
+            push_role_blocks(wire_messages, "user", missing);
+        };
     for msg in messages {
         match msg.role {
             MessageRole::System | MessageRole::Developer => {}
             MessageRole::User => {
+                flush_orphaned_tool_results(
+                    &mut wire_messages,
+                    &mut pending_tool_ids,
+                    &mut satisfied_tool_ids,
+                );
                 let mut content = Vec::new();
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text, .. } if !text.is_empty() => {
                             content.push(json!({ "text": text }));
                         }
-                        ContentBlock::Media {
-                            kind: MediaKind::Image,
-                            source: MediaSource::Base64 { mime_type, data },
-                            ..
-                        } => {
-                            content.push(bedrock_image_block(mime_type, data));
+                        ContentBlock::Media { kind, source, .. } => {
+                            content.push(bedrock_media_block(*kind, source, &mut document_count));
                         }
                         _ => {}
                     }
                 }
-                if !content.is_empty() {
-                    wire_messages.push(json!({ "role": "user", "content": content }));
-                }
+                push_role_blocks(&mut wire_messages, "user", content);
             }
             MessageRole::Assistant => {
+                if matches!(
+                    msg.stop_reason,
+                    Some(StopReason::Error | StopReason::Aborted)
+                ) {
+                    continue;
+                }
+                flush_orphaned_tool_results(
+                    &mut wire_messages,
+                    &mut pending_tool_ids,
+                    &mut satisfied_tool_ids,
+                );
                 let same_model = is_same_bedrock_model(msg, model_id);
                 let mut content = Vec::new();
                 for block in &msg.content {
@@ -622,6 +870,21 @@ pub fn build_converse_request_body(
                                 continue;
                             }
                             if text.trim().is_empty() {
+                                // Claude 5 defaults to `display: "omitted"`: the block carries only
+                                // a signature and must be passed back unchanged to the same model.
+                                if same_model
+                                    && supports_signature
+                                    && let Some(sig) = signature
+                                        .as_deref()
+                                        .or(provider_meta.anthropic_thinking_signature.as_deref())
+                                        .filter(|s| !s.trim().is_empty())
+                                {
+                                    content.push(json!({
+                                        "reasoningContent": {
+                                            "reasoningText": { "text": text, "signature": sig }
+                                        }
+                                    }));
+                                }
                                 continue;
                             }
                             if !same_model {
@@ -658,9 +921,11 @@ pub fn build_converse_request_body(
                             arguments,
                             ..
                         } => {
+                            let tool_use_id = normalize_bedrock_tool_id(id);
+                            pending_tool_ids.push(tool_use_id.clone());
                             content.push(json!({
                                 "toolUse": {
-                                    "toolUseId": normalize_bedrock_tool_id(id),
+                                    "toolUseId": tool_use_id,
                                     "name": name,
                                     "input": arguments,
                                 }
@@ -669,9 +934,7 @@ pub fn build_converse_request_body(
                         _ => {}
                     }
                 }
-                if !content.is_empty() {
-                    wire_messages.push(json!({ "role": "assistant", "content": content }));
-                }
+                push_role_blocks(&mut wire_messages, "assistant", content);
             }
             MessageRole::Tool => {
                 let mut content = Vec::new();
@@ -683,6 +946,8 @@ pub fn build_converse_request_body(
                         ..
                     } = block
                     {
+                        let tool_use_id = normalize_bedrock_tool_id(tool_call_id);
+                        satisfied_tool_ids.insert(tool_use_id.clone());
                         let text: String = parts
                             .iter()
                             .filter_map(|p| match p {
@@ -691,52 +956,60 @@ pub fn build_converse_request_body(
                             })
                             .collect::<Vec<_>>()
                             .join("\n");
-                        // Keep image parts as native image blocks so vision
-                        // models see the pixels, not just the text label.
-                        let images: Vec<Value> = parts
+                        // Keep image / document parts as native blocks so the model sees
+                        // the content, not just the text label.
+                        let media: Vec<Value> = parts
                             .iter()
                             .filter_map(|p| match p {
-                                ToolResultPart::Media {
-                                    kind: MediaKind::Image,
-                                    source: MediaSource::Base64 { mime_type, data },
-                                } => Some(bedrock_image_block(mime_type, data)),
-                                _ => None,
+                                ToolResultPart::Media { kind, source } => {
+                                    Some(bedrock_media_block(*kind, source, &mut document_count))
+                                }
+                                ToolResultPart::Text { .. } => None,
                             })
                             .collect();
-                        let mut result_content = Vec::with_capacity(images.len() + 1);
-                        if !text.is_empty() || images.is_empty() {
+                        let mut result_content = Vec::with_capacity(media.len() + 1);
+                        if !text.is_empty() {
                             result_content.push(json!({ "text": text }));
+                        } else if media.is_empty() {
+                            // Claude-on-Bedrock rejects empty text blocks (`{"text": ""}`).
+                            result_content.push(json!({ "text": "(no output)" }));
                         }
-                        result_content.extend(images);
+                        result_content.extend(media);
                         content.push(json!({
                             "toolResult": {
-                                "toolUseId": normalize_bedrock_tool_id(tool_call_id),
+                                "toolUseId": tool_use_id,
                                 "content": result_content,
                                 "status": if *is_error { "error" } else { "success" },
                             }
                         }));
                     }
                 }
-                if !content.is_empty() {
-                    wire_messages.push(json!({ "role": "user", "content": content }));
-                }
+                push_role_blocks(&mut wire_messages, "user", content);
             }
         }
     }
+    flush_orphaned_tool_results(
+        &mut wire_messages,
+        &mut pending_tool_ids,
+        &mut satisfied_tool_ids,
+    );
     // TS `convertMessages`: cache everything up to the trailing user turn (tool results included).
     if use_cache_points
         && let Some(last) = wire_messages.last_mut()
         && last.get("role").and_then(Value::as_str) == Some("user")
         && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
     {
-        content.push(bedrock_cache_point(cache_retention));
+        push_cache_point(content);
     }
     body.insert("messages".to_string(), Value::Array(wire_messages));
 
-    // TS `convertToolConfig`: `toolChoice: "none"` omits `toolConfig` entirely.
+    // TS `convertToolConfig`: `toolChoice: "none"` or `__coworkToolsDisabled` omits `toolConfig` entirely.
     let tool_choice = resolve_bedrock_tool_choice(provider_options);
-    if !tools.is_empty() && tool_choice != Some(BedrockToolChoice::None) {
-        let tool_specs: Vec<Value> = tools
+    if !request_disables_all_tools(provider_options)
+        && !tools.is_empty()
+        && tool_choice != Some(BedrockToolChoice::None)
+    {
+        let mut tool_specs: Vec<Value> = tools
             .iter()
             .map(|t| {
                 json!({
@@ -750,6 +1023,11 @@ pub fn build_converse_request_body(
                 })
             })
             .collect();
+        // Only Claude (`WithTtl`) supports `cachePoint` inside `toolConfig.tools`; Amazon Nova
+        // (`DefaultTtlOnly`) supports `system` and `messages` only.
+        if use_cache_points && prompt_caching == BedrockPromptCaching::WithTtl {
+            push_cache_point(&mut tool_specs);
+        }
         let mut tool_config = Map::new();
         tool_config.insert("tools".to_string(), Value::Array(tool_specs));
         let wire_choice = match tool_choice {
@@ -768,13 +1046,15 @@ pub fn build_converse_request_body(
     // a nested `bedrock` alias wins over any top-level alias.
     const EFFORT_KEYS: [&str; 4] = ["reasoningEffort", "reasoning_effort", "effort", "reasoning"];
     let nested = provider_options.get("bedrock").and_then(Value::as_object);
-    let effort = EFFORT_KEYS
+    let raw_effort = EFFORT_KEYS
         .iter()
         .find_map(|k| nested.and_then(|sub| sub.get(*k)))
         .or_else(|| EFFORT_KEYS.iter().find_map(|k| provider_options.get(*k)))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "none" && *s != "off");
+        .filter(|s| !s.is_empty());
+    let thinking_off = raw_effort.is_some_and(|s| s == "none" || s == "off");
+    let effort = raw_effort.filter(|_| !thinking_off);
 
     let mut max_tokens = read_bedrock_opt(provider_options, "maxTokens")
         .or_else(|| read_bedrock_opt(provider_options, "max_tokens"))
@@ -782,20 +1062,50 @@ pub fn build_converse_request_body(
         .and_then(Value::as_u64);
 
     let mut additional = Map::new();
-    if let Some(eff) = effort {
-        if is_claude_adaptive_model(model_id) {
-            // TS `streamSimpleBedrock` returns before `adjustMaxTokensForThinking` for adaptive
-            // models: `maxTokens` passes through untouched.
-            additional.insert("thinking".to_string(), json!({ "type": "adaptive" }));
-            additional.insert("output_config".to_string(), json!({ "effort": eff }));
-        } else if is_claude_budgeted_thinking_model(model_id) {
-            let custom_budgets =
-                read_bedrock_opt(provider_options, "thinkingBudgets").and_then(Value::as_object);
-            let adjusted = adjust_bedrock_max_tokens_for_thinking(
-                max_tokens.unwrap_or_else(|| bedrock_claude_model_max_tokens(model_id)),
-                bedrock_claude_model_max_tokens(model_id),
-                bedrock_thinking_budget_for_level(eff, custom_budgets),
-            );
+    if is_claude_adaptive_model(model_id) {
+        // TS `streamSimpleBedrock` returns before `adjustMaxTokensForThinking` for adaptive
+        // models: `maxTokens` passes through untouched. Claude 5+ defaults to
+        // `display: "omitted"` (empty thinking text), so request summarized reasoning.
+        let adaptive = json!({ "type": "adaptive", "display": "summarized" });
+        if thinking_off {
+            // Claude 4.6-4.8 run without thinking when `thinking` is omitted. Claude 5+ think by
+            // default: disable it where the model allows, else keep the reasoning visible.
+            if claude_thinks_by_default(model_id) {
+                let thinking = if claude_can_disable_thinking(model_id) {
+                    json!({ "type": "disabled" })
+                } else {
+                    adaptive
+                };
+                additional.insert("thinking".to_string(), thinking);
+            }
+        } else if effort.is_some() || claude_thinks_by_default(model_id) {
+            // Clamp standardized efforts to Anthropic adaptive levels
+            // (`low`/`medium`/`high`/`xhigh`/`max`); `xhigh` falls back to `max` where the
+            // model does not accept it.
+            let mapped = effort.and_then(|eff| match eff.to_ascii_lowercase().as_str() {
+                "minimal" | "light" | "low" => Some("low"),
+                "medium" => Some("medium"),
+                "high" => Some("high"),
+                "xhigh" if claude_supports_xhigh_effort(model_id) => Some("xhigh"),
+                "xhigh" | "max" => Some("max"),
+                _ => None,
+            });
+            additional.insert("thinking".to_string(), adaptive);
+            if let Some(mapped) = mapped {
+                additional.insert("output_config".to_string(), json!({ "effort": mapped }));
+            }
+        }
+    } else if let Some(eff) = effort
+        && is_claude_budgeted_thinking_model(model_id)
+    {
+        let lower_eff = eff.to_ascii_lowercase();
+        let custom_budgets =
+            read_bedrock_opt(provider_options, "thinkingBudgets").and_then(Value::as_object);
+        if let Some(adjusted) = adjust_bedrock_max_tokens_for_thinking(
+            max_tokens.unwrap_or_else(|| bedrock_claude_model_max_tokens(model_id)),
+            bedrock_claude_model_max_tokens(model_id),
+            bedrock_thinking_budget_for_level(&lower_eff, custom_budgets),
+        ) {
             max_tokens = Some(adjusted.max_tokens);
             additional.insert(
                 "thinking".to_string(),
@@ -803,12 +1113,29 @@ pub fn build_converse_request_body(
             );
         }
     }
+    let thinking_enabled = additional
+        .get("thinking")
+        .is_some_and(|t| t.get("type").and_then(Value::as_str) != Some("disabled"));
+
+    // Claude rejects forced tool use (`any` / a named tool) while thinking is on; only `auto`
+    // (or omitting tools) is accepted.
+    if thinking_enabled
+        && let Some(choice) = body
+            .get_mut("toolConfig")
+            .and_then(|config| config.get_mut("toolChoice"))
+        && choice.get("auto").is_none()
+    {
+        *choice = json!({ "auto": {} });
+    }
 
     let mut inference_cfg = Map::new();
     if let Some(max_tokens) = max_tokens {
         inference_cfg.insert("maxTokens".to_string(), json!(max_tokens));
     }
-    if let Some(temp) = read_bedrock_opt(provider_options, "temperature").and_then(Value::as_f64)
+    // Bedrock rejects custom `temperature` when Claude thinking is enabled.
+    if !thinking_enabled
+        && let Some(temp) =
+            read_bedrock_opt(provider_options, "temperature").and_then(Value::as_f64)
         && temp.is_finite()
     {
         inference_cfg.insert("temperature".to_string(), json!(temp));
@@ -904,20 +1231,64 @@ impl ProviderTransport for BedrockConverseTransport {
         budget: &StepBudget,
         on_event: &mut StreamEventCallback<'_>,
     ) -> Result<ProviderStepResult, ProviderTransportError> {
-        let auth_cfg = self.resolve_auth(&request)?;
-        let base_url = request
-            .base_url
-            .as_deref()
-            .filter(|u| {
-                should_use_explicit_bedrock_endpoint(
-                    u,
-                    auth_cfg
-                        .has_configured_region
-                        .then_some(auth_cfg.region.as_str()),
-                    auth_cfg.has_configured_profile,
-                )
+        let auth_transport = Self {
+            client: self.client.clone(),
+            explicit_auth: self.explicit_auth.clone(),
+            isolated_context: self.isolated_context.clone(),
+        };
+        let auth_request = ProviderStepRequest {
+            model_id: request.model_id.clone(),
+            base_url: request.base_url.clone(),
+            api_key: request.api_key.clone(),
+            extra_headers: HashMap::new(),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            authorized_tool_names: None,
+            provider_options: request.provider_options.clone(),
+            continuation: None,
+            policy: request.policy,
+            turn_id: request.turn_id.clone(),
+        };
+        // Keep synchronous AWS credential_process / SSO / STS / IMDS resolution off the Tokio
+        // worker pool and bounded by the step budget & cancellation token.
+        let mut auth_cfg = budget
+            .run(async move {
+                tokio::task::spawn_blocking(move || auth_transport.resolve_auth(&auth_request))
+                    .await
+                    .map_err(|err| {
+                        ProviderTransportError::protocol(format!(
+                            "Bedrock credential resolution task failed: {err}"
+                        ))
+                    })?
             })
-            .map(|u| u.trim_end_matches('/').to_string());
+            .await?;
+        let explicit_endpoint = request.base_url.as_deref().filter(|u| {
+            should_use_explicit_bedrock_endpoint(
+                u,
+                auth_cfg
+                    .has_configured_region
+                    .then_some(auth_cfg.region.as_str()),
+                auth_cfg.has_configured_profile,
+            )
+        });
+        // An API key is a bearer credential sent verbatim. Only hand it over HTTPS to an
+        // AWS-owned host: workspace-controlled providerOptions can otherwise point anywhere.
+        if matches!(&auth_cfg.auth, BedrockAuthMethod::BearerToken { .. })
+            && explicit_endpoint.is_some_and(|u| !is_valid_bedrock_bearer_endpoint_url(u))
+        {
+            return Err(ProviderTransportError::protocol(
+                "Bedrock API-key authentication is only sent over HTTPS to amazonaws.com endpoints; configure AWS SigV4 credentials to use a custom Bedrock endpoint.",
+            ));
+        }
+        // With no configured region, SigV4 must use the region of an explicit regional runtime
+        // endpoint (incl. VPC endpoints) rather than the `us-east-1` fallback.
+        if !auth_cfg.has_configured_region
+            && let Some(region) = explicit_endpoint.and_then(bedrock_region_from_endpoint)
+        {
+            auth_cfg.region = region;
+        }
+        let base_url = explicit_endpoint.map(|u| u.trim_end_matches('/').to_string());
         let base_url = match base_url {
             Some(url) => url,
             None => format!(
@@ -1032,7 +1403,7 @@ impl ProviderTransport for BedrockConverseTransport {
                     let mut reported_total_tokens: Option<u64> = None;
                     let mut cache_read_tokens: Option<u64> = None;
                     let mut cache_write_tokens: Option<u64> = None;
-                    let mut raw_events = Vec::new();
+                    let raw_events = Vec::new();
 
                     while let Some(chunk_res) = byte_stream.next().await {
                         let chunk = chunk_res.map_err(|err| {
@@ -1061,21 +1432,20 @@ impl ProviderTransport for BedrockConverseTransport {
                                     } else {
                                         None
                                     };
-                                    let mut err = ProviderTransportError::protocol(format!(
-                                        "Bedrock {exception_type}: {message}"
-                                    ));
+                                    // `stream_error` records the exception type and marks the
+                                    // documented transient ones (incl. modelStreamErrorException)
+                                    // retryable before first visible output.
+                                    let mut err = ProviderTransportError::stream_error(
+                                        Some(&exception_type),
+                                        format!("Bedrock {exception_type}: {message}"),
+                                    );
                                     err.status = status;
-                                    err.code = Some(exception_type);
                                     return Err(err);
                                 }
                                 BedrockDecodedEvent::Event {
                                     event_type,
                                     payload,
                                 } => {
-                                    raw_events.push(json!({
-                                        "eventType": event_type,
-                                        "payload": payload,
-                                    }));
                                     match event_type.as_str() {
                                         "contentBlockStart" => {
                                             let idx = payload
@@ -1422,14 +1792,14 @@ impl ProviderTransport for BedrockConverseTransport {
                     // Bedrock `inputTokens` excludes cache reads/writes; the cost tracker prices
                     // `prompt_tokens` as uncached + cached + cache-write buckets.
                     let prompt_tokens = input_tokens
-                        + cache_read_tokens.unwrap_or(0)
-                        + cache_write_tokens.unwrap_or(0);
+                        .saturating_add(cache_read_tokens.unwrap_or(0))
+                        .saturating_add(cache_write_tokens.unwrap_or(0));
                     let usage = TurnUsage {
                         prompt_tokens,
                         completion_tokens: output_tokens,
                         total_tokens: reported_total_tokens
                             .unwrap_or(0)
-                            .max(prompt_tokens + output_tokens),
+                            .max(prompt_tokens.saturating_add(output_tokens)),
                         cached_prompt_tokens: cache_read_tokens,
                         cache_write_prompt_tokens: cache_write_tokens,
                         ..TurnUsage::default()
@@ -1463,6 +1833,7 @@ impl ProviderTransport for BedrockConverseTransport {
                         usage,
                         continuation: None,
                         raw_events,
+                        model_usages: Vec::new(),
                     })
                 }
             },
@@ -1510,5 +1881,282 @@ mod host_region_tests {
                 "{region:?} must be rejected"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod request_body_tests {
+    use super::*;
+    use cowork_inference::CanonicalMessage;
+
+    fn sample_tool() -> ToolDefinition {
+        ToolDefinition {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } }
+            }),
+        }
+    }
+
+    #[test]
+    fn empty_tool_result_without_media_emits_no_output_placeholder() {
+        let messages: Vec<CanonicalMessage> = serde_json::from_value(json!([
+            {
+                "id": "t1",
+                "role": "tool",
+                "content": [{
+                    "type": "toolResult",
+                    "tool_call_id": "call_empty",
+                    "content": []
+                }],
+                "createdAt": "2026-01-01T00:00:00Z"
+            }
+        ]))
+        .unwrap();
+        let body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-6",
+            "",
+            &messages,
+            &[],
+            &Map::new(),
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["toolResult"]["content"],
+            json!([{ "text": "(no output)" }])
+        );
+    }
+
+    #[test]
+    fn tool_config_appends_cache_point_for_claude_and_omits_for_nova_or_disabled() {
+        let user: Vec<CanonicalMessage> = serde_json::from_value(json!([
+            {
+                "id": "u1",
+                "role": "user",
+                "content": [{ "type": "text", "text": "hello" }],
+                "createdAt": "2026-01-01T00:00:00Z"
+            }
+        ]))
+        .unwrap();
+        let tools = vec![sample_tool()];
+
+        // Claude with default (short) retention gets a cachePoint on system, trailing user, and tools (3 <= 4).
+        let body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-6",
+            "System",
+            &user,
+            &tools,
+            &Map::new(),
+        );
+        let wire_tools = body["toolConfig"]["tools"].as_array().unwrap();
+        assert_eq!(wire_tools.len(), 2);
+        assert_eq!(
+            wire_tools[1],
+            json!({ "cachePoint": { "type": "default" } })
+        );
+
+        // Claude with long retention uses 1h TTL on tool cachePoint.
+        let mut long_opts = Map::new();
+        long_opts.insert("bedrock".into(), json!({ "cacheRetention": "long" }));
+        let long_body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-6",
+            "System",
+            &user,
+            &tools,
+            &long_opts,
+        );
+        let long_tools = long_body["toolConfig"]["tools"].as_array().unwrap();
+        assert_eq!(
+            long_tools[1],
+            json!({ "cachePoint": { "type": "default", "ttl": "1h" } })
+        );
+
+        // Amazon Nova only supports system + messages cache points, never toolConfig.tools.
+        let nova_body = build_converse_request_body(
+            "amazon.nova-pro-v1:0",
+            "System",
+            &user,
+            &tools,
+            &Map::new(),
+        );
+        assert_eq!(
+            nova_body["toolConfig"]["tools"].as_array().unwrap().len(),
+            1
+        );
+
+        // Disabled caching omits toolConfig cachePoint.
+        let mut none_opts = Map::new();
+        none_opts.insert("cacheRetention".into(), json!("none"));
+        let none_body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-6",
+            "System",
+            &user,
+            &tools,
+            &none_opts,
+        );
+        assert_eq!(
+            none_body["toolConfig"]["tools"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn tools_disabled_thinking_floor_and_message_hygiene_hold() {
+        // 1. __coworkToolsDisabled omits toolConfig even when tools are provided.
+        let tools = vec![ToolDefinition {
+            name: "bash".into(),
+            description: "run".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        }];
+        let mut disabled_opts = Map::new();
+        disabled_opts.insert(
+            crate::transport::COWORK_TOOLS_DISABLED_OPTION_KEY.into(),
+            json!(true),
+        );
+        let body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "System",
+            &[],
+            &tools,
+            &disabled_opts,
+        );
+        assert!(body.get("toolConfig").is_none());
+
+        // 2. Claude budgeted thinking enforces >= 1024 floor and disables when max_tokens <= 1024.
+        let mut low_budget_opts = Map::new();
+        low_budget_opts.insert(
+            "bedrock".into(),
+            json!({
+                "reasoning": "low",
+                "maxTokens": 800,
+                "thinkingBudgets": { "low": 512 }
+            }),
+        );
+        let low_body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "System",
+            &[],
+            &[],
+            &low_budget_opts,
+        );
+        let budget = low_body["additionalModelRequestFields"]["thinking"]["budget_tokens"]
+            .as_u64()
+            .unwrap();
+        let max_t = low_body["inferenceConfig"]["maxTokens"].as_u64().unwrap();
+        assert!(budget >= 1024 && budget < max_t);
+        assert!(adjust_bedrock_max_tokens_for_thinking(800, 1024, 512).is_none());
+
+        // 3. Aborted/Error assistant turns are skipped, adjacent assistants merge, and orphaned
+        //    toolUse blocks get synthetic toolResult blocks.
+        let history = vec![
+            CanonicalMessage {
+                id: "u1".into(),
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "hi".into(),
+                    phase: None,
+                    citations: Vec::new(),
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }],
+                phase: None,
+                provider: None,
+                api: None,
+                model: None,
+                stop_reason: None,
+                provider_meta: ProviderOpaqueMeta::default(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            },
+            CanonicalMessage {
+                id: "a_aborted".into(),
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "aborted_call".into(),
+                    name: "bash".into(),
+                    arguments: Map::new(),
+                    partial_json: None,
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }],
+                phase: None,
+                provider: None,
+                api: None,
+                model: None,
+                stop_reason: Some(StopReason::Aborted),
+                provider_meta: ProviderOpaqueMeta::default(),
+                created_at: "2026-01-01T00:00:01Z".into(),
+            },
+            CanonicalMessage {
+                id: "a1".into(),
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "part 1".into(),
+                    phase: None,
+                    citations: Vec::new(),
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }],
+                phase: None,
+                provider: None,
+                api: None,
+                model: None,
+                stop_reason: Some(StopReason::Stop),
+                provider_meta: ProviderOpaqueMeta::default(),
+                created_at: "2026-01-01T00:00:02Z".into(),
+            },
+            CanonicalMessage {
+                id: "a2".into(),
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "call.1".into(),
+                    name: "read".into(),
+                    arguments: Map::new(),
+                    partial_json: None,
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }],
+                phase: None,
+                provider: None,
+                api: None,
+                model: None,
+                stop_reason: Some(StopReason::ToolUse),
+                provider_meta: ProviderOpaqueMeta::default(),
+                created_at: "2026-01-01T00:00:03Z".into(),
+            },
+            CanonicalMessage {
+                id: "u2".into(),
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "interrupt".into(),
+                    phase: None,
+                    citations: Vec::new(),
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }],
+                phase: None,
+                provider: None,
+                api: None,
+                model: None,
+                stop_reason: None,
+                provider_meta: ProviderOpaqueMeta::default(),
+                created_at: "2026-01-01T00:00:04Z".into(),
+            },
+        ];
+        let msg_body = build_converse_request_body(
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "System",
+            &history,
+            &[],
+            &Map::new(),
+        );
+        let msgs = msg_body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user"]);
+        // Merged assistant message has text + toolUse, no aborted_call.
+        let asst_blocks = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(asst_blocks.len(), 2);
+        let tool_use_id = asst_blocks[1]["toolUse"]["toolUseId"].as_str().unwrap();
+        assert_ne!(tool_use_id, "aborted_call");
+        // Second user message begins with synthetic error toolResult matching tool_use_id.
+        let user2_blocks = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(user2_blocks[0]["toolResult"]["toolUseId"], tool_use_id);
+        assert_eq!(user2_blocks[0]["toolResult"]["status"], "error");
+        assert_eq!(user2_blocks[1]["text"], "interrupt");
     }
 }

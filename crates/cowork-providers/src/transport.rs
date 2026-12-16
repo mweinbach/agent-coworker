@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 pub use cowork_inference::ToolDefinition;
 use cowork_inference::{
-    CanonicalMessage, MessageRole, ProviderContinuationState, ProviderTransportError,
-    RequestPolicy, StepBudget, StreamEvent, TurnUsage,
+    CanonicalMessage, MessageRole, ModelTurnUsage, ProviderContinuationState,
+    ProviderTransportError, RequestPolicy, StepBudget, StreamEvent, TurnUsage,
 };
 use serde_json::{Map, Value};
 
@@ -18,6 +19,30 @@ pub fn request_disables_all_tools(provider_options: &Map<String, Value>) -> bool
         .get(COWORK_TOOLS_DISABLED_OPTION_KEY)
         .and_then(Value::as_bool)
         == Some(true)
+}
+
+/// The directory a native agent runtime (Claude Code, Antigravity) runs a step in.
+///
+/// The server names the thread's own directory in `providerOptions.cwd` on every turn, and tool
+/// approval resolves relative paths against that same directory. A runtime started anywhere else
+/// would act on different files from the ones that were approved, so a named directory that is
+/// missing is an error, never a reason to run in this process's directory. Only a request that
+/// names no directory at all (a direct transport call outside a turn) runs in the process's.
+pub fn native_runtime_cwd(
+    provider_options: &Map<String, Value>,
+) -> Result<PathBuf, ProviderTransportError> {
+    match provider_options.get("cwd") {
+        None | Some(Value::Null) => {
+            Ok(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        }
+        Some(Value::String(cwd)) if Path::new(cwd).is_dir() => Ok(PathBuf::from(cwd)),
+        Some(Value::String(cwd)) => Err(ProviderTransportError::protocol(format!(
+            "Working directory `{cwd}` does not exist or is not a directory."
+        ))),
+        Some(other) => Err(ProviderTransportError::protocol(format!(
+            "Working directory must be a path, got `{other}`."
+        ))),
+    }
 }
 
 /// Single model-step streaming request passed to a `ProviderTransport`.
@@ -45,6 +70,11 @@ pub struct ProviderStepResult {
     /// text blocks while keeping `final_answer`, encrypted reasoning, and tool calls).
     pub persisted_assistant: Option<CanonicalMessage>,
     pub usage: TurnUsage,
+    /// Per-model split of `usage` when the step ran more than one model (for example native
+    /// subagents on a different model). Empty when all of `usage` belongs to the request's
+    /// `model_id`; otherwise the entries add up to `usage` and the request model's share is
+    /// listed under the request's `model_id`.
+    pub model_usages: Vec<ModelTurnUsage>,
     pub continuation: Option<ProviderContinuationState>,
     pub raw_events: Vec<Value>,
 }
@@ -126,4 +156,54 @@ pub fn candidate_continuation_splits(
         candidates.push((messages, &[][..]));
     }
     candidates
+}
+
+#[cfg(test)]
+mod native_runtime_cwd_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn options(cwd: Value) -> Map<String, Value> {
+        let mut options = Map::new();
+        options.insert("cwd".to_owned(), cwd);
+        options
+    }
+
+    #[test]
+    fn a_named_directory_is_used_as_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = options(json!(dir.path().to_string_lossy()));
+        assert_eq!(native_runtime_cwd(&named).unwrap(), dir.path());
+    }
+
+    #[test]
+    fn only_a_request_naming_no_directory_runs_in_the_process_directory() {
+        let process_dir = std::env::current_dir().unwrap();
+        assert_eq!(native_runtime_cwd(&Map::new()).unwrap(), process_dir);
+        assert_eq!(
+            native_runtime_cwd(&options(Value::Null)).unwrap(),
+            process_dir
+        );
+    }
+
+    #[test]
+    fn a_named_directory_that_cannot_be_used_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-directory");
+        std::fs::write(&file, b"").unwrap();
+        for unusable in [
+            json!(dir.path().join("removed").to_string_lossy()),
+            json!(file.to_string_lossy()),
+            json!(""),
+            json!(7),
+        ] {
+            let err = native_runtime_cwd(&options(unusable.clone()))
+                .expect_err("an unusable directory must not fall back to the process directory");
+            assert!(
+                err.message.contains("Working directory"),
+                "{unusable}: {err:?}"
+            );
+        }
+    }
 }

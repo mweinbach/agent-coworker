@@ -1,0 +1,9 @@
+{
+  "id": "claude-sonnet-4-6",
+  "provider": "claude-sdk",
+  "displayName": "Claude Sonnet 4.6 (Claude SDK)",
+  "promptTemplate": "system-models/claude-sonnet-4-6.md",
+  "providerOptionsDefaults": {
+    "reasoningEffort": "high"
+  }
+}

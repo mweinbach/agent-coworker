@@ -1,102 +1,43 @@
-# Office conversion qualification
+# Editing documents and previewing files
 
-## Direction
+Open a file from the workspace explorer or a link in chat. Cowork can display a preview beside the conversation or use the available window when space is tight. Large files may show only a bounded preview. Check the notice in the viewer before relying on the displayed content.
 
-Keep the existing Office authoring libraries and Poppler. Replace the problematic
-native macOS LibreOffice application with a genuinely headless engine only after
-conversion, isolation, fidelity, and redistribution checks pass. Do not weaken the
-sandbox or silently substitute a separately generated PDF for an Office render.
+| Format | What you can do | Fidelity and requirements |
+| --- | --- | --- |
+| PDF | Change pages and zoom in the native viewer. | The Rust Hayro renderer reads the opened file snapshot and renders one page at a time. |
+| Word (`.docx`) | Read the document with embedded pictures. Edit paragraphs, headings, and table cells. | The editor lays out text to fit your window. Check the printed layout and pagination in Word. |
+| CSV and Excel (`.xlsx`) | Select cells, send a range to chat, or edit a single cell. | Saving goes through the workspace server, which checks the version of the file. |
+| Other workbooks (`.xls`, `.xlsm`, `.xlsb`, `.ods`) | Browse the available sheets and cells. | These previews are read-only. |
+| PowerPoint (`.pptx`, `.ppt`) | Browse slides in the grid or filmstrip. In .pptx files, edit slide text and existing notes, or change slide order. Legacy .ppt is preview-only. | The workspace server uses managed LibreOffice and Poppler. When rendering is unavailable, `.pptx` can fall back to text-only SVG slides. This fallback omits images and layout. |
+| Markdown and source files | Switch between editing and previewing supported text files. | Choose **Edit** in the preview. Turn on **Canvas** in **Settings → Desktop → Optional features** to open supported files in Canvas automatically. |
 
-The current candidate is `@matbee/libreoffice-converter@2.7.2`, a LibreOffice-WASM
-package. It removes Cocoa/AppKit from the conversion path, not LibreOffice's layout
-engine. It is a qualification candidate, **not the production runtime default**.
+## Edit a Word document or PowerPoint deck
 
-## Local evidence
+Open the file and choose **Edit**. Changes stay in the editor until you save them. Use **Save** or Cmd/Ctrl+S, then **Done** to return to the preview. **Save As** creates a new file with the same extension in this workspace. Choose a name that is not already in use. If the original changed on disk, the server blocks the save and keeps your draft open so you can review or copy your edits before reloading.
 
-On macOS 27 ARM64 with Node 24.14, the candidate converted synthetic DOCX, PPTX, and
-XLSX inputs under real Seatbelt enforcement with networking disabled:
+- In Word, click in a paragraph or table cell and type. Press Enter to add a paragraph. Select text and use Cmd/Ctrl+B, I, or U to toggle bold, italic, or underline. Choose **Body**, **Title**, **H1**, or **H2** for the paragraph style. Undo and redo apply to the current text field.
+- In PowerPoint, use the filmstrip or Page Up and Page Down to change slides. Click a text area to focus its field below the preview. Use the up and down controls to move the slide. A rendered slide shows the saved version until the next save. When the managed renderer is unavailable, you can still edit the text.
+- Cowork preserves the other contents of the Office package, including embedded pictures. Use the original Office application for moving graphics, adjusting page layout, or editing protected controls, dynamic fields, and tracked changes.
 
-| Fixture | Validated result |
-| --- | --- |
-| DOCX with table, image, header/footer, page break | Two-page PDF and two nonblank PNGs |
-| PPTX with two text/image slides | Two-page PDF and two nonblank PNGs |
-| XLSX with formula and chart | One-page PDF and nonblank PNG; formula recalculated to 360 |
+## Edit Markdown and code
 
-The supervised run completed in approximately 1.75 seconds, including initialization,
-and sampled aggregate peak RSS was approximately 1.58 GiB. Synthetic denied-read,
-denied-write, and localhost-network probes failed with `EPERM`. Extracted package
-files remained unchanged. These results establish basic functionality, not full
-Office layout or typography parity.
+Choose **Edit** to work on the source and **Preview** to check the result. Use Cmd/Ctrl+B, I, or K for bold, italic, or a Markdown link. Enter continues lists and task checkboxes. Press Enter on an empty list item to end the list. In code, Enter follows the current indentation. Large files use simpler highlighting and wrapping to keep typing responsive.
 
-## Isolation and lifecycle
+## Work with a spreadsheet
 
-Run the converter in a disposable, supervised Node process, never in the harness
-process. Its loader patches filesystem APIs, and version 2.7.2 leaves referenced
-timers after `destroy()`. The qualification CLI awaits output writes and destruction,
-then explicitly exits; the supervisor retains timeout and descendant-cleanup
-responsibility. No package files are patched to conceal this behavior.
+Click a cell and Shift-click a second cell to extend the selection. You can also choose **Range** and click the opposite corner. **Ask agent** adds the sheet name, cell addresses, and values to your chat draft. Review the draft before sending. Large selections include a notice when the values are cut short.
 
-Acquire dependencies during setup only. Conversion uses local assets, a clean
-environment, isolated HOME/temp paths, explicit scratch writes, and the enforcing
-OS backend. A missing backend is a failure, not a successful skipped conversion.
+Select a cell and start typing to replace its value, or press F2 to edit it. Enter saves and moves down. Tab saves and moves right. Hold Shift to reverse direction, or press Escape to cancel. Use **Save** or Cmd/Ctrl+S to save in place. Copy a range with Cmd/Ctrl+C to put tab-separated data on the clipboard. Paste into one cell at a time. If another application changed the workbook, reload the file and review the latest values before trying again.
 
-## Repeatable qualification
+## Troubleshoot slide rendering
 
-`.github/workflows/office-conversion-qualification.yml` runs native macOS ARM64,
-Linux x64, and Linux ARM64 qualification. It does not publish a runtime. Setup
-uses Node 24, system Poppler, and checksum-pinned test packages without lifecycle
-scripts. The sandbox is the Rust one: qualification asks
-`cowork-server __sandbox-exec --print-command` for the backend launch (the workflow
-builds the binary; locally set `COWORK_SANDBOX_SERVER_BIN` or let Cargo build it).
-Linux also requires bubblewrap and usable user namespaces.
+If your slides are JavaScript modules, edit the source in Canvas and export a PowerPoint deck from your slide project. Open the exported deck in the explorer to view it. Opening a source file never runs the module.
 
-```sh
-export OFFICE_WASM_TEMP_DIR="$RUNNER_TEMP"
-export OFFICE_WASM_ARTIFACT_DIR="$RUNNER_TEMP/office-wasm-evidence"
-bun --no-env-file scripts/officeWasmQualification.ts setup
-bun --no-env-file scripts/officeWasmQualification.ts qualify
-```
+A text-only slide can still help you inspect the words. Use the original presentation to check graphics and placement. The server handles `cowork/workspace/presentation/preview` with its managed Office runtime. The LibreOffice runtime diagnostic checks availability in the selected workspace. PDF and Word previews run locally in the desktop viewer and do not require Office conversion.
 
-The artifact directory must be new. Evidence includes the synthetic PDFs/PNGs,
-page/text checks, package-integrity checks, resource samples, and denial probes.
-Qualification further restricts reads so the converter cannot inspect unrelated
-runner-home files. Ordinary unit tests do not download packages or launch Office.
-Windows qualification is explicitly unsupported until native resource supervision
-is implemented and tested; this is separate from Windows sandbox enforcement CI.
+## Implementation
 
-### Native GitHub evidence
-
-[Run 34066812060](https://github.com/mweinbach/agent-coworker/actions/runs/34066812060)
-passed on macOS ARM64, Linux x64, and Linux ARM64. Each produced the expected
-2/2/1-page PDFs, five nonblank PNGs, and recalculated XLSX value `360`; all 701
-package files remained unchanged. Write and network probes were denied on every
-runner. Linux also verified denial of a synthetic file in the real runner home.
-
-Initialization and conversion totaled approximately 4.1 seconds on macOS ARM64
-and 3.6 seconds on Linux ARM64. Linux x64 took approximately 78 seconds, including
-a 75.5-second first DOCX conversion. Investigate that cold-conversion outlier
-before setting production latency expectations.
-
-## Production blockers
-
-- The npm package declares MPL-2.0 but omits standalone license/notice files.
-  Resolve corresponding-source and bundled font/license materials before shipping.
-- Published PDF metadata identifies LibreOfficeDev 24.8.8.0.0, older than the
-  native 26.2.3.2 package. Review representative imported-document render diffs
-  and licensed font coverage before promising equivalent fidelity.
-- npm attestation subject digests matched the downloaded archive; attestation
-  signatures and the corresponding WASM build provenance still need verification.
-- Resolve or explicitly own the converter's timer/worker lifecycle and memory
-  costs before including it in a signed unified runtime.
-
-The existing signed runtime pin is unchanged. A production cutover also requires
-the runtime producer and independently updated workspace skills to agree on the
-managed converter entrypoint. No host-soffice or cloud-service fallback is added.
-
-## Source identity
-
-- [Candidate source](https://github.com/matbeedotcom/libreoffice-document-converter)
-- [Published package metadata](https://registry.npmjs.org/@matbee/libreoffice-converter/2.7.2)
-- Package SHA-256: `14d670936fe220ee49becbfd40bf233ceabb94981fa9987fccde345449ee2c3a`
-- Package `gitHead`: `b72a3d584bc28c5111afafcf25def7a24fb5fcb0`
-- Published: 2026-07-21. Evaluated: 2026-09-06.
+- [Authorized workspace reads](../../crates/cowork-desktop/src/native/file_preview_read.rs) check and cap file reads.
+- [Native preview components](../../crates/cowork-desktop/src/views/preview/) render documents, spreadsheets, and presentations.
+- [Workspace RPC handlers](../../crates/cowork-server/src/office_backups_imports_routes.rs) handle document saves, spreadsheet patches, and presentation rendering.
+- The [task artifact service](../../crates/cowork-harness/src/tasks/preview_diff.rs) separately previews and compares saved artifact versions.

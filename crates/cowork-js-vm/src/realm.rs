@@ -649,6 +649,35 @@ pub(crate) fn extract_caught_error<'js>(
     classify_error_detail(detail, limits, interrupt_cause)
 }
 
+pub(crate) async fn extract_job_error(
+    ctx: &AsyncContext,
+    err: rquickjs::JobError,
+    limits: &IsolateLimits,
+    interrupt_cause: &Mutex<Option<InterruptCause>>,
+) -> VmError {
+    if let Some(cause) = *interrupt_cause.lock() {
+        return match cause {
+            InterruptCause::Cancelled => VmError::Cancelled,
+            InterruptCause::TimedOut => VmError::TimedOut {
+                timeout_ms: limits.wall_clock_timeout_ms,
+            },
+        };
+    }
+
+    ctx.with(|ctx| match err.into_value(&ctx) {
+        Ok(value) => {
+            let caught = value
+                .as_object()
+                .and_then(|obj| rquickjs::Exception::from_object(obj.clone()))
+                .map(CaughtError::Exception)
+                .unwrap_or(CaughtError::Value(value));
+            extract_caught_error(caught, limits, interrupt_cause)
+        }
+        Err(qerr) => map_qjs_error(qerr, limits, interrupt_cause),
+    })
+    .await
+}
+
 pub(crate) fn map_qjs_error(
     err: QjsError,
     limits: &IsolateLimits,
@@ -725,7 +754,7 @@ pub async fn eval_isolated_module(
             let timeout_ms = options.limits.wall_clock_timeout_ms;
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1));
 
-            let json_str: String = AsyncContext::async_with(&prepared.ctx, async |ctx| {
+            let async_res = AsyncContext::async_with(&prepared.ctx, async |ctx| {
                 install_realm_seal(
                     &ctx,
                     Arc::clone(&prepared.console),
@@ -791,9 +820,23 @@ pub async fn eval_isolated_module(
                 .catch(&ctx)
                 .map_err(|e| extract_caught_error(e, &options.limits, &prepared.interrupt_cause))
             })
-            .await?;
+            .await;
+            let json_str: String = match async_res {
+                Ok(inner) => inner?,
+                Err(job_err) => {
+                    return Err(extract_job_error(
+                        &prepared.ctx,
+                        job_err,
+                        &options.limits,
+                        &prepared.interrupt_cause,
+                    )
+                    .await);
+                }
+            };
 
-            prepared.rt.idle().await;
+            // Preserve prior behavior: the main evaluation surfaces job failures
+            // above, so trailing idle-job exceptions are not fatal.
+            let _ = prepared.rt.idle().await;
             let parsed: Value = serde_json::from_str(&json_str)
                 .map_err(|e| VmError::Execution(format!("invalid JSON return value: {e}")))?;
             let (logs, logs_truncated) = {

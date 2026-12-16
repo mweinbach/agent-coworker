@@ -1,8 +1,7 @@
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use cowork_config::ModelRegistry;
@@ -96,22 +95,13 @@ fn binary_media_guard_message(file_name: &str, mime: &str) -> String {
 /// TS `modelSupportsImageInputSync`: resolves the session model through the bundled
 /// registry, the provider discovery cache and the custom-model store.
 pub(crate) fn model_supports_image_input(ctx: &ToolExecutionContext) -> bool {
-    static REGISTRIES: OnceLock<Mutex<HashMap<PathBuf, Arc<ModelRegistry>>>> = OnceLock::new();
     let built_in_dir = ctx.built_in_dir.clone().or_else(|| {
         ctx.agent_config
             .as_ref()
             .map(|config| config.built_in_dir.clone())
     });
     let registry = match built_in_dir {
-        Some(dir) => {
-            let cache = REGISTRIES.get_or_init(|| Mutex::new(HashMap::new()));
-            let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-            Arc::clone(
-                guard
-                    .entry(dir.clone())
-                    .or_insert_with(|| Arc::new(ModelRegistry::load_from_builtin_dir(&dir))),
-            )
-        }
+        Some(dir) => ModelRegistry::shared(&dir),
         None => Arc::new(ModelRegistry::default()),
     };
     registry
@@ -386,9 +376,9 @@ impl StreamDecoder {
                         None => *odd_byte = Some(first),
                     }
                 }
-                let mut pairs = rest.chunks_exact(2);
-                units.extend(pairs.by_ref().map(|pair| unit(pair[0], pair[1])));
-                if let [last] = pairs.remainder() {
+                let (pairs, remainder) = rest.as_chunks::<2>();
+                units.extend(pairs.iter().map(|pair| unit(pair[0], pair[1])));
+                if let [last] = remainder {
                     *odd_byte = Some(*last);
                 }
                 for u in units {
@@ -464,7 +454,7 @@ impl LineWindowReader {
         Self {
             offset,
             column_offset: column_offset.max(1),
-            last_line: offset.saturating_add(limit.max(1)) - 1,
+            last_line: offset.saturating_add(limit.max(1).saturating_sub(1)),
             line_no: 1,
             line_len: 0,
             window: String::new(),
@@ -480,7 +470,7 @@ impl LineWindowReader {
 
     fn column_start(&self) -> usize {
         if self.line_no == self.offset {
-            self.column_offset - 1
+            self.column_offset.saturating_sub(1)
         } else {
             0
         }
@@ -495,13 +485,15 @@ impl LineWindowReader {
             return;
         }
         let line_no = self.line_no;
-        let next_column = self.column_start() + self.window_chars + 1;
-        let continuation = if self.line_len >= next_column {
-            format!(
-                "... [line {line_no} continues; read offset={line_no} columnOffset={next_column} limit=1]"
-            )
-        } else {
-            String::new()
+        let next_column = self
+            .column_start()
+            .checked_add(self.window_chars)
+            .and_then(|n| n.checked_add(1));
+        let continuation = match next_column {
+            Some(next_col) if self.line_len >= next_col => format!(
+                "... [line {line_no} continues; read offset={line_no} columnOffset={next_col} limit=1]"
+            ),
+            _ => String::new(),
         };
         self.numbered
             .push(format!("{line_no}\t{}{continuation}", self.window));
@@ -532,7 +524,7 @@ impl LineWindowReader {
                     self.after_last = true;
                     continue;
                 }
-                self.line_no += 1;
+                self.line_no = self.line_no.saturating_add(1);
                 self.line_len = 0;
                 self.window.clear();
                 self.window_chars = 0;
@@ -540,16 +532,20 @@ impl LineWindowReader {
             }
             if self.in_range() {
                 let start = self.column_start();
-                if self.line_len >= start && self.line_len < start + MAX_CHARS_PER_LINE_WINDOW {
+                let window_end = start.saturating_add(MAX_CHARS_PER_LINE_WINDOW);
+                if self.line_len >= start && self.line_len < window_end {
                     self.window.push(c);
                     self.window_chars += 1;
                 }
             }
-            self.line_len += 1;
+            self.line_len = self.line_len.saturating_add(1);
             // Once the last requested line has a continuation, nothing after this window can
             // affect the result: stop even if that line spans gigabytes.
             if self.line_no == self.last_line
-                && self.line_len > self.column_start() + MAX_CHARS_PER_LINE_WINDOW
+                && self.line_len
+                    > self
+                        .column_start()
+                        .saturating_add(MAX_CHARS_PER_LINE_WINDOW)
             {
                 self.emit_line();
                 self.done = true;
@@ -706,15 +702,19 @@ impl BuiltinTool for ReadTool {
         let offset = args
             .get("offset")
             .and_then(Value::as_u64)
-            .map_or(1usize, |v| v as usize);
+            .map_or(1usize, |v| usize::try_from(v).unwrap_or(usize::MAX));
         let column_offset = args
             .get("columnOffset")
             .and_then(Value::as_u64)
-            .map_or(1usize, |v| v as usize);
+            .map_or(1usize, |v| usize::try_from(v).unwrap_or(usize::MAX));
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
-            .map_or(DEFAULT_READ_LIMIT, |v| (v as usize).min(MAX_READ_LIMIT));
+            .map_or(DEFAULT_READ_LIMIT, |v| {
+                usize::try_from(v)
+                    .unwrap_or(MAX_READ_LIMIT)
+                    .min(MAX_READ_LIMIT)
+            });
 
         // Lexical form, so the credential deny also sees the path as spelled before symlinks.
         let candidate = lexical_tool_path(raw_path, &ctx.working_directory)?;

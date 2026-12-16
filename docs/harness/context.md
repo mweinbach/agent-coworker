@@ -30,14 +30,13 @@ Normalization rules:
 
 ## WebSocket Messages
 
-- Client `cowork/session/harnessContext/get` requests the current context for the session.
-- Client `cowork/session/harnessContext/set` sets/replaces the current context payload.
-- Server emits `cowork/session/harnessContext` with the updated/current value (or `null`).
+- Client `cowork/session/harnessContext/get` requests the current context for the session and returns `{ threadId, harnessContext }` (where `harnessContext` is `null` if unset).
+- Client `cowork/session/harnessContext/set` sets/replaces the current context payload and returns `{ threadId, harnessContext }`.
 
 ## Storage Behavior
 
 - Live context is held in the session-scoped in-memory store in [`crates/cowork-harness/src/lib.rs`](../../crates/cowork-harness/src/lib.rs) and [`crates/cowork-server/src/memory_and_fork_routes.rs`](../../crates/cowork-server/src/memory_and_fork_routes.rs).
-- `cowork/session/harnessContext/set` updates the live store, emits the new `cowork/session/harnessContext` notification, and queues a persisted session snapshot.
+- `cowork/session/harnessContext/set` updates the live store and queues a persisted session snapshot.
 - Session snapshots include `context.harnessContext`, and the SQLite materialized state stores the same payload in `harness_context_json`.
 - When a session is resumed from storage, [`crates/cowork-server/src/registry.rs`](../../crates/cowork-server/src/registry.rs) seeds the live context store from the persisted snapshot before normal event handling resumes.
 - The live in-memory entry is cleared when the session is disposed or closed.

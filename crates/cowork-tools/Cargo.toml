@@ -8,16 +8,20 @@ description = "Built-in agent tools (bash, read/write/edit, in-process glob/grep
 
 [dependencies]
 async-trait.workspace = true
+cap-fs-ext = "4"
+cap-std = "4"
 chrono.workspace = true
 cowork-config.workspace = true
 cowork-env.workspace = true
 cowork-inference.workspace = true
 cowork-js-vm.workspace = true
 cowork-mcp.workspace = true
+cowork-protocol.workspace = true
+cowork-visualization.workspace = true
 cowork-sandbox.workspace = true
 cowork-storage.workspace = true
 data-encoding.workspace = true
-futures.workspace = true
+futures-util.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true
 hex.workspace = true
@@ -33,7 +37,6 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -51,4 +54,4 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 axum.workspace = true
-libc.workspace = true
+tempfile.workspace = true

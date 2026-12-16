@@ -253,6 +253,62 @@ fn sanitize_upload_filename(raw: &str) -> String {
 /// `<workspace>/uploads`), every directory below the workspace is opened without following
 /// symlinks, so a workspace-controlled `uploads` or `User Uploads` symlink cannot redirect the
 /// write. An uploads directory configured outside the workspace is trusted as the root itself.
+fn resolve_uploads_inside_workspace(
+    uploads_directory: &Path,
+    working_directory: &Path,
+) -> Option<(PathBuf, Vec<String>)> {
+    let norm_uploads = normalize_lexically(uploads_directory);
+    let norm_ws = normalize_lexically(working_directory);
+    let canonical_ws = fs::canonicalize(working_directory).ok();
+
+    let extract_normal = |rel: &Path| -> Option<Vec<String>> {
+        if rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            Some(
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    };
+
+    if let Ok(rel) = norm_uploads.strip_prefix(&norm_ws)
+        && let Some(subdirs) = extract_normal(rel)
+    {
+        return Some((canonical_ws.unwrap_or(norm_ws), subdirs));
+    }
+
+    if let Some(ref cws) = canonical_ws {
+        if let Ok(rel) = norm_uploads.strip_prefix(cws)
+            && let Some(subdirs) = extract_normal(rel)
+        {
+            return Some((cws.clone(), subdirs));
+        }
+        // Handle non-canonical OS prefixes (e.g. `/var` vs `/private/var` on macOS) without
+        // following symlinks below `working_directory`: inspect ancestors shallowest-first and
+        // stop at the outermost ancestor whose canonical path equals `canonical_ws`.
+        let mut ancestors: Vec<&Path> = norm_uploads.ancestors().collect();
+        ancestors.reverse();
+        for anc in ancestors {
+            let Ok(canon_anc) = fs::canonicalize(anc) else {
+                continue;
+            };
+            if real_path_within(cws, &canon_anc)
+                && real_path_within(&canon_anc, cws)
+                && let Ok(rel) = norm_uploads.strip_prefix(anc)
+                && let Some(subdirs) = extract_normal(rel)
+            {
+                return Some((cws.clone(), subdirs));
+            }
+        }
+    }
+    None
+}
+
 fn stage_user_upload(
     uploads_directory: &Path,
     working_directory: &Path,
@@ -262,26 +318,16 @@ fn stage_user_upload(
 ) -> Result<PathBuf, String> {
     use std::io::Write;
 
-    let inside_ws = uploads_directory
-        .strip_prefix(working_directory)
-        .ok()
-        .filter(|rel| {
-            rel.components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-        });
-    let (root, mut subdirs): (&Path, Vec<String>) = match inside_ws {
-        Some(rel) => (
-            working_directory,
-            rel.components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect(),
-        ),
-        None => {
-            fs::create_dir_all(uploads_directory)
-                .map_err(|e| format!("Failed to create uploads directory: {e}"))?;
-            (uploads_directory, Vec::new())
-        }
-    };
+    let (root, mut subdirs): (PathBuf, Vec<String>) =
+        match resolve_uploads_inside_workspace(uploads_directory, working_directory) {
+            Some((ws_root, rel_subdirs)) => (ws_root, rel_subdirs),
+            None => {
+                let norm_uploads = normalize_lexically(uploads_directory);
+                fs::create_dir_all(&norm_uploads)
+                    .map_err(|e| format!("Failed to create uploads directory: {e}"))?;
+                (norm_uploads, Vec::new())
+            }
+        };
     subdirs.push("User Uploads".to_owned());
     let subdir_refs: Vec<&str> = subdirs.iter().map(String::as_str).collect();
 
@@ -299,7 +345,7 @@ fn stage_user_upload(
         .chain(std::iter::once(format!("{stem}-{}", uuid::Uuid::new_v4())));
 
     for name in candidates {
-        let mut file = match create_new_file_no_follow(root, &subdir_refs, &name) {
+        let mut file = match create_new_file_no_follow(&root, &subdir_refs, &name) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Failed to save attachment '{safe_name}': {e}")),
@@ -952,6 +998,8 @@ pub fn materialize_turn_attachments_for_model(
                 Some(already_attached_media_note(disk_path, kind))
             };
 
+        let mut total_media_bytes: usize = 0;
+
         for (index, att) in extracted.attachments.iter().enumerate() {
             match att {
                 TurnAttachmentInputPart::InlineFile {
@@ -977,6 +1025,10 @@ pub fn materialize_turn_attachments_for_model(
                     if let Some((kind, canonical_mime)) =
                         classify_media_kind(mime_str, &safe_name, caps)
                     {
+                        total_media_bytes = total_media_bytes.saturating_add(bytes.len());
+                        if total_media_bytes > MAX_TURN_ATTACHMENT_TOTAL_BYTES {
+                            return Err(UPLOADED_MULTIMODAL_TOTAL_TOO_LARGE.to_owned());
+                        }
                         let note =
                             targeted_note(kind, &dest, &mut file_notes).unwrap_or_else(|| {
                                 format!(
@@ -1027,11 +1079,18 @@ pub fn materialize_turn_attachments_for_model(
                         ));
                     }
                     let mut note = None;
+                    let mut reported_len = len;
                     if let Some((kind, canonical_mime)) = media {
-                        // Read from the confined handle, never by path again.
-                        let mut bytes = Vec::with_capacity(len as usize);
+                        // Read from the confined handle, never by path again, enforcing both the
+                        // per-file and cumulative 25 MiB multimodal caps against post-fstat growth.
+                        let remaining_total =
+                            MAX_TURN_ATTACHMENT_TOTAL_BYTES.saturating_sub(total_media_bytes);
+                        let read_cap = remaining_total.min(MAX_ATTACHMENT_BYTES) as u64 + 1;
+                        let mut bytes = Vec::with_capacity(
+                            (len as usize).min(remaining_total.min(MAX_ATTACHMENT_BYTES)),
+                        );
                         std::io::Read::read_to_end(
-                            &mut std::io::Read::take(&mut file, MAX_ATTACHMENT_BYTES as u64 + 1),
+                            &mut std::io::Read::take(&mut file, read_cap),
                             &mut bytes,
                         )
                         .map_err(|e| {
@@ -1043,6 +1102,11 @@ pub fn materialize_turn_attachments_for_model(
                                 resolved.display()
                             ));
                         }
+                        total_media_bytes = total_media_bytes.saturating_add(bytes.len());
+                        if total_media_bytes > MAX_TURN_ATTACHMENT_TOTAL_BYTES {
+                            return Err(UPLOADED_MULTIMODAL_TOTAL_TOO_LARGE.to_owned());
+                        }
+                        reported_len = bytes.len() as u64;
                         note = targeted_note(kind, &resolved, &mut file_notes);
                         content_blocks.push(ContentBlock::Media {
                             kind,
@@ -1055,7 +1119,7 @@ pub fn materialize_turn_attachments_for_model(
                     }
                     file_notes.push(note.unwrap_or_else(|| {
                         format!(
-                            "[Attached uploaded file: {} ({mime_str}, {len} bytes)]",
+                            "[Attached uploaded file: {} ({mime_str}, {reported_len} bytes)]",
                             resolved.display()
                         )
                     }));

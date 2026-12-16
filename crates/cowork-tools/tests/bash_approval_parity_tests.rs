@@ -107,18 +107,48 @@ exec "$@"
 
 #[cfg(windows)]
 #[tokio::test]
-#[ignore = "requires the provisioned Windows sandbox helper bundle"]
 async fn windows_bash_uses_host_sandbox() {
+    // The host refuses every launch while cargo's folders are on `PATH`; see the helper.
+    if let Some(status) = cowork_sandbox::test_support::rerun_test_outside_cargo_environment(
+        "windows_bash_uses_host_sandbox",
+    ) {
+        assert!(
+            status.success(),
+            "the run outside cargo's environment failed: {status}"
+        );
+        return;
+    }
+
     let (_ws, mut ctx) = setup();
     ctx.env = std::env::vars().collect();
+    ctx.env
+        .insert("OPENAI_API_KEY".to_owned(), "sk-never-leak".to_owned());
     ctx.sandbox_config.require_backend = true;
+
+    let caps =
+        cowork_sandbox::SandboxManager::new().detect_capabilities(Some("win32"), Some(&ctx.env));
     let out = run_bash(
         &ctx,
-        "if (Get-ChildItem Env:COWORK_WIN_SANDBOX_*) { throw 'helper configuration leaked' }; Write-Output 'sandbox-ok'",
+        "if ($env:OPENAI_API_KEY) { throw 'secret leaked' }; Write-Output \"$($env:COWORK_SANDBOX):sandbox-ok\"",
     )
     .await;
-    assert_eq!(out["exitCode"], 0, "{out}");
-    assert_eq!(out["stdout"].as_str().unwrap().trim(), "sandbox-ok");
+
+    if caps.backend == cowork_sandbox::SandboxType::Windows {
+        assert_eq!(out["exitCode"], 0, "{out}");
+        assert_eq!(
+            out["stdout"].as_str().unwrap().trim(),
+            "windows-sandbox:sandbox-ok"
+        );
+    } else {
+        assert_eq!(out["exitCode"], 1, "{out}");
+        assert!(
+            out["stderr"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Refusing to run"),
+            "missing Windows MXC/PSEC backend must fail closed with require_backend=true: {out}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -360,4 +390,31 @@ async fn task_lock_taken_during_unsandboxed_fallback_approval_blocks_the_command
     assert_eq!(reqs.len(), 1, "{:?}", *reqs);
     assert_eq!(reqs[0].reason, "sandbox_denied");
     assert_eq!(reqs[0].category, None);
+}
+
+#[tokio::test]
+async fn bash_pre_exec_approval_catches_shell_quoted_and_git_global_option_bypasses() {
+    let (_ws, mut ctx) = setup();
+    let approver = Arc::new(RecordingApprover {
+        approve: false,
+        requests: Mutex::new(Vec::new()),
+    });
+    ctx.approval_handler = Some(approver.clone());
+
+    for cmd in [
+        "r''m -rf src/",
+        "\\rm -rf src/",
+        "/bin/rm -rf src/",
+        "git -C . push --force",
+        "git -C . push origin main",
+        "git -c foo=bar reset --hard",
+        "git --git-dir=.git clean -fd",
+    ] {
+        let out = run_bash(&ctx, cmd).await;
+        assert!(
+            not_approved(&out),
+            "obfuscated dangerous/review command must require pre-exec approval: {cmd:?} -> {out}"
+        );
+    }
+    assert_eq!(approver.requests.lock().len(), 7);
 }

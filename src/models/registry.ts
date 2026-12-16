@@ -6,12 +6,22 @@ import anthropicClaudeOpus47 from "../../config/models/anthropic/claude-opus-4-7
 import anthropicClaudeOpus48 from "../../config/models/anthropic/claude-opus-4-8.json";
 import anthropicClaudeSonnet45 from "../../config/models/anthropic/claude-sonnet-4-5.json";
 import anthropicClaudeSonnet46 from "../../config/models/anthropic/claude-sonnet-4-6.json";
+import antigravityAcpGemini31Pro from "../../config/models/antigravity-acp/gemini-3.1-pro.json";
+import antigravityAcpGemini38Flash from "../../config/models/antigravity-acp/gemini-3.8-flash.json";
+import antigravityAcpGemini4Argon from "../../config/models/antigravity-acp/gemini-4-argon.json";
+import antigravityAcpGemini4Carbon from "../../config/models/antigravity-acp/gemini-4-carbon.json";
+import antigravityAcpGemini4Hydrogen from "../../config/models/antigravity-acp/gemini-4-hydrogen.json";
+import antigravityAcpGemini4Neon from "../../config/models/antigravity-acp/gemini-4-neon.json";
 import basetenMoonshotAiKimiK25 from "../../config/models/baseten/moonshotai-kimi-k2.5.json";
 import basetenNvidiaNemotron120bA12b from "../../config/models/baseten/nvidia-nemotron-120b-a12b.json";
 import basetenZaiOrgGlm5 from "../../config/models/baseten/zai-org-glm-5.json";
 import bedrockAmazonNovaLiteV10 from "../../config/models/bedrock/amazon.nova-lite-v1-0.json";
 import bedrockAmazonNovaMicroV10 from "../../config/models/bedrock/amazon.nova-micro-v1-0.json";
 import bedrockAnthropicClaude35Haiku20241022V10 from "../../config/models/bedrock/anthropic.claude-3-5-haiku-20241022-v1-0.json";
+import claudeSdkClaudeHaiku45 from "../../config/models/claude-sdk/claude-haiku-4-5.json";
+import claudeSdkClaudeOpus47 from "../../config/models/claude-sdk/claude-opus-4-7.json";
+import claudeSdkClaudeOpus48 from "../../config/models/claude-sdk/claude-opus-4-8.json";
+import claudeSdkClaudeSonnet46 from "../../config/models/claude-sdk/claude-sonnet-4-6.json";
 import codexCliGpt53CodexSpark from "../../config/models/codex-cli/gpt-5.3-codex-spark.json";
 import codexCliGpt54 from "../../config/models/codex-cli/gpt-5.4.json";
 import codexCliGpt54Mini from "../../config/models/codex-cli/gpt-5.4-mini.json";
@@ -70,6 +80,7 @@ import opencodeZenClaudeSonnet45 from "../../config/models/opencode-zen/claude-s
 import opencodeZenClaudeSonnet46 from "../../config/models/opencode-zen/claude-sonnet-4-6.json";
 import opencodeZenDeepseekV4Flash from "../../config/models/opencode-zen/deepseek-v4-flash.json";
 import opencodeZenDeepseekV4FlashFree from "../../config/models/opencode-zen/deepseek-v4-flash-free.json";
+import opencodeZenDeepseekV4Pro from "../../config/models/opencode-zen/deepseek-v4-pro.json";
 import opencodeZenGemini31Pro from "../../config/models/opencode-zen/gemini-3.1-pro.json";
 import opencodeZenGemini35Flash from "../../config/models/opencode-zen/gemini-3.5-flash.json";
 import opencodeZenGemini3Flash from "../../config/models/opencode-zen/gemini-3-flash.json";
@@ -110,6 +121,7 @@ import togetherZaiOrgGlm5 from "../../config/models/together/zai-org-glm-5.json"
 import { MODEL_REGISTRY_PROVIDER_NAMES } from "../generated/providerSpecs";
 import { OPENAI_REASONING_EFFORT_VALUES } from "../shared/openaiCompatibleOptions";
 import type { ProviderName } from "../types";
+import { type ModelOverlay, resolveModelOverlay } from "./modelsDev";
 
 // Providers with a static model registry under config/models/<provider>/ (every provider in
 // config/providers.json except local-discovery ones such as LM Studio).
@@ -161,6 +173,16 @@ const RAW_MODEL_REGISTRY_ENTRIES = [
   codexCliGpt54,
   codexCliGpt54Mini,
   codexCliGpt53CodexSpark,
+  claudeSdkClaudeOpus48,
+  claudeSdkClaudeOpus47,
+  claudeSdkClaudeSonnet46,
+  claudeSdkClaudeHaiku45,
+  antigravityAcpGemini4Neon,
+  antigravityAcpGemini4Carbon,
+  antigravityAcpGemini4Argon,
+  antigravityAcpGemini4Hydrogen,
+  antigravityAcpGemini38Flash,
+  antigravityAcpGemini31Pro,
   fireworksDeepseekV4Pro,
   fireworksGlm5p1,
   fireworksKimiK2p6,
@@ -230,6 +252,7 @@ const RAW_MODEL_REGISTRY_ENTRIES = [
   opencodeZenGpt5Codex,
   opencodeZenGpt5Nano,
   opencodeZenGrokBuild01,
+  opencodeZenDeepseekV4Pro,
   opencodeZenDeepseekV4Flash,
   opencodeZenGlm51,
   opencodeZenGlm5,
@@ -288,9 +311,9 @@ function buildRegistry(entries: SupportedModel[]) {
   return { byProvider, byKey, defaults };
 }
 
-const MODEL_REGISTRY_ENTRIES = RAW_MODEL_REGISTRY_ENTRIES.map((entry) =>
-  supportedModelSchema.parse(entry),
-).sort((a, b) => a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id));
+const MODEL_REGISTRY_ENTRIES = (RAW_MODEL_REGISTRY_ENTRIES as readonly ModelOverlay[])
+  .map((entry) => supportedModelSchema.parse(resolveModelOverlay(entry)))
+  .sort((a, b) => a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id));
 const MODEL_REGISTRY = buildRegistry(MODEL_REGISTRY_ENTRIES);
 
 /**
@@ -384,14 +407,6 @@ export function defaultSupportedModel(provider: ProviderName): SupportedModel {
   const entry = MODEL_REGISTRY.defaults.get(provider);
   if (!entry) throw new Error(`Missing default model for provider ${provider}.`);
   return entry;
-}
-
-export function defaultModelIdForProvider(provider: ProviderName): string {
-  return defaultSupportedModel(provider).id;
-}
-
-export function listSupportedModelIds(provider: ProviderName): readonly string[] {
-  return listSupportedModels(provider).map((entry) => entry.id);
 }
 
 export function supportsImageInput(provider: ProviderName, modelId: string): boolean {

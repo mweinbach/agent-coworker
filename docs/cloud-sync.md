@@ -51,24 +51,19 @@ Effective sync is a no-op unless cloud sync is enabled and a custom endpoint is 
 
 ## Self-Hosted Backend Contract
 
-The v1 custom HTTP provider uses these routes:
+The v1 custom HTTP uploader in `crates/cowork-desktop/src/native/cloud_sync.rs` submits versioned preference patches to:
 
 | Route | Purpose |
 | --- | --- |
-| `GET /v1/health` | Returns provider health. |
-| `GET /v1/state?scope=settings` | Reads the current remote state for a scope. |
-| `POST /v1/patch` | Accepts a versioned patch. |
-| `GET /v1/changes?scope=settings&cursor=...` | Returns changes since a cursor. |
+| `POST /v1/patch` | Accepts a versioned, allowlisted settings snapshot patch (with optional Bearer auth). |
 
-All payloads are versioned with `version: 1`. Inbound payloads are schema-validated, unknown fields are ignored, and malformed or wrong-version payloads are ignored.
+Payloads are versioned with `version: 1` and validated against a strict allowlist so paths, secrets, tokens, and transcripts are never included.
 
 ## Queue Behavior
 
-Cloud sync writes a durable local outbox at `~/.cowork/sync/outbox.jsonl`.
+Cloud sync runs on a bounded asynchronous in-memory queue (`CLOUD_SYNC_QUEUE_CAPACITY = 32`) with a 15-second HTTP timeout.
 
-The queue is best-effort and never blocks app usage or local state persistence. Settings sync entries share a dedupe key, so newer safe settings snapshots replace older pending settings snapshots. The outbox is capped at 1000 entries and 2 MiB. Failed pushes retry with exponential backoff capped at five minutes.
-
-Queue and provider errors are logged locally only. They are not sent through product analytics, Sentry, PostHog, or Langfuse.
+The queue is best-effort and never blocks app usage or local state persistence. Identical settings snapshots are deduplicated by digest under the `settings:v1` key. Queue and provider errors are logged locally only. They are not sent through product analytics, Sentry, PostHog, or Langfuse.
 
 ## Future Thread Sync
 

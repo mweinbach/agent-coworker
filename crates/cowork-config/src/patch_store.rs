@@ -8,14 +8,58 @@ use crate::feature_flags::FeatureFlags;
 use crate::file_lock::{FileLockOptions, file_lock_root_for_cowork_home, with_file_lock};
 use crate::merge::{
     AgentConfig, ProjectConfigOverrides, ToolCallingConfig, ToolCallingStrategy,
-    deep_merge_objects, load_json_object_safe,
+    deep_merge_objects, load_json_object_safe, strip_provider_option_endpoints,
 };
-use crate::paths::{is_confined_below, normalize_lexical_path, write_text_file_atomic};
+use crate::paths::{
+    ensure_private_dir_sync, harden_private_file_sync, is_confined_below, normalize_lexical_path,
+    write_text_file_atomic,
+};
 use crate::providers::{
     ChildModelRoutingMode, ProviderName, SkillImprovementScope, default_runtime_name_for_provider,
 };
 
-const EDITABLE_PROVIDER_OPTION_KEYS: [&str; 4] = ["openai", "codex-cli", "google", "lmstudio"];
+/// The `providerOptions` provider sections a client may edit (session overrides and workspace
+/// defaults), in the order the TS merge walked them (`EDITABLE_PROVIDER_OPTIONS_PROVIDER_NAMES`).
+///
+/// This is the single list: the server's editable allowlist walks it to reduce each section to
+/// its editable fields, and the config writer persists exactly these sections, so a section the
+/// server accepts is never dropped on its way to disk. A section added here without a field
+/// picker in the server stays non-editable (the picker returns nothing for it).
+pub const EDITABLE_PROVIDER_OPTION_SECTIONS: [&str; 13] = [
+    "openai",
+    "codex-cli",
+    "claude-sdk",
+    "antigravity-acp",
+    "google",
+    "anthropic",
+    "bedrock",
+    "lmstudio",
+    "together",
+    "fireworks",
+    "firepass",
+    "opencode-go",
+    "opencode-zen",
+];
+
+/// The editable sections of a `providerOptions` patch, with endpoint, header and credential
+/// overrides removed (the loopback `lmstudio.baseUrl` exception aside). Other sections and
+/// top-level keys are dropped.
+///
+/// SECURITY BOUNDARY: callers already reduce a client patch to the editable fields; this keeps
+/// the writer itself from ever storing an endpoint or credential from a patch.
+fn editable_provider_option_sections(patch: &Map<String, Value>) -> Map<String, Value> {
+    let mut sections: Map<String, Value> = EDITABLE_PROVIDER_OPTION_SECTIONS
+        .iter()
+        .filter_map(|prov| match patch.get(*prov) {
+            Some(Value::Object(section)) => {
+                Some(((*prov).to_owned(), Value::Object(section.clone())))
+            }
+            _ => None,
+        })
+        .collect();
+    strip_provider_option_endpoints(&mut sections);
+    sections
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +121,7 @@ pub struct ProjectConfigPatch {
     pub clear_skill_improvement_model: bool,
     pub clear_tool_output_overflow_chars: bool,
     pub clear_tool_calling: bool,
+    pub clear_provider_options: bool,
     pub provider_options: Option<Map<String, Value>>,
 }
 
@@ -239,6 +284,7 @@ async fn persist_config_patch_file(
     runtime_provider_options: Option<&Map<String, Value>>,
     clear_observability_enabled: bool,
     lock_root: Option<PathBuf>,
+    private_mode: bool,
 ) -> Result<()> {
     let entries = patch.to_json_entries();
     if entries.is_empty()
@@ -246,6 +292,7 @@ async fn persist_config_patch_file(
         && !patch.clear_skill_improvement_model
         && !patch.clear_tool_output_overflow_chars
         && !patch.clear_tool_calling
+        && !patch.clear_provider_options
         && !clear_observability_enabled
     {
         return Ok(());
@@ -257,6 +304,11 @@ async fn persist_config_patch_file(
         || async {
             let current = load_json_object_safe(&config_path)?;
             let mut next = current.clone();
+            // SECURITY BOUNDARY (STG-13): strip endpoint/header/credential keys from
+            // `runtime_provider_options` before merging into a workspace config file so trusted
+            // user-tier `apiKey`/`headers`/`baseUrl`/`coworkHome` are never leaked to a workspace.
+            let sanitized_runtime_po =
+                runtime_provider_options.map(editable_provider_option_sections);
 
             for (key, value) in entries {
                 if key == "providerOptions" {
@@ -266,17 +318,21 @@ async fn persist_config_patch_file(
                         .cloned()
                         .unwrap_or_default();
                     if let Value::Object(patch_po) = &value {
-                        for prov in EDITABLE_PROVIDER_OPTION_KEYS {
-                            let Some(Value::Object(section_patch)) = patch_po.get(prov) else {
+                        for (prov, section_patch) in editable_provider_option_sections(patch_po) {
+                            let Value::Object(section_patch) = section_patch else {
                                 continue;
                             };
-                            let runtime_sec = runtime_provider_options
-                                .and_then(|m| m.get(prov))
+                            if section_patch.is_empty() {
+                                continue;
+                            }
+                            let runtime_sec = sanitized_runtime_po
+                                .as_ref()
+                                .and_then(|m| m.get(&prov))
                                 .and_then(Value::as_object)
                                 .cloned()
                                 .unwrap_or_default();
                             let current_sec = current_po
-                                .get(prov)
+                                .get(&prov)
                                 .and_then(Value::as_object)
                                 .cloned()
                                 .unwrap_or_default();
@@ -287,8 +343,8 @@ async fn persist_config_patch_file(
                             // explicit nested clear such as `thinkingConfig: {}` is kept.
                             let mut merged = runtime_sec;
                             merged.extend(current_sec);
-                            merged.extend(section_patch.clone());
-                            current_po.insert(prov.to_string(), Value::Object(merged));
+                            merged.extend(section_patch);
+                            current_po.insert(prov, Value::Object(merged));
                         }
                     }
                     if current_po.is_empty() {
@@ -335,6 +391,20 @@ async fn persist_config_patch_file(
                     }
                 }
             }
+            if patch.clear_provider_options
+                && patch.provider_options.as_ref().is_none_or(Map::is_empty)
+                && let Some(Value::Object(po)) = next.get_mut("providerOptions")
+            {
+                po.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "codeMode" | "deferredToolSearch" | "toolCallingStrategy"
+                    )
+                });
+                if po.is_empty() {
+                    next.remove("providerOptions");
+                }
+            }
             if patch.clear_memory_generation_model {
                 next.remove("memoryGenerationModel");
             }
@@ -350,7 +420,13 @@ async fn persist_config_patch_file(
                 serde_json::to_string_pretty(&Value::Object(next))
                     .map_err(|e| ConfigError::Validation(e.to_string()))?
             );
-            write_text_file_atomic(&config_path, &payload, None)?;
+            if private_mode {
+                ensure_private_dir_sync(config_dir)?;
+                write_text_file_atomic(&config_path, &payload, Some(0o600))?;
+                harden_private_file_sync(&config_path);
+            } else {
+                write_text_file_atomic(&config_path, &payload, None)?;
+            }
             Ok(())
         },
         FileLockOptions {
@@ -434,6 +510,7 @@ pub async fn persist_project_config_patch(
             runtime_provider_options,
             false,
             lock_root.clone(),
+            true,
         )
         .await?;
     }
@@ -444,6 +521,7 @@ pub async fn persist_project_config_patch(
         runtime_provider_options,
         has_observability_consent,
         lock_root.clone(),
+        false,
     )
     .await?;
 
@@ -456,11 +534,128 @@ pub async fn persist_project_config_patch(
             runtime_provider_options,
             false,
             lock_root,
+            true,
         )
         .await?;
     }
 
     Ok(())
+}
+
+/// Whether `<project_cowork_dir>/config.json` may be written as workspace-tier config: the
+/// same link/containment guard `persist_project_config_patch` applies, exposed for writers that
+/// rewrite the file outside the patch flow.
+pub fn workspace_config_path_is_confined(
+    project_cowork_dir: &Path,
+    user_cowork_dir: Option<&Path>,
+) -> bool {
+    is_workspace_cowork_path_confined(
+        project_cowork_dir,
+        &project_cowork_dir.join("config.json"),
+        user_cowork_dir,
+    )
+}
+
+/// Removes every reference to `provider` from the `config.json` in `config_dir`, so a
+/// disconnected provider cannot keep steering defaults: its `providerOptions` section, the
+/// default `provider`/`model` pair when it names the provider, and `provider:model` refs
+/// (`preferredChildModel(Ref)`, `allowedChildModelRefs`, `memoryGenerationModel`,
+/// `skillImprovementModel`). Keys are removed rather than blanked so the tier falls back to its
+/// parent. Returns whether the file changed.
+pub async fn purge_provider_config_refs(
+    config_dir: &Path,
+    provider: ProviderName,
+    lock_root: Option<PathBuf>,
+    private_mode: bool,
+) -> Result<bool> {
+    let config_path = config_dir.join("config.json");
+    let provider_id = provider.as_str();
+    let ref_prefix = format!("{provider_id}:");
+
+    with_file_lock(
+        &config_path,
+        || async {
+            let current = load_json_object_safe(&config_path)?;
+            let mut next = current.clone();
+
+            if next.get("provider").and_then(Value::as_str) == Some(provider_id) {
+                next.remove("provider");
+                next.remove("model");
+            }
+
+            let names_provider: Vec<&str> = [
+                "preferredChildModelRef",
+                "memoryGenerationModel",
+                "skillImprovementModel",
+            ]
+            .into_iter()
+            .filter(|key| {
+                next.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value.starts_with(ref_prefix.as_str()))
+            })
+            .collect();
+
+            if names_provider.contains(&"preferredChildModelRef") {
+                next.remove("preferredChildModelRef");
+                next.remove("preferredChildModel");
+            }
+            if let Some(Value::Array(refs)) = next.get("allowedChildModelRefs").cloned() {
+                let kept: Vec<Value> = refs
+                    .into_iter()
+                    .filter(|entry| {
+                        !entry
+                            .as_str()
+                            .is_some_and(|value| value.starts_with(ref_prefix.as_str()))
+                    })
+                    .collect();
+                if kept.is_empty() {
+                    next.remove("allowedChildModelRefs");
+                } else {
+                    next.insert("allowedChildModelRefs".to_string(), Value::Array(kept));
+                }
+            }
+            for key in ["memoryGenerationModel", "skillImprovementModel"] {
+                if names_provider.contains(&key) {
+                    next.remove(key);
+                }
+            }
+
+            let provider_options_emptied = match next.get_mut("providerOptions") {
+                Some(Value::Object(sections)) => {
+                    sections.remove(provider_id);
+                    sections.is_empty()
+                }
+                _ => false,
+            };
+            if provider_options_emptied {
+                next.remove("providerOptions");
+            }
+
+            if next == current {
+                return Ok(false);
+            }
+
+            let payload = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&Value::Object(next))
+                    .map_err(|e| ConfigError::Validation(e.to_string()))?
+            );
+            if private_mode {
+                ensure_private_dir_sync(config_dir)?;
+                write_text_file_atomic(&config_path, &payload, Some(0o600))?;
+                harden_private_file_sync(&config_path);
+            } else {
+                write_text_file_atomic(&config_path, &payload, None)?;
+            }
+            Ok(true)
+        },
+        FileLockOptions {
+            lock_root,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 /// Applies `patch` in-memory to an existing `AgentConfig` (`mergeConfigPatch` parity).
@@ -571,20 +766,31 @@ pub fn merge_config_patch(config: &AgentConfig, patch: &ProjectConfigPatch) -> A
             next.tool_calling.strategy = strategy;
         }
     }
+    if patch.clear_provider_options
+        && let Some(po) = next.provider_options.as_mut()
+    {
+        po.retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "codeMode" | "deferredToolSearch" | "toolCallingStrategy"
+            )
+        });
+        if po.is_empty() {
+            next.provider_options = None;
+        }
+    }
     if let Some(po_patch) = &patch.provider_options {
         let mut base = next.provider_options.take().unwrap_or_default();
-        for prov in EDITABLE_PROVIDER_OPTION_KEYS {
-            if let Some(Value::Object(sec)) = po_patch.get(prov) {
-                let cur = base
-                    .get(prov)
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                base.insert(
-                    prov.to_string(),
-                    Value::Object(deep_merge_objects(&cur, sec)),
-                );
-            }
+        for (prov, sec) in editable_provider_option_sections(po_patch) {
+            let Value::Object(sec) = sec else {
+                continue;
+            };
+            let cur = base
+                .get(&prov)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            base.insert(prov, Value::Object(deep_merge_objects(&cur, &sec)));
         }
         next.provider_options = if base.is_empty() { None } else { Some(base) };
     }

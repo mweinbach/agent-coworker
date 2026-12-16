@@ -122,9 +122,17 @@ impl ServerRuntimeState {
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let store = self.memory_store_for_workspace(&cwd);
         let scope = match params.scope.as_deref() {
+            None => None,
             Some("user") => Some(MemoryScope::User),
             Some("workspace") => Some(MemoryScope::Workspace),
-            _ => None,
+            Some(other) => {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!(
+                        "cowork/memory/list: invalid scope '{other}' (expected 'workspace' or 'user')"
+                    ),
+                ));
+            }
         };
         let entries = store
             .list(scope)
@@ -146,15 +154,29 @@ impl ServerRuntimeState {
             .resolve_workspace_path(params.cwd.as_deref(), "cowork/memory/upsert")
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let store = self.memory_store_for_workspace(&cwd);
-        let scope = if params.scope == "user" {
-            MemoryScope::User
-        } else {
-            MemoryScope::Workspace
+        let scope = match params.scope.as_str() {
+            "user" => MemoryScope::User,
+            "workspace" => MemoryScope::Workspace,
+            other => {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!(
+                        "cowork/memory/upsert: invalid scope '{other}' (expected 'workspace' or 'user')"
+                    ),
+                ));
+            }
         };
-        let mode = if params.mode.as_deref() == Some("create") {
-            MemoryWriteMode::Create
-        } else {
-            MemoryWriteMode::Upsert
+        let mode = match params.mode.as_deref() {
+            None | Some("upsert") => MemoryWriteMode::Upsert,
+            Some("create") => MemoryWriteMode::Create,
+            Some(other) => {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!(
+                        "cowork/memory/upsert: invalid mode '{other}' (expected 'create' or 'upsert')"
+                    ),
+                ));
+            }
         };
         let id = params
             .id
@@ -187,10 +209,17 @@ impl ServerRuntimeState {
             .resolve_workspace_path(params.cwd.as_deref(), "cowork/memory/delete")
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let store = self.memory_store_for_workspace(&cwd);
-        let scope = if params.scope == "user" {
-            MemoryScope::User
-        } else {
-            MemoryScope::Workspace
+        let scope = match params.scope.as_str() {
+            "user" => MemoryScope::User,
+            "workspace" => MemoryScope::Workspace,
+            other => {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!(
+                        "cowork/memory/delete: invalid scope '{other}' (expected 'workspace' or 'user')"
+                    ),
+                ));
+            }
         };
         let id = params.id.trim();
         if id.is_empty() {
@@ -862,7 +891,7 @@ impl ServerRuntimeState {
                 tools: None,
             };
             if let Err(err) = self
-                .handle_turn_start(connection_id.unwrap_or("internal"), false, &start_params)
+                .handle_turn_start(connection_id.unwrap_or("internal"), true, &start_params)
                 .await
             {
                 tracing::warn!(
@@ -1214,7 +1243,8 @@ impl ServerRuntimeState {
         {
             return Some(efforts);
         }
-        let supported = self.model_registry().get(provider, model.trim())?;
+        let registry = self.model_registry();
+        let supported = registry.get(provider, model.trim())?;
         if supported.provider == ProviderName::Google {
             return Some(google_reasoning_efforts_for_model(&supported.id));
         }
@@ -1532,69 +1562,74 @@ impl ServerRuntimeState {
         let svc = self.desktop_service.as_deref()?;
         let canon = canonicalize_sync(worktree_path);
         let canon_str = canon.to_string_lossy().into_owned();
-        // Work on the raw normalized state so other workspaces keep fields the typed entry
-        // view does not model.
-        let mut state = svc.load_state_json(&self.working_directory);
-        let mut workspaces: Vec<Value> = state
-            .get("workspaces")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let field = |w: &Value, key: &str| w.get(key).and_then(Value::as_str).map(str::to_owned);
-        if let Some(existing) = workspaces
-            .iter()
-            .find(|w| field(w, "path").is_some_and(|path| same_workspace_path(&path, &canon_str)))
-        {
-            return field(existing, "id");
-        }
+        let update_res = svc.update_state_json(&self.working_directory, |state| {
+            let mut workspaces: Vec<Value> = state
+                .get("workspaces")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let field =
+                |w: &Value, key: &str| w.get(key).and_then(Value::as_str).map(str::to_owned);
+            if let Some(existing) = workspaces.iter().find(|w| {
+                field(w, "path").is_some_and(|path| same_workspace_path(&path, &canon_str))
+            }) {
+                return (field(existing, "id"), false);
+            }
 
-        let mut id = format!("project-{}", fnv1a32_hex(&canon_str));
-        if workspaces
-            .iter()
-            .any(|w| field(w, "id").as_deref() == Some(id.as_str()))
-        {
-            let suffix: String = Uuid::new_v4()
-                .simple()
-                .to_string()
-                .chars()
-                .take(6)
-                .collect();
-            id = format!("{id}-{suffix}");
+            let mut id = format!("project-{}", fnv1a32_hex(&canon_str));
+            if workspaces
+                .iter()
+                .any(|w| field(w, "id").as_deref() == Some(id.as_str()))
+            {
+                let suffix: String = Uuid::new_v4()
+                    .simple()
+                    .to_string()
+                    .chars()
+                    .take(6)
+                    .collect();
+                id = format!("{id}-{suffix}");
+            }
+            let display_name = Some(name.trim())
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    canon
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty())
+                })
+                .unwrap_or_else(|| canon_str.clone());
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            workspaces.push(json!({
+                "id": id,
+                "name": display_name,
+                "path": canon_str,
+                "workspaceKind": "project",
+                "createdAt": now,
+                "lastOpenedAt": now,
+                "wsProtocol": "jsonrpc",
+                "defaultEnableMcp": true,
+                "defaultBackupsEnabled": false,
+                "yolo": false,
+            }));
+            state["workspaces"] = Value::Array(workspaces);
+            (Some(id), true)
+        });
+        match update_res {
+            Ok(Some(id)) => {
+                self.broadcast_workspace_list_changed();
+                Some(id)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(
+                    path = %canon_str,
+                    error = %err,
+                    "failed to register worktree workspace in desktop state"
+                );
+                None
+            }
         }
-        let name = Some(name.trim())
-            .filter(|n| !n.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                canon
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|n| !n.is_empty())
-            })
-            .unwrap_or_else(|| canon_str.clone());
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        workspaces.push(json!({
-            "id": id,
-            "name": name,
-            "path": canon_str,
-            "workspaceKind": "project",
-            "createdAt": now,
-            "lastOpenedAt": now,
-            "wsProtocol": "jsonrpc",
-            "defaultEnableMcp": true,
-            "defaultBackupsEnabled": false,
-            "yolo": false,
-        }));
-        state["workspaces"] = Value::Array(workspaces);
-        if let Err(err) = svc.save_state_json(state) {
-            tracing::warn!(
-                path = %canon_str,
-                error = %err,
-                "failed to register worktree workspace in desktop state"
-            );
-            return None;
-        }
-        self.broadcast_workspace_list_changed();
-        Some(id)
     }
 }
 

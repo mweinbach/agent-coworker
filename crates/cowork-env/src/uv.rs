@@ -204,6 +204,7 @@ impl UvPythonManager {
         let child = cmd.spawn().map_err(|e| {
             EnvError::UvFailed(format!("Failed spawning {}: {e}", uv_bin.display()))
         })?;
+        #[cfg(unix)]
         let pid = child.id();
 
         match tokio::time::timeout(self.cfg.timeout, child.wait_with_output()).await {

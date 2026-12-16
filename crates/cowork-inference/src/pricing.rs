@@ -104,13 +104,17 @@ pub struct TokenCostBreakdown {
 /// `COWORK_MODEL_PRICING_OVERRIDES` environment JSON overrides.
 #[derive(Debug, Clone)]
 pub struct PricingEngine {
+    /// Built-in rates with configured overrides merged on top (exact-key lookup).
     table: HashMap<String, ModelPricing>,
+    /// Configured overrides alone, so their family prefixes can outrank the models.dev catalog.
+    overrides: HashMap<String, ModelPricing>,
 }
 
 impl Default for PricingEngine {
     fn default() -> Self {
         Self {
             table: build_base_pricing_table(),
+            overrides: HashMap::new(),
         }
     }
 }
@@ -122,10 +126,11 @@ impl PricingEngine {
 
     pub fn from_env(env: &HashMap<String, String>) -> Self {
         let mut table = build_base_pricing_table();
-        for (k, v) in parse_pricing_overrides_from_env(env) {
-            table.insert(k, v);
+        let overrides = parse_pricing_overrides_from_env(env);
+        for (k, v) in &overrides {
+            table.insert(k.clone(), v.clone());
         }
-        Self { table }
+        Self { table, overrides }
     }
 
     pub fn from_process_env() -> Self {
@@ -136,7 +141,9 @@ impl PricingEngine {
         Self::from_env(&env)
     }
 
-    /// Resolves pricing for `(provider, model)` via exact lookup followed by longest-prefix match.
+    /// Resolves pricing for `(provider, model)`: exact key (built-in or configured), then the
+    /// longest configured-override prefix, then the models.dev catalog, then the longest
+    /// built-in prefix.
     pub fn resolve(&self, provider: ProviderName, model: &str) -> Option<ModelPricing> {
         // `opencode-go` is intentionally excluded from local pricing estimation.
         if provider == ProviderName::OpencodeGo {
@@ -146,20 +153,15 @@ impl PricingEngine {
         if let Some(exact) = self.table.get(&exact_key) {
             return Some(exact.clone());
         }
-
-        let prefix = format!("{}:", provider.as_str());
-        let mut best_match: Option<&ModelPricing> = None;
-        let mut best_len = 0usize;
-        for (key, pricing) in &self.table {
-            let Some(model_part) = key.strip_prefix(&prefix) else {
-                continue;
-            };
-            if model.starts_with(model_part) && model_part.len() > best_len {
-                best_match = Some(pricing);
-                best_len = model_part.len();
-            }
+        // A configured family prefix is an explicit operator choice and outranks the catalog.
+        if let Some(pricing) = longest_prefix_match(&self.overrides, provider, model) {
+            return Some(pricing.clone());
         }
-        best_match.cloned()
+        // An exact models.dev price beats a family prefix from the built-in table.
+        if let Some(pricing) = models_dev_pricing(provider, model) {
+            return Some(pricing);
+        }
+        longest_prefix_match(&self.table, provider, model).cloned()
     }
 
     pub fn calculate_breakdown(
@@ -178,6 +180,64 @@ impl PricingEngine {
             cache_write_prompt_tokens,
         )
     }
+}
+
+fn longest_prefix_match<'a>(
+    table: &'a HashMap<String, ModelPricing>,
+    provider: ProviderName,
+    model: &str,
+) -> Option<&'a ModelPricing> {
+    let prefix = format!("{}:", provider.as_str());
+    let mut best_match: Option<&ModelPricing> = None;
+    let mut best_len = 0usize;
+    for (key, pricing) in table {
+        let Some(model_part) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        if model.starts_with(model_part) && model_part.len() > best_len {
+            best_match = Some(pricing);
+            best_len = model_part.len();
+        }
+    }
+    best_match
+}
+
+/// Per-token pricing from the models.dev catalog for API-billed providers (`modelsDev.listModels`);
+/// subscription runtimes (Codex, Claude SDK, Antigravity, FirePass) are not priced from it.
+fn models_dev_pricing(provider: ProviderName, model: &str) -> Option<ModelPricing> {
+    if !provider
+        .spec()
+        .models_dev
+        .as_ref()
+        .is_some_and(|m| m.list_models)
+    {
+        return None;
+    }
+    let cost = cowork_config::models_dev::model_capabilities(provider, model)?.cost?;
+    Some(match cost.context_over_200k {
+        Some(long) if long.input.is_some() || long.output.is_some() => {
+            ModelPricing::with_long_context(
+                cost.input,
+                cost.output,
+                cost.cache_read,
+                cost.cache_write,
+                200_000,
+                long.input,
+                long.output,
+                long.cache_read,
+            )
+        }
+        _ => ModelPricing {
+            input_per_million: cost.input,
+            output_per_million: cost.output,
+            cached_input_per_million: cost.cache_read,
+            cache_write_input_per_million: cost.cache_write,
+            long_context_threshold_tokens: None,
+            long_context_input_per_million: None,
+            long_context_output_per_million: None,
+            long_context_cached_input_per_million: None,
+        },
+    })
 }
 
 /// Computes USD token cost split across uncached input, cached read, cache write, and output
@@ -454,22 +514,49 @@ fn build_base_pricing_table() -> HashMap<String, ModelPricing> {
         );
     }
 
-    // Anthropic
-    for opus in ["claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8"] {
+    // Anthropic & Claude SDK (only ids each catalog actually ships)
+    for (provider, opus_models, sonnet_models) in [
+        (
+            "anthropic",
+            &["claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8"][..],
+            &["claude-sonnet-4-5", "claude-sonnet-4-6"][..],
+        ),
+        (
+            "claude-sdk",
+            &["claude-opus-4-7", "claude-opus-4-8"][..],
+            &["claude-sonnet-4-6"][..],
+        ),
+    ] {
+        for opus in opus_models {
+            put(
+                &format!("{provider}:{opus}"),
+                ModelPricing::with_cache(5.0, 25.0, Some(0.5), Some(6.25)),
+            );
+        }
+        for sonnet in sonnet_models {
+            put(
+                &format!("{provider}:{sonnet}"),
+                ModelPricing::with_cache(3.0, 15.0, Some(0.3), Some(3.75)),
+            );
+        }
         put(
-            &format!("anthropic:{opus}"),
-            ModelPricing::with_cache(5.0, 25.0, Some(0.5), Some(6.25)),
+            &format!("{provider}:claude-haiku-4-5"),
+            ModelPricing::with_cache(1.0, 5.0, Some(0.1), Some(1.25)),
         );
     }
-    for sonnet in ["claude-sonnet-4-6", "claude-sonnet-4-5"] {
-        put(
-            &format!("anthropic:{sonnet}"),
-            ModelPricing::with_cache(3.0, 15.0, Some(0.3), Some(3.75)),
-        );
-    }
+
+    // Amazon Bedrock (public on-demand prices per 1M tokens)
     put(
-        "anthropic:claude-haiku-4-5",
-        ModelPricing::with_cache(1.0, 5.0, Some(0.1), Some(1.25)),
+        "bedrock:amazon.nova-micro-v1:0",
+        ModelPricing::standard(0.035, 0.14),
+    );
+    put(
+        "bedrock:amazon.nova-lite-v1:0",
+        ModelPricing::standard(0.06, 0.24),
+    );
+    put(
+        "bedrock:anthropic.claude-3-5-haiku-20241022-v1:0",
+        ModelPricing::standard(0.80, 4.00),
     );
 
     // Baseten
@@ -614,10 +701,6 @@ fn build_base_pricing_table() -> HashMap<String, ModelPricing> {
         ModelPricing::with_cache(0.75, 4.5, Some(0.075), None),
     );
     put(
-        "codex-cli:gpt-5.3-codex",
-        ModelPricing::with_cache(1.75, 14.0, Some(0.175), None),
-    );
-    put(
         "codex-cli:gpt-5.3-codex-spark",
         ModelPricing::with_cache(1.75, 14.0, Some(0.175), None),
     );
@@ -659,4 +742,90 @@ fn build_base_pricing_table() -> HashMap<String, ModelPricing> {
     );
 
     t
+}
+
+#[cfg(test)]
+mod models_dev_pricing_tests {
+    use super::*;
+
+    #[test]
+    fn unlisted_api_models_are_priced_from_models_dev_but_subscriptions_are_not() {
+        let engine = PricingEngine::new();
+        let fable = engine
+            .resolve(ProviderName::Anthropic, "claude-fable-5-2")
+            .expect("models.dev prices claude-fable-5-2");
+        assert!(fable.input_per_million > 0.0);
+        assert!(fable.output_per_million >= fable.input_per_million);
+        // Codex CLI is subscription-billed: models.dev metadata only, never prices.
+        assert!(models_dev_pricing(ProviderName::CodexCli, "gpt-5.5").is_none());
+        assert!(models_dev_pricing(ProviderName::Openai, "gpt-5.5").is_some());
+    }
+
+    fn overrides_env(json: &str) -> HashMap<String, String> {
+        HashMap::from([(
+            "COWORK_MODEL_PRICING_OVERRIDES".to_string(),
+            json.to_string(),
+        )])
+    }
+
+    #[test]
+    fn configured_family_prefix_override_outranks_models_dev_catalog() {
+        let catalog = models_dev_pricing(ProviderName::Anthropic, "claude-opus-5-5")
+            .expect("models.dev prices claude-opus-5-5");
+        assert_ne!(catalog.input_per_million, 9.0);
+
+        let engine = PricingEngine::from_env(&overrides_env(
+            r#"{"anthropic:claude-opus":{"inputPerMillion":9,"outputPerMillion":45}}"#,
+        ));
+        let resolved = engine
+            .resolve(ProviderName::Anthropic, "claude-opus-5-5")
+            .expect("override prices claude-opus-5-5");
+        assert_eq!(resolved.input_per_million, 9.0);
+        assert_eq!(resolved.output_per_million, 45.0);
+
+        // The longest configured prefix wins among overrides.
+        let engine = PricingEngine::from_env(&overrides_env(
+            r#"{"anthropic:claude-opus":{"inputPerMillion":9,"outputPerMillion":45},
+                "anthropic:claude-opus-5":{"inputPerMillion":7,"outputPerMillion":35}}"#,
+        ));
+        let resolved = engine
+            .resolve(ProviderName::Anthropic, "claude-opus-5-5")
+            .unwrap();
+        assert_eq!(resolved.input_per_million, 7.0);
+
+        // An override for an unrelated family leaves the catalog price in place.
+        let engine = PricingEngine::from_env(&overrides_env(
+            r#"{"anthropic:claude-haiku":{"inputPerMillion":9,"outputPerMillion":45}}"#,
+        ));
+        assert_eq!(
+            engine.resolve(ProviderName::Anthropic, "claude-opus-5-5"),
+            Some(catalog)
+        );
+    }
+
+    #[test]
+    fn built_in_family_prefix_does_not_outrank_models_dev_catalog() {
+        let catalog = models_dev_pricing(ProviderName::Anthropic, "claude-opus-5-5")
+            .expect("models.dev prices claude-opus-5-5");
+        let mut table = build_base_pricing_table();
+        table.insert(
+            "anthropic:claude-opus".to_string(),
+            ModelPricing::standard(9.0, 45.0),
+        );
+        let engine = PricingEngine {
+            table,
+            overrides: HashMap::new(),
+        };
+        assert_eq!(
+            engine.resolve(ProviderName::Anthropic, "claude-opus-5-5"),
+            Some(catalog)
+        );
+        // Built-in prefixes still price models the catalog does not list.
+        assert_eq!(
+            engine
+                .resolve(ProviderName::Anthropic, "claude-opus-not-in-catalog")
+                .map(|p| p.input_per_million),
+            Some(9.0)
+        );
+    }
 }

@@ -4,13 +4,13 @@ Cowork Mobile pairs to the desktop app directly over a local self-signed TLS (`t
 
 ## Pairing ticket
 
-Desktop renders a QR containing:
+The desktop encodes the pairing ticket as a QR code.
 
 ```text
 cowork-pair://<base32-json>
 ```
 
-The decoded JSON payload is:
+The decoded JSON follows this format.
 
 ```json
 {
@@ -26,10 +26,10 @@ The decoded JSON payload is:
 }
 ```
 
-`certSha256` is what the mobile client pins. `spkiSha256` is included for platform pinning APIs
-that operate on public keys, such as Cronet. The desktop validates the full scanned ticket during
-`/pair`; the request ticket must match the live advertised scheme, ordered hosts, port,
-certificate pin, SPKI pin, identity public key, nonce, and expiry.
+The native transport accepts a matching leaf certificate hash (`certSha256`) or a matching
+public key hash (`spkiSha256`). During `/pair` the server checks the complete ticket against
+the live scheme, ordered hosts, port, certificate pin, SPKI pin, identity public key, nonce,
+and expiry.
 
 ## Routes
 
@@ -45,11 +45,11 @@ All routes are served from the direct endpoint advertised in the ticket.
   the same bearer token and mobile device id header. The server emits SSE comment keepalive frames
   every 15 seconds so idle streams are not dropped by NATs or mobile network stacks.
 - `GET /health` returns endpoint status for diagnostics.
-- `GET /ticket` returns the active pairing ticket payload on loopback (`127.0.0.1` / `::1`) for desktop supervisor diagnostics and QR rendering.
+- `GET /ticket` requires the desktop supervisor’s bearer admin token and returns the active pairing ticket. A phone’s session token cannot read this route.
 
 ## JSON-RPC contract
 
-Mobile uses the same JSON-RPC-lite protocol as the WebSocket transport:
+Mobile follows the same JSON-RPC-lite sequence as the WebSocket transport.
 
 1. `initialize`
 2. `initialized`
@@ -63,38 +63,34 @@ active transport must initialize again.
 
 ## Device permissions
 
-Pairing creates or refreshes a trusted-device record, but all elevated permissions default to
-`false`. The desktop app can update permissions per device.
+All seven permissions start disabled for a new phone. Initialization, workspace listing and
+switching, and selected provider, skills, plugins and connector reads work immediately. The
+desktop owner grants access to each phone separately in **Settings → Remote access**.
 
-Always allowed after pairing:
+| Permission | Examples |
+| --- | --- |
+| Conversations | Read threads, inspect tasks and agents, and hydrate or resume threads. |
+| Turns | Start a thread or send a turn. Changing persisted chat state or writing tasks also needs Conversations. |
+| Approvals | Answer requests that the server sends to the client. |
+| Provider auth | Authorize or sign out of a provider. |
+| MCP auth | Authorize an MCP server. Saving credentials also requires Workspace settings and Turns. |
+| Workspace settings | Read session configuration, manage workspace files and MCP settings. Workspace bootstrap also needs Conversations. |
+| Backups | Use the `cowork/backups/*` methods. |
 
-- `initialize`, `initialized`
-- thread reads and resume/hydrate/unsubscribe
-- workspace list/bootstrap and selected workspace previews
-- session state/harness-context reads
-- provider catalog/status/auth-method reads
-- MCP server reads/validation
-- skills, plugins, memory, and connector reads
-
-Permission-gated methods:
-
-- conversations: `thread/archive`, `thread/unarchive`, `thread/name/set`, and `cowork/session/{close,delete,rename,fork}`
-- turns: `thread/start` and `turn/*`
-- server requests: JSON-RPC responses to server-initiated requests
-- provider auth: `cowork/provider/auth/*`
-- MCP auth: `cowork/mcp/server/auth/*`
-- backups: `cowork/backups/*`
-- workspace settings: all other mutable workspace control methods
+Some operations require several grants or are desktop-only. See
+[`permissions.rs`](../crates/cowork-server/src/mobile_h3/permissions.rs) for the full method rules.
+A structured HTTP 403 permission denial tells the phone which grant to request and leaves the
+connection available for other operations.
 
 ## Trust model
 
-The QR is the trust root. Mobile must validate the server certificate against the QR fingerprint
-before sending `/pair`. Native builds enforce this through the Expo base app's pinned HTTPS module:
+The QR supplies the certificate and public-key pins. Before sending `/pair`, iOS checks the
+TLS server challenge in its `URLSession` delegate. Android uses `HttpsURLConnection` with
+a pinning trust manager. Both platforms check the leaf certificate and its public key.
 
-- iOS: `URLSessionDelegate.urlSession(_:didReceive:completionHandler:)` and a SHA-256 comparison of the leaf certificate DER.
-- Android: Cronet `addPublicKeyPins` using `spkiSha256`.
-
-No third-party data relay is involved. Phase 1 assumes both devices can reach each other on the same LAN or via a user-provided reachable address.
+The listener can advertise an OpenTunnel address followed by LAN fallback addresses.
+With `COWORK_OPENTUNNEL_DISABLE=1`, use a direct network route to the desktop. Both paths
+use the pins from the same ticket.
 
 The mobile client keeps the active session on transient stream loss, emits a reconnecting state,
 and reopens `/events` with bounded exponential backoff. Fatal authorization errors clear the active

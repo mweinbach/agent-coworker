@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use cowork_config::{ProviderName, SandboxConfig};
@@ -189,6 +190,11 @@ pub struct PersistedSessionSummary {
 pub struct RootThreadListRow {
     pub session: PersistedSessionSummary,
     pub working_directory: String,
+    /// Project override path, or the persisted working directory when no override exists.
+    pub project_path: String,
+    pub project_id: Option<String>,
+    pub section_id: Option<String>,
+    pub unread: bool,
     pub last_message_preview: String,
     pub execution_state: Option<AgentExecutionState>,
     pub metadata: PersistedThreadMetadata,
@@ -332,7 +338,7 @@ pub struct PersistedThreadJournalFailure {
     pub last_failure_message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedThreadMetadata {
     pub thread_id: String,
@@ -340,6 +346,10 @@ pub struct PersistedThreadMetadata {
     pub pinned_at: Option<String>,
     pub archived: bool,
     pub archived_at: Option<String>,
+    pub project_id: Option<String>,
+    pub project_path: Option<String>,
+    pub section_id: Option<String>,
+    pub unread: bool,
     pub updated_at: String,
 }
 
@@ -351,7 +361,31 @@ pub struct PersistedThreadMetadataPatch {
     pub pinned_at: Option<Option<String>>,
     pub archived: Option<bool>,
     pub archived_at: Option<Option<String>>,
+    pub project_id: Option<Option<String>>,
+    pub project_path: Option<Option<String>>,
+    pub section_id: Option<Option<String>>,
+    pub unread: Option<bool>,
     pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSection {
+    pub section_id: String,
+    pub project_path: String,
+    pub name: String,
+    pub position: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertThreadSectionInput {
+    pub section_id: String,
+    pub project_path: String,
+    pub name: String,
+    /// Insert at this zero-based position. Omit to append new sections or preserve an existing position.
+    pub position: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -431,4 +465,30 @@ pub struct StartupReconciliationReport {
     pub sessions_reconciled: usize,
     pub turns_interrupted: usize,
     pub tasks_reconciled: usize,
+}
+
+/// Root chats in one project listing, read in one pass.
+#[derive(Debug, Default)]
+pub struct RootThreadListing {
+    /// The project filter, if any.
+    pub workspace: Option<String>,
+    /// Stored chats whose effective project is `workspace` (all chats when unfiltered).
+    pub rows: Vec<RootThreadListRow>,
+    /// Stored chats whose effective project is another one.
+    pub listed_elsewhere: HashSet<String>,
+}
+
+impl RootThreadListing {
+    /// Whether a loaded chat that has no entry in `rows` belongs to this listing. A chat moved to
+    /// another project keeps its execution cwd, so its stored project wins; a chat with no
+    /// stored row yet belongs to the project it runs in.
+    pub fn includes_live_without_row(&self, thread_id: &str, cwd: &str) -> bool {
+        match self.workspace.as_deref() {
+            None => true,
+            Some(_) if self.listed_elsewhere.contains(thread_id) => false,
+            Some(workspace) => {
+                cwd == workspace || cowork_config::same_workspace_path(cwd, workspace)
+            }
+        }
+    }
 }

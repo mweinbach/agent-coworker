@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 publish = false
-description = "6 native Rust wire transports covering all 14 registered LLM providers, ProviderQuirks, and OAuth 2.1 PKCE."
+description = "8 native Rust wire transports covering all 16 registered LLM providers, ProviderQuirks, and OAuth 2.1 PKCE."
 
 [dependencies]
 async-trait.workspace = true

@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use cowork_config::{
-    ConnectionMode, FileLockOptions, ModelPreferenceUpdate, ProviderName, StoredConnection,
-    ToolApiKeys, ToolCallingStrategy, delete_custom_model, file_lock_root_for_cowork_home,
-    get_ai_coworker_paths, read_connection_store, read_connection_store_for_update_sync,
-    remove_provider_connection, reset_model_preferences, save_provider_connection,
-    set_model_preferences, upsert_custom_model, with_file_lock, write_connection_store,
+    AiCoworkerPaths, ConnectionMode, FileLockOptions, ModelPreferenceUpdate, ProviderName,
+    StoredConnection, ToolApiKeys, ToolCallingStrategy, clear_model_discovery_cache,
+    delete_custom_model, file_lock_root_for_cowork_home, get_ai_coworker_paths,
+    purge_provider_config_refs, read_connection_store, read_connection_store_for_update_sync,
+    remove_provider_connection, remove_provider_custom_models, reset_model_preferences,
+    save_provider_connection, set_model_preferences, upsert_custom_model, with_file_lock,
+    workspace_config_path_is_confined, write_connection_store,
 };
 use cowork_protocol::{
     ConnectorsOpenAiNativeSetEnabledParams, JsonRpcLiteError, ProviderAuthAuthorizeParams,
@@ -18,11 +20,21 @@ use cowork_protocol::{
     ProviderCodexAppServerUpdateParams, ProviderCustomModelAddParams,
     ProviderCustomModelDeleteParams, ProviderLmStudioLocalStartParams,
     ProviderLmStudioLocalStatusParams, ProviderModelResetEnabledParams,
-    ProviderModelSetEnabledParams, ProviderStatusRefreshParams, error_codes,
+    ProviderModelSetEnabledParams, ProviderRuntimeStatusParams, ProviderRuntimeUpdateParams,
+    ProviderStatusRefreshParams, error_codes,
 };
 use cowork_providers::CatalogBuildOptions;
+use cowork_providers::antigravity_acp::{
+    AntigravityAcpInstallOptions, antigravity_acp_override_configured,
+    resolve_antigravity_acp_release, resolve_antigravity_acp_status,
+    update_managed_antigravity_acp,
+};
 use cowork_providers::chat_completions::lmstudio::{
     LmStudioLocalService, is_loopback_lmstudio_url, resolve_lmstudio_options,
+};
+use cowork_providers::claude_sdk::{
+    ClaudeSdkInstallOptions, claude_sdk_override_configured, resolve_claude_sdk_status,
+    update_managed_claude_sdk,
 };
 use cowork_providers::codex_app_server::{
     CodexAppServerClient, CodexNotification, CodexRuntimeInstallOptions,
@@ -118,6 +130,16 @@ fn parse_provider_param(raw: &str) -> Result<ProviderName, JsonRpcLiteError> {
 }
 
 impl ServerRuntimeState {
+    /// Project directories an installed client must not be taken from: the request's
+    /// workspace and the one this server was started for.
+    fn provider_workspace_roots(&self, cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut roots = vec![cwd.to_path_buf()];
+        if self.working_directory != cwd {
+            roots.push(self.working_directory.clone());
+        }
+        roots
+    }
+
     pub(crate) fn catalog_build_options(&self, cwd: &Path, refresh: bool) -> CatalogBuildOptions {
         let provider_options = self
             .load_workspace_config(cwd)
@@ -125,15 +147,7 @@ impl ServerRuntimeState {
             .and_then(|cfg| cfg.provider_options);
         let mut base_url_overrides = HashMap::new();
         for &provider in &ProviderName::ALL {
-            let env_key = match provider {
-                ProviderName::Google => "GEMINI_BASE_URL".to_owned(),
-                ProviderName::Bedrock => "AWS_BEDROCK_ENDPOINT_URL".to_owned(),
-                ProviderName::Lmstudio => "LM_STUDIO_BASE_URL".to_owned(),
-                other => format!(
-                    "{}_BASE_URL",
-                    other.as_str().to_ascii_uppercase().replace('-', "_")
-                ),
-            };
+            let env_key = cowork_providers::provider_base_url_env_key(provider);
             if let Some(po_url) = provider_options
                 .as_ref()
                 .and_then(|po| po.get(provider.as_str()))
@@ -166,8 +180,15 @@ impl ServerRuntimeState {
     }
 
     pub async fn read_provider_catalog(&self, cwd: &Path, refresh: bool) -> Value {
+        if refresh {
+            self.invalidate_prompt_provider_catalog_cache();
+        }
         let opts = self.catalog_build_options(cwd, refresh);
-        let payload = cowork_providers::build_provider_catalog(&opts).await;
+        let payload = cowork_providers::catalog::build_provider_catalog_for_workspaces(
+            &opts,
+            &self.provider_workspace_roots(cwd),
+        )
+        .await;
         let mut defaults: Map<String, Value> = payload
             .default
             .into_iter()
@@ -236,9 +257,10 @@ impl ServerRuntimeState {
             .resolve_workspace_path(params.cwd.as_deref(), "cowork/provider/status/refresh")
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let opts = self.catalog_build_options(&cwd, false);
-        let providers = cowork_providers::build_provider_statuses(
+        let providers = cowork_providers::catalog::build_provider_statuses_for_workspaces(
             &opts,
             params.refresh_bedrock_discovery.unwrap_or(false),
+            &self.provider_workspace_roots(&cwd),
         )
         .await;
         let session_id = self.get_or_create_workspace_state_id(&cwd);
@@ -452,6 +474,162 @@ impl ServerRuntimeState {
         Ok(json!({ "status": status }))
     }
 
+    pub async fn handle_provider_runtime_status(
+        &self,
+        params: &ProviderRuntimeStatusParams,
+    ) -> Result<Value, JsonRpcLiteError> {
+        let cwd = self
+            .resolve_workspace_path(params.cwd.as_deref(), "cowork/provider/runtime/status")
+            .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+        let provider = parse_provider_param(&params.provider)?;
+        let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+        if provider == ProviderName::AntigravityAcp
+            && params.check_latest == Some(true)
+            && !antigravity_acp_override_configured(&self.env)
+        {
+            let opts = AntigravityAcpInstallOptions::from_env(&self.env);
+            if let Err(err) = resolve_antigravity_acp_release(&paths.root_dir, &opts).await {
+                tracing::warn!("[antigravity-acp] runtime status refresh failed: {err}");
+            }
+        }
+        let status = match provider {
+            ProviderName::CodexCli => {
+                serde_json::to_value(resolve_codex_app_server_status(&paths.root_dir, &self.env))
+                    .map_err(|e| {
+                        JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
+                    })?
+            }
+            ProviderName::ClaudeSdk => {
+                serde_json::to_value(resolve_claude_sdk_status(&paths.root_dir, &self.env))
+                    .map_err(|e| {
+                        JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
+                    })?
+            }
+            ProviderName::AntigravityAcp => {
+                // Resolution can run a blocking system `agy --version` probe.
+                let root = paths.root_dir.clone();
+                let env = self.env.clone();
+                let roots = self.provider_workspace_roots(&cwd);
+                let status = tokio::task::spawn_blocking(move || {
+                    resolve_antigravity_acp_status(&root, &env, &roots)
+                })
+                .await
+                .map_err(|e| {
+                    JsonRpcLiteError::new(
+                        error_codes::INTERNAL_ERROR,
+                        format!("runtime status probe failed: {e}"),
+                    )
+                })?;
+                serde_json::to_value(status).map_err(|e| {
+                    JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
+                })?
+            }
+            other => {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!(
+                        "Provider '{}' does not use a Cowork-managed downloadable runtime.",
+                        other.as_str()
+                    ),
+                ));
+            }
+        };
+        Ok(json!({
+            "provider": provider.as_str(),
+            "status": status,
+        }))
+    }
+
+    pub async fn handle_provider_runtime_update(
+        &self,
+        params: &ProviderRuntimeUpdateParams,
+    ) -> Result<Value, JsonRpcLiteError> {
+        let cwd = self
+            .resolve_workspace_path(params.cwd.as_deref(), "cowork/provider/runtime/update")
+            .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+        let provider = parse_provider_param(&params.provider)?;
+        let force = params.force.unwrap_or(false);
+        let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+        let status = match provider {
+            ProviderName::CodexCli => {
+                let codex_home = resolve_codex_home(&paths.root_dir);
+                self.codex_pool.close_for_home(&codex_home).await;
+                let st = if codex_app_server_override_configured(&self.env) {
+                    resolve_codex_app_server_status(&paths.root_dir, &self.env)
+                } else {
+                    update_managed_codex_app_server(
+                        &paths.root_dir,
+                        force,
+                        &CodexRuntimeInstallOptions::from_env(&self.env),
+                    )
+                    .await
+                    .map_err(|m| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, m))?
+                };
+                serde_json::to_value(st).map_err(|e| {
+                    JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
+                })?
+            }
+            ProviderName::ClaudeSdk => {
+                let st = if claude_sdk_override_configured(&self.env) {
+                    resolve_claude_sdk_status(&paths.root_dir, &self.env)
+                } else {
+                    update_managed_claude_sdk(
+                        &paths.root_dir,
+                        force,
+                        &ClaudeSdkInstallOptions::from_env(&self.env),
+                    )
+                    .await
+                    .map_err(|m| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, m))?
+                };
+                serde_json::to_value(st).map_err(|e| {
+                    JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
+                })?
+            }
+            ProviderName::AntigravityAcp => {
+                let st = if antigravity_acp_override_configured(&self.env) {
+                    let root = paths.root_dir.clone();
+                    let env = self.env.clone();
+                    let roots = self.provider_workspace_roots(&cwd);
+                    tokio::task::spawn_blocking(move || {
+                        resolve_antigravity_acp_status(&root, &env, &roots)
+                    })
+                    .await
+                    .map_err(|e| {
+                        JsonRpcLiteError::new(
+                            error_codes::INTERNAL_ERROR,
+                            format!("runtime status probe failed: {e}"),
+                        )
+                    })?
+                } else {
+                    update_managed_antigravity_acp(
+                        &paths.root_dir,
+                        &self.env,
+                        force,
+                        &AntigravityAcpInstallOptions::from_env(&self.env),
+                    )
+                    .await
+                    .map_err(|m| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, m))?
+                };
+                serde_json::to_value(st).map_err(|e| {
+                    JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
+                })?
+            }
+            other => {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_PARAMS,
+                    format!(
+                        "Provider '{}' does not use a Cowork-managed downloadable runtime.",
+                        other.as_str()
+                    ),
+                ));
+            }
+        };
+        Ok(json!({
+            "provider": provider.as_str(),
+            "status": status,
+        }))
+    }
+
     pub async fn handle_lmstudio_local_status(
         &self,
         params: &ProviderLmStudioLocalStatusParams,
@@ -463,13 +641,35 @@ impl ServerRuntimeState {
             )
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let opts = self.catalog_build_options(&cwd, false);
+        let configured_lms =
+            resolve_lmstudio_options(&self.env, opts.provider_options.as_ref(), None);
+        let requested_base_url = params
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let client_overrode_base_url = requested_base_url.is_some_and(|raw| {
+            cowork_config::normalize_lmstudio_base_url(Some(raw)) != configured_lms.base_url
+        });
+        // SECURITY BOUNDARY: never send saved LM Studio credentials to an unconfigured
+        // client-chosen `baseUrl`.
+        let saved_key = if client_overrode_base_url {
+            None
+        } else {
+            let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+            read_connection_store(&paths)
+                .await
+                .ok()
+                .and_then(|store| store.provider_api_key(ProviderName::Lmstudio))
+        };
         let svc = LmStudioLocalService::new();
         let status = svc
-            .get_status(
+            .get_status_with_key(
                 &self.homedir,
                 &self.env,
                 opts.provider_options.as_ref(),
-                params.base_url.as_deref(),
+                requested_base_url,
+                saved_key.as_deref(),
             )
             .await;
         Ok(json!({ "status": status }))
@@ -495,14 +695,14 @@ impl ServerRuntimeState {
         }
 
         let opts = self.catalog_build_options(&cwd, false);
-        let resolved_lms =
+        let configured_lms =
             resolve_lmstudio_options(&self.env, opts.provider_options.as_ref(), None);
-        let target_base_url = params
+        let requested_base_url = params
             .base_url
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&resolved_lms.base_url);
+            .filter(|s| !s.is_empty());
+        let target_base_url = requested_base_url.unwrap_or(&configured_lms.base_url);
 
         if !is_loopback_lmstudio_url(target_base_url) {
             return Err(JsonRpcLiteError::new(
@@ -511,13 +711,30 @@ impl ServerRuntimeState {
             ));
         }
 
+        let client_overrode_base_url = requested_base_url.is_some_and(|raw| {
+            cowork_config::normalize_lmstudio_base_url(Some(raw)) != configured_lms.base_url
+        });
+        // SECURITY BOUNDARY: never send saved LM Studio credentials to an unconfigured
+        // client-chosen `baseUrl`.
+        let saved_key = if client_overrode_base_url {
+            None
+        } else {
+            let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+            read_connection_store(&paths)
+                .await
+                .ok()
+                .and_then(|store| store.provider_api_key(ProviderName::Lmstudio))
+        };
+
         let svc = LmStudioLocalService::new();
         let status = svc
-            .start_local(
+            .start_local_with_key(
                 &self.homedir,
                 &self.env,
+                opts.provider_options.as_ref(),
                 Some(target_base_url),
                 params.timeout_ms,
+                saved_key.as_deref(),
             )
             .await
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
@@ -613,8 +830,13 @@ impl ServerRuntimeState {
                 .start_challenge(oauth_cfg)
                 .await
                 .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.message))?;
-            self.oauth_challenges_by_provider
-                .insert((provider, method_id.to_owned()), ch.challenge_id.clone());
+            // A new authorize supersedes the previous one: drop it so its listeners close.
+            if let Some(previous) = self
+                .oauth_challenges_by_provider
+                .insert((provider, method_id.to_owned()), ch.challenge_id.clone())
+            {
+                self.oauth_manager.cancel_challenge(&previous);
+            }
             return Ok(json!({
                 "event": {
                     "type": "provider_auth_challenge",
@@ -755,6 +977,7 @@ impl ServerRuntimeState {
                     .map_err(|e| {
                         JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string())
                     })?;
+                    self.invalidate_prompt_provider_catalog_cache();
                     return Ok(json!({
                         "event": {
                             "type": "provider_auth_result",
@@ -876,6 +1099,8 @@ impl ServerRuntimeState {
                 .await
                 .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
         }
+        self.purge_disconnected_provider_state(provider, &paths, &cwd)
+            .await;
 
         if provider == ProviderName::CodexCli {
             self.pending_codex_logins.retain(|(p, _), _| *p != provider);
@@ -894,6 +1119,7 @@ impl ServerRuntimeState {
         }
 
         let session_id = self.get_or_create_workspace_state_id(&cwd);
+        self.invalidate_prompt_provider_catalog_cache();
         Ok(json!({
             "event": {
                 "type": "provider_auth_result",
@@ -904,6 +1130,112 @@ impl ServerRuntimeState {
                 "message": format!("Disconnected {}.", cowork_providers::provider_display_label(provider)),
             }
         }))
+    }
+
+    /// Drops every provider-scoped trace of a just-disconnected provider so nothing keeps
+    /// selecting its models: saved model preferences, custom model ids, cached discovery results,
+    /// OAuth credentials and pending challenges, and `provider`/`model`/`provider:model` refs in
+    /// the user and workspace config tiers. Best effort: a store that cannot be rewritten is
+    /// logged and left alone rather than failing the disconnect the user asked for.
+    async fn purge_disconnected_provider_state(
+        &self,
+        provider: ProviderName,
+        paths: &AiCoworkerPaths,
+        cwd: &std::path::Path,
+    ) {
+        let provider_id = provider.as_str();
+
+        if provider.supports_model_preferences()
+            && let Err(err) = reset_model_preferences(paths, provider).await
+        {
+            tracing::warn!(
+                provider = provider_id,
+                error = %err,
+                "failed to clear model preferences for disconnected provider"
+            );
+        }
+
+        if provider.supports_custom_model_ids()
+            && let Err(err) = remove_provider_custom_models(paths, provider).await
+        {
+            tracing::warn!(
+                provider = provider_id,
+                error = %err,
+                "failed to clear custom models for disconnected provider"
+            );
+        }
+
+        if let Err(err) = clear_model_discovery_cache(paths, provider) {
+            tracing::warn!(
+                provider = provider_id,
+                error = %err,
+                "failed to clear discovery cache for disconnected provider"
+            );
+        }
+
+        // OAuth tokens live in their own file beside connections.json; leaving one behind would
+        // keep the provider refreshable after the user disconnected it.
+        let oauth_file = paths.auth_dir.join(format!("oauth-{provider_id}.json"));
+        if oauth_file.exists() {
+            let _ = std::fs::remove_file(&oauth_file);
+        }
+        let stale_challenges: Vec<String> = self
+            .oauth_challenges_by_provider
+            .iter()
+            .filter(|entry| entry.key().0 == provider)
+            .map(|entry| entry.value().clone())
+            .collect();
+        self.oauth_challenges_by_provider
+            .retain(|(p, _), _| *p != provider);
+        for challenge_id in stale_challenges {
+            self.oauth_manager.cancel_challenge(&challenge_id);
+        }
+
+        let lock_root = Some(file_lock_root_for_cowork_home(&paths.root_dir));
+        if let Err(err) =
+            purge_provider_config_refs(&paths.config_dir, provider, lock_root.clone(), true).await
+        {
+            tracing::warn!(
+                provider = provider_id,
+                error = %err,
+                "failed to purge disconnected provider from the user config tier"
+            );
+        }
+
+        for workspace in self.known_workspace_dirs(cwd) {
+            let project_cowork_dir = workspace.join(".cowork");
+            if !project_cowork_dir.join("config.json").is_file()
+                || !workspace_config_path_is_confined(&project_cowork_dir, Some(&paths.root_dir))
+            {
+                continue;
+            }
+            if let Err(err) =
+                purge_provider_config_refs(&project_cowork_dir, provider, lock_root.clone(), false)
+                    .await
+            {
+                tracing::warn!(
+                    provider = provider_id,
+                    workspace = %workspace.display(),
+                    error = %err,
+                    "failed to purge disconnected provider from a workspace config"
+                );
+            }
+        }
+    }
+
+    /// Every workspace directory this server may hold config for: the request's workspace, the
+    /// server's own, each live session's, and each directory that has a persisted thread.
+    fn known_workspace_dirs(&self, cwd: &std::path::Path) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf(), self.working_directory.clone()];
+        for entry in self.sessions.iter() {
+            dirs.push(PathBuf::from(entry.value().lock().cwd.as_str()));
+        }
+        if let Ok(persisted) = self.session_db.list_workspace_directories() {
+            dirs.extend(persisted.into_iter().map(PathBuf::from));
+        }
+        let mut seen = HashSet::new();
+        dirs.retain(|dir| !dir.as_os_str().is_empty() && seen.insert(dir.clone()));
+        dirs
     }
 
     pub async fn handle_provider_auth_set_api_key(
@@ -921,19 +1253,13 @@ impl ServerRuntimeState {
             ));
         }
 
-        let method_id = match params.method_id.as_deref() {
-            None => "api_key",
-            Some(raw) => {
-                let t = raw.trim();
-                if t.is_empty() {
-                    return Err(JsonRpcLiteError::new(
-                        error_codes::INVALID_PARAMS,
-                        "methodId must not be empty",
-                    ));
-                }
-                t
-            }
-        };
+        let method_id = params.method_id.trim();
+        if method_id.is_empty() {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                "methodId must not be empty",
+            ));
+        }
 
         let session_id = self.get_or_create_workspace_state_id(&cwd);
         let trimmed_key = params.api_key.trim();
@@ -1048,6 +1374,7 @@ impl ServerRuntimeState {
         )
         .await
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+        self.invalidate_prompt_provider_catalog_cache();
 
         Ok(json!({
             "event": {
@@ -1156,6 +1483,7 @@ impl ServerRuntimeState {
         )
         .await
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+        self.invalidate_prompt_provider_catalog_cache();
 
         Ok(json!({
             "event": {
@@ -1245,6 +1573,7 @@ impl ServerRuntimeState {
         )
         .await
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+        self.invalidate_prompt_provider_catalog_cache();
 
         Ok(json!({
             "event": {

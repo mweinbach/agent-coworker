@@ -324,14 +324,18 @@ impl Drop for LegacyBarrierGuard {
     }
 }
 
-fn try_publish_legacy_barrier(path: &Path) -> Result<Option<LegacyBarrierGuard>> {
-    let mut builder = std::fs::DirBuilder::new();
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new().mode(0o700).create(path)
     }
-    match builder.create(path) {
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)
+}
+
+fn try_publish_legacy_barrier(path: &Path) -> Result<Option<LegacyBarrierGuard>> {
+    match create_private_dir(path) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
         Err(err) => return Err(io_at(path)(err)),
@@ -574,7 +578,10 @@ fn write_current_pointer(root: &Path, runtime: &PreparedRuntime) -> Result<()> {
 pub fn read_current_pointer(homedir: &Path) -> Option<InstalledRuntimePointer> {
     let raw = std::fs::read_to_string(runtime_root_dir(homedir).join("current.json")).ok()?;
     let pointer: InstalledRuntimePointer = serde_json::from_str(&raw).ok()?;
-    if pointer.schema_version != 1 || validate_runtime_version(&pointer.version).is_err() {
+    if pointer.schema_version != 1
+        || validate_runtime_version(&pointer.version).is_err()
+        || crate::manifest::validate_runtime_asset(&pointer.asset).is_err()
+    {
         return None;
     }
     Some(pointer)
@@ -641,11 +648,101 @@ pub fn prune_installed_runtimes(homedir: &Path, keep_versions: usize) -> Result<
     )
 }
 
+/// Extracts `<version>` from an interrupted promotion backup directory name `.replaced-<version>-<hex>`.
+fn parse_replaced_backup_version(dir_name: &str) -> Option<String> {
+    let rest = dir_name.strip_prefix(".replaced-")?;
+    let (version, suffix) = rest.rsplit_once('-')?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    validate_runtime_version(version).ok()?;
+    Some(version.to_owned())
+}
+
+/// Recovers any runtime promotion interrupted by SIGKILL/power loss while holding the exclusive
+/// runtime bootstrap lock:
+/// - If `.replaced-<version>-<uuid>` exists and `<version>` is missing (or fails signature
+///   verification when `trusted_keys` is supplied while the backup verifies), restores the backup
+///   atomically back to `<version>`.
+/// - Otherwise removes orphaned `.replaced-*` backup directories.
+/// - When `clean_staging` is true, also removes orphaned `.staging-*` directories left by a prior
+///   crashed install.
+fn recover_interrupted_promotions_locked(
+    homedir: &Path,
+    trusted_keys: Option<&TrustedKeyRing>,
+    clean_staging: bool,
+) -> Result<()> {
+    let root = runtime_root_dir(homedir);
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir(&root)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in entries {
+        if let Some(version) = parse_replaced_backup_version(&name) {
+            let target_dir = root.join(&version);
+            let target_exists = std::fs::symlink_metadata(&target_dir).is_ok();
+            let should_restore = if !target_exists {
+                true
+            } else if let Some(keys) = trusted_keys {
+                verify_installed_runtime(&target_dir, keys, false).is_err()
+                    && verify_installed_runtime(&path, keys, false).is_ok()
+            } else {
+                false
+            };
+
+            if should_restore {
+                let Some(_lease) = try_lock_unused_runtime(&target_dir)? else {
+                    continue;
+                };
+                if target_exists {
+                    let _ = remove_sealed_tree(&target_dir);
+                }
+                set_dir_root_mode(&path, 0o755);
+                if std::fs::rename(&path, &target_dir).is_ok() {
+                    set_dir_root_mode(&target_dir, 0o555);
+                }
+            } else if let Ok(Some(_lease)) = try_lock_unused_runtime(&path) {
+                let _ = remove_sealed_tree(&path);
+            }
+        } else if clean_staging && name.starts_with(".staging-") {
+            let _ = remove_sealed_tree(&path);
+        }
+    }
+    Ok(())
+}
+
+fn maybe_recover_interrupted_promotions(homedir: &Path, trusted_keys: &TrustedKeyRing) {
+    let root = runtime_root_dir(homedir);
+    let has_orphans = std::fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            let n = e.file_name();
+            let s = n.to_string_lossy();
+            s.starts_with(".replaced-") || s.starts_with(".staging-")
+        });
+    if !has_orphans {
+        return;
+    }
+    let _ =
+        with_runtime_bootstrap_lock_sync(homedir, "recovery", Duration::from_secs(5), None, || {
+            recover_interrupted_promotions_locked(homedir, Some(trusted_keys), true)
+        });
+}
+
 fn prune_installed_runtimes_locked(homedir: &Path, keep_versions: usize) -> Result<Vec<PathBuf>> {
     let root = runtime_root_dir(homedir);
     if !root.is_dir() {
         return Ok(Vec::new());
     }
+    let _ = recover_interrupted_promotions_locked(homedir, None, false);
     let keep = keep_versions.max(1);
     let current_ver = read_current_pointer(homedir).map(|p| p.version);
 
@@ -727,6 +824,11 @@ pub fn install_v1_zip_runtime(
 
             let rt_root = runtime_root_dir(&opts.homedir);
             std::fs::create_dir_all(&rt_root)?;
+            let _ = recover_interrupted_promotions_locked(
+                &opts.homedir,
+                Some(&opts.trusted_keys),
+                true,
+            );
             let staging_dir = rt_root.join(format!(".staging-v1-{}", Uuid::new_v4().simple()));
 
             let install_res = (|| -> Result<PreparedRuntime> {
@@ -853,6 +955,11 @@ pub fn install_v2_pack_set(
             }
             let rt_root = runtime_root_dir(&opts.homedir);
             std::fs::create_dir_all(&rt_root)?;
+            let _ = recover_interrupted_promotions_locked(
+                &opts.homedir,
+                Some(&opts.trusted_keys),
+                true,
+            );
             let workspace_staging =
                 rt_root.join(format!(".staging-v2-{}", Uuid::new_v4().simple()));
             let merged_dir = workspace_staging.join("merged");
@@ -1274,13 +1381,7 @@ impl ProbeScratchDir {
     fn create() -> Result<Self> {
         let dir =
             std::env::temp_dir().join(format!("cowork-runtime-verify-{}", Uuid::new_v4().simple()));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&dir).map_err(io_at(&dir))?;
+        create_private_dir(&dir).map_err(io_at(&dir))?;
         Ok(Self(dir))
     }
 }
@@ -2159,6 +2260,7 @@ fn resolve_target_installed_runtime(
     trusted_keys: &TrustedKeyRing,
     force_full: bool,
 ) -> Option<PreparedRuntime> {
+    maybe_recover_interrupted_promotions(homedir, trusted_keys);
     let mut candidates = Vec::new();
     if let Some(pointer) = read_current_pointer(homedir)
         && pointer.version == target_version
@@ -2183,6 +2285,7 @@ fn resolve_fallback_runtime(
     trusted_keys: &TrustedKeyRing,
     force_full: bool,
 ) -> Option<PreparedRuntime> {
+    maybe_recover_interrupted_promotions(homedir, trusted_keys);
     let mut candidates = Vec::new();
     if let Some(pointer) = read_current_pointer(homedir)
         && let Ok(dir) = pointer.resolve_runtime_dir(homedir)
@@ -2600,10 +2703,9 @@ pub fn build_signed_v2_pack_tar_zst_fixture(
             std::fs::create_dir_all(p)?;
         }
         if de.file_type().is_symlink() {
-            let link_dest = std::fs::read_link(de.path())?;
             #[cfg(unix)]
             {
-                std::os::unix::fs::symlink(link_dest, &dst)?;
+                std::os::unix::fs::symlink(std::fs::read_link(de.path())?, &dst)?;
             }
         } else {
             std::fs::copy(de.path(), &dst)?;

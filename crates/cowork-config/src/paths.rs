@@ -374,7 +374,7 @@ pub fn crosses_protected_metadata(base: &Path, target: &Path, platform: &str) ->
     let lex_target = normalize_lexical_path(target);
     let fold = fs_case_sensitivity(platform) == CaseSensitivity::Insensitive;
 
-    let rel = if platform == "win32" {
+    let rel = if fold {
         let b_low = PathBuf::from(lex_base.to_string_lossy().to_lowercase());
         let t_low = PathBuf::from(lex_target.to_string_lossy().to_lowercase());
         match t_low.strip_prefix(&b_low) {
@@ -564,6 +564,9 @@ pub fn user_memory_db_path(user_cowork_dir: &Path) -> PathBuf {
 
 /// Writes `contents` atomically via a sibling temporary file and applies optional POSIX mode.
 pub fn write_text_file_atomic(target: &Path, contents: &str, mode: Option<u32>) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
+
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
         path: parent.to_path_buf(),

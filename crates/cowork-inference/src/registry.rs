@@ -1,8 +1,11 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
-use cowork_config::{ModelRegistry, ProviderName, SupportedModel, legacy_model_alias};
+use cowork_config::models_dev::models_dev_catalog;
+use cowork_config::{
+    ModelRegistry, ProviderName, SupportedModel, layer_catalog_models, legacy_model_alias,
+    read_model_overlays_strict, resolve_model_overlay,
+};
 
 use crate::error::InferenceError;
 
@@ -19,69 +22,31 @@ impl InferenceModelRegistry {
     /// Strictly loads and validates every `config/models/<provider>/*.json` manifest under `repo_root`.
     pub fn load_from_repo_root(repo_root: &Path) -> Result<Self, InferenceError> {
         let models_root = repo_root.join("config").join("models");
-        Self::load_from_models_dir(&models_root, repo_root)
+        Self::load_from_models_dir(&models_root)
     }
 
-    /// Loads manifests from an explicit `config/models` directory.
-    pub fn load_from_models_dir(
-        models_dir: &Path,
-        built_in_root: &Path,
-    ) -> Result<Self, InferenceError> {
-        let entries = fs::read_dir(models_dir).map_err(|err| {
-            InferenceError::RegistryLoad(format!(
-                "Failed to read model registry directory {}: {err}",
-                models_dir.display()
-            ))
-        })?;
-
-        let mut models = Vec::new();
+    /// Loads manifests from an explicit `config/models` directory: every overlay must parse, then
+    /// they are resolved against the models.dev catalog (`cowork_config::models_dev`) and layered
+    /// over it. [`Self::all_models`] lists the curated overlays only.
+    pub fn load_from_models_dir(models_dir: &Path) -> Result<Self, InferenceError> {
+        let overlays =
+            read_model_overlays_strict(models_dir).map_err(InferenceError::RegistryLoad)?;
+        let catalog = models_dev_catalog();
+        let curated: Vec<SupportedModel> = overlays
+            .into_iter()
+            .map(|o| resolve_model_overlay(o, &catalog))
+            .collect();
         let mut by_provider: HashMap<ProviderName, Vec<SupportedModel>> = HashMap::new();
-
-        let mut provider_dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-        provider_dirs.sort();
-
-        for provider_dir in provider_dirs {
-            if !provider_dir.is_dir() {
-                continue;
-            }
-            let dir_entries = fs::read_dir(&provider_dir).map_err(|err| {
-                InferenceError::RegistryLoad(format!(
-                    "Failed to read provider model directory {}: {err}",
-                    provider_dir.display()
-                ))
-            })?;
-            let mut json_paths: Vec<_> = dir_entries
-                .flatten()
-                .map(|f| f.path())
-                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-                .collect();
-            json_paths.sort();
-
-            for json_path in json_paths {
-                let raw = fs::read_to_string(&json_path).map_err(|err| {
-                    InferenceError::RegistryLoad(format!(
-                        "Failed to read model manifest {}: {err}",
-                        json_path.display()
-                    ))
-                })?;
-                let parsed: SupportedModel = serde_json::from_str(&raw).map_err(|err| {
-                    InferenceError::RegistryLoad(format!(
-                        "Invalid model manifest {}: {err}",
-                        json_path.display()
-                    ))
-                })?;
-                by_provider
-                    .entry(parsed.provider)
-                    .or_default()
-                    .push(parsed.clone());
-                models.push(parsed);
-            }
+        for model in &curated {
+            by_provider
+                .entry(model.provider)
+                .or_default()
+                .push(model.clone());
         }
-
-        let inner = ModelRegistry::load_from_builtin_dir(built_in_root);
+        let inner = ModelRegistry::from_models(layer_catalog_models(curated.clone(), &catalog));
         Ok(Self {
             inner,
-            models,
+            models: curated,
             by_provider,
         })
     }

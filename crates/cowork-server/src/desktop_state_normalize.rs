@@ -114,9 +114,23 @@ fn resolve_path(candidate: &str) -> PathBuf {
     normalize_lexical_path(&abs)
 }
 
-/// `isPathInsideOneOffChatsRoot`: canonical containment, root itself included.
+/// `isPathInsideOneOffChatsRoot`: strict canonical containment strictly *inside*
+/// `~/.cowork/chats` (never accepting `~/.cowork/chats` itself).
 fn is_path_inside_one_off_chats_root(target: &Path, homedir: &Path) -> bool {
-    is_inside(&get_one_off_chats_root(homedir), target)
+    let root = get_one_off_chats_root(homedir);
+    if !is_inside(&root, target) {
+        return false;
+    }
+    let canonical_root =
+        std::fs::canonicalize(&root).unwrap_or_else(|_| normalize_lexical_path(&root));
+    let canonical_target =
+        std::fs::canonicalize(target).unwrap_or_else(|_| normalize_lexical_path(target));
+    if cfg!(windows) {
+        cowork_config::windows_path_compare_key(&canonical_target)
+            != cowork_config::windows_path_compare_key(&canonical_root)
+    } else {
+        canonical_target != canonical_root
+    }
 }
 
 /// `ensureOneOffChatWorkspacePath`: creates the private directory and returns
@@ -185,8 +199,12 @@ fn normalize_workspace_kind(
     }
 }
 
-/// `normalizeQuickChatShortcutAccelerator`.
+/// The stored Quick Chat shortcut in canonical form. A blank string is a binding the user
+/// cleared and stays blank; only a missing or unusable value gets the default.
 pub fn normalize_quick_chat_shortcut_accelerator(value: Option<&str>) -> String {
+    if value.is_some_and(|accelerator| accelerator.trim().is_empty()) {
+        return String::new();
+    }
     value
         .and_then(parse_accelerator)
         .unwrap_or_else(|| DEFAULT_QUICK_CHAT_SHORTCUT_ACCELERATOR.to_owned())
@@ -400,7 +418,22 @@ fn normalize_workspaces(raw: Option<&Value>, homedir: &Path) -> Vec<Value> {
             "defaultBackupsEnabled".to_owned(),
             json!(default_backups_enabled),
         );
-        record.insert("yolo".to_owned(), json!(false));
+        if let Some(preferred_child_model) =
+            as_non_empty_string(item.get("defaultPreferredChildModel"))
+                .or_else(|| as_non_empty_string(item.get("defaultSubAgentModel")))
+        {
+            record.insert(
+                "defaultPreferredChildModel".to_owned(),
+                json!(preferred_child_model),
+            );
+        } else {
+            record.remove("defaultPreferredChildModel");
+        }
+        record.remove("defaultSubAgentModel");
+        record.insert(
+            "yolo".to_owned(),
+            json!(as_boolean(item.get("yolo"), false)),
+        );
         seen.insert(id);
         workspaces.push(Value::Object(record));
     }
@@ -444,6 +477,26 @@ fn normalize_threads(raw: Option<&Value>, workspace_ids: &HashSet<String>) -> Ve
         record.insert("sessionId".to_owned(), json!(session_id));
         record.insert("messageCount".to_owned(), message_count);
         record.insert("lastEventSeq".to_owned(), last_event_seq);
+        match as_safe_id(item.get("projectId")) {
+            Some(project_id) if workspace_ids.contains(&project_id) => {
+                record.insert("projectId".to_owned(), json!(project_id));
+            }
+            _ => {
+                record.remove("projectId");
+            }
+        }
+        match as_safe_id(item.get("sectionId")) {
+            Some(section_id) => {
+                record.insert("sectionId".to_owned(), json!(section_id));
+            }
+            None => {
+                record.remove("sectionId");
+            }
+        }
+        record.insert(
+            "unread".to_owned(),
+            json!(as_boolean(item.get("unread"), false)),
+        );
         seen.insert(id);
         threads.push(Value::Object(record));
     }
@@ -485,7 +538,24 @@ pub fn normalize_state(raw: &Value, homedir: &Path) -> Value {
         .cloned()
         .unwrap_or_else(|| json!(0));
 
-    let mut out = Map::new();
+    let mut normalized_quick_chat = quick_chat.cloned().unwrap_or_default();
+    normalized_quick_chat.insert("iconEnabled".to_owned(), json!(icon_enabled));
+    normalized_quick_chat.insert("shortcutEnabled".to_owned(), json!(shortcut_enabled));
+    normalized_quick_chat.insert(
+        "shortcutAccelerator".to_owned(),
+        json!(shortcut_accelerator),
+    );
+    let mut normalized_desktop_settings = desktop_settings.cloned().unwrap_or_default();
+    normalized_desktop_settings
+        .insert("quickChat".to_owned(), Value::Object(normalized_quick_chat));
+    normalized_desktop_settings.insert("archivedChatsAutoDeleteDays".to_owned(), archived_days);
+
+    // Start from the incoming raw top-level object so all native desktop keys
+    // (workspaceOrder, collapsedWorkspaceIds, collapsedSidebarSections, activeWorkspaceId,
+    // activeThreadId, composerDrafts, taskCreationDraft, productAnalytics,
+    // privacyTelemetrySettings, providerState, providerUiState, onboarding, etc.) round-trip
+    // intact (`XCORE-04` / `CLI-26`).
+    let mut out = raw.clone();
     out.insert("version".to_owned(), version);
     out.insert("workspaces".to_owned(), Value::Array(workspaces));
     out.insert("threads".to_owned(), Value::Array(threads));
@@ -503,14 +573,7 @@ pub fn normalize_state(raw: &Value, homedir: &Path) -> Value {
     );
     out.insert(
         "desktopSettings".to_owned(),
-        json!({
-            "quickChat": {
-                "iconEnabled": icon_enabled,
-                "shortcutEnabled": shortcut_enabled,
-                "shortcutAccelerator": shortcut_accelerator,
-            },
-            "archivedChatsAutoDeleteDays": archived_days,
-        }),
+        Value::Object(normalized_desktop_settings),
     );
     out.insert(
         "cloudSync".to_owned(),
@@ -520,11 +583,6 @@ pub fn normalize_state(raw: &Value, homedir: &Path) -> Value {
         "desktopFeatureFlagOverrides".to_owned(),
         normalize_feature_flag_overrides(raw.get("desktopFeatureFlagOverrides")),
     );
-    for key in ["providerState", "providerUiState", "onboarding"] {
-        if let Some(v) = raw.get(key) {
-            out.insert(key.to_owned(), v.clone());
-        }
-    }
     Value::Object(out)
 }
 
@@ -557,4 +615,166 @@ pub fn build_fallback_workspace(fallback_cwd: &Path, homedir: &Path) -> Option<V
         "defaultBackupsEnabled": false,
         "yolo": false,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The desktop saves a cleared Quick Chat shortcut as an empty string. Rewriting the state
+    /// must not hand the default binding back.
+    #[test]
+    fn normalize_state_keeps_a_cleared_quick_chat_shortcut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accelerator = |quick_chat: Value| {
+            let raw = json!({
+                "version": 2,
+                "workspaces": [],
+                "threads": [],
+                "desktopSettings": { "quickChat": quick_chat },
+            });
+            normalize_state(&raw, tmp.path())["desktopSettings"]["quickChat"]["shortcutAccelerator"]
+                .clone()
+        };
+        assert_eq!(accelerator(json!({ "shortcutAccelerator": "" })), "");
+        assert_eq!(accelerator(json!({ "shortcutAccelerator": "  " })), "");
+        // A usable binding is kept in canonical form.
+        assert_eq!(
+            accelerator(json!({ "shortcutAccelerator": "ctrl+shift+k" })),
+            "Ctrl+Shift+K"
+        );
+        // A state that never had one, or holds something unusable, gets the default.
+        for missing in [
+            json!({}),
+            json!({ "shortcutAccelerator": null }),
+            json!({ "shortcutAccelerator": 7 }),
+            json!({ "shortcutAccelerator": "not a shortcut" }),
+        ] {
+            assert_eq!(
+                accelerator(missing.clone()),
+                DEFAULT_QUICK_CHAT_SHORTCUT_ACCELERATOR,
+                "{missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_state_migrates_legacy_default_sub_agent_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("project");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let raw = json!({
+            "version": 2,
+            "workspaces": [
+                {
+                    "id": "ws-legacy",
+                    "name": "Legacy",
+                    "path": ws_dir.to_string_lossy(),
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "lastOpenedAt": "2026-01-01T00:00:00.000Z",
+                    "defaultSubAgentModel": "gpt-5.2-mini"
+                }
+            ],
+            "threads": []
+        });
+        let normalized = normalize_state(&raw, tmp.path());
+        assert_eq!(
+            normalized["workspaces"][0]["defaultPreferredChildModel"],
+            "gpt-5.2-mini"
+        );
+        assert!(
+            normalized["workspaces"][0]
+                .get("defaultSubAgentModel")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn normalize_state_preserves_desktop_settings_and_workspace_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("project");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let raw = json!({
+            "version": 2,
+            "developerMode": true,
+            "showHiddenFiles": true,
+            "perWorkspaceSettings": true,
+            "desktopSettings": {
+                "theme": "dark",
+                "accentPalette": "ochre-amber",
+                "motionStyle": "standard",
+                "reducedTransparency": true,
+                "highContrast": true,
+                "reduceMotion": true,
+                "injectContext": false,
+                "showMenuBar": false,
+                "quickChat": {
+                    "iconEnabled": false,
+                    "shortcutEnabled": true,
+                    "shortcutAccelerator": "Ctrl+Shift+K"
+                },
+                "archivedChatsAutoDeleteDays": 30,
+                "sidebarSectionOrder": ["workspaces", "pinned", "chats"]
+            },
+            "privacyTelemetrySettings": {
+                "crashReportsEnabled": true,
+                "productAnalyticsEnabled": false
+            },
+            "providerUiState": {
+                "lmstudio": { "hiddenModels": ["qwen/qwen3-8b"] }
+            },
+            "workspaces": [
+                {
+                    "id": "ws-1",
+                    "name": "Proj",
+                    "path": ws_dir.to_string_lossy(),
+                    "workspaceKind": "project",
+                    "archived": true,
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "lastOpenedAt": "2026-01-02T00:00:00.000Z",
+                    "yolo": true,
+                    "defaultEnableMcp": false,
+                    "defaultProvider": "anthropic",
+                    "defaultModel": "claude-sonnet-4-6",
+                    "defaultPreferredChildModel": "claude-haiku-4-5",
+                    "defaultChildModelRoutingMode": "cross-provider-allowlist",
+                    "defaultPreferredChildModelRef": "anthropic:claude-haiku-4-5",
+                    "defaultAllowedChildModelRefs": ["anthropic:claude-haiku-4-5"],
+                    "providerOptions": { "openai": { "serviceTier": "priority" } },
+                    "userName": "Tester",
+                    "userProfile": { "work": "Systems" }
+                }
+            ],
+            "threads": []
+        });
+        let normalized = normalize_state(&raw, tmp.path());
+        assert_eq!(normalized["desktopSettings"]["theme"], "dark");
+        assert_eq!(
+            normalized["desktopSettings"]["accentPalette"],
+            "ochre-amber"
+        );
+        assert_eq!(normalized["desktopSettings"]["motionStyle"], "standard");
+        assert_eq!(normalized["desktopSettings"]["showMenuBar"], false);
+        assert_eq!(
+            normalized["desktopSettings"]["quickChat"]["shortcutAccelerator"],
+            "Ctrl+Shift+K"
+        );
+        assert_eq!(
+            normalized["privacyTelemetrySettings"]["crashReportsEnabled"],
+            true
+        );
+        assert_eq!(
+            normalized["providerUiState"]["lmstudio"]["hiddenModels"],
+            json!(["qwen/qwen3-8b"])
+        );
+        let ws = &normalized["workspaces"][0];
+        assert_eq!(ws["archived"], true);
+        assert_eq!(ws["yolo"], true);
+        assert_eq!(ws["defaultEnableMcp"], false);
+        assert_eq!(ws["defaultProvider"], "anthropic");
+        assert_eq!(ws["defaultModel"], "claude-sonnet-4-6");
+        assert_eq!(ws["defaultPreferredChildModel"], "claude-haiku-4-5");
+        assert_eq!(ws["userName"], "Tester");
+        assert_eq!(ws["userProfile"]["work"], "Systems");
+    }
 }

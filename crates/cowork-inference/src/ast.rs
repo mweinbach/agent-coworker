@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 /// Canonical tool schema definition passed to provider wire transports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,36 +297,110 @@ pub fn split_openai_tool_call_id(composite_id: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Sanitizes cross-provider composite OpenAI tool IDs (`<= 64` chars, `[a-zA-Z0-9_-]`, `fc_` prefix).
+const MAX_TOOL_CALL_ID_LEN: usize = 64;
+const TOOL_CALL_ID_HASH_HEX_LEN: usize = 16;
+
+/// Returns `true` when `s` is a valid non-empty ASCII tool-call ID segment (`<= max_len`,
+/// strictly `[a-zA-Z0-9_-]`).
+pub fn is_valid_tool_call_id_segment(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Deterministically sanitizes a single tool-call identifier segment so that it is non-empty,
+/// at most `max_len` bytes, strictly `[a-zA-Z0-9_-]`, optionally prefixed with `required_prefix`,
+/// and suffixed with a deterministic SHA-256 hex digest of `hash_source` whenever any modification
+/// occurs (preventing silent collisions across punctuation or truncation).
+pub fn sanitize_tool_call_id_segment(
+    raw: &str,
+    hash_source: &str,
+    fallback_prefix: &str,
+    required_prefix: Option<&str>,
+    max_len: usize,
+) -> String {
+    let prefix_ok = required_prefix.is_none_or(|p| raw.starts_with(p));
+    if is_valid_tool_call_id_segment(raw, max_len) && prefix_ok {
+        return raw.to_string();
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(hash_source.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let hash_suffix = &digest[..TOOL_CALL_ID_HASH_HEX_LEN.min(digest.len())];
+
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if let Some(req) = required_prefix
+        && !cleaned.starts_with(req)
+    {
+        if cleaned.is_empty() {
+            cleaned = req.to_string();
+        } else {
+            cleaned = format!("{req}_{cleaned}");
+        }
+    }
+
+    let trimmed = cleaned.trim_end_matches('_');
+    let mut base = if trimmed.is_empty() {
+        required_prefix.unwrap_or(fallback_prefix).to_string()
+    } else if let Some(req) = required_prefix
+        && !trimmed.starts_with(req)
+    {
+        req.to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    let reserved = 1 + hash_suffix.len();
+    let max_base_len = max_len.saturating_sub(reserved);
+    if base.len() > max_base_len {
+        base.truncate(max_base_len);
+        let retrimmed = base.trim_end_matches('_');
+        if !retrimmed.is_empty() && required_prefix.is_none_or(|req| retrimmed.starts_with(req)) {
+            base = retrimmed.to_string();
+        }
+    }
+
+    if base.is_empty() {
+        hash_suffix[..max_len.min(hash_suffix.len())].to_string()
+    } else {
+        format!("{base}_{hash_suffix}")
+    }
+}
+
+/// Sanitizes cross-provider OpenAI tool IDs (both composite `call_id|item_id` and standalone
+/// `call_id`): every segment is guaranteed non-empty, `<= 64` chars, `[a-zA-Z0-9_-]`, with `fc`
+/// prefix on `item_id` and deterministic hash suffixing on modification to prevent collisions.
 pub fn sanitize_openai_composite_tool_id(id: &str) -> String {
-    let Some((raw_call, raw_item)) = id.split_once('|') else {
-        return id.to_string();
-    };
-    let sanitize_part = |s: &str| -> String {
-        s.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    };
-    let mut call_part = sanitize_part(raw_call);
-    let mut item_part = sanitize_part(raw_item);
-    if !item_part.starts_with("fc") {
-        item_part = format!("fc_{item_part}");
+    match id.split_once('|') {
+        Some((raw_call, raw_item)) => {
+            let call_part =
+                sanitize_tool_call_id_segment(raw_call, id, "call", None, MAX_TOOL_CALL_ID_LEN);
+            if raw_item.is_empty() {
+                call_part
+            } else {
+                let item_part = sanitize_tool_call_id_segment(
+                    raw_item,
+                    id,
+                    "fc",
+                    Some("fc"),
+                    MAX_TOOL_CALL_ID_LEN,
+                );
+                format!("{call_part}|{item_part}")
+            }
+        }
+        None => sanitize_tool_call_id_segment(id, id, "call", None, MAX_TOOL_CALL_ID_LEN),
     }
-    if call_part.len() > 64 {
-        call_part.truncate(64);
-    }
-    if item_part.len() > 64 {
-        item_part.truncate(64);
-    }
-    let call_part = call_part.trim_end_matches('_');
-    let item_part = item_part.trim_end_matches('_');
-    format!("{call_part}|{item_part}")
 }
 
 /// Extracts nested citations recursively from arbitrary JSON payloads (including `exec`-wrapped

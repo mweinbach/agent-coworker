@@ -4,10 +4,7 @@ use cowork_config::{
     get_ai_coworker_paths, host_platform, is_inside, path_has_link_component, resolve_home_dir,
     user_memory_db_path,
 };
-use cowork_protocol::{
-    JsonRpcLiteClientMessage, JsonRpcLiteClientResponse, JsonRpcLiteError, JsonRpcLiteId,
-    JsonRpcLiteNotification, JsonRpcLiteRequest,
-};
+use cowork_protocol::JsonRpcLiteClientMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -65,6 +62,7 @@ const ALWAYS_ALLOWED_H3_RPC_METHODS: &[&str] = &[
     "cowork/provider/status/refresh",
     "cowork/provider/capabilities/check",
     "cowork/provider/codexAppServer/status",
+    "cowork/provider/runtime/status",
     "cowork/runtime/libreoffice/check",
     "cowork/agentProfiles/catalog/read",
     "cowork/skills/catalog/read",
@@ -84,96 +82,34 @@ const TASK_READ_METHODS: &[&str] = &[
     "task/artifact/version/preview",
 ];
 
-fn parse_jsonrpc_id(val: &Value) -> Option<JsonRpcLiteId> {
-    match val {
-        Value::String(s) => Some(JsonRpcLiteId::String(s.clone())),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Some(JsonRpcLiteId::Number(i))
-            } else if let Some(u) = n.as_u64() {
-                i64::try_from(u).ok().map(JsonRpcLiteId::Number)
-            } else {
-                n.as_f64()
-                    .filter(|f| f.is_finite() && f.fract() == 0.0)
-                    .map(|f| JsonRpcLiteId::Number(f as i64))
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Parses an HTTP `/rpc` JSON body matching `src/server/transport/httpJsonRpcConnection.ts`
-/// (`parseJsonRpcPayload`), tolerating inbound `"jsonrpc": "2.0"` while strictly validating
-/// `id` and `method` types for `400` responses.
+/// Use the desktop HTTP validation rules while preserving the mobile endpoint's
+/// established diagnostic strings for malformed messages.
 pub fn parse_http_jsonrpc_payload(raw: &Value) -> Result<JsonRpcLiteClientMessage, &'static str> {
-    let Some(obj) = raw.as_object() else {
-        return Err("JSON-RPC payload must be an object.");
-    };
-
-    if let Some(id_val) = obj.get("id")
-        && !obj.contains_key("method")
-    {
-        let Some(id) = parse_jsonrpc_id(id_val) else {
-            return Err("JSON-RPC response id must be a string or number.");
+    crate::transport::parse_http_jsonrpc_payload(raw).map_err(|_| {
+        let Some(obj) = raw.as_object() else {
+            return "JSON-RPC payload must be an object.";
         };
-        let error = obj.get("error").and_then(|err_val| {
-            if err_val.is_null() {
-                return None;
-            }
-            serde_json::from_value::<JsonRpcLiteError>(err_val.clone())
-                .ok()
-                .or_else(|| {
-                    let code = err_val
-                        .get("code")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(-32000) as i32;
-                    let message = err_val
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Client error")
-                        .to_owned();
-                    let data = err_val.get("data").cloned();
-                    Some(JsonRpcLiteError {
-                        code,
-                        message,
-                        data,
-                    })
-                })
-        });
-        return Ok(JsonRpcLiteClientMessage::ClientResponse(
-            JsonRpcLiteClientResponse {
-                id,
-                result: obj.get("result").cloned(),
-                error,
-            },
-        ));
-    }
-
-    let Some(method_str) = obj
-        .get("method")
-        .and_then(Value::as_str)
-        .filter(|m| !m.trim().is_empty())
-    else {
-        return Err("JSON-RPC method is required.");
-    };
-
-    if let Some(id_val) = obj.get("id") {
-        let Some(id) = parse_jsonrpc_id(id_val) else {
-            return Err("JSON-RPC id must be a string or number.");
-        };
-        return Ok(JsonRpcLiteClientMessage::Request(JsonRpcLiteRequest {
-            id,
-            method: method_str.to_owned(),
-            params: obj.get("params").cloned(),
-        }));
-    }
-
-    Ok(JsonRpcLiteClientMessage::Notification(
-        JsonRpcLiteNotification {
-            method: method_str.to_owned(),
-            params: obj.get("params").cloned(),
-        },
-    ))
+        if let Some(id) = obj.get("id")
+            && !id.is_string()
+            && !id.is_number()
+        {
+            return if obj.contains_key("method") {
+                "JSON-RPC id must be a string or number."
+            } else {
+                "JSON-RPC response id must be a string or number."
+            };
+        }
+        if !obj.contains_key("result")
+            && !obj.contains_key("error")
+            && obj
+                .get("method")
+                .and_then(Value::as_str)
+                .is_none_or(|m| m.trim().is_empty())
+        {
+            return "JSON-RPC method is required.";
+        }
+        "Invalid JSON-RPC-lite envelope"
+    })
 }
 
 pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<MobilePermissionKey> {
@@ -236,6 +172,7 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
         method,
         "cowork/provider/lmstudio/local/start"
             | "cowork/provider/codexAppServer/update"
+            | "cowork/provider/runtime/update"
             | "cowork/skills/improvement/run"
             | "cowork/skills/improvement/restore"
     ) {
@@ -266,7 +203,15 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
 
     if matches!(
         method,
-        "thread/fork" | "thread/pinned/set" | "thread/archived/set" | "command/execute"
+        "thread/fork"
+            | "thread/pinned/set"
+            | "thread/archived/set"
+            | "thread/project/set"
+            | "thread/unread/set"
+            | "thread/section/set"
+            | "thread/section/upsert"
+            | "thread/section/delete"
+            | "command/execute"
     ) {
         return vec![
             MobilePermissionKey::Conversations,
@@ -350,6 +295,7 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
         || method == "cowork/workspace/presentation/preview"
         || method.starts_with("cowork/workspace/document/")
         || method.starts_with("cowork/workspace/spreadsheet/")
+        || method.starts_with("cowork/workspace/office/")
     {
         return vec![MobilePermissionKey::WorkspaceSettings];
     }
@@ -678,6 +624,23 @@ mod tests {
     use MobilePermissionKey::{Conversations, McpAuth, Turns, WorkspaceSettings};
     use serde_json::json;
 
+    #[test]
+    fn mobile_rpc_enforces_the_shared_envelope() {
+        assert!(
+            parse_http_jsonrpc_payload(&json!({
+                "jsonrpc": "2.0", "method": "initialize", "id": 1
+            }))
+            .is_ok()
+        );
+        for invalid in [
+            json!({ "id": 1, "result": {}, "error": { "code": -1, "message": "error" } }),
+            json!({ "id": 1, "method": "initialize", "unexpected": true }),
+            json!({ "id": 1.5, "method": "initialize" }),
+        ] {
+            assert!(parse_http_jsonrpc_payload(&invalid).is_err(), "{invalid}");
+        }
+    }
+
     fn scope_denial(message: &JsonRpcLiteClientMessage) -> Option<H3RequestDenial> {
         get_h3_request_denial(message, |_, _| true)
     }
@@ -688,6 +651,16 @@ mod tests {
 
     fn required(method: &str) -> Vec<MobilePermissionKey> {
         get_required_h3_permissions(&request(method, json!({})))
+    }
+
+    #[test]
+    fn office_reads_and_edits_require_workspace_settings() {
+        for method in [
+            "cowork/workspace/office/open",
+            "cowork/workspace/office/save",
+        ] {
+            assert_eq!(required(method), vec![WorkspaceSettings], "{method}");
+        }
     }
 
     #[test]
@@ -868,6 +841,7 @@ mod tests {
         for method in [
             "cowork/provider/lmstudio/local/start",
             "cowork/provider/codexAppServer/update",
+            "cowork/provider/runtime/update",
             "cowork/skills/improvement/run",
             "cowork/skills/improvement/restore",
         ] {
@@ -897,6 +871,7 @@ mod tests {
             vec![WorkspaceSettings]
         );
         assert!(required("cowork/provider/codexAppServer/status").is_empty());
+        assert!(required("cowork/provider/runtime/status").is_empty());
     }
 
     #[test]

@@ -1,11 +1,12 @@
 #!/usr/bin/env bun
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { hostPlatform } from "../src/platform/host";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const workspacePath = path.join(repoRoot, "apps", "mobile", "ios", "CoworkMobile.xcworkspace");
 
-if (process.platform !== "darwin") {
+if (hostPlatform() !== "darwin") {
   console.error("Opening the iOS Xcode workspace is only supported on macOS.");
   process.exit(1);
 }

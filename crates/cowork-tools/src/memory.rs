@@ -237,6 +237,9 @@ impl BuiltinTool for MemoryTool {
                     })?;
                 let scope = parse_single_scope(MemoryScope::Workspace);
                 assert_sandbox_allows_memory_mutation(ctx, "memory")?;
+                if !memory_write_approved(ctx).await? {
+                    return Ok(ToolOutput::Text(MEMORY_SAVE_DENIED.to_owned()));
+                }
                 let deleted = store
                     .remove(scope, key)
                     .map_err(|e| ToolError::Execution(e.to_string()))?;
@@ -1227,6 +1230,9 @@ impl BuiltinTool for ManageMemoryTool {
                     ToolError::InvalidArguments("body is required for create/update".to_owned())
                 })?;
                 assert_sandbox_allows_memory_mutation(ctx, "manageMemory")?;
+                if !memory_write_approved(ctx).await? {
+                    return Ok(ToolOutput::Text(MEMORY_SAVE_DENIED.to_owned()));
+                }
                 // TS create rejected a slug that already exists instead of overwriting it; the
                 // check runs under the folder lock so a concurrent create cannot slip past it.
                 let mode = if action == "create" {
@@ -1271,6 +1277,9 @@ impl BuiltinTool for ManageMemoryTool {
                     ));
                 }
                 assert_sandbox_allows_memory_mutation(ctx, "manageMemory")?;
+                if !memory_write_approved(ctx).await? {
+                    return Ok(ToolOutput::Text(MEMORY_SAVE_DENIED.to_owned()));
+                }
                 let dir = store.resolve_scope_dir(scope, None)?;
                 let folder = folder_display_name(&dir);
                 let not_found = || {
@@ -1307,6 +1316,9 @@ impl BuiltinTool for ManageMemoryTool {
             }
             "refresh_index" => {
                 assert_sandbox_allows_memory_mutation(ctx, "manageMemory")?;
+                if !memory_write_approved(ctx).await? {
+                    return Ok(ToolOutput::Text(MEMORY_SAVE_DENIED.to_owned()));
+                }
                 let index_path = store.refresh_index(scope, None)?;
                 let folder = index_path
                     .parent()
@@ -1322,6 +1334,9 @@ impl BuiltinTool for ManageMemoryTool {
             "delete" => {
                 let target = target()?;
                 assert_sandbox_allows_memory_mutation(ctx, "manageMemory")?;
+                if !memory_write_approved(ctx).await? {
+                    return Ok(ToolOutput::Text(MEMORY_SAVE_DENIED.to_owned()));
+                }
                 let (slug, deleted) = store.delete_entry_resolved(scope, None, target)?;
                 Ok(ToolOutput::Json(json!({
                     "ok": true,

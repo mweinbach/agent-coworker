@@ -13,8 +13,9 @@ use dashmap::DashMap;
 use futures_util::Stream;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::jsonrpc::{ConnectionRpcState, dispatch_client_message};
@@ -24,16 +25,21 @@ use crate::workspace_file_monitor::WORKSPACE_FILE_CHANGED_METHOD;
 pub const HTTP_RPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
+// Each event stream must remain bounded independently of the shared send queue.
+// A stalled stream closes on overflow, letting the client reconnect and resume.
+const MAX_PENDING_SSE_FRAMES: usize = 256;
+type EventSinks = Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>>;
+
 pub struct H3DeviceConnection {
     pub conn_state: Arc<ConnectionRpcState>,
     runtime: Arc<ServerRuntimeState>,
     keepalive_interval: Duration,
     closed: AtomicBool,
-    close_notify: Arc<Notify>,
+    cancel: CancellationToken,
     in_flight: Mutex<HashMap<JsonRpcLiteId, u64>>,
     next_waiter_token: AtomicU64,
     next_sink_id: AtomicU64,
-    sinks: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Bytes>>>>,
+    sinks: EventSinks,
     keepalive_task: Mutex<Option<JoinHandle<()>>>,
     forwarder_task: JoinHandle<()>,
 }
@@ -58,31 +64,35 @@ impl H3DeviceConnection {
         );
 
         let (tx, mut rx) = mpsc::channel::<String>(256);
-        runtime.register_ws_sink(&connection_id, tx);
+        let cancel = runtime.register_ws_sink(&connection_id, tx);
+        let forwarder_cancel = cancel.clone();
 
-        let sinks: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Bytes>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let sinks: EventSinks = Arc::new(Mutex::new(HashMap::new()));
         let sinks_for_fwd = Arc::clone(&sinks);
         let rt_for_fwd = Arc::clone(&runtime);
         let cid_for_fwd = connection_id.clone();
         let state_for_fwd = Arc::clone(&conn_state);
 
         let forwarder_task = tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                // The device's connection is registered for broadcasts as soon as it exists, so
-                // workspace file-change events (`broadcast_to_all`, including the deferred ones a
-                // route queues after its response) are held back here until the handshake is
-                // done and the device may receive workspace control events.
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = forwarder_cancel.cancelled() => break,
+                    Some(frame) = rx.recv() => frame,
+                    else => break,
+                };
+                // Recheck grants at delivery time for deferred file-change notifications.
                 let withheld = is_workspace_file_changed_frame(&frame)
                     && !(state_for_fwd.is_ready()
                         && rt_for_fwd.is_workspace_control_events_allowed(&cid_for_fwd));
                 if !withheld {
                     let sse_chunk = Bytes::from(format!("data: {frame}\n\n"));
                     let mut guard = sinks_for_fwd.lock();
-                    guard.retain(|_, sink_tx| sink_tx.send(sse_chunk.clone()).is_ok());
+                    guard.retain(|_, sink_tx| sink_tx.try_send(sse_chunk.clone()).is_ok());
                 }
                 rt_for_fwd.flush_connection_queue(&cid_for_fwd);
             }
+            sinks_for_fwd.lock().clear();
         });
 
         Arc::new(Self {
@@ -90,7 +100,7 @@ impl H3DeviceConnection {
             runtime,
             keepalive_interval,
             closed: AtomicBool::new(false),
-            close_notify: Arc::new(Notify::new()),
+            cancel,
             in_flight: Mutex::new(HashMap::new()),
             next_waiter_token: AtomicU64::new(1),
             next_sink_id: AtomicU64::new(1),
@@ -103,7 +113,7 @@ impl H3DeviceConnection {
     fn send_sse_frame(&self, json_frame: &str) {
         let chunk = Bytes::from(format!("data: {json_frame}\n\n"));
         let mut guard = self.sinks.lock();
-        guard.retain(|_, tx| tx.send(chunk.clone()).is_ok());
+        guard.retain(|_, tx| tx.try_send(chunk.clone()).is_ok());
         if guard.is_empty()
             && let Some(t) = self.keepalive_task.lock().take()
         {
@@ -119,22 +129,22 @@ impl H3DeviceConnection {
             return;
         }
         let mut kt = self.keepalive_task.lock();
-        if kt.is_some() {
+        if kt.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
         let interval_dur = self.keepalive_interval;
         let sinks_ref = Arc::clone(&self.sinks);
-        let close_ref = Arc::clone(&self.close_notify);
+        let cancel = self.cancel.clone();
         *kt = Some(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval_dur);
             ticker.tick().await;
             loop {
                 tokio::select! {
-                    _ = close_ref.notified() => break,
+                    _ = cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         let chunk = Bytes::from_static(b": keepalive\n\n");
                         let mut guard = sinks_ref.lock();
-                        guard.retain(|_, tx| tx.send(chunk.clone()).is_ok());
+                        guard.retain(|_, tx| tx.try_send(chunk.clone()).is_ok());
                         if guard.is_empty() {
                             break;
                         }
@@ -144,10 +154,10 @@ impl H3DeviceConnection {
         }));
     }
 
-    pub fn add_event_sink(self: &Arc<Self>) -> (u64, mpsc::UnboundedReceiver<Bytes>) {
+    pub fn add_event_sink(self: &Arc<Self>) -> (u64, mpsc::Receiver<Bytes>) {
         let sink_id = self.next_sink_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
-        let _ = tx.send(Bytes::from_static(b": cowork events\n\n"));
+        let (tx, rx) = mpsc::channel(MAX_PENDING_SSE_FRAMES);
+        let _ = tx.try_send(Bytes::from_static(b": cowork events\n\n"));
         self.sinks.lock().insert(sink_id, tx);
         self.sync_keepalive();
         (sink_id, rx)
@@ -162,7 +172,7 @@ impl H3DeviceConnection {
         self: &Arc<Self>,
         message: JsonRpcLiteClientMessage,
     ) -> Result<Option<Value>, String> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.cancel.is_cancelled() || self.closed.load(Ordering::Acquire) {
             return Err("HTTP JSON-RPC connection closed.".to_owned());
         }
 
@@ -213,12 +223,6 @@ impl H3DeviceConnection {
                     token: waiter_token,
                 };
 
-                let close_notified = self.close_notify.notified();
-                tokio::pin!(close_notified);
-                if self.closed.load(Ordering::Acquire) {
-                    return Err("HTTP JSON-RPC connection closed.".to_owned());
-                }
-
                 let dispatch_fut = async {
                     let resp = dispatch_client_message(
                         &self.runtime,
@@ -234,7 +238,7 @@ impl H3DeviceConnection {
                 };
 
                 let maybe_resp = tokio::select! {
-                    _ = &mut close_notified => {
+                    _ = self.cancel.cancelled() => {
                         return Err("HTTP JSON-RPC connection closed.".to_owned());
                     }
                     _ = tokio::time::sleep(HTTP_RPC_RESPONSE_TIMEOUT) => {
@@ -255,7 +259,7 @@ impl H3DeviceConnection {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.close_notify.notify_waiters();
+        self.cancel.cancel();
         if let Some(t) = self.keepalive_task.lock().take() {
             t.abort();
         }
@@ -303,20 +307,27 @@ impl H3DeviceConnections {
 
     /// Like [`Self::get_or_create`], also reporting whether this call created the connection.
     pub fn get_or_create_tracked(&self, device_id: &str) -> (Arc<H3DeviceConnection>, bool) {
-        if let Some(existing) = self.connections.get(device_id) {
+        if let Some(existing) = self.connections.get(device_id)
+            && !existing.cancel.is_cancelled()
+        {
             return (Arc::clone(existing.value()), false);
         }
+        // A queue overflow removes the runtime sink. Reconnect with a fresh handshake
+        // even if the previous SSE stream has not finished tearing down yet.
         let mut created = false;
-        let conn = self
+        let mut conn = self
             .connections
             .entry(device_id.to_owned())
             .or_insert_with(|| {
                 created = true;
                 H3DeviceConnection::new(Arc::clone(&self.runtime), self.keepalive_interval)
-            })
-            .value()
-            .clone();
-        (conn, created)
+            });
+        if conn.cancel.is_cancelled() {
+            conn.close();
+            *conn = H3DeviceConnection::new(Arc::clone(&self.runtime), self.keepalive_interval);
+            created = true;
+        }
+        (Arc::clone(conn.value()), created)
     }
 
     pub fn is_current(&self, device_id: &str, expected: &Arc<H3DeviceConnection>) -> bool {
@@ -410,7 +421,7 @@ pub struct SseDeviceEventStream {
     connection: Arc<H3DeviceConnection>,
     owner_id: u64,
     sink_id: u64,
-    rx: mpsc::UnboundedReceiver<Bytes>,
+    rx: mpsc::Receiver<Bytes>,
 }
 
 impl Stream for SseDeviceEventStream {
@@ -479,6 +490,39 @@ mod tests {
             16,
         ));
         H3DeviceConnections::new(runtime, Duration::from_secs(3600))
+    }
+
+    #[tokio::test]
+    async fn disconnected_runtime_sink_requires_a_fresh_handshake() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        let old = manager.open_sse_stream("phone");
+        manager
+            .runtime
+            .remove_connection(&old.connection.conn_state.connection_id);
+        let (fresh, created) = manager.get_or_create_tracked("phone");
+        assert!(created);
+        assert!(!Arc::ptr_eq(&old.connection, &fresh));
+        assert!(!fresh.conn_state.is_ready());
+        drop(old);
+        assert!(manager.is_current("phone", &fresh));
+        manager.close_all();
+    }
+
+    #[tokio::test]
+    async fn stalled_sse_stream_does_not_block_other_streams() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        let stale = manager.open_sse_stream("phone");
+        let mut active = manager.open_sse_stream("phone");
+        active.rx.recv().await.unwrap();
+        for _ in 0..=MAX_PENDING_SSE_FRAMES {
+            active.connection.send_sse_frame("{}");
+            assert!(active.rx.recv().await.is_some());
+        }
+        assert!(stale.rx.is_closed());
+        assert!(!active.rx.is_closed());
+        manager.close_all();
     }
 
     /// A stale stream's cleanup, run after a reconnect installed a new owner on the same shared

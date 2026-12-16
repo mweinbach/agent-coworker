@@ -78,7 +78,21 @@ ensure_rust_toolchain() {
 
 # Don't hard-fail the session: a non-zero SessionStart hook shouldn't block
 # startup. Retry transient failures without rewriting either committed lockfile.
-install_dependencies "." || true
-install_dependencies "apps/mobile" || true
-ensure_rust_toolchain || true
+pids=()
+install_dependencies "." &
+pids+=("$!")
+install_dependencies "apps/mobile" &
+pids+=("$!")
+(ensure_rust_toolchain) &
+pids+=("$!")
+
+failed=0
+for pid in "${pids[@]}"; do
+  if ! wait "$pid"; then
+    failed=1
+  fi
+done
+if [ "$failed" -ne 0 ]; then
+  echo "[cloud-setup] WARNING: one or more setup tasks failed; see warnings above." >&2
+fi
 exit 0

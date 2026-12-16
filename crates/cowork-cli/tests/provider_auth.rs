@@ -29,6 +29,8 @@ fn cli(home: &Path) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
     }

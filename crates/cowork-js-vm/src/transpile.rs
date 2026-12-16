@@ -86,11 +86,15 @@ pub fn strip_typescript(source: &str, filename: &str) -> Result<String, Vec<Comp
     Ok(Codegen::new().build(&program).code)
 }
 
-/// Wraps a `codeMode` async function body into an ES module, rejects static imports / breakout
-/// declarations, and strips TypeScript syntax via `SemanticBuilder` + `Transformer`.
-pub fn compile_code_mode_module(code: &str) -> Result<String, String> {
+/// Name of the async function [`compile_code_mode_function`] wraps a `codeMode` body in.
+pub const CODE_MODE_ENTRY_FUNCTION: &str = "__cowork_main";
+
+/// Wraps a `codeMode` async function body in `async function __cowork_main(tools)`, rejects
+/// imports / wrapper breakout, and strips TypeScript syntax via `SemanticBuilder` + `Transformer`.
+/// The result is a plain JavaScript function declaration for the psychoscript runtime.
+pub fn compile_code_mode_function(code: &str) -> Result<String, String> {
     let wrapped = format!(
-        "export default async function(tools: any): Promise<any> {{ \"use strict\";\n{code}\n}}"
+        "async function {CODE_MODE_ENTRY_FUNCTION}(tools: any): Promise<any> {{ \"use strict\";\n{code}\n}}"
     );
     let allocator = Allocator::default();
     let source_type = SourceType::ts();
@@ -116,7 +120,7 @@ pub fn compile_code_mode_module(code: &str) -> Result<String, String> {
     if program.body.len() != 1
         || !matches!(
             program.body.first(),
-            Some(Statement::ExportDefaultDeclaration(_))
+            Some(Statement::FunctionDeclaration(_))
         )
     {
         for stmt in &program.body {

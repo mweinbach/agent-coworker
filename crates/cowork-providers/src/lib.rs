@@ -1,7 +1,7 @@
 //! `cowork-providers` — Inference & Scripting Engines Layer.
 //!
 //! Module boundaries owned by this crate:
-//! - **6 native wire transports**:
+//! - **8 native wire transports** covering 16 providers:
 //!   1. OpenAI Responses SSE (`openai`)
 //!   2. Anthropic Messages SSE (`anthropic`)
 //!   3. Google Gemini Interactions SSE (`google`)
@@ -9,17 +9,29 @@
 //!      `firepass`, `nvidia`, `minimax`, `lmstudio`, `opencode-go`, `opencode-zen`, `baseten`)
 //!   5. AWS Bedrock ConverseStream (`bedrock` via `aws-smithy-eventstream` + `aws-sigv4`/Bearer)
 //!   6. Codex App-Server stdio JSON-RPC (`codex-cli` under isolated `~/.cowork/auth/codex-cli`)
+//!   7. Claude Code SDK stream-json stdio (`claude-sdk` under isolated
+//!      `~/.cowork/auth/claude-sdk`)
+//!   8. Antigravity ACP stdio JSON-RPC (`antigravity-acp` under isolated
+//!      `~/.cowork/auth/antigravity-acp`)
 //! - **Dual-stack OAuth 2.1 PKCE**: Loopback `127.0.0.1` + `[::1]` ephemeral callback listeners,
 //!   S256 PKCE verification, and token refresh.
 
 pub mod anthropic_messages;
+pub mod antigravity_acp;
 pub mod bedrock;
 pub mod catalog;
 pub mod chat_completions;
+pub mod claude_sdk;
 pub mod codex_app_server;
 pub mod connection;
+pub(crate) mod credential_proxy;
 pub mod endpoint_capabilities;
 pub mod google_interactions;
+pub(crate) mod harness_mcp_bridge;
+pub mod managed_runtime;
+pub mod models_dev_refresh;
+mod native_login;
+pub(crate) mod native_permission_coordinator;
 pub mod oauth;
 pub mod openai_responses;
 pub mod sse;
@@ -29,6 +41,7 @@ use cowork_config::{ProviderName, ProviderWireProtocol};
 use serde::{Deserialize, Serialize};
 
 pub use anthropic_messages::AnthropicMessagesTransport;
+pub use antigravity_acp::AntigravityAcpTransport;
 pub use bedrock::BedrockConverseTransport;
 pub use catalog::{
     CatalogBuildOptions, ProviderAuthMethod, ProviderAuthMethodField, ProviderCatalogEntry,
@@ -39,6 +52,7 @@ pub use catalog::{
     resolve_provider_auth_method, validate_structured_provider_config,
 };
 pub use chat_completions::{ChatCompletionsTransport, ProviderQuirks};
+pub use claude_sdk::ClaudeSdkTransport;
 pub use codex_app_server::CodexAppServerTransport;
 pub use connection::{
     ResolvedProviderConnection, provider_base_url_env_key, provider_base_url_override,
@@ -48,7 +62,8 @@ pub use connection::{
 pub use endpoint_capabilities::{
     COWORK_NATIVE_TOOL_CALLING_OPTION_KEY, EndpointCapabilitySource, EndpointToolCapabilities,
     NATIVE_EAGER_CORE_TOOLS, NativeProgrammaticToolCallingKind, NativeToolCallingPlan,
-    NativeToolSearchKind, anthropic_model_supports_native_tool_features,
+    NativeToolSearchKind, anthropic_model_supports_native_ptc,
+    anthropic_model_supports_native_tool_features, anthropic_model_supports_native_tool_search,
     check_endpoint_capabilities, classify_static_endpoint_capabilities,
     clear_endpoint_capability_cache_for_tests, has_cached_endpoint_check,
     is_native_eager_core_tool, is_openrouter_host, is_programmatic_eligible_tool,
@@ -58,8 +73,10 @@ pub use endpoint_capabilities::{
 };
 pub use google_interactions::{
     GoogleInteractionsTransport, GoogleSignatureRepairOutcome, repair_google_tool_call_signatures,
-    sanitize_google_replay_messages,
+    retain_google_native_mcp_servers, sanitize_google_replay_messages,
 };
+pub use managed_runtime::{ManagedRuntimeInstallStatus, ManagedRuntimeTarget};
+pub use models_dev_refresh::{ModelsDevRefreshOutcome, refresh_models_dev_catalog};
 pub use oauth::PkceOAuthManager;
 pub use openai_responses::OpenAiResponsesTransport;
 pub use sse::{BoxedSseStream, SseFrame, build_http_client, post_json_sse};
@@ -97,6 +114,8 @@ pub enum ProviderTransportKind {
     ChatCompletionsSse,
     BedrockConverseStream,
     CodexAppServerStdio,
+    ClaudeSdkStdio,
+    AntigravityAcpStdio,
 }
 
 impl From<ProviderWireProtocol> for ProviderTransportKind {
@@ -108,6 +127,8 @@ impl From<ProviderWireProtocol> for ProviderTransportKind {
             ProviderWireProtocol::ChatCompletions => Self::ChatCompletionsSse,
             ProviderWireProtocol::BedrockConverse => Self::BedrockConverseStream,
             ProviderWireProtocol::CodexAppServer => Self::CodexAppServerStdio,
+            ProviderWireProtocol::ClaudeSdk => Self::ClaudeSdkStdio,
+            ProviderWireProtocol::AntigravityAcp => Self::AntigravityAcpStdio,
         }
     }
 }

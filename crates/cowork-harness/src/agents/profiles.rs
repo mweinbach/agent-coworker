@@ -246,7 +246,20 @@ impl AgentProfilesStore {
         for f in files {
             match fs::read_to_string(&f) {
                 Ok(raw) => match serde_json::from_str::<AgentProfileDefinition>(&raw) {
-                    Ok(def) => out.push((f, def)),
+                    Ok(def) => {
+                        if def.id.trim().eq_ignore_ascii_case(MAIN_AGENT_PROFILE_ID) {
+                            diagnostics.push(AgentProfileDiagnostic {
+                                scope,
+                                path: f.to_string_lossy().into_owned(),
+                                severity: "error".to_owned(),
+                                message:
+                                    "The 'default' agent profile is locked and cannot be overridden."
+                                        .to_owned(),
+                            });
+                        } else {
+                            out.push((f, def));
+                        }
+                    }
                     Err(e) => diagnostics.push(AgentProfileDiagnostic {
                         scope,
                         path: f.to_string_lossy().into_owned(),
@@ -285,11 +298,12 @@ impl AgentProfilesStore {
 
         // 1. Synthesized built-in role profiles (`scope: "global"`, `builtIn: true`)
         for role in BUILTIN_AGENT_ROLES {
-            if global_ids.contains(role.name) {
+            let is_locked_default = role.name == MAIN_AGENT_PROFILE_ID;
+            if !is_locked_default && global_ids.contains(role.name) {
                 continue;
             }
-            let ws_disabled = disabled_globals.contains(role.name) && role.name != "default";
-            let shadowed = ws_ids.contains(role.name);
+            let ws_disabled = !is_locked_default && disabled_globals.contains(role.name);
+            let shadowed = !is_locked_default && ws_ids.contains(role.name);
             let effective = !ws_disabled && !shadowed;
             let def = AgentProfileDefinition {
                 version: 1,

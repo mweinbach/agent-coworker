@@ -10,7 +10,7 @@
 //! generations, so late retries from the client cannot resurrect a deleted
 //! transcript.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS transcript_events (
 CREATE TABLE IF NOT EXISTS transcript_generations (
   thread_id TEXT PRIMARY KEY,
   generation INTEGER NOT NULL,
-  tombstoned_at_ms INTEGER NOT NULL
+  tombstoned_at_ms INTEGER NOT NULL,
+  cleanup_pending INTEGER NOT NULL DEFAULT 0 CHECK(cleanup_pending IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS idx_transcript_batches_state_created
   ON transcript_batches(state, created_at_ms);
@@ -297,6 +298,7 @@ impl TranscriptInbox {
         let conn = Connection::open(&self.database_path)?;
         conn.busy_timeout(Duration::from_millis(5_000))?;
         conn.execute_batch(SCHEMA)?;
+        ensure_cleanup_pending_column(&conn)?;
         Ok(conn)
     }
 
@@ -436,6 +438,7 @@ impl TranscriptInbox {
         initialized: &mut bool,
         thread_id: Option<&str>,
     ) -> Result<(), TranscriptInboxError> {
+        self.finish_pending_unlinks(initialized, thread_id)?;
         let batch_ids = (|| -> Result<Vec<String>, Fail> {
             self.ensure_initialized(initialized)?;
             let conn = self.open_raw()?;
@@ -465,105 +468,219 @@ impl TranscriptInbox {
         Ok(())
     }
 
+    fn finish_pending_unlinks(
+        &self,
+        initialized: &mut bool,
+        thread_id: Option<&str>,
+    ) -> Result<(), TranscriptInboxError> {
+        let pending = (|| -> Result<Vec<String>, Fail> {
+            self.ensure_initialized(initialized)?;
+            let conn = self.open_raw()?;
+            let tids = match thread_id {
+                Some(tid) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT thread_id FROM transcript_generations WHERE cleanup_pending = 1 AND thread_id = ?",
+                    )?;
+                    stmt.query_map([tid], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT thread_id FROM transcript_generations WHERE cleanup_pending = 1",
+                    )?;
+                    stmt.query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+            };
+            Ok(tids)
+        })()
+        .map_err(|f| rethrow_operational(f, "Unable to read pending transcript cleanups"))?;
+
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        let _file_lock = self
+            .acquire_projection_file_lock()
+            .map_err(|f| rethrow_operational(f, "Unable to lock transcript projection"))?;
+
+        // Re-check inside `_file_lock` before unlinking so a concurrent process cannot have
+        // already completed the cleanup and projected newer events onto the file.
+        for tid in pending {
+            let Some(current_gen) = self
+                .with_immediate_transaction(initialized, |db| {
+                    let (generation, cleanup_pending) =
+                        read_generation_state_in_database(db, &tid)?;
+                    Ok(cleanup_pending.then_some(generation))
+                })
+                .map_err(|f| rethrow_operational(f, "Unable to read pending transcript cleanup"))?
+            else {
+                continue;
+            };
+            let path = self.transcript_file_path(&tid)?;
+            remove_projection_file(&path)?;
+            self.with_immediate_transaction(initialized, |db| {
+                db.execute(
+                    "UPDATE transcript_generations SET cleanup_pending = 0 WHERE thread_id = ? AND generation = ?",
+                    params![tid, current_gen],
+                )?;
+                Ok(())
+            })
+            .map_err(|f| rethrow_operational(f, "Unable to clear pending transcript cleanup"))?;
+        }
+        Ok(())
+    }
+
+    fn acquire_projection_file_lock(&self) -> Result<std::fs::File, Fail> {
+        ensure_private_dir_sync(&self.user_data_dir)
+            .map_err(|e| Fail::Io(std::io::Error::other(e.to_string())))?;
+        let lock_path = self.user_data_dir.join("transcript-inbox.lock");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
     fn project_batch(
         &self,
         initialized: &mut bool,
         batch_id: &str,
         thread_id: Option<&str>,
     ) -> Result<(), TranscriptInboxError> {
-        // Files extended by this projection, truncated back if the transaction
-        // does not commit so a retry never sees a half-recorded projection.
-        let mut appended: Vec<(PathBuf, u64)> = Vec::new();
-        let result = self.with_immediate_transaction(initialized, |db| {
-            let rows: Vec<(String, String, i64, String)> = {
-                let mut stmt = db.prepare(
-                    "SELECT delivery_id, thread_id, generation, event_json FROM transcript_events WHERE batch_id = ?1 AND projected = 0 AND canceled = 0 AND (?2 IS NULL OR thread_id = ?2) ORDER BY event_index",
-                )?;
-                stmt.query_map(params![batch_id, thread_id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-            };
-            let mut projections: HashMap<String, Projection> = HashMap::new();
-            let mut order: Vec<String> = Vec::new();
-            let mut append_by_thread: HashMap<String, Vec<String>> = HashMap::new();
-            for (delivery_id, row_thread, generation, event_json) in rows {
-                if read_generation_in_database(db, &row_thread)? != generation {
-                    db.execute(
-                        "UPDATE transcript_events SET canceled = 1 WHERE delivery_id = ?",
-                        [&delivery_id],
-                    )?;
-                    continue;
-                }
-                let path = self.transcript_file_path(&row_thread)?;
-                if !projections.contains_key(&row_thread) {
-                    projections.insert(row_thread.clone(), read_projection(&path)?);
-                }
-                let projection = projections
-                    .get_mut(&row_thread)
-                    .expect("projection inserted above");
-                let row_value: Value = serde_json::from_str(&event_json).unwrap_or(Value::Null);
-                match projection.events.get(&delivery_id) {
-                    Some(existing) if *existing != row_value => {
-                        return Err(TranscriptInboxError::new(
-                            "Idempotency key conflicts with the existing transcript projection",
-                            409,
-                        )
-                        .into());
-                    }
-                    Some(_) => {}
-                    None => {
-                        if !append_by_thread.contains_key(&row_thread) {
-                            order.push(row_thread.clone());
-                        }
-                        append_by_thread
-                            .entry(row_thread.clone())
-                            .or_default()
-                            .push(event_json);
-                        projection.events.insert(delivery_id, row_value);
-                    }
-                }
-            }
-            ensure_private_dir_sync(&self.transcripts_dir)
-                .map_err(|e| Fail::Io(std::io::Error::other(e.to_string())))?;
-            for thread in &order {
-                let path = self.transcript_file_path(thread)?;
-                let leading = if projections.get(thread).is_some_and(|p| p.needs_newline) {
-                    "\n"
-                } else {
-                    ""
-                };
-                let lines = &append_by_thread[thread];
-                let chunk = format!("{leading}{}\n", lines.join("\n"));
-                let mut opts = std::fs::OpenOptions::new();
-                opts.append(true).create(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                let mut file = opts.open(&path)?;
-                let original_len = file.metadata()?.len();
-                appended.push((path.clone(), original_len));
-                file.write_all(chunk.as_bytes())?;
-                file.sync_data()?;
-                harden_private_file_sync(&path);
-            }
-            db.execute(
-                "UPDATE transcript_events SET projected = 1 WHERE batch_id = ?1 AND projected = 0 AND canceled = 0 AND (?2 IS NULL OR thread_id = ?2)",
-                params![batch_id, thread_id],
-            )?;
-            let ts = now_ms();
-            complete_settled_batches(db, ts)?;
-            self.prune(db, ts, 0)?;
-            Ok(())
-        });
-        if let Err(fail) = result {
-            for (path, len) in &appended {
+        // Hold cross-process file lock across both SQLite transaction and any rollback truncation
+        // so another process cannot append committed bytes between tx rollback and `set_len`
+        // (`SRV-24`).
+        let _file_lock = self
+            .acquire_projection_file_lock()
+            .map_err(|f| rethrow_operational(f, "Unable to lock transcript projection"))?;
+        let truncate_appended = |appended: &[(PathBuf, u64)]| {
+            for (path, len) in appended {
                 if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
                     let _ = f.set_len(*len);
                 }
             }
+        };
+        let mut appended: Vec<(PathBuf, u64)> = Vec::new();
+        let result: Result<(), Fail> = (|| {
+            self.ensure_initialized(initialized)?;
+            let mut conn = self.open_raw()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let op_res: Result<(), Fail> = (|| {
+                let rows: Vec<(String, String, i64, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT delivery_id, thread_id, generation, event_json FROM transcript_events WHERE batch_id = ?1 AND projected = 0 AND canceled = 0 AND (?2 IS NULL OR thread_id = ?2) ORDER BY event_index",
+                    )?;
+                    stmt.query_map(params![batch_id, thread_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+                };
+                let mut projections: HashMap<String, Projection> = HashMap::new();
+                let mut unlinked_threads: HashSet<String> = HashSet::new();
+                let mut order: Vec<String> = Vec::new();
+                let mut append_by_thread: HashMap<String, Vec<String>> = HashMap::new();
+                for (delivery_id, row_thread, generation, event_json) in rows {
+                    let (current_gen, cleanup_pending) =
+                        read_generation_state_in_database(&tx, &row_thread)?;
+                    if current_gen != generation {
+                        tx.execute(
+                            "UPDATE transcript_events SET canceled = 1 WHERE delivery_id = ?",
+                            [&delivery_id],
+                        )?;
+                        continue;
+                    }
+                    let path = self.transcript_file_path(&row_thread)?;
+                    if cleanup_pending && unlinked_threads.insert(row_thread.clone()) {
+                        remove_projection_file(&path)?;
+                        tx.execute(
+                            "UPDATE transcript_generations SET cleanup_pending = 0 WHERE thread_id = ? AND generation = ?",
+                            params![row_thread, current_gen],
+                        )?;
+                    }
+                    if !projections.contains_key(&row_thread) {
+                        projections.insert(row_thread.clone(), read_projection(&path)?);
+                    }
+                    let projection = projections
+                        .get_mut(&row_thread)
+                        .expect("projection inserted above");
+                    let row_value: Value = serde_json::from_str(&event_json).unwrap_or(Value::Null);
+                    match projection.events.get(&delivery_id) {
+                        Some(existing) if *existing != row_value => {
+                            return Err(TranscriptInboxError::new(
+                                "Idempotency key conflicts with the existing transcript projection",
+                                409,
+                            )
+                            .into());
+                        }
+                        Some(_) => {}
+                        None => {
+                            if !append_by_thread.contains_key(&row_thread) {
+                                order.push(row_thread.clone());
+                            }
+                            append_by_thread
+                                .entry(row_thread.clone())
+                                .or_default()
+                                .push(event_json);
+                            projection.events.insert(delivery_id, row_value);
+                        }
+                    }
+                }
+                ensure_private_dir_sync(&self.transcripts_dir)
+                    .map_err(|e| Fail::Io(std::io::Error::other(e.to_string())))?;
+                for thread in &order {
+                    let path = self.transcript_file_path(thread)?;
+                    let leading = if projections.get(thread).is_some_and(|p| p.needs_newline) {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    let lines = &append_by_thread[thread];
+                    let chunk = format!("{leading}{}\n", lines.join("\n"));
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.append(true).create(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let mut file = opts.open(&path)?;
+                    let original_len = file.metadata()?.len();
+                    appended.push((path.clone(), original_len));
+                    file.write_all(chunk.as_bytes())?;
+                    file.sync_data()?;
+                    harden_private_file_sync(&path);
+                }
+                tx.execute(
+                    "UPDATE transcript_events SET projected = 1 WHERE batch_id = ?1 AND projected = 0 AND canceled = 0 AND (?2 IS NULL OR thread_id = ?2)",
+                    params![batch_id, thread_id],
+                )?;
+                let ts = now_ms();
+                complete_settled_batches(&tx, ts)?;
+                self.prune(&tx, ts, 0)?;
+                Ok(())
+            })();
+            if let Err(fail) = op_res {
+                // Truncate while BOTH SQLite IMMEDIATE transaction and file lock are still held.
+                truncate_appended(&appended);
+                drop(tx);
+                return Err(fail);
+            }
+            if let Err(commit_err) = tx.commit() {
+                // Still holding `_file_lock` here so no concurrent writer can append before truncate.
+                truncate_appended(&appended);
+                return Err(commit_err.into());
+            }
+            drop(conn);
+            self.harden_database_files();
+            Ok(())
+        })();
+        if let Err(fail) = result {
             return Err(rethrow_operational(
                 fail,
                 "Unable to project transcript batch",
@@ -596,44 +713,54 @@ impl TranscriptInbox {
         }
         let path = self.transcript_file_path(thread_id)?;
         let mut initialized = self.lock.lock();
-        self.with_immediate_transaction(&mut initialized, |db| {
-            let current = read_generation_in_database(db, thread_id)?;
-            if let Some(target) = target_generation
-                && target <= current
-            {
-                return Ok(current);
-            }
-            let generation = target_generation.unwrap_or(current + 1);
-            if !(0..=MAX_SAFE_INTEGER).contains(&generation) {
-                return Err(TranscriptInboxError::new(
-                    "generation must be a non-negative integer",
-                    400,
-                )
-                .into());
-            }
-            db.execute(
-                "INSERT INTO transcript_generations(thread_id, generation, tombstoned_at_ms) VALUES(?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET generation = excluded.generation, tombstoned_at_ms = excluded.tombstoned_at_ms",
-                params![thread_id, generation, now_ms()],
-            )?;
-            db.execute(
-                "UPDATE transcript_events SET canceled = 1 WHERE thread_id = ? AND generation < ? AND projected = 0",
-                params![thread_id, generation],
-            )?;
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {
+        let _file_lock = self
+            .acquire_projection_file_lock()
+            .map_err(|f| rethrow_operational(f, "Unable to lock transcript projection"))?;
+        let (generation, should_unlink) = self
+            .with_immediate_transaction(&mut initialized, |db| {
+                let (current, cleanup_pending) = read_generation_state_in_database(db, thread_id)?;
+                if let Some(target) = target_generation
+                    && target <= current
+                {
+                    return Ok((current, cleanup_pending));
+                }
+                let generation = target_generation.unwrap_or(current + 1);
+                if !(0..=MAX_SAFE_INTEGER).contains(&generation) {
                     return Err(TranscriptInboxError::new(
-                        "Unable to delete transcript projection",
-                        500,
+                        "generation must be a non-negative integer",
+                        400,
                     )
                     .into());
                 }
-            }
-            complete_settled_batches(db, now_ms())?;
-            Ok(generation)
-        })
-        .map_err(|f| rethrow_operational(f, "Unable to tombstone transcript"))
+                let ts = now_ms();
+                db.execute(
+                    "INSERT INTO transcript_generations(thread_id, generation, tombstoned_at_ms, cleanup_pending) VALUES(?, ?, ?, 1) ON CONFLICT(thread_id) DO UPDATE SET generation = excluded.generation, tombstoned_at_ms = excluded.tombstoned_at_ms, cleanup_pending = 1",
+                    params![thread_id, generation, ts],
+                )?;
+                db.execute(
+                    "UPDATE transcript_events SET canceled = 1 WHERE thread_id = ? AND generation < ? AND projected = 0",
+                    params![thread_id, generation],
+                )?;
+                complete_settled_batches(db, ts)?;
+                Ok((generation, true))
+            })
+            .map_err(|f| rethrow_operational(f, "Unable to tombstone transcript"))?;
+        // Unlink the `.jsonl` file ONLY after the SQLite transaction has durably committed
+        // (and while still holding both `self.lock` and `_file_lock`) (`SRV-24`). Keeping
+        // `cleanup_pending = 1` until `remove_file` succeeds ensures retries with the same
+        // `target_generation` (or crash-recovery reads/projections) finish deleting the file.
+        if should_unlink {
+            remove_projection_file(&path)?;
+            self.with_immediate_transaction(&mut initialized, |db| {
+                db.execute(
+                    "UPDATE transcript_generations SET cleanup_pending = 0 WHERE thread_id = ? AND generation = ?",
+                    params![thread_id, generation],
+                )?;
+                Ok(())
+            })
+            .map_err(|f| rethrow_operational(f, "Unable to clear pending transcript cleanup"))?;
+        }
+        Ok(generation)
     }
 
     /// `readGeneration(threadId)`.
@@ -663,6 +790,49 @@ impl TranscriptInbox {
             [excess],
         )?;
         Ok(())
+    }
+}
+
+fn ensure_cleanup_pending_column(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(transcript_generations)")?;
+    let has_column = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|name| name == "cleanup_pending");
+    if !has_column
+        && let Err(err) = conn.execute(
+            "ALTER TABLE transcript_generations ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0 CHECK(cleanup_pending IN (0, 1))",
+            [],
+        )
+    {
+        // Two processes opening an unmigrated DB concurrently can race on adding the column.
+        let is_duplicate = err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("duplicate column name");
+        if !is_duplicate {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn remove_projection_file(path: &Path) -> Result<(), TranscriptInboxError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "Unable to delete transcript projection"
+            );
+            Err(TranscriptInboxError::new(
+                "Unable to delete transcript projection",
+                500,
+            ))
+        }
     }
 }
 
@@ -720,13 +890,20 @@ fn complete_settled_batches(db: &Connection, timestamp: i64) -> Result<(), rusql
     Ok(())
 }
 
-fn read_generation_in_database(db: &Connection, thread_id: &str) -> Result<i64, rusqlite::Error> {
+fn read_generation_state_in_database(
+    db: &Connection,
+    thread_id: &str,
+) -> Result<(i64, bool), rusqlite::Error> {
     Ok(db
         .query_row(
-            "SELECT generation FROM transcript_generations WHERE thread_id = ?",
+            "SELECT generation, cleanup_pending FROM transcript_generations WHERE thread_id = ?",
             [thread_id],
-            |r| r.get::<_, i64>(0),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0)),
         )
         .optional()?
-        .unwrap_or(0))
+        .unwrap_or((0, false)))
+}
+
+fn read_generation_in_database(db: &Connection, thread_id: &str) -> Result<i64, rusqlite::Error> {
+    Ok(read_generation_state_in_database(db, thread_id)?.0)
 }

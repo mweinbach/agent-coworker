@@ -42,14 +42,7 @@ pub const MAX_SNAPSHOT_COLS_PER_SHEET: usize = 200;
 pub const MAX_BATCH_PATCH_OPERATIONS: usize = 50_000;
 pub const MAX_CSV_EXPANSION_ENTRIES: usize = 50_000;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FileChangeVersion {
-    pub modified_at_ms: f64,
-    pub change_time_ms: f64,
-    pub size: u64,
-    pub fingerprint: String,
-}
+pub use cowork_protocol::file_change::{FileChangeVersion, file_change_version_from_metadata};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -407,42 +400,6 @@ fn stat_identity(meta: &fs::Metadata) -> FileStatIdentity {
             size: meta.len(),
             mtime_ns,
             ctime_ns: mtime_ns,
-        }
-    }
-}
-
-pub fn file_change_version_from_metadata(meta: &fs::Metadata) -> FileChangeVersion {
-    #[cfg(unix)]
-    {
-        let modified_at_ms =
-            (meta.mtime() as f64) * 1000.0 + (meta.mtime_nsec() as f64) / 1_000_000.0;
-        let change_time_ms =
-            (meta.ctime() as f64) * 1000.0 + (meta.ctime_nsec() as f64) / 1_000_000.0;
-        let size = meta.len();
-        let dev = meta.dev();
-        let ino = meta.ino();
-        let fingerprint = format!("{dev}:{ino}:{modified_at_ms}:{change_time_ms}:{size}");
-        FileChangeVersion {
-            modified_at_ms,
-            change_time_ms,
-            size,
-            fingerprint,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let modified_at_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-        let size = meta.len();
-        let fingerprint = format!("{modified_at_ms}:{modified_at_ms}:{size}");
-        FileChangeVersion {
-            modified_at_ms,
-            change_time_ms: modified_at_ms,
-            size,
-            fingerprint,
         }
     }
 }
@@ -893,60 +850,7 @@ fn build_bounded_viewport(
 
 // --- CSV Dialect & Parser ---
 
-pub struct CsvDialect<'a> {
-    pub delimiter: char,
-    pub preamble: &'a str,
-    pub content: &'a str,
-}
-
-pub fn read_csv_dialect(raw: &str) -> CsvDialect<'_> {
-    let content = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    if let Some(after_sep) = content.strip_prefix("sep=") {
-        let mut chars = after_sep.chars();
-        if let Some(delim) = chars.next() {
-            let rest = chars.as_str();
-            if let Some(body) = rest.strip_prefix("\r\n") {
-                let pre_len = content.len() - body.len();
-                return CsvDialect {
-                    delimiter: delim,
-                    preamble: &content[..pre_len],
-                    content: body,
-                };
-            } else if let Some(body) = rest.strip_prefix('\n').or_else(|| rest.strip_prefix('\r')) {
-                let pre_len = content.len() - body.len();
-                return CsvDialect {
-                    delimiter: delim,
-                    preamble: &content[..pre_len],
-                    content: body,
-                };
-            }
-        }
-    }
-
-    let candidates = [',', '\t', ';', '|'];
-    let mut counts = [0usize; 4];
-    let mut in_quotes = false;
-    for ch in content.chars().take(1_024) {
-        if ch == '"' {
-            in_quotes = !in_quotes;
-        } else if !in_quotes && let Some(pos) = candidates.iter().position(|&c| c == ch) {
-            counts[pos] += 1;
-        }
-    }
-    let mut delimiter = ',';
-    let mut largest = 0usize;
-    for (idx, &count) in counts.iter().enumerate() {
-        if count > largest {
-            largest = count;
-            delimiter = candidates[idx];
-        }
-    }
-    CsvDialect {
-        delimiter,
-        preamble: "",
-        content,
-    }
-}
+pub use cowork_protocol::spreadsheet_csv::{CsvDialect, read_csv_dialect};
 
 fn validate_csv_quote_balance(input: &str) -> Result<(), String> {
     let mut in_quotes = false;
@@ -968,47 +872,10 @@ fn validate_csv_quote_balance(input: &str) -> Result<(), String> {
 }
 
 fn parse_csv(text: &str, delimiter: char) -> Vec<Vec<String>> {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    field.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                field.push(ch);
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_quotes = true;
-            continue;
-        }
-        if ch == delimiter {
-            row.push(std::mem::take(&mut field));
-            continue;
-        }
-        if ch == '\r' || ch == '\n' {
-            if ch == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            row.push(std::mem::take(&mut field));
-            rows.push(std::mem::take(&mut row));
-            continue;
-        }
-        field.push(ch);
-    }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
-    }
+    let mut rows = Vec::new();
+    cowork_protocol::spreadsheet_csv::visit_rows(text, delimiter, usize::MAX, |row, _| {
+        rows.push(row)
+    });
     rows
 }
 

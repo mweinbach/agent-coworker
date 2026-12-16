@@ -156,7 +156,11 @@ fn assert_not_cancelled(ctx: &ToolExecutionContext, target: &Path) -> ToolResult
 /// source chat while this mutation waits for approval or another holder's file
 /// lock, so the dispatch-time check is stale by the time anything is written.
 /// Checked after every wait and immediately before the staged file is published.
-fn assert_can_mutate(ctx: &ToolExecutionContext, tool_name: &str, target: &Path) -> ToolResult<()> {
+pub(crate) fn assert_can_mutate(
+    ctx: &ToolExecutionContext,
+    tool_name: &str,
+    target: &Path,
+) -> ToolResult<()> {
     assert_not_cancelled(ctx, target)?;
     ctx.check_before_tool_invocation(tool_name)?;
     assert_not_cancelled(ctx, target)
@@ -217,12 +221,14 @@ impl From<ToolError> for LockedMutationError {
 /// `with_file_lock_sync`, but cancellation-aware: the lock is requested in
 /// short slices until it is acquired, the overall timeout elapses, or the turn
 /// is cancelled. The callback runs at most once.
-fn with_cancellable_file_lock<R>(
+pub(crate) fn with_cancellable_file_lock<R>(
     target: &Path,
     lock_root: &Path,
     ctx: &ToolExecutionContext,
     callback: impl FnOnce() -> ToolResult<R>,
 ) -> ToolResult<R> {
+    fs::create_dir_all(lock_root)
+        .map_err(|e| ToolError::Execution(format!("Failed to create lock directory: {e}")))?;
     let deadline = Instant::now() + Duration::from_millis(MUTATION_LOCK_TIMEOUT_MS);
     let mut callback = Some(callback);
     loop {
@@ -354,20 +360,12 @@ where
     .await
 }
 
-/// [`with_file_mutation`] with control over how much of the existing file is read
-/// ([`ExistingRead`]) and whether the result replaces it or is appended to a streamed copy of it
-/// ([`StagedContent`]).
-pub async fn with_file_mutation_staged<F, R>(
+/// Apply the shared write policy and approval gate, including revalidation after the await.
+pub(crate) async fn authorize_file_change(
     target_path: &Path,
     ctx: &ToolExecutionContext,
-    tool_name: &'static str,
-    read: ExistingRead,
-    mutate: F,
-) -> ToolResult<R>
-where
-    F: FnOnce(ExistingFileSnapshot) -> ToolResult<(StagedContent, R)> + Send + 'static,
-    R: Send + 'static,
-{
+    tool_name: &str,
+) -> ToolResult<PathBuf> {
     assert_can_mutate(ctx, tool_name, target_path)?;
     let resolved = assert_write_path_allowed(target_path, ctx)?;
     if let Some(handler) = &ctx.approval_handler
@@ -390,15 +388,30 @@ where
     // it was pending.
     assert_can_mutate(ctx, tool_name, target_path)?;
     assert_target_unchanged(target_path, &resolved, ctx)?;
+    Ok(resolved)
+}
+
+/// [`with_file_mutation`] with control over how much of the existing file is read
+/// ([`ExistingRead`]) and whether the result replaces it or is appended to a streamed copy of it
+/// ([`StagedContent`]).
+pub async fn with_file_mutation_staged<F, R>(
+    target_path: &Path,
+    ctx: &ToolExecutionContext,
+    tool_name: &'static str,
+    read: ExistingRead,
+    mutate: F,
+) -> ToolResult<R>
+where
+    F: FnOnce(ExistingFileSnapshot) -> ToolResult<(StagedContent, R)> + Send + 'static,
+    R: Send + 'static,
+{
+    let resolved = authorize_file_change(target_path, ctx, tool_name).await?;
 
     let lock_root = ctx.lock_root.clone();
     let requested = target_path.to_path_buf();
     let ctx = ctx.clone();
 
     tokio::task::spawn_blocking(move || {
-        fs::create_dir_all(&lock_root)
-            .map_err(|e| ToolError::Execution(format!("Failed to create lock directory: {e}")))?;
-
         with_cancellable_file_lock(&resolved, &lock_root, &ctx, || -> ToolResult<R> {
             // Lock acquisition may have waited; recheck before touching disk.
             assert_can_mutate(&ctx, tool_name, &resolved)?;

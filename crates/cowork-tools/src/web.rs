@@ -1,10 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use cowork_sandbox::policy_allows_network;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use htmd::HtmlToMarkdown;
 use reqwest::redirect::Policy as RedirectPolicy;
 use scraper::{Html, Selector};
@@ -126,7 +128,7 @@ async fn race_with_cancel<T>(
     }
 }
 
-async fn resolve_and_validate_url_target(
+pub async fn resolve_and_validate_url_target(
     url: &Url,
     dns_override: Option<&DnsOverrideFn>,
 ) -> ToolResult<(String, SocketAddr)> {
@@ -590,27 +592,43 @@ async fn download_response_to_workspace(
     }
 
     let byte_len = bytes.len();
+    let bytes_slot = Arc::new(parking_lot::Mutex::new(Some(bytes)));
     for suffix in 1..=MAX_DOWNLOAD_NAME_SUFFIX {
         let candidate = download_candidate_path(&download_dir, file_name, suffix);
         if std::fs::symlink_metadata(&candidate).is_ok() {
             continue;
         }
-        let claimed = candidate.display().to_string();
-        with_file_mutation(&candidate, ctx, "webFetch", move |existing| {
+        let slot_for_write = Arc::clone(&bytes_slot);
+        let raced = Arc::new(AtomicBool::new(false));
+        let raced_flag = Arc::clone(&raced);
+        let write_res = with_file_mutation(&candidate, ctx, "webFetch", move |existing| {
             if existing.exists {
-                return Err(ToolError::Execution(format!(
-                    "Download target '{claimed}' was created concurrently; retry webFetch."
+                raced_flag.store(true, Ordering::SeqCst);
+                return Err(ToolError::Execution("download target exists".to_owned()));
+            }
+            let payload = slot_for_write
+                .lock()
+                .take()
+                .ok_or_else(|| ToolError::Execution("download buffer unavailable".to_owned()))?;
+            Ok((payload, ()))
+        })
+        .await;
+        match write_res {
+            Ok(()) => {
+                let saved = assert_write_path_allowed(&candidate, ctx)?;
+                return Ok(ToolOutput::Text(format!(
+                    "File downloaded {} ({category}, {byte_len} bytes, {}) from {url}",
+                    saved.display(),
+                    content_type.unwrap_or("unknown content type")
                 )));
             }
-            Ok((bytes, ()))
-        })
-        .await?;
-        let saved = assert_write_path_allowed(&candidate, ctx)?;
-        return Ok(ToolOutput::Text(format!(
-            "File downloaded {} ({category}, {byte_len} bytes, {}) from {url}",
-            saved.display(),
-            content_type.unwrap_or("unknown content type")
-        )));
+            Err(_) if raced.load(Ordering::SeqCst) => {
+                // Another concurrent `webFetch` claimed this filename before we acquired the
+                // per-path mutation lock; retry with the next numbered suffix.
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
     }
     Err(ToolError::Execution(format!(
         "Could not find an available download filename for \"{file_name}\" after {MAX_DOWNLOAD_NAME_SUFFIX} attempts."

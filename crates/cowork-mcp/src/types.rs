@@ -197,6 +197,27 @@ pub enum McpServerAuthConfig {
     },
 }
 
+/// The header an `api_key` server's key travels in: the configured name, or `Authorization`.
+pub(crate) fn api_key_header_name(header_name: Option<&str>) -> &str {
+    header_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Authorization")
+}
+
+impl McpServerAuthConfig {
+    /// The request header this auth mode fills from stored credentials (an API key or an OAuth
+    /// access token), if any. Its value is a secret that changes when the credential is
+    /// refreshed or replaced, without the server becoming another server.
+    pub(crate) fn credential_header_name(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::ApiKey { header_name, .. } => Some(api_key_header_name(header_name.as_deref())),
+            Self::OAuth { .. } => Some("Authorization"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
@@ -252,6 +273,69 @@ pub struct McpConfigFileSummary {
 }
 
 /// Matches `mcpServersEventSchema.shape.servers.element` (`.passthrough()`).
+/// Largest `data:` icon kept, in bytes of the URI.
+pub const MAX_MCP_ICON_DATA_URI_BYTES: usize = 256 * 1024;
+/// Most icons kept per server.
+pub const MAX_MCP_ICONS: usize = 8;
+
+/// An icon a server reports in its `Implementation` (`serverInfo.icons`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpIcon {
+    /// An `https:` URL or a `data:image/...;base64,` URI.
+    pub src: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizes: Option<Vec<String>>,
+    /// `light` or `dark`: the background the icon is drawn for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+}
+
+/// The image types an icon may have.
+const ICON_MIME_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/svg+xml",
+];
+
+impl McpIcon {
+    /// Whether `mime` is an icon image type clients render.
+    pub fn is_icon_mime(mime: &str) -> bool {
+        ICON_MIME_TYPES.contains(&mime.trim().to_ascii_lowercase().as_str())
+    }
+
+    /// The icons a `serverInfo` reports that are safe to pass on: `https:` URLs and bounded
+    /// base64 `data:` URIs of an icon image type. Anything else (`http:`, `file:`, `javascript:`,
+    /// oversized data) is dropped.
+    pub fn list_from_server_info(server_info: &Value) -> Vec<McpIcon> {
+        server_info
+            .get("icons")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|raw| serde_json::from_value::<McpIcon>(raw.clone()).ok())
+            .filter(|icon| {
+                let src = icon.src.trim();
+                if let Some(rest) = src.strip_prefix("data:") {
+                    let Some((mime, _)) = rest.split_once(";base64,") else {
+                        return false;
+                    };
+                    src.len() <= MAX_MCP_ICON_DATA_URI_BYTES && Self::is_icon_mime(mime)
+                } else {
+                    url::Url::parse(src).is_ok_and(|u| {
+                        u.scheme() == "https" && u.username().is_empty() && u.password().is_none()
+                    })
+                }
+            })
+            .take(MAX_MCP_ICONS)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerCatalogEntry {
@@ -271,6 +355,9 @@ pub struct McpServerCatalogEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_scope: Option<String>,
     pub auth_state: McpServerAuthState,
+    /// Icons the server itself reported (as `data:` URIs), when Cowork has connected to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_icons: Option<Vec<McpIcon>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +409,9 @@ pub struct McpValidationResult {
     pub tools: Option<Vec<McpValidatedToolSummary>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    /// The icons the server reported (`serverInfo.icons`), filtered to safe sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_icons: Option<Vec<McpIcon>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,9 +453,137 @@ pub struct McpToolErrorEntry {
     pub error: String,
 }
 
+/// A filesystem or URI root the client exposes to servers (`roots/list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRoot {
+    pub uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// What the session making an MCP call can do for the server while the call runs: answer
+/// `roots/list`, show elicitations to its user, run sampling, and observe progress. Servers
+/// only see the capabilities the host can actually service.
+#[async_trait::async_trait]
+pub trait McpClientHost: Send + Sync {
+    /// The conversation this host acts for. A connection is shared by every session of a
+    /// workspace, so this scopes what one session's consent covers (skill approvals, resumable
+    /// tasks) and which calls may share a connection whose server requests carry no call
+    /// correlation. `None`: nothing carries over between calls.
+    fn session_id(&self) -> Option<String> {
+        None
+    }
+    fn roots(&self) -> Vec<McpRoot> {
+        Vec::new()
+    }
+    /// Whether form-mode elicitation can reach a user.
+    fn can_elicit_form(&self) -> bool {
+        false
+    }
+    /// Whether URL-mode elicitation (consent to open a URL) can reach a user.
+    fn can_elicit_url(&self) -> bool {
+        false
+    }
+    /// Answers `elicitation/create`: an `ElicitResult` (`{ action, content? }`).
+    async fn elicit(&self, _server: &str, _params: &Value) -> Value {
+        serde_json::json!({ "action": "decline" })
+    }
+    fn can_sample(&self) -> bool {
+        false
+    }
+    /// Answers `sampling/createMessage` with a `CreateMessageResult`, or an error message
+    /// (user rejection included).
+    async fn create_message(&self, _server: &str, _params: &Value) -> Result<Value, String> {
+        Err("Sampling is not supported by this client".to_owned())
+    }
+    /// Asks the user to approve loading a skill the server offers (Skills over MCP). The
+    /// approval covers this exact manifest; `false` when the session has no user to ask.
+    async fn approve_skill(&self, _server: &str, _skill: &McpSkillApproval) -> bool {
+        false
+    }
+    /// Whether this caller may use skills at all (it has a user who could approve one). Checked
+    /// even when its session already approved the skill.
+    fn can_approve_skills(&self) -> bool {
+        false
+    }
+    /// Whether this caller's own policy (an agent profile's skill allowlist) lets it use the
+    /// skill named `name` at all. Checked before any approval prompt, before reusing an earlier
+    /// approval, and before reading the skill's files.
+    fn may_use_skill(&self, _name: &str) -> bool {
+        true
+    }
+    /// A `notifications/progress` for the call: `progress`, optional `total` and `message`.
+    fn on_progress(
+        &self,
+        _server: &str,
+        _progress: f64,
+        _total: Option<f64>,
+        _message: Option<&str>,
+    ) {
+    }
+}
+
+/// A skill a server offers, as the user is asked to approve loading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSkillApproval {
+    pub name: String,
+    pub description: String,
+    pub uri: String,
+    /// The supporting files the skill brings, relative to its root.
+    pub files: Vec<String>,
+}
+
+/// Per-call options for [`McpToolInvoker::call_tool_with`] and [`McpToolInvoker::request`].
+#[derive(Clone, Default)]
+pub struct McpCallContext {
+    /// The calling session's host; without one only `roots/list` (the workspace root) and
+    /// `ping` are answered.
+    pub host: Option<std::sync::Arc<dyn McpClientHost>>,
+}
+
+impl std::fmt::Debug for McpCallContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpCallContext")
+            .field("host", &self.host.is_some())
+            .finish()
+    }
+}
+
 #[async_trait::async_trait]
 pub trait McpToolInvoker: Send + Sync {
     async fn call_tool(&self, raw_tool_name: &str, arguments: Value) -> Result<Value, String>;
+    /// [`Self::call_tool`] on behalf of a session that can answer the server's requests.
+    async fn call_tool_with(
+        &self,
+        raw_tool_name: &str,
+        arguments: Value,
+        _ctx: &McpCallContext,
+    ) -> Result<Value, String> {
+        self.call_tool(raw_tool_name, arguments).await
+    }
+    /// Any other client request (`resources/list`, `resources/read`, `prompts/get`,
+    /// `completion/complete`, …), framed for the server's protocol era. On a server that declares
+    /// skills, a `resources/read` of a skill's file is refused: skills load only through the
+    /// skill tools, behind the user's approval.
+    async fn request(
+        &self,
+        method: &str,
+        _params: Value,
+        _ctx: &McpCallContext,
+    ) -> Result<Value, String> {
+        Err(format!(
+            "MCP method \"{method}\" is not supported by this connection"
+        ))
+    }
+    /// The server's declared capabilities (`ServerCapabilities`), `null` when unknown.
+    fn server_capabilities(&self) -> Value {
+        Value::Null
+    }
+    /// The server's `Implementation` (`serverInfo`: name, version, title, icons, …), `null` when
+    /// unknown.
+    fn server_info(&self) -> Value {
+        Value::Null
+    }
     async fn close(&self);
     /// Whether the underlying connection is still usable. A transport whose stdio reader or
     /// SSE event stream has ended reports `false`, so the workspace tool cache reconnects it
@@ -373,6 +591,27 @@ pub trait McpToolInvoker: Send + Sync {
     fn is_healthy(&self) -> bool {
         true
     }
+    /// Whether the server announced that its tool list changed since it was loaded
+    /// (`notifications/tools/list_changed`); the cache then reconnects and lists again.
+    fn tools_changed(&self) -> bool {
+        false
+    }
+}
+
+/// Optional MCP tool annotations (`ToolAnnotations` in the MCP specification).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolAnnotations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -380,8 +619,11 @@ pub struct LoadedMcpTool {
     pub qualified_name: String,
     pub server_name: String,
     pub raw_tool_name: String,
+    pub title: Option<String>,
     pub description: String,
     pub input_schema: Value,
+    pub output_schema: Option<Value>,
+    pub annotations: Option<McpToolAnnotations>,
     pub invoker: Arc<dyn McpToolInvoker>,
 }
 
@@ -398,6 +640,13 @@ impl std::fmt::Debug for LoadedMcpTool {
 impl LoadedMcpTool {
     pub async fn call(&self, arguments: Value) -> Result<Value, String> {
         self.invoker.call_tool(&self.raw_tool_name, arguments).await
+    }
+
+    /// [`Self::call`] on behalf of a session that can answer the server's requests.
+    pub async fn call_with(&self, arguments: Value, ctx: &McpCallContext) -> Result<Value, String> {
+        self.invoker
+            .call_tool_with(&self.raw_tool_name, arguments, ctx)
+            .await
     }
 }
 
@@ -429,5 +678,34 @@ mod merged_header_precedence_tests {
         );
         assert!(!headers.contains_key("authorization"));
         assert_eq!(headers.get("X-Other").map(String::as_str), Some("keep"));
+    }
+
+    #[test]
+    fn mcp_tool_annotations_round_trips_partial_camel_case_json() {
+        let parsed: McpToolAnnotations = serde_json::from_value(serde_json::json!({
+            "title": "Read File",
+            "readOnlyHint": true,
+            "openWorldHint": false
+        }))
+        .expect("deserialize annotations");
+        assert_eq!(
+            parsed,
+            McpToolAnnotations {
+                title: Some("Read File".to_owned()),
+                read_only_hint: Some(true),
+                destructive_hint: None,
+                idempotent_hint: None,
+                open_world_hint: Some(false),
+            }
+        );
+        let serialized = serde_json::to_value(&parsed).expect("serialize annotations");
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "title": "Read File",
+                "readOnlyHint": true,
+                "openWorldHint": false
+            })
+        );
     }
 }

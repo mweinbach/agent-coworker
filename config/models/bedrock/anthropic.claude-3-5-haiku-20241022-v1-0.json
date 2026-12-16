@@ -4,7 +4,5 @@
   "displayName": "Claude 3.5 Haiku (Bedrock)",
   "knowledgeCutoff": "Unknown",
   "supportsImageInput": true,
-  "promptTemplate": "system.md",
-  "providerOptionsDefaults": {},
-  "isDefault": false
+  "promptTemplate": "system.md"
 }

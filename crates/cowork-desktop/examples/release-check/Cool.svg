@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="256" viewBox="0 0 240 128">
+  <title>Cool dashboard color study</title>
+  <rect width="240" height="128" fill="#d7efea"/>
+  <rect x="18" y="13" width="204" height="102" rx="8" fill="#f5fcfa"/>
+  <circle cx="34" cy="28" r="4.5" fill="#147d70"/>
+  <rect x="44" y="26" width="50" height="4" rx="2" fill="#123f3c"/>
+  <rect x="181" y="23" width="28" height="10" rx="5" fill="#147d70"/>
+  <path d="M30 42H209 M30 99H151 M30 81H151 M30 63H151" stroke="#d7efea" fill="none"/>
+  <path d="M30 91L42 79L54 83L66 74L78 78L90 62L102 68L114 56L126 66L138 63L151 51V99H30Z" fill="#94ccc0" opacity=".3"/>
+  <path d="M30 91L42 79L54 83L66 74L78 78L90 62L102 68L114 56L126 66L138 63L151 51" stroke="#147d70" fill="none" stroke-width="2.5" stroke-linejoin="round"/>
+  <circle cx="151" cy="51" r="3" fill="#147d70"/>
+  <circle cx="188" cy="70" r="15" stroke="#d7efea" fill="none" stroke-width="7"/>
+  <path d="M188 55a15 15 0 1 1 -14 20" stroke="#147d70" fill="none" stroke-width="7" stroke-linecap="round"/>
+  <rect x="170" y="96" width="36" height="3" rx="1.5" fill="#94ccc0"/>
+</svg>

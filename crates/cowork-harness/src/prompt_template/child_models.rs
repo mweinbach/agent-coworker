@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use cowork_config::models::find_discovered_model_sync;
-use cowork_config::{AiCoworkerPaths, ProviderName, SupportedModel};
+use cowork_config::{AiCoworkerPaths, ProviderName};
 
 const FRONTIER_CODING: &str =
     "frontier coding, agentic workflows, and the hardest reasoning-heavy tasks";
@@ -208,26 +208,20 @@ pub(super) fn list_child_agent_models_with_info(
     if provider.is_runtime_discovery_provider() {
         return Vec::new();
     }
-    let Some(dir) = built_in_dir.map(|d| d.join("config").join("models").join(provider.as_str()))
-    else {
+    let Some(built_in_dir) = built_in_dir else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut models: Vec<RegistryChildModel> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .filter_map(|raw| serde_json::from_str::<SupportedModel>(&raw).ok())
-        .filter(|model| model.provider == provider)
-        .map(|model| RegistryChildModel {
-            best_for: child_agent_model_best_for(provider, &model.id),
-            id: model.id,
-            display_name: model.display_name,
-        })
-        .collect();
+    // Curated overlays only: models.dev-only entries would bloat the prompt's model list.
+    let mut models: Vec<RegistryChildModel> =
+        cowork_config::load_bundled_models_for(built_in_dir, provider)
+            .into_iter()
+            .filter(|model| !model.origin.catalog_only)
+            .map(|model| RegistryChildModel {
+                best_for: child_agent_model_best_for(provider, &model.id),
+                id: model.id,
+                display_name: model.display_name,
+            })
+            .collect();
     models.sort_by(|a, b| locale_compare(&a.id, &b.id));
     models.dedup_by(|a, b| a.id == b.id);
     models
@@ -239,20 +233,11 @@ pub(super) fn registry_supports_image_input(
     provider: ProviderName,
     model_id: &str,
 ) -> Option<bool> {
-    let dir = built_in_dir?
-        .join("config")
-        .join("models")
-        .join(provider.as_str());
     let trimmed = model_id.trim();
     let effective = cowork_config::legacy_model_alias(provider, trimmed).unwrap_or(trimmed);
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .filter_map(|raw| serde_json::from_str::<SupportedModel>(&raw).ok())
-        .find(|model| model.provider == provider && model.id == effective)
+    cowork_config::load_bundled_models_for(built_in_dir?, provider)
+        .into_iter()
+        .find(|model| model.id == effective)
         .map(|model| model.supports_image_input)
 }
 

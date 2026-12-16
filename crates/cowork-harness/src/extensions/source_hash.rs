@@ -1,9 +1,12 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 const SKIPPED_NAMES: &[&str] = &[".git", ".DS_Store", ".cowork-skill.json"];
+const MAX_COPY_DEPTH: usize = 64;
+const MAX_COPY_ENTRIES: usize = 20_000;
 
 fn should_skip_rel(rel: &str, file_name: &str) -> bool {
     if SKIPPED_NAMES.contains(&file_name)
@@ -94,54 +97,129 @@ fn collect_hash_records(
     Ok(())
 }
 
+#[cfg(unix)]
+fn dir_inode_key(dir: &Path) -> Result<Option<(u64, u64)>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(dir)
+        .map_err(|e| format!("failed to stat directory {}: {e}", dir.display()))?;
+    Ok(Some((meta.dev(), meta.ino())))
+}
+
+#[cfg(not(unix))]
+fn dir_inode_key(_dir: &Path) -> Result<Option<(u64, u64)>, String> {
+    Ok(None)
+}
+
+struct CopyState {
+    active_paths: HashSet<PathBuf>,
+    active_inodes: HashSet<(u64, u64)>,
+    copied_entries: usize,
+}
+
 /// Recursively copies `src` into `dst`, skipping `.git` and verifying symlinks stay confined to `src`.
 pub fn copy_dir_confined(src: &Path, dst: &Path) -> Result<(), String> {
     let canonical_src = fs::canonicalize(src)
         .map_err(|e| format!("failed to canonicalize {}: {e}", src.display()))?;
-    copy_dir_inner(&canonical_src, &canonical_src, dst)
+    let mut state = CopyState {
+        active_paths: HashSet::new(),
+        active_inodes: HashSet::new(),
+        copied_entries: 0,
+    };
+    copy_dir_inner(&canonical_src, &canonical_src, dst, 0, &mut state)
 }
 
-fn copy_dir_inner(canonical_src: &Path, cur_src: &Path, cur_dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(cur_dst)
-        .map_err(|e| format!("failed to create directory {}: {e}", cur_dst.display()))?;
-    for entry in
-        fs::read_dir(cur_src).map_err(|e| format!("failed to read {}: {e}", cur_src.display()))?
+fn copy_dir_inner(
+    canonical_src: &Path,
+    cur_src: &Path,
+    cur_dst: &Path,
+    depth: usize,
+    state: &mut CopyState,
+) -> Result<(), String> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(format!(
+            "refusing to copy directory tree exceeding maximum depth ({MAX_COPY_DEPTH}): {}",
+            cur_src.display()
+        ));
+    }
+    let canonical_cur = fs::canonicalize(cur_src)
+        .map_err(|e| format!("failed to canonicalize {}: {e}", cur_src.display()))?;
+    if !canonical_cur.starts_with(canonical_src) {
+        return Err(format!(
+            "refusing to copy directory escaping source root: {}",
+            cur_src.display()
+        ));
+    }
+    let inode_key = dir_inode_key(&canonical_cur)?;
+    if !state.active_paths.insert(canonical_cur.clone()) {
+        return Err(format!(
+            "refusing to copy cyclic directory symlink: {}",
+            cur_src.display()
+        ));
+    }
+    if let Some(key) = inode_key
+        && !state.active_inodes.insert(key)
     {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == ".git"
-            || name_str == ".DS_Store"
-            || name_str.starts_with(".incoming-")
-            || name_str.starts_with(".backup-")
+        state.active_paths.remove(&canonical_cur);
+        return Err(format!(
+            "refusing to copy cyclic directory inode: {}",
+            cur_src.display()
+        ));
+    }
+
+    let result = (|| -> Result<(), String> {
+        fs::create_dir_all(cur_dst)
+            .map_err(|e| format!("failed to create directory {}: {e}", cur_dst.display()))?;
+        for entry in fs::read_dir(cur_src)
+            .map_err(|e| format!("failed to read {}: {e}", cur_src.display()))?
         {
-            continue;
-        }
-        let src_path = entry.path();
-        let dst_path: PathBuf = cur_dst.join(&name);
-        let meta = fs::symlink_metadata(&src_path).map_err(|e| e.to_string())?;
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            let resolved = fs::canonicalize(&src_path)
-                .map_err(|_| format!("broken symlink: {}", src_path.display()))?;
-            if !resolved.starts_with(canonical_src) {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".git"
+                || name_str == ".DS_Store"
+                || name_str.starts_with(".incoming-")
+                || name_str.starts_with(".backup-")
+            {
+                continue;
+            }
+            state.copied_entries += 1;
+            if state.copied_entries > MAX_COPY_ENTRIES {
                 return Err(format!(
-                    "refusing to copy symlink escaping source root: {}",
-                    src_path.display()
+                    "refusing to copy directory tree exceeding maximum entry count ({MAX_COPY_ENTRIES})"
                 ));
             }
-            if resolved.is_dir() {
-                copy_dir_inner(canonical_src, &resolved, &dst_path)?;
-            } else {
-                fs::copy(&resolved, &dst_path).map_err(|e| e.to_string())?;
+            let src_path = entry.path();
+            let dst_path: PathBuf = cur_dst.join(&name);
+            let meta = fs::symlink_metadata(&src_path).map_err(|e| e.to_string())?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let resolved = fs::canonicalize(&src_path)
+                    .map_err(|_| format!("broken symlink: {}", src_path.display()))?;
+                if !resolved.starts_with(canonical_src) {
+                    return Err(format!(
+                        "refusing to copy symlink escaping source root: {}",
+                        src_path.display()
+                    ));
+                }
+                if resolved.is_dir() {
+                    copy_dir_inner(canonical_src, &resolved, &dst_path, depth + 1, state)?;
+                } else {
+                    fs::copy(&resolved, &dst_path).map_err(|e| e.to_string())?;
+                }
+            } else if ft.is_dir() {
+                copy_dir_inner(canonical_src, &src_path, &dst_path, depth + 1, state)?;
+            } else if ft.is_file() {
+                fs::copy(&src_path, &dst_path).map_err(|e| e.to_string())?;
             }
-        } else if ft.is_dir() {
-            copy_dir_inner(canonical_src, &src_path, &dst_path)?;
-        } else if ft.is_file() {
-            fs::copy(&src_path, &dst_path).map_err(|e| e.to_string())?;
         }
+        Ok(())
+    })();
+
+    state.active_paths.remove(&canonical_cur);
+    if let Some(key) = inode_key {
+        state.active_inodes.remove(&key);
     }
-    Ok(())
+    result
 }
 
 /// Deterministic unmanaged installation ID `adopted-<sha256[..24]>`.

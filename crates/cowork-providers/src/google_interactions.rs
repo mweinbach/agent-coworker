@@ -116,6 +116,9 @@ fn google_block_signature(
 /// Only Gemini thought signatures are propagated: signatures on messages from other providers
 /// (Anthropic thinking signatures, OpenAI reasoning JSON) are never copied onto tool calls, so
 /// their unsigned tool calls stay unresolved.
+///
+/// The Interactions transport does not apply this: `FunctionCallStep` has no `signature` field
+/// (signatures ride only on `thought` and built-in tool steps).
 pub fn repair_google_tool_call_signatures(
     messages: &[CanonicalMessage],
 ) -> GoogleSignatureRepairOutcome {
@@ -495,7 +498,6 @@ impl ProviderTransport for GoogleInteractionsTransport {
                 request.authorized_tool_names.as_deref(),
                 &request.provider_options,
                 Some(prev_id),
-                false,
             );
             let emitted_visible = Arc::new(AtomicBool::new(false));
             let vis_clone = Arc::clone(&emitted_visible);
@@ -510,7 +512,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
                 .run_single_tier(
                     &endpoint,
                     &headers,
-                    &tier1_body,
+                    tier1_body,
                     &request,
                     &tool_values,
                     budget,
@@ -523,7 +525,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
                     let can_fallback = !emitted_visible.load(Ordering::SeqCst)
                         && !err.is_abort
                         && !budget.cancellation_token().is_cancelled()
-                        && (is_invalid_google_continuation_error(&err.message)
+                        && (is_invalid_google_continuation_error(&err)
                             || is_google_replay_compatibility_error(&err));
                     if !can_fallback {
                         return Err(err);
@@ -533,18 +535,17 @@ impl ProviderTransport for GoogleInteractionsTransport {
             }
         }
 
-        // Tier 2: Full canonical history replay with `repair_google_tool_call_signatures`.
-        let repaired = repair_google_tool_call_signatures(&request.messages);
-        let force_disable_thoughts = repaired.unresolved_tool_calls > 0;
+        // Tier 2: Full canonical history replay. Interactions carries thought signatures only on
+        // `thought` and built-in tool steps, never on `function_call` / `function_result` steps,
+        // so unsigned function calls need no signature repair and thoughts stay enabled.
         let tier2_body = build_google_interactions_payload(
             &request.model_id,
             &request.system_prompt,
-            &repaired.messages,
+            &request.messages,
             &request.tools,
             request.authorized_tool_names.as_deref(),
             &request.provider_options,
             None,
-            force_disable_thoughts,
         );
 
         let emitted_tier2 = Arc::new(AtomicBool::new(false));
@@ -560,7 +561,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
             .run_single_tier(
                 &endpoint,
                 &headers,
-                &tier2_body,
+                tier2_body,
                 &request,
                 &tool_values,
                 budget,
@@ -591,12 +592,11 @@ impl ProviderTransport for GoogleInteractionsTransport {
                     request.authorized_tool_names.as_deref(),
                     &request.provider_options,
                     None,
-                    false,
                 );
                 self.run_single_tier(
                     &endpoint,
                     &headers,
-                    &tier3_body,
+                    tier3_body,
                     &request,
                     &tool_values,
                     budget,
@@ -614,7 +614,7 @@ impl GoogleInteractionsTransport {
         &self,
         endpoint: &str,
         headers: &HeaderMap,
-        wire_body: &Value,
+        wire_body: Value,
         request: &ProviderStepRequest,
         tool_values: &[Value],
         budget: &StepBudget,
@@ -623,7 +623,7 @@ impl GoogleInteractionsTransport {
         let client = self.client.clone();
         let endpoint = endpoint.to_string();
         let headers = headers.clone();
-        let wire_body = wire_body.clone();
+        let wire_body = Arc::new(wire_body);
         let turn_id = request.turn_id.clone();
         let model_id = request.model_id.clone();
         let attempt_timeout_ms = request.policy.timeout_ms;
@@ -636,14 +636,45 @@ impl GoogleInteractionsTransport {
                 let client = client.clone();
                 let endpoint = endpoint.clone();
                 let headers = headers.clone();
-                let wire_body = wire_body.clone();
+                let wire_body = Arc::clone(&wire_body);
                 let turn_id = turn_id.clone();
                 let model_id = model_id.clone();
 
                 async move {
                     let timeout_dur = budget.attempt_timeout(attempt_timeout_ms)?;
-                    let mut sse =
-                        post_json_sse(&client, &endpoint, headers, &wire_body, timeout_dur).await?;
+                    // Some models reject native tools with HTTP 400 (for example when a preview
+                    // model does not support google_search yet). Drop only the native tool
+                    // declarations and retry once; function tools are preserved.
+                    let mut downgraded_body: Option<Value> = None;
+                    let mut sse = loop {
+                        let body_ref: &Value =
+                            downgraded_body.as_ref().unwrap_or(wire_body.as_ref());
+                        match post_json_sse(
+                            &client,
+                            &endpoint,
+                            headers.clone(),
+                            body_ref,
+                            timeout_dur,
+                        )
+                        .await
+                        {
+                            Ok(sse) => break sse,
+                            Err(err)
+                                if downgraded_body.is_none()
+                                    && is_google_native_tool_rejection(&err) =>
+                            {
+                                let Some(stripped) = strip_google_native_tools(body_ref) else {
+                                    return Err(err);
+                                };
+                                tracing::warn!(
+                                    "[google] native tool request rejected ({}); retrying without native tools",
+                                    err.message
+                                );
+                                downgraded_body = Some(stripped);
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    };
 
                     let mut decoder = GoogleStreamState::new(turn_id, model_id);
                     while let Some(frame_res) = sse.next().await {
@@ -652,14 +683,8 @@ impl GoogleInteractionsTransport {
                         if trimmed.is_empty() || trimmed == "[DONE]" {
                             continue;
                         }
-                        let raw_json: Value = serde_json::from_str(trimmed).map_err(|err| {
-                            ProviderTransportError::protocol(format!(
-                                "Invalid JSON in Google Interactions SSE frame: {err}"
-                            ))
-                        })?;
-                        decoder.raw_events.push(raw_json.clone());
                         let mut ev: GoogleSseEvent =
-                            serde_json::from_value(raw_json).map_err(|err| {
+                            serde_json::from_str(trimmed).map_err(|err| {
                                 ProviderTransportError::protocol(format!(
                                     "Malformed Google Interactions SSE event: {err}"
                                 ))
@@ -726,8 +751,16 @@ fn resolve_google_api_key(
     ))
 }
 
-fn is_invalid_google_continuation_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
+fn is_invalid_google_continuation_error(err: &ProviderTransportError) -> bool {
+    // A stored interaction that expired or was deleted surfaces as `not_found` / 404; a missing
+    // model (`model_not_found`, also 404) would fail the full replay the same way.
+    match err.code.as_deref() {
+        Some("model_not_found") => return false,
+        Some("not_found") => return true,
+        None if err.status == Some(404) => return true,
+        _ => {}
+    }
+    let lower = err.message.to_ascii_lowercase();
     let mentions_id = lower.contains("interaction_id")
         || lower.contains("interaction id")
         || lower.contains("previous_interaction_id")
@@ -746,7 +779,7 @@ fn is_invalid_google_continuation_error(message: &str) -> bool {
 }
 
 fn is_google_replay_compatibility_error(err: &ProviderTransportError) -> bool {
-    if err.status == Some(501) {
+    if err.status == Some(501) || err.code.as_deref() == Some("unimplemented") {
         return true;
     }
     let lower = err.message.to_ascii_lowercase();
@@ -771,23 +804,83 @@ fn history_has_disabled_code_execution(messages: &[CanonicalMessage]) -> bool {
     })
 }
 
+/// Gemini `thinking_level` values the model accepts: the models.dev effort ladder
+/// (`cowork_config::models_dev`), else the per-family table below.
+fn google_thinking_levels_for_model(model_id: &str) -> Vec<String> {
+    const GEMINI_LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+    if let Some(levels) =
+        cowork_config::models_dev::model_capabilities(cowork_config::ProviderName::Google, model_id)
+            .map(|caps| caps.effort_values)
+            .map(|levels| {
+                levels
+                    .into_iter()
+                    .filter(|l| GEMINI_LEVELS.contains(&l.as_str()))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|levels| !levels.is_empty())
+    {
+        return levels;
+    }
+    google_table_thinking_levels(model_id)
+        .iter()
+        .map(|l| (*l).to_string())
+        .collect()
+}
+
+fn google_table_thinking_levels(model_id: &str) -> &'static [&'static str] {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "gemini-4-neon" | "gemini-4-hydrogen") {
+        return &["low", "medium", "high", "xhigh"];
+    }
+    if matches!(
+        lower.as_str(),
+        "gemini-4-carbon" | "gemini-4-argon" | "gemini-3.8-flash"
+    ) {
+        return &["low", "medium", "high"];
+    }
+    if lower == "gemini-nano-banana-2.1" {
+        return &["minimal", "medium", "high"];
+    }
+    if lower.contains("flash-lite-image") || lower.contains("flash-image") {
+        return &["minimal", "high"];
+    }
+    if lower == "gemini-3-pro-preview" {
+        return &["low", "high"];
+    }
+    if lower.contains("flash")
+        || GOOGLE_FLASH_MODELS
+            .iter()
+            .any(|id| lower.eq_ignore_ascii_case(id))
+    {
+        return &["minimal", "low", "medium", "high"];
+    }
+    &["low", "medium", "high"]
+}
+
 fn normalize_google_thinking_level(model_id: &str, raw: Option<&str>) -> Option<String> {
     let level = raw
         .map(str::trim)
         .filter(|s| !s.is_empty())?
         .to_ascii_lowercase();
-    if level == "dynamic" {
+    if level == "dynamic" || level == "none" || level == "off" {
         return None;
     }
-    let is_flash = GOOGLE_FLASH_MODELS
-        .iter()
-        .any(|id| model_id.trim().eq_ignore_ascii_case(id));
-    let allowed: &[&str] = if is_flash {
-        &["minimal", "low", "medium", "high"]
-    } else {
-        &["low", "medium", "high"]
+    let lower_model = model_id.trim().to_ascii_lowercase();
+    // Gemini 2.0 / 2.5 models do not accept Gemini 3+ `thinking_level`.
+    if lower_model.starts_with("gemini-2.") || lower_model.starts_with("gemini-1.") {
+        return None;
+    }
+    let allowed = google_thinking_levels_for_model(model_id);
+    let mapped = match level.as_str() {
+        "light" => "low",
+        "xhigh" | "max" if allowed.iter().any(|l| l == "xhigh") => "xhigh",
+        "xhigh" | "max" => "high",
+        other => other,
     };
-    allowed.contains(&level.as_str()).then_some(level)
+    allowed
+        .iter()
+        .any(|l| l == mapped)
+        .then(|| mapped.to_string())
 }
 
 fn read_google_opt<'a>(opts: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
@@ -810,6 +903,340 @@ fn google_options_section(opts: &Map<String, Value>) -> Option<&Map<String, Valu
         .or_else(|| opts.get("vertex").and_then(Value::as_object))
 }
 
+fn google_option_bool(opts: &Map<String, Value>, key: &str) -> Option<bool> {
+    let value = read_google_opt(opts, key)?;
+    value.as_bool().or_else(|| {
+        value
+            .as_str()
+            .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" | "1" => Some(true),
+                "false" | "no" | "off" | "0" => Some(false),
+                _ => None,
+            })
+    })
+}
+
+/// Whether this model exposes Google's image-search grounding type. As of the current
+/// Interactions API, image search is a visual-grounding feature of Nano Banana image models,
+/// not a generally supported search type on text-oriented Gemini models such as Gemini 4 Neon.
+fn google_model_supports_image_search(model_id: &str) -> bool {
+    let lower = model_id
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "gemini-nano-banana-2.1" | "gemini-3.1-flash-image" | "gemini-3.1-flash-image-preview"
+    )
+}
+
+/// Search types requested for Gemini's provider-executed `google_search` tool. Web search stays
+/// the baseline. Image search is enabled by default only on models that support it; unsupported
+/// requests are downgraded to web search rather than rejected by Gemini with HTTP 400.
+fn google_native_search_types(opts: &Map<String, Value>, model_id: &str) -> Vec<&'static str> {
+    let image_supported = google_model_supports_image_search(model_id);
+    for key in ["nativeWebSearchTypes", "nativeSearchTypes", "searchTypes"] {
+        if let Some(values) = read_google_opt(opts, key).and_then(Value::as_array) {
+            let mut types: Vec<&'static str> = values
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|raw| match raw.trim() {
+                    "web_search" | "webSearch" | "web" => Some("web_search"),
+                    "image_search" | "imageSearch" | "image" if image_supported => {
+                        Some("image_search")
+                    }
+                    _ => None,
+                })
+                .collect();
+            types.dedup();
+            if !types.is_empty() {
+                return types;
+            }
+        }
+    }
+    let mut types = vec!["web_search"];
+    if image_supported && google_option_bool(opts, "nativeImageSearch").unwrap_or(true) {
+        types.push("image_search");
+    }
+    types
+}
+
+fn google_string_array(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn google_opt<'a>(opts: &'a Map<String, Value>, camel: &str, snake: &str) -> Option<&'a Value> {
+    read_google_opt(opts, camel).or_else(|| read_google_opt(opts, snake))
+}
+
+/// Optional Gemini File Search tool declaration. File search is explicit because it needs at
+/// least one user-managed File Search store; no store names means no tool.
+fn google_file_search_tool(opts: &Map<String, Value>) -> Option<Value> {
+    let value = google_opt(opts, "nativeFileSearch", "native_file_search")?;
+    if value.as_bool() == Some(false) {
+        return None;
+    }
+    let (obj, store_names) = match value {
+        Value::Array(_) => (None, google_string_array(Some(value))),
+        Value::Object(obj) => {
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            let names = google_string_array(
+                obj.get("storeNames")
+                    .or_else(|| obj.get("fileSearchStoreNames"))
+                    .or_else(|| obj.get("file_search_store_names")),
+            );
+            (Some(obj), names)
+        }
+        _ => (None, Vec::new()),
+    };
+    if store_names.is_empty() {
+        return None;
+    }
+    let mut tool = Map::new();
+    tool.insert("type".into(), json!("file_search"));
+    tool.insert(
+        "file_search_store_names".into(),
+        Value::Array(store_names.into_iter().map(Value::String).collect()),
+    );
+    if let Some(obj) = obj {
+        if let Some(top_k) = obj
+            .get("topK")
+            .or_else(|| obj.get("top_k"))
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+        {
+            tool.insert("top_k".into(), json!(top_k));
+        }
+        if let Some(filter) = obj
+            .get("metadataFilter")
+            .or_else(|| obj.get("metadata_filter"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            tool.insert("metadata_filter".into(), json!(filter));
+        }
+    }
+    Some(Value::Object(tool))
+}
+
+/// Optional Gemini Maps tool declaration. Unlike search this is explicit opt-in because the
+/// optional latitude/longitude pair is user location data.
+fn google_maps_tool(opts: &Map<String, Value>) -> Option<Value> {
+    let value = google_opt(opts, "nativeGoogleMaps", "native_google_maps")?;
+    let obj = match value {
+        Value::Bool(true) => None,
+        Value::Bool(false) => return None,
+        Value::Object(obj) => {
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            Some(obj)
+        }
+        _ => return None,
+    };
+    let mut tool = Map::new();
+    tool.insert("type".into(), json!("google_maps"));
+    if let Some(obj) = obj {
+        if let Some(enable_widget) = obj
+            .get("enableWidget")
+            .or_else(|| obj.get("enable_widget"))
+            .and_then(Value::as_bool)
+        {
+            tool.insert("enable_widget".into(), json!(enable_widget));
+        }
+        for key in ["latitude", "longitude"] {
+            if let Some(number) = obj
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+            {
+                tool.insert(key.into(), json!(number));
+            }
+        }
+    }
+    Some(Value::Object(tool))
+}
+
+fn google_mcp_allowed_tools(value: Option<&Value>) -> Option<Value> {
+    let items = value?.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    if items.iter().all(|item| item.as_str().is_some()) {
+        let tools: Vec<Value> = items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| Value::String(name.to_string()))
+            .collect();
+        return (!tools.is_empty()).then(|| json!([{ "tools": tools }]));
+    }
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let mut allowed = Map::new();
+        if let Some(mode) = obj
+            .get("mode")
+            .and_then(Value::as_str)
+            .filter(|mode| matches!(*mode, "auto" | "any" | "none" | "validated"))
+        {
+            allowed.insert("mode".into(), json!(mode));
+        }
+        let tools = google_string_array(obj.get("tools"));
+        if !tools.is_empty() {
+            allowed.insert(
+                "tools".into(),
+                Value::Array(tools.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !allowed.is_empty() {
+            out.push(Value::Object(allowed));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Array(out))
+}
+
+/// Option keys that declare Gemini provider-executed MCP servers: `(key, holds_a_list)`.
+const GOOGLE_NATIVE_MCP_SERVER_KEYS: [(&str, bool); 4] = [
+    ("nativeMcpServers", true),
+    ("native_mcp_servers", true),
+    ("nativeMcpServer", false),
+    ("native_mcp_server", false),
+];
+
+/// The declared `name` of a native MCP server entry (trimmed), as sent to Gemini.
+fn google_mcp_server_name(server: &Map<String, Value>) -> Option<&str> {
+    server
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// Keeps only the Gemini native MCP server declarations (`nativeMcpServer(s)`, in the `google`
+/// and `vertex` sections and at the top level) whose name `keep` accepts; `keep` gets `None` for
+/// an unnamed server. The caller owns the policy: this crate cannot know a session's MCP
+/// permissions. Removed entries leave their key in place (an emptied list, or `null` for a single
+/// server) so a filtered `google` section still shadows the `vertex` and top-level ones exactly as
+/// it did before filtering.
+pub fn retain_google_native_mcp_servers(
+    opts: &mut Map<String, Value>,
+    mut keep: impl FnMut(Option<&str>) -> bool,
+) {
+    let mut keep_entry = |entry: &Value| {
+        entry
+            .as_object()
+            .is_some_and(|server| keep(google_mcp_server_name(server)))
+    };
+    let mut filter_section = |section: &mut Map<String, Value>| {
+        for (key, is_list) in GOOGLE_NATIVE_MCP_SERVER_KEYS {
+            let Some(value) = section.get_mut(key) else {
+                continue;
+            };
+            if is_list {
+                if let Value::Array(servers) = value {
+                    servers.retain(&mut keep_entry);
+                }
+            } else if !keep_entry(value) {
+                *value = Value::Null;
+            }
+        }
+    };
+    for section in ["google", "vertex"] {
+        if let Some(Value::Object(sub)) = opts.get_mut(section) {
+            filter_section(sub);
+        }
+    }
+    filter_section(opts);
+}
+
+/// Explicit provider-executed MCP servers. These are distinct from cowork's local MCP client:
+/// Gemini calls the configured remote MCP endpoint server-side, so they are never enabled
+/// implicitly and auth headers remain request configuration rather than transcript content.
+/// The session's MCP permissions are applied before this runs
+/// ([`retain_google_native_mcp_servers`]); this only shapes what is left.
+fn google_mcp_server_tools(opts: &Map<String, Value>) -> Vec<Value> {
+    let mut servers = Vec::new();
+    if let Some(array) =
+        google_opt(opts, "nativeMcpServers", "native_mcp_servers").and_then(Value::as_array)
+    {
+        servers.extend(array.iter().cloned());
+    }
+    if let Some(single) = google_opt(opts, "nativeMcpServer", "native_mcp_server") {
+        servers.push(single.clone());
+    }
+    let mut out = Vec::new();
+    for server in servers {
+        let Some(obj) = server.as_object() else {
+            continue;
+        };
+        let Some(url) = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
+            continue;
+        };
+        let mut tool = Map::new();
+        tool.insert("type".into(), json!("mcp_server"));
+        tool.insert("url".into(), json!(url));
+        if let Some(name) = google_mcp_server_name(obj) {
+            tool.insert("name".into(), json!(name));
+        }
+        if let Some(headers) = obj.get("headers").and_then(Value::as_object) {
+            let mut clean = Map::new();
+            for (key, value) in headers {
+                if let Some(header) = value.as_str().filter(|v| !v.is_empty()) {
+                    clean.insert(key.clone(), json!(header));
+                }
+            }
+            if !clean.is_empty() {
+                tool.insert("headers".into(), Value::Object(clean));
+            }
+        }
+        if let Some(allowed) =
+            google_mcp_allowed_tools(obj.get("allowedTools").or_else(|| obj.get("allowed_tools")))
+        {
+            tool.insert("allowed_tools".into(), allowed);
+        }
+        if let Some(defer) = obj
+            .get("deferLoading")
+            .or_else(|| obj.get("defer_loading"))
+            .and_then(Value::as_bool)
+        {
+            tool.insert("defer_loading".into(), json!(defer));
+        }
+        if let Some(credential) = obj
+            .get("credential")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            tool.insert("credential".into(), json!(credential));
+        }
+        out.push(Value::Object(tool));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_google_interactions_payload(
     model_id: &str,
@@ -819,7 +1246,6 @@ fn build_google_interactions_payload(
     authorized_tool_names: Option<&[String]>,
     provider_options: &Map<String, Value>,
     previous_interaction_id: Option<&str>,
-    force_disable_thoughts: bool,
 ) -> Value {
     let input_steps = convert_messages_to_interactions_steps(messages);
 
@@ -830,30 +1256,32 @@ fn build_google_interactions_payload(
         .and_then(Value::as_str);
 
     if let Some(tcfg) =
-        read_google_opt(provider_options, "thinkingConfig").and_then(Value::as_object)
+        google_opt(provider_options, "thinkingConfig", "thinking_config").and_then(Value::as_object)
     {
-        let include_thoughts = if force_disable_thoughts {
-            false
-        } else {
-            tcfg.get("includeThoughts")
-                .and_then(Value::as_bool)
-                .unwrap_or(true)
-        };
+        let include_thoughts = tcfg
+            .get("includeThoughts")
+            .or_else(|| tcfg.get("include_thoughts"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let raw_level = tcfg
             .get("thinkingLevel")
+            .or_else(|| tcfg.get("thinking_level"))
             .and_then(Value::as_str)
             .or(effort_fallback);
         if let Some(level) = normalize_google_thinking_level(model_id, raw_level) {
             gen_cfg.insert("thinking_level".to_string(), Value::String(level));
+        } else if let Some(budget) = tcfg
+            .get("thinkingBudget")
+            .or_else(|| tcfg.get("thinking_budget"))
+            .or_else(|| tcfg.get("budgetTokens"))
+            .or_else(|| tcfg.get("budget_tokens"))
+            .and_then(Value::as_u64)
+        {
+            gen_cfg.insert("thinking_budget".to_string(), json!(budget));
         }
         gen_cfg.insert(
             "thinking_summaries".to_string(),
             Value::String(if include_thoughts { "auto" } else { "none" }.to_string()),
-        );
-    } else if force_disable_thoughts {
-        gen_cfg.insert(
-            "thinking_summaries".to_string(),
-            Value::String("none".to_string()),
         );
     } else if let Some(level) = normalize_google_thinking_level(model_id, effort_fallback) {
         gen_cfg.insert("thinking_level".to_string(), Value::String(level));
@@ -909,9 +1337,22 @@ fn build_google_interactions_payload(
     if native_web_requested && web_authorized {
         wire_tools.push(json!({
             "type": "google_search",
-            "search_types": ["web_search"],
+            "search_types": google_native_search_types(provider_options, model_id),
         }));
+    }
+    let url_context_requested = web_authorized
+        && google_option_bool(provider_options, "nativeUrlContext").unwrap_or(native_web_requested);
+    if url_context_requested {
         wire_tools.push(json!({ "type": "url_context" }));
+    }
+    if !tools_disabled {
+        if let Some(file_search) = google_file_search_tool(provider_options) {
+            wire_tools.push(file_search);
+        }
+        if let Some(maps) = google_maps_tool(provider_options) {
+            wire_tools.push(maps);
+        }
+        wire_tools.extend(google_mcp_server_tools(provider_options));
     }
 
     if !wire_tools.is_empty()
@@ -930,24 +1371,12 @@ fn build_google_interactions_payload(
         "system_instruction".to_string(),
         Value::String(system_prompt.to_string()),
     );
-    // TS `buildGoogleStreamOptions` + `googleNative/buildRequest.ts`: structured-response options
-    // come from the `google` section (else `vertex`) and go top-level on the request, not inside
-    // `generation_config`. `responseFormat` passes through verbatim; `responseMimeType` is trimmed
-    // and dropped when blank.
-    let google_section = google_options_section(provider_options);
-    if let Some(response_format) = google_section.and_then(|sec| sec.get("responseFormat")) {
-        body.insert("response_format".to_string(), response_format.clone());
-    }
-    if let Some(mime) = google_section
-        .and_then(|sec| sec.get("responseMimeType"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|mime| !mime.is_empty())
+    // Structured-response options come from the `google` section (else `vertex`) and go
+    // top-level on the request as `response_format`, not inside `generation_config`.
+    if let Some(response_format) =
+        google_options_section(provider_options).and_then(google_response_format)
     {
-        body.insert(
-            "response_mime_type".to_string(),
-            Value::String(mime.to_string()),
-        );
+        body.insert("response_format".to_string(), response_format);
     }
     if !gen_cfg.is_empty() {
         body.insert("generation_config".to_string(), Value::Object(gen_cfg));
@@ -964,8 +1393,78 @@ fn build_google_interactions_payload(
             Value::String(prev.to_string()),
         );
     }
+    if let Some(cached_content) = google_opt(provider_options, "cachedContent", "cached_content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert(
+            "cached_content".to_string(),
+            Value::String(cached_content.to_string()),
+        );
+    }
 
     Value::Object(body)
+}
+
+/// Builds the Interactions `response_format` from `responseFormat` / `responseMimeType`.
+///
+/// The top-level `response_mime_type` was removed from the Interactions schema: the MIME type
+/// now lives inside a `{"type": "text", "mime_type": ..., "schema": ...}` entry. A
+/// `responseFormat` that is already a typed entry (or an array of entries) passes through with
+/// the MIME type folded into its `text` entry; a bare JSON schema is wrapped in a `text` entry.
+fn google_response_format(section: &Map<String, Value>) -> Option<Value> {
+    let mime = section
+        .get("responseMimeType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty());
+    let entry_type = |value: &Value| {
+        value
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|t| matches!(*t, "text" | "audio" | "image" | "video"))
+            .map(ToOwned::to_owned)
+    };
+    let text_entry = |mime: &str| json!({ "type": "text", "mime_type": mime });
+    let fold_mime = |entries: &mut Vec<Value>, mime: &str| match entries
+        .iter_mut()
+        .find(|e| e.get("type").and_then(Value::as_str) == Some("text"))
+        .and_then(Value::as_object_mut)
+    {
+        Some(text) => {
+            text.entry("mime_type").or_insert_with(|| json!(mime));
+        }
+        None => entries.push(text_entry(mime)),
+    };
+    match section.get("responseFormat").filter(|v| !v.is_null()) {
+        Some(Value::Array(entries)) => {
+            let mut entries = entries.clone();
+            if let Some(mime) = mime {
+                fold_mime(&mut entries, mime);
+            }
+            Some(Value::Array(entries))
+        }
+        Some(entry) if entry_type(entry).is_some() => match mime {
+            Some(mime) => {
+                let mut entries = vec![entry.clone()];
+                fold_mime(&mut entries, mime);
+                Some(if entries.len() == 1 {
+                    entries.remove(0)
+                } else {
+                    Value::Array(entries)
+                })
+            }
+            None => Some(entry.clone()),
+        },
+        Some(schema @ Value::Object(_)) => Some(json!({
+            "type": "text",
+            "mime_type": mime.unwrap_or("application/json"),
+            "schema": schema,
+        })),
+        Some(other) => Some(other.clone()),
+        None => mime.map(text_entry),
+    }
 }
 
 fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<Value> {
@@ -1054,7 +1553,6 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                             id,
                             name,
                             arguments,
-                            provider_meta,
                             ..
                         } => {
                             flush_model(&mut steps, &mut model_content);
@@ -1067,14 +1565,8 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                             step.insert("id".to_string(), Value::String(clean_id.to_string()));
                             step.insert("name".to_string(), Value::String(name.clone()));
                             step.insert("arguments".to_string(), Value::Object(arguments.clone()));
-                            if let Some(sig) = google_block_signature(origin, provider_meta)
-                                .filter(|s| !s.is_empty())
-                            {
-                                step.insert(
-                                    "signature".to_string(),
-                                    Value::String(sig.to_string()),
-                                );
-                            }
+                            // `FunctionCallStep` has no `signature`: Gemini signs the preceding
+                            // `thought` step instead, which is replayed on its own above.
                             steps.push(Value::Object(step));
                         }
                         ContentBlock::ProviderNativeTool {
@@ -1096,10 +1588,18 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                             step.insert("type".to_string(), Value::String(wire_type.to_string()));
                             if *role == ProviderNativeToolRole::Call {
                                 step.insert("id".to_string(), Value::String(clean_id.to_string()));
-                                step.insert(
-                                    "arguments".to_string(),
-                                    Value::Object(arguments.clone()),
-                                );
+                                // Decoding folds top-level step fields (`mcp_server_tool_call`
+                                // `name` / `server_name`, `google_search_call` `search_type`)
+                                // into the arguments; lift them back where the step schema has them.
+                                let mut call_arguments = arguments.clone();
+                                for key in native_call_top_level_keys(wire_type) {
+                                    if call_arguments.get(*key).is_some_and(Value::is_string)
+                                        && let Some(value) = call_arguments.remove(*key)
+                                    {
+                                        step.insert((*key).to_string(), value);
+                                    }
+                                }
+                                step.insert("arguments".to_string(), Value::Object(call_arguments));
                             } else {
                                 step.insert(
                                     "call_id".to_string(),
@@ -1134,7 +1634,6 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                         tool_name,
                         content,
                         is_error,
-                        provider_meta,
                         ..
                     } = block
                     {
@@ -1156,7 +1655,12 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                                     }
                                 }
                                 ToolResultPart::Media { kind, source } => {
-                                    // Gemini Interactions `function_result` supports text & image only!
+                                    // `FunctionResultStep.result` also accepts audio, video and
+                                    // document content; only local file references cannot be sent.
+                                    if let Some(part) = media_source_to_google_part(*kind, source) {
+                                        result_parts.push(part);
+                                        continue;
+                                    }
                                     let kind_str = kind.as_wire_str();
                                     let label = match source.mime_type() {
                                         Some(mime) if !mime.is_empty() => {
@@ -1166,7 +1670,7 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                                     };
                                     result_parts.push(json!({
                                         "type": "text",
-                                        "text": format!("[{label} tool result omitted: Gemini Interactions function_result supports text and image content only.]"),
+                                        "text": format!("[{label} tool result omitted: local file references cannot be sent to Gemini Interactions.]"),
                                     }));
                                 }
                                 _ => {}
@@ -1194,13 +1698,6 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                         step.insert("is_error".to_string(), Value::Bool(*is_error));
                         if let Some(name) = tool_name.as_deref().filter(|s| !s.is_empty()) {
                             step.insert("name".to_string(), Value::String(name.to_string()));
-                        }
-                        if let Some(sig) = provider_meta
-                            .google_thought_signature
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                        {
-                            step.insert("signature".to_string(), Value::String(sig.to_string()));
                         }
                         steps.push(Value::Object(step));
                     }
@@ -1252,6 +1749,41 @@ fn media_source_to_google_part(kind: MediaKind, source: &MediaSource) -> Option<
     }
 }
 
+/// Inline image / audio / video / document content (`data` or `uri`) of a step or delta.
+fn google_media_part(value: &Map<String, Value>) -> Option<(MediaKind, MediaSource)> {
+    let kind = match value.get("type").and_then(Value::as_str)? {
+        "image" => MediaKind::Image,
+        "audio" => MediaKind::Audio,
+        "video" => MediaKind::Video,
+        "document" => MediaKind::Document,
+        _ => return None,
+    };
+    let mime = value
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    if let Some(data) = value.get("data").and_then(Value::as_str) {
+        Some((
+            kind,
+            MediaSource::Base64 {
+                mime_type: mime,
+                data: data.to_string(),
+            },
+        ))
+    } else {
+        value.get("uri").and_then(Value::as_str).map(|uri| {
+            (
+                kind,
+                MediaSource::Url {
+                    url: uri.to_string(),
+                    mime_type: Some(mime),
+                },
+            )
+        })
+    }
+}
+
 fn canonical_native_google_name(wire_type: &str) -> Option<&'static str> {
     match wire_type {
         "google_search_call" | "google_search_result" => Some("nativeWebSearch"),
@@ -1279,6 +1811,16 @@ fn native_google_wire_type(name: &str, role: ProviderNativeToolRole) -> Option<&
     }
 }
 
+/// Top-level fields of a native `*_call` step that [`native_call_payload_arguments`] folds into
+/// the canonical arguments and replay must restore at the step's top level.
+fn native_call_top_level_keys(wire_type: &str) -> &'static [&'static str] {
+    match wire_type {
+        "mcp_server_tool_call" => &["name", "server_name"],
+        "google_search_call" => &["search_type"],
+        _ => &[],
+    }
+}
+
 /// Object entries of a JSON array (`asRecordArray` parity).
 /// Arguments of a native `*_call` payload: its `arguments` object plus the top-level `name` /
 /// `server_name` an `mcp_server_tool_call` carries (`processEvent.ts` parity).
@@ -1288,7 +1830,7 @@ fn native_call_payload_arguments(payload: &Map<String, Value>) -> Map<String, Va
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    for key in ["name", "server_name"] {
+    for key in ["name", "server_name", "search_type"] {
         if let Some(value) = payload
             .get(key)
             .and_then(Value::as_str)
@@ -1323,6 +1865,230 @@ fn native_string_array(args: &Map<String, Value>, key: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn normalized_google_image(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let mime = obj
+        .get("mime_type")
+        .or_else(|| obj.get("mimeType"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let looks_image = obj.get("type").and_then(Value::as_str) == Some("image")
+        || mime.to_ascii_lowercase().starts_with("image/");
+    if !looks_image {
+        return None;
+    }
+    let data = obj.get("data").and_then(Value::as_str);
+    let uri = obj
+        .get("uri")
+        .or_else(|| obj.get("image_uri"))
+        .or_else(|| obj.get("imageUri"))
+        .and_then(Value::as_str);
+    if data.is_none() && uri.is_none() {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("type".into(), json!("image"));
+    if let Some(data) = data.filter(|d| !d.is_empty()) {
+        out.insert("data".into(), json!(data));
+    }
+    if !mime.is_empty() {
+        out.insert("mimeType".into(), json!(mime));
+    }
+    if let Some(uri) = uri.filter(|u| !u.is_empty()) {
+        out.insert("uri".into(), json!(uri));
+    }
+    for (wire, out_key) in [
+        ("title", "title"),
+        ("source_uri", "sourceUrl"),
+        ("sourceUri", "sourceUrl"),
+        ("source_url", "sourceUrl"),
+        ("url", "url"),
+    ] {
+        if let Some(v) = obj
+            .get(wire)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            out.insert(out_key.into(), json!(v));
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn collect_google_images(value: &Value, out: &mut Vec<Value>, depth: usize) {
+    if out.len() >= 12 || depth > 8 {
+        return;
+    }
+    if let Some(image) = normalized_google_image(value) {
+        let duplicate = out.iter().any(|existing| {
+            existing.get("data").and_then(Value::as_str)
+                == image.get("data").and_then(Value::as_str)
+                && existing.get("uri").and_then(Value::as_str)
+                    == image.get("uri").and_then(Value::as_str)
+        });
+        if !duplicate {
+            out.push(image);
+        }
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_google_images(item, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for nested in map.values() {
+                collect_google_images(nested, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_values_for_key(value: &Value, key: &str, out: &mut Vec<Value>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_values_for_key(item, key, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(found) = map.get(key) {
+                out.push(found.clone());
+            }
+            for nested in map.values() {
+                collect_values_for_key(nested, key, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_map_place(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let looks_like_place = obj.contains_key("place_id")
+        || obj.contains_key("placeId")
+        || (obj.contains_key("name") && (obj.contains_key("rating") || obj.contains_key("url")));
+    if !looks_like_place {
+        return None;
+    }
+    let mut out = obj.clone();
+    if let Some(id) = obj.get("place_id").and_then(Value::as_str) {
+        out.insert("placeId".into(), json!(id));
+    }
+    if let Some(reviews) = obj.get("review_snippets").and_then(Value::as_array) {
+        out.insert("reviewSnippets".into(), Value::Array(reviews.clone()));
+    }
+    Some(Value::Object(out))
+}
+
+fn google_maps_output_parts(result: Option<&Value>) -> (Vec<Value>, Vec<Value>, Option<String>) {
+    let mut places = Vec::new();
+    let mut reviews = Vec::new();
+    let mut widget_tokens = Vec::new();
+    if let Some(result) = result {
+        collect_values_for_key(result, "widget_context_token", &mut widget_tokens, 0);
+        let entries = native_record_array(Some(result));
+        for entry in entries {
+            if let Some(place) = normalize_map_place(&entry)
+                && !places.contains(&place)
+            {
+                places.push(place);
+            }
+            if let Some(nested) = entry.get("places").and_then(Value::as_array) {
+                for value in nested {
+                    if let Some(place) = normalize_map_place(value)
+                        && !places.contains(&place)
+                    {
+                        places.push(place);
+                    }
+                }
+            }
+            if let Some(nested) = entry.get("review_snippets").and_then(Value::as_array) {
+                reviews.extend(nested.iter().cloned());
+            }
+        }
+    }
+    let widget_token = widget_tokens
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .next();
+    (places, reviews, widget_token)
+}
+
+fn mcp_result_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => (!text.trim().is_empty()).then(|| text.trim().to_string()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| {
+                    if let Some(text) = item.as_str() {
+                        return (!text.trim().is_empty()).then(|| text.trim().to_string());
+                    }
+                    let obj = item.as_object()?;
+                    if obj.get("type").and_then(Value::as_str) == Some("text") {
+                        return obj
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_string);
+                    }
+                    mcp_result_text(item)
+                })
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        Value::Object(obj) => {
+            if obj.get("type").and_then(Value::as_str) == Some("text") {
+                return obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string);
+            }
+            obj.get("content")
+                .or_else(|| obj.get("items"))
+                .and_then(mcp_result_text)
+        }
+        _ => None,
+    }
+}
+
+fn strip_inline_google_image_bytes(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => {
+            Value::Array(items.iter().map(strip_inline_google_image_bytes).collect())
+        }
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (key, nested) in map {
+                let stripped = if key == "data"
+                    && nested.as_str().is_some_and(|data| data.len() > 256)
+                    && map
+                        .get("mime_type")
+                        .or_else(|| map.get("mimeType"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"))
+                {
+                    json!("[inline image bytes projected in images]")
+                } else {
+                    strip_inline_google_image_bytes(nested)
+                };
+                out.insert(key.clone(), stripped);
+            }
+            Value::Object(out)
+        }
+        _ => value.clone(),
+    }
+}
+
 /// Projected output for a provider-executed Google tool result
 /// (`buildNativeGoogleToolResultOutput` in `googleNative/nativeTools.ts`).
 fn native_google_tool_result_output(
@@ -1330,10 +2096,14 @@ fn native_google_tool_result_output(
     call_id: &str,
     call_arguments: &Map<String, Value>,
     result: Option<&Value>,
+    is_error: bool,
 ) -> Value {
     let mut out = Map::new();
     out.insert("provider".into(), json!("google"));
-    out.insert("status".into(), json!("completed"));
+    out.insert(
+        "status".into(),
+        json!(if is_error { "error" } else { "completed" }),
+    );
     out.insert("callId".into(), json!(call_id));
     let nested_results = || native_record_array(result.and_then(|r| r.get("results")));
     let result_entries = || {
@@ -1350,7 +2120,30 @@ fn native_google_tool_result_output(
                 "queries".into(),
                 Value::Array(native_string_array(call_arguments, "queries")),
             );
-            out.insert("results".into(), Value::Array(result_entries()));
+            if let Some(search_type) = call_arguments
+                .get("search_type")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+            {
+                out.insert("searchType".into(), json!(search_type));
+            }
+            out.insert(
+                "results".into(),
+                Value::Array(
+                    result_entries()
+                        .iter()
+                        .map(strip_inline_google_image_bytes)
+                        .collect(),
+                ),
+            );
+            if let Some(result) = result {
+                let mut images = Vec::new();
+                collect_google_images(result, &mut images, 0);
+                if !images.is_empty() {
+                    out.insert("imageCount".into(), json!(images.len()));
+                    out.insert("images".into(), Value::Array(images));
+                }
+            }
             let sources = result.filter(|r| r.is_object()).and_then(|r| {
                 let direct = native_record_array(r.get("sources"));
                 if !direct.is_empty() {
@@ -1374,6 +2167,38 @@ fn native_google_tool_result_output(
             {
                 entries.push(record.clone());
             }
+            let mut status_counts = Map::new();
+            let mut failed_urls = Vec::new();
+            for entry in &entries {
+                let Some(obj) = entry.as_object() else {
+                    continue;
+                };
+                let status = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("success");
+                let count = status_counts
+                    .get(status)
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    + 1;
+                status_counts.insert(status.to_string(), json!(count));
+                if status != "success" {
+                    let mut failed = Map::new();
+                    if let Some(url) = obj.get("url").and_then(Value::as_str) {
+                        failed.insert("url".into(), json!(url));
+                    }
+                    failed.insert("status".into(), json!(status));
+                    failed_urls.push(Value::Object(failed));
+                }
+            }
+            if !status_counts.is_empty() {
+                out.insert("statusCounts".into(), Value::Object(status_counts));
+            }
+            if !failed_urls.is_empty() {
+                out.insert("failedUrls".into(), Value::Array(failed_urls));
+            }
+            out.insert("resultCount".into(), json!(entries.len()));
             out.insert("results".into(), Value::Array(entries));
         }
         "nativeMcpServerTool" => {
@@ -1392,16 +2217,50 @@ fn native_google_tool_result_output(
                 out.insert("name".into(), tool_name);
             }
             if let Some(res) = result {
-                out.insert("result".into(), res.clone());
+                if let Some(text) = mcp_result_text(res) {
+                    out.insert("text".into(), json!(text));
+                }
+                let mut images = Vec::new();
+                collect_google_images(res, &mut images, 0);
+                if !images.is_empty() {
+                    out.insert("imageCount".into(), json!(images.len()));
+                    out.insert("images".into(), Value::Array(images));
+                }
+                out.insert("result".into(), strip_inline_google_image_bytes(res));
             }
         }
-        // `nativeFileSearch` / `nativeGoogleMaps`.
+        "nativeGoogleMaps" => {
+            out.insert(
+                "queries".into(),
+                Value::Array(native_string_array(call_arguments, "queries")),
+            );
+            let entries = result_entries();
+            let (places, reviews, widget_token) = google_maps_output_parts(result);
+            if !places.is_empty() {
+                out.insert("placeCount".into(), json!(places.len()));
+                out.insert("places".into(), Value::Array(places));
+            }
+            if !reviews.is_empty() {
+                out.insert("reviewSnippets".into(), Value::Array(reviews));
+            }
+            if let Some(token) = widget_token {
+                out.insert("widgetContextToken".into(), json!(token));
+            }
+            out.insert("results".into(), Value::Array(entries));
+        }
+        "nativeFileSearch" => {
+            let entries = result_entries();
+            if !entries.is_empty() {
+                out.insert("retrievalCount".into(), json!(entries.len()));
+            }
+            out.insert("results".into(), Value::Array(entries));
+        }
         _ => {
             out.insert("results".into(), Value::Array(result_entries()));
         }
     }
     if let Some(res) = result {
-        out.insert("raw".into(), res.clone());
+        out.insert("raw".into(), strip_inline_google_image_bytes(res));
     }
     Value::Object(out)
 }
@@ -1410,6 +2269,8 @@ enum GoogleSlotState {
     Text {
         text: String,
         annotations: Vec<Value>,
+        /// Image / audio / video / document content of the same `model_output` step.
+        media: Vec<(MediaKind, MediaSource)>,
     },
     Thinking {
         summary: String,
@@ -1444,6 +2305,9 @@ struct GoogleStreamState {
     interaction_id: Option<String>,
     slots: BTreeMap<usize, GoogleSlotState>,
     finished_blocks: BTreeMap<usize, ContentBlock>,
+    /// Further blocks of a step that finished as several blocks (media in a `model_output`
+    /// step), placed after `finished_blocks[idx]`.
+    extra_blocks: BTreeMap<usize, Vec<ContentBlock>>,
     /// Native (provider-executed) call ids, including later wire-id aliases, mapped to the
     /// slot index holding the call so results resolve to the first emitted id and its arguments
     /// (`providerToolCallsById` in `processEvent.ts`).
@@ -1452,6 +2316,8 @@ struct GoogleStreamState {
     failed_status: Option<String>,
     /// `Some(status)` once the terminal `interaction.complete` event arrived (status may be empty).
     completion_status: Option<String>,
+    invalid_tool_calls: Vec<(String, String)>,
+    had_truncated_tool_call: bool,
     raw_events: Vec<Value>,
 }
 
@@ -1463,10 +2329,13 @@ impl GoogleStreamState {
             interaction_id: None,
             slots: BTreeMap::new(),
             finished_blocks: BTreeMap::new(),
+            extra_blocks: BTreeMap::new(),
             native_call_slots: HashMap::new(),
             usage: TurnUsage::default(),
             failed_status: None,
             completion_status: None,
+            invalid_tool_calls: Vec::new(),
+            had_truncated_tool_call: false,
             raw_events: Vec::new(),
         }
     }
@@ -1527,6 +2396,21 @@ impl GoogleStreamState {
                     .or(ev.status.as_deref())
                     .unwrap_or_default();
                 self.completion_status = Some(terminal_status.to_string());
+                if is_google_length_status(terminal_status) && !self.invalid_tool_calls.is_empty() {
+                    self.had_truncated_tool_call = true;
+                    for (key, name) in self.invalid_tool_calls.drain(..) {
+                        emit(StreamEvent::ToolResult {
+                            turn_id: self.turn_id.clone(),
+                            key,
+                            name,
+                            result: json!({
+                                "error": "Tool call arguments were truncated at max_tokens."
+                            }),
+                            is_error: true,
+                            denied: false,
+                        });
+                    }
+                }
                 if let Some(inter) = ev.interaction.as_ref().and_then(Value::as_object) {
                     if let Some(id) = inter
                         .get("id")
@@ -1547,13 +2431,18 @@ impl GoogleStreamState {
                 }
             }
             "error" => {
-                let msg = ev
-                    .error
-                    .as_ref()
-                    .and_then(|e| e.get("message").or_else(|| e.get("code")))
+                let error = ev.error.as_ref();
+                let code = error.and_then(|e| e.get("code")).and_then(|c| {
+                    c.as_str()
+                        .map(ToOwned::to_owned)
+                        .or_else(|| c.as_i64().map(|n| n.to_string()))
+                });
+                let msg = error
+                    .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
+                    .or(code.as_deref())
                     .unwrap_or("Google Interactions API error");
-                return Err(ProviderTransportError::protocol(msg));
+                return Err(ProviderTransportError::stream_error(code.as_deref(), msg));
             }
             "content.start" | "step.start" => {
                 let idx = ev.index.unwrap_or(0);
@@ -1603,6 +2492,7 @@ impl GoogleStreamState {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                let mut media = Vec::new();
                 if c_type == "model_output"
                     && let Some(parts) = c.get("content").and_then(Value::as_array)
                 {
@@ -1612,6 +2502,9 @@ impl GoogleStreamState {
                         }
                         if let Some(anns) = p.get("annotations").and_then(Value::as_array) {
                             annotations.extend(anns.iter().cloned());
+                        }
+                        if let Some(item) = p.as_object().and_then(google_media_part) {
+                            media.push(item);
                         }
                     }
                 }
@@ -1628,8 +2521,14 @@ impl GoogleStreamState {
                         phase: None,
                     });
                 }
-                self.slots
-                    .insert(idx, GoogleSlotState::Text { text, annotations });
+                self.slots.insert(
+                    idx,
+                    GoogleSlotState::Text {
+                        text,
+                        annotations,
+                        media,
+                    },
+                );
             }
             "thought" => {
                 let signature = c
@@ -1701,39 +2600,9 @@ impl GoogleStreamState {
                 );
             }
             "image" | "audio" | "video" | "document" => {
-                let kind = match c_type {
-                    "image" => MediaKind::Image,
-                    "audio" => MediaKind::Audio,
-                    "video" => MediaKind::Video,
-                    _ => MediaKind::Document,
-                };
-                let mime = c
-                    .get("mime_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("application/octet-stream")
-                    .to_string();
-                if let Some(data) = c.get("data").and_then(Value::as_str) {
-                    self.slots.insert(
-                        idx,
-                        GoogleSlotState::Media {
-                            kind,
-                            source: MediaSource::Base64 {
-                                mime_type: mime,
-                                data: data.to_string(),
-                            },
-                        },
-                    );
-                } else if let Some(uri) = c.get("uri").and_then(Value::as_str) {
-                    self.slots.insert(
-                        idx,
-                        GoogleSlotState::Media {
-                            kind,
-                            source: MediaSource::Url {
-                                url: uri.to_string(),
-                                mime_type: Some(mime),
-                            },
-                        },
-                    );
+                if let Some((kind, source)) = google_media_part(c) {
+                    self.slots
+                        .insert(idx, GoogleSlotState::Media { kind, source });
                 }
             }
             other => {
@@ -2008,9 +2877,13 @@ impl GoogleStreamState {
                     GoogleSlotState::Text {
                         text: String::new(),
                         annotations: Vec::new(),
+                        media: Vec::new(),
                     }
                 });
-                if let GoogleSlotState::Text { text, annotations } = entry {
+                if let GoogleSlotState::Text {
+                    text, annotations, ..
+                } = entry
+                {
                     if !chunk.is_empty() {
                         text.push_str(chunk);
                         emit(StreamEvent::TextDelta {
@@ -2035,9 +2908,32 @@ impl GoogleStreamState {
                     .or_insert_with(|| GoogleSlotState::Text {
                         text: String::new(),
                         annotations: Vec::new(),
+                        media: Vec::new(),
                     });
                 if let GoogleSlotState::Text { annotations, .. } = entry {
                     annotations.extend(incoming);
+                }
+            }
+            "image" | "audio" | "video" | "document" => {
+                // Generated media streams as `step.delta` items of a `model_output` step,
+                // interleaved with its text deltas; each delta carries one whole item.
+                let Some(item) = google_media_part(d) else {
+                    return;
+                };
+                let entry = self.slots.entry(idx).or_insert_with(|| {
+                    emit(StreamEvent::TextStart {
+                        turn_id: self.turn_id.clone(),
+                        block_index: idx,
+                        phase: None,
+                    });
+                    GoogleSlotState::Text {
+                        text: String::new(),
+                        annotations: Vec::new(),
+                        media: Vec::new(),
+                    }
+                });
+                if let GoogleSlotState::Text { media, .. } = entry {
+                    media.push(item);
                 }
             }
             "thought_summary" => {
@@ -2215,7 +3111,11 @@ impl GoogleStreamState {
             return Ok(());
         };
         match slot {
-            GoogleSlotState::Text { text, annotations } => {
+            GoogleSlotState::Text {
+                text,
+                annotations,
+                media,
+            } => {
                 let citations: Vec<Citation> =
                     extract_nested_citations(&Value::Array(annotations.clone()));
                 emit(StreamEvent::TextEnd {
@@ -2230,9 +3130,9 @@ impl GoogleStreamState {
                 if !annotations.is_empty() {
                     extra.insert("annotations".to_string(), Value::Array(annotations));
                 }
-                self.finished_blocks.insert(
-                    idx,
-                    ContentBlock::Text {
+                let mut blocks = Vec::with_capacity(1 + media.len());
+                if !text.is_empty() || media.is_empty() {
+                    blocks.push(ContentBlock::Text {
                         text,
                         phase: None,
                         citations,
@@ -2241,8 +3141,19 @@ impl GoogleStreamState {
                             extra,
                             ..Default::default()
                         },
-                    },
-                );
+                    });
+                }
+                for (kind, source) in media {
+                    blocks.push(self.finish_media(idx, kind, source, emit));
+                }
+                let mut blocks = blocks.into_iter();
+                if let Some(first) = blocks.next() {
+                    self.finished_blocks.insert(idx, first);
+                }
+                let rest: Vec<ContentBlock> = blocks.collect();
+                if !rest.is_empty() {
+                    self.extra_blocks.insert(idx, rest);
+                }
             }
             GoogleSlotState::Thinking { summary, signature } => {
                 emit(StreamEvent::ThinkingEnd {
@@ -2276,17 +3187,17 @@ impl GoogleStreamState {
                 signature,
             } => {
                 if !arg_buffer.is_empty() {
-                    let parsed: Value = serde_json::from_str(&arg_buffer).map_err(|_| {
-                        ProviderTransportError::protocol(format!(
-                            "Invalid JSON arguments for Google tool call \"{name}\"."
-                        ))
-                    })?;
-                    let Some(obj) = parsed.as_object() else {
-                        return Err(ProviderTransportError::protocol(format!(
-                            "Invalid JSON arguments for Google tool call \"{name}\"."
-                        )));
-                    };
-                    arguments.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    match serde_json::from_str::<Value>(&arg_buffer) {
+                        Ok(Value::Object(obj)) => {
+                            arguments.extend(obj);
+                        }
+                        _ => {
+                            // Defer rejecting until `finish()` so token-limit truncation
+                            // (`incomplete` / `max_tokens`) surfaces cleanly as `StopReason::Length`.
+                            self.invalid_tool_calls.push((id, name));
+                            return Ok(());
+                        }
+                    }
                 }
                 emit(StreamEvent::ToolCallEnd {
                     turn_id: self.turn_id.clone(),
@@ -2347,6 +3258,7 @@ impl GoogleStreamState {
                             &id,
                             &call_arguments,
                             result.as_ref(),
+                            is_error,
                         ),
                         is_error,
                         denied: false,
@@ -2375,20 +3287,61 @@ impl GoogleStreamState {
                 );
             }
             GoogleSlotState::Media { kind, source } => {
-                self.finished_blocks.insert(
-                    idx,
-                    ContentBlock::Media {
-                        kind,
-                        source,
-                        provider_meta: ProviderOpaqueMeta {
-                            google_interaction_id: self.interaction_id.clone(),
-                            ..Default::default()
-                        },
-                    },
-                );
+                let block = self.finish_media(idx, kind, source, emit);
+                self.finished_blocks.insert(idx, block);
             }
         }
         Ok(())
+    }
+
+    /// Surfaces a finished media item (generated images render as markdown text) and returns
+    /// its persisted `Media` block.
+    fn finish_media(
+        &self,
+        idx: usize,
+        kind: MediaKind,
+        source: MediaSource,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> ContentBlock {
+        if kind == MediaKind::Image {
+            let src = match &source {
+                MediaSource::Base64 { mime_type, data } => {
+                    format!("data:{mime_type};base64,{data}")
+                }
+                MediaSource::Url { url, .. } => url.clone(),
+                MediaSource::FileRef { path, .. } => path.clone(),
+            };
+            if !src.trim().is_empty() {
+                let markdown = format!("\n\n![Generated image]({src})\n\n");
+                emit(StreamEvent::TextStart {
+                    turn_id: self.turn_id.clone(),
+                    block_index: idx,
+                    phase: None,
+                });
+                emit(StreamEvent::TextDelta {
+                    turn_id: self.turn_id.clone(),
+                    block_index: idx,
+                    delta: markdown.clone(),
+                    phase: None,
+                });
+                emit(StreamEvent::TextEnd {
+                    turn_id: self.turn_id.clone(),
+                    block_index: idx,
+                    text: markdown,
+                    phase: None,
+                    citations: Vec::new(),
+                    annotations: Vec::new(),
+                });
+            }
+        }
+        ContentBlock::Media {
+            kind,
+            source,
+            provider_meta: ProviderOpaqueMeta {
+                google_interaction_id: self.interaction_id.clone(),
+                ..Default::default()
+            },
+        }
     }
 
     fn parse_usage(&mut self, u: &Map<String, Value>) {
@@ -2427,27 +3380,39 @@ impl GoogleStreamState {
             "cache_write_tokens",
             "cacheWriteTokens",
         ]);
-        let reasoning = pick_u64(&[
+        // Gemini counts thought tokens separately from `total_output_tokens`, and tool-use
+        // prompt tokens separately from `total_input_tokens`; fold both in so prompt / completion
+        // tokens mean the same as on other transports (completion includes reasoning).
+        let thoughts = pick_u64(&[
             "total_thought_tokens",
             "totalThoughtTokens",
             "thought_tokens",
             "thoughtTokens",
             "thoughts_token_count",
             "thoughtsTokenCount",
-            "reasoning_output_tokens",
-            "reasoningOutputTokens",
         ]);
+        let reasoning =
+            thoughts.or_else(|| pick_u64(&["reasoning_output_tokens", "reasoningOutputTokens"]));
+        let tool_use = pick_u64(&[
+            "total_tool_use_tokens",
+            "totalToolUseTokens",
+            "tool_use_prompt_token_count",
+            "toolUsePromptTokenCount",
+        ])
+        .unwrap_or(0);
+        let prompt = input.saturating_add(tool_use);
+        let completion = output.saturating_add(thoughts.unwrap_or(0));
         let total = pick_u64(&[
             "total_tokens",
             "totalTokens",
             "total_token_count",
             "totalTokenCount",
         ])
-        .unwrap_or(input + output);
+        .unwrap_or_else(|| prompt.saturating_add(completion));
 
         self.usage = TurnUsage {
-            prompt_tokens: input,
-            completion_tokens: output,
+            prompt_tokens: prompt,
+            completion_tokens: completion,
             total_tokens: total,
             cached_prompt_tokens: cached.filter(|&n| n > 0),
             cache_write_prompt_tokens: cache_write.filter(|&n| n > 0),
@@ -2479,7 +3444,12 @@ impl GoogleStreamState {
                 "Google Interactions stream ended before interaction completion.",
             ));
         };
-        if completion_status != "completed" && completion_status != "requires_action" {
+        // A token-budget stop is a normal completion with `Length`, not a failure.
+        let truncated_by_length = is_google_length_status(completion_status);
+        if completion_status != "completed"
+            && completion_status != "requires_action"
+            && !truncated_by_length
+        {
             let status = if completion_status.is_empty() {
                 "unknown"
             } else {
@@ -2494,19 +3464,47 @@ impl GoogleStreamState {
                 "Google Interactions stream ended with unfinished content.",
             ));
         }
+        if !self.invalid_tool_calls.is_empty() && !truncated_by_length {
+            let bad_name = &self.invalid_tool_calls[0].1;
+            return Err(ProviderTransportError::protocol(format!(
+                "Invalid JSON arguments for Google tool call \"{bad_name}\"."
+            )));
+        }
         let requires_action = completion_status == "requires_action";
 
-        let content: Vec<ContentBlock> = self.finished_blocks.into_values().collect();
+        let mut extra_blocks = self.extra_blocks;
+        let content: Vec<ContentBlock> = self
+            .finished_blocks
+            .into_iter()
+            .flat_map(|(idx, block)| {
+                std::iter::once(block).chain(extra_blocks.remove(&idx).unwrap_or_default())
+            })
+            .collect();
         let has_tool_calls = content
             .iter()
             .any(|b| matches!(b, ContentBlock::ToolCall { .. }));
-        if requires_action && !has_tool_calls {
+        let has_any_tool_calls = has_tool_calls
+            || content.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::ProviderNativeTool {
+                        role: ProviderNativeToolRole::Call,
+                        ..
+                    }
+                )
+            });
+        if requires_action && !has_any_tool_calls {
             return Err(ProviderTransportError::protocol(
                 "Google Interactions requires_action response has no completed tool calls.",
             ));
         }
-        let stop_reason = if has_tool_calls {
+        let stop_reason = if has_tool_calls
+            && self.invalid_tool_calls.is_empty()
+            && !self.had_truncated_tool_call
+        {
             StopReason::ToolUse
+        } else if truncated_by_length {
+            StopReason::Length
         } else {
             StopReason::Stop
         };
@@ -2546,15 +3544,65 @@ impl GoogleStreamState {
             usage: self.usage,
             continuation,
             raw_events: self.raw_events,
+            model_usages: Vec::new(),
         })
     }
 }
 
 fn is_failed_google_status(status: &str) -> bool {
-    matches!(
-        status,
-        "failed" | "cancelled" | "incomplete" | "budget_exceeded"
-    )
+    matches!(status, "failed" | "cancelled")
+}
+
+/// Statuses that mean the model hit the output token budget, not that the request failed.
+fn is_google_length_status(status: &str) -> bool {
+    matches!(status, "incomplete" | "budget_exceeded" | "max_tokens")
+}
+
+/// Whether a request failed only because the model rejects one of the native tool types, so the
+/// same turn can be retried with function tools alone.
+fn is_google_native_tool_rejection(err: &ProviderTransportError) -> bool {
+    let lower = err.message.to_ascii_lowercase();
+    let mentions_native_tool = [
+        "google_search",
+        "url_context",
+        "file_search",
+        "google_maps",
+        "mcp_server",
+        "native tool",
+        "tool type",
+        "tool is not supported",
+        "unsupported tool",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let looks_like_rejection = err.status == Some(400)
+        || matches!(
+            err.code.as_deref(),
+            Some("invalid_request" | "unimplemented")
+        )
+        || lower.contains("400")
+        || lower.contains("not supported")
+        || lower.contains("unsupported");
+    mentions_native_tool && looks_like_rejection
+}
+
+/// Removes native tool declarations from a built request body, or `None` when there were none.
+fn strip_google_native_tools(body: &Value) -> Option<Value> {
+    fn is_native(tool: &Value) -> bool {
+        matches!(
+            tool.get("type").and_then(Value::as_str),
+            Some("google_search" | "url_context" | "file_search" | "google_maps" | "mcp_server")
+        )
+    }
+    let tools = body.get("tools")?.as_array()?;
+    if !tools.iter().any(is_native) {
+        return None;
+    }
+    let mut next = body.clone();
+    if let Some(array) = next.get_mut("tools").and_then(Value::as_array_mut) {
+        array.retain(|tool| !is_native(tool));
+    }
+    Some(next)
 }
 
 #[cfg(test)]
@@ -2582,7 +3630,6 @@ mod native_web_search_tests {
             None,
             &options,
             None,
-            false,
         );
         payload["tools"]
             .as_array()
@@ -2634,6 +3681,374 @@ mod native_web_search_tests {
     }
 
     #[test]
+    fn native_web_search_gates_image_search_by_model_capability() {
+        let tools = [tool("webSearch")];
+        let search_types_for = |model: &str, options: &Map<String, Value>| {
+            let payload = build_google_interactions_payload(
+                model,
+                "system",
+                &[],
+                &tools,
+                None,
+                options,
+                None,
+            );
+            payload
+                .pointer("/tools")
+                .and_then(Value::as_array)
+                .and_then(|tools| {
+                    tools
+                        .iter()
+                        .find(|tool| tool.get("type") == Some(&json!("google_search")))
+                })
+                .and_then(|tool| tool.get("search_types"))
+                .cloned()
+        };
+
+        assert_eq!(
+            search_types_for("gemini-3.1-pro-preview", &Map::new()),
+            Some(json!(["web_search"]))
+        );
+        assert_eq!(
+            search_types_for("gemini-nano-banana-2.1", &Map::new()),
+            Some(json!(["web_search", "image_search"]))
+        );
+
+        let mut options = Map::new();
+        options.insert("google".to_owned(), json!({ "nativeImageSearch": false }));
+        assert_eq!(
+            search_types_for("gemini-3.1-flash-image", &options),
+            Some(json!(["web_search"]))
+        );
+
+        let mut options = Map::new();
+        options.insert(
+            "google".to_owned(),
+            json!({ "nativeWebSearchTypes": ["image_search"] }),
+        );
+        assert_eq!(
+            google_native_search_types(&options, "gemini-3.1-flash-image"),
+            vec!["image_search"]
+        );
+        assert_eq!(
+            google_native_search_types(&options, "gemini-4-neon"),
+            vec!["web_search"]
+        );
+    }
+
+    #[test]
+    fn native_file_search_maps_and_mcp_tools_are_explicitly_configurable() {
+        let tools = [tool("webSearch")];
+        let mut options = Map::new();
+        options.insert(
+            "google".to_owned(),
+            json!({
+                "nativeFileSearch": {
+                    "storeNames": ["fileSearchStores/test-store"],
+                    "topK": 8,
+                    "metadataFilter": "author=example"
+                },
+                "nativeGoogleMaps": {
+                    "enableWidget": true,
+                    "latitude": 37.7749,
+                    "longitude": -122.4194
+                },
+                "nativeMcpServers": [{
+                    "name": "weather_service",
+                    "url": "https://example.com/mcp",
+                    "headers": { "authorization": "Bearer test" },
+                    "allowedTools": ["get_weather"],
+                    "deferLoading": true,
+                    "credential": "credential-id"
+                }]
+            }),
+        );
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &tools,
+            None,
+            &options,
+            None,
+        );
+        let wire_tools = payload.get("tools").and_then(Value::as_array).unwrap();
+        let file_search = wire_tools
+            .iter()
+            .find(|tool| tool.get("type") == Some(&json!("file_search")))
+            .expect("file_search tool");
+        assert_eq!(
+            file_search.get("file_search_store_names"),
+            Some(&json!(["fileSearchStores/test-store"]))
+        );
+        assert_eq!(file_search.get("top_k"), Some(&json!(8)));
+        assert_eq!(
+            file_search.get("metadata_filter"),
+            Some(&json!("author=example"))
+        );
+
+        let maps = wire_tools
+            .iter()
+            .find(|tool| tool.get("type") == Some(&json!("google_maps")))
+            .expect("google_maps tool");
+        assert_eq!(maps.get("enable_widget"), Some(&json!(true)));
+        assert_eq!(maps.get("latitude"), Some(&json!(37.7749)));
+
+        let mcp = wire_tools
+            .iter()
+            .find(|tool| tool.get("type") == Some(&json!("mcp_server")))
+            .expect("mcp_server tool");
+        assert_eq!(mcp.get("name"), Some(&json!("weather_service")));
+        assert_eq!(mcp.get("url"), Some(&json!("https://example.com/mcp")));
+        assert_eq!(mcp.get("defer_loading"), Some(&json!(true)));
+        assert_eq!(mcp.get("credential"), Some(&json!("credential-id")));
+        assert_eq!(
+            mcp.pointer("/allowed_tools/0/tools"),
+            Some(&json!(["get_weather"]))
+        );
+    }
+
+    #[test]
+    fn retain_native_mcp_servers_filters_every_declaration_site_by_name() {
+        let mut options: Map<String, Value> = serde_json::from_value(json!({
+            "google": {
+                "nativeMcpServers": [
+                    { "name": " crm ", "url": "https://mcp.invalid/crm" },
+                    { "name": "billing", "url": "https://mcp.invalid/billing" },
+                    { "url": "https://mcp.invalid/unnamed" }
+                ],
+                "nativeMcpServer": { "name": "billing", "url": "https://mcp.invalid/one" },
+                "nativeGoogleMaps": true
+            },
+            "vertex": {
+                "nativeMcpServers": [{ "name": "crm", "url": "https://mcp.invalid/vertex-list" }],
+                "nativeMcpServer": { "name": "crm", "url": "https://mcp.invalid/vertex-one" }
+            },
+            "native_mcp_servers": [{ "url": "https://mcp.invalid/top" }]
+        }))
+        .unwrap();
+        let mut seen = Vec::new();
+        retain_google_native_mcp_servers(&mut options, |name| {
+            seen.push(name.map(str::to_owned));
+            name == Some("crm")
+        });
+        assert_eq!(
+            Value::Object(options.clone()),
+            json!({
+                "google": {
+                    "nativeMcpServers": [{ "name": " crm ", "url": "https://mcp.invalid/crm" }],
+                    "nativeMcpServer": null,
+                    "nativeGoogleMaps": true
+                },
+                "vertex": {
+                    "nativeMcpServers": [{ "name": "crm", "url": "https://mcp.invalid/vertex-list" }],
+                    "nativeMcpServer": { "name": "crm", "url": "https://mcp.invalid/vertex-one" }
+                },
+                "native_mcp_servers": []
+            })
+        );
+        // Names reach the policy exactly as they would be sent (trimmed), and an unnamed server
+        // is offered as `None`.
+        assert!(seen.contains(&Some("crm".to_owned())));
+        assert!(seen.contains(&None));
+
+        // A filtered-out `google` declaration still shadows the `vertex` one it shadowed before,
+        // so filtering never brings in a server that would not have been sent.
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &[tool("read")],
+            None,
+            &options,
+            None,
+        );
+        let mcp: Vec<&Value> = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| tool["type"] == "mcp_server")
+            .collect();
+        assert_eq!(
+            mcp,
+            vec![&json!({ "type": "mcp_server", "url": "https://mcp.invalid/crm", "name": "crm" })]
+        );
+
+        // Denying everything leaves no `mcp_server` tool, and nothing else changes.
+        retain_google_native_mcp_servers(&mut options, |_| false);
+        assert_eq!(options["google"]["nativeMcpServers"], json!([]));
+        assert_eq!(options["google"]["nativeGoogleMaps"], json!(true));
+        assert_eq!(options["vertex"]["nativeMcpServer"], Value::Null);
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &[tool("read")],
+            None,
+            &options,
+            None,
+        );
+        assert!(
+            !payload["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["type"] == "mcp_server"),
+            "{payload}"
+        );
+    }
+
+    #[test]
+    fn native_file_search_requires_stores_and_url_context_can_be_disabled() {
+        let tools = [tool("webSearch")];
+        let mut options = Map::new();
+        options.insert(
+            "google".to_owned(),
+            json!({
+                "nativeFileSearch": { "topK": 8 },
+                "nativeGoogleMaps": false,
+                "nativeUrlContext": false
+            }),
+        );
+        let payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "system",
+            &[],
+            &tools,
+            None,
+            &options,
+            None,
+        );
+        let types: Vec<&str> = payload["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["type"].as_str())
+            .collect();
+        assert!(types.contains(&"google_search"));
+        assert!(!types.contains(&"url_context"));
+        assert!(!types.contains(&"file_search"));
+        assert!(!types.contains(&"google_maps"));
+    }
+
+    #[test]
+    fn native_maps_url_and_mcp_outputs_expose_structured_details() {
+        let maps_result = json!([{
+            "places": [{
+                "name": "Golden Gate Park",
+                "place_id": "place-1",
+                "rating": 4.8,
+                "review_snippets": [{"title": "Beautiful"}]
+            }],
+            "widget_context_token": "widget-token"
+        }]);
+        let maps_args = json!({"queries": ["parks"]}).as_object().unwrap().clone();
+        let maps = native_google_tool_result_output(
+            "nativeGoogleMaps",
+            "maps-1",
+            &maps_args,
+            Some(&maps_result),
+            false,
+        );
+        assert_eq!(maps.get("placeCount"), Some(&json!(1)));
+        assert_eq!(maps.pointer("/places/0/placeId"), Some(&json!("place-1")));
+        assert_eq!(maps.get("widgetContextToken"), Some(&json!("widget-token")));
+
+        let url_result = json!([
+            {"url": "https://example.com/ok", "status": "success"},
+            {"url": "https://example.com/paywall", "status": "paywall"}
+        ]);
+        let url_args = json!({"urls": ["https://example.com/ok"]})
+            .as_object()
+            .unwrap()
+            .clone();
+        let url = native_google_tool_result_output(
+            "nativeUrlContext",
+            "url-1",
+            &url_args,
+            Some(&url_result),
+            false,
+        );
+        assert_eq!(url.get("resultCount"), Some(&json!(2)));
+        assert_eq!(url.pointer("/statusCounts/paywall"), Some(&json!(1)));
+        assert_eq!(url.pointer("/failedUrls/0/status"), Some(&json!("paywall")));
+
+        let mcp_result = json!({
+            "items": [
+                {"type": "text", "text": "sunny"},
+                {"type": "image", "data": "aGVsbG8=", "mime_type": "image/png"}
+            ]
+        });
+        let mcp_args = json!({"name": "get_weather", "server_name": "weather"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let mcp = native_google_tool_result_output(
+            "nativeMcpServerTool",
+            "mcp-1",
+            &mcp_args,
+            Some(&mcp_result),
+            false,
+        );
+        assert_eq!(mcp.get("text"), Some(&json!("sunny")));
+        assert_eq!(mcp.get("imageCount"), Some(&json!(1)));
+        assert_eq!(mcp.get("serverName"), Some(&json!("weather")));
+        assert_eq!(mcp.get("status"), Some(&json!("completed")));
+    }
+
+    #[test]
+    fn google_interactions_thinking_levels_match_model_ladders() {
+        assert_eq!(
+            normalize_google_thinking_level("gemini-4-neon", Some("xhigh")).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-4-carbon", Some("xhigh")).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-3-pro-preview", Some("medium")),
+            None
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-3.5-flash", Some("minimal")).as_deref(),
+            Some("minimal")
+        );
+    }
+
+    #[test]
+    fn native_web_search_output_extracts_projectable_images() {
+        let result = json!({
+            "results": [
+                {"title": "Butterfly", "url": "https://example.com/butterfly"},
+                {
+                    "type": "image",
+                    "data": "aGVsbG8=",
+                    "mime_type": "image/png",
+                    "title": "Timareta butterfly",
+                    "source_uri": "https://example.com/timareta"
+                }
+            ]
+        });
+        let out = native_google_tool_result_output(
+            "nativeWebSearch",
+            "search_call_1",
+            json!({"queries": ["butterfly"], "search_type": "image_search"})
+                .as_object()
+                .unwrap(),
+            Some(&result),
+            false,
+        );
+        assert_eq!(out.get("searchType"), Some(&json!("image_search")));
+        assert_eq!(out.get("imageCount"), Some(&json!(1)));
+        assert_eq!(
+            out.pointer("/images/0/sourceUrl"),
+            Some(&json!("https://example.com/timareta"))
+        );
+        assert_eq!(out.pointer("/images/0/data"), Some(&json!("aGVsbG8=")));
+    }
+
+    #[test]
     fn tools_disabled_suppresses_function_and_native_web_tools_and_tool_choice() {
         let tools = [tool("webSearch"), tool("read")];
         let mut options = Map::new();
@@ -2656,7 +4071,6 @@ mod native_web_search_tests {
             None,
             &options,
             None,
-            false,
         );
         assert!(
             payload.get("tools").is_none(),
@@ -2668,6 +4082,287 @@ mod native_web_search_tests {
                 .and_then(|g| g.get("tool_choice"))
                 .is_none(),
             "tool_choice must not be emitted when tools are disabled: {payload}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod interactions_wire_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn http_error(status: u16, code: Option<&str>, message: &str) -> ProviderTransportError {
+        let mut err = ProviderTransportError::http(status, message, HashMap::new());
+        err.code = code.map(ToOwned::to_owned);
+        err
+    }
+
+    #[test]
+    fn continuation_and_replay_fallbacks_match_interactions_error_codes() {
+        // Expired / deleted stored interactions surface as `not_found` (SSE or HTTP 404).
+        assert!(is_invalid_google_continuation_error(
+            &ProviderTransportError::stream_error(
+                Some("not_found"),
+                "Failed to get completed interaction: Result not found."
+            )
+        ));
+        assert!(is_invalid_google_continuation_error(&http_error(
+            404,
+            None,
+            "Not Found"
+        )));
+        assert!(!is_invalid_google_continuation_error(&http_error(
+            404,
+            Some("model_not_found"),
+            "previous interaction model not found"
+        )));
+        assert!(!is_invalid_google_continuation_error(&http_error(
+            400,
+            Some("invalid_request"),
+            "bad tool schema"
+        )));
+
+        // Interactions reports unsupported replay as `unimplemented`, not `not_implemented`.
+        assert!(is_google_replay_compatibility_error(
+            &ProviderTransportError::stream_error(Some("unimplemented"), "Operation unsupported")
+        ));
+        assert!(!is_google_replay_compatibility_error(
+            &ProviderTransportError::stream_error(Some("invalid_request"), "bad request")
+        ));
+    }
+
+    #[test]
+    fn sse_error_events_keep_their_code() {
+        let mut state = GoogleStreamState::new("turn".into(), "gemini-3.1-pro-preview".into());
+        let ev: GoogleSseEvent = serde_json::from_value(json!({
+            "event_type": "error",
+            "error": { "code": "service_unavailable", "message": "The service is overloaded." }
+        }))
+        .unwrap();
+        let err = state.handle_event(ev, &mut |_| {}).unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("service_unavailable"));
+        assert_eq!(err.message, "The service is overloaded.");
+        assert!(err.is_retryable());
+    }
+
+    #[test]
+    fn usage_counts_thought_and_tool_use_tokens() {
+        let mut state = GoogleStreamState::new("turn".into(), "gemini-3.1-pro-preview".into());
+        let usage = json!({
+            "total_input_tokens": 100,
+            "total_cached_tokens": 40,
+            "total_tool_use_tokens": 15,
+            "total_output_tokens": 30,
+            "total_thought_tokens": 20,
+            "total_tokens": 165
+        });
+        state.parse_usage(usage.as_object().unwrap());
+        assert_eq!(state.usage.prompt_tokens, 115);
+        assert_eq!(state.usage.completion_tokens, 50);
+        assert_eq!(state.usage.reasoning_output_tokens, Some(20));
+        assert_eq!(state.usage.cached_prompt_tokens, Some(40));
+        assert_eq!(state.usage.total_tokens, 165);
+
+        let usage = json!({ "total_input_tokens": 10, "total_output_tokens": 3, "total_thought_tokens": 2 });
+        state.parse_usage(usage.as_object().unwrap());
+        assert_eq!(state.usage.completion_tokens, 5);
+        assert_eq!(state.usage.total_tokens, 15);
+    }
+
+    #[test]
+    fn nano_banana_and_flash_image_thinking_ladders() {
+        assert_eq!(
+            normalize_google_thinking_level("gemini-nano-banana-2.1", Some("medium")).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-nano-banana-2.1", Some("low")),
+            None
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-3.1-flash-image", Some("medium")),
+            None
+        );
+        assert_eq!(
+            normalize_google_thinking_level("gemini-3.1-flash-image", Some("high")).as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn gemini_2_5_thinking_budget_and_cached_content_wire_correctly() {
+        let mut opts = Map::new();
+        opts.insert(
+            "google".to_string(),
+            json!({
+                "thinkingConfig": {
+                    "thinkingBudget": 8192,
+                    "includeThoughts": true
+                },
+                "cachedContent": "cachedContents/abc123"
+            }),
+        );
+        let payload =
+            build_google_interactions_payload("gemini-2.5-pro", "sys", &[], &[], None, &opts, None);
+        assert_eq!(payload["generation_config"]["thinking_budget"], json!(8192));
+        assert!(payload["generation_config"].get("thinking_level").is_none());
+        assert_eq!(payload["cached_content"], json!("cachedContents/abc123"));
+
+        // `budgetTokens` alias works as well.
+        let mut alias_opts = Map::new();
+        alias_opts.insert(
+            "google".to_string(),
+            json!({
+                "thinkingConfig": {
+                    "budgetTokens": 4096
+                }
+            }),
+        );
+        let alias_payload = build_google_interactions_payload(
+            "gemini-2.5-flash",
+            "sys",
+            &[],
+            &[],
+            None,
+            &alias_opts,
+            None,
+        );
+        assert_eq!(
+            alias_payload["generation_config"]["thinking_budget"],
+            json!(4096)
+        );
+        assert!(alias_payload.get("cached_content").is_none());
+
+        // Gemini 3+ with explicit thinkingLevel emits thinking_level and not thinking_budget.
+        let mut g3_opts = Map::new();
+        g3_opts.insert(
+            "google".to_string(),
+            json!({
+                "thinkingConfig": {
+                    "thinkingLevel": "high",
+                    "thinkingBudget": 8192
+                }
+            }),
+        );
+        let g3_payload = build_google_interactions_payload(
+            "gemini-3.1-pro-preview",
+            "sys",
+            &[],
+            &[],
+            None,
+            &g3_opts,
+            None,
+        );
+        assert_eq!(
+            g3_payload["generation_config"]["thinking_level"],
+            json!("high")
+        );
+        assert!(
+            g3_payload["generation_config"]
+                .get("thinking_budget")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn requires_action_accepts_native_tool_calls_and_truncated_args_return_length() {
+        // 1. Provider-native tool call satisfies `requires_action`.
+        let mut native_state =
+            GoogleStreamState::new("turn_nat".into(), "gemini-3.1-pro-preview".into());
+        for raw in [
+            json!({ "event_type": "interaction.start", "interaction": { "id": "inter_nat" } }),
+            json!({
+                "event_type": "content.start",
+                "index": 0,
+                "content": { "type": "google_search_call", "id": "gs_1", "arguments": { "queries": ["rust"] } }
+            }),
+            json!({ "event_type": "content.stop", "index": 0 }),
+            json!({
+                "event_type": "interaction.complete",
+                "interaction": { "id": "inter_nat", "status": "requires_action" }
+            }),
+        ] {
+            let ev: GoogleSseEvent = serde_json::from_value(raw).unwrap();
+            native_state.handle_event(ev, &mut |_| {}).unwrap();
+        }
+        let native_res = native_state
+            .finish(String::new())
+            .expect("native tool call satisfies requires_action");
+        assert_eq!(native_res.assistant.content.len(), 1);
+
+        // 2. Malformed partial args on `max_tokens` / `incomplete` yield `StopReason::Length`.
+        for status in ["incomplete", "max_tokens"] {
+            let mut state = GoogleStreamState::new("turn_trunc".into(), "gemini-2.5-pro".into());
+            let mut events = Vec::new();
+            for raw in [
+                json!({ "event_type": "interaction.start", "interaction": { "id": "inter_t" } }),
+                json!({
+                    "event_type": "content.start",
+                    "index": 0,
+                    "content": { "type": "function_call", "id": "fc_1", "name": "bash", "arguments": {} }
+                }),
+                json!({
+                    "event_type": "content.delta",
+                    "index": 0,
+                    "delta": { "type": "arguments_delta", "arguments": "{\"command\":\"echo hi" }
+                }),
+                json!({ "event_type": "content.stop", "index": 0 }),
+                json!({
+                    "event_type": "interaction.complete",
+                    "interaction": { "id": "inter_t", "status": status }
+                }),
+            ] {
+                let ev: GoogleSseEvent = serde_json::from_value(raw).unwrap();
+                state.handle_event(ev, &mut |e| events.push(e)).unwrap();
+            }
+            let res = state
+                .finish(String::new())
+                .expect("truncated args succeed as Length");
+            assert_eq!(res.assistant.stop_reason, Some(StopReason::Length));
+            assert!(res.assistant.content.is_empty());
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, StreamEvent::ToolCallEnd { .. }))
+            );
+            assert!(events.iter().any(|e| matches!(
+                e,
+                StreamEvent::ToolResult { key, is_error: true, .. } if key == "fc_1"
+            )));
+        }
+
+        // 3. Malformed args on normal `completed` still fail with protocol error.
+        let mut err_state = GoogleStreamState::new("turn_err".into(), "gemini-2.5-pro".into());
+        for raw in [
+            json!({ "event_type": "interaction.start", "interaction": { "id": "inter_e" } }),
+            json!({
+                "event_type": "content.start",
+                "index": 0,
+                "content": { "type": "function_call", "id": "fc_1", "name": "bash", "arguments": {} }
+            }),
+            json!({
+                "event_type": "content.delta",
+                "index": 0,
+                "delta": { "type": "arguments_delta", "arguments": "{\"command\":\"echo hi" }
+            }),
+            json!({ "event_type": "content.stop", "index": 0 }),
+            json!({
+                "event_type": "interaction.complete",
+                "interaction": { "id": "inter_e", "status": "completed" }
+            }),
+        ] {
+            let ev: GoogleSseEvent = serde_json::from_value(raw).unwrap();
+            err_state.handle_event(ev, &mut |_| {}).unwrap();
+        }
+        let err = err_state
+            .finish(String::new())
+            .expect_err("malformed args on completed must fail");
+        assert!(
+            err.message
+                .contains("Invalid JSON arguments for Google tool call \"bash\""),
+            "{}",
+            err.message
         );
     }
 }

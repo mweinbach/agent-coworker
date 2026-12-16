@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cowork_inference::ProviderTransportError;
+use cowork_inference::{MediaKind, MediaSource, ProviderTransportError, ToolResultPart};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -17,13 +17,49 @@ use tokio_util::sync::CancellationToken;
 use crate::codex_app_server::installer::CodexRuntimeInstallOptions;
 use crate::codex_app_server::isolation::{build_codex_spawn_env, resolve_codex_home};
 use crate::codex_app_server::policy::from_codex_mcp_tool_name;
+use crate::managed_runtime::{format_stderr_tail, kill_managed_process_tree, push_stderr_tail};
 
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 30_000;
+/// How long `close` waits for the app-server to exit on stdin EOF before signalling its tree.
+const CLOSE_EOF_GRACE: Duration = Duration::from_millis(1_000);
+/// How long an unexpected stdout close waits for the stderr drain to catch the last lines.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub struct DynamicToolCallOutput {
-    pub text: String,
+    pub parts: Vec<ToolResultPart>,
     pub is_error: bool,
+}
+
+impl DynamicToolCallOutput {
+    pub fn text(text: impl Into<String>, is_error: bool) -> Self {
+        Self {
+            parts: vec![ToolResultPart::Text { text: text.into() }],
+            is_error,
+        }
+    }
+
+    /// Native runtimes support text and inline images. Never turn a file/URL reference
+    /// into an instruction for the host to open a local file or fetch a URL.
+    pub(crate) fn into_content_items(
+        self,
+        text_item: impl Fn(String) -> Value,
+        image_item: impl Fn(String, String) -> Value,
+    ) -> Vec<Value> {
+        self.parts
+            .into_iter()
+            .map(|part| match part {
+                ToolResultPart::Text { text } => text_item(text),
+                ToolResultPart::Media {
+                    kind: MediaKind::Image,
+                    source: MediaSource::Base64 { mime_type, data },
+                } => image_item(mime_type, data),
+                ToolResultPart::Media { kind, .. } => {
+                    text_item(format!("[Unsupported {} tool result]", kind.as_wire_str()))
+                }
+            })
+            .collect()
+    }
 }
 
 /// What a dynamic tool bridge knows about the Cowork tool context that must also bound Codex's
@@ -76,6 +112,7 @@ pub struct CodexNotification {
     pub params: Value,
 }
 
+type RpcReceiver = oneshot::Receiver<Result<Value, ProviderTransportError>>;
 type PendingRpcMap = HashMap<String, oneshot::Sender<Result<Value, ProviderTransportError>>>;
 
 /// A `turn/steer` input the app-server accepted for a live turn.
@@ -102,6 +139,8 @@ pub struct CodexAppServerClient {
     /// therefore before the `turn/completed` that ends the steered turn is dispatched.
     pending_steers: Arc<Mutex<HashMap<String, AcceptedNativeSteer>>>,
     accepted_steers: Arc<Mutex<Vec<AcceptedNativeSteer>>>,
+    /// The last few stderr lines, for diagnosing an unexpected exit.
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl CodexAppServerClient {
@@ -113,7 +152,50 @@ impl CodexAppServerClient {
         env: &HashMap<String, String>,
         tool_handler: Option<Arc<dyn DynamicToolHandler>>,
     ) -> Result<Arc<Self>, ProviderTransportError> {
-        let spawn_env = build_codex_spawn_env(cowork_home, env);
+        Self::spawn_stdio_with_authorized_tools(
+            command,
+            args,
+            cwd,
+            cowork_home,
+            env,
+            tool_handler,
+            None,
+        )
+        .await
+    }
+
+    pub async fn spawn_stdio_with_authorized_tools(
+        command: &str,
+        args: &[String],
+        cwd: &Path,
+        cowork_home: &Path,
+        env: &HashMap<String, String>,
+        tool_handler: Option<Arc<dyn DynamicToolHandler>>,
+        authorized_tool_names: Option<Vec<String>>,
+    ) -> Result<Arc<Self>, ProviderTransportError> {
+        Self::spawn_with_env(
+            command,
+            args,
+            cwd,
+            build_codex_spawn_env(cowork_home, env),
+            tool_handler,
+            authorized_tool_names,
+        )
+        .await
+    }
+
+    // Login, logout and pooled account management always use the isolated spawn path above.
+    pub(crate) async fn spawn_with_env(
+        command: &str,
+        args: &[String],
+        cwd: &Path,
+        spawn_env: HashMap<String, String>,
+        tool_handler: Option<Arc<dyn DynamicToolHandler>>,
+        authorized_tool_names: Option<Vec<String>>,
+    ) -> Result<Arc<Self>, ProviderTransportError> {
+        let authorized_tool_names = Arc::new(authorized_tool_names);
+        let spawn_env =
+            crate::managed_runtime::spawn_env_without_code_paths_inside(&spawn_env, cwd);
 
         let mut cmd = Command::new(command);
         cmd.args(args)
@@ -148,17 +230,35 @@ impl CodexAppServerClient {
         })?;
         let child_stderr = child.stderr.take();
 
-        // Drain stderr asynchronously so child never blocks on pipe backpressure
-        if let Some(stderr) = child_stderr {
+        // Drain stderr asynchronously so child never blocks on pipe backpressure, keeping a
+        // bounded tail for diagnosing an unexpected exit.
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+        let stderr_task = child_stderr.map(|stderr| {
+            let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(_)) = reader.next_line().await {}
-            });
-        }
+                while let Ok(Some(line)) = reader.next_line().await {
+                    push_stderr_tail(&mut tail.lock(), line);
+                }
+            })
+        });
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let shutdown = CancellationToken::new();
 
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let shutdown_writer = shutdown.clone();
         tokio::spawn(async move {
-            while let Some(mut line) = stdin_rx.recv().await {
+            // Exiting on shutdown drops stdin, so the app-server sees EOF and can exit cleanly.
+            loop {
+                let mut line = tokio::select! {
+                    biased;
+                    () = shutdown_writer.cancelled() => break,
+                    next = stdin_rx.recv() => match next {
+                        Some(line) => line,
+                        None => break,
+                    },
+                };
                 if !line.ends_with('\n') {
                     line.push('\n');
                 }
@@ -172,8 +272,6 @@ impl CodexAppServerClient {
         let pending: Arc<Mutex<PendingRpcMap>> = Arc::new(Mutex::new(HashMap::new()));
         let subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<CodexNotification>>>> =
             Arc::new(Mutex::new(Vec::new()));
-        let closed = Arc::new(AtomicBool::new(false));
-        let shutdown = CancellationToken::new();
 
         let client = Arc::new(Self {
             stdin_tx: stdin_tx.clone(),
@@ -185,6 +283,7 @@ impl CodexAppServerClient {
             shutdown: shutdown.clone(),
             pending_steers: Arc::new(Mutex::new(HashMap::new())),
             accepted_steers: Arc::new(Mutex::new(Vec::new())),
+            stderr_tail: Arc::clone(&stderr_tail),
         });
 
         // Reader loop for newline-delimited JSON-RPC-lite messages from codex app-server
@@ -230,6 +329,7 @@ impl CodexAppServerClient {
                         let params = obj.get("params").cloned().unwrap_or(Value::Null);
                         let tx_reply = tx_for_server_reqs.clone();
                         let handler = tool_handler.clone();
+                        let authorized = Arc::clone(&authorized_tool_names);
                         let shutdown_req = shutdown_reader.clone();
                         tokio::spawn(async move {
                             // Closing the client aborts the handler (e.g. a dynamic tool call or
@@ -237,7 +337,12 @@ impl CodexAppServerClient {
                             let response = tokio::select! {
                                 biased;
                                 () = shutdown_req.cancelled() => return,
-                                res = handle_server_initiated_request(&method, &params, handler) => res,
+                                res = handle_server_initiated_request(
+                                    &method,
+                                    &params,
+                                    handler,
+                                    authorized.as_deref(),
+                                ) => res,
                             };
                             let reply = match response {
                                 Ok(res) => json!({ "id": req_id, "result": res }),
@@ -261,12 +366,7 @@ impl CodexAppServerClient {
                         let sender = pending_reader.lock().remove(&id_key);
                         if let Some(tx) = sender {
                             if let Some(err_obj) = obj.get("error") {
-                                let err_msg = err_obj
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Codex JSON-RPC error")
-                                    .to_string();
-                                let _ = tx.send(Err(ProviderTransportError::protocol(err_msg)));
+                                let _ = tx.send(Err(format_codex_rpc_error(err_obj)));
                             } else {
                                 let result = obj.get("result").cloned().unwrap_or(Value::Null);
                                 let _ = tx.send(Ok(result));
@@ -284,16 +384,28 @@ impl CodexAppServerClient {
                 }
             }
 
+            let unexpected = !shutdown_reader.is_cancelled();
             closed_reader.store(true, Ordering::SeqCst);
             pending_steers_reader.lock().clear();
+            let mut message = "Codex app-server closed stdio stream unexpectedly.".to_owned();
+            if unexpected {
+                // Always let the stderr drain catch the dying process's last lines before waking
+                // notification subscribers or failing pending RPCs, so `stderr_tail()` captures
+                // crash diagnostics even when no RPC is currently pending.
+                if let Some(task) = stderr_task {
+                    let _ = tokio::time::timeout(STDERR_DRAIN_GRACE, task).await;
+                }
+                if let Some(tail) = format_stderr_tail(&stderr_tail.lock()) {
+                    message.push_str(" stderr: ");
+                    message.push_str(&tail);
+                }
+            }
             // Drop every notification sender so subscribers observe the closed stream instead of
             // waiting for a `turn/completed` that a dead app-server can never send.
             subs_reader.lock().clear();
             let mut remaining = pending_reader.lock();
             for (_, tx) in remaining.drain() {
-                let _ = tx.send(Err(ProviderTransportError::protocol(
-                    "Codex app-server closed stdio stream unexpectedly.",
-                )));
+                let _ = tx.send(Err(ProviderTransportError::protocol(message.clone())));
             }
         });
 
@@ -364,13 +476,42 @@ impl CodexAppServerClient {
             .await
     }
 
-    async fn request_tracking_steer(
+    fn request_tracking_steer<'a>(
         &self,
-        method: &str,
+        method: &'a str,
         params: Option<Value>,
         timeout: Duration,
         steer: Option<AcceptedNativeSteer>,
-    ) -> Result<Value, ProviderTransportError> {
+    ) -> impl Future<Output = Result<Value, ProviderTransportError>> + use<'a> {
+        // Enqueue synchronously so admission order also determines stdio order. Only
+        // waiting for the reply runs concurrently with other requests.
+        let request = self.send_request(method, params, steer);
+        let pending = Arc::clone(&self.pending);
+        let pending_steers = Arc::clone(&self.pending_steers);
+        async move {
+            let (id_key, rx) = request?;
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(ProviderTransportError::protocol(format!(
+                    "Codex app-server dropped response channel for {method}"
+                ))),
+                Err(_) => {
+                    pending.lock().remove(&id_key);
+                    pending_steers.lock().remove(&id_key);
+                    Err(ProviderTransportError::timeout(format!(
+                        "Codex app-server request {method} timed out"
+                    )))
+                }
+            }
+        }
+    }
+
+    fn send_request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        steer: Option<AcceptedNativeSteer>,
+    ) -> Result<(String, RpcReceiver), ProviderTransportError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(ProviderTransportError::protocol(
                 "Codex app-server client is closed.",
@@ -400,25 +541,14 @@ impl CodexAppServerClient {
             ));
         }
 
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(ProviderTransportError::protocol(format!(
-                "Codex app-server dropped response channel for {method}"
-            ))),
-            Err(_) => {
-                self.pending.lock().remove(&id_key);
-                self.pending_steers.lock().remove(&id_key);
-                Err(ProviderTransportError::timeout(format!(
-                    "Codex app-server request {method} timed out"
-                )))
-            }
-        }
+        Ok((id_key, rx))
     }
 
-    pub async fn steer_turn(
+    /// Queue the frame immediately and return a future for the app-server's acknowledgement.
+    pub fn steer_turn(
         &self,
         params: CodexTurnSteerParams,
-    ) -> Result<Value, ProviderTransportError> {
+    ) -> impl Future<Output = Result<Value, ProviderTransportError>> + use<> {
         let input = if params.input.is_empty() {
             vec![json!({
                 "type": "text",
@@ -444,7 +574,6 @@ impl CodexAppServerClient {
                 input,
             }),
         )
-        .await
     }
 
     /// Removes and returns (in send order) the `turn/steer` inputs the app-server accepted for
@@ -480,26 +609,44 @@ impl CodexAppServerClient {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Hard-closes the app-server: aborts in-flight server-initiated request handlers and kills
-    /// the whole process tree (its process group on Unix, `taskkill /T /F` on Windows).
+    /// The last few app-server stderr lines, if any were written.
+    pub fn stderr_tail(&self) -> Option<String> {
+        format_stderr_tail(&self.stderr_tail.lock())
+    }
+
+    /// Closes the app-server: aborts in-flight server-initiated request handlers and drops its
+    /// stdin so it can exit (and persist thread state) on EOF, then, after a short grace,
+    /// terminates the whole process tree (`TERM` then `KILL` to its process group on Unix,
+    /// `taskkill /T /F` on Windows).
     pub async fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.pending_steers.lock().clear();
+        self.accepted_steers.lock().clear();
+        // Also stops the stdin writer task, which drops the child's stdin.
         self.shutdown.cancel();
         if let Some(mut child) = self.child.lock().await.take() {
-            // Kill the tree while the root is still unreaped, so its pid/pgid cannot be reused.
-            if let Some(pid) = child.id() {
-                kill_process_tree(pid).await;
+            let pid = child.id();
+            if tokio::time::timeout(CLOSE_EOF_GRACE, child.wait())
+                .await
+                .is_ok()
+            {
+                // The root exited on EOF; still take down anything left in its process group
+                // (sandboxed shells, MCP servers) so no grandchild is orphaned.
+                if let Some(pid) = pid {
+                    kill_process_tree(pid).await;
+                }
+            } else {
+                kill_managed_process_tree(child).await;
             }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
         }
     }
 }
 
 impl Drop for CodexAppServerClient {
     fn drop(&mut self) {
+        self.pending_steers.lock().clear();
+        self.accepted_steers.lock().clear();
         self.shutdown.cancel();
-        // `kill_on_drop` only reaches the root process; take the rest of the tree with it.
         if let Some(child) = self.child.get_mut().as_mut()
             && let Some(pid) = child.id()
         {
@@ -643,9 +790,8 @@ impl CodexAppServerPool {
                 .collect();
             keys.into_iter().filter_map(|k| map.remove(&k)).collect()
         };
-        for client in to_close {
-            client.close().await;
-        }
+        // Each close may wait out a short EOF grace; close them concurrently.
+        futures_util::future::join_all(to_close.iter().map(|client| client.close())).await;
     }
 
     pub async fn close_all(&self) {
@@ -653,10 +799,37 @@ impl CodexAppServerPool {
             let mut map = self.entries.lock().await;
             map.drain().map(|(_, c)| c).collect()
         };
-        for client in to_close {
-            client.close().await;
-        }
+        // Each close may wait out a short EOF grace; close them concurrently.
+        futures_util::future::join_all(to_close.iter().map(|client| client.close())).await;
     }
+}
+
+fn format_codex_rpc_error(err_obj: &Value) -> ProviderTransportError {
+    let base_msg = err_obj
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Codex JSON-RPC error");
+    let rpc_code = err_obj.get("code").map(|c| match c.as_str() {
+        Some(s) => s.to_owned(),
+        None => c.to_string(),
+    });
+    let data_type = err_obj
+        .get("data")
+        .and_then(|d| d.get("type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let full_msg = match (rpc_code.as_deref(), data_type) {
+        (Some(code), Some(dtype)) => format!("{base_msg} (code={code}, type={dtype})"),
+        (Some(code), None) => format!("{base_msg} (code={code})"),
+        (None, Some(dtype)) => format!("{base_msg} (type={dtype})"),
+        (None, None) => base_msg.to_owned(),
+    };
+
+    let mut err = ProviderTransportError::protocol(full_msg);
+    err.code = data_type.map(ToOwned::to_owned).or(rpc_code);
+    err
 }
 
 fn id_value_to_key(val: &Value) -> String {
@@ -667,10 +840,23 @@ fn id_value_to_key(val: &Value) -> String {
     }
 }
 
+fn authorized_allows_any(authorized_tool_names: Option<&[String]>, names: &[&str]) -> bool {
+    let Some(allowlist) = authorized_tool_names else {
+        return true;
+    };
+    allowlist.iter().any(|allowed| {
+        let trimmed = allowed.trim();
+        names
+            .iter()
+            .any(|candidate| trimmed.eq_ignore_ascii_case(candidate))
+    })
+}
+
 async fn handle_server_initiated_request(
     method: &str,
     params: &Value,
     tool_handler: Option<Arc<dyn DynamicToolHandler>>,
+    authorized_tool_names: Option<&[String]>,
 ) -> Result<Value, String> {
     match method {
         "item/tool/call" => {
@@ -686,6 +872,21 @@ async fn handle_server_initiated_request(
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             let canonical_name = from_codex_mcp_tool_name(raw_tool_name);
+            // Defense in depth: enforce `authorized_tool_names` inbound on `item/tool/call`
+            // so a runtime subprocess cannot invoke unadvertised tools on a broader handler.
+            if let Some(allowlist) = authorized_tool_names
+                && !allowlist
+                    .iter()
+                    .any(|allowed| allowed.trim().eq_ignore_ascii_case(&canonical_name))
+            {
+                return Ok(json!({
+                    "contentItems": [{
+                        "type": "inputText",
+                        "text": format!("Tool '{canonical_name}' is not authorized for this turn.")
+                    }],
+                    "success": false
+                }));
+            }
             let args = params
                 .get("arguments")
                 .and_then(Value::as_object)
@@ -693,25 +894,41 @@ async fn handle_server_initiated_request(
                 .unwrap_or_default();
 
             let out = handler.call_tool(&canonical_name, args).await;
+            let success = !out.is_error;
+            let content_items = out.into_content_items(
+                |text| json!({ "type": "inputText", "text": text }),
+                |mime, data| json!({ "type": "inputImage", "imageUrl": format!("data:{mime};base64,{data}") }),
+            );
             Ok(json!({
-                "contentItems": [
-                    {
-                        "type": "inputText",
-                        "text": out.text
-                    }
-                ],
-                "success": !out.is_error
+                "contentItems": content_items,
+                "success": success
             }))
         }
-        "item/commandExecution/requestApproval"
-        | "item/fileChange/requestApproval"
-        | "execCommandApproval"
-        | "applyPatchApproval" => {
-            let approved = match tool_handler {
-                Some(h) => h.request_approval(method, params).await,
-                None => false,
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let approved = if !authorized_allows_any(authorized_tool_names, &["bash", "shell"]) {
+                false
+            } else {
+                match tool_handler {
+                    Some(h) => h.request_approval(method, params).await,
+                    None => false,
+                }
             };
             Ok(json!({ "decision": if approved { "accept" } else { "decline" } }))
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            let approved = if !authorized_allows_any(authorized_tool_names, &["write", "edit"]) {
+                false
+            } else {
+                match tool_handler {
+                    Some(h) => h.request_approval(method, params).await,
+                    None => false,
+                }
+            };
+            Ok(json!({ "decision": if approved { "accept" } else { "decline" } }))
+        }
+        "item/permissions/requestApproval" => {
+            tracing::info!("[codex-app-server] Declined permissions approval request fail-closed.");
+            Ok(json!({ "permissions": {} }))
         }
         // TS `handleServerRequest`: MCP elicitations are unsupported and always declined; they
         // carry no `questions`, so they must never reach the user-input bridge.
@@ -730,5 +947,112 @@ async fn handle_server_initiated_request(
             None => Ok(json!({ "answers": {} })),
         },
         other => Err(format!("Unsupported server request method: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_codex_rpc_error_preserves_code_and_data_type() {
+        let err = format_codex_rpc_error(&json!({
+            "code": -32600,
+            "message": "no rollout found for thread thr-123",
+            "data": { "type": "thread_not_found" }
+        }));
+        assert!(err.message.contains("no rollout found for thread thr-123"));
+        assert!(err.message.contains("code=-32600"));
+        assert!(err.message.contains("type=thread_not_found"));
+        assert_eq!(err.code.as_deref(), Some("thread_not_found"));
+
+        let err_code_only = format_codex_rpc_error(&json!({
+            "code": -32601,
+            "message": "Method not found"
+        }));
+        assert_eq!(err_code_only.message, "Method not found (code=-32601)");
+        assert_eq!(err_code_only.code.as_deref(), Some("-32601"));
+    }
+
+    #[tokio::test]
+    async fn permissions_request_approval_answers_fail_closed() {
+        let res = handle_server_initiated_request(
+            "item/permissions/requestApproval",
+            &json!({ "permissions": { "fileSystem": { "write": ["/etc"] } } }),
+            None,
+            None,
+        )
+        .await
+        .expect("permissions approval must return fail-closed result");
+        assert_eq!(res, json!({ "permissions": {} }));
+    }
+
+    #[tokio::test]
+    async fn inbound_tool_call_and_approvals_enforce_authorized_tool_names() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHandler(Arc<AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl DynamicToolHandler for CountingHandler {
+            async fn call_tool(
+                &self,
+                name: &str,
+                _arguments: serde_json::Map<String, Value>,
+            ) -> DynamicToolCallOutput {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                DynamicToolCallOutput::text(format!("called:{name}"), false)
+            }
+
+            async fn request_approval(&self, _method: &str, _params: &Value) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler: Arc<dyn DynamicToolHandler> = Arc::new(CountingHandler(Arc::clone(&calls)));
+        let allowlist = vec!["read".to_string()];
+
+        // Disallowed MCP tool via item/tool/call must be rejected without invoking handler.
+        let denied = handle_server_initiated_request(
+            "item/tool/call",
+            &json!({ "tool": "cowork_mcp__prod__deploy", "arguments": {} }),
+            Some(Arc::clone(&handler)),
+            Some(&allowlist),
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied["success"], json!(false));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Disallowed native shell & fileChange approvals must decline without invoking handler.
+        for method in [
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+        ] {
+            let dec = handle_server_initiated_request(
+                method,
+                &json!({}),
+                Some(Arc::clone(&handler)),
+                Some(&allowlist),
+            )
+            .await
+            .unwrap();
+            assert_eq!(dec, json!({ "decision": "decline" }));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Allowed tool succeeds.
+        let ok = handle_server_initiated_request(
+            "item/tool/call",
+            &json!({ "tool": "read", "arguments": {} }),
+            Some(handler),
+            Some(&allowlist),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["success"], json!(true));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

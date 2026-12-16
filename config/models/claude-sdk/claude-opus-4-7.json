@@ -1,0 +1,9 @@
+{
+  "id": "claude-opus-4-7",
+  "provider": "claude-sdk",
+  "displayName": "Claude Opus 4.7 (Claude SDK)",
+  "promptTemplate": "system-models/claude-opus-4-7.md",
+  "providerOptionsDefaults": {
+    "reasoningEffort": "high"
+  }
+}

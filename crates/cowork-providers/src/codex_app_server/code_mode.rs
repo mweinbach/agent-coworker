@@ -375,6 +375,24 @@ impl CodexCodeModeActivity {
         })
     }
 
+    /// `tools.exec_command` surfaces as a native `commandExecution`, not a dynamic
+    /// call. Keep the native lifecycle (including approval, output and denial) and
+    /// omit the redundant script when its result arrives.
+    pub fn observe_native_command(&mut self) {
+        // Native items don't carry a parent call id. Don't guess between
+        // concurrent scripts, or discard a script that does other work too.
+        let mut candidates = self.pending_execs.iter_mut().filter(|(_, p)| {
+            p.nested_tool_names.contains("execcommand")
+                || p.nested_tool_names.contains("shellcommand")
+        });
+        if let Some((_, pending)) = candidates.next()
+            && candidates.next().is_none()
+            && pending.nested_tool_names.len() == 1
+        {
+            pending.nested_tool_observed = true;
+        }
+    }
+
     /// Code-mode handling of a `dynamicToolCall` item notification. Returns `true` when the
     /// notification is folded into a visible script and must not surface on its own.
     pub fn intercept_dynamic_tool(&mut self, method: &str, item: &Value) -> bool {

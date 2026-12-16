@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 publish = false
-description = "JSON-RPC-lite wire protocol envelopes, 21 schema namespaces, item/* projectors, and schema codegen."
+description = "JSON-RPC-lite wire protocol envelopes, 17 schema namespaces, item/* projectors, and schema codegen."
+
+[[bin]]
+name = "cowork-protocol-manifest"
+path = "src/bin/cowork-protocol-manifest.rs"
+test = false
 
 [dependencies]
 schemars.workspace = true

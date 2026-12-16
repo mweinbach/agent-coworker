@@ -1,0 +1,16 @@
+[package]
+name = "cowork-visualization"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish = false
+description = "Bounded JavaScript and SVG renderer shared by Cowork tools and Rune."
+
+[dependencies]
+cowork-protocol.workspace = true
+rquickjs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+resvg = { version = "0.45.1", default-features = false, features = ["text"] }
+svgtypes = "0.15.3"
+ttf-noto-sans = { version = "0.1.2", features = ["bold"] }

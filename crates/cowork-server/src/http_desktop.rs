@@ -62,6 +62,20 @@ pub fn resolve_user_data_dir(homedir: &Path, env: &HashMap<String, String>) -> P
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StateFileSig {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+fn read_state_file_sig(path: &Path) -> Option<StateFileSig> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(StateFileSig {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
 /// Manages `<userDataDir>/state.json`, one-off chat workspaces, and transcript JSONL persistence when `COWORK_WEB_DESKTOP_SERVICE=1`.
 #[derive(Debug)]
 pub struct WebDesktopService {
@@ -72,8 +86,9 @@ pub struct WebDesktopService {
     state_changes: StateChangeHub,
     /// SQLite-backed transcript inbox (TS `TranscriptInbox`).
     transcript_inbox: TranscriptInbox,
+    /// Memoized normalized `state.json` keyed by `(mtime, len)`.
+    cached_state: parking_lot::Mutex<Option<(StateFileSig, Value)>>,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedWorkspaceEntry {
@@ -105,6 +120,7 @@ impl WebDesktopService {
             workspace_servers: WorkspaceServers::default(),
             state_changes: StateChangeHub::default(),
             transcript_inbox,
+            cached_state: parking_lot::Mutex::new(None),
         }
     }
 
@@ -114,6 +130,21 @@ impl WebDesktopService {
 
     pub fn state_file_path(&self) -> PathBuf {
         self.user_data_dir.join("state.json")
+    }
+
+    fn acquire_state_file_lock(&self) -> anyhow::Result<std::fs::File> {
+        ensure_private_dir_sync(&self.user_data_dir)?;
+        let lock_path = self.user_data_dir.join("state.json.lock");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let lock_file = opts.open(&lock_path)?;
+        lock_file.lock()?;
+        Ok(lock_file)
     }
 
     pub fn state_changes(&self) -> &StateChangeHub {
@@ -128,12 +159,30 @@ impl WebDesktopService {
     /// when missing or malformed), with a fallback workspace for `fallback_cwd`
     /// when no valid workspace remains.
     pub fn load_state_json(&self, fallback_cwd: &Path) -> Value {
-        let mut state = match std::fs::read_to_string(self.state_file_path()) {
-            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(parsed) => normalize_state(&parsed, &self.homedir),
-                Err(_) => default_state(),
-            },
-            Err(_) => default_state(),
+        let state_file = self.state_file_path();
+        let sig = read_state_file_sig(&state_file);
+        let mut state = if let Some(cur_sig) = sig {
+            let hit = self
+                .cached_state
+                .lock()
+                .as_ref()
+                .and_then(|(cached_sig, val)| (*cached_sig == cur_sig).then(|| val.clone()));
+            if let Some(val) = hit {
+                val
+            } else {
+                let loaded = match std::fs::read_to_string(&state_file) {
+                    Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                        Ok(parsed) => normalize_state(&parsed, &self.homedir),
+                        Err(_) => default_state(),
+                    },
+                    Err(_) => default_state(),
+                };
+                *self.cached_state.lock() = Some((cur_sig, loaded.clone()));
+                loaded
+            }
+        } else {
+            *self.cached_state.lock() = None;
+            default_state()
         };
         let has_workspaces = state
             .get("workspaces")
@@ -148,18 +197,68 @@ impl WebDesktopService {
     }
 
     /// TS `saveState(state)`: normalizes the full incoming state (it replaces,
-    /// not merges, the persisted state), writes it atomically, notifies
-    /// `state.json` listeners (`workspace/listChanged`), and returns what was
-    /// persisted.
+    /// not merges, the persisted state), writes it atomically under an exclusive
+    /// file lock, notifies `state.json` listeners (`workspace/listChanged`), and
+    /// returns what was persisted.
     pub fn save_state_json(&self, incoming: Value) -> anyhow::Result<Value> {
         let normalized = normalize_state(&incoming, &self.homedir);
-        ensure_private_dir_sync(&self.user_data_dir)?;
-        let serialized = serde_json::to_string_pretty(&normalized)?;
+        let serialized = serde_json::to_string(&normalized)?;
         let state_file = self.state_file_path();
-        write_text_file_atomic(&state_file, &serialized, Some(0o600))?;
-        self.state_changes.record_signature(&state_file);
+        {
+            // One save at a time across both threads and processes, from the write to the cache
+            // entry.
+            let mut cached = self.cached_state.lock();
+            let _file_lock = self.acquire_state_file_lock()?;
+            write_text_file_atomic(&state_file, &serialized, Some(0o600))?;
+            *cached = read_state_file_sig(&state_file).map(|s| (s, normalized.clone()));
+            self.state_changes.record_signature(&state_file);
+        }
         self.state_changes.notify();
         Ok(normalized)
+    }
+
+    /// Atomically loads, mutates, and persists `state.json` under both the in-process mutex and
+    /// the cross-process advisory file lock so concurrent desktop/server writers do not clobber
+    /// each other (`XCORE-04`). If `mutator` returns `Ok((result, false))`, nothing is written.
+    pub fn update_state_json<T>(
+        &self,
+        fallback_cwd: &Path,
+        mutator: impl FnOnce(&mut Value) -> (T, bool),
+    ) -> anyhow::Result<T> {
+        let state_file = self.state_file_path();
+        let (result, changed) = {
+            let mut cached = self.cached_state.lock();
+            let _file_lock = self.acquire_state_file_lock()?;
+            let mut state = match std::fs::read_to_string(&state_file) {
+                Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(parsed) => normalize_state(&parsed, &self.homedir),
+                    Err(_) => default_state(),
+                },
+                Err(_) => default_state(),
+            };
+            let has_workspaces = state
+                .get("workspaces")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if !has_workspaces
+                && let Some(fallback) = build_fallback_workspace(fallback_cwd, &self.homedir)
+            {
+                state["workspaces"] = json!([fallback]);
+            }
+            let (out, should_save) = mutator(&mut state);
+            if should_save {
+                let normalized = normalize_state(&state, &self.homedir);
+                let serialized = serde_json::to_string(&normalized)?;
+                write_text_file_atomic(&state_file, &serialized, Some(0o600))?;
+                *cached = read_state_file_sig(&state_file).map(|s| (s, normalized));
+                self.state_changes.record_signature(&state_file);
+            }
+            (out, should_save)
+        };
+        if changed {
+            self.state_changes.notify();
+        }
+        Ok(result)
     }
 
     /// Typed read-only view of the persisted workspaces. Never write these
@@ -208,76 +307,79 @@ impl WebDesktopService {
         // Work on the raw normalized state so every workspace keeps the fields
         // the typed `PersistedWorkspaceEntry` does not model (TS spreads
         // `...state` / `...item`).
-        let mut state = self.load_state_json(fallback_cwd);
-        let raw_workspaces: Vec<Value> = state
-            .get("workspaces")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let field = |w: &Value, key: &str| w.get(key).and_then(Value::as_str).map(str::to_owned);
-        if let Some(existing) = raw_workspaces
-            .iter()
-            .find(|w| field(w, "path").is_some_and(|p| canonicalize_sync(Path::new(&p)) == canon))
-        {
-            return Ok(
-                cowork_harness::importers::conversations::EnsuredWorkspaceOutcome {
-                    workspace_id: field(existing, "id"),
-                    workspace_path: canon_str,
-                    name: field(existing, "name").unwrap_or_default(),
-                    created: false,
-                },
-            );
-        }
+        self.update_state_json(fallback_cwd, |state| {
+            let raw_workspaces: Vec<Value> = state
+                .get("workspaces")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let field =
+                |w: &Value, key: &str| w.get(key).and_then(Value::as_str).map(str::to_owned);
+            if let Some(existing) = raw_workspaces.iter().find(|w| {
+                field(w, "path").is_some_and(|p| canonicalize_sync(Path::new(&p)) == canon)
+            }) {
+                return (
+                    cowork_harness::importers::conversations::EnsuredWorkspaceOutcome {
+                        workspace_id: field(existing, "id"),
+                        workspace_path: canon_str,
+                        name: field(existing, "name").unwrap_or_default(),
+                        created: false,
+                    },
+                    false,
+                );
+            }
 
-        let base_id = format!("import-{}", fnv1a32_hex(&canon_str));
-        let mut id = base_id.clone();
-        let mut suffix = 2_u32;
-        while raw_workspaces
-            .iter()
-            .any(|w| field(w, "id").as_deref() == Some(id.as_str()))
-        {
-            id = format!("{base_id}-{suffix}");
-            suffix += 1;
-        }
-        let name = preferred_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                canon
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| canon_str.clone());
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let kind = if is_path_inside_one_off_chats_root(&canon, &self.homedir) {
-            "oneOffChat"
-        } else {
-            "project"
-        };
-        let mut workspaces = raw_workspaces;
-        workspaces.push(json!({
-            "id": id,
-            "name": name,
-            "path": canon_str,
-            "workspaceKind": kind,
-            "createdAt": now,
-            "lastOpenedAt": now,
-            "defaultEnableMcp": true,
-            "defaultBackupsEnabled": false,
-            "yolo": false,
-        }));
-        state["workspaces"] = Value::Array(workspaces);
-        self.save_state_json(state).map_err(|e| e.to_string())?;
-        Ok(
-            cowork_harness::importers::conversations::EnsuredWorkspaceOutcome {
-                workspace_id: Some(id),
-                workspace_path: canon_str,
-                name,
-                created: true,
-            },
-        )
+            let base_id = format!("import-{}", fnv1a32_hex(&canon_str));
+            let mut id = base_id.clone();
+            let mut suffix = 2_u32;
+            while raw_workspaces
+                .iter()
+                .any(|w| field(w, "id").as_deref() == Some(id.as_str()))
+            {
+                id = format!("{base_id}-{suffix}");
+                suffix += 1;
+            }
+            let name = preferred_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    canon
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| canon_str.clone());
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let kind = if is_path_inside_one_off_chats_root(&canon, &self.homedir) {
+                "oneOffChat"
+            } else {
+                "project"
+            };
+            let mut workspaces = raw_workspaces;
+            workspaces.push(json!({
+                "id": id,
+                "name": name,
+                "path": canon_str,
+                "workspaceKind": kind,
+                "createdAt": now,
+                "lastOpenedAt": now,
+                "defaultEnableMcp": true,
+                "defaultBackupsEnabled": false,
+                "yolo": false,
+            }));
+            state["workspaces"] = Value::Array(workspaces);
+            (
+                cowork_harness::importers::conversations::EnsuredWorkspaceOutcome {
+                    workspace_id: Some(id),
+                    workspace_path: canon_str,
+                    name,
+                    created: true,
+                },
+                true,
+            )
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// TS `readTranscript(threadId)`: projects pending inbox batches for the

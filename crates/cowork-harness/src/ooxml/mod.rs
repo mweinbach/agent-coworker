@@ -1,6 +1,7 @@
 //! Native Rust OOXML (`.docx`, `.pptx`, `.xlsx`) archive guard, snapshot extractors, and spreadsheet engine.
 
 pub mod docx;
+pub mod office_edit;
 pub mod pptx;
 pub mod spreadsheet;
 pub mod xlsx;

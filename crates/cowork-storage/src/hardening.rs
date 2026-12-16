@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
+use uuid::Uuid;
 
 use crate::error::Result;
 
@@ -24,14 +25,21 @@ pub fn harden_sqlite_family(db_path: &Path) {
     }
 }
 
-/// Quarantines a corrupted SQLite database to `<dbPath>.corrupt.<ISO-timestamp>.bak`.
-/// Fails closed if the primary database file cannot be renamed so data is never overwritten.
+/// Quarantines a corrupted SQLite database to `<dbPath>.corrupt.<ISO-timestamp>.<unique>.bak`.
+/// Fails closed if the primary database file or any `-wal`/`-shm` sidecar cannot be moved out
+/// of the way so prior backups are never overwritten and stale sidecars are never replayed.
 pub fn quarantine_corrupted_db(db_path: &Path) -> Result<PathBuf> {
     let ts = Utc::now()
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
         .replace(':', "-");
-    let suffix = format!(".corrupt.{ts}.bak");
-    let backup_path = append_file_suffix(db_path, &suffix);
+    let backup_path = loop {
+        let unique = Uuid::new_v4().simple();
+        let suffix = format!(".corrupt.{ts}.{unique}.bak");
+        let candidate = append_file_suffix(db_path, &suffix);
+        if fs::symlink_metadata(&candidate).is_err() {
+            break candidate;
+        }
+    };
 
     // Recovery MUST stop if the primary corrupt copy cannot be preserved.
     fs::rename(db_path, &backup_path)?;
@@ -39,11 +47,17 @@ pub fn quarantine_corrupted_db(db_path: &Path) -> Result<PathBuf> {
 
     // Move stale WAL/SHM sidecars alongside the quarantined copy if present so the
     // freshly created replacement database never replays corrupted WAL frames.
+    // Propagate any non-NotFound error so startup fails closed instead of leaving a
+    // corrupted sidecar next to a freshly created database.
     for sidecar_ext in ["-wal", "-shm"] {
         let sidecar = append_file_suffix(db_path, sidecar_ext);
-        if sidecar.exists() {
+        if fs::symlink_metadata(&sidecar).is_ok() {
             let sidecar_backup = append_file_suffix(&backup_path, sidecar_ext);
-            let _ = fs::rename(&sidecar, &sidecar_backup);
+            match fs::rename(&sidecar, &sidecar_backup) {
+                Ok(()) => harden_private_file(&sidecar_backup),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
         }
     }
 

@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 use crate::ooxml::FileChangeVersion;
 
+pub mod office;
+
 pub const CANVAS_DOCUMENT_DEFAULT_MAX_BYTES: usize = 256 * 1024;
 pub const CANVAS_DOCUMENT_MAX_BYTES: usize = 5 * 1024 * 1024;
 
@@ -438,9 +440,11 @@ impl CanvasDocumentPersistenceService {
                 let exp = expected_rev.clone();
                 let c = content.clone();
                 async move {
-                    tokio::task::spawn_blocking(move || replace_file_atomically(&w, &p, &c, &exp))
-                        .await
-                        .map_err(|e| CanvasOpError::Io(e.to_string()))?
+                    tokio::task::spawn_blocking(move || {
+                        replace_file_atomically(&w, &p, c.as_bytes(), &exp)
+                    })
+                    .await
+                    .map_err(|e| CanvasOpError::Io(e.to_string()))?
                 }
             },
             lock_opts,
@@ -586,9 +590,11 @@ impl CanvasDocumentPersistenceService {
                 let tp = target_clone.clone();
                 let c = content.clone();
                 async move {
-                    tokio::task::spawn_blocking(move || create_file_atomically(&w, &rp, &tp, &c))
-                        .await
-                        .map_err(|e| CanvasOpError::Io(e.to_string()))?
+                    tokio::task::spawn_blocking(move || {
+                        create_file_atomically(&w, &rp, &tp, c.as_bytes())
+                    })
+                    .await
+                    .map_err(|e| CanvasOpError::Io(e.to_string()))?
                 }
             },
             lock_opts,
@@ -809,6 +815,21 @@ fn same_meta_snapshot(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 }
 
 fn read_stable_file(path: &Path, max_bytes: usize) -> Result<StableFileRead, CanvasOpError> {
+    let (prefix, revision) = read_stable_bytes(path, max_bytes, None)?;
+    Ok(StableFileRead {
+        content: String::from_utf8_lossy(&prefix).into_owned(),
+        truncated: revision.size > max_bytes as u64,
+        revision,
+    })
+}
+
+/// Text previews may keep only a prefix. Package editors need the complete, bounded
+/// bytes and a digest computed during the very same read.
+fn read_stable_bytes(
+    path: &Path,
+    max_bytes: usize,
+    hard_limit: Option<usize>,
+) -> Result<(Vec<u8>, CanvasDocumentRevision), CanvasOpError> {
     for _ in 0..3 {
         let mut opts = OpenOptions::new();
         opts.read(true);
@@ -831,6 +852,9 @@ fn read_stable_file(path: &Path, max_bytes: usize) -> Result<StableFileRead, Can
         if !before.is_file() {
             return Err(CanvasOpError::Io("Path is not a file.".to_owned()));
         }
+        if hard_limit.is_some_and(|cap| before.len() > cap as u64) {
+            return Err(CanvasOpError::Conflict);
+        }
         let size = before.len() as usize;
         let prefix_cap = size.min(max_bytes);
         let mut prefix = Vec::with_capacity(prefix_cap);
@@ -843,6 +867,9 @@ fn read_stable_file(path: &Path, max_bytes: usize) -> Result<StableFileRead, Can
                 .map_err(|e| CanvasOpError::Io(e.to_string()))?;
             if n == 0 {
                 break;
+            }
+            if hard_limit.is_some_and(|cap| total_read + n > cap) {
+                return Err(CanvasOpError::Conflict);
             }
             hasher.update(&buf[..n]);
             if prefix.len() < prefix_cap {
@@ -858,12 +885,7 @@ fn read_stable_file(path: &Path, max_bytes: usize) -> Result<StableFileRead, Can
             continue;
         }
         let digest = hex::encode(hasher.finalize());
-        let content = String::from_utf8_lossy(&prefix).into_owned();
-        return Ok(StableFileRead {
-            content,
-            truncated: size > max_bytes,
-            revision: revision_from_meta_and_digest(&after, &digest),
-        });
+        return Ok((prefix, revision_from_meta_and_digest(&after, &digest)));
     }
     Err(CanvasOpError::Io(
         "File kept changing while it was being read. Try again.".to_owned(),
@@ -871,7 +893,7 @@ fn read_stable_file(path: &Path, max_bytes: usize) -> Result<StableFileRead, Can
 }
 
 fn read_file_revision(path: &Path) -> Result<CanvasDocumentRevision, CanvasOpError> {
-    Ok(read_stable_file(path, 0)?.revision)
+    Ok(read_stable_bytes(path, 0, None)?.1)
 }
 
 fn assert_inside_workspace(workspace_root: &Path, candidate: &Path) -> Result<(), CanvasOpError> {
@@ -1019,7 +1041,7 @@ fn revalidate_new_workspace_file(
 fn replace_file_atomically(
     workspace_root: &Path,
     file_path: &Path,
-    content: &str,
+    content: &[u8],
     expected_revision: &CanvasDocumentRevision,
 ) -> Result<CanvasDocumentRevision, CanvasOpError> {
     revalidate_existing_workspace_file(workspace_root, file_path)?;
@@ -1049,8 +1071,15 @@ fn replace_file_atomically(
         .map_err(|e| CanvasOpError::Io(e.to_string()))?;
 
     let commit_res = (|| -> Result<CanvasDocumentRevision, CanvasOpError> {
+        // The process umask may have removed bits supplied at creation.
+        #[cfg(unix)]
         tmp_file
-            .write_all(content.as_bytes())
+            .set_permissions(fs::Permissions::from_mode(
+                orig_meta.permissions().mode() & 0o777,
+            ))
+            .map_err(|e| CanvasOpError::Io(e.to_string()))?;
+        tmp_file
+            .write_all(content)
             .map_err(|e| CanvasOpError::Io(e.to_string()))?;
         tmp_file
             .sync_all()
@@ -1060,7 +1089,7 @@ fn replace_file_atomically(
             .map_err(|e| CanvasOpError::Io(e.to_string()))?;
         drop(tmp_file);
 
-        let digest = sha256_hex(content.as_bytes());
+        let digest = sha256_hex(content);
         revalidate_existing_workspace_file(workspace_root, file_path)?;
         revalidate_staged_temp_file(workspace_root, &temp_path, &staged_meta, &digest)?;
 
@@ -1088,7 +1117,7 @@ fn create_file_atomically(
     workspace_root: &Path,
     requested_path: &str,
     file_path: &Path,
-    content: &str,
+    content: &[u8],
 ) -> Result<CanvasDocumentRevision, CanvasOpError> {
     let parent = file_path.parent().ok_or(CanvasOpError::OutsideWorkspace)?;
     let base_name = file_path
@@ -1109,7 +1138,7 @@ fn create_file_atomically(
 
     let commit_res = (|| -> Result<CanvasDocumentRevision, CanvasOpError> {
         tmp_file
-            .write_all(content.as_bytes())
+            .write_all(content)
             .map_err(|e| CanvasOpError::Io(e.to_string()))?;
         tmp_file
             .sync_all()
@@ -1119,7 +1148,7 @@ fn create_file_atomically(
             .map_err(|e| CanvasOpError::Io(e.to_string()))?;
         drop(tmp_file);
 
-        let digest = sha256_hex(content.as_bytes());
+        let digest = sha256_hex(content);
         revalidate_new_workspace_file(workspace_root, requested_path, file_path)?;
         revalidate_staged_temp_file(workspace_root, &temp_path, &staged_meta, &digest)?;
 

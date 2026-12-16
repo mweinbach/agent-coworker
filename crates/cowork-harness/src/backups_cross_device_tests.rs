@@ -14,6 +14,7 @@ use super::{
 
 struct Fixture {
     _tmp: tempfile::TempDir,
+    #[cfg(unix)]
     root: PathBuf,
     workspace: PathBuf,
     staged: PathBuf,
@@ -39,6 +40,7 @@ fn fixture() -> Fixture {
     std::os::unix::fs::symlink("inner.txt", staged.join("d").join("link")).unwrap();
     Fixture {
         _tmp: tmp,
+        #[cfg(unix)]
         root,
         workspace,
         staged,

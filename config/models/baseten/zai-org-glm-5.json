@@ -4,7 +4,5 @@
   "displayName": "GLM-5",
   "knowledgeCutoff": "Unknown",
   "supportsImageInput": false,
-  "promptTemplate": "system.md",
-  "providerOptionsDefaults": {},
-  "isDefault": false
+  "promptTemplate": "system.md"
 }

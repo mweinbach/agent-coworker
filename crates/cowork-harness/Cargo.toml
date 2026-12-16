@@ -29,6 +29,7 @@ parking_lot.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+roxmltree = "0.20"
 rusqlite.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
@@ -48,5 +49,5 @@ zip.workspace = true
 [dev-dependencies]
 axum.workspace = true
 ed25519-dalek.workspace = true
-futures.workspace = true
+futures-util.workspace = true
 walkdir.workspace = true

@@ -8,15 +8,47 @@ import { buildWorkspaceBinary } from "../../scripts/workspaceRustBinary";
 import { scratchRoots } from "../../src/platform/scratchRoots";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
-// Compile at suite load, outside individual test/handshake timeouts. Let Cargo
-// validate the sources instead of running a stale release or debug artifact.
-const serverBinary = buildWorkspaceBinary(REPO_ROOT, "cowork-server");
-let cliBinary: string | undefined;
+
+function resolvePrebuiltBinaryEnv(envVar: string): string | undefined {
+  const candidate = process.env[envVar]?.trim();
+  if (!candidate) return undefined;
+  const resolved = path.isAbsolute(candidate) ? candidate : path.resolve(REPO_ROOT, candidate);
+  return fs.existsSync(resolved) ? resolved : undefined;
+}
+
+// Reuse binaries prebuilt by `scripts/run_tests.ts` without spawning Cargo;
+// otherwise compile `cowork-server` at suite load, outside per-test timeouts.
+const serverBinary =
+  resolvePrebuiltBinaryEnv("COWORK_TEST_SERVER_BINARY") ??
+  buildWorkspaceBinary(REPO_ROOT, "cowork-server");
+let cliBinary: string | undefined = resolvePrebuiltBinaryEnv("COWORK_TEST_CLI_BINARY");
 
 export function resolveRustBinaryPath(binName: "cowork-server" | "cowork"): string {
-  if (binName === "cowork-server") return serverBinary;
-  return (cliBinary ??= buildWorkspaceBinary(REPO_ROOT, binName));
+  if (binName === "cowork-server") {
+    return resolvePrebuiltBinaryEnv("COWORK_TEST_SERVER_BINARY") ?? serverBinary;
+  }
+  return (
+    resolvePrebuiltBinaryEnv("COWORK_TEST_CLI_BINARY") ??
+    (cliBinary ??= buildWorkspaceBinary(REPO_ROOT, binName))
+  );
 }
+
+type MobileTrustedDevice = {
+  deviceId: string;
+  fingerprint: string;
+  displayName: string | null;
+  lastPairedAt: string | null;
+  lastConnectedAt: string | null;
+  permissions: {
+    turns: boolean;
+    serverRequests: boolean;
+    providerAuth: boolean;
+    mcpAuth: boolean;
+    workspaceSettings: boolean;
+    backups: boolean;
+    conversations: boolean;
+  };
+};
 
 export type RustListeningEvent = {
   type: "server_listening";
@@ -30,12 +62,17 @@ export type RustListeningEvent = {
   browserAccessToken?: string | null;
   mobileH3?: {
     url: string;
-    host: string;
     port: number;
-    certSha256Base64Url: string;
-    pairingToken: string;
+    hostHints: string[];
     ticket: string;
-    protocol: string;
+    adminToken: string;
+    certSha256: string;
+    spkiSha256: string;
+    identityPub: string;
+    nonce: string;
+    expiresAt: number;
+    trustedDevice: MobileTrustedDevice | null;
+    trustedDevices: MobileTrustedDevice[];
   } | null;
 };
 
@@ -107,7 +144,7 @@ export async function startRustTestServer(opts?: {
     ...opts?.env,
   };
 
-  const proc = spawn(serverBinary, args, {
+  const proc = spawn(resolveRustBinaryPath("cowork-server"), args, {
     cwd: workspaceDir,
     env: childEnv,
     stdio: ["pipe", "pipe", "pipe"],

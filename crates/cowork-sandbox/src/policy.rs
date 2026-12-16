@@ -773,7 +773,10 @@ fn resolve_windows_lexical(base: &str, target: &str) -> String {
 }
 
 fn normalize_windows_lexical(raw: &str) -> String {
-    let unified = raw.replace('/', "\\");
+    // Scoped targets can come from fs::canonicalize while the workspace uses a plain
+    // drive path. Compare the same spelling only when Win32 semantics are preserved.
+    let plain = cowork_config::strip_windows_verbatim_prefix(raw);
+    let unified = plain.as_deref().unwrap_or(raw).replace('/', "\\");
     if let Some(rest) = unified.strip_prefix("\\\\") {
         let mut parts = rest.split('\\').filter(|s| !s.is_empty());
         let server = parts.next().unwrap_or("");

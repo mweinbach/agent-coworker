@@ -77,7 +77,7 @@ pub struct PromptTemplateContext {
     /// Cowork's harness `toolSearch` / `toolCall` meta-tools.
     pub native_tool_search_enabled: bool,
     /// True when programmatic tool calling uses the provider's native code execution wire
-    /// protocol rather than Cowork's QuickJS `codeMode` tool.
+    /// protocol rather than Cowork's psychoscript `codeMode` tool.
     pub native_code_execution_enabled: bool,
 }
 
@@ -440,8 +440,28 @@ enum BaseTemplate {
     Inline(String),
 }
 
-fn read_template_file(path: &Path) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
+fn read_confined_template_file(prompts_dir: &Path, file_name: &str) -> Option<String> {
+    if file_name.is_empty() || file_name.contains(['\\', '\0']) {
+        return None;
+    }
+    let rel = Path::new(file_name);
+    if !rel
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let canonical_dir = fs::canonicalize(prompts_dir).ok()?;
+    let candidate = prompts_dir.join(rel);
+    let file = open_regular_file_no_follow(&candidate)?;
+    let real = cowork_tools::fs_tools::opened_file_real_path(&file, &candidate).ok()?;
+    if !real_path_within(&canonical_dir, &real) {
+        return None;
+    }
+    restore_blocking_mode(&file);
+    let mut content = String::new();
+    let mut reader = file;
+    reader.read_to_string(&mut content).ok()?;
     let trimmed = content.trim();
     (!trimmed.is_empty()).then(|| trimmed.replace("\r\n", "\n").replace('\r', "\n"))
 }
@@ -458,7 +478,7 @@ fn load_base_template(prompts_dir: Option<&Path>, template_name: Option<&str>) -
             } else {
                 format!("{clean}.md")
             };
-            if let Some(content) = read_template_file(&dir.join(file_name)) {
+            if let Some(content) = read_confined_template_file(dir, &file_name) {
                 return BaseTemplate::File(content);
             }
         }
@@ -470,7 +490,7 @@ fn load_base_template(prompts_dir: Option<&Path>, template_name: Option<&str>) -
         }
     }
     if let Some(dir) = prompts_dir
-        && let Some(sys) = read_template_file(&dir.join("system.md"))
+        && let Some(sys) = read_confined_template_file(dir, "system.md")
     {
         return BaseTemplate::File(sys);
     }
@@ -531,20 +551,153 @@ fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
     }
 }
 
+fn real_path_within(root: &Path, child: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let lower = |p: &Path| PathBuf::from(cowork_config::windows_path_compare_key(p));
+        lower(child).starts_with(lower(root))
+    }
+    #[cfg(not(windows))]
+    {
+        child.starts_with(root)
+    }
+}
+
+#[cfg(unix)]
+fn open_no_follow_raw(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn open_no_follow_raw(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_no_follow_raw(path: &Path) -> std::io::Result<fs::File> {
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::other("symbolic link"));
+    }
+    fs::File::open(path)
+}
+
+#[cfg(unix)]
+fn restore_blocking_mode(file: &fs::File) {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid open descriptor owned by `file` for the duration of these calls.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 && flags & libc::O_NONBLOCK != 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_blocking_mode(_file: &fs::File) {}
+
+#[cfg(unix)]
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
+    true
+}
+
+/// Opens a regular file without following symlinks on the leaf and verifies the opened
+/// descriptor matches the pre-open `lstat` identity.
+fn open_regular_file_no_follow(path: &Path) -> Option<fs::File> {
+    let lstat = fs::symlink_metadata(path).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.is_file() {
+        return None;
+    }
+    let file = open_no_follow_raw(path).ok()?;
+    let fstat = file.metadata().ok()?;
+    if !fstat.is_file() || !same_file_identity(&lstat, &fstat) {
+        return None;
+    }
+    Some(file)
+}
+
+fn protected_instruction_credential_roots(
+    canonical_root: &Path,
+    canonical_ws: Option<&Path>,
+    cowork_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let env = cowork_config::env_map_from_process();
+    let homedir = cowork_config::resolve_home_dir(&env, cowork_config::host_platform());
+    let default_cw_home = cowork_config::cowork_home(&env);
+
+    let mut raw_roots = vec![
+        canonical_root.join(".cowork").join("auth"),
+        default_cw_home.join("auth"),
+        default_cw_home.join("config"),
+        default_cw_home.join("mobile-pairing"),
+    ];
+    if let Some(ws) = canonical_ws {
+        raw_roots.push(ws.join(".cowork").join("auth"));
+    }
+    if let Some(cw) = cowork_home {
+        raw_roots.push(cw.join("auth"));
+        raw_roots.push(cw.join("config"));
+        raw_roots.push(cw.join("mobile-pairing"));
+    }
+    for dir_name in [".ssh", ".aws", ".gnupg", ".kube", ".azure"] {
+        raw_roots.push(homedir.join(dir_name));
+    }
+
+    let mut roots = Vec::with_capacity(raw_roots.len() * 2);
+    for root in raw_roots {
+        if let Ok(canon) = fs::canonicalize(&root) {
+            roots.push(canon);
+        }
+        roots.push(root);
+    }
+    roots
+}
+
+fn is_protected_credential_path(real_path: &Path, credential_roots: &[PathBuf]) -> bool {
+    credential_roots
+        .iter()
+        .any(|root| real_path_within(root, real_path))
+}
+
 /// Returns the highest-precedence readable instruction file in `dir`, reading at most
-/// `max_bytes` (plus one byte to detect truncation).
+/// `max_bytes` (plus one byte to detect truncation). Rejects symlinks, files whose real path
+/// escapes `canonical_root`, and files inside protected credential directories.
 fn load_instruction_file_for_directory(
     dir: &Path,
+    canonical_root: &Path,
+    credential_roots: &[PathBuf],
     max_bytes: usize,
 ) -> Option<LoadedInstructionFile> {
     for filename in PROJECT_INSTRUCTION_FILENAMES {
         let path = dir.join(filename);
-        if !path.is_file() {
-            continue;
-        }
-        let Ok(file) = fs::File::open(&path) else {
+        let Some(file) = open_regular_file_no_follow(&path) else {
             continue;
         };
+        let Ok(real) = cowork_tools::fs_tools::opened_file_real_path(&file, &path) else {
+            continue;
+        };
+        if !real_path_within(canonical_root, &real)
+            || is_protected_credential_path(&real, credential_roots)
+        {
+            continue;
+        }
+        restore_blocking_mode(&file);
         let mut buf = Vec::new();
         if file
             .take(max_bytes as u64 + 1)
@@ -621,10 +774,29 @@ fn render_project_instructions_within_byte_limit(
 /// specific file is kept first and ancestors are added only while space remains; retained
 /// files render in hierarchy order (root first).
 pub fn collect_project_instructions(working_directory: &Path) -> Option<String> {
+    collect_project_instructions_with_cowork_home(working_directory, None)
+}
+
+fn collect_project_instructions_with_cowork_home(
+    working_directory: &Path,
+    cowork_home: Option<&Path>,
+) -> Option<String> {
+    let dirs = instruction_directories(working_directory);
+    let root_dir = dirs.first()?;
+    let canonical_root = fs::canonicalize(root_dir).ok()?;
+    let canonical_ws = fs::canonicalize(working_directory).ok();
+    let credential_roots = protected_instruction_credential_roots(
+        &canonical_root,
+        canonical_ws.as_deref(),
+        cowork_home,
+    );
+
     let mut files = Vec::<LoadedInstructionFile>::new();
     let mut remaining = MAX_PROJECT_INSTRUCTIONS_BYTES;
-    for dir in instruction_directories(working_directory).iter().rev() {
-        let Some(file) = load_instruction_file_for_directory(dir, remaining) else {
+    for dir in dirs.iter().rev() {
+        let Some(file) =
+            load_instruction_file_for_directory(dir, &canonical_root, &credential_roots, remaining)
+        else {
             continue;
         };
         if !file.truncated && file.content.trim().is_empty() {
@@ -728,7 +900,10 @@ pub fn build_layered_system_prompt(opts: &SystemPromptBuildOptions) -> String {
         },
     );
 
-    if let Some(proj) = collect_project_instructions(&opts.working_directory) {
+    if let Some(proj) = collect_project_instructions_with_cowork_home(
+        &opts.working_directory,
+        Some(&opts.cowork_home),
+    ) {
         sections.push(format!("## Project Instructions\n\n{proj}"));
     }
 
@@ -813,7 +988,7 @@ pub fn build_layered_system_prompt(opts: &SystemPromptBuildOptions) -> String {
         );
     } else if opts.code_mode_enabled {
         sections.push(
-            "## Code Mode\nWhen chaining multiple tool calls, filtering large results, or coordinating multi-step transformations, prefer `codeMode` to run a sandboxed TypeScript program calling `await tools.search(query)` and `await tools.call(name, args)` in a single pass.".to_owned(),
+            "## Code Mode\nWhen a task needs several tool calls, independent calls that can run in parallel, or filtering of large results, prefer one `codeMode` run over many separate tool calls. Inside it, call tools directly as `await tools.<name>(input)` using exactly the names and input shapes listed in the `codeMode` tool description, run independent calls together with `Promise.all` / `Promise.allSettled`, and `return` only the data you need.".to_owned(),
         );
     }
 

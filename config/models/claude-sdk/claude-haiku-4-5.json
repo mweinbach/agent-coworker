@@ -1,0 +1,9 @@
+{
+  "id": "claude-haiku-4-5",
+  "provider": "claude-sdk",
+  "displayName": "Claude Haiku 4.5 (Claude SDK)",
+  "promptTemplate": "system-models/claude-haiku-4-5.md",
+  "providerOptionsDefaults": {
+    "reasoningEffort": "high"
+  }
+}

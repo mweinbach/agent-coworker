@@ -80,13 +80,19 @@ pub fn split_think_tagged_text_chunk(
                     continue;
                 }
                 if next_byte.is_ascii_whitespace() {
-                    if let Some(gt_rel) = after.find('>') {
-                        state.in_think = true;
-                        cursor += OPEN_PREFIX.len() + gt_rel + 1;
-                        continue;
+                    match scan_think_open_tag_tail(after) {
+                        OpenTagTail::Complete(len) => {
+                            state.in_think = true;
+                            cursor += OPEN_PREFIX.len() + len;
+                            continue;
+                        }
+                        OpenTagTail::Incomplete => {
+                            state.pending.push_str(rest);
+                            break;
+                        }
+                        // Visible prose such as `<think about it, a > b`
+                        OpenTagTail::Invalid => {}
                     }
-                    state.pending.push_str(rest);
-                    break;
                 }
             }
 
@@ -130,6 +136,54 @@ pub fn split_think_tagged_text_chunk(
     }
 
     out
+}
+
+/// Longest `<think ...>` attribute tail buffered while waiting for the closing `>`.
+const MAX_OPEN_TAG_TAIL_BYTES: usize = 256;
+
+enum OpenTagTail {
+    /// A real tag: the byte length of the tail including the closing `>`.
+    Complete(usize),
+    /// Valid so far; more input is needed.
+    Incomplete,
+    /// Not tag syntax, so the `<` is visible text.
+    Invalid,
+}
+
+/// Scans the text after `<think` (starting with whitespace) and accepts only whitespace and
+/// `name="value"` / `name='value'` attributes before `>`.
+fn scan_think_open_tag_tail(tail: &str) -> OpenTagTail {
+    #[derive(Clone, Copy)]
+    enum St {
+        Space,
+        Name,
+        BeforeEq,
+        AfterEq,
+        Quoted(u8),
+        AfterQuote,
+    }
+    let mut st = St::Space;
+    for (i, &b) in tail.as_bytes().iter().enumerate() {
+        if i >= MAX_OPEN_TAG_TAIL_BYTES {
+            return OpenTagTail::Invalid;
+        }
+        st = match st {
+            St::Space | St::AfterQuote if b == b'>' => return OpenTagTail::Complete(i + 1),
+            St::Space | St::AfterQuote if b.is_ascii_whitespace() => St::Space,
+            St::Space if b.is_ascii_alphabetic() || b == b'_' || b == b':' => St::Name,
+            St::Name if b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-') => {
+                St::Name
+            }
+            St::Name | St::BeforeEq if b.is_ascii_whitespace() => St::BeforeEq,
+            St::Name | St::BeforeEq if b == b'=' => St::AfterEq,
+            St::AfterEq if b.is_ascii_whitespace() => St::AfterEq,
+            St::AfterEq if b == b'"' || b == b'\'' => St::Quoted(b),
+            St::Quoted(q) if b == q => St::AfterQuote,
+            St::Quoted(q) => St::Quoted(q),
+            _ => return OpenTagTail::Invalid,
+        };
+    }
+    OpenTagTail::Incomplete
 }
 
 /// Flushes any trailing buffered tag prefix at end-of-stream.

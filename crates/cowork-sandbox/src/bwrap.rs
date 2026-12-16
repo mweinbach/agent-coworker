@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use cowork_config::canonicalize_sync;
 
 use crate::policy::{
-    SandboxPolicy, WritableRootKind, policy_allows_network, scratch_roots, tmp_scratch_roots,
-    with_tmp_scratch,
+    SandboxPolicy, WritableRootKind, canonical_tmp_alias, policy_allows_network, scratch_roots,
+    tmp_scratch_roots, with_tmp_scratch,
 };
 use crate::protected_paths::{
     PROTECTED_SUBDIRS, ProtectedMetadataOptions, WorkspaceProtectedPathsCache,
@@ -105,26 +105,20 @@ pub fn build_bwrap_command(
             SandboxPolicy::DangerFullAccess { .. } => unreachable!(),
         };
 
-        // Materialize missing hinted targetPaths before canonicalization/sorting.
+        // Materialize missing hinted targetPaths before canonicalization/sorting, enforcing
+        // symlink confinement inside `cwd` and using `O_NOFOLLOW` so a parent symlink cannot
+        // redirect host-side creation outside the workspace.
         for r in &raw_roots {
             let resolved_candidate = canonicalize_sync(r);
             let explicit_kind = root_kinds
                 .get(r)
                 .or_else(|| root_kinds.get(&resolved_candidate))
                 .copied();
-            if !custom_predicates && !exists_fn(r) {
-                match explicit_kind {
-                    Some(WritableRootKind::File) => {
-                        if let Some(parent) = r.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = OpenOptions::new().write(true).create_new(true).open(r);
-                    }
-                    Some(WritableRootKind::Directory) => {
-                        let _ = std::fs::create_dir_all(r);
-                    }
-                    None => {}
-                }
+            if !custom_predicates
+                && !exists_fn(r)
+                && let Some(kind) = explicit_kind
+            {
+                materialize_confined_target_path(cwd, r, kind);
             }
         }
 
@@ -168,8 +162,14 @@ pub fn build_bwrap_command(
 
             if explicit_kind != Some(WritableRootKind::File) && is_dir_fn(&real) {
                 // Scan/watch nested protected metadata strictly on explicit policy writable roots,
-                // never on `/tmp` scratch roots appended by `with_tmp_scratch`.
-                if explicit_scan_set.contains(&real) {
+                // never on shared system scratch roots (`/tmp`, `/var/tmp`, `/private/tmp`, etc.)
+                // — even when a caller includes a scratch root explicitly in `writable_roots`.
+                // Direct `.git`/`.cowork` children on the scratch root itself are still checked
+                // via `bound_dir_roots`, and actual workspace directories *inside* `/tmp` (such as
+                // `/tmp/my-workspace`) remain recursively scanned.
+                if explicit_scan_set.contains(&real)
+                    && !is_shared_scratch_root(&real, &linux_scratch, custom_predicates)
+                {
                     metadata_scan_roots.push(real.clone());
                 }
                 bound_dir_roots.push(real);
@@ -177,7 +177,8 @@ pub fn build_bwrap_command(
         }
 
         let mut seen_ro: HashSet<PathBuf> = HashSet::new();
-        let mut ro_targets: Vec<PathBuf> = Vec::new();
+        // Each target with whether it may be gone by the time bwrap mounts it (see below).
+        let mut ro_targets: Vec<(PathBuf, bool)> = Vec::new();
         // `lstat`-based so a symlinked or dangling `.git` / `.cowork` entry is never missed.
         let entry_exists = |p: &Path| {
             if custom_predicates {
@@ -186,10 +187,10 @@ pub fn build_bwrap_command(
                 std::fs::symlink_metadata(p).is_ok()
             }
         };
-        let mut protect_entry = |entry: PathBuf| {
+        let mut protect_entry = |entry: PathBuf, may_vanish: bool| {
             for target in protected_entry_ro_targets(&entry, custom_predicates) {
                 if seen_ro.insert(target.clone()) {
-                    ro_targets.push(target);
+                    ro_targets.push((target, may_vanish));
                 }
             }
         };
@@ -198,7 +199,7 @@ pub fn build_bwrap_command(
             for sub in PROTECTED_SUBDIRS {
                 let direct = dir_root.join(sub);
                 if entry_exists(&direct) {
-                    protect_entry(direct);
+                    protect_entry(direct, false);
                 }
             }
         }
@@ -214,13 +215,25 @@ pub fn build_bwrap_command(
                 },
             );
             for sub in protected_paths {
-                protect_entry(sub);
+                protect_entry(sub, true);
             }
         }
 
-        for sub_real in ro_targets {
+        // A root's own `.git` / `.cowork` is bound with `--ro-bind`, which makes bwrap refuse to
+        // start when the source is missing. Entries found deeper by the scan use
+        // `--ro-bind-try`, which skips a source that no longer exists (for example, a nested
+        // checkout inside a workspace deleted between the scan and the mount). A skipped entry
+        // is in the same position as one that did not exist when the scan ran.
+        for (sub_real, may_vanish) in ro_targets {
             let sub_str = sub_real.to_string_lossy().into_owned();
-            args.push("--ro-bind".to_owned());
+            args.push(
+                if may_vanish {
+                    "--ro-bind-try"
+                } else {
+                    "--ro-bind"
+                }
+                .to_owned(),
+            );
             args.push(sub_str.clone());
             args.push(sub_str);
         }
@@ -313,9 +326,90 @@ fn protected_entry_ro_targets(entry: &Path, custom_predicates: bool) -> Vec<Path
     out
 }
 
+/// Materializes a missing hinted `targetPath` strictly inside `cwd`, verifying that no
+/// intermediate directory component is a symbolic link and opening files with `O_NOFOLLOW`.
+fn materialize_confined_target_path(cwd: &Path, target: &Path, kind: WritableRootKind) {
+    let cwd_canon = canonicalize_sync(cwd);
+    if !cwd_canon.is_dir() {
+        return;
+    }
+    let rel = if let Ok(r) = target.strip_prefix(&cwd_canon) {
+        r.to_path_buf()
+    } else if let Ok(r) = target.strip_prefix(cwd) {
+        r.to_path_buf()
+    } else {
+        return;
+    };
+    let components: Vec<_> = rel.components().collect();
+    if components.is_empty()
+        || components
+            .iter()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return;
+    }
+
+    let dir_count = match kind {
+        WritableRootKind::File => components.len() - 1,
+        WritableRootKind::Directory => components.len(),
+    };
+
+    let mut current = cwd_canon.clone();
+    for comp in &components[..dir_count] {
+        current.push(comp);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(create_err) = std::fs::create_dir(&current)
+                    && create_err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&current) else {
+                    return;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+        // Resolved the same way as `cwd_canon`: on Windows `std::fs::canonicalize` returns a
+        // `\\?\` path, which never starts with the plain form `canonicalize_sync` gives.
+        if !canonicalize_sync(&current).starts_with(&cwd_canon) {
+            return;
+        }
+    }
+
+    if kind == WritableRootKind::File {
+        let final_path = current.join(components[components.len() - 1]);
+        if std::fs::symlink_metadata(&final_path).is_ok() {
+            return;
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let _ = opts.open(&final_path);
+    }
+}
+
 /// Appends `--tmpfs <dir> --remount-ro <dir>` (directories) or `--ro-bind /dev/null <file>`
 /// (files) for each existing read-denied root, ancestors first, skipping roots already covered
 /// by a masked ancestor.
+///
+/// For missing (or dangling-symlink) read-denied roots whose parent is an existing `.cowork`
+/// directory (e.g. `~/.cowork/auth`, `~/.cowork/config`, `~/.cowork/mobile-pairing`,
+/// `<ws>/.cowork/auth`), overlays that `.cowork` parent with a private read-only `--tmpfs`
+/// re-binding only pre-existing non-denied siblings so credentials created on the host while a
+/// long-running sandboxed command executes never become visible inside the mount namespace.
 fn push_read_deny_masks(
     args: &mut Vec<String>,
     read_denied_roots: &[PathBuf],
@@ -323,26 +417,136 @@ fn push_read_deny_masks(
     exists_fn: &dyn Fn(&Path) -> bool,
     is_dir_fn: &dyn Fn(&Path) -> bool,
 ) {
-    let mut targets: Vec<PathBuf> = read_denied_roots
-        .iter()
-        .filter(|r| !r.as_os_str().is_empty() && exists_fn(r))
-        .map(|r| {
-            if custom_predicates {
-                r.clone()
-            } else {
-                canonicalize_sync(r)
+    let mut existing_targets: Vec<PathBuf> = Vec::new();
+    let mut all_denied_normalized: Vec<PathBuf> = Vec::new();
+    let mut missing_cowork_parents: Vec<PathBuf> = Vec::new();
+
+    for r in read_denied_roots {
+        if r.as_os_str().is_empty() {
+            continue;
+        }
+        let norm = if custom_predicates {
+            r.clone()
+        } else {
+            canonicalize_sync(r)
+        };
+        if !norm.is_absolute() || norm.parent().is_none() {
+            continue;
+        }
+        all_denied_normalized.push(norm.clone());
+        if r != &norm {
+            all_denied_normalized.push(r.clone());
+        }
+
+        let is_dangling_or_missing = !exists_fn(r);
+        if is_dangling_or_missing {
+            if let Some(parent) = r.parent()
+                && parent.file_name().is_some_and(|n| n == ".cowork")
+                && exists_fn(parent)
+                && is_dir_fn(parent)
+            {
+                let parent_norm = if custom_predicates {
+                    parent.to_path_buf()
+                } else {
+                    canonicalize_sync(parent)
+                };
+                if parent_norm.is_absolute()
+                    && parent_norm.parent().is_some()
+                    && !missing_cowork_parents.contains(&parent_norm)
+                {
+                    missing_cowork_parents.push(parent_norm);
+                }
             }
-        })
-        .filter(|r| r.is_absolute() && r.parent().is_some())
-        .collect();
-    targets.sort_by(|a, b| {
+        } else {
+            existing_targets.push(norm);
+        }
+    }
+
+    existing_targets.sort_by(|a, b| {
         a.components()
             .count()
             .cmp(&b.components().count())
             .then_with(|| a.cmp(b))
     });
+    missing_cowork_parents.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+
+    // First overlay `.cowork` parent directories that have at least one missing/dangling
+    // read-denied child so future credential files created mid-command cannot appear in the
+    // container, while preserving pre-existing non-denied siblings (e.g. `skills`, `plugins`).
+    let mut overlaid_parents: Vec<PathBuf> = Vec::new();
+    for parent in missing_cowork_parents {
+        if overlaid_parents.iter().any(|m| parent.starts_with(m)) {
+            continue;
+        }
+        let parent_str = parent.to_string_lossy().into_owned();
+        args.extend(["--tmpfs".to_owned(), parent_str.clone()]);
+
+        if !custom_predicates && let Ok(rd) = std::fs::read_dir(&parent) {
+            let mut safe_children: Vec<PathBuf> = Vec::new();
+            for entry in rd.flatten() {
+                let child = entry.path();
+                let child_canon = canonicalize_sync(&child);
+                let is_denied = all_denied_normalized.iter().any(|d| {
+                    child == *d
+                        || child.starts_with(d)
+                        || child_canon == *d
+                        || child_canon.starts_with(d)
+                });
+                if is_denied {
+                    continue;
+                }
+                // Skip symlinks pointing to unreadable/denied targets or dangling links.
+                if let Ok(meta) = std::fs::symlink_metadata(&child)
+                    && meta.file_type().is_symlink()
+                    && !child.exists()
+                {
+                    continue;
+                }
+                safe_children.push(child);
+            }
+            safe_children.sort();
+            for child in safe_children {
+                let child_str = child.to_string_lossy().into_owned();
+                args.extend(["--ro-bind-try".to_owned(), child_str.clone(), child_str]);
+            }
+        }
+
+        // Also explicitly mount empty ro-tmpfs / /dev/null on any existing denied child under
+        // this overlaid `.cowork` parent (mounted inside the writable tmpfs before `--remount-ro`)
+        // so callers and tests observe explicit child masks alongside the sealed parent tmpfs.
+        for target in &existing_targets {
+            if target.parent() == Some(parent.as_path()) {
+                let target_str = target.to_string_lossy().into_owned();
+                if is_dir_fn(target) {
+                    args.extend([
+                        "--tmpfs".to_owned(),
+                        target_str.clone(),
+                        "--remount-ro".to_owned(),
+                        target_str,
+                    ]);
+                } else {
+                    args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), target_str]);
+                }
+            }
+        }
+
+        args.extend(["--remount-ro".to_owned(), parent_str]);
+        overlaid_parents.push(parent);
+    }
+
     let mut masked: Vec<PathBuf> = Vec::new();
-    for target in targets {
+    for target in existing_targets {
+        if overlaid_parents
+            .iter()
+            .any(|p| target == *p || target.starts_with(p))
+        {
+            continue;
+        }
         if masked.iter().any(|m| target.starts_with(m)) {
             continue;
         }
@@ -358,5 +562,220 @@ fn push_read_deny_masks(
             args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), target_str]);
         }
         masked.push(target);
+    }
+}
+
+/// Returns whether `path` is a multi-tenant shared system scratch root (`/tmp`, `/var/tmp`,
+/// `/private/tmp`, `/private/var/tmp`, or a platform scratch root's canonical target).
+///
+/// Shared scratch roots must never be added to `metadata_scan_roots`: recursively walking or
+/// watching `/tmp` picks up unrelated processes' temp trees (whose concurrent deletion can race
+/// `bwrap`'s `--ro-bind-try`), whereas actual workspace directories *inside* `/tmp` (such as
+/// `/tmp/my-workspace`) are NOT shared scratch roots and remain recursively scanned.
+fn is_shared_scratch_root(path: &Path, scratch: &[PathBuf], custom_predicates: bool) -> bool {
+    let aliased = canonical_tmp_alias(path);
+    if aliased == Path::new("/private/tmp") || aliased == Path::new("/private/var/tmp") {
+        return true;
+    }
+    if custom_predicates {
+        return scratch.iter().any(|s| canonical_tmp_alias(s) == aliased);
+    }
+    let mut candidates: Vec<PathBuf> = scratch.to_vec();
+    candidates.push(PathBuf::from("/var/tmp"));
+    candidates
+        .into_iter()
+        .any(|s| canonicalize_sync(&s) == path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_scratch_root_classifier_matches_shared_dirs_but_not_nested_workspaces() {
+        let linux_scratch = scratch_roots(Some("linux"));
+        for shared in [
+            "/tmp",
+            "/tmp/",
+            "/private/tmp",
+            "/var/tmp",
+            "/private/var/tmp",
+        ] {
+            assert!(
+                is_shared_scratch_root(Path::new(shared), &linux_scratch, true),
+                "{shared} must be classified as a shared scratch root"
+            );
+        }
+        for workspace in [
+            "/tmp/ws-a",
+            "/private/tmp/ws-a",
+            "/var/tmp/ws-a",
+            "/home/user/repo",
+        ] {
+            assert!(
+                !is_shared_scratch_root(Path::new(workspace), &linux_scratch, true),
+                "{workspace} must NOT be classified as a shared scratch root"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_tmp_writable_root_protects_workspace_metadata_without_scanning_siblings() {
+        let scratch_base = if cfg!(target_os = "macos") {
+            PathBuf::from("/private/tmp")
+        } else {
+            PathBuf::from("/tmp")
+        };
+        let holder = tempfile::Builder::new()
+            .prefix("cowork-bwrap-tmp-scope-")
+            .tempdir_in(&scratch_base)
+            .expect("create tempdir in /tmp");
+        let root = canonicalize_sync(holder.path());
+        let ws_a = root.join("ws-a");
+        let ws_b = root.join("ws-b");
+        let ws_a_git = ws_a.join(".git");
+        let ws_a_nested_git = ws_a.join("sub").join(".git");
+        let ws_a_nested_cowork = ws_a.join("pkg").join(".cowork");
+        let ws_b_git = ws_b.join(".git");
+        let ws_b_cowork = ws_b.join("home").join(".cowork");
+        std::fs::create_dir_all(&ws_a_git).unwrap();
+        std::fs::create_dir_all(&ws_a_nested_git).unwrap();
+        std::fs::create_dir_all(&ws_a_nested_cowork).unwrap();
+        std::fs::create_dir_all(&ws_b_git).unwrap();
+        std::fs::create_dir_all(&ws_b_cowork).unwrap();
+
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![ws_a.clone(), PathBuf::from("/tmp")],
+            writable_root_kinds: HashMap::new(),
+            network: false,
+        };
+        let cache = WorkspaceProtectedPathsCache::new();
+        let cached_cmd = build_bwrap_command(
+            Path::new("/usr/bin/bwrap"),
+            &SandboxCommand::new("/bin/true", Vec::<String>::new()),
+            &policy,
+            &ws_a,
+            BwrapBuildOptions {
+                sandbox_exec_path: Some(Path::new("/opt/cowork/bin/cowork-server")),
+                cache: Some(&cache),
+                ..Default::default()
+            },
+        );
+        let uncached_cmd = build_bwrap_command(
+            Path::new("/usr/bin/bwrap"),
+            &SandboxCommand::new("/bin/true", Vec::<String>::new()),
+            &policy,
+            &ws_a,
+            BwrapBuildOptions {
+                sandbox_exec_path: Some(Path::new("/opt/cowork/bin/cowork-server")),
+                ..Default::default()
+            },
+        );
+
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let canonical_tmp = canonicalize_sync(Path::new("/tmp"));
+        for cmd in [&cached_cmd, &uncached_cmd] {
+            let flag_for = |target: &Path| -> Vec<&str> {
+                cmd.args
+                    .windows(3)
+                    .filter(|w| w[1] == s(target) && w[2] == s(target))
+                    .map(|w| w[0].as_str())
+                    .collect()
+            };
+
+            assert_eq!(flag_for(&canonical_tmp), ["--bind"], "{:?}", cmd.args);
+            assert_eq!(flag_for(&ws_a), ["--bind"], "{:?}", cmd.args);
+            assert_eq!(flag_for(&ws_a_git), ["--ro-bind"], "{:?}", cmd.args);
+            assert_eq!(
+                flag_for(&ws_a_nested_git),
+                ["--ro-bind-try"],
+                "{:?}",
+                cmd.args
+            );
+            assert_eq!(
+                flag_for(&ws_a_nested_cowork),
+                ["--ro-bind-try"],
+                "{:?}",
+                cmd.args
+            );
+
+            for unrelated in [&ws_b, &ws_b_git, &ws_b_cowork] {
+                let needle = s(unrelated);
+                assert!(
+                    !cmd.args.iter().any(|a| a.contains(&needle)),
+                    "unrelated sibling path {needle} must not be bound: {:?}",
+                    cmd.args
+                );
+            }
+        }
+        assert_eq!(
+            cache.stats().initial_scans,
+            1,
+            "cache must scan only ws-a, never shared /tmp"
+        );
+    }
+
+    #[test]
+    fn explicit_tmp_direct_metadata_child_stays_protected_via_bound_dir_roots() {
+        let existing: HashSet<PathBuf> = [
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/.git"),
+            PathBuf::from("/tmp/ws-a"),
+            PathBuf::from("/tmp/ws-a/.git"),
+            PathBuf::from("/tmp/ws-b"),
+            PathBuf::from("/tmp/ws-b/.git"),
+        ]
+        .into_iter()
+        .collect();
+        let exists = |p: &Path| existing.contains(p);
+        let is_dir = |p: &Path| existing.contains(p);
+
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![PathBuf::from("/tmp/ws-a"), PathBuf::from("/tmp")],
+            writable_root_kinds: HashMap::new(),
+            network: false,
+        };
+        let cmd = build_bwrap_command(
+            Path::new("/usr/bin/bwrap"),
+            &SandboxCommand::new("/bin/true", Vec::<String>::new()),
+            &policy,
+            Path::new("/tmp/ws-a"),
+            BwrapBuildOptions {
+                sandbox_exec_path: Some(Path::new("/opt/cowork/bin/cowork-server")),
+                exists: Some(&exists),
+                is_directory: Some(&is_dir),
+                ..Default::default()
+            },
+        );
+        let tmp_git = Path::new("/tmp")
+            .join(".git")
+            .to_string_lossy()
+            .into_owned();
+        let ws_a_git = Path::new("/tmp/ws-a")
+            .join(".git")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            cmd.args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", tmp_git.as_str(), tmp_git.as_str()]),
+            "direct /tmp/.git must remain protected: {:?}",
+            cmd.args
+        );
+        assert!(
+            cmd.args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", ws_a_git.as_str(), ws_a_git.as_str()]),
+            "direct /tmp/ws-a/.git must remain protected: {:?}",
+            cmd.args
+        );
+        assert!(
+            !cmd.args
+                .iter()
+                .any(|a| a.replace('\\', "/").contains("/tmp/ws-b")),
+            "unrelated /tmp/ws-b must not appear in bwrap args: {:?}",
+            cmd.args
+        );
     }
 }

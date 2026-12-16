@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
@@ -118,18 +119,7 @@ impl ProviderTransport for AnthropicMessagesTransport {
         let api_key = resolve_anthropic_api_key(request.api_key.as_deref(), allow_ambient_env)?;
         let is_oauth = api_key.contains("sk-ant-oat");
 
-        let raw_base = request
-            .base_url
-            .as_deref()
-            .unwrap_or_else(|| {
-                crate::default_inference_base_url(cowork_config::ProviderName::Anthropic)
-            })
-            .trim_end_matches('/');
-        let endpoint = if raw_base.ends_with("/v1") {
-            format!("{raw_base}/messages")
-        } else {
-            format!("{raw_base}/v1/messages")
-        };
+        let endpoint = resolve_anthropic_endpoint(request.base_url.as_deref());
 
         let mut effective_provider_options = request.provider_options.clone();
         let (wire_body, beta_features, effort_meta) = build_anthropic_messages_payload(
@@ -255,7 +245,9 @@ impl AnthropicMessagesTransport {
         let client = self.client.clone();
         let turn_id = request.turn_id.clone();
         let model_id = request.model_id.clone();
-        let declared_tools = request.tools.clone();
+        let wire_body = Arc::new(wire_body);
+        let declared_tools: Option<Arc<[ToolDefinition]>> =
+            is_oauth.then(|| Arc::from(request.tools.as_slice()));
         let attempt_timeout_ms = request.policy.timeout_ms;
 
         execute_step_with_sink(
@@ -266,11 +258,11 @@ impl AnthropicMessagesTransport {
                 let client = client.clone();
                 let endpoint = endpoint.to_owned();
                 let headers = headers.clone();
-                let wire_body = wire_body.clone();
+                let wire_body = Arc::clone(&wire_body);
                 let turn_id = turn_id.clone();
                 let model_id = model_id.clone();
                 let effort_meta = effort_meta.clone();
-                let declared_tools = declared_tools.clone();
+                let declared_tools = declared_tools.as_ref().map(Arc::clone);
 
                 async move {
                     let timeout_dur = budget.attempt_timeout(attempt_timeout_ms)?;
@@ -285,14 +277,8 @@ impl AnthropicMessagesTransport {
                         if trimmed.is_empty() || trimmed == "[DONE]" || frame.event == "ping" {
                             continue;
                         }
-                        let raw_json: Value = serde_json::from_str(trimmed).map_err(|err| {
-                            ProviderTransportError::protocol(format!(
-                                "Invalid JSON in Anthropic SSE frame: {err}"
-                            ))
-                        })?;
-                        decoder.raw_events.push(raw_json.clone());
                         let ev: AnthropicSseEvent =
-                            serde_json::from_value(raw_json).map_err(|err| {
+                            serde_json::from_str(trimmed).map_err(|err| {
                                 ProviderTransportError::protocol(format!(
                                     "Malformed Anthropic SSE event: {err}"
                                 ))
@@ -415,7 +401,7 @@ fn resolve_anthropic_api_key(
         return Ok(key.to_string());
     }
     if allow_ambient_env {
-        for var in ["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] {
+        for var in ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] {
             if let Ok(val) = std::env::var(var)
                 && !val.trim().is_empty()
             {
@@ -453,6 +439,56 @@ fn read_anthropic_opt<'a>(opts: &'a Map<String, Value>, key: &str) -> Option<&'a
         .or_else(|| opts.get(key))
 }
 
+fn resolve_anthropic_endpoint(base_url: Option<&str>) -> String {
+    let raw_base = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            crate::default_inference_base_url(cowork_config::ProviderName::Anthropic)
+        })
+        .trim_end_matches('/');
+    if raw_base.ends_with("/messages") {
+        raw_base.to_string()
+    } else if raw_base.ends_with("/v1") {
+        format!("{raw_base}/messages")
+    } else {
+        format!("{raw_base}/v1/messages")
+    }
+}
+
+/// Normalizes `providerOptions.anthropic.responseFormat` into an Anthropic
+/// `output_config.format` object (`{"type": "json_schema", "schema": ...}`).
+fn anthropic_output_format(raw: &Value) -> Option<Value> {
+    let obj = raw.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("json_schema") {
+        if let Some(schema) = obj.get("schema").filter(|v| v.is_object()) {
+            return Some(json!({
+                "type": "json_schema",
+                "schema": schema,
+            }));
+        }
+        if let Some(schema) = obj
+            .get("json_schema")
+            .and_then(Value::as_object)
+            .and_then(|inner| inner.get("schema"))
+            .filter(|v| v.is_object())
+        {
+            return Some(json!({
+                "type": "json_schema",
+                "schema": schema,
+            }));
+        }
+        return Some(Value::Object(obj.clone()));
+    }
+    Some(json!({
+        "type": "json_schema",
+        "schema": Value::Object(obj.clone()),
+    }))
+}
+
 /// Request-shaping limits for one Anthropic model, as the TS runtime resolved them from the
 /// pi-ai 1.0.1 model table (`providers/anthropic.models.js`) before calling pi's `stream()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,6 +500,12 @@ struct AnthropicModelSpec {
     /// pi `model.compat.forceAdaptiveThinking`: enabled thinking is sent as `{type: adaptive}`
     /// (budget ignored) and the interleaved-thinking beta is never added.
     force_adaptive_thinking: bool,
+    /// Effort `xhigh` is accepted on Claude Opus 4.7+ and every Claude 5.x model; other
+    /// effort-capable models (Opus/Sonnet 4.6, Mythos Preview) only go up to `max`.
+    supports_xhigh_effort: bool,
+    /// Claude 4.7+ / 5.x models accept only the default sampling parameters: non-default
+    /// `temperature` / `top_p` / `top_k` are rejected, so they are never sent to them.
+    accepts_only_default_sampling: bool,
 }
 
 /// `claude-haiku-4-5`, `claude-opus-4-5` and `claude-sonnet-4-5` (incl. dated snapshots).
@@ -471,18 +513,53 @@ const BUDGET_THINKING_64K: AnthropicModelSpec = AnthropicModelSpec {
     max_tokens: 64_000,
     reasoning: true,
     force_adaptive_thinking: false,
+    supports_xhigh_effort: false,
+    accepts_only_default_sampling: false,
 };
 /// Claude 4.6+ models: adaptive thinking with a 128k output cap.
 const ADAPTIVE_THINKING_128K: AnthropicModelSpec = AnthropicModelSpec {
     max_tokens: 128_000,
     reasoning: true,
     force_adaptive_thinking: true,
+    supports_xhigh_effort: false,
+    accepts_only_default_sampling: false,
 };
 
 /// Exact-id lookup mirroring TS `getAnthropicPiModel` (pi exact match, plus the
-/// `claude-opus-4-8` override built from the 4.7 entry with `maxTokens: 128_000`). Unknown ids use
-/// TS `buildAnthropicCustomPiModel`: 8192 output tokens, reasoning only for `claude` ids.
+/// `claude-opus-4-8` override built from the 4.7 entry with `maxTokens: 128_000`). Other Claude
+/// 4.6+ / 5.x ids (new snapshots the table does not list yet) use the adaptive-thinking spec, since
+/// those models reject manual `budget_tokens` thinking. Remaining unknown ids use TS
+/// `buildAnthropicCustomPiModel`: 8192 output tokens, reasoning only for `claude` ids.
+///
+/// The models.dev catalog (`cowork_config::models_dev`) supplies `max_tokens`, `reasoning`,
+/// `xhigh` effort, and temperature support in a single lookup; adaptive thinking stays
+/// version-based (models.dev has no flag for it).
 fn anthropic_model_spec(model_id: &str) -> AnthropicModelSpec {
+    let version = claude_version(model_id);
+    let mut spec = anthropic_table_model_spec(model_id, version);
+    if version.is_some_and(|v| v >= (4, 7)) {
+        spec.supports_xhigh_effort = true;
+        spec.accepts_only_default_sampling = true;
+    }
+    if let Some(caps) = cowork_config::models_dev::model_capabilities(
+        cowork_config::ProviderName::Anthropic,
+        model_id,
+    ) {
+        if let Some(max) = caps.max_output_tokens {
+            spec.max_tokens = max;
+        }
+        spec.reasoning = caps.supports_reasoning;
+        if caps.supports_effort("xhigh") {
+            spec.supports_xhigh_effort = true;
+        }
+        if caps.supports_temperature == Some(false) {
+            spec.accepts_only_default_sampling = true;
+        }
+    }
+    spec
+}
+
+fn anthropic_table_model_spec(model_id: &str, version: Option<(u32, u32)>) -> AnthropicModelSpec {
     match model_id.trim() {
         "claude-haiku-4-5"
         | "claude-haiku-4-5-20251001"
@@ -490,15 +567,45 @@ fn anthropic_model_spec(model_id: &str) -> AnthropicModelSpec {
         | "claude-opus-4-5-20251101"
         | "claude-sonnet-4-5"
         | "claude-sonnet-4-5-20250929" => BUDGET_THINKING_64K,
-        "claude-opus-4-6" | "claude-sonnet-4-6" | "claude-opus-4-7" | "claude-opus-4-8"
-        | "claude-sonnet-5" | "claude-fable-5" | "claude-fable-5-1" | "claude-opus-5"
-        | "claude-opus-5-5" | "claude-sonnet-5-5" => ADAPTIVE_THINKING_128K,
+        "claude-opus-4-6"
+        | "claude-sonnet-4-6"
+        | "claude-opus-4-7"
+        | "claude-opus-4-8"
+        | "claude-sonnet-5"
+        | "claude-fable-5"
+        | "claude-fable-5-1"
+        | "claude-opus-5"
+        | "claude-opus-5-5"
+        | "claude-sonnet-5-5"
+        | "claude-haiku-5-5"
+        | "claude-fable-5-2"
+        | "claude-mythos-5"
+        | "claude-mythos-5-1"
+        | "claude-mythos-5-2"
+        | "claude-mythos-preview" => ADAPTIVE_THINKING_128K,
+        _ if version.is_some_and(|v| v >= (4, 6)) => ADAPTIVE_THINKING_128K,
         other => AnthropicModelSpec {
             max_tokens: 8_192,
             reasoning: other.to_ascii_lowercase().contains("claude"),
             force_adaptive_thinking: false,
+            supports_xhigh_effort: false,
+            accepts_only_default_sampling: false,
         },
     }
+}
+
+/// `(major, minor)` of a Claude model id: `claude-opus-4-7`, `claude-haiku-5-5-20261001`,
+/// `claude-3-5-sonnet-20241022`, or a routed form such as `anthropic/claude-opus-4.7`. Date
+/// suffixes are ignored; ids without a numeric version (e.g. `claude-mythos-preview`) yield `None`.
+fn claude_version(model_id: &str) -> Option<(u32, u32)> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let rest = &lower[lower.find("claude-")? + "claude-".len()..];
+    let mut numbers = rest
+        .split(['-', '.', '@', '[', ':'])
+        .filter(|t| !t.is_empty() && t.len() <= 2 && t.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|t| t.parse::<u32>().ok());
+    let major = numbers.next()?;
+    Some((major, numbers.next().unwrap_or(0)))
 }
 
 /// Anthropic requires `budget_tokens >= 1024`.
@@ -568,23 +675,37 @@ fn build_anthropic_messages_payload(
         betas.push("fine-grained-tool-streaming-2025-05-14".to_string());
     }
 
-    // TS `buildPiStreamOptions` + pi-ai 1.0.1 `stream()`/`buildParams`: thinking is only on when
-    // `thinking.type` is `adaptive` or `enabled`; `effort` alone (or `disabled`) sends no
-    // `thinking` field. Force-adaptive models (Claude 4.6+) turn an `enabled` budget config into
-    // `{type: adaptive}` without the interleaved beta; older models send the budget as-is.
+    // Thinking is on when `thinking.type` is `adaptive`/`enabled`, or (for consistency with the
+    // other transports' `reasoningEffort` handling) when an effort is set and the model reasons.
+    // An explicit `disabled`, `none`, or `off` always wins. Force-adaptive models (Claude 4.6+)
+    // turn an `enabled` budget config into `{type: adaptive}` without the interleaved beta;
+    // older models send the budget as-is.
     let spec = anthropic_model_spec(model_id);
     let thinking_cfg = read_anthropic_opt(provider_options, "thinking").and_then(Value::as_object);
     let thinking_type = thinking_cfg
         .and_then(|t| t.get("type"))
         .and_then(Value::as_str);
-    let thinking_enabled = matches!(thinking_type, Some("adaptive" | "enabled"));
-    let explicit_effort = read_anthropic_opt(provider_options, "effort")
+    let raw_effort = read_anthropic_opt(provider_options, "effort")
         .or_else(|| read_anthropic_opt(provider_options, "reasoningEffort"))
         .or_else(|| read_anthropic_opt(provider_options, "reasoning_effort"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "none" && *s != "off")
-        .map(ToOwned::to_owned);
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let effort_disables_thinking = matches!(raw_effort.as_deref(), Some("none" | "off"));
+    let thinking_enabled = match thinking_type {
+        Some("adaptive" | "enabled") => !effort_disables_thinking,
+        Some(_) => false,
+        None => spec.reasoning && raw_effort.is_some() && !effort_disables_thinking,
+    };
+    let adaptive_effort = raw_effort.as_deref().and_then(|e| match e {
+        "minimal" | "light" | "low" => Some("low".to_string()),
+        "medium" => Some("medium".to_string()),
+        "high" => Some("high".to_string()),
+        "xhigh" if spec.supports_xhigh_effort => Some("xhigh".to_string()),
+        "xhigh" | "max" => Some("max".to_string()),
+        _ => None,
+    });
     let interleaved_thinking = read_anthropic_opt(provider_options, "interleavedThinking")
         .and_then(Value::as_bool)
         .unwrap_or(true);
@@ -606,10 +727,11 @@ fn build_anthropic_messages_payload(
                 "type": "adaptive",
                 "display": "summarized",
             }));
-            active_effort = explicit_effort;
+            active_effort = adaptive_effort;
         } else {
             // pi: `budget_tokens: options.thinkingBudgetTokens || 1024`, where TS only forwards
-            // `budgetTokens` for `type: enabled`.
+            // `budgetTokens` for `type: enabled`. When an explicit standardized effort override
+            // is provided (low/medium/high), map it cleanly to a thinking budget.
             let configured_budget = (thinking_type == Some("enabled"))
                 .then(|| {
                     thinking_cfg
@@ -617,9 +739,18 @@ fn build_anthropic_messages_payload(
                         .and_then(Value::as_u64)
                 })
                 .flatten()
-                .filter(|b| *b > 0)
-                .unwrap_or(MIN_THINKING_BUDGET_TOKENS);
-            let mut budget_tokens = configured_budget.max(MIN_THINKING_BUDGET_TOKENS);
+                .filter(|b| *b > 0);
+            let effort_budget = raw_effort.as_deref().and_then(|e| match e {
+                "minimal" | "light" => Some(2_048u64),
+                "low" => Some(4_096u64),
+                "medium" => Some(16_384u64),
+                "high" | "xhigh" | "max" => Some(configured_budget.unwrap_or(32_000)),
+                _ => None,
+            });
+            let mut budget_tokens = effort_budget
+                .or(configured_budget)
+                .unwrap_or(MIN_THINKING_BUDGET_TOKENS)
+                .max(MIN_THINKING_BUDGET_TOKENS);
             // Anthropic rejects `budget_tokens >= max_tokens`. pi would send that request as-is
             // and fail with a 400; instead shrink the budget to leave room for the answer, and
             // only raise `max_tokens` when even the minimum budget does not fit.
@@ -689,19 +820,70 @@ fn build_anthropic_messages_payload(
         body.insert("system".to_string(), Value::Array(system_blocks));
     }
 
-    // Temperature is incompatible with Anthropic thinking modes (`anthropic-messages.js`).
-    if thinking_payload.is_none()
-        && let Some(temp) =
-            read_anthropic_opt(provider_options, "temperature").and_then(Value::as_f64)
+    // Sampling overrides (`temperature`, `top_p`, `top_k`) are incompatible with Anthropic
+    // thinking modes (`anthropic-messages.js`), and Claude 4.7+ models reject any non-default
+    // sampling parameter.
+    if thinking_payload.is_none() && !spec.accepts_only_default_sampling {
+        if let Some(temp) = read_anthropic_opt(provider_options, "temperature")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        {
+            body.insert("temperature".to_string(), json!(temp));
+        }
+        if let Some(top_p) = read_anthropic_opt(provider_options, "topP")
+            .or_else(|| read_anthropic_opt(provider_options, "top_p"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        {
+            body.insert("top_p".to_string(), json!(top_p));
+        }
+        if let Some(top_k) = read_anthropic_opt(provider_options, "topK")
+            .or_else(|| read_anthropic_opt(provider_options, "top_k"))
+            .and_then(Value::as_u64)
+        {
+            body.insert("top_k".to_string(), json!(top_k));
+        }
+    }
+
+    if let Some(stops) = read_anthropic_opt(provider_options, "stopSequences")
+        .or_else(|| read_anthropic_opt(provider_options, "stop_sequences"))
+        .and_then(Value::as_array)
     {
-        body.insert("temperature".to_string(), json!(temp));
+        let seqs: Vec<Value> = stops
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| Value::String(s.to_string()))
+            .collect();
+        if !seqs.is_empty() {
+            body.insert("stop_sequences".to_string(), Value::Array(seqs));
+        }
+    }
+    if let Some(tier) = read_anthropic_opt(provider_options, "serviceTier")
+        .or_else(|| read_anthropic_opt(provider_options, "service_tier"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("service_tier".to_string(), Value::String(tier.to_string()));
     }
 
     if let Some(thinking) = thinking_payload {
         body.insert("thinking".to_string(), thinking);
     }
+    let mut output_config = Map::new();
     if let Some(effort) = &active_effort {
-        body.insert("output_config".to_string(), json!({ "effort": effort }));
+        output_config.insert("effort".to_string(), Value::String(effort.clone()));
+    }
+    if let Some(format) = read_anthropic_opt(provider_options, "responseFormat")
+        .or_else(|| read_anthropic_opt(provider_options, "response_format"))
+        .filter(|v| !v.is_null())
+        .and_then(anthropic_output_format)
+    {
+        output_config.insert("format".to_string(), format);
+    }
+    if !output_config.is_empty() {
+        body.insert("output_config".to_string(), Value::Object(output_config));
     }
 
     if !effective_tools.is_empty() {
@@ -968,6 +1150,17 @@ fn convert_messages_to_anthropic(
                                 }
                             }));
                         }
+                        ContentBlock::Media {
+                            kind,
+                            source: MediaSource::Url { url, mime_type },
+                            ..
+                        } => {
+                            if let Some(block) =
+                                anthropic_url_media_block(kind, url, mime_type.as_deref())
+                            {
+                                blocks.push(block);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1109,8 +1302,30 @@ fn convert_messages_to_anthropic(
                             let mut inner_parts = Vec::new();
                             for part in content {
                                 match part {
-                                    ToolResultPart::Text { text } => {
+                                    // The API rejects empty / whitespace-only text blocks.
+                                    ToolResultPart::Text { text } if !text.trim().is_empty() => {
                                         inner_parts.push(json!({ "type": "text", "text": text }));
+                                    }
+                                    ToolResultPart::Media {
+                                        kind,
+                                        source: MediaSource::Url { url, mime_type },
+                                    } => {
+                                        if let Some(block) = anthropic_url_media_block(
+                                            kind,
+                                            url,
+                                            mime_type.as_deref(),
+                                        ) {
+                                            if is_programmatic_result {
+                                                let label =
+                                                    block["type"].as_str().unwrap_or("media");
+                                                inner_parts.push(json!({
+                                                    "type": "text",
+                                                    "text": format!("[{label} attachment ({url}) omitted from programmatic tool result]"),
+                                                }));
+                                            } else {
+                                                inner_parts.push(block);
+                                            }
+                                        }
                                     }
                                     ToolResultPart::Media {
                                         kind: MediaKind::Image,
@@ -1155,12 +1370,17 @@ fn convert_messages_to_anthropic(
                                     _ => {}
                                 }
                             }
-                            tool_results.push(json!({
+                            let mut result = json!({
                                 "type": "tool_result",
                                 "tool_use_id": clean_id,
-                                "content": inner_parts,
                                 "is_error": is_error,
-                            }));
+                            });
+                            // `content` is optional; an empty output sends none rather than an
+                            // empty text block.
+                            if !inner_parts.is_empty() {
+                                result["content"] = Value::Array(inner_parts);
+                            }
+                            tool_results.push(result);
                         }
                     }
                     idx += 1;
@@ -1182,6 +1402,28 @@ fn convert_messages_to_anthropic(
     }
 
     out
+}
+
+/// A URL-sourced image or PDF block (`source: {type: "url", url}`); other URL media has no
+/// Anthropic URL source and is dropped.
+fn anthropic_url_media_block(
+    kind: &MediaKind,
+    url: &str,
+    mime_type: Option<&str>,
+) -> Option<Value> {
+    let block_type = match kind {
+        MediaKind::Image => "image",
+        MediaKind::Document
+            if mime_type.is_none_or(|m| m.eq_ignore_ascii_case("application/pdf")) =>
+        {
+            "document"
+        }
+        _ => return None,
+    };
+    Some(json!({
+        "type": block_type,
+        "source": { "type": "url", "url": url },
+    }))
 }
 
 /// Appends `blocks` as a `role` turn, merging into the previous entry when it has the same role.
@@ -1217,21 +1459,8 @@ fn push_anthropic_message(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) 
 }
 
 fn sanitize_anthropic_tool_id(raw: &str) -> String {
-    let base = raw.split('|').next().unwrap_or(raw);
-    let mut cleaned: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.len() > 64 {
-        cleaned.truncate(64);
-    }
-    cleaned
+    let (call_part, _) = cowork_inference::split_openai_tool_call_id(raw);
+    cowork_inference::sanitize_tool_call_id_segment(call_part, raw, "tool", None, 64)
 }
 
 enum AnthropicOpenBlock {
@@ -1271,7 +1500,7 @@ struct AnthropicStreamState {
     turn_id: String,
     model_id: String,
     is_oauth: bool,
-    declared_tools: Vec<ToolDefinition>,
+    declared_tools: Option<Arc<[ToolDefinition]>>,
     message_id: Option<String>,
     container: Option<Value>,
     pause_turn: bool,
@@ -1282,6 +1511,8 @@ struct AnthropicStreamState {
     cache_read_tokens: u64,
     cache_write_tokens: u64,
     output_tokens: u64,
+    /// `usage.output_tokens_details.thinking_tokens` (already included in `output_tokens`).
+    thinking_tokens: Option<u64>,
     stop_reason: StopReason,
     /// Set once `message_delta` carried a `stop_reason` (or `message_stop` arrived).
     stop_reason_seen: bool,
@@ -1305,7 +1536,7 @@ impl AnthropicStreamState {
         turn_id: String,
         model_id: String,
         is_oauth: bool,
-        declared_tools: Vec<ToolDefinition>,
+        declared_tools: Option<Arc<[ToolDefinition]>>,
     ) -> Self {
         Self {
             turn_id,
@@ -1322,6 +1553,7 @@ impl AnthropicStreamState {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             output_tokens: 0,
+            thinking_tokens: None,
             stop_reason: StopReason::Stop,
             stop_reason_seen: false,
             stop_error: None,
@@ -1430,7 +1662,10 @@ impl AnthropicStreamState {
                             .to_string();
                         let wire_name = cb.get("name").and_then(Value::as_str).unwrap_or("tool");
                         let name = if self.is_oauth {
-                            from_claude_code_name(wire_name, &self.declared_tools)
+                            from_claude_code_name(
+                                wire_name,
+                                self.declared_tools.as_deref().unwrap_or(&[]),
+                            )
                         } else {
                             wire_name.to_string()
                         };
@@ -1809,8 +2044,11 @@ impl AnthropicStreamState {
                     // pi-ai `mapStopReason`: `refusal` / `sensitive` are error stops whose message
                     // the TS runtime raised as the turn failure.
                     self.stop_reason = match sr {
+                        "end_turn" | "stop_sequence" => StopReason::Stop,
                         "tool_use" => StopReason::ToolUse,
-                        "max_tokens" => StopReason::Length,
+                        // Both mean the response was truncated (the output cap, or the model's
+                        // context window filled up mid-response).
+                        "max_tokens" | "model_context_window_exceeded" => StopReason::Length,
                         "pause_turn" => {
                             self.pause_turn = true;
                             StopReason::Stop
@@ -1830,6 +2068,7 @@ impl AnthropicStreamState {
                             self.stop_error = Some("Provider stopped with: sensitive".to_string());
                             StopReason::Error
                         }
+                        // Unknown future stop reasons keep the TS default.
                         _ => StopReason::Stop,
                     };
                     self.stop_reason_seen = true;
@@ -1842,13 +2081,15 @@ impl AnthropicStreamState {
                 self.completed = true;
             }
             "error" => {
-                let msg = ev
-                    .error
-                    .as_ref()
+                // Mid-stream `error` events carry the same `error.type` as HTTP errors (e.g.
+                // `overloaded_error`); keep it so transient ones are retried.
+                let error = ev.error.as_ref();
+                let code = error.and_then(|e| e.get("type")).and_then(Value::as_str);
+                let msg = error
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("Anthropic stream error");
-                return Err(ProviderTransportError::protocol(msg));
+                return Err(ProviderTransportError::stream_error(code, msg));
             }
             _ => {}
         }
@@ -1928,6 +2169,13 @@ impl AnthropicStreamState {
         if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
             self.output_tokens = v;
         }
+        if let Some(v) = u
+            .get("output_tokens_details")
+            .and_then(|d| d.get("thinking_tokens"))
+            .and_then(Value::as_u64)
+        {
+            self.thinking_tokens = Some(v);
+        }
     }
 
     fn finish(
@@ -1958,15 +2206,18 @@ impl AnthropicStreamState {
         }
 
         let content: Vec<ContentBlock> = self.finished_blocks.into_values().collect();
-        let prompt_tokens = self.input_tokens + self.cache_read_tokens + self.cache_write_tokens;
+        let prompt_tokens = self
+            .input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens);
         let usage = TurnUsage {
             prompt_tokens,
             completion_tokens: self.output_tokens,
-            total_tokens: prompt_tokens + self.output_tokens,
+            total_tokens: prompt_tokens.saturating_add(self.output_tokens),
             cached_prompt_tokens: (self.cache_read_tokens > 0).then_some(self.cache_read_tokens),
             cache_write_prompt_tokens: (self.cache_write_tokens > 0)
                 .then_some(self.cache_write_tokens),
-            reasoning_output_tokens: None,
+            reasoning_output_tokens: self.thinking_tokens,
             estimated_cost_usd: None,
         };
 
@@ -2004,6 +2255,7 @@ impl AnthropicStreamState {
             usage,
             continuation: None,
             raw_events: self.raw_events,
+            model_usages: Vec::new(),
         })
     }
 }
@@ -2073,4 +2325,176 @@ fn summarize_anthropic_server_tool_result(block_type: &str, content: &Value) -> 
         }
     }
     (content.to_string(), false)
+}
+
+#[cfg(test)]
+mod container_reuse_tests {
+    use super::*;
+
+    fn assistant_with_container(container: Value) -> CanonicalMessage {
+        let mut provider_meta = ProviderOpaqueMeta::default();
+        provider_meta
+            .extra
+            .insert("anthropicContainer".to_owned(), container);
+        CanonicalMessage {
+            id: "a1".to_owned(),
+            role: MessageRole::Assistant,
+            content: Vec::new(),
+            phase: None,
+            provider: None,
+            api: None,
+            model: None,
+            stop_reason: None,
+            provider_meta,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+        }
+    }
+
+    /// The expiry is compared with the clock, so both sides of it are built from the clock: a
+    /// fixed date would flip this test the day it passed.
+    #[test]
+    fn a_container_is_reused_until_it_expires() {
+        let live = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let expired = (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+
+        let reusable = assistant_with_container(json!({ "id": "cntr_live", "expires_at": live }));
+        assert_eq!(
+            find_reusable_anthropic_container(std::slice::from_ref(&reusable)),
+            Some("cntr_live".to_owned())
+        );
+        // No expiry, or one that cannot be read, does not rule the container out.
+        for container in [
+            json!({ "id": "cntr_open" }),
+            json!({ "id": "cntr_open", "expires_at": "soon" }),
+            json!("cntr_open"),
+        ] {
+            assert_eq!(
+                find_reusable_anthropic_container(&[assistant_with_container(container)]),
+                Some("cntr_open".to_owned())
+            );
+        }
+
+        let gone = assistant_with_container(json!({ "id": "cntr_gone", "expires_at": expired }));
+        assert_eq!(
+            find_reusable_anthropic_container(std::slice::from_ref(&gone)),
+            None
+        );
+        // The newest assistant message decides: an older live container is not brought back
+        // once the newest one has expired.
+        assert_eq!(find_reusable_anthropic_container(&[reusable, gone]), None);
+    }
+
+    #[test]
+    fn response_format_merges_into_output_config_with_effort() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "summary": { "type": "string" } },
+            "required": ["summary"]
+        });
+        let mut opts = Map::new();
+        opts.insert(
+            "anthropic".to_string(),
+            json!({
+                "effort": "high",
+                "responseFormat": schema,
+            }),
+        );
+
+        let (payload, _betas, effort) =
+            build_anthropic_messages_payload("claude-sonnet-4-6", "sys", &[], &[], &opts, false);
+        assert_eq!(effort.as_deref(), Some("high"));
+        assert_eq!(
+            payload["output_config"],
+            json!({
+                "effort": "high",
+                "format": {
+                    "type": "json_schema",
+                    "schema": schema,
+                }
+            })
+        );
+
+        // Already-wrapped `json_schema` passes through cleanly without double-wrapping.
+        let mut wrapped_opts = Map::new();
+        wrapped_opts.insert(
+            "anthropic".to_string(),
+            json!({
+                "responseFormat": {
+                    "type": "json_schema",
+                    "schema": schema,
+                }
+            }),
+        );
+        let (wrapped_payload, _, _) = build_anthropic_messages_payload(
+            "claude-sonnet-4-6",
+            "sys",
+            &[],
+            &[],
+            &wrapped_opts,
+            false,
+        );
+        assert_eq!(
+            wrapped_payload["output_config"],
+            json!({
+                "format": {
+                    "type": "json_schema",
+                    "schema": schema,
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_anthropic_endpoint_avoids_double_appending_messages() {
+        assert_eq!(
+            resolve_anthropic_endpoint(Some("https://api.anthropic.com")),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            resolve_anthropic_endpoint(Some("https://api.anthropic.com/v1")),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            resolve_anthropic_endpoint(Some("https://api.anthropic.com/v1/messages")),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            resolve_anthropic_endpoint(Some("https://api.anthropic.com/v1/messages/")),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            resolve_anthropic_endpoint(Some("https://proxy.example.com/anthropic/messages")),
+            "https://proxy.example.com/anthropic/messages"
+        );
+    }
+
+    #[test]
+    fn optional_standard_params_respect_sampling_constraints() {
+        let mut opts = Map::new();
+        opts.insert(
+            "anthropic".to_string(),
+            json!({
+                "topP": 0.9,
+                "topK": 40,
+                "stopSequences": ["STOP", "END"],
+                "serviceTier": "auto",
+            }),
+        );
+
+        // Claude 4.5 without thinking emits all optional params.
+        let (payload, _, _) =
+            build_anthropic_messages_payload("claude-sonnet-4-5", "sys", &[], &[], &opts, false);
+        assert_eq!(payload["top_p"], json!(0.9));
+        assert_eq!(payload["top_k"], json!(40));
+        assert_eq!(payload["stop_sequences"], json!(["STOP", "END"]));
+        assert_eq!(payload["service_tier"], json!("auto"));
+
+        // Claude 4.7+ suppresses sampling params while keeping stop_sequences and service_tier.
+        let (v47_payload, _, _) =
+            build_anthropic_messages_payload("claude-opus-4-7", "sys", &[], &[], &opts, false);
+        assert!(v47_payload.get("top_p").is_none());
+        assert!(v47_payload.get("top_k").is_none());
+        assert_eq!(v47_payload["stop_sequences"], json!(["STOP", "END"]));
+        assert_eq!(v47_payload["service_tier"], json!("auto"));
+    }
 }

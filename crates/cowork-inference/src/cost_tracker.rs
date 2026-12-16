@@ -27,6 +27,14 @@ pub struct TurnUsage {
     pub estimated_cost_usd: Option<f64>,
 }
 
+/// One model's share of a step's usage, for a step that ran several models (for example a
+/// parent agent plus native subagents on a cheaper model).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelTurnUsage {
+    pub model: String,
+    pub usage: TurnUsage,
+}
+
 /// Session/turn USD cost breakdown including unattributed (`otherCostUsd`) costs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -203,6 +211,8 @@ pub struct SessionCostTracker {
     turns: Vec<TurnCostEntry>,
     model_order: Vec<String>,
     model_summaries: std::collections::HashMap<String, ModelUsageSummary>,
+    /// `provider:model` keys that have already counted the latest turn in their summary.
+    current_turn_model_keys: Vec<String>,
     listeners: Vec<ListenerFn>,
     lifetime_turn_count: usize,
     total_prompt_tokens: u64,
@@ -231,6 +241,7 @@ impl SessionCostTracker {
             turns: Vec::new(),
             model_order: Vec::new(),
             model_summaries: std::collections::HashMap::new(),
+            current_turn_model_keys: Vec::new(),
             listeners: Vec::new(),
             lifetime_turn_count: 0,
             total_prompt_tokens: 0,
@@ -260,6 +271,11 @@ impl SessionCostTracker {
             }),
         );
         tracker.turns = snapshot.turns.clone();
+        tracker.current_turn_model_keys = snapshot
+            .turns
+            .last()
+            .map(|t| vec![format!("{}:{}", t.provider.as_str(), t.model)])
+            .unwrap_or_default();
         for summary in &snapshot.by_model {
             let key = format!("{}:{}", summary.provider.as_str(), summary.model);
             tracker.model_order.push(key.clone());
@@ -275,7 +291,7 @@ impl SessionCostTracker {
                     .turns
                     .iter()
                     .map(|t| t.usage.cached_prompt_tokens.unwrap_or(0))
-                    .sum()
+                    .fold(0u64, u64::saturating_add)
             });
         tracker.total_cache_write_prompt_tokens =
             snapshot.total_cache_write_prompt_tokens.unwrap_or_else(|| {
@@ -283,7 +299,7 @@ impl SessionCostTracker {
                     .turns
                     .iter()
                     .map(|t| t.usage.cache_write_prompt_tokens.unwrap_or(0))
-                    .sum()
+                    .fold(0u64, u64::saturating_add)
             });
         tracker.total_reasoning_output_tokens =
             snapshot.total_reasoning_output_tokens.unwrap_or_else(|| {
@@ -291,7 +307,7 @@ impl SessionCostTracker {
                     .turns
                     .iter()
                     .map(|t| t.usage.reasoning_output_tokens.unwrap_or(0))
-                    .sum()
+                    .fold(0u64, u64::saturating_add)
             });
 
         tracker.has_unknown_cost_turns = (tracker.lifetime_turn_count > 0
@@ -359,20 +375,105 @@ impl SessionCostTracker {
         request_usages: Option<Option<&[TurnUsage]>>,
         engine: &PricingEngine,
     ) -> TurnCostEntry {
+        let entry = self.record_usage(
+            turn_id.into(),
+            provider,
+            model.into(),
+            usage,
+            request_usages,
+            engine,
+        );
+        self.finish_recording(entry)
+    }
+
+    /// Records one step whose `usage` may span several models, using the process environment's
+    /// `PricingEngine`. See [`Self::record_turn_by_model_with_engine`].
+    pub fn record_turn_by_model(
+        &mut self,
+        turn_id: impl Into<String>,
+        provider: ProviderName,
+        model: impl Into<String>,
+        usage: TurnUsage,
+        model_usages: &[ModelTurnUsage],
+    ) -> TurnCostEntry {
+        let engine = PricingEngine::from_process_env();
+        self.record_turn_by_model_with_engine(
+            turn_id,
+            provider,
+            model,
+            usage,
+            model_usages,
+            &engine,
+        )
+    }
+
+    /// Records one step whose `usage` may span several models. `model_usages` splits `usage` by
+    /// model; each model's tokens are priced at that model's rates and summed into its own
+    /// `byModel` entry, while the step still folds into one turn entry labelled `model`, and the
+    /// budget is checked once on the combined cost.
+    ///
+    /// An empty split, one that does not add up to `usage`, or one with no other model this
+    /// engine can price records exactly like [`Self::record_turn_with_engine`]. A model without
+    /// a price is charged at `model`'s rates rather than leaving the session cost unknown.
+    pub fn record_turn_by_model_with_engine(
+        &mut self,
+        turn_id: impl Into<String>,
+        provider: ProviderName,
+        model: impl Into<String>,
+        usage: TurnUsage,
+        model_usages: &[ModelTurnUsage],
+        engine: &PricingEngine,
+    ) -> TurnCostEntry {
         let turn_id = turn_id.into();
         let model = model.into();
+        let Some(slices) =
+            split_usage_by_priced_model(provider, &model, &usage, model_usages, engine)
+        else {
+            return self.record_turn_with_engine(turn_id, provider, model, usage, None, engine);
+        };
+        let mut entry = None;
+        for (slice_model, slice_usage) in slices {
+            entry = Some(self.record_usage(
+                turn_id.clone(),
+                provider,
+                slice_model,
+                slice_usage,
+                None,
+                engine,
+            ));
+        }
+        let entry = entry.expect("a model split always has at least one slice");
+        self.finish_recording(entry)
+    }
+
+    /// Folds one usage record into the turn entry, session totals and per-model summary,
+    /// without emitting events or checking the budget.
+    fn record_usage(
+        &mut self,
+        turn_id: String,
+        provider: ProviderName,
+        model: String,
+        usage: TurnUsage,
+        request_usages: Option<Option<&[TurnUsage]>>,
+        engine: &PricingEngine,
+    ) -> TurnCostEntry {
         let pricing = engine.resolve(provider, &model);
         let (cost_usd, cost_breakdown) =
             calculate_turn_usage_cost(&usage, pricing.as_ref(), request_usages);
 
         let now = Utc::now().to_rfc3339();
+        let model_key = format!("{}:{model}", provider.as_str());
         // A multi-step turn reports usage once per provider step under the same turn id. The
         // budget is charged per step, but the steps fold into one logical turn entry so
         // `totalTurns` / per-model `turns` / history are not inflated
-        // (`turnUsageAggregator.ts` records one aggregated entry per turn).
+        // (`turnUsageAggregator.ts` records one aggregated entry per turn). A model counts the
+        // turn once, however many of the turn's records it appears in.
         let (entry, counts_model_turn) = match self.turns.last_mut() {
             Some(existing) if existing.turn_id == turn_id => {
-                let same_model = existing.provider == provider && existing.model == model;
+                let first_for_model = !self.current_turn_model_keys.contains(&model_key);
+                if first_for_model {
+                    self.current_turn_model_keys.push(model_key);
+                }
                 existing.usage = merge_turn_usage(&existing.usage, &usage);
                 existing.estimated_cost_usd = match (existing.estimated_cost_usd, cost_usd) {
                     (Some(prev), Some(cur)) => Some(prev + cur),
@@ -383,7 +484,7 @@ impl SessionCostTracker {
                     _ => None,
                 };
                 existing.timestamp = now.clone();
-                (existing.clone(), !same_model)
+                (existing.clone(), first_for_model)
             }
             _ => {
                 let entry = TurnCostEntry {
@@ -399,16 +500,25 @@ impl SessionCostTracker {
                 };
                 self.turns.push(entry.clone());
                 self.lifetime_turn_count += 1;
+                self.current_turn_model_keys = vec![model_key];
                 (entry, true)
             }
         };
 
-        self.total_prompt_tokens += usage.prompt_tokens;
-        self.total_completion_tokens += usage.completion_tokens;
-        self.total_tokens += usage.total_tokens;
-        self.total_cached_prompt_tokens += usage.cached_prompt_tokens.unwrap_or(0);
-        self.total_cache_write_prompt_tokens += usage.cache_write_prompt_tokens.unwrap_or(0);
-        self.total_reasoning_output_tokens += usage.reasoning_output_tokens.unwrap_or(0);
+        self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(usage.prompt_tokens);
+        self.total_completion_tokens = self
+            .total_completion_tokens
+            .saturating_add(usage.completion_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(usage.total_tokens);
+        self.total_cached_prompt_tokens = self
+            .total_cached_prompt_tokens
+            .saturating_add(usage.cached_prompt_tokens.unwrap_or(0));
+        self.total_cache_write_prompt_tokens = self
+            .total_cache_write_prompt_tokens
+            .saturating_add(usage.cache_write_prompt_tokens.unwrap_or(0));
+        self.total_reasoning_output_tokens = self
+            .total_reasoning_output_tokens
+            .saturating_add(usage.reasoning_output_tokens.unwrap_or(0));
 
         self.record_session_cost(cost_usd, cost_breakdown);
         self.update_model_summary(
@@ -426,12 +536,18 @@ impl SessionCostTracker {
         }
 
         self.updated_at = now;
+        entry
+    }
+
+    /// Evaluates the budget on the new session cost and announces the recorded turn entry with
+    /// fresh `budget_status` flags.
+    fn finish_recording(&mut self, entry: TurnCostEntry) -> TurnCostEntry {
+        self.check_budget();
         let cumulative = self.get_snapshot();
         self.emit(&CostTrackerEvent::TurnRecorded {
             entry: Box::new(entry.clone()),
             cumulative: Box::new(cumulative),
         });
-        self.check_budget();
 
         entry
     }
@@ -594,23 +710,39 @@ impl SessionCostTracker {
             if counts_turn {
                 existing.turns += 1;
             }
-            existing.total_prompt_tokens += usage.prompt_tokens;
-            existing.total_completion_tokens += usage.completion_tokens;
-            existing.total_tokens += usage.total_tokens;
+            existing.total_prompt_tokens = existing
+                .total_prompt_tokens
+                .saturating_add(usage.prompt_tokens);
+            existing.total_completion_tokens = existing
+                .total_completion_tokens
+                .saturating_add(usage.completion_tokens);
+            existing.total_tokens = existing.total_tokens.saturating_add(usage.total_tokens);
             let cached = usage.cached_prompt_tokens.unwrap_or(0);
             if existing.total_cached_prompt_tokens.is_some() || cached > 0 {
-                existing.total_cached_prompt_tokens =
-                    Some(existing.total_cached_prompt_tokens.unwrap_or(0) + cached);
+                existing.total_cached_prompt_tokens = Some(
+                    existing
+                        .total_cached_prompt_tokens
+                        .unwrap_or(0)
+                        .saturating_add(cached),
+                );
             }
             let cwrite = usage.cache_write_prompt_tokens.unwrap_or(0);
             if existing.total_cache_write_prompt_tokens.is_some() || cwrite > 0 {
-                existing.total_cache_write_prompt_tokens =
-                    Some(existing.total_cache_write_prompt_tokens.unwrap_or(0) + cwrite);
+                existing.total_cache_write_prompt_tokens = Some(
+                    existing
+                        .total_cache_write_prompt_tokens
+                        .unwrap_or(0)
+                        .saturating_add(cwrite),
+                );
             }
             let reasoning = usage.reasoning_output_tokens.unwrap_or(0);
             if existing.total_reasoning_output_tokens.is_some() || reasoning > 0 {
-                existing.total_reasoning_output_tokens =
-                    Some(existing.total_reasoning_output_tokens.unwrap_or(0) + reasoning);
+                existing.total_reasoning_output_tokens = Some(
+                    existing
+                        .total_reasoning_output_tokens
+                        .unwrap_or(0)
+                        .saturating_add(reasoning),
+                );
             }
             match (existing.estimated_cost_usd, cost_usd) {
                 (Some(prev), Some(cur)) => {
@@ -700,12 +832,14 @@ impl SessionCostTracker {
 fn merge_turn_usage(total: &TurnUsage, next: &TurnUsage) -> TurnUsage {
     let sum_opt = |a: Option<u64>, b: Option<u64>| match (a, b) {
         (None, None) => None,
-        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
     };
     TurnUsage {
-        prompt_tokens: total.prompt_tokens + next.prompt_tokens,
-        completion_tokens: total.completion_tokens + next.completion_tokens,
-        total_tokens: total.total_tokens + next.total_tokens,
+        prompt_tokens: total.prompt_tokens.saturating_add(next.prompt_tokens),
+        completion_tokens: total
+            .completion_tokens
+            .saturating_add(next.completion_tokens),
+        total_tokens: total.total_tokens.saturating_add(next.total_tokens),
         cached_prompt_tokens: sum_opt(total.cached_prompt_tokens, next.cached_prompt_tokens),
         cache_write_prompt_tokens: sum_opt(
             total.cache_write_prompt_tokens,
@@ -716,10 +850,58 @@ fn merge_turn_usage(total: &TurnUsage, next: &TurnUsage) -> TurnUsage {
             next.reasoning_output_tokens,
         ),
         estimated_cost_usd: match (total.estimated_cost_usd, next.estimated_cost_usd) {
-            (Some(a), Some(b)) if a.is_finite() && b.is_finite() => Some(a + b),
+            (Some(a), Some(b)) if a.is_finite() && b.is_finite() && a >= 0.0 && b >= 0.0 => {
+                Some(a + b)
+            }
             _ => None,
         },
     }
+}
+
+fn turn_usage_is_empty(usage: &TurnUsage) -> bool {
+    usage.prompt_tokens == 0
+        && usage.completion_tokens == 0
+        && usage.total_tokens == 0
+        && usage.cached_prompt_tokens.unwrap_or(0) == 0
+        && usage.cache_write_prompt_tokens.unwrap_or(0) == 0
+        && usage.reasoning_output_tokens.unwrap_or(0) == 0
+        && usage.estimated_cost_usd.is_none()
+}
+
+/// Splits `usage` into `(model, usage)` slices to record, the primary `model` first. Slices of
+/// models `engine` cannot price fold into the primary. `None` means record `usage` whole under
+/// `model`: no split, a split that does not add up to `usage`, or nothing left to split out.
+fn split_usage_by_priced_model(
+    provider: ProviderName,
+    model: &str,
+    usage: &TurnUsage,
+    model_usages: &[ModelTurnUsage],
+    engine: &PricingEngine,
+) -> Option<Vec<(String, TurnUsage)>> {
+    let parts: Vec<TurnUsage> = model_usages.iter().map(|m| m.usage.clone()).collect();
+    if parts.is_empty() || !has_matching_token_usage(usage, &parts) {
+        return None;
+    }
+    let mut primary = TurnUsage::default();
+    let mut others: Vec<(String, TurnUsage)> = Vec::new();
+    for part in model_usages {
+        if part.model == model || engine.resolve(provider, &part.model).is_none() {
+            primary = merge_turn_usage(&primary, &part.usage);
+        } else if let Some((_, existing)) = others.iter_mut().find(|(m, _)| *m == part.model) {
+            *existing = merge_turn_usage(existing, &part.usage);
+        } else {
+            others.push((part.model.clone(), part.usage.clone()));
+        }
+    }
+    if others.is_empty() {
+        return None;
+    }
+    let mut slices = Vec::with_capacity(others.len() + 1);
+    if !turn_usage_is_empty(&primary) {
+        slices.push((model.to_owned(), primary));
+    }
+    slices.extend(others);
+    Some(slices)
 }
 
 fn validate_budget_thresholds(thresholds: BudgetThresholds) -> Result<(), InferenceError> {
@@ -748,21 +930,30 @@ fn validate_budget_thresholds(thresholds: BudgetThresholds) -> Result<(), Infere
 }
 
 fn has_matching_token_usage(usage: &TurnUsage, requests: &[TurnUsage]) -> bool {
-    let sum_prompt: u64 = requests.iter().map(|r| r.prompt_tokens).sum();
-    let sum_comp: u64 = requests.iter().map(|r| r.completion_tokens).sum();
-    let sum_tot: u64 = requests.iter().map(|r| r.total_tokens).sum();
+    let sum_prompt: u64 = requests
+        .iter()
+        .map(|r| r.prompt_tokens)
+        .fold(0u64, u64::saturating_add);
+    let sum_comp: u64 = requests
+        .iter()
+        .map(|r| r.completion_tokens)
+        .fold(0u64, u64::saturating_add);
+    let sum_tot: u64 = requests
+        .iter()
+        .map(|r| r.total_tokens)
+        .fold(0u64, u64::saturating_add);
     let sum_cached: u64 = requests
         .iter()
         .map(|r| r.cached_prompt_tokens.unwrap_or(0))
-        .sum();
+        .fold(0u64, u64::saturating_add);
     let sum_cwrite: u64 = requests
         .iter()
         .map(|r| r.cache_write_prompt_tokens.unwrap_or(0))
-        .sum();
+        .fold(0u64, u64::saturating_add);
     let sum_reason: u64 = requests
         .iter()
         .map(|r| r.reasoning_output_tokens.unwrap_or(0))
-        .sum();
+        .fold(0u64, u64::saturating_add);
 
     sum_prompt == usage.prompt_tokens
         && sum_comp == usage.completion_tokens
@@ -805,7 +996,10 @@ fn calculate_turn_usage_cost(
             );
             cost_usd += b.total_cost_usd;
             breakdown = breakdown.add(UsageCostBreakdown::from_token_breakdown(b));
-        } else if let Some(est) = req.estimated_cost_usd.filter(|v| v.is_finite()) {
+        } else if let Some(est) = req
+            .estimated_cost_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
             cost_usd += est;
             breakdown = breakdown.add(UsageCostBreakdown::from_unattributed(est));
         } else {

@@ -9,6 +9,5 @@
     "reasoningEffort": "high",
     "textVerbosity": "medium"
   },
-  "supportedReasoningEfforts": ["none", "minimal", "low", "medium", "high"],
-  "isDefault": false
+  "supportedReasoningEfforts": ["none", "minimal", "low", "medium", "high"]
 }

@@ -586,11 +586,35 @@ pub struct InstalledRuntimePointer {
     pub installed_packs: Vec<String>,
 }
 
+/// Validates that a runtime `asset` identifier is a single safe path segment without traversal.
+pub fn validate_runtime_asset(asset: &str) -> Result<()> {
+    let trimmed = asset.trim();
+    if trimmed.is_empty()
+        || trimmed != asset
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(EnvError::Manifest(format!(
+            "Invalid runtime asset identifier: {asset:?}"
+        )));
+    }
+    Ok(())
+}
+
 impl InstalledRuntimePointer {
     /// Resolves the on-disk runtime directory for this pointer (`runtime_dir` override if set,
     /// else `<homedir>/.cowork/runtime/<version>`, with fallback to `versions/<version>/<asset>`).
     pub fn resolve_runtime_dir(&self, homedir: &Path) -> Result<PathBuf> {
         validate_runtime_version(&self.version)?;
+        validate_runtime_asset(&self.asset)?;
         if let Some(explicit) = self
             .runtime_dir
             .as_deref()

@@ -393,18 +393,21 @@ enum FileLogCommand {
     Flush(oneshot::Sender<()>),
 }
 
+const FILE_LOG_QUEUE_CAPACITY: usize = 1024;
+
 #[derive(Clone)]
 pub struct ServerFileLog {
     logs_dir: PathBuf,
     retention_days: i64,
-    tx: mpsc::UnboundedSender<FileLogCommand>,
+    tx: mpsc::Sender<FileLogCommand>,
+    dropped_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     sweep_started: std::sync::Arc<AtomicBool>,
 }
 
 impl ServerFileLog {
     pub fn new(logs_dir: PathBuf, retention_days: Option<i64>) -> Self {
         let retention = retention_days.unwrap_or(DEFAULT_RETENTION_DAYS).max(1);
-        let (tx, mut rx) = mpsc::unbounded_channel::<FileLogCommand>();
+        let (tx, mut rx) = mpsc::channel::<FileLogCommand>(FILE_LOG_QUEUE_CAPACITY);
         let dir_for_worker = logs_dir.clone();
 
         let worker_fut = async move {
@@ -443,8 +446,13 @@ impl ServerFileLog {
             logs_dir,
             retention_days: retention,
             tx,
+            dropped_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sweep_started: std::sync::Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped_count.load(Ordering::Relaxed)
     }
 
     pub fn logs_dir(&self) -> &Path {
@@ -525,10 +533,16 @@ impl ServerFileLog {
     fn enqueue(&self, date_stamp: String, payload: Value) {
         if let Ok(mut serialized) = serde_json::to_string(&payload) {
             serialized.push('\n');
-            let _ = self.tx.send(FileLogCommand::Append {
-                date_stamp,
-                line: serialized,
-            });
+            if self
+                .tx
+                .try_send(FileLogCommand::Append {
+                    date_stamp,
+                    line: serialized,
+                })
+                .is_err()
+            {
+                self.dropped_count.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if !self.sweep_started.swap(true, Ordering::SeqCst) {
             let dir = self.logs_dir.clone();
@@ -541,7 +555,14 @@ impl ServerFileLog {
 
     pub async fn flush(&self) {
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(FileLogCommand::Flush(tx)).is_ok() {
+        if matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.tx.send(FileLogCommand::Flush(tx))
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
             let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
         }
     }

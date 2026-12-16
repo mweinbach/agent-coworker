@@ -1,0 +1,47 @@
+//! Consolidated `cowork-providers` integration test binary.
+
+mod anthropic_messages_foreign_thinking;
+mod anthropic_messages_incomplete_stream;
+mod anthropic_messages_role_alternation;
+mod anthropic_messages_sse;
+mod anthropic_messages_stop_reasons_and_request_shape;
+mod anthropic_messages_tool_schema_passthrough;
+mod bedrock_ambient_role_credentials;
+mod bedrock_configured_profile_tests;
+mod bedrock_converse_stream;
+mod bedrock_profile_credentials;
+mod bedrock_reasoning_option;
+mod bedrock_stream_hardening;
+mod bedrock_thinking_max_tokens;
+mod bedrock_tool_choice;
+mod bedrock_tool_result_images;
+#[cfg(unix)]
+mod bedrock_workspace_cowork_home;
+mod chat_completions_incomplete_stream;
+mod chat_completions_pi_parity;
+mod chat_completions_sse;
+mod chat_completions_tool_result_images;
+mod claude_sdk_and_antigravity_acp;
+mod codex_app_server_installer;
+mod codex_app_server_native_tools_and_options;
+#[cfg(unix)]
+mod codex_app_server_review_fixes;
+mod codex_app_server_stdio;
+mod codex_app_server_usage_and_text;
+mod google_interactions_cross_provider_replay;
+mod google_interactions_incomplete_stream;
+mod google_interactions_native_tool_events;
+mod google_interactions_response_format;
+mod google_interactions_sse;
+mod legacy_google_native_replay;
+mod live_lmstudio_smoke;
+mod lmstudio_default_model_cache_scope;
+mod native_tool_calling_and_capabilities;
+mod oauth_pkce_dual_stack;
+mod openai_responses_continuation_retry;
+mod openai_responses_cross_model_replay;
+mod openai_responses_sse;
+mod openai_responses_stream_hardening;
+mod provider_catalog;
+mod provider_catalog_snapshot;
+mod provider_specs_pipeline;

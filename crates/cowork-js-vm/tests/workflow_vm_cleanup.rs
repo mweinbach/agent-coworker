@@ -260,3 +260,125 @@ async fn cancellation_interrupts_pending_module_init() {
         "cancelled run took {elapsed:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn log_and_phase_flood_is_bounded_synchronously() {
+    struct CountingBridge {
+        logs: parking_lot::Mutex<Vec<String>>,
+        phases: parking_lot::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl WorkflowVmBridge for CountingBridge {
+        async fn on_meta(&self, _meta: WorkflowMeta) -> Result<(), String> {
+            Ok(())
+        }
+        async fn on_phase(&self, title: String) -> Result<(), String> {
+            self.phases.lock().push(title);
+            Ok(())
+        }
+        async fn on_log(&self, message: String) {
+            self.logs.lock().push(message);
+        }
+        async fn run_agent(
+            &self,
+            _raw_payload: String,
+            _cancel: CancellationToken,
+        ) -> WorkflowAgentBridgeReply {
+            HangingAgentBridge::reply(true, "ok")
+        }
+    }
+
+    let source = r#"
+export const meta = {
+  name: "log-flood",
+  description: "Bounds huge synchronous log floods before host channel enqueue",
+  phases: ["p"],
+};
+
+export default async function ({ log, phase }) {
+  const big = "a".repeat(256 * 1024);
+  for (let i = 0; i < 1500; i++) {
+    log(big);
+  }
+  for (let i = 0; i < 700; i++) {
+    phase("p");
+  }
+  return { ok: true };
+}
+"#;
+
+    let bridge = Arc::new(CountingBridge {
+        logs: parking_lot::Mutex::new(Vec::new()),
+        phases: parking_lot::Mutex::new(Vec::new()),
+    });
+    let opts = WorkflowVmRunOptions {
+        js: compile(source),
+        args_json: "{}".to_owned(),
+        budget_total: None,
+        run_timeout_ms: 10_000,
+        max_memory_bytes: 32 * 1024 * 1024,
+        cancel_token: None,
+    };
+
+    let value = execute_workflow_module(opts, Arc::clone(&bridge) as Arc<dyn WorkflowVmBridge>)
+        .await
+        .expect("bounded flood workflow should complete cleanly");
+    assert_eq!(value, serde_json::json!({ "ok": true }));
+
+    let logs = bridge.logs.lock();
+    assert!(
+        logs.len() <= 500,
+        "expected <= 500 logs, got {}",
+        logs.len()
+    );
+    assert!(
+        logs.iter().all(|l| l.len() <= 2_000),
+        "expected every log message clipped to <= 2000 bytes"
+    );
+    let total_log_bytes: usize = logs.iter().map(String::len).sum();
+    assert!(
+        total_log_bytes <= 1024 * 1024,
+        "expected total log bytes <= 1 MiB, got {total_log_bytes}"
+    );
+
+    let phases = bridge.phases.lock();
+    assert!(
+        phases.len() <= 500,
+        "expected <= 500 phase events, got {}",
+        phases.len()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workflow_journal_open_refuses_symlinked_cowork_dir() {
+    use cowork_js_vm::{WorkflowJournal, WorkflowJournalOpenOptions};
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let cowork_link = workspace.join(".cowork");
+    symlink(&outside, &cowork_link).unwrap();
+
+    let err = WorkflowJournal::open(WorkflowJournalOpenOptions {
+        project_cowork_dir: cowork_link,
+        run_id: "wf_symlink_test".to_owned(),
+        resume_from_run_id: None,
+        persist: true,
+    })
+    .await
+    .err()
+    .expect("must refuse symlinked .cowork directory");
+    assert!(
+        err.contains("symbolic link"),
+        "expected symbolic link refusal error, got: {err}"
+    );
+    assert!(
+        !outside.join("workflows").exists(),
+        "must not create workflows directory outside workspace through symlink"
+    );
+}

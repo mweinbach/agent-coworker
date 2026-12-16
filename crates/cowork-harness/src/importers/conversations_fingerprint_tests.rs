@@ -26,11 +26,26 @@ const COWORK_MESSAGES: &str =
 const EXPECTED_TYPESCRIPT: &str =
     include_str!("../../tests/fixtures/conversation_import_parity/expected_typescript.json");
 
+const CODEX_THREAD_PATH: &str = if cfg!(windows) {
+    r"C:\fixtures\codex\sessions\rollout-thread.jsonl"
+} else {
+    "/fixtures/codex/sessions/rollout-thread.jsonl"
+};
+
 fn expected(source_id: &str) -> Value {
     let all: Vec<Value> = serde_json::from_str(EXPECTED_TYPESCRIPT).expect("expected json");
-    all.into_iter()
+    let mut expected = all
+        .into_iter()
         .find(|c| c["sourceId"] == source_id)
-        .unwrap_or_else(|| panic!("no TypeScript expectation for {source_id}"))
+        .unwrap_or_else(|| panic!("no TypeScript expectation for {source_id}"));
+    // The source path is a fingerprint input. This digest uses the same JS fixture
+    // and JSON.stringify field order with the Windows absolute rollout path.
+    if cfg!(windows) && source_id == "codex-thread-1" {
+        expected["sourcePath"] = json!(CODEX_THREAD_PATH);
+        expected["fingerprint"] =
+            json!("fd3571ba86e1e1c153daccebda2dbf30693e7b65f62ada8c7fb2341bc44fb625");
+    }
+    expected
 }
 
 /// JavaScript numbers are doubles; compare item payloads with every number widened to f64.
@@ -151,7 +166,7 @@ fn codex_thread_fingerprint_and_item_ids_match_typescript() {
         "cwd": "/work/codex",
         "model": "gpt-5",
         "model_provider": "openai",
-        "rollout_path": "/fixtures/codex/sessions/rollout-thread.jsonl",
+        "rollout_path": CODEX_THREAD_PATH,
         "created_at_ms": null,
         "created_at": 1767225600,
         "updated_at_ms": 1767225660123_i64,
@@ -162,10 +177,7 @@ fn codex_thread_fingerprint_and_item_ids_match_typescript() {
     .cloned()
     .expect("row");
     let mut load = |path: &Path, warnings: &mut Vec<ConversationImportWarning>| {
-        assert_eq!(
-            path,
-            Path::new("/fixtures/codex/sessions/rollout-thread.jsonl")
-        );
+        assert_eq!(path, Path::new(CODEX_THREAD_PATH));
         parse_jsonl_records(CODEX_ROLLOUT_THREAD, warnings)
     };
     let conversation =

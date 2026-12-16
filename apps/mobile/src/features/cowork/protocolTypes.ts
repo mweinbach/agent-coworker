@@ -186,6 +186,18 @@ export const coworkThreadSchema = z
     pinnedAt: z.string().nullable().optional(),
     archived: z.boolean().optional(),
     archivedAt: z.string().nullable().optional(),
+    projectId: z.string().nullable().optional(),
+    sectionId: z.string().nullable().optional(),
+    unread: z.boolean().default(false),
+  })
+  .strict();
+
+const coworkThreadSectionSchema = z
+  .object({
+    id: nonEmptyStringSchema,
+    projectId: nonEmptyStringSchema,
+    name: z.string(),
+    position: z.number().int().nonnegative(),
   })
   .strict();
 
@@ -225,6 +237,8 @@ export const coworkThreadListResultSchema = z
   .object({
     threads: z.array(coworkThreadSchema),
     total: z.number().int().nonnegative(),
+    projectId: z.string().nullable().optional(),
+    sections: z.array(coworkThreadSectionSchema).optional(),
   })
   .strict();
 

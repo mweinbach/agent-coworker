@@ -1,10 +1,5 @@
 {
   "id": "deepseek-v4-flash",
   "provider": "opencode-zen",
-  "displayName": "DeepSeek V4 Flash",
-  "knowledgeCutoff": "Unknown",
-  "supportsImageInput": false,
-  "promptTemplate": "system.md",
-  "providerOptionsDefaults": {},
-  "isDefault": false
+  "promptTemplate": "system.md"
 }

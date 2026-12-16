@@ -24,10 +24,12 @@ import {
   buildPackagerConfig,
   buildPackPayloadArgs,
   collectInstallerArtifacts,
+  ensureLinuxAppRunExecutable,
   loadPackagerBaseConfig,
   parsePackageCliArgs,
   prepareMacSigningEnv,
   resolveCargoBuildEnv,
+  resolveCargoPackagerAppImageCacheDir,
   resolveDesktopBinariesDir,
   resolveMacArchiveNames,
   resolvePackageVersion,
@@ -239,6 +241,88 @@ describe("desktop_rune_package CLI and build config helpers", () => {
       } finally {
         await fs.rm(outDir, { recursive: true, force: true });
       }
+    }
+  });
+
+  test("resolves cargo-packager AppImage cache dir and ensures AppRun is 0755", async () => {
+    expect(
+      resolveCargoPackagerAppImageCacheDir(
+        { XDG_CACHE_HOME: "/custom/cache", HOME: "/home/runner" },
+        "/fallback",
+      ),
+    ).toBe("/custom/cache/.cargo-packager/AppImage");
+    expect(
+      resolveCargoPackagerAppImageCacheDir(
+        {
+          XDG_CACHE_HOME: "relative/cache",
+          HOME: "/home/runner",
+          COWORK_HOME_OVERRIDE: "/ignored/home",
+        },
+        "/fallback",
+      ),
+    ).toBe("/home/runner/.cache/.cargo-packager/AppImage");
+    expect(resolveCargoPackagerAppImageCacheDir({}, "/fallback")).toBe(
+      "/fallback/.cache/.cargo-packager/AppImage",
+    );
+
+    const tempDir = await makeTempDir("cowork-apprun-");
+    try {
+      const cacheDir = path.join(tempDir, "AppImage");
+      const fakeBytes = new TextEncoder().encode("fake-apprun-binary");
+      const fakeSha256 = createHash("sha256").update(fakeBytes).digest("hex");
+      const downloadedUrls: string[] = [];
+
+      const downloadedPath = await ensureLinuxAppRunExecutable({
+        arch: "x64",
+        cacheDir,
+        expectedSha256: fakeSha256,
+        download: async (url) => {
+          downloadedUrls.push(url);
+          return fakeBytes;
+        },
+      });
+      expect(downloadedPath).toBe(path.join(cacheDir, "AppRun-x86_64"));
+      expect(downloadedUrls).toEqual([
+        "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64",
+      ]);
+      expect(await fs.readdir(cacheDir)).toEqual(["AppRun-x86_64"]);
+      if (process.platform !== "win32") {
+        expect((await fs.stat(downloadedPath)).mode & 0o777).toBe(0o755);
+      }
+
+      // Existing cached AppRun with cargo-packager's 0764 mode is chmodded without re-downloading.
+      if (process.platform !== "win32") {
+        await fs.chmod(downloadedPath, 0o764);
+      }
+      await ensureLinuxAppRunExecutable({
+        arch: "x64",
+        cacheDir,
+        download: async () => {
+          throw new Error("should not re-download existing AppRun");
+        },
+      });
+      if (process.platform !== "win32") {
+        expect((await fs.stat(downloadedPath)).mode & 0o777).toBe(0o755);
+      }
+
+      // Default pinned SHA-256 rejects tampered downloads without writing the target file.
+      const mismatchUrls: string[] = [];
+      await expect(
+        ensureLinuxAppRunExecutable({
+          arch: "arm64",
+          cacheDir,
+          download: async (url) => {
+            mismatchUrls.push(url);
+            return new TextEncoder().encode("corrupt");
+          },
+        }),
+      ).rejects.toThrow(/SHA-256 mismatch/);
+      expect(mismatchUrls).toEqual([
+        "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-aarch64",
+      ]);
+      expect(await fs.readdir(cacheDir)).toEqual(["AppRun-x86_64"]);
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
 
@@ -575,6 +659,15 @@ describe("desktop_rune_package CLI and build config helpers", () => {
     expect(() => validateUpdaterPublicKey({ requireSign: false, skipSign: false })).not.toThrow();
     expect(() =>
       validateUpdaterPublicKey({ requireSign: true, skipSign: false, updaterPublicKey: ed25519 }),
+    ).not.toThrow();
+    const leadingSlashEd25519 = Buffer.alloc(32, 0xff).toString("base64");
+    expect(leadingSlashEd25519.startsWith("/")).toBe(true);
+    expect(() =>
+      validateUpdaterPublicKey({
+        requireSign: true,
+        skipSign: false,
+        updaterPublicKey: leadingSlashEd25519,
+      }),
     ).not.toThrow();
     // A legacy Minisign public key (42 bytes starting with "Ed" / RW...) or garbage is rejected.
     const minisignBytes = Buffer.alloc(42, 0x2a);
@@ -1525,6 +1618,11 @@ describe("Windows Authenticode signing policy, Ed25519 key CLI checks, and legac
     expect(workflow).toContain("refs/heads/main");
     expect(workflow).toContain("refs/tags/*");
     expect(workflow).toContain('--pubkey "$COWORK_UPDATER_PUBKEY"');
+    expect(workflow).toContain("MSYS2_ENV_CONV_EXCL:");
+    expect(workflow).toContain("COWORK_UPDATER_PUBKEY=");
+    expect(workflow).toContain("WIN_CSC_LINK=");
+    expect(workflow).toContain("WIN_CSC_KEY_PASSWORD=");
+    expect(workflow).toContain("WINDOWS_SIGN_COMMAND=");
     expect(workflow).toContain("secrets.COWORK_UPDATER_SIGNING_KEY");
     expect(workflow).not.toContain("CARGO_PACKAGER_SIGN_PRIVATE_KEY");
     expect(workflow).toContain('args+=("--require-windows-sign")');

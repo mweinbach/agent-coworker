@@ -338,6 +338,10 @@ jobs:
           # Base64 Ed25519 public key compiled into cowork-desktop. The matching signing key never
           # reaches packaging: latest.json is signed once, in assemble-candidate.
           COWORK_UPDATER_PUBKEY: ${{ vars.COWORK_UPDATER_PUBKEY }}
+          # Prevent Git Bash / MSYS2 on Windows from rewriting non-path env values
+          # starting with `/` (such as base64 COWORK_UPDATER_PUBKEY or Windows signing
+          # credentials) into Windows paths when invoking native `bun.exe`.
+          MSYS2_ENV_CONV_EXCL: "COWORK_UPDATER_PUBKEY=;WIN_CSC_LINK=;WIN_CSC_KEY_PASSWORD=;WINDOWS_CERTIFICATE_THUMBPRINT=;WINDOWS_SIGN_COMMAND=;WINDOWS_SIGN_PUBLISHER=;COWORK_POSTHOG_KEY="
           # Platform signing secrets reach this step only on a signed run. An unsigned run packages
           # whatever ref was dispatched and never needs them.
           COWORK_SENTRY_DSN: ${{ vars.COWORK_SENTRY_DSN }}

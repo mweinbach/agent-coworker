@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { which } from "../src/platform/exec";
@@ -953,6 +955,80 @@ async function findCargoPackagerBin(env: NodeJS.ProcessEnv): Promise<string> {
   );
 }
 
+// Matches `cargo-packager` 0.11.8 (`crates/packager/src/package/appimage/mod.rs`),
+// which writes downloaded `AppRun-<arch>` with mode `0o764` (`0o744` after `cp` under
+// umask `0022`). Newer `appimagetool` builds reject `AppRun` unless it is at least `0755`,
+// and `cargo-packager` skips downloading when the cached file already exists.
+const LINUX_APPRUN_RELEASE_BASE_URL =
+  "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old";
+const LINUX_APPRUN_SHA256 = {
+  x86_64: "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f",
+  aarch64: "072f17c0895a85c490282fe5395c5007e5fc75da727e553b3b8fb680feb11578",
+} as const;
+
+export function resolveCargoPackagerAppImageCacheDir(
+  env: NodeJS.ProcessEnv = process.env,
+  fallbackHomeDir: string = os.homedir(),
+): string {
+  const xdg = env.XDG_CACHE_HOME?.trim();
+  // Matches `dirs::cache_dir()` on Linux: uses `$XDG_CACHE_HOME` only when absolute,
+  // otherwise `$HOME/.cache` (ignoring `COWORK_HOME_OVERRIDE`, which `cargo-packager` ignores).
+  if (xdg && path.posix.isAbsolute(xdg)) {
+    return path.posix.join(xdg, ".cargo-packager", "AppImage");
+  }
+  const envHome = env.HOME?.trim();
+  const homeDir = envHome ? path.posix.resolve(envHome) : fallbackHomeDir;
+  return path.posix.join(homeDir, ".cache", ".cargo-packager", "AppImage");
+}
+
+async function downloadAppRunBytes(url: string): Promise<Uint8Array> {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to download ${url}: HTTP ${response.status} ${response.statusText}`);
+  }
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+export async function ensureLinuxAppRunExecutable(params: {
+  arch: string;
+  env?: NodeJS.ProcessEnv;
+  cacheDir?: string;
+  download?: (url: string) => Promise<Uint8Array>;
+  expectedSha256?: string;
+}): Promise<string> {
+  const linuxArch = normalizeArchName(params.arch) === "arm64" ? "aarch64" : "x86_64";
+  const cacheDir = params.cacheDir ?? resolveCargoPackagerAppImageCacheDir(params.env);
+  const fileName = `AppRun-${linuxArch}`;
+  const appRunPath = path.join(cacheDir, fileName);
+
+  if (await pathExists(appRunPath)) {
+    await fs.chmod(appRunPath, 0o755);
+    return appRunPath;
+  }
+
+  const url = `${LINUX_APPRUN_RELEASE_BASE_URL}/${fileName}`;
+  const expectedSha256 = params.expectedSha256 ?? LINUX_APPRUN_SHA256[linuxArch];
+  const bytes = params.download ? await params.download(url) : await downloadAppRunBytes(url);
+  const actualSha256 = createHash("sha256").update(bytes).digest("hex");
+  if (actualSha256 !== expectedSha256) {
+    throw new Error(
+      `SHA-256 mismatch for ${fileName} from ${url}: expected ${expectedSha256}, got ${actualSha256}.`,
+    );
+  }
+
+  await fs.mkdir(cacheDir, { recursive: true });
+  const tmpPath = path.join(cacheDir, `${fileName}.tmp-${process.pid}-${Date.now()}`);
+  try {
+    await fs.writeFile(tmpPath, bytes);
+    await fs.chmod(tmpPath, 0o755);
+    await fs.rename(tmpPath, appRunPath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true });
+    throw err;
+  }
+  return appRunPath;
+}
+
 export interface ResolvedWindowsSigningInput {
   kind: "command" | "thumbprint" | "pfx" | "none";
   signCommand?: string;
@@ -1641,19 +1717,21 @@ export async function runRunePackage(
     const configPath = path.join(workDir, "packager.config.json");
     await fs.writeFile(configPath, `${JSON.stringify(resolvedConfig, null, 2)}\n`, "utf8");
 
+    const packagerEnv = buildCargoPackagerEnv({
+      buildEnv,
+      macSigningEnv: macSigning.env,
+      skipNotarize: cli.skipSign || cli.skipNotarize,
+    });
+    if (cli.platform === "linux" && cli.formats.includes("appimage")) {
+      await ensureLinuxAppRunExecutable({ arch: cli.arch, env: packagerEnv });
+    }
+
     console.log(
       `[package] Running cargo-packager (${platformKey}, formats: ${cli.formats.join(",")})...`,
     );
     await runCommand(
       [cargoPackagerBin, "--config", configPath, "--formats", cli.formats.join(",")],
-      {
-        cwd: root,
-        env: buildCargoPackagerEnv({
-          buildEnv,
-          macSigningEnv: macSigning.env,
-          skipNotarize: cli.skipSign || cli.skipNotarize,
-        }),
-      },
+      { cwd: root, env: packagerEnv },
     );
 
     const artifacts: string[] = [];

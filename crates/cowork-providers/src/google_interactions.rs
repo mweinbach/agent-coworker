@@ -751,20 +751,33 @@ fn resolve_google_api_key(
     ))
 }
 
+fn is_google_model_not_found_message(lower: &str) -> bool {
+    (lower.contains("model '") && lower.contains("not found"))
+        || (lower.contains("model \"") && lower.contains("not found"))
+        || lower.contains("model not found")
+        || lower.contains("unknown model")
+        || (lower.contains("models/") && lower.contains("is not found"))
+}
+
 fn is_invalid_google_continuation_error(err: &ProviderTransportError) -> bool {
-    // A stored interaction that expired or was deleted surfaces as `not_found` / 404; a missing
-    // model (`model_not_found`, also 404) would fail the full replay the same way.
-    match err.code.as_deref() {
-        Some("model_not_found") => return false,
-        Some("not_found") => return true,
-        None if err.status == Some(404) => return true,
-        _ => {}
-    }
     let lower = err.message.to_ascii_lowercase();
     let mentions_id = lower.contains("interaction_id")
         || lower.contains("interaction id")
         || lower.contains("previous_interaction_id")
         || lower.contains("previous interaction");
+    // A stored interaction that expired or was deleted surfaces as `not_found` / 404; a missing
+    // model (`model_not_found`, or a 404 naming a missing model) would fail the full replay
+    // the same way.
+    if err.code.as_deref() == Some("model_not_found")
+        || (!mentions_id && is_google_model_not_found_message(&lower))
+    {
+        return false;
+    }
+    match err.code.as_deref() {
+        Some("not_found") => return true,
+        None if err.status == Some(404) => return true,
+        _ => {}
+    }
     if !mentions_id {
         return false;
     }
@@ -4116,6 +4129,16 @@ mod interactions_wire_tests {
             404,
             Some("model_not_found"),
             "previous interaction model not found"
+        )));
+        assert!(!is_invalid_google_continuation_error(&http_error(
+            404,
+            None,
+            "HTTP 404: Model 'gemini-4-cobalt-m-eap' not found. Did you mean 'gemini-4-carbon'?"
+        )));
+        assert!(!is_invalid_google_continuation_error(&http_error(
+            404,
+            Some("not_found"),
+            "HTTP 404: Model 'gemini-4-cobalt-m-eap' not found. Please verify the model name."
         )));
         assert!(!is_invalid_google_continuation_error(&http_error(
             400,

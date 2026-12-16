@@ -714,3 +714,365 @@ else:
     }
     assert_eq!(count(), 6);
 }
+
+#[tokio::test]
+async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
+    use cowork_config::{ModelDiscoveryResult, ModelDiscoverySource, write_model_discovery_cache};
+    use cowork_providers::catalog::read_provider_catalog_snapshot;
+
+    let base = test_temp_base().join(format!("cowork-cat-google-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base = std::fs::canonicalize(&base).unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("HOME".to_string(), base.to_string_lossy().into_owned());
+    env.insert(
+        "COWORK_HOME_OVERRIDE".to_string(),
+        base.to_string_lossy().into_owned(),
+    );
+    let paths = get_ai_coworker_paths(Some(&base), &env);
+
+    save_provider_connection(
+        &paths,
+        StoredConnection {
+            service: ProviderName::Google,
+            mode: ConnectionMode::ApiKey,
+            method_id: Some("api_key".into()),
+            api_key: Some("goog-test-key-123456".into()),
+            values: None,
+            updated_at: Utc::now().to_rfc3339(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let api_payload = json!({
+        "models": [
+            {
+                "name": "models/gemini-4-cobalt-m-eap",
+                "displayName": "[Confidential] Gemini 4 Cobalt-M EAP",
+                "description": "[Confidential] Gemini 4 Cobalt-M EAP",
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]
+            },
+            {
+                "name": "models/gemini-4-helium-eap",
+                "displayName": "[Confidential] Gemini 4 Helium EAP",
+                "description": "[Confidential] Gemini 4 Helium EAP",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-4-hydrogen-compaction-eap",
+                "displayName": "[Confidential] Gemini 4 Hydrogen Compaction EAP",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-4-flash-compaction-eap",
+                "displayName": "[Confidential] Gemini 4 Flash Compaction EAP",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-robotics-er-2-preview",
+                "displayName": "Gemini Robotics-ER 2 Preview",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-2.5-computer-use-preview-10-2025",
+                "displayName": "Gemini 2.5 Computer Use Preview 10-2025",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-2.5-flash-preview-tts",
+                "displayName": "Gemini 2.5 Flash Preview TTS",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-embedding-001",
+                "displayName": "Gemini Embedding 001",
+                "supportedGenerationMethods": ["embedContent"]
+            },
+            {
+                "name": "models/gemma-4-31b-it",
+                "displayName": "Gemma 4 31B IT",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-nano-banana-2.1",
+                "displayName": "Nano Banana 2.1",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-3.1-pro-preview",
+                "displayName": "Gemini 3.1 Pro Preview",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-4-carbon",
+                "displayName": "Gemini 4 Carbon",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-4-hydrogen",
+                "displayName": "Gemini 4 Hydrogen",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-4-neon",
+                "displayName": "Gemini 4 Neon",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-omni-1.2-flash",
+                "displayName": "Gemini Omni 1.2 Flash",
+                "supportedGenerationMethods": ["generateContent"]
+            }
+        ]
+    });
+
+    let body_text = api_payload.to_string();
+    let app = Router::new().route(
+        "/v1beta/models",
+        get(move || {
+            let body = body_text.clone();
+            async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut base_url_overrides = HashMap::new();
+    base_url_overrides.insert(
+        ProviderName::Google,
+        format!("http://127.0.0.1:{port}/v1beta/models"),
+    );
+    base_url_overrides.insert(ProviderName::Lmstudio, "http://127.0.0.1:9".to_string());
+    base_url_overrides.insert(
+        ProviderName::OpencodeGo,
+        "http://127.0.0.1:9/v1".to_string(),
+    );
+    base_url_overrides.insert(
+        ProviderName::OpencodeZen,
+        "http://127.0.0.1:9/v1".to_string(),
+    );
+
+    // Reproduce the user's preferences: curated default disabled, Gemini 4 + EAP enabled.
+    set_model_preferences(
+        &paths,
+        ProviderName::Google,
+        &[
+            ModelPreferenceUpdate {
+                id: "gemini-3.1-pro-preview".into(),
+                enabled: false,
+            },
+            ModelPreferenceUpdate {
+                id: "gemini-4-carbon".into(),
+                enabled: true,
+            },
+            ModelPreferenceUpdate {
+                id: "gemini-4-hydrogen".into(),
+                enabled: true,
+            },
+            ModelPreferenceUpdate {
+                id: "gemini-4-neon".into(),
+                enabled: true,
+            },
+            ModelPreferenceUpdate {
+                id: "gemini-4-cobalt-m-eap".into(),
+                enabled: true,
+            },
+            ModelPreferenceUpdate {
+                id: "gemini-4-helium-eap".into(),
+                enabled: true,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let opts = CatalogBuildOptions {
+        built_in_dir: BUILTIN_DIR.into(),
+        homedir: base.clone(),
+        env: env.clone(),
+        provider_options: None,
+        refresh: true,
+        discovery_timeout_ms: Some(3_000),
+        base_url_overrides: base_url_overrides.clone(),
+    };
+    let cat = build_provider_catalog(&opts).await;
+    srv.abort();
+
+    let google = cat
+        .all
+        .iter()
+        .find(|e| e.id == ProviderName::Google)
+        .unwrap();
+    let ids: Vec<&str> = google.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "gemini-3.1-pro-preview",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-omni-1.2-flash",
+            "gemini-nano-banana-2.1",
+            "gemini-4-cobalt-m-eap",
+            "gemini-4-helium-eap",
+        ],
+        "expected curated -> models.dev (newest first) -> other non-EAP -> EAP"
+    );
+
+    // Leading `[Confidential] ` is stripped while keeping model IDs and `EAP` intact.
+    let cobalt = google
+        .models
+        .iter()
+        .find(|m| m.id == "gemini-4-cobalt-m-eap")
+        .unwrap();
+    assert_eq!(cobalt.display_name, "Gemini 4 Cobalt-M EAP");
+    let helium = google
+        .models
+        .iter()
+        .find(|m| m.id == "gemini-4-helium-eap")
+        .unwrap();
+    assert_eq!(helium.display_name, "Gemini 4 Helium EAP");
+
+    // Disabled static default repairs to the top enabled non-EAP model, never Cobalt-M EAP.
+    assert_eq!(google.default_model, "gemini-4-neon");
+    assert_eq!(
+        cat.default.get("google").map(String::as_str),
+        Some("gemini-4-neon")
+    );
+
+    let enabled_ids: Vec<&str> = google
+        .models
+        .iter()
+        .filter(|m| m.enabled != Some(false))
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(
+        enabled_ids,
+        vec![
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-4-cobalt-m-eap",
+            "gemini-4-helium-eap",
+        ]
+    );
+
+    // Stale cache written before this fix is normalized, filtered, and sorted on read too.
+    write_model_discovery_cache(
+        &paths,
+        ProviderName::Google,
+        ModelDiscoveryResult {
+            provider: ProviderName::Google,
+            source: ModelDiscoverySource::Api,
+            models: serde_json::from_value(json!([
+                {
+                    "id": "gemini-4-cobalt-m-eap",
+                    "displayName": "[Confidential] Gemini 4 Cobalt-M EAP",
+                    "description": "[Confidential] Gemini 4 Cobalt-M EAP"
+                },
+                {
+                    "id": "gemini-4-hydrogen-compaction-eap",
+                    "displayName": "[Confidential] Gemini 4 Hydrogen Compaction EAP"
+                },
+                {
+                    "id": "gemini-robotics-er-2-preview",
+                    "displayName": "Gemini Robotics-ER 2 Preview"
+                },
+                {
+                    "id": "gemini-4-secret-preview",
+                    "displayName": "[Confidential] Gemini 4 Secret Preview",
+                    "description": "[Confidential] Gemini 4 Secret Preview"
+                },
+                {
+                    "id": "gemini-4-carbon",
+                    "displayName": "Gemini 4 Carbon"
+                },
+                {
+                    "id": "gemini-4-neon",
+                    "displayName": "Gemini 4 Neon"
+                }
+            ]))
+            .unwrap(),
+            updated_at: None,
+            expires_at: None,
+            message: None,
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let snapshot = read_provider_catalog_snapshot(&CatalogBuildOptions {
+        refresh: false,
+        ..opts.clone()
+    })
+    .await;
+    let snap_google = snapshot
+        .all
+        .iter()
+        .find(|e| e.id == ProviderName::Google)
+        .unwrap();
+    let snap_ids: Vec<&str> = snap_google.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        snap_ids,
+        vec![
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-cobalt-m-eap",
+            "gemini-4-secret-preview",
+        ]
+    );
+    assert_eq!(snap_google.default_model, "gemini-4-neon");
+    assert_eq!(snap_google.models[2].display_name, "Gemini 4 Cobalt-M EAP");
+    assert_eq!(
+        snap_google.models[3].display_name,
+        "Gemini 4 Secret Preview"
+    );
+
+    // When the user disables every non-EAP model, default repair still falls back to an enabled EAP model.
+    set_model_preferences(
+        &paths,
+        ProviderName::Google,
+        &[
+            ModelPreferenceUpdate {
+                id: "gemini-4-neon".into(),
+                enabled: false,
+            },
+            ModelPreferenceUpdate {
+                id: "gemini-4-carbon".into(),
+                enabled: false,
+            },
+            ModelPreferenceUpdate {
+                id: "gemini-4-cobalt-m-eap".into(),
+                enabled: true,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let only_eap = read_provider_catalog_snapshot(&CatalogBuildOptions {
+        refresh: false,
+        ..opts
+    })
+    .await;
+    let only_eap_google = only_eap
+        .all
+        .iter()
+        .find(|e| e.id == ProviderName::Google)
+        .unwrap();
+    assert_eq!(only_eap_google.default_model, "gemini-4-cobalt-m-eap");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

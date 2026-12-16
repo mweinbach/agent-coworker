@@ -285,6 +285,87 @@ fn model_deny_regex() -> &'static Regex {
     })
 }
 
+/// Non-chat Google model families surfaced by `/v1beta/models` with `generateContent`.
+fn is_excluded_google_model(model_id: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[-_])(compaction|robotics|computer[-_ ]?use)(?:$|[-_])")
+            .expect("valid google model exclude regex")
+    });
+    re.is_match(model_id.trim())
+}
+
+/// Strips Google's redundant leading `[Confidential] ` tag from display labels while keeping the
+/// model ID and remaining qualifiers (such as `EAP`) intact.
+fn normalize_google_display_name(raw: &str) -> String {
+    static PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PREFIX_RE.get_or_init(|| {
+        Regex::new(r"(?i)^\[confidential\]\s*").expect("valid confidential prefix regex")
+    });
+    let trimmed = raw.trim();
+    let stripped = re.replace(trimmed, "");
+    let cleaned = stripped.trim();
+    if cleaned.is_empty() {
+        trimmed.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// True for Google EAP or `[Confidential]` models that should never outrank stable/curated
+/// models in picker ordering or automatic default-model selection.
+fn is_google_eap_or_confidential_model(
+    model_id: &str,
+    display_name: &str,
+    description: Option<&str>,
+) -> bool {
+    static EAP_RE: OnceLock<Regex> = OnceLock::new();
+    let eap_re = EAP_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[-_])(eap|confidential)(?:$|[-_])").expect("valid google eap regex")
+    });
+    if eap_re.is_match(model_id.trim()) {
+        return true;
+    }
+    let has_confidential_tag = |s: &str| s.to_ascii_lowercase().contains("[confidential]");
+    has_confidential_tag(display_name) || description.is_some_and(has_confidential_tag)
+}
+
+/// Sort rank for Google models:
+/// 0. Curated overlays (`config/models/google/*.json`), default first
+/// 1. Non-deprecated models.dev entries, newest release date first
+/// 2. Other non-EAP, non-confidential discovered models
+/// 3. EAP / `[Confidential]` models
+fn google_model_rank<'a>(
+    id: &str,
+    display_name: &str,
+    description: Option<&str>,
+    supported_by_id: &'a HashMap<String, SupportedModel>,
+) -> (u8, bool, std::cmp::Reverse<&'a str>) {
+    if let Some(sup) = supported_by_id.get(id) {
+        if !sup.origin.catalog_only {
+            return (0, !sup.is_default, std::cmp::Reverse(""));
+        }
+        let release = sup.origin.release_date.as_deref().unwrap_or("");
+        return (1, false, std::cmp::Reverse(release));
+    }
+    if is_google_eap_or_confidential_model(id, display_name, description) {
+        (3, false, std::cmp::Reverse(""))
+    } else {
+        (2, false, std::cmp::Reverse(""))
+    }
+}
+
+fn compare_google_models(
+    a: (&str, &str, Option<&str>),
+    b: (&str, &str, Option<&str>),
+    supported_by_id: &HashMap<String, SupportedModel>,
+) -> std::cmp::Ordering {
+    google_model_rank(a.0, a.1, a.2, supported_by_id)
+        .cmp(&google_model_rank(b.0, b.1, b.2, supported_by_id))
+        .then_with(|| locale_compare_ids(a.1, b.1))
+        .then_with(|| locale_compare_ids(a.0, b.0))
+}
+
 fn is_openai_reasoning_id(model_id: &str) -> bool {
     let lower = model_id.trim().to_ascii_lowercase();
     lower.starts_with("gpt-5")
@@ -686,21 +767,24 @@ async fn discover_api_models_http(
             if (!methods.contains(&"generateContent")
                 && !methods.contains(&"streamGenerateContent"))
                 || !raw_name.to_ascii_lowercase().starts_with("gemini-")
-                || model_deny_regex().is_match(raw_name)
+                || (!supported_ids.contains(raw_name)
+                    && (model_deny_regex().is_match(raw_name)
+                        || is_excluded_google_model(raw_name)))
             {
                 continue;
             }
             let sup = supported_by_id.get(raw_name);
             let gr = google_reasoning_for_model(raw_name);
+            let raw_display_name = rec
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| sup.map(|s| s.display_name.clone()))
+                .unwrap_or_else(|| humanize_model_id(raw_name));
             models.push(CachedModelDiscoveryModel {
                 id: raw_name.to_string(),
                 model: None,
-                display_name: rec
-                    .get("displayName")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .or_else(|| sup.map(|s| s.display_name.clone()))
-                    .unwrap_or_else(|| humanize_model_id(raw_name)),
+                display_name: normalize_google_display_name(&raw_display_name),
                 description: rec
                     .get("description")
                     .and_then(Value::as_str)
@@ -719,6 +803,13 @@ async fn discover_api_models_http(
                 runtime_overrides: None,
             });
         }
+        models.sort_by(|a, b| {
+            compare_google_models(
+                (&a.id, &a.display_name, a.description.as_deref()),
+                (&b.id, &b.display_name, b.description.as_deref()),
+                &supported_by_id,
+            )
+        });
         return Ok(ModelDiscoveryResult {
             provider,
             source: ModelDiscoverySource::Api,
@@ -1168,6 +1259,12 @@ fn catalog_entry_from_discovery(
             .map(|s| s.id.clone())
             .or_else(|| dm.model.clone())
             .unwrap_or_else(|| dm.id.clone());
+        if provider == ProviderName::Google
+            && sup.is_none()
+            && is_excluded_google_model(&resolved_id)
+        {
+            continue;
+        }
         if dm.is_default == Some(true) && discovered_default.is_none() {
             discovered_default = Some(resolved_id.clone());
         }
@@ -1194,15 +1291,22 @@ fn catalog_entry_from_discovery(
             })
             .or_else(|| sup.and_then(static_reasoning_for_supported));
 
+        let raw_display_name = if dm.display_name.trim().is_empty() {
+            sup.map(|s| s.display_name.clone())
+                .unwrap_or_else(|| resolved_id.clone())
+        } else {
+            dm.display_name.clone()
+        };
+        let display_name = if provider == ProviderName::Google {
+            normalize_google_display_name(&raw_display_name)
+        } else {
+            raw_display_name
+        };
+
         models.push(ProviderCatalogModelEntry {
             id: resolved_id.clone(),
             model: dm.model.clone().filter(|m| m != &resolved_id),
-            display_name: if dm.display_name.trim().is_empty() {
-                sup.map(|s| s.display_name.clone())
-                    .unwrap_or_else(|| resolved_id.clone())
-            } else {
-                dm.display_name.clone()
-            },
+            display_name,
             description: dm.description.clone(),
             knowledge_cutoff: sup
                 .map(|s| s.knowledge_cutoff.clone())
@@ -1216,6 +1320,16 @@ fn catalog_entry_from_discovery(
             runtime_options: dm.runtime_options.clone(),
             runtime_overrides: dm.runtime_overrides.clone(),
             enabled: None,
+        });
+    }
+
+    if provider == ProviderName::Google {
+        models.sort_by(|a, b| {
+            compare_google_models(
+                (&a.id, &a.display_name, a.description.as_deref()),
+                (&b.id, &b.display_name, b.description.as_deref()),
+                &supported_by_id,
+            )
         });
     }
 
@@ -1396,6 +1510,16 @@ fn merge_custom_models_and_preferences(
     {
         if enabled_by_id.get(&static_default_id) == Some(&true) {
             entry.default_model = static_default_id;
+        } else if let Some(preferred) = entry.models.iter().find(|m| {
+            m.enabled != Some(false)
+                && (provider != ProviderName::Google
+                    || !is_google_eap_or_confidential_model(
+                        &m.id,
+                        &m.display_name,
+                        m.description.as_deref(),
+                    ))
+        }) {
+            entry.default_model = preferred.id.clone();
         } else if let Some(first_enabled) = entry.models.iter().find(|m| m.enabled != Some(false)) {
             entry.default_model = first_enabled.id.clone();
         }
@@ -2546,4 +2670,131 @@ pub async fn build_provider_statuses_for_workspaces(
     }
 
     out
+}
+
+#[cfg(test)]
+mod google_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn google_display_name_strips_only_leading_confidential_prefix() {
+        assert_eq!(
+            normalize_google_display_name("[Confidential] Gemini 4 Helium EAP"),
+            "Gemini 4 Helium EAP"
+        );
+        assert_eq!(
+            normalize_google_display_name("  [confidential]   Gemini 4 Cobalt-M EAP  "),
+            "Gemini 4 Cobalt-M EAP"
+        );
+        assert_eq!(
+            normalize_google_display_name("[Confidential]"),
+            "[Confidential]"
+        );
+        assert_eq!(
+            normalize_google_display_name("Gemini 4 Neon"),
+            "Gemini 4 Neon"
+        );
+    }
+
+    #[test]
+    fn google_exclusions_and_eap_classification_avoid_false_positives() {
+        assert!(is_excluded_google_model("gemini-4-hydrogen-compaction-eap"));
+        assert!(is_excluded_google_model("gemini-4-flash-compaction-eap"));
+        assert!(is_excluded_google_model("gemini-robotics-er-2-preview"));
+        assert!(is_excluded_google_model(
+            "gemini-2.5-computer-use-preview-10-2025"
+        ));
+        assert!(!is_excluded_google_model("gemini-nano-banana-2.1"));
+        assert!(!is_excluded_google_model("gemini-4-neon"));
+        assert!(!is_excluded_google_model("gemini-4-helium-eap"));
+
+        assert!(is_google_eap_or_confidential_model(
+            "gemini-4-cobalt-m-eap",
+            "Gemini 4 Cobalt-M EAP",
+            None
+        ));
+        assert!(is_google_eap_or_confidential_model(
+            "gemini-4-internal",
+            "Gemini 4 Internal",
+            Some("[Confidential] Gemini 4 Internal")
+        ));
+        assert!(!is_google_eap_or_confidential_model(
+            "gemini-4-leap",
+            "Gemini 4 Leap",
+            None
+        ));
+        assert!(!is_google_eap_or_confidential_model(
+            "gemini-4-neon",
+            "Gemini 4 Neon",
+            Some("Gemini 4 Neon")
+        ));
+    }
+
+    #[test]
+    fn merge_preferences_repairs_unsorted_google_default_past_eap_models() {
+        let entry = ProviderCatalogEntry {
+            id: ProviderName::Google,
+            name: "Google".into(),
+            models: vec![
+                ProviderCatalogModelEntry {
+                    id: "gemini-4-cobalt-m-eap".into(),
+                    model: None,
+                    display_name: "Gemini 4 Cobalt-M EAP".into(),
+                    description: Some("[Confidential] Gemini 4 Cobalt-M EAP".into()),
+                    knowledge_cutoff: "Unknown".into(),
+                    supports_image_input: true,
+                    reasoning: None,
+                    runtime_options: None,
+                    runtime_overrides: None,
+                    enabled: None,
+                },
+                ProviderCatalogModelEntry {
+                    id: "gemini-4-carbon".into(),
+                    model: None,
+                    display_name: "Gemini 4 Carbon".into(),
+                    description: None,
+                    knowledge_cutoff: "March 2026".into(),
+                    supports_image_input: true,
+                    reasoning: None,
+                    runtime_options: None,
+                    runtime_overrides: None,
+                    enabled: None,
+                },
+                ProviderCatalogModelEntry {
+                    id: "gemini-3.1-pro-preview".into(),
+                    model: None,
+                    display_name: "Gemini 3.1 Pro Preview".into(),
+                    description: None,
+                    knowledge_cutoff: "January 2025".into(),
+                    supports_image_input: true,
+                    reasoning: None,
+                    runtime_options: None,
+                    runtime_overrides: None,
+                    enabled: None,
+                },
+            ],
+            default_model: "gemini-3.1-pro-preview".into(),
+            state: None,
+            message: None,
+        };
+        let prefs = vec![
+            ModelPreferenceEntry {
+                id: "gemini-3.1-pro-preview".into(),
+                enabled: false,
+                updated_at: "2026-12-16T00:00:00Z".into(),
+            },
+            ModelPreferenceEntry {
+                id: "gemini-4-cobalt-m-eap".into(),
+                enabled: true,
+                updated_at: "2026-12-16T00:00:00Z".into(),
+            },
+            ModelPreferenceEntry {
+                id: "gemini-4-carbon".into(),
+                enabled: true,
+                updated_at: "2026-12-16T00:00:00Z".into(),
+            },
+        ];
+        let merged = merge_custom_models_and_preferences(&[], entry, None, Some(&prefs));
+        assert_eq!(merged.default_model, "gemini-4-carbon");
+    }
 }

@@ -26,13 +26,6 @@ use crate::transport::{
 
 const DEFAULT_GOOGLE_API_VERSION: &str = "v1beta";
 
-const GOOGLE_FLASH_MODELS: &[&str] = &[
-    "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-3.5-flash",
-];
-
 /// Summary of `repair_google_tool_call_signatures` over a replay transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoogleSignatureRepairOutcome {
@@ -491,6 +484,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
         // Tier 1: Stateful delta request with `previous_interaction_id` (if valid).
         if let (Some(prev_id), Some(delta_msgs)) = (&tier1_previous_id, &tier1_delta_messages) {
             let tier1_body = build_google_interactions_payload(
+                Some(base_url),
                 &request.model_id,
                 &request.system_prompt,
                 delta_msgs,
@@ -510,6 +504,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
 
             match self
                 .run_single_tier(
+                    base_url,
                     &endpoint,
                     &headers,
                     tier1_body,
@@ -539,6 +534,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
         // `thought` and built-in tool steps, never on `function_call` / `function_result` steps,
         // so unsigned function calls need no signature repair and thoughts stay enabled.
         let tier2_body = build_google_interactions_payload(
+            Some(base_url),
             &request.model_id,
             &request.system_prompt,
             &request.messages,
@@ -559,6 +555,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
 
         match self
             .run_single_tier(
+                base_url,
                 &endpoint,
                 &headers,
                 tier2_body,
@@ -585,6 +582,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
                     return Err(err);
                 }
                 let tier3_body = build_google_interactions_payload(
+                    Some(base_url),
                     &request.model_id,
                     &request.system_prompt,
                     &sanitized,
@@ -594,6 +592,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
                     None,
                 );
                 self.run_single_tier(
+                    base_url,
                     &endpoint,
                     &headers,
                     tier3_body,
@@ -612,6 +611,7 @@ impl GoogleInteractionsTransport {
     #[allow(clippy::too_many_arguments)]
     async fn run_single_tier<S: FnMut(StreamEvent) + ?Sized>(
         &self,
+        base_url: &str,
         endpoint: &str,
         headers: &HeaderMap,
         wire_body: Value,
@@ -621,6 +621,7 @@ impl GoogleInteractionsTransport {
         sink: &mut S,
     ) -> Result<ProviderStepResult, ProviderTransportError> {
         let client = self.client.clone();
+        let base_url = base_url.to_string();
         let endpoint = endpoint.to_string();
         let headers = headers.clone();
         let wire_body = Arc::new(wire_body);
@@ -634,6 +635,7 @@ impl GoogleInteractionsTransport {
             sink,
             &mut |_attempt_no, mut emit| {
                 let client = client.clone();
+                let base_url = base_url.clone();
                 let endpoint = endpoint.clone();
                 let headers = headers.clone();
                 let wire_body = Arc::clone(&wire_body);
@@ -646,9 +648,14 @@ impl GoogleInteractionsTransport {
                     // model does not support google_search yet). Drop only the native tool
                     // declarations and retry once; function tools are preserved.
                     let mut downgraded_body: Option<Value> = None;
+                    let mut sent_thinking_level: Option<String>;
                     let mut sse = loop {
                         let body_ref: &Value =
                             downgraded_body.as_ref().unwrap_or(wire_body.as_ref());
+                        sent_thinking_level = body_ref
+                            .pointer("/generation_config/thinking_level")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
                         match post_json_sse(
                             &client,
                             &endpoint,
@@ -672,11 +679,19 @@ impl GoogleInteractionsTransport {
                                 );
                                 downgraded_body = Some(stripped);
                             }
-                            Err(err) => return Err(err),
+                            Err(err) => {
+                                maybe_record_rejected_thinking_level(
+                                    &base_url,
+                                    &model_id,
+                                    sent_thinking_level.as_deref(),
+                                    &err,
+                                );
+                                return Err(err);
+                            }
                         }
                     };
 
-                    let mut decoder = GoogleStreamState::new(turn_id, model_id);
+                    let mut decoder = GoogleStreamState::new(turn_id, model_id.clone());
                     while let Some(frame_res) = sse.next().await {
                         let frame = frame_res?;
                         let trimmed = frame.data.trim();
@@ -692,10 +707,27 @@ impl GoogleInteractionsTransport {
                         if ev.event_type.is_none() && !frame.event.is_empty() {
                             ev.event_type = Some(frame.event);
                         }
-                        decoder.handle_event(ev, &mut *emit)?;
+                        if let Err(err) = decoder.handle_event(ev, &mut *emit) {
+                            maybe_record_rejected_thinking_level(
+                                &base_url,
+                                &model_id,
+                                sent_thinking_level.as_deref(),
+                                &err,
+                            );
+                            return Err(err);
+                        }
                     }
 
-                    decoder.finish(String::new())
+                    let res = decoder.finish(String::new());
+                    if let Err(ref err) = res {
+                        maybe_record_rejected_thinking_level(
+                            &base_url,
+                            &model_id,
+                            sent_thinking_level.as_deref(),
+                            err,
+                        );
+                    }
+                    res
                 }
             },
         )
@@ -817,60 +849,35 @@ fn history_has_disabled_code_execution(messages: &[CanonicalMessage]) -> bool {
     })
 }
 
-/// Gemini `thinking_level` values the model accepts: the models.dev effort ladder
-/// (`cowork_config::models_dev`), else the per-family table below.
-fn google_thinking_levels_for_model(model_id: &str) -> Vec<String> {
-    const GEMINI_LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
-    if let Some(levels) =
-        cowork_config::models_dev::model_capabilities(cowork_config::ProviderName::Google, model_id)
-            .map(|caps| caps.effort_values)
-            .map(|levels| {
-                levels
-                    .into_iter()
-                    .filter(|l| GEMINI_LEVELS.contains(&l.as_str()))
-                    .collect::<Vec<_>>()
-            })
-            .filter(|levels| !levels.is_empty())
+fn maybe_record_rejected_thinking_level(
+    base_url: &str,
+    model_id: &str,
+    sent_level: Option<&str>,
+    err: &ProviderTransportError,
+) {
+    let Some(level) = sent_level else {
+        return;
+    };
+    if crate::google_reasoning::classify_google_thinking_error(
+        err.status,
+        err.code.as_deref(),
+        &err.message,
+        level,
+    ) == crate::google_reasoning::GoogleThinkingErrorKind::UnsupportedLevel
     {
-        return levels;
+        crate::google_reasoning::record_rejected_google_thinking_level(
+            Some(base_url),
+            model_id,
+            level,
+        );
     }
-    google_table_thinking_levels(model_id)
-        .iter()
-        .map(|l| (*l).to_string())
-        .collect()
 }
 
-fn google_table_thinking_levels(model_id: &str) -> &'static [&'static str] {
-    let lower = model_id.trim().to_ascii_lowercase();
-    if matches!(lower.as_str(), "gemini-4-neon" | "gemini-4-hydrogen") {
-        return &["low", "medium", "high", "xhigh"];
-    }
-    if matches!(
-        lower.as_str(),
-        "gemini-4-carbon" | "gemini-4-argon" | "gemini-3.8-flash"
-    ) {
-        return &["low", "medium", "high"];
-    }
-    if lower == "gemini-nano-banana-2.1" {
-        return &["minimal", "medium", "high"];
-    }
-    if lower.contains("flash-lite-image") || lower.contains("flash-image") {
-        return &["minimal", "high"];
-    }
-    if lower == "gemini-3-pro-preview" {
-        return &["low", "high"];
-    }
-    if lower.contains("flash")
-        || GOOGLE_FLASH_MODELS
-            .iter()
-            .any(|id| lower.eq_ignore_ascii_case(id))
-    {
-        return &["minimal", "low", "medium", "high"];
-    }
-    &["low", "medium", "high"]
-}
-
-fn normalize_google_thinking_level(model_id: &str, raw: Option<&str>) -> Option<String> {
+fn normalize_google_thinking_level(
+    base_url: Option<&str>,
+    model_id: &str,
+    raw: Option<&str>,
+) -> Option<String> {
     let level = raw
         .map(str::trim)
         .filter(|s| !s.is_empty())?
@@ -878,12 +885,10 @@ fn normalize_google_thinking_level(model_id: &str, raw: Option<&str>) -> Option<
     if level == "dynamic" || level == "none" || level == "off" {
         return None;
     }
-    let lower_model = model_id.trim().to_ascii_lowercase();
-    // Gemini 2.0 / 2.5 models do not accept Gemini 3+ `thinking_level`.
-    if lower_model.starts_with("gemini-2.") || lower_model.starts_with("gemini-1.") {
+    let allowed = crate::google_reasoning::google_thinking_levels_for_model(base_url, model_id);
+    if allowed.is_empty() {
         return None;
     }
-    let allowed = google_thinking_levels_for_model(model_id);
     let mapped = match level.as_str() {
         "light" => "low",
         "xhigh" | "max" if allowed.iter().any(|l| l == "xhigh") => "xhigh",
@@ -1252,6 +1257,7 @@ fn google_mcp_server_tools(opts: &Map<String, Value>) -> Vec<Value> {
 
 #[allow(clippy::too_many_arguments)]
 fn build_google_interactions_payload(
+    base_url: Option<&str>,
     model_id: &str,
     system_prompt: &str,
     messages: &[CanonicalMessage],
@@ -1281,7 +1287,7 @@ fn build_google_interactions_payload(
             .or_else(|| tcfg.get("thinking_level"))
             .and_then(Value::as_str)
             .or(effort_fallback);
-        if let Some(level) = normalize_google_thinking_level(model_id, raw_level) {
+        if let Some(level) = normalize_google_thinking_level(base_url, model_id, raw_level) {
             gen_cfg.insert("thinking_level".to_string(), Value::String(level));
         } else if let Some(budget) = tcfg
             .get("thinkingBudget")
@@ -1296,7 +1302,8 @@ fn build_google_interactions_payload(
             "thinking_summaries".to_string(),
             Value::String(if include_thoughts { "auto" } else { "none" }.to_string()),
         );
-    } else if let Some(level) = normalize_google_thinking_level(model_id, effort_fallback) {
+    } else if let Some(level) = normalize_google_thinking_level(base_url, model_id, effort_fallback)
+    {
         gen_cfg.insert("thinking_level".to_string(), Value::String(level));
         gen_cfg.insert(
             "thinking_summaries".to_string(),
@@ -3636,6 +3643,7 @@ mod native_web_search_tests {
     fn built_in_tool_types(provider_options: Value, tools: &[ToolDefinition]) -> Vec<String> {
         let options: Map<String, Value> = serde_json::from_value(provider_options).unwrap();
         let payload = build_google_interactions_payload(
+            None,
             "gemini-3.1-pro-preview",
             "system",
             &[],
@@ -3698,6 +3706,7 @@ mod native_web_search_tests {
         let tools = [tool("webSearch")];
         let search_types_for = |model: &str, options: &Map<String, Value>| {
             let payload = build_google_interactions_payload(
+                None,
                 model,
                 "system",
                 &[],
@@ -3777,6 +3786,7 @@ mod native_web_search_tests {
             }),
         );
         let payload = build_google_interactions_payload(
+            None,
             "gemini-3.1-pro-preview",
             "system",
             &[],
@@ -3868,6 +3878,7 @@ mod native_web_search_tests {
         // A filtered-out `google` declaration still shadows the `vertex` one it shadowed before,
         // so filtering never brings in a server that would not have been sent.
         let payload = build_google_interactions_payload(
+            None,
             "gemini-3.1-pro-preview",
             "system",
             &[],
@@ -3893,6 +3904,7 @@ mod native_web_search_tests {
         assert_eq!(options["google"]["nativeGoogleMaps"], json!(true));
         assert_eq!(options["vertex"]["nativeMcpServer"], Value::Null);
         let payload = build_google_interactions_payload(
+            None,
             "gemini-3.1-pro-preview",
             "system",
             &[],
@@ -3924,6 +3936,7 @@ mod native_web_search_tests {
             }),
         );
         let payload = build_google_interactions_payload(
+            None,
             "gemini-3.1-pro-preview",
             "system",
             &[],
@@ -4012,19 +4025,19 @@ mod native_web_search_tests {
     #[test]
     fn google_interactions_thinking_levels_match_model_ladders() {
         assert_eq!(
-            normalize_google_thinking_level("gemini-4-neon", Some("xhigh")).as_deref(),
+            normalize_google_thinking_level(None, "gemini-4-neon", Some("xhigh")).as_deref(),
             Some("xhigh")
         );
         assert_eq!(
-            normalize_google_thinking_level("gemini-4-carbon", Some("xhigh")).as_deref(),
+            normalize_google_thinking_level(None, "gemini-4-carbon", Some("xhigh")).as_deref(),
             Some("high")
         );
         assert_eq!(
-            normalize_google_thinking_level("gemini-3-pro-preview", Some("medium")),
+            normalize_google_thinking_level(None, "gemini-3-pro-preview", Some("medium")),
             None
         );
         assert_eq!(
-            normalize_google_thinking_level("gemini-3.5-flash", Some("minimal")).as_deref(),
+            normalize_google_thinking_level(None, "gemini-3.5-flash", Some("minimal")).as_deref(),
             Some("minimal")
         );
     }
@@ -4077,6 +4090,7 @@ mod native_web_search_tests {
             }),
         );
         let payload = build_google_interactions_payload(
+            None,
             "gemini-3.1-pro-preview",
             "system",
             &[],
@@ -4196,21 +4210,122 @@ mod interactions_wire_tests {
     #[test]
     fn nano_banana_and_flash_image_thinking_ladders() {
         assert_eq!(
-            normalize_google_thinking_level("gemini-nano-banana-2.1", Some("medium")).as_deref(),
+            normalize_google_thinking_level(None, "gemini-nano-banana-2.1", Some("medium"))
+                .as_deref(),
             Some("medium")
         );
         assert_eq!(
-            normalize_google_thinking_level("gemini-nano-banana-2.1", Some("low")),
+            normalize_google_thinking_level(None, "gemini-nano-banana-2.1", Some("low")),
             None
         );
         assert_eq!(
-            normalize_google_thinking_level("gemini-3.1-flash-image", Some("medium")),
+            normalize_google_thinking_level(None, "gemini-3.1-flash-image", Some("medium")),
             None
         );
         assert_eq!(
-            normalize_google_thinking_level("gemini-3.1-flash-image", Some("high")).as_deref(),
+            normalize_google_thinking_level(None, "gemini-3.1-flash-image", Some("high"))
+                .as_deref(),
             Some("high")
         );
+    }
+
+    #[tokio::test]
+    async fn probed_helium_preserves_xhigh_and_runtime_rejection_strips_level() {
+        use axum::extract::Path as AxumPath;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = cowork_config::get_ai_coworker_paths(Some(dir.path()), &HashMap::new());
+        let app = Router::new()
+            .route(
+                "/v1beta/models/{model}",
+                get(|AxumPath(model): AxumPath<String>| async move {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "name": format!("models/{model}"), "thinking": true })),
+                    )
+                }),
+            )
+            .route(
+                "/v1beta/interactions",
+                post(|Json(body): Json<Value>| async move {
+                    let level = body["generation_config"]["thinking_level"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if level == "minimal" {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": {
+                                    "code": 400,
+                                    "status": "INVALID_ARGUMENT",
+                                    "message": "Thinking level MINIMAL is not supported for this model."
+                                }
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "id": "int_1", "status": "incomplete" })),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base_url = format!("http://{addr}");
+        let client = build_http_client().unwrap();
+
+        let out = crate::google_reasoning::probe_google_model_reasoning_efforts(
+            &paths,
+            &client,
+            Some(&base_url),
+            "test-key",
+            "gemini-4-helium-eap",
+            std::time::Duration::from_secs(3),
+            false,
+        )
+        .await;
+        assert_eq!(
+            out,
+            crate::google_reasoning::GoogleReasoningProbeOutcome::Updated
+        );
+        assert_eq!(
+            normalize_google_thinking_level(Some(&base_url), "gemini-4-helium-eap", Some("xhigh"))
+                .as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            normalize_google_thinking_level(
+                Some(&base_url),
+                "gemini-4-helium-eap",
+                Some("minimal")
+            ),
+            None
+        );
+
+        // Simulate a live HTTP 400 rejection for `xhigh`.
+        maybe_record_rejected_thinking_level(
+            &base_url,
+            "gemini-4-helium-eap",
+            Some("xhigh"),
+            &ProviderTransportError::http(
+                400,
+                "Thinking level XHIGH is not supported for this model.",
+                HashMap::new(),
+            ),
+        );
+        assert_eq!(
+            normalize_google_thinking_level(Some(&base_url), "gemini-4-helium-eap", Some("xhigh"))
+                .as_deref(),
+            Some("high")
+        );
+        srv.abort();
     }
 
     #[test]
@@ -4226,8 +4341,16 @@ mod interactions_wire_tests {
                 "cachedContent": "cachedContents/abc123"
             }),
         );
-        let payload =
-            build_google_interactions_payload("gemini-2.5-pro", "sys", &[], &[], None, &opts, None);
+        let payload = build_google_interactions_payload(
+            None,
+            "gemini-2.5-pro",
+            "sys",
+            &[],
+            &[],
+            None,
+            &opts,
+            None,
+        );
         assert_eq!(payload["generation_config"]["thinking_budget"], json!(8192));
         assert!(payload["generation_config"].get("thinking_level").is_none());
         assert_eq!(payload["cached_content"], json!("cachedContents/abc123"));
@@ -4243,6 +4366,7 @@ mod interactions_wire_tests {
             }),
         );
         let alias_payload = build_google_interactions_payload(
+            None,
             "gemini-2.5-flash",
             "sys",
             &[],
@@ -4269,6 +4393,7 @@ mod interactions_wire_tests {
             }),
         );
         let g3_payload = build_google_interactions_payload(
+            None,
             "gemini-3.1-pro-preview",
             "sys",
             &[],

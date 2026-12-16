@@ -218,16 +218,187 @@ impl ServerRuntimeState {
         })
     }
 
+    pub(crate) fn configured_google_base_url(&self, cwd: Option<&Path>) -> Option<String> {
+        let target_cwd = cwd.unwrap_or(&self.working_directory);
+        let provider_options = self
+            .load_workspace_config(target_cwd)
+            .ok()
+            .and_then(|cfg| cfg.provider_options)
+            .unwrap_or_default();
+        cowork_providers::provider_base_url_override(
+            ProviderName::Google,
+            &provider_options,
+            &self.env,
+            false,
+        )
+    }
+
+    /// Spawns bounded background reasoning-effort probes for selected/enabled Gemini models that
+    /// still rely on heuristic fallback levels (or all passed models when `force_refresh` is true).
+    /// Broadcasts an updated `provider_catalog` control event if any cached entry changed.
+    pub(crate) fn spawn_google_reasoning_probes(
+        self: &Arc<Self>,
+        cwd: &Path,
+        model_ids: Vec<String>,
+        force_refresh: bool,
+    ) {
+        let base_url = self.configured_google_base_url(Some(cwd));
+        let base_url_key = cowork_providers::effective_google_base_url_key(base_url.as_deref());
+        let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+
+        let mut seen = HashSet::new();
+        let mut to_probe: Vec<(String, String)> = Vec::new();
+        for raw in model_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let norm = lower.strip_prefix("models/").unwrap_or(&lower).to_owned();
+            if !norm.starts_with("gemini-") || !seen.insert(norm.clone()) {
+                continue;
+            }
+            if !force_refresh {
+                let api_hint = cowork_config::models::find_discovered_model_sync(
+                    &paths,
+                    ProviderName::Google,
+                    &norm,
+                )
+                .and_then(|cached| {
+                    cowork_providers::google_api_hint_from_runtime_options(
+                        cached.runtime_options.as_ref(),
+                    )
+                });
+                let resolved = cowork_providers::resolve_google_model_reasoning(
+                    Some(&paths),
+                    base_url.as_deref(),
+                    &norm,
+                    api_hint.as_ref(),
+                );
+                if !resolved.needs_probe() {
+                    continue;
+                }
+            }
+            let inflight_key = (base_url_key.clone(), norm.clone());
+            if self.google_reasoning_probes_in_flight.insert(inflight_key) {
+                to_probe.push((norm, trimmed.to_owned()));
+            }
+        }
+
+        if to_probe.is_empty() {
+            return;
+        }
+
+        let runtime = Arc::clone(self);
+        let cwd_buf = cwd.to_path_buf();
+        let inflight_keys: Vec<(String, String)> = to_probe
+            .iter()
+            .map(|(norm, _)| (base_url_key.clone(), norm.clone()))
+            .collect();
+
+        tokio::spawn(async move {
+            struct InFlightProbeGuard {
+                runtime: Arc<ServerRuntimeState>,
+                keys: Vec<(String, String)>,
+            }
+            impl Drop for InFlightProbeGuard {
+                fn drop(&mut self) {
+                    for key in &self.keys {
+                        self.runtime.google_reasoning_probes_in_flight.remove(key);
+                    }
+                }
+            }
+            let _guard = InFlightProbeGuard {
+                runtime: Arc::clone(&runtime),
+                keys: inflight_keys,
+            };
+
+            let conn_store = read_connection_store(&paths).await.ok();
+            let Some(api_key) = cowork_providers::resolve_provider_api_key(
+                ProviderName::Google,
+                conn_store.as_ref(),
+                &runtime.env,
+            ) else {
+                return;
+            };
+            let Ok(client) = cowork_providers::build_http_client() else {
+                return;
+            };
+
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(3));
+            let timeout = Duration::from_secs(5);
+            let mut any_updated = false;
+            let futs = to_probe.into_iter().map(|(_, model_id)| {
+                let paths = paths.clone();
+                let client = client.clone();
+                let base_url = base_url.clone();
+                let api_key = api_key.clone();
+                let sem = Arc::clone(&semaphore);
+                async move {
+                    let Ok(_permit) = sem.acquire().await else {
+                        return cowork_providers::GoogleReasoningProbeOutcome::Inconclusive;
+                    };
+                    cowork_providers::probe_google_model_reasoning_efforts(
+                        &paths,
+                        &client,
+                        base_url.as_deref(),
+                        &api_key,
+                        &model_id,
+                        timeout,
+                        force_refresh,
+                    )
+                    .await
+                }
+            });
+            for outcome in futures_util::future::join_all(futs).await {
+                if outcome == cowork_providers::GoogleReasoningProbeOutcome::Updated {
+                    any_updated = true;
+                }
+            }
+            if any_updated {
+                runtime.invalidate_prompt_provider_catalog_cache();
+                let event = runtime.read_provider_catalog(&cwd_buf, false).await;
+                runtime.broadcast_control_event(&cwd_buf, &event);
+            }
+        });
+    }
+
     pub async fn handle_provider_catalog_read(
-        &self,
+        self: &Arc<Self>,
         params: &ProviderCatalogReadParams,
     ) -> Result<Value, JsonRpcLiteError> {
         let cwd = self
             .resolve_workspace_path(params.cwd.as_deref(), "cowork/provider/catalog/read")
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
-        let event = self
-            .read_provider_catalog(&cwd, params.refresh.unwrap_or(false))
-            .await;
+        let refresh = params.refresh.unwrap_or(false);
+        let event = self.read_provider_catalog(&cwd, refresh).await;
+        if let Some(google_models) = event
+            .get("all")
+            .and_then(Value::as_array)
+            .and_then(|all| {
+                all.iter()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some("google"))
+            })
+            .and_then(|entry| entry.get("models"))
+            .and_then(Value::as_array)
+        {
+            let to_probe: Vec<String> = google_models
+                .iter()
+                .filter(|m| m.get("enabled").and_then(Value::as_bool) != Some(false))
+                .filter(|m| {
+                    let src = m
+                        .pointer("/runtimeOptions/reasoningSource")
+                        .and_then(Value::as_str);
+                    if refresh {
+                        matches!(src, Some("fallback" | "probe" | "probe-unavailable"))
+                    } else {
+                        src == Some("fallback")
+                    }
+                })
+                .filter_map(|m| m.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                .collect();
+            self.spawn_google_reasoning_probes(&cwd, to_probe, refresh);
+        }
         Ok(json!({ "event": event }))
     }
 
@@ -409,23 +580,76 @@ impl ServerRuntimeState {
             cowork_providers::resolve_provider_api_key(provider, conn_store.as_ref(), &self.env)
         };
 
+        let refresh = params.refresh.unwrap_or(false);
         let probed = cowork_providers::check_endpoint_capabilities(
             provider,
             effective_base_url.as_deref(),
             &model_id,
             api_key.as_deref(),
             None,
-            params.refresh.unwrap_or(false),
+            refresh,
         )
         .await;
         let capabilities = probed.apply_strategy(provider, strategy);
 
-        Ok(json!({
+        let mut response = json!({
             "provider": provider.as_str(),
             "model": model_id,
             "strategy": strategy.as_str(),
             "capabilities": capabilities,
-        }))
+        });
+        if provider == ProviderName::Google {
+            let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+            let api_hint =
+                cowork_config::models::find_discovered_model_sync(&paths, provider, &model_id)
+                    .and_then(|cached| {
+                        cowork_providers::google_api_hint_from_runtime_options(
+                            cached.runtime_options.as_ref(),
+                        )
+                    });
+            let mut resolved = cowork_providers::resolve_google_model_reasoning(
+                Some(&paths),
+                effective_base_url.as_deref(),
+                &model_id,
+                api_hint.as_ref(),
+            );
+            if let Some(ref key) = api_key
+                && (refresh || resolved.needs_probe())
+                && let Ok(client) = cowork_providers::build_http_client()
+            {
+                let outcome = cowork_providers::probe_google_model_reasoning_efforts(
+                    &paths,
+                    &client,
+                    effective_base_url.as_deref(),
+                    key,
+                    &model_id,
+                    Duration::from_secs(5),
+                    refresh,
+                )
+                .await;
+                if outcome == cowork_providers::GoogleReasoningProbeOutcome::Updated {
+                    self.invalidate_prompt_provider_catalog_cache();
+                }
+                resolved = cowork_providers::resolve_google_model_reasoning(
+                    Some(&paths),
+                    effective_base_url.as_deref(),
+                    &model_id,
+                    api_hint.as_ref(),
+                );
+            }
+            if let Some(obj) = response.as_object_mut() {
+                obj.insert(
+                    "reasoning".to_owned(),
+                    serde_json::to_value(&resolved.reasoning).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "reasoningSource".to_owned(),
+                    Value::String(resolved.source.as_str().to_owned()),
+                );
+            }
+        }
+
+        Ok(response)
     }
 
     pub fn handle_codex_app_server_status(
@@ -1589,7 +1813,7 @@ impl ServerRuntimeState {
     }
 
     pub async fn handle_provider_custom_model_add(
-        &self,
+        self: &Arc<Self>,
         params: &ProviderCustomModelAddParams,
     ) -> Result<Value, JsonRpcLiteError> {
         let cwd = self
@@ -1609,6 +1833,13 @@ impl ServerRuntimeState {
             .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.to_string()))?;
 
         let event = self.read_provider_catalog(&cwd, false).await;
+        if provider == ProviderName::Google {
+            self.spawn_google_reasoning_probes(
+                &cwd,
+                vec![params.model_id.trim().to_owned()],
+                false,
+            );
+        }
         Ok(json!({ "event": event }))
     }
 
@@ -1637,7 +1868,7 @@ impl ServerRuntimeState {
     }
 
     pub async fn handle_provider_model_set_enabled(
-        &self,
+        self: &Arc<Self>,
         params: &ProviderModelSetEnabledParams,
     ) -> Result<Value, JsonRpcLiteError> {
         let cwd = self
@@ -1665,6 +1896,41 @@ impl ServerRuntimeState {
             .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.to_string()))?;
 
         let event = self.read_provider_catalog(&cwd, false).await;
+        if provider == ProviderName::Google {
+            let newly_enabled: HashSet<&str> = params
+                .models
+                .iter()
+                .filter(|m| m.enabled)
+                .map(|m| m.id.trim())
+                .collect();
+            if !newly_enabled.is_empty()
+                && let Some(google_models) = event
+                    .get("all")
+                    .and_then(Value::as_array)
+                    .and_then(|all| {
+                        all.iter()
+                            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("google"))
+                    })
+                    .and_then(|entry| entry.get("models"))
+                    .and_then(Value::as_array)
+            {
+                let to_probe: Vec<String> = google_models
+                    .iter()
+                    .filter(|m| {
+                        m.get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| newly_enabled.contains(id))
+                    })
+                    .filter(|m| {
+                        m.pointer("/runtimeOptions/reasoningSource")
+                            .and_then(Value::as_str)
+                            == Some("fallback")
+                    })
+                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                    .collect();
+                self.spawn_google_reasoning_probes(&cwd, to_probe, false);
+            }
+        }
         Ok(json!({ "event": event }))
     }
 

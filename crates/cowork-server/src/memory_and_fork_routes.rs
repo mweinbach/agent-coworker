@@ -982,30 +982,6 @@ use cowork_config::models::OPENAI_REASONING_EFFORT_VALUES;
 const DEFAULT_OPENAI_REASONING_EFFORT_VALUES: [&str; 6] =
     ["none", "minimal", "low", "medium", "high", "xhigh"];
 
-/// `GOOGLE_THINKING_LEVEL_VALUES` (`src/shared/googleThinking.ts`).
-const GOOGLE_THINKING_LEVEL_VALUES: [&str; 4] = ["minimal", "low", "medium", "high"];
-
-/// `GOOGLE_FLASH_MODEL_IDS`: the models that also accept the `minimal` thinking level.
-const GOOGLE_FLASH_MODEL_IDS: [&str; 4] = [
-    "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-3.5-flash",
-];
-
-/// `listGoogleReasoningEffortValuesForModel`.
-fn google_reasoning_efforts_for_model(model_id: &str) -> Vec<String> {
-    let levels: &[&str] = if GOOGLE_FLASH_MODEL_IDS.contains(&model_id) {
-        &GOOGLE_THINKING_LEVEL_VALUES
-    } else {
-        &["low", "medium", "high"]
-    };
-    std::iter::once("dynamic")
-        .chain(levels.iter().copied())
-        .map(str::to_owned)
-        .collect()
-}
-
 /// `openAiReasoningConfigForSupportedModel(...).availableEfforts`: `None` when the model has no
 /// valid default effort.
 fn openai_reasoning_efforts_for_model(model: &SupportedModel) -> Option<Vec<String>> {
@@ -1232,10 +1208,30 @@ impl ServerRuntimeState {
         Ok((transport, base_url, api_key))
     }
 
-    /// Efforts the model declares (`assertModelReasoningEffort`): the discovery cache's
-    /// advertised list first, then the bundled catalog; `None` keeps syntax-only validation.
+    /// Efforts the model declares (`assertModelReasoningEffort`): for Google, delegates to the
+    /// single source of truth in `cowork_providers::google_reasoning`; otherwise reads the
+    /// discovery cache's advertised list first, then the bundled catalog (`None` keeps syntax-only
+    /// validation).
     fn model_reasoning_efforts(&self, provider: ProviderName, model: &str) -> Option<Vec<String>> {
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+        if provider == ProviderName::Google {
+            let base_url = self.configured_google_base_url(None);
+            let api_hint =
+                cowork_config::models::find_discovered_model_sync(&paths, provider, model)
+                    .and_then(|cached| {
+                        cowork_providers::google_api_hint_from_runtime_options(
+                            cached.runtime_options.as_ref(),
+                        )
+                    });
+            return cowork_providers::resolve_google_model_reasoning(
+                Some(&paths),
+                base_url.as_deref(),
+                model,
+                api_hint.as_ref(),
+            )
+            .reasoning
+            .map(|r| r.available_efforts);
+        }
         if let Some(efforts) =
             cowork_config::models::find_discovered_model_sync(&paths, provider, model)
                 .and_then(|cached| cached.reasoning)
@@ -1245,9 +1241,6 @@ impl ServerRuntimeState {
         }
         let registry = self.model_registry();
         let supported = registry.get(provider, model.trim())?;
-        if supported.provider == ProviderName::Google {
-            return Some(google_reasoning_efforts_for_model(&supported.id));
-        }
         openai_reasoning_efforts_for_model(supported)
     }
 
@@ -1270,8 +1263,22 @@ impl ServerRuntimeState {
                 }
             }
             ProviderName::Google => {
-                if !GOOGLE_THINKING_LEVEL_VALUES.contains(&thinking) {
+                if !cowork_providers::GOOGLE_THINKING_LEVELS.contains(&thinking) {
                     return Err(format!("Unsupported Google thinking level: {thinking}"));
+                }
+                match self.model_reasoning_efforts(provider, model) {
+                    Some(available) if available.iter().any(|e| e == thinking) => return Ok(()),
+                    Some(available) => {
+                        return Err(format!(
+                            "Unsupported reasoning effort for google:{model}: {thinking}. Supported efforts: {}",
+                            available.join(", ")
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "Unsupported reasoning effort for google:{model}: {thinking}"
+                        ));
+                    }
                 }
             }
             other => {

@@ -550,13 +550,15 @@ async fn fork_thinking_validates_level_and_provider() {
         (
             google.clone(),
             "xhigh",
-            "Unsupported Google thinking level: xhigh".to_owned(),
+            format!(
+                "Unsupported reasoning effort for google:{GOOGLE_MODEL}: xhigh. Supported efforts: low, medium, high"
+            ),
         ),
         (
             google.clone(),
             "minimal",
             format!(
-                "Unsupported reasoning effort for google:{GOOGLE_MODEL}: minimal. Supported efforts: dynamic, low, medium, high"
+                "Unsupported reasoning effort for google:{GOOGLE_MODEL}: minimal. Supported efforts: low, medium, high"
             ),
         ),
         (

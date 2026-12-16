@@ -437,7 +437,7 @@ async fn create_thread_rejects_unsupported_thinking_without_creating_a_thread() 
                 "model": "google:gemini-3.1-pro-preview",
                 "thinking": "xhigh"
             }),
-            "Unsupported Google thinking level: xhigh".to_owned(),
+            "Unsupported reasoning effort for google:gemini-3.1-pro-preview: xhigh. Supported efforts: low, medium, high".to_owned(),
         ),
         (
             json!({

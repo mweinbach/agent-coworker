@@ -763,6 +763,17 @@ async fn route_ready_request(
                 .set_session_model(&p.thread_id, p.provider.as_deref(), &p.model)
                 .await
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+            if event.pointer("/config/provider").and_then(Value::as_str) == Some("google")
+                && let Some(cwd_str) = event
+                    .pointer("/config/workingDirectory")
+                    .and_then(Value::as_str)
+            {
+                runtime.spawn_google_reasoning_probes(
+                    std::path::Path::new(cwd_str),
+                    vec![p.model.clone()],
+                    false,
+                );
+            }
             Ok(json!({ "event": event }))
         }
 

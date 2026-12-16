@@ -28,6 +28,10 @@ use crate::chat_completions::{LmStudioControlClient, ProviderQuirks, resolve_lms
 use crate::codex_app_server::{
     CodexAppServerClient, list_codex_models, resolve_codex_app_server_status,
 };
+use crate::google_reasoning::{
+    GoogleApiThinkingHint, apply_google_reasoning_metadata, extract_google_api_model_thinking,
+    google_api_hint_from_runtime_options, resolve_google_model_reasoning,
+};
 use crate::sse::build_http_client;
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 10_000;
@@ -448,54 +452,13 @@ fn claude_reasoning_for_model(
     None
 }
 
-fn google_reasoning_for_model(model_id: &str) -> ProviderCatalogReasoning {
-    let lower = model_id.to_ascii_lowercase();
-    let mut efforts = vec!["dynamic".to_string()];
-    // models.dev thinking levels first; the hardcoded ladders below cover unlisted ids.
-    if let Some(levels) =
-        cowork_config::models_dev::model_capabilities(ProviderName::Google, model_id)
-            .map(|caps| caps.effort_values)
-            .filter(|levels| !levels.is_empty())
-    {
-        efforts.extend(levels.into_iter().filter(|l| l != "none"));
-        return ProviderCatalogReasoning {
-            default_effort: "dynamic".into(),
-            available_efforts: efforts,
-        };
-    }
-    if matches!(lower.as_str(), "gemini-4-neon" | "gemini-4-hydrogen") {
-        efforts.extend(
-            ["low", "medium", "high", "xhigh"]
-                .into_iter()
-                .map(str::to_string),
-        );
-    } else if matches!(
-        lower.as_str(),
-        "gemini-4-carbon" | "gemini-4-argon" | "gemini-3.8-flash"
-    ) {
-        efforts.extend(["low", "medium", "high"].into_iter().map(str::to_string));
-    } else if lower.contains("flash-lite-image") {
-        efforts.extend(["minimal", "high"].into_iter().map(str::to_string));
-    } else if lower == "gemini-3-pro-preview" {
-        efforts.extend(["low", "high"].into_iter().map(str::to_string));
-    } else if lower.contains("flash-lite") || lower.contains("flash") {
-        efforts.extend(
-            ["minimal", "low", "medium", "high"]
-                .into_iter()
-                .map(str::to_string),
-        );
-    } else {
-        efforts.extend(["low", "medium", "high"].into_iter().map(str::to_string));
-    }
-    ProviderCatalogReasoning {
-        default_effort: "dynamic".into(),
-        available_efforts: efforts,
-    }
-}
-
-fn static_reasoning_for_supported(model: &SupportedModel) -> Option<ProviderCatalogReasoning> {
+fn static_reasoning_for_supported(
+    model: &SupportedModel,
+    paths: Option<&AiCoworkerPaths>,
+    google_base_url: Option<&str>,
+) -> Option<ProviderCatalogReasoning> {
     if model.provider == ProviderName::Google {
-        return Some(google_reasoning_for_model(&model.id));
+        return resolve_google_model_reasoning(paths, google_base_url, &model.id, None).reasoning;
     }
 
     let default_effort = model
@@ -551,7 +514,12 @@ fn static_reasoning_for_supported(model: &SupportedModel) -> Option<ProviderCata
     })
 }
 
-fn static_catalog_entry(provider: ProviderName, all: &[SupportedModel]) -> ProviderCatalogEntry {
+fn static_catalog_entry(
+    provider: ProviderName,
+    all: &[SupportedModel],
+    paths: Option<&AiCoworkerPaths>,
+    google_base_url: Option<&str>,
+) -> ProviderCatalogEntry {
     // Without live discovery the catalog lists the curated overlays plus the models.dev
     // successors enabled by default (`default_enabled_model_ids`), not every models.dev model.
     let enabled = cowork_config::default_enabled_model_ids(all);
@@ -569,7 +537,14 @@ fn static_catalog_entry(provider: ProviderName, all: &[SupportedModel]) -> Provi
     let models = supported
         .into_iter()
         .map(|m| {
-            let reasoning = static_reasoning_for_supported(m);
+            let mut runtime_options = None;
+            let reasoning = if provider == ProviderName::Google {
+                let resolved = resolve_google_model_reasoning(paths, google_base_url, &m.id, None);
+                apply_google_reasoning_metadata(&mut runtime_options, &resolved, None);
+                resolved.reasoning
+            } else {
+                static_reasoning_for_supported(m, paths, google_base_url)
+            };
             ProviderCatalogModelEntry {
                 id: m.id.clone(),
                 model: None,
@@ -578,7 +553,7 @@ fn static_catalog_entry(provider: ProviderName, all: &[SupportedModel]) -> Provi
                 knowledge_cutoff: m.knowledge_cutoff.clone(),
                 supports_image_input: m.supports_image_input,
                 reasoning,
-                runtime_options: None,
+                runtime_options,
                 runtime_overrides: None,
                 enabled: None,
             }
@@ -710,6 +685,7 @@ async fn discover_api_models_http(
     api_key: Option<&str>,
     base_url_override: Option<&str>,
     timeout: Duration,
+    paths: Option<&AiCoworkerPaths>,
 ) -> Result<ModelDiscoveryResult, String> {
     let supported_by_id: HashMap<String, SupportedModel> = supported
         .iter()
@@ -774,7 +750,15 @@ async fn discover_api_models_http(
                 continue;
             }
             let sup = supported_by_id.get(raw_name);
-            let gr = google_reasoning_for_model(raw_name);
+            let rec_val = Value::Object(rec.clone());
+            let api_hint: GoogleApiThinkingHint = extract_google_api_model_thinking(&rec_val);
+            let resolved =
+                resolve_google_model_reasoning(paths, base_url_override, raw_name, Some(&api_hint));
+            let mut runtime_options = Some(Map::from_iter([(
+                "source".to_string(),
+                Value::String("models-api".to_string()),
+            )]));
+            apply_google_reasoning_metadata(&mut runtime_options, &resolved, Some(&api_hint));
             let raw_display_name = rec
                 .get("displayName")
                 .and_then(Value::as_str)
@@ -792,14 +776,11 @@ async fn discover_api_models_http(
                 knowledge_cutoff: sup.map(|s| s.knowledge_cutoff.clone()),
                 supports_image_input: Some(sup.map(|s| s.supports_image_input).unwrap_or(true)),
                 is_default: (static_default_id.as_deref() == Some(raw_name)).then_some(true),
-                reasoning: Some(CachedModelReasoning {
+                reasoning: resolved.reasoning.map(|gr| CachedModelReasoning {
                     default_effort: Some(gr.default_effort),
                     available_efforts: Some(gr.available_efforts),
                 }),
-                runtime_options: Some(Map::from_iter([(
-                    "source".to_string(),
-                    Value::String("models-api".to_string()),
-                )])),
+                runtime_options,
                 runtime_overrides: None,
             });
         }
@@ -871,7 +852,7 @@ async fn discover_api_models_http(
                 }
                 let sup = supported_by_id.get(model_id);
                 let reasoning = sup
-                    .and_then(static_reasoning_for_supported)
+                    .and_then(|s| static_reasoning_for_supported(s, paths, None))
                     .or_else(|| claude_reasoning_for_model(provider, model_id))
                     .map(|r| CachedModelReasoning {
                         default_effort: Some(r.default_effort),
@@ -986,7 +967,7 @@ async fn discover_api_models_http(
         }
         let sup = supported_by_id.get(model_id);
         let reasoning = if provider == ProviderName::Openai && is_openai_reasoning_id(model_id) {
-            if let Some(sr) = sup.and_then(static_reasoning_for_supported) {
+            if let Some(sr) = sup.and_then(|s| static_reasoning_for_supported(s, paths, None)) {
                 Some(CachedModelReasoning {
                     default_effort: Some(sr.default_effort),
                     available_efforts: Some(sr.available_efforts),
@@ -1234,6 +1215,8 @@ fn catalog_entry_from_discovery(
     discovery: &ModelDiscoveryResult,
     state: Option<String>,
     message: Option<String>,
+    paths: Option<&AiCoworkerPaths>,
+    google_base_url: Option<&str>,
 ) -> ProviderCatalogEntry {
     let supported_by_id: HashMap<String, SupportedModel> = supported
         .iter()
@@ -1271,25 +1254,41 @@ fn catalog_entry_from_discovery(
         if !seen.insert(resolved_id.clone()) {
             continue;
         }
-        let reasoning = dm
-            .reasoning
-            .as_ref()
-            .and_then(|r| {
-                let avail = r.available_efforts.clone().unwrap_or_default();
-                let def = r
-                    .default_effort
-                    .clone()
-                    .or_else(|| avail.first().cloned())?;
-                let mut next = avail;
-                if !next.contains(&def) {
-                    next.insert(0, def.clone());
-                }
-                Some(ProviderCatalogReasoning {
-                    default_effort: def,
-                    available_efforts: next,
+        let mut runtime_options = dm.runtime_options.clone();
+        let reasoning = if provider == ProviderName::Google {
+            // Always recompute Google reasoning from the single source of truth so stale
+            // discovery caches containing `"dynamic"` or missing `xhigh` never leak through.
+            let api_hint = google_api_hint_from_runtime_options(runtime_options.as_ref());
+            let resolved = resolve_google_model_reasoning(
+                paths,
+                google_base_url,
+                &resolved_id,
+                api_hint.as_ref(),
+            );
+            apply_google_reasoning_metadata(&mut runtime_options, &resolved, api_hint.as_ref());
+            resolved.reasoning
+        } else {
+            dm.reasoning
+                .as_ref()
+                .and_then(|r| {
+                    let avail = r.available_efforts.clone().unwrap_or_default();
+                    let def = r
+                        .default_effort
+                        .clone()
+                        .or_else(|| avail.first().cloned())?;
+                    let mut next = avail;
+                    if !next.contains(&def) {
+                        next.insert(0, def.clone());
+                    }
+                    Some(ProviderCatalogReasoning {
+                        default_effort: def,
+                        available_efforts: next,
+                    })
                 })
-            })
-            .or_else(|| sup.and_then(static_reasoning_for_supported));
+                .or_else(|| {
+                    sup.and_then(|s| static_reasoning_for_supported(s, paths, google_base_url))
+                })
+        };
 
         let raw_display_name = if dm.display_name.trim().is_empty() {
             sup.map(|s| s.display_name.clone())
@@ -1317,7 +1316,7 @@ fn catalog_entry_from_discovery(
                 .or(dm.supports_image_input)
                 .unwrap_or(false),
             reasoning,
-            runtime_options: dm.runtime_options.clone(),
+            runtime_options,
             runtime_overrides: dm.runtime_overrides.clone(),
             enabled: None,
         });
@@ -1378,6 +1377,8 @@ fn merge_custom_models_and_preferences(
     mut entry: ProviderCatalogEntry,
     custom_models: Option<&Vec<CustomModelEntry>>,
     preferences: Option<&Vec<ModelPreferenceEntry>>,
+    paths: Option<&AiCoworkerPaths>,
+    google_base_url: Option<&str>,
 ) -> ProviderCatalogEntry {
     let provider = entry.id;
     // Curated overlays and their models.dev successors are enabled by default; other
@@ -1410,29 +1411,35 @@ fn merge_custom_models_and_preferences(
             if existing_ids.contains(&cm.id) {
                 continue;
             }
-            let reasoning =
-                if matches!(provider, ProviderName::Openai) && is_openai_reasoning_id(&cm.id) {
-                    Some(ProviderCatalogReasoning {
-                        default_effort: "high".into(),
-                        available_efforts: vec![
-                            "none".into(),
-                            "minimal".into(),
-                            "low".into(),
-                            "medium".into(),
-                            "high".into(),
-                            "xhigh".into(),
-                        ],
-                    })
-                } else if matches!(provider, ProviderName::Anthropic | ProviderName::Bedrock) {
-                    claude_reasoning_for_model(provider, &cm.id)
-                } else if provider == ProviderName::Google
-                    && (cm.id.to_ascii_lowercase().starts_with("gemini-3")
-                        || cm.id.to_ascii_lowercase().starts_with("gemini-4"))
-                {
-                    Some(google_reasoning_for_model(&cm.id))
-                } else {
-                    None
-                };
+            let mut runtime_options = Some(Map::from_iter([(
+                "source".into(),
+                Value::String("custom".into()),
+            )]));
+            let reasoning = if matches!(provider, ProviderName::Openai)
+                && is_openai_reasoning_id(&cm.id)
+            {
+                Some(ProviderCatalogReasoning {
+                    default_effort: "high".into(),
+                    available_efforts: vec![
+                        "none".into(),
+                        "minimal".into(),
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into(),
+                    ],
+                })
+            } else if matches!(provider, ProviderName::Anthropic | ProviderName::Bedrock) {
+                claude_reasoning_for_model(provider, &cm.id)
+            } else if provider == ProviderName::Google
+                && cm.id.trim().to_ascii_lowercase().starts_with("gemini-")
+            {
+                let resolved = resolve_google_model_reasoning(paths, google_base_url, &cm.id, None);
+                apply_google_reasoning_metadata(&mut runtime_options, &resolved, None);
+                resolved.reasoning
+            } else {
+                None
+            };
             entry.models.push(ProviderCatalogModelEntry {
                 id: cm.id.clone(),
                 model: None,
@@ -1441,10 +1448,7 @@ fn merge_custom_models_and_preferences(
                 knowledge_cutoff: "Unknown".into(),
                 supports_image_input: false,
                 reasoning,
-                runtime_options: Some(Map::from_iter([(
-                    "source".into(),
-                    Value::String("custom".into()),
-                )])),
+                runtime_options,
                 runtime_overrides: None,
                 enabled: None,
             });
@@ -1591,6 +1595,10 @@ pub async fn build_provider_catalog_for_workspaces(
         opts.discovery_timeout_ms
             .unwrap_or(DEFAULT_DISCOVERY_TIMEOUT_MS),
     );
+    let google_base_url = opts
+        .base_url_overrides
+        .get(&ProviderName::Google)
+        .map(String::as_str);
 
     let mut all = Vec::with_capacity(ProviderName::ALL.len());
     let mut connected = Vec::new();
@@ -1637,6 +1645,8 @@ pub async fn build_provider_catalog_for_workspaces(
                                 &disc,
                                 Some(st.into()),
                                 msg,
+                                Some(&paths),
+                                google_base_url,
                             ),
                             true,
                         )
@@ -1654,6 +1664,8 @@ pub async fn build_provider_catalog_for_workspaces(
                                         "LM Studio model discovery failed: {err_msg} Using cached model catalog from {}.",
                                         c.updated_at
                                     )),
+                                    Some(&paths),
+                                    google_base_url,
                                 ),
                                 false,
                             )
@@ -1701,6 +1713,8 @@ pub async fn build_provider_catalog_for_workspaces(
                                 &disc,
                                 Some("ready".into()),
                                 None,
+                                Some(&paths),
+                                google_base_url,
                             ),
                             true,
                         )
@@ -1743,6 +1757,8 @@ pub async fn build_provider_catalog_for_workspaces(
                                         &final_disc,
                                         Some(st.into()),
                                         None,
+                                        Some(&paths),
+                                        google_base_url,
                                     ),
                                     true,
                                 )
@@ -1760,12 +1776,18 @@ pub async fn build_provider_catalog_for_workspaces(
                                                 "Amazon Bedrock model discovery failed: {} Using cached model catalog from {}.",
                                                 err.message, c.updated_at
                                             )),
+                                            Some(&paths),
+                                            google_base_url,
                                         ),
                                         true,
                                     )
                                 } else {
-                                    let mut fallback =
-                                        static_catalog_entry(provider, &builtin_models);
+                                    let mut fallback = static_catalog_entry(
+                                        provider,
+                                        &builtin_models,
+                                        Some(&paths),
+                                        google_base_url,
+                                    );
                                     fallback.state = Some("unreachable".into());
                                     fallback.message = Some(format!(
                                         "Bedrock model discovery failed: {}",
@@ -1784,16 +1806,31 @@ pub async fn build_provider_catalog_for_workspaces(
                                 &disc,
                                 Some("ready".into()),
                                 None,
+                                Some(&paths),
+                                google_base_url,
                             ),
                             true,
                         )
                     } else {
-                        let mut static_e = static_catalog_entry(provider, &builtin_models);
+                        let mut static_e = static_catalog_entry(
+                            provider,
+                            &builtin_models,
+                            Some(&paths),
+                            google_base_url,
+                        );
                         static_e.state = Some("ready".into());
                         (static_e, true)
                     }
                 } else {
-                    (static_catalog_entry(provider, &builtin_models), is_conn)
+                    (
+                        static_catalog_entry(
+                            provider,
+                            &builtin_models,
+                            Some(&paths),
+                            google_base_url,
+                        ),
+                        is_conn,
+                    )
                 }
             }
             ProviderName::CodexCli => {
@@ -1813,7 +1850,7 @@ pub async fn build_provider_catalog_for_workspaces(
                     || (has_codex_override && opts.refresh);
 
                 let entry = if !should_use_live {
-                    static_catalog_entry(provider, &builtin_models)
+                    static_catalog_entry(provider, &builtin_models, Some(&paths), google_base_url)
                 } else if !is_conn && !has_codex_override {
                     let c = cached.expect("checked cached.is_some()");
                     let disc = cache_to_discovery(&c);
@@ -1829,6 +1866,8 @@ pub async fn build_provider_catalog_for_workspaces(
                                 c.updated_at
                             )
                         }),
+                        Some(&paths),
+                        google_base_url,
                     )
                 } else if let Some(c) = cached.as_ref()
                     && !opts.refresh
@@ -1848,6 +1887,8 @@ pub async fn build_provider_catalog_for_workspaces(
                             .into(),
                         ),
                         None,
+                        Some(&paths),
+                        google_base_url,
                     )
                 } else {
                     let spawn_cwd = opts
@@ -1919,6 +1960,8 @@ pub async fn build_provider_catalog_for_workspaces(
                                         "Codex model discovery returned no usable models. Using cached model catalog from {}.",
                                         c.updated_at
                                     )),
+                                    Some(&paths),
+                                    google_base_url,
                                 )
                             } else {
                                 let written = write_model_discovery_cache(
@@ -1943,6 +1986,8 @@ pub async fn build_provider_catalog_for_workspaces(
                                     &final_disc,
                                     Some(st.into()),
                                     None,
+                                    Some(&paths),
+                                    google_base_url,
                                 )
                             }
                         }
@@ -1958,9 +2003,16 @@ pub async fn build_provider_catalog_for_workspaces(
                                         "Codex model discovery failed: {err_msg} Using cached model catalog from {}.",
                                         c.updated_at
                                     )),
+                                    Some(&paths),
+                                    google_base_url,
                                 )
                             } else {
-                                let mut se = static_catalog_entry(provider, &builtin_models);
+                                let mut se = static_catalog_entry(
+                                    provider,
+                                    &builtin_models,
+                                    Some(&paths),
+                                    google_base_url,
+                                );
                                 se.state = Some("unreachable".into());
                                 se.message =
                                     Some(format!("Codex model discovery failed: {err_msg}"));
@@ -1989,7 +2041,7 @@ pub async fn build_provider_catalog_for_workspaces(
                     || (is_public && opts.refresh);
 
                 let entry = if !should_use_live {
-                    static_catalog_entry(provider, &builtin_models)
+                    static_catalog_entry(provider, &builtin_models, Some(&paths), google_base_url)
                 } else if api_key.is_none() && !is_public {
                     let c = cached.expect("checked cached.is_some()");
                     let disc = cache_to_discovery(&c);
@@ -2006,6 +2058,8 @@ pub async fn build_provider_catalog_for_workspaces(
                                 c.updated_at
                             )
                         }),
+                        Some(&paths),
+                        google_base_url,
                     )
                 } else if let Some(c) = cached.as_ref()
                     && !opts.refresh
@@ -2025,6 +2079,8 @@ pub async fn build_provider_catalog_for_workspaces(
                             .into(),
                         ),
                         None,
+                        Some(&paths),
+                        google_base_url,
                     )
                 } else {
                     let base_ov = opts.base_url_overrides.get(&provider).map(String::as_str);
@@ -2035,6 +2091,7 @@ pub async fn build_provider_catalog_for_workspaces(
                         api_key.as_deref(),
                         base_ov,
                         timeout,
+                        Some(&paths),
                     )
                     .await
                     {
@@ -2054,6 +2111,8 @@ pub async fn build_provider_catalog_for_workspaces(
                                         provider_display_label(provider),
                                         c.updated_at
                                     )),
+                                    Some(&paths),
+                                    google_base_url,
                                 )
                             } else {
                                 let written = write_model_discovery_cache(
@@ -2084,6 +2143,8 @@ pub async fn build_provider_catalog_for_workspaces(
                                     &final_disc,
                                     Some(st.into()),
                                     msg,
+                                    Some(&paths),
+                                    google_base_url,
                                 )
                             }
                         }
@@ -2100,9 +2161,16 @@ pub async fn build_provider_catalog_for_workspaces(
                                         provider_display_label(provider),
                                         c.updated_at
                                     )),
+                                    Some(&paths),
+                                    google_base_url,
                                 )
                             } else {
-                                let mut fallback = static_catalog_entry(provider, &builtin_models);
+                                let mut fallback = static_catalog_entry(
+                                    provider,
+                                    &builtin_models,
+                                    Some(&paths),
+                                    google_base_url,
+                                );
                                 fallback.state = Some("unreachable".into());
                                 fallback.message = Some(format!(
                                     "{} model discovery failed: {err_msg}. Showing bundled model catalog.",
@@ -2126,6 +2194,8 @@ pub async fn build_provider_catalog_for_workspaces(
             raw_entry,
             custom_store.providers.get(&provider),
             prefs_store.providers.get(&provider),
+            Some(&paths),
+            google_base_url,
         );
         all.push(finalized);
     }
@@ -2219,6 +2289,10 @@ pub async fn read_provider_catalog_snapshot(opts: &CatalogBuildOptions) -> Provi
     };
     let bedrock_scope = bedrock_auth.as_ref().map(compute_bedrock_auth_fingerprint);
 
+    let google_base_url = opts
+        .base_url_overrides
+        .get(&ProviderName::Google)
+        .map(String::as_str);
     let mut all = Vec::with_capacity(ProviderName::ALL.len());
     let mut configured = Vec::new();
     for provider in ProviderName::ALL {
@@ -2240,9 +2314,12 @@ pub async fn read_provider_catalog_snapshot(opts: &CatalogBuildOptions) -> Provi
                 &cache_to_discovery(&cache),
                 None,
                 None,
+                Some(&paths),
+                google_base_url,
             ),
             None => {
-                let mut entry = static_catalog_entry(provider, &builtin_models);
+                let mut entry =
+                    static_catalog_entry(provider, &builtin_models, Some(&paths), google_base_url);
                 entry
                     .models
                     .sort_by(|a, b| locale_compare_ids(&a.id, &b.id));
@@ -2254,6 +2331,8 @@ pub async fn read_provider_catalog_snapshot(opts: &CatalogBuildOptions) -> Provi
             raw_entry,
             custom_store.providers.get(&provider),
             prefs_store.providers.get(&provider),
+            Some(&paths),
+            google_base_url,
         );
         let is_configured = match provider {
             ProviderName::Lmstudio => lmstudio.api_key.is_some() || !entry.models.is_empty(),
@@ -2794,7 +2873,137 @@ mod google_catalog_tests {
                 updated_at: "2026-12-16T00:00:00Z".into(),
             },
         ];
-        let merged = merge_custom_models_and_preferences(&[], entry, None, Some(&prefs));
+        let merged =
+            merge_custom_models_and_preferences(&[], entry, None, Some(&prefs), None, None);
         assert_eq!(merged.default_model, "gemini-4-carbon");
+    }
+
+    #[test]
+    fn google_stale_discovery_cache_recomputes_without_dynamic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = get_ai_coworker_paths(Some(dir.path()), &HashMap::new());
+        let disc = ModelDiscoveryResult {
+            provider: ProviderName::Google,
+            source: ModelDiscoverySource::Api,
+            models: vec![
+                CachedModelDiscoveryModel {
+                    id: "gemini-4-neon".into(),
+                    model: None,
+                    display_name: "Gemini 4 Neon".into(),
+                    description: None,
+                    knowledge_cutoff: None,
+                    supports_image_input: Some(true),
+                    is_default: None,
+                    reasoning: Some(CachedModelReasoning {
+                        default_effort: Some("dynamic".into()),
+                        available_efforts: Some(vec![
+                            "dynamic".into(),
+                            "low".into(),
+                            "medium".into(),
+                            "high".into(),
+                        ]),
+                    }),
+                    runtime_options: None,
+                    runtime_overrides: None,
+                },
+                CachedModelDiscoveryModel {
+                    id: "gemini-4-no-think".into(),
+                    model: None,
+                    display_name: "Gemini 4 No Think".into(),
+                    description: None,
+                    knowledge_cutoff: None,
+                    supports_image_input: Some(false),
+                    is_default: None,
+                    reasoning: Some(CachedModelReasoning {
+                        default_effort: Some("dynamic".into()),
+                        available_efforts: Some(vec!["dynamic".into(), "low".into()]),
+                    }),
+                    runtime_options: Some(Map::from_iter([(
+                        "googleApiThinkingSupported".into(),
+                        Value::Bool(false),
+                    )])),
+                    runtime_overrides: None,
+                },
+                CachedModelDiscoveryModel {
+                    id: "gemini-2.5-pro".into(),
+                    model: None,
+                    display_name: "Gemini 2.5 Pro".into(),
+                    description: None,
+                    knowledge_cutoff: None,
+                    supports_image_input: Some(true),
+                    is_default: None,
+                    reasoning: Some(CachedModelReasoning {
+                        default_effort: Some("dynamic".into()),
+                        available_efforts: Some(vec!["dynamic".into(), "low".into()]),
+                    }),
+                    runtime_options: None,
+                    runtime_overrides: None,
+                },
+            ],
+            updated_at: None,
+            expires_at: None,
+            message: None,
+        };
+        let entry = catalog_entry_from_discovery(
+            &[],
+            ProviderName::Google,
+            &disc,
+            None,
+            None,
+            Some(&paths),
+            None,
+        );
+        let neon = entry
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-4-neon")
+            .unwrap();
+        assert_eq!(
+            neon.reasoning,
+            Some(ProviderCatalogReasoning {
+                default_effort: "high".into(),
+                available_efforts: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into()
+                ],
+            })
+        );
+        assert_eq!(
+            neon.runtime_options
+                .as_ref()
+                .and_then(|o| o.get("reasoningSource"))
+                .and_then(Value::as_str),
+            Some("models-dev")
+        );
+        let no_think = entry
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-4-no-think")
+            .unwrap();
+        assert_eq!(no_think.reasoning, None);
+        assert_eq!(
+            no_think
+                .runtime_options
+                .as_ref()
+                .and_then(|o| o.get("reasoningSource"))
+                .and_then(Value::as_str),
+            Some("models-api-no-thinking")
+        );
+        let legacy = entry
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-2.5-pro")
+            .unwrap();
+        assert_eq!(legacy.reasoning, None);
+        assert_eq!(
+            legacy
+                .runtime_options
+                .as_ref()
+                .and_then(|o| o.get("reasoningSource"))
+                .and_then(Value::as_str),
+            Some("legacy-unsupported")
+        );
     }
 }

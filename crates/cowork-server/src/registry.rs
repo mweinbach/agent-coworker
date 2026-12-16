@@ -27,7 +27,7 @@ use cowork_storage::{
     SessionPersistenceStatus, SessionTitleSource, ThreadJournal, ThreadJournalEventInput,
     ThreadSection, UpsertThreadSectionInput,
 };
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -768,6 +768,8 @@ pub struct ServerRuntimeState {
             cowork_harness::system_prompt::PromptProviderCatalog,
         ),
     >,
+    /// In-flight background Google Gemini reasoning-effort probes keyed by `(base_url_key, lower_model_id)`.
+    pub(crate) google_reasoning_probes_in_flight: DashSet<(String, String)>,
 }
 
 impl ServerRuntimeState {
@@ -952,6 +954,7 @@ impl ServerRuntimeState {
             workspace_state_ids: DashMap::new(),
             workspace_subscribers: DashMap::new(),
             prompt_provider_catalog_cache: DashMap::new(),
+            google_reasoning_probes_in_flight: DashSet::new(),
         }
     }
 
@@ -3518,6 +3521,25 @@ impl ServerRuntimeState {
             return false;
         }
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+        if provider == ProviderName::Google {
+            let base_url = self.configured_google_base_url(None);
+            let api_hint =
+                cowork_config::models::find_discovered_model_sync(&paths, provider, model)
+                    .and_then(|cached| {
+                        cowork_providers::google_api_hint_from_runtime_options(
+                            cached.runtime_options.as_ref(),
+                        )
+                    });
+            let resolved = cowork_providers::resolve_google_model_reasoning(
+                Some(&paths),
+                base_url.as_deref(),
+                model,
+                api_hint.as_ref(),
+            );
+            return resolved
+                .reasoning
+                .is_some_and(|r| r.available_efforts.iter().any(|e| e == effort));
+        }
         let declared = cowork_config::models::find_discovered_model_sync(&paths, provider, model)
             .and_then(|cached| cached.reasoning)
             .and_then(|reasoning| reasoning.available_efforts)

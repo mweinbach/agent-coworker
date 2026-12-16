@@ -26,6 +26,7 @@ mod discovered_model_reasoning_reconciliation;
 mod explicit_memory_generation_model;
 mod explicit_memory_generation_scope;
 mod fork_thinking_provider_mapping;
+mod google_reasoning_probing;
 mod harness_turn_and_tools_e2e;
 mod http_fs_case_only_rename;
 mod http_fs_concurrent_rename;

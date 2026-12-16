@@ -27,6 +27,7 @@ pub mod connection;
 pub(crate) mod credential_proxy;
 pub mod endpoint_capabilities;
 pub mod google_interactions;
+pub mod google_reasoning;
 pub(crate) mod harness_mcp_bridge;
 pub mod managed_runtime;
 pub mod models_dev_refresh;
@@ -74,6 +75,18 @@ pub use endpoint_capabilities::{
 pub use google_interactions::{
     GoogleInteractionsTransport, GoogleSignatureRepairOutcome, repair_google_tool_call_signatures,
     retain_google_native_mcp_servers, sanitize_google_replay_messages,
+};
+pub use google_reasoning::{
+    GOOGLE_API_THINKING_LEVELS_OPTION_KEY, GOOGLE_API_THINKING_SUPPORTED_OPTION_KEY,
+    GOOGLE_REASONING_CACHE_REL_PATH, GOOGLE_REASONING_SOURCE_OPTION_KEY, GOOGLE_THINKING_LEVELS,
+    GoogleApiThinkingHint, GoogleReasoningProbeOutcome, GoogleReasoningSource,
+    GoogleThinkingErrorKind, ResolvedGoogleReasoning, apply_google_reasoning_metadata,
+    classify_google_thinking_error, clear_google_reasoning_cache_for_tests,
+    default_google_thinking_level, effective_google_base_url_key,
+    extract_google_api_model_thinking, google_api_hint_from_runtime_options,
+    google_reasoning_for_model, google_thinking_levels_for_model,
+    probe_google_model_reasoning_efforts, record_rejected_google_thinking_level,
+    resolve_google_model_reasoning,
 };
 pub use managed_runtime::{ManagedRuntimeInstallStatus, ManagedRuntimeTarget};
 pub use models_dev_refresh::{ModelsDevRefreshOutcome, refresh_models_dev_catalog};

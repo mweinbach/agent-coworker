@@ -597,47 +597,45 @@ impl MotionTokens {
         }
     }
 
-    /// Direction-aware origin-anchored popover bloom transition: scales cohesively (`0.72 -> 1.0`
-    /// enter, `1.0 -> 0.78` exit) from the trigger contact edge with asymmetric `overlay_pair()`
-    /// springs so border, drop shadow, and content morph together as one solid physical card
-    /// without chopping text or flashing blank boxes. Opacity-only under Reduce Motion.
+    /// Direction-aware origin-anchored popover bloom transition: scales gently (`0.90 -> 1.0`)
+    /// at full opacity from the contact edge on open without `small_scale` distortion or sideways
+    /// swoop, and unmounts cleanly on dismiss (`Spring::NONE`) so underlying controls never light
+    /// up behind a fading card. Opacity-only enter under Reduce Motion.
     pub fn anchored_popover_transition(self, opens_upward: bool) -> Transition {
         if self.reduced {
-            Transition::opacity().springs(self.overlay_pair())
+            Transition {
+                insertion: Effect::opacity(0.0),
+                removal: Effect::IDENTITY,
+                pop_layout: true,
+                springs: SpringPair::new(self.overlay_pair().enter, Spring::NONE),
+            }
         } else {
-            let (anchor_y, enter_y, exit_y) = if opens_upward {
-                (1.0, 10.0, 8.0)
+            let (anchor_y, enter_y) = if opens_upward {
+                (1.0, 6.0)
             } else {
-                (0.0, -10.0, -8.0)
+                (0.0, -6.0)
             };
             let enter = Effect {
-                opacity: 0.94,
-                scale: 0.72,
-                small_scale: true,
-                anchor: Vec2::new(0.16, anchor_y),
+                opacity: 1.0,
+                scale: 0.90,
+                anchor: Vec2::new(0.5, anchor_y),
                 offset: Vec2::new(0.0, enter_y),
-                ..Effect::IDENTITY
-            };
-            let exit = Effect {
-                scale: 0.78,
-                small_scale: true,
-                anchor: Vec2::new(0.16, anchor_y),
-                offset: Vec2::new(0.0, exit_y),
                 ..Effect::IDENTITY
             };
             Transition {
                 insertion: enter,
-                removal: exit,
+                removal: Effect::IDENTITY,
                 pop_layout: true,
-                springs: self.overlay_pair(),
+                springs: SpringPair::new(self.overlay_pair().enter, Spring::NONE),
             }
         }
     }
 
-    /// Mounts a custom anchored popover (`El::anchored_fit`) with a cohesive trigger-origin bloom
-    /// morph (`0.72 -> 1.0` enter, `1.0 -> 0.78` exit, asymmetric `overlay_pair()` springs),
-    /// without stamping `El::instant_changes()` on the container so interactive controls inside
-    /// (sliders, checkmarks, toggles) keep their spring physics.
+    /// Mounts a custom anchored popover (`El::anchored_fit`) with a calm, solid contact-edge
+    /// bloom (`0.90 -> 1.0`, zero sideways swoop on top/bottom popovers, immediate clean unmount
+    /// on dismiss so underlying hover states never bleed through), without stamping
+    /// `El::instant_changes()` on the container so interactive controls inside (sliders,
+    /// checkmarks, toggles) keep their spring physics.
     pub fn anchored_popover(
         self,
         content: rune::El,
@@ -666,51 +664,32 @@ impl MotionTokens {
             Align::Center => 0.5,
             Align::End => 0.84,
         };
-        let (origin, enter_off, exit_off) = match side {
-            Side::Top => (
-                Vec2::new(along, 1.0),
-                Vec2::new(0.0, 10.0),
-                Vec2::new(0.0, 8.0),
-            ),
-            Side::Bottom => (
-                Vec2::new(along, 0.0),
-                Vec2::new(0.0, -10.0),
-                Vec2::new(0.0, -8.0),
-            ),
-            Side::Left => (
-                Vec2::new(1.0, along),
-                Vec2::new(10.0, 0.0),
-                Vec2::new(8.0, 0.0),
-            ),
-            Side::Right => (
-                Vec2::new(0.0, along),
-                Vec2::new(-10.0, 0.0),
-                Vec2::new(-8.0, 0.0),
-            ),
+        let (origin, enter_off) = match side {
+            Side::Top => (Vec2::new(0.5, 1.0), Vec2::new(0.0, 6.0)),
+            Side::Bottom => (Vec2::new(0.5, 0.0), Vec2::new(0.0, -6.0)),
+            Side::Left => (Vec2::new(1.0, along), Vec2::new(6.0, 0.0)),
+            Side::Right => (Vec2::new(0.0, along), Vec2::new(-6.0, 0.0)),
         };
         let tr = if self.reduced {
-            Transition::opacity().springs(self.overlay_pair())
+            Transition {
+                insertion: Effect::opacity(0.0),
+                removal: Effect::IDENTITY,
+                pop_layout: true,
+                springs: SpringPair::new(self.overlay_pair().enter, Spring::NONE),
+            }
         } else {
             let enter = Effect {
-                opacity: 0.94,
-                scale: 0.72,
-                small_scale: true,
+                opacity: 1.0,
+                scale: 0.90,
                 anchor: origin,
                 offset: enter_off,
                 ..Effect::IDENTITY
             };
-            let exit = Effect {
-                scale: 0.78,
-                small_scale: true,
-                anchor: origin,
-                offset: exit_off,
-                ..Effect::IDENTITY
-            };
             Transition {
                 insertion: enter,
-                removal: exit,
+                removal: Effect::IDENTITY,
                 pop_layout: true,
-                springs: self.overlay_pair(),
+                springs: SpringPair::new(self.overlay_pair().enter, Spring::NONE),
             }
         };
         content

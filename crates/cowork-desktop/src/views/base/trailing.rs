@@ -1,7 +1,7 @@
 //! The trailing slot shared by [`MenuRow`](super::MenuRow), [`NavRow`](super::NavRow) and
 //! [`ListRow`](super::ListRow).
 
-use rune::{Color, El, icon, row, text};
+use rune::{Color, El, el, icon, row, text};
 use rune_kit::Kit;
 
 use super::{badges, icons};
@@ -36,6 +36,7 @@ impl Trailing {
             Trailing::Check => icon(&icons::CHECK, layout::ICON_SM)
                 .key("check")
                 .color(ink)
+                .shrink()
                 .a11y_hidden(),
             Trailing::Chevron => chevron(t),
             Trailing::Shortcut(s) => badges::shortcut_hint(k, t, &s).key("shortcut"),
@@ -82,6 +83,13 @@ fn chevron(t: &ThemeTokens) -> El {
     icon(&icons::CHEVRON_RIGHT, layout::ICON_SM)
         .key("chevron")
         .color(t.text_muted)
+        .a11y_hidden()
+}
+
+/// Empty slot matching [`Trailing::Check`] width so preceding trailing marks stay vertically aligned.
+pub(crate) fn empty_check_slot() -> El {
+    el().size(layout::ICON_SM, layout::ICON_SM)
+        .shrink()
         .a11y_hidden()
 }
 

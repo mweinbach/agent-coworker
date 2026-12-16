@@ -135,8 +135,12 @@ impl MenuRow {
     pub fn build(mut self, k: &Kit, t: &ThemeTokens) -> El {
         let ink = if self.danger { t.danger } else { t.text_base };
         let two_lines = self.sublabel.is_some();
-        if self.selected == Some(true) {
-            self.trailing.push(Trailing::Check);
+        if let Some(selected) = self.selected {
+            self.trailing.push(if selected {
+                Trailing::Check
+            } else {
+                Trailing::El(trailing::empty_check_slot())
+            });
         }
         let (marks, words) = trailing::build_all(self.trailing, k, t, ink);
 

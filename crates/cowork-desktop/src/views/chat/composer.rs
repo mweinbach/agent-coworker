@@ -273,10 +273,11 @@ pub fn build_composer(
 
         let motion = s.motion_tokens();
         let radius = crate::theme::layout::RADIUS_COMPOSER;
+        let focused_active = s.composer_edit.focused && !input_disabled;
         let border_color = if s.chat_ui.composer_drop_hover && !file_drop_disabled {
             t.accent
-        } else if s.composer_edit.focused && !input_disabled {
-            t.border_strong
+        } else if focused_active {
+            k.alpha(t.accent, if t.dark { 0.58 } else { 0.50 })
         } else {
             t.border
         };
@@ -292,6 +293,13 @@ pub fn build_composer(
             .border(1.0, border_color);
         for shadow in crate::views::base::composer_shadows(t) {
             card = card.box_shadow(shadow);
+        }
+        if focused_active {
+            card = card.box_shadow(rune::Shadow {
+                spread: 2.0,
+                color: k.alpha(t.accent, if t.dark { 0.18 } else { 0.12 }),
+                ..rune::Shadow::default()
+            });
         }
         if !file_drop_disabled {
             card = card
@@ -484,6 +492,13 @@ fn build_composer_input_area(
         "Ask anything, @ for skills or / for commands"
     } else {
         "Reply, @ for skills or / for commands"
+    };
+
+    // Pad editable placeholders by a single space so Rune's x=0 caret does not collide with the first glyph.
+    let placeholder = if input_disabled {
+        placeholder.to_string()
+    } else {
+        format!(" {placeholder}")
     };
 
     let mut field = text_input(&s.composer_edit, t.body_lg)
@@ -975,7 +990,7 @@ fn build_under_bar(
 }
 
 /// The quiet text-style trigger the under-bar row is made of: clear at rest, the gray wash on
-/// hover and while its popover is open.
+/// hover (when enabled) and while its popover is open.
 fn quiet_trigger(s: &AppState, t: &ThemeTokens, key: &'static str, open: bool) -> El {
     row()
         .key(key)
@@ -985,7 +1000,6 @@ fn quiet_trigger(s: &AppState, t: &ThemeTokens, key: &'static str, open: bool) -
         .px(layout::COMPOSER_TRIGGER_PX)
         .radius(layout::RADIUS_SM)
         .fill(base::ghost_trigger_fill(t, open))
-        .hover(t.hover)
         .motion(s.motion_tokens().effects.fast)
         .frame_motion(rune::Anim::INSTANT)
 }
@@ -1056,11 +1070,13 @@ fn model_display_label(model: &ProviderModelSummary) -> &str {
 fn provider_monogram(provider_id: &str, provider_name: &str) -> String {
     match provider_id.trim().to_ascii_lowercase().as_str() {
         "anthropic" => "A".to_string(),
+        "claude-sdk" | "claude-code" => "CC".to_string(),
         "openai" => "O".to_string(),
-        "codex-cli" => "C".to_string(),
+        "codex-cli" => "CX".to_string(),
+        "antigravity-acp" => "AG".to_string(),
         "google" => "G".to_string(),
         "bedrock" => "B".to_string(),
-        "lmstudio" => "L".to_string(),
+        "lmstudio" => "LM".to_string(),
         "together" => "T".to_string(),
         "fireworks" | "firepass" => "F".to_string(),
         "nvidia" => "N".to_string(),
@@ -1073,6 +1089,48 @@ fn provider_monogram(provider_id: &str, provider_name: &str) -> String {
             .map(|c| c.to_ascii_uppercase().to_string())
             .unwrap_or_else(|| "?".to_string()),
     }
+}
+
+fn provider_badge_tile(k: &Kit, t: &ThemeTokens, provider_id: &str, provider_name: &str) -> El {
+    let mono = provider_monogram(provider_id, provider_name);
+    let font = if mono.len() > 1 {
+        rune::TextStyle::new(9.5, 600.0).lh(12.0)
+    } else {
+        rune::TextStyle::new(11.0, 600.0).lh(14.0)
+    };
+    let (bg, fg) = match provider_id.trim().to_ascii_lowercase().as_str() {
+        "google" => (Tone::Info.fill(k, t), Tone::Info.ink(t)),
+        "codex-cli" | "openai" => (Tone::Success.fill(k, t), Tone::Success.ink(t)),
+        "claude-sdk" | "claude-code" | "anthropic" => {
+            (Tone::Accent.fill(k, t), Tone::Accent.ink(t))
+        }
+        "antigravity-acp" => {
+            let violet = if t.dark {
+                Color::srgb_u8(0xa5, 0xa4, 0xf3)
+            } else {
+                Color::srgb_u8(0x43, 0x38, 0xca)
+            };
+            (k.alpha(violet, if t.dark { 0.20 } else { 0.12 }), violet)
+        }
+        _ => (t.fill_soft, t.text_muted),
+    };
+    base::monogram_tile(t, layout::ROW_ICON, text(mono).font(font).color(fg)).fill(bg)
+}
+
+/// Strips a leading `[Confidential]` tag from a model label for the compact composer trigger,
+/// keeping the core variant readable without truncation while preserving the full name in tooltips.
+fn compact_model_trigger_label(label: &str) -> (&str, bool) {
+    let trimmed = label.trim();
+    const TAG: &str = "[confidential]";
+    if trimmed.len() >= TAG.len() && trimmed[..TAG.len()].eq_ignore_ascii_case(TAG) {
+        let rest = trimmed[TAG.len()..]
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '·' | '-' | ':'));
+        if !rest.is_empty() {
+            return (rest, true);
+        }
+        return (trimmed, true);
+    }
+    (trimmed, false)
 }
 
 fn model_matches_query_tokens(
@@ -1494,7 +1552,7 @@ fn build_effort_drag_bar(
     }
 
     let use_short = raw_efforts.len() >= 5;
-    let mut labels_row = row().w(track_w).h(18.0);
+    let mut labels_row = row().w(track_w).h(18.0).items_center().justify_between();
     for (idx, &raw) in raw_efforts.iter().enumerate() {
         let label = if use_short {
             format_effort_short_label(raw)
@@ -1531,20 +1589,7 @@ fn build_effort_drag_bar(
             lbl_el = motion.apply_tactile_press(lbl_el);
         }
 
-        let positioned = if idx == 0 {
-            lbl_el.pin(Some(0.0), Some(0.0), None, None)
-        } else if idx + 1 == count {
-            lbl_el.pin(None, Some(0.0), Some(0.0), None)
-        } else {
-            let slot_w = 56.0_f32;
-            row().w(slot_w).justify_center().child(lbl_el).pin(
-                Some((stop_cx(idx) - slot_w * 0.5).max(0.0)),
-                Some(0.0),
-                None,
-                None,
-            )
-        };
-        labels_row = labels_row.child(positioned);
+        labels_row = labels_row.child(lbl_el);
     }
 
     let mut container = col().w(track_w).gap(2.0).child(track).child(labels_row);
@@ -1552,6 +1597,61 @@ fn build_effort_drag_bar(
         container = container.layer_opacity(0.5);
     }
     container
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_reasoning_effort_section(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    key_prefix: &str,
+    title: &str,
+    track_w: f32,
+    effort_refs: &[&str],
+    current_effort: ReasoningEffortValue,
+    composer_key: String,
+    thread_id: Option<String>,
+    provider_id: String,
+    disabled: bool,
+    trailing_action: Option<El>,
+) -> El {
+    let current_label = format_effort_label(current_effort.as_str());
+    let current_desc = format_effort_description(current_effort.as_str());
+    let mut header = row()
+        .w_full()
+        .items_center()
+        .gap(layout::SPACE_SM)
+        .child(text(title).font(k.ty.ui_medium).color(t.text_base))
+        .child(base::soft_badge(k, t, current_label));
+    if let Some(action) = trailing_action {
+        header = header.child(el().grow(1.0).min_w(0.0)).child(action);
+    } else {
+        header = header.justify_between();
+    }
+
+    col()
+        .w_full()
+        .gap(layout::SPACE_SM)
+        .child(header)
+        .child(build_effort_drag_bar(
+            s,
+            k,
+            t,
+            key_prefix,
+            track_w,
+            effort_refs,
+            current_effort,
+            composer_key,
+            thread_id,
+            provider_id,
+            disabled,
+        ))
+        .child(
+            text(current_desc)
+                .font(t.ui_small)
+                .color(t.text_muted)
+                .truncate(),
+        )
 }
 
 fn build_model_selector(
@@ -1586,33 +1686,54 @@ fn build_model_selector(
         .min_w(layout::COMPOSER_MODEL_LABEL_MIN_WIDTH + 2.0 * layout::COMPOSER_TRIGGER_PX)
         .help(help);
 
-    // The model name is the one piece of the row in base ink; the placeholder and the effort
-    // beside it are muted. Disabled triggers dim as a whole (`layer_opacity` below).
-    let label_ink = t.text_muted;
-    trigger = trigger.child(match resolved {
-        Some(res) => text(res.model_label.clone())
-            .key("composer-model-picker-label")
-            .font(t.ui_small)
-            .color(t.text_base)
-            .max_w(layout::COMPOSER_MODEL_LABEL_MAX_WIDTH)
+    // The model name is the one piece of the row in base ink when enabled; disabled triggers dim
+    // uniformly to muted ink at 0.5 opacity while keeping the chevron so layout width stays stable.
+    let model_ink = if model_disabled {
+        t.text_muted
+    } else {
+        t.text_base
+    };
+    trigger = match resolved {
+        Some(res) => {
+            let (display_label, is_confidential) = compact_model_trigger_label(&res.model_label);
+            let mut t_el = trigger;
+            if is_confidential {
+                t_el = t_el.child(
+                    icon(&icons::LOCK, 11.0)
+                        .color(t.text_muted)
+                        .shrink()
+                        .a11y_hidden(),
+                );
+            }
+            t_el.child(
+                text(display_label)
+                    .key("composer-model-picker-label")
+                    .font(t.ui_small)
+                    .color(model_ink)
+                    .max_w(layout::COMPOSER_MODEL_LABEL_MAX_WIDTH)
+                    .shrink()
+                    .truncate(),
+            )
+        }
+        None => trigger.child(
+            text("Select model")
+                .key("composer-model-picker-placeholder")
+                .font(t.ui_small)
+                .color(t.text_muted)
+                .shrink()
+                .truncate(),
+        ),
+    };
+    trigger = trigger.child(
+        icon(&base::icons::CHEVRON_DOWN, 12.0)
+            .color(t.text_muted)
             .shrink()
-            .truncate(),
-        None => text("Select model")
-            .key("composer-model-picker-placeholder")
-            .font(t.ui_small)
-            .color(label_ink)
-            .shrink()
-            .truncate(),
-    });
+            .a11y_hidden(),
+    );
 
     if model_disabled {
-        trigger = trigger.layer_opacity(0.55);
+        trigger = trigger.layer_opacity(0.5);
     } else {
-        trigger = trigger.child(
-            icon(&base::icons::CHEVRON_DOWN, 12.0)
-                .color(t.text_muted)
-                .a11y_hidden(),
-        );
         let current_for_toggle = current_id.clone();
         trigger =
             motion.apply_tactile_press(trigger.hover(t.pressed).cursor(Cursor::Pointer).on_press(
@@ -1643,7 +1764,7 @@ fn build_model_selector(
         .height
         .max(layout::SHELL_TOOLBAR_HEIGHT);
     let list_h =
-        (window_h - chrome_h - 2.0 * layout::SPACE_MD - 144.0).clamp(64.0, MODEL_LIST_HEIGHT);
+        (window_h - chrome_h - 2.0 * layout::SPACE_MD - 168.0).clamp(64.0, MODEL_LIST_HEIGHT);
     let compact = picker_w < 460.0;
     let settings_ws = s.resolve_provider_settings_workspace(ctx.ws);
     let groups = configured_provider_groups(
@@ -1681,12 +1802,11 @@ fn build_model_selector(
             );
         } else {
             overlays.push(scrim("composer-model-picker-scrim", close_model_picker));
-            overlays.push(motion.anchored_popover(
-                surface,
-                "composer-model-picker-button",
-                Placement::TopEnd,
-                6.0,
-            ));
+            overlays.push(
+                motion
+                    .anchored_popover(surface, "chat-composer-card", Placement::TopEnd, 8.0)
+                    .modal(true, close_model_picker),
+            );
         }
     };
     let manage = |s: &mut AppState, tx: &mut rune::Tx| {
@@ -1860,12 +1980,12 @@ fn build_model_selector(
     let total_models: usize = groups.iter().map(|g| g.models.len()).sum();
     let all_selected = active_filter.is_none();
     let mut rail_items = col().w_full().padding(layout::MENU_PADDING);
-    let provider_row = |name: String, symbol: El, count: usize| {
+    let provider_row = |name: String, badge: El, count: usize| {
         if compact {
             MenuRow::new(name.clone()).help(name)
         } else {
             MenuRow::new(name)
-                .leading(base::monogram_tile(t, layout::ROW_ICON, symbol))
+                .leading(badge)
                 .trailing(Trailing::Detail(count.to_string()))
         }
     };
@@ -1873,7 +1993,11 @@ fn build_model_selector(
     rail_items = rail_items.child(
         provider_row(
             "All providers".into(),
-            icon(&icons::GRID_2X2, 11.0).color(t.text_muted),
+            base::monogram_tile(
+                t,
+                layout::ROW_ICON,
+                icon(&icons::GRID_2X2, 11.0).color(t.text_muted),
+            ),
             total_models,
         )
         .active(all_selected)
@@ -1888,23 +2012,19 @@ fn build_model_selector(
     for g in &groups {
         let pid = g.provider.id.clone();
         let pname = provider_display_name(g.provider).to_string();
-        let mono = provider_monogram(&pid, &pname);
+        let badge = provider_badge_tile(k, t, &pid, &pname);
         let selected = active_filter == Some(pid.as_str());
         let pid_click = pid.clone();
 
         rail_items = rail_items.child(
-            provider_row(
-                pname,
-                text(mono).font(k.ty.text_xsmall).color(t.text_muted),
-                g.models.len(),
-            )
-            .active(selected)
-            .on_click(move |s: &mut AppState| {
-                s.chat_ui.model_provider_filter = Some(pid_click.clone());
-                s.chat_ui.model_picker_search.clear();
-            })
-            .build(k, t)
-            .key(format!("model-rail:{pid}")),
+            provider_row(pname, badge, g.models.len())
+                .active(selected)
+                .on_click(move |s: &mut AppState| {
+                    s.chat_ui.model_provider_filter = Some(pid_click.clone());
+                    s.chat_ui.model_picker_search.clear();
+                })
+                .build(k, t)
+                .key(format!("model-rail:{pid}")),
         );
     }
 
@@ -1962,11 +2082,22 @@ fn build_model_selector(
                     .selected(is_selected)
                     .active(is_highlighted);
                 if supports_think {
-                    mrow = mrow.trailing(Trailing::El(
-                        icon(&icons::SIGNAL_BARS, 12.0)
+                    let reasoning_help = if model.reasoning_efforts.is_empty() {
+                        "Supports configurable reasoning effort".to_string()
+                    } else {
+                        format!(
+                            "Supports reasoning effort ({})",
+                            model.reasoning_efforts.join(", ")
+                        )
+                    };
+                    mrow = mrow.help(reasoning_help.clone()).trailing(Trailing::El(
+                        row()
                             .key("reasoning")
-                            .color(t.text_faint)
-                            .a11y_hidden(),
+                            .size(layout::ICON_SM, layout::ICON_SM)
+                            .center()
+                            .shrink()
+                            .help(reasoning_help)
+                            .child(icon(&icons::SIGNAL_BARS, 12.0).color(t.text_muted)),
                     ));
                 }
                 models_list = models_list.child(
@@ -2041,50 +2172,29 @@ fn build_model_selector(
         if let Some(effort_refs) = resolved_effort_refs(active_model) {
             let current_effort =
                 resolve_current_effort(ctx.draft, ctx.thread, ctx.ws, &effort_refs);
-            let current_label = format_effort_label(current_effort.as_str());
-            let current_desc = format_effort_description(current_effort.as_str());
             let reasoning_disabled = ctx.input_disabled || ctx.streaming || ctx.non_draft_locked;
             let track_w = picker_w - 2.0 - 2.0 * MENU_CONTENT_PX;
+            let title = if compact {
+                "Effort"
+            } else {
+                "Reasoning effort"
+            };
 
-            footer_band()
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(layout::SPACE_SM)
-                        .child(
-                            text(if compact {
-                                "Effort"
-                            } else {
-                                "Reasoning effort"
-                            })
-                            .font(t.body)
-                            .color(t.text_base),
-                        )
-                        .child(text(current_label).font(t.body).color(t.text_muted))
-                        .child(
-                            text(if compact { "" } else { current_desc })
-                                .font(t.ui_small)
-                                .color(t.text_faint)
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .child(manage_btn),
-                )
-                .child(build_effort_drag_bar(
-                    s,
-                    k,
-                    t,
-                    "model-popover-effort",
-                    track_w,
-                    &effort_refs,
-                    current_effort,
-                    key_choose,
-                    tid_choose,
-                    active_model.provider_id.clone(),
-                    reasoning_disabled,
-                ))
+            footer_band().child(build_reasoning_effort_section(
+                s,
+                k,
+                t,
+                "model-popover-effort",
+                title,
+                track_w,
+                &effort_refs,
+                current_effort,
+                key_choose,
+                tid_choose,
+                active_model.provider_id.clone(),
+                reasoning_disabled,
+                Some(manage_btn),
+            ))
         } else {
             footer_note("Reasoning not configurable for this model", manage_btn)
         }
@@ -2137,7 +2247,7 @@ fn build_reasoning_selector(
         );
 
     if reasoning_disabled {
-        trigger = trigger.layer_opacity(0.55);
+        trigger = trigger.layer_opacity(0.5);
     } else {
         trigger =
             motion.apply_tactile_press(trigger.hover(t.pressed).cursor(Cursor::Pointer).on_press(
@@ -2149,11 +2259,15 @@ fn build_reasoning_selector(
     }
 
     if is_open {
-        let current_desc = format_effort_description(current_effort.as_str());
         let key_choose = ctx.key.to_string();
         let tid_choose = ctx.thread.filter(|tr| !tr.draft).map(|tr| tr.id.clone());
         let provider_choose = model.provider_id.clone();
         let placement = trigger_popover_placement(ctx.is_landing);
+        let (anchor_key, gap) = if ctx.is_landing {
+            ("composer-reasoning-select-trigger", 6.0)
+        } else {
+            ("chat-composer-card", 8.0)
+        };
         let width = picker_width(ctx.cx.window_size().0, EFFORT_POPOVER_WIDTH);
         let track_w = width - 2.0 * MENU_CONTENT_PX;
         let surface = col()
@@ -2161,27 +2275,15 @@ fn build_reasoning_selector(
             .role("dialog")
             .label("Reasoning effort")
             .w(width)
-            .gap(layout::SPACE_SM)
             .px(MENU_CONTENT_PX)
             .pt(layout::SPACE_MD)
             .pb(layout::SPACE_MD)
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text("Reasoning effort")
-                            .font(k.ty.ui_medium)
-                            .color(t.text_base),
-                    )
-                    .child(base::soft_badge(k, t, current_label)),
-            )
-            .child(build_effort_drag_bar(
+            .child(build_reasoning_effort_section(
                 s,
                 k,
                 t,
                 "composer-reasoning",
+                "Reasoning effort",
                 track_w,
                 &effort_refs,
                 current_effort,
@@ -2189,18 +2291,24 @@ fn build_reasoning_selector(
                 tid_choose,
                 provider_choose,
                 false,
-            ))
-            .child(text(current_desc).font(t.body).color(t.text_muted));
+                None,
+            ));
 
         overlays.push(scrim("composer-reasoning-scrim", |s: &mut AppState| {
             s.chat_ui.reasoning_open = false;
         }));
-        overlays.push(motion.anchored_popover(
-            base::popover_surface(k, t, surface),
-            "composer-reasoning-select-trigger",
-            placement,
-            6.0,
-        ));
+        overlays.push(
+            motion
+                .anchored_popover(
+                    base::popover_surface(k, t, surface),
+                    anchor_key,
+                    placement,
+                    gap,
+                )
+                .modal(true, |s: &mut AppState| {
+                    s.chat_ui.reasoning_open = false;
+                }),
+        );
     }
 
     Some(trigger)
@@ -2607,15 +2715,23 @@ fn build_composer_status_hint(
             .min_w(0.0)
             .truncate()
     };
-    if let Some(rt) = runtime
-        && rt.pending_turn_count > 0
-    {
-        let label = if rt.pending_turn_count == 1 {
-            "1 queued follow-up waiting".to_string()
+    if let Some(rt) = runtime {
+        // `state.rs` increments `pending_turn_count` for the initial in-flight `turn/start`
+        // before `turn/started` arrives, so subtract that unstarted turn while idle to avoid
+        // flashing "1 queued follow-up waiting" during normal turn submission.
+        let queued = if rt.streaming {
+            rt.pending_turn_count
         } else {
-            format!("{} queued follow-ups waiting", rt.pending_turn_count)
+            rt.pending_turn_count.saturating_sub(1)
         };
-        return Some(line(label));
+        if queued > 0 {
+            let label = if queued == 1 {
+                "1 queued follow-up waiting".to_string()
+            } else {
+                format!("{queued} queued follow-ups waiting")
+            };
+            return Some(line(label));
+        }
     }
 
     if ws_reconnecting {
@@ -3399,5 +3515,233 @@ mod tests {
             vec!["qwen2.5-coder".to_string(), "llama-3.2-vision".to_string()]
         );
         assert_eq!(build_model_options(&providers, &[]).len(), 3);
+    }
+
+    #[test]
+    fn compact_model_trigger_label_strips_confidential_prefix() {
+        assert_eq!(
+            compact_model_trigger_label("[Confidential] Gemini 4 Helium EAP"),
+            ("Gemini 4 Helium EAP", true)
+        );
+        assert_eq!(
+            compact_model_trigger_label("[confidential] · Claude Opus 4.8"),
+            ("Claude Opus 4.8", true)
+        );
+        assert_eq!(
+            compact_model_trigger_label("[Confidential]"),
+            ("[Confidential]", true)
+        );
+        assert_eq!(compact_model_trigger_label("GPT-5"), ("GPT-5", false));
+    }
+
+    #[test]
+    fn provider_monograms_distinguish_codex_claude_and_antigravity() {
+        assert_eq!(provider_monogram("codex-cli", "Codex"), "CX");
+        assert_eq!(provider_monogram("claude-sdk", "Claude SDK"), "CC");
+        assert_eq!(
+            provider_monogram("antigravity-acp", "Antigravity ACP"),
+            "AG"
+        );
+        assert_eq!(provider_monogram("anthropic", "Anthropic"), "A");
+        assert_eq!(provider_monogram("google", "Google"), "G");
+        assert_eq!(provider_monogram("openai", "OpenAI"), "O");
+        assert_ne!(
+            provider_monogram("codex-cli", "Codex"),
+            provider_monogram("claude-sdk", "Claude SDK")
+        );
+        assert_ne!(
+            provider_monogram("antigravity-acp", "Antigravity ACP"),
+            provider_monogram("anthropic", "Anthropic")
+        );
+    }
+
+    #[test]
+    fn status_hint_ignores_initial_unstarted_turn_before_streaming() {
+        let (_, t) = crate::theme::build_kit(false, false, false);
+        let idle_sending = ThreadRuntime {
+            streaming: false,
+            pending_turn_count: 1,
+            ..Default::default()
+        };
+        assert!(build_composer_status_hint(&t, Some(&idle_sending), false, false).is_none());
+
+        let idle_with_followup = ThreadRuntime {
+            streaming: false,
+            pending_turn_count: 2,
+            ..Default::default()
+        };
+        assert!(build_composer_status_hint(&t, Some(&idle_with_followup), false, false).is_some());
+
+        let streaming_with_followup = ThreadRuntime {
+            streaming: true,
+            pending_turn_count: 1,
+            ..Default::default()
+        };
+        assert!(
+            build_composer_status_hint(&t, Some(&streaming_with_followup), false, false).is_some()
+        );
+    }
+
+    #[test]
+    fn effort_slider_tick_labels_space_evenly_across_track() {
+        fn view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            build_effort_drag_bar(
+                _s,
+                &k,
+                &t,
+                "align-effort",
+                248.0,
+                &["dynamic", "low", "medium", "high"],
+                ReasoningEffortValue::Medium,
+                "k".into(),
+                None,
+                "google".into(),
+                false,
+            )
+        }
+
+        let mut rt = Runtime::new(
+            AppState::default(),
+            view,
+            (300.0, 100.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let rects: Vec<[f32; 4]> = (0..4)
+            .map(|idx| {
+                rt.presented(&format!("align-effort-stop-{idx}"))
+                    .unwrap_or_else(|| panic!("missing stop {idx}"))
+                    .0
+            })
+            .collect();
+        let gaps: Vec<f32> = rects
+            .windows(2)
+            .map(|w| w[1][0] - (w[0][0] + w[0][2]))
+            .collect();
+        for g in &gaps {
+            assert!(
+                (*g - gaps[0]).abs() < 1.5,
+                "tick label gaps must be uniform across stops: {gaps:?} (rects={rects:?})"
+            );
+        }
+        assert!(
+            rects[0][0].abs() < 1.0 && (rects[3][0] + rects[3][2] - 248.0).abs() < 1.0,
+            "outer tick labels should align flush with track edges: {rects:?}"
+        );
+    }
+
+    #[test]
+    fn upward_popovers_clear_composer_card_and_align_reasoning_icons() {
+        let mut s = AppState {
+            scene_mode: true,
+            active_workspace_id: Some("ws-1".into()),
+            workspaces: vec![WorkspaceRecord::new("ws-1", "Work", "/tmp/work", 1)],
+            provider_catalog: vec![ProviderSummary {
+                id: "google".into(),
+                name: "Google".into(),
+                configured: true,
+                models: vec![
+                    ProviderModelSummary {
+                        id: "gemini-4".into(),
+                        name: "[Confidential] Gemini 4 Helium EAP".into(),
+                        enabled: true,
+                        supports_reasoning: true,
+                        reasoning_efforts: vec![
+                            "dynamic".into(),
+                            "low".into(),
+                            "medium".into(),
+                            "high".into(),
+                        ],
+                        ..Default::default()
+                    },
+                    ProviderModelSummary {
+                        id: "gemini-3".into(),
+                        name: "Gemini 3 Pro".into(),
+                        enabled: true,
+                        supports_reasoning: true,
+                        reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            threads: vec![ThreadRecord {
+                id: "th-1".into(),
+                workspace_id: "ws-1".into(),
+                session_id: Some("sess-1".into()),
+                provider: Some("google".into()),
+                model: Some("gemini-4".into()),
+                reasoning_effort: Some("medium".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        s.onboarding.completed = true;
+        let mut snap = s.nav.current().clone();
+        snap.active_thread_id = Some("th-1".into());
+        s.nav.replace_current(snap);
+        s.workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
+        s.thread_runtime_by_id.insert(
+            "th-1".into(),
+            ThreadRuntime {
+                hydrating: false,
+                ..Default::default()
+            },
+        );
+
+        let mut rt = Runtime::new(s, crate::root_view, (1100.0, 820.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (card_rect, _) = rt.presented("chat-composer-card").expect("composer card");
+
+        click(&mut rt, "composer-model-picker-button");
+        let (picker_rect, _) = rt
+            .presented("composer-model-picker-content")
+            .expect("model picker popover");
+        assert!(
+            picker_rect[1] + picker_rect[3] <= card_rect[1] + 0.5,
+            "model picker bottom {} must sit above composer card top {}",
+            picker_rect[1] + picker_rect[3],
+            card_rect[1]
+        );
+
+        let els = rt.elements();
+        let reasoning_xs: Vec<f32> = els
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("reasoning"))
+            .map(|e| e.rect[0])
+            .collect();
+        assert_eq!(
+            reasoning_xs.len(),
+            2,
+            "both model rows should show reasoning icon"
+        );
+        assert!(
+            (reasoning_xs[0] - reasoning_xs[1]).abs() < 0.5,
+            "selected and unselected rows must align reasoning icon column: {reasoning_xs:?}"
+        );
+
+        // Dismiss via outside press and verify immediate unmount without lingering fade.
+        rt.pointer_move(20.0, 20.0);
+        rt.pointer_down(20.0, 20.0);
+        rt.pointer_up(20.0, 20.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.chat_ui.model_combobox.is_open());
+        assert!(
+            rt.presented("composer-model-picker-content").is_none(),
+            "dismissed popover must unmount cleanly without lingering fade"
+        );
+
+        click(&mut rt, "composer-reasoning-select-trigger");
+        let (effort_rect, _) = rt
+            .presented("composer-reasoning-popover")
+            .expect("reasoning popover");
+        assert!(
+            effort_rect[1] + effort_rect[3] <= card_rect[1] + 0.5,
+            "reasoning popover bottom {} must sit above composer card top {}",
+            effort_rect[1] + effort_rect[3],
+            card_rect[1]
+        );
     }
 }
